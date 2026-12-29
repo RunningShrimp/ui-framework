@@ -1,11 +1,16 @@
-//! 轻量 Linux Wayland 桌面后端骨架与 `wl_shm` 双缓冲状态机（零 `unsafe`，零 GTK4/GLib/Pango 链接，`SPEC-V3-02-R5`）。
+//! 轻量 Linux Wayland 桌面后端与原生 Unix socket / `wl_shm` 传输（`SPEC-V3-02-R5`）。
 //!
 //! 职责边界：
-//! - 全部核心协议状态、`wl_shm` 缓冲生命周期、脏区追踪、`zwp_text_input_v3` IME 桥接、
-//!   有界剪贴板与 AT-SPI2 反向动作分派均为纯安全 Rust，可在所有宿主平台直接编译与单测；
-//! - 在真实 Wayland compositor（`WAYLAND_DISPLAY` 存在且接入原生 socket 传输）前，
-//!   [`WaylandWindowSurface::connect_display`] 显式返回 [`FormaError::CapabilityDenied`]，
-//!   绝不伪造成功（实机 RSS `< 40 MB` 实测标记 `pending-hardware`）。
+//! - 全部核心协议状态、Wayland 小端线协议编解码、`wl_shm` 缓冲生命周期、脏区追踪、
+//!   `zwp_text_input_v3` IME 桥接、有界剪贴板与 AT-SPI2 反向动作分派均为 100% 纯安全 Rust，
+//!   可在所有宿主平台直接编译与单测；
+//! - 原生 Unix domain socket (`SCM_RIGHTS`) 与 `memfd_create` 封装严格隔离在
+//!   `crate::linux::ffi::wayland_ffi`（`ADR-008/018`）；
+//! - 未配置 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或未启用
+//!   `target_os = "linux" + linux-wayland` 时，[`WaylandWindowSurface::connect_display`]
+//!   显式返回 [`FormaError::CapabilityDenied`]，绝不伪造成功。
+
+use std::path::{Path, PathBuf};
 
 use forma_kernel::{
     FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
@@ -19,6 +24,663 @@ use crate::ImeBridgeState;
 use crate::VsyncScheduler;
 use crate::common::blit::checked_packed_rgba_frame;
 use crate::common::surface_core::SurfaceCore;
+
+// Standard Wayland core and stable xdg-shell object IDs / opcodes.
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+const WL_DISPLAY_ID: u32 = 1;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_DISPLAY_OP_SYNC: u16 = 0;
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+const WL_DISPLAY_OP_GET_REGISTRY: u16 = 1;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_DISPLAY_EV_ERROR: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_DISPLAY_EV_DELETE_ID: u16 = 1;
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+const WL_REGISTRY_OP_BIND: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_REGISTRY_EV_GLOBAL: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_CALLBACK_EV_DONE: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_COMPOSITOR_OP_CREATE_SURFACE: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SHM_OP_CREATE_POOL: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SHM_POOL_OP_CREATE_BUFFER: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SHM_POOL_OP_DESTROY: u16 = 1;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_BUFFER_OP_DESTROY: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SURFACE_OP_DESTROY: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SURFACE_OP_ATTACH: u16 = 1;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SURFACE_OP_DAMAGE: u16 = 2;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SURFACE_OP_COMMIT: u16 = 6;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_SURFACE_OP_DAMAGE_BUFFER: u16 = 9;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_WM_BASE_OP_GET_XDG_SURFACE: u16 = 2;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_WM_BASE_OP_PONG: u16 = 3;
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+const XDG_WM_BASE_EV_PING: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_SURFACE_OP_DESTROY: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_SURFACE_OP_GET_TOPLEVEL: u16 = 1;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_SURFACE_OP_ACK_CONFIGURE: u16 = 4;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_SURFACE_EV_CONFIGURE: u16 = 0;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_TOPLEVEL_OP_DESTROY: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const XDG_TOPLEVEL_OP_SET_TITLE: u16 = 2;
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const MAX_ROUNDTRIP_READS: usize = 256;
+
+/// 已解码的单条 Wayland 小端线协议事件帧。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaylandWireEvent {
+    pub(crate) object_id: u32,
+    pub(crate) opcode: u16,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// 编码一条 Wayland 请求帧（校验 `8 + payload.len()` 为 4 字节对齐且未超出 `u16`）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(crate) fn encode_request(
+    object_id: u32,
+    opcode: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, FormaError> {
+    let total = payload
+        .len()
+        .checked_add(8)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland request size overflow".to_owned(),
+        })?;
+    if !total.is_multiple_of(4) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Wayland request size {total} is not 4-byte aligned"),
+        });
+    }
+    let total_u16 = u16::try_from(total).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Wayland request size {total} exceeds u16::MAX"),
+    })?;
+    let size_opcode = (u32::from(total_u16) << 16) | u32::from(opcode);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&object_id.to_le_bytes());
+    out.extend_from_slice(&size_opcode.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// 编码 Wayland 字符串（`u32` 含结尾 NUL 长度 + UTF-8 字节 + NUL + 4 字节零填充）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(crate) fn encode_wl_string(s: &str, out: &mut Vec<u8>) -> Result<(), FormaError> {
+    let len_with_nul = s
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland string length overflow".to_owned(),
+        })?;
+    let len_u32 = u32::try_from(len_with_nul).map_err(|_| FormaError::InvalidOperation {
+        reason: "Wayland string length exceeds u32::MAX".to_owned(),
+    })?;
+    let padded = len_with_nul.checked_add(3).map(|v| v & !3).ok_or_else(|| {
+        FormaError::InvalidOperation {
+            reason: "Wayland string padded length overflow".to_owned(),
+        }
+    })?;
+    let pad_bytes = padded - len_with_nul;
+    out.extend_from_slice(&len_u32.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+    if pad_bytes > 0 {
+        out.extend(core::iter::repeat_n(0u8, pad_bytes));
+    }
+    Ok(())
+}
+
+/// 从字节流解码全部完整的 Wayland 事件帧，返回 `(events, consumed_bytes)`。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(crate) fn decode_events(buf: &[u8]) -> Result<(Vec<WaylandWireEvent>, usize), FormaError> {
+    let mut events = Vec::new();
+    let mut offset = 0usize;
+    while offset.saturating_add(8) <= buf.len() {
+        let header = &buf[offset..offset + 8];
+        let object_id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let size_opcode = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let opcode = (size_opcode & 0xFFFF) as u16;
+        let size = (size_opcode >> 16) as usize;
+        if size < 8 || !size.is_multiple_of(4) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("Malformed Wayland event frame size={size} for object={object_id}"),
+            });
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland event frame offset overflow".to_owned(),
+            })?;
+        if end > buf.len() {
+            break;
+        }
+        events.push(WaylandWireEvent {
+            object_id,
+            opcode,
+            payload: buf[offset + 8..end].to_vec(),
+        });
+        offset = end;
+    }
+    Ok((events, offset))
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+fn read_u32_le(payload: &[u8], offset: &mut usize) -> Result<u32, FormaError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland payload offset overflow".to_owned(),
+        })?;
+    let slice = payload
+        .get(*offset..end)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland payload truncated while reading u32".to_owned(),
+        })?;
+    *offset = end;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+fn read_wl_string(payload: &[u8], offset: &mut usize) -> Result<String, FormaError> {
+    let len = read_u32_le(payload, offset)? as usize;
+    if len == 0 {
+        return Ok(String::new());
+    }
+    let padded =
+        len.checked_add(3)
+            .map(|v| v & !3)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland string padded length overflow".to_owned(),
+            })?;
+    let end = offset
+        .checked_add(padded)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland string payload offset overflow".to_owned(),
+        })?;
+    let raw = payload
+        .get(*offset..end)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Wayland payload truncated while reading string".to_owned(),
+        })?;
+    *offset = end;
+    let str_end = len.saturating_sub(1);
+    Ok(String::from_utf8_lossy(&raw[..str_end]).into_owned())
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+fn clip_damage_rect(rect: Rect, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return None;
+    }
+    let max_w = width as f32;
+    let max_h = height as f32;
+    let x0 = rect.x.floor().clamp(0.0, max_w) as i32;
+    let y0 = rect.y.floor().clamp(0.0, max_h) as i32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, max_w) as i32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, max_h) as i32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some((x0, y0, w, h))
+}
+
+fn resolve_wayland_socket_path(
+    display: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Result<(String, PathBuf), FormaError> {
+    let Some(display) = display.filter(|d| !d.is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "WAYLAND_DISPLAY is unset; Wayland compositor unavailable",
+        ));
+    };
+    let display_path = Path::new(display);
+    if display_path.is_absolute() {
+        return Ok((display.to_owned(), display_path.to_path_buf()));
+    }
+    let Some(runtime_dir) = runtime_dir.filter(|r| !r.is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR is unset for relative WAYLAND_DISPLAY '{display}'"),
+        ));
+    };
+    Ok((display.to_owned(), Path::new(runtime_dir).join(display)))
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[derive(Clone, Debug)]
+struct WaylandGlobal {
+    name: u32,
+    interface: String,
+    version: u32,
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[derive(Debug)]
+struct WaylandWireClient {
+    conn: crate::linux::ffi::wayland_ffi::WaylandUnixConn,
+    next_id: u32,
+    registry_id: u32,
+    compositor_id: u32,
+    compositor_version: u32,
+    shm_id: u32,
+    xdg_wm_base_id: u32,
+    globals: Vec<WaylandGlobal>,
+    xdg_surfaces: Vec<u32>,
+    recv_buf: Vec<u8>,
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+impl WaylandWireClient {
+    fn connect_and_bind(socket_path: &Path) -> Result<(Self, WaylandProtocolState), FormaError> {
+        let conn = crate::linux::ffi::wayland_ffi::WaylandUnixConn::connect(socket_path).map_err(
+            |err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!("Failed to connect Wayland compositor socket: {err}"),
+                )
+            },
+        )?;
+        let mut client = Self {
+            conn,
+            next_id: 2,
+            registry_id: 0,
+            compositor_id: 0,
+            compositor_version: 0,
+            shm_id: 0,
+            xdg_wm_base_id: 0,
+            globals: Vec::new(),
+            xdg_surfaces: Vec::new(),
+            recv_buf: Vec::new(),
+        };
+        let registry_id = client.alloc_id()?;
+        client.registry_id = registry_id;
+        client.send_req(
+            WL_DISPLAY_ID,
+            WL_DISPLAY_OP_GET_REGISTRY,
+            &registry_id.to_le_bytes(),
+        )?;
+        client.roundtrip()?;
+
+        let comp = client.find_global("wl_compositor").ok_or_else(|| {
+            forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "Wayland compositor missing required global wl_compositor",
+            )
+        })?;
+        let shm = client.find_global("wl_shm").ok_or_else(|| {
+            forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "Wayland compositor missing required global wl_shm",
+            )
+        })?;
+        let wm_base = client.find_global("xdg_wm_base").ok_or_else(|| {
+            forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "Wayland compositor missing required global xdg_wm_base",
+            )
+        })?;
+
+        let comp_ver = comp.version.min(4);
+        let shm_ver = shm.version.min(1);
+        let wm_ver = wm_base.version.min(2);
+
+        client.compositor_id = client.bind_global(comp.name, "wl_compositor", comp_ver)?;
+        client.compositor_version = comp_ver;
+        client.shm_id = client.bind_global(shm.name, "wl_shm", shm_ver)?;
+        client.xdg_wm_base_id = client.bind_global(wm_base.name, "xdg_wm_base", wm_ver)?;
+        client.roundtrip()?;
+
+        let proto = WaylandProtocolState {
+            compositor: true,
+            xdg_wm_base: true,
+            seat: client.find_global("wl_seat").is_some(),
+            text_input_v3: client.find_global("zwp_text_input_v3").is_some(),
+            data_device_manager: client.find_global("wl_data_device_manager").is_some(),
+            logical_width: 0,
+            logical_height: 0,
+            scale_factor: 1,
+        };
+        Ok((client, proto))
+    }
+
+    fn alloc_id(&mut self) -> Result<u32, FormaError> {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland object ID space exhausted".to_owned(),
+            })?;
+        Ok(id)
+    }
+
+    fn find_global(&self, interface: &str) -> Option<WaylandGlobal> {
+        self.globals
+            .iter()
+            .find(|g| g.interface == interface)
+            .cloned()
+    }
+
+    fn send_req(&self, object_id: u32, opcode: u16, payload: &[u8]) -> Result<(), FormaError> {
+        let frame = encode_request(object_id, opcode, payload)?;
+        self.conn.send_bytes_with_fd(&frame, None)
+    }
+
+    fn send_req_with_fd(
+        &self,
+        object_id: u32,
+        opcode: u16,
+        payload: &[u8],
+        fd: i32,
+    ) -> Result<(), FormaError> {
+        let frame = encode_request(object_id, opcode, payload)?;
+        self.conn.send_bytes_with_fd(&frame, Some(fd))
+    }
+
+    fn bind_global(&mut self, name: u32, interface: &str, version: u32) -> Result<u32, FormaError> {
+        let new_id = self.alloc_id()?;
+        let mut payload = Vec::with_capacity(16 + interface.len());
+        payload.extend_from_slice(&name.to_le_bytes());
+        encode_wl_string(interface, &mut payload)?;
+        payload.extend_from_slice(&version.to_le_bytes());
+        payload.extend_from_slice(&new_id.to_le_bytes());
+        self.send_req(self.registry_id, WL_REGISTRY_OP_BIND, &payload)?;
+        Ok(new_id)
+    }
+
+    fn create_toplevel(&mut self, title: &str) -> Result<(u32, u32, u32), FormaError> {
+        let wl_surface_id = self.alloc_id()?;
+        self.send_req(
+            self.compositor_id,
+            WL_COMPOSITOR_OP_CREATE_SURFACE,
+            &wl_surface_id.to_le_bytes(),
+        )?;
+
+        let xdg_surface_id = match self.alloc_id() {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
+                return Err(err);
+            }
+        };
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&xdg_surface_id.to_le_bytes());
+        payload.extend_from_slice(&wl_surface_id.to_le_bytes());
+        if let Err(err) = self.send_req(
+            self.xdg_wm_base_id,
+            XDG_WM_BASE_OP_GET_XDG_SURFACE,
+            &payload,
+        ) {
+            let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
+            return Err(err);
+        }
+        self.xdg_surfaces.push(xdg_surface_id);
+
+        let xdg_toplevel_id = match self.alloc_id() {
+            Ok(id) => id,
+            Err(err) => {
+                self.destroy_window_objects(wl_surface_id, xdg_surface_id, 0);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.send_req(
+            xdg_surface_id,
+            XDG_SURFACE_OP_GET_TOPLEVEL,
+            &xdg_toplevel_id.to_le_bytes(),
+        ) {
+            self.destroy_window_objects(wl_surface_id, xdg_surface_id, 0);
+            return Err(err);
+        }
+        if let Err(err) = self.set_toplevel_title(xdg_toplevel_id, title) {
+            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+            return Err(err);
+        }
+        // Initial empty commit triggers xdg_surface.configure per xdg-shell spec.
+        if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[]) {
+            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+            return Err(err);
+        }
+        if let Err(err) = self.roundtrip() {
+            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+            return Err(err);
+        }
+        Ok((wl_surface_id, xdg_surface_id, xdg_toplevel_id))
+    }
+
+    fn set_toplevel_title(&self, xdg_toplevel_id: u32, title: &str) -> Result<(), FormaError> {
+        let mut payload = Vec::with_capacity(8 + title.len());
+        encode_wl_string(title, &mut payload)?;
+        self.send_req(xdg_toplevel_id, XDG_TOPLEVEL_OP_SET_TITLE, &payload)
+    }
+
+    fn commit_shm_frame(
+        &mut self,
+        wl_surface_id: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        damage: &[Rect],
+    ) -> Result<(), FormaError> {
+        let w_i32 = i32::try_from(width).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland frame width {width} exceeds i32::MAX"),
+        })?;
+        let h_i32 = i32::try_from(height).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland frame height {height} exceeds i32::MAX"),
+        })?;
+        let stride_i32 = i32::try_from(stride).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland frame stride {stride} exceeds i32::MAX"),
+        })?;
+        let size_i32 = i32::try_from(rgba.len()).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland frame byte size {} exceeds i32::MAX", rgba.len()),
+        })?;
+
+        let mut memfd = crate::linux::ffi::wayland_ffi::ShmMemfd::create(rgba.len())?;
+        memfd.write_argb8888_from_rgba(rgba)?;
+        debug_assert_eq!(memfd.byte_len(), rgba.len());
+
+        let pool_id = self.alloc_id()?;
+        let mut pool_payload = Vec::with_capacity(8);
+        pool_payload.extend_from_slice(&pool_id.to_le_bytes());
+        pool_payload.extend_from_slice(&size_i32.to_le_bytes());
+        self.send_req_with_fd(
+            self.shm_id,
+            WL_SHM_OP_CREATE_POOL,
+            &pool_payload,
+            memfd.raw_fd(),
+        )?;
+
+        let result = (|| {
+            let buffer_id = self.alloc_id()?;
+            let mut buf_payload = Vec::with_capacity(24);
+            buf_payload.extend_from_slice(&buffer_id.to_le_bytes());
+            buf_payload.extend_from_slice(&0i32.to_le_bytes()); // offset
+            buf_payload.extend_from_slice(&w_i32.to_le_bytes());
+            buf_payload.extend_from_slice(&h_i32.to_le_bytes());
+            buf_payload.extend_from_slice(&stride_i32.to_le_bytes());
+            buf_payload.extend_from_slice(&WL_SHM_FORMAT_ARGB8888.to_le_bytes());
+            self.send_req(pool_id, WL_SHM_POOL_OP_CREATE_BUFFER, &buf_payload)?;
+
+            let mut attach_payload = Vec::with_capacity(12);
+            attach_payload.extend_from_slice(&buffer_id.to_le_bytes());
+            attach_payload.extend_from_slice(&0i32.to_le_bytes()); // x
+            attach_payload.extend_from_slice(&0i32.to_le_bytes()); // y
+            if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_ATTACH, &attach_payload) {
+                let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
+                return Err(err);
+            }
+
+            let damage_op = if self.compositor_version >= 4 {
+                WL_SURFACE_OP_DAMAGE_BUFFER
+            } else {
+                WL_SURFACE_OP_DAMAGE
+            };
+            let send_damage = |x: i32, y: i32, w: i32, h: i32| -> Result<(), FormaError> {
+                let mut dmg = Vec::with_capacity(16);
+                dmg.extend_from_slice(&x.to_le_bytes());
+                dmg.extend_from_slice(&y.to_le_bytes());
+                dmg.extend_from_slice(&w.to_le_bytes());
+                dmg.extend_from_slice(&h.to_le_bytes());
+                self.send_req(wl_surface_id, damage_op, &dmg)
+            };
+            if damage.is_empty() {
+                if let Err(err) = send_damage(0, 0, w_i32, h_i32) {
+                    let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
+                    return Err(err);
+                }
+            } else {
+                for &rect in damage {
+                    if let Some((x, y, w, h)) = clip_damage_rect(rect, w_i32, h_i32)
+                        && let Err(err) = send_damage(x, y, w, h)
+                    {
+                        let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
+                        return Err(err);
+                    }
+                }
+            }
+
+            let commit_res = self
+                .send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[])
+                .and_then(|()| self.roundtrip());
+            let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
+            commit_res
+        })();
+
+        let _ = self.send_req(pool_id, WL_SHM_POOL_OP_DESTROY, &[]);
+        drop(memfd);
+        result
+    }
+
+    fn destroy_window_objects(
+        &mut self,
+        wl_surface_id: u32,
+        xdg_surface_id: u32,
+        xdg_toplevel_id: u32,
+    ) {
+        if xdg_toplevel_id != 0 {
+            let _ = self.send_req(xdg_toplevel_id, XDG_TOPLEVEL_OP_DESTROY, &[]);
+        }
+        if xdg_surface_id != 0 {
+            let _ = self.send_req(xdg_surface_id, XDG_SURFACE_OP_DESTROY, &[]);
+            self.xdg_surfaces.retain(|&id| id != xdg_surface_id);
+        }
+        if wl_surface_id != 0 {
+            let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
+        }
+    }
+
+    fn roundtrip(&mut self) -> Result<(), FormaError> {
+        let cb_id = self.alloc_id()?;
+        self.send_req(WL_DISPLAY_ID, WL_DISPLAY_OP_SYNC, &cb_id.to_le_bytes())?;
+
+        let mut chunk = [0u8; 4096];
+        for _ in 0..MAX_ROUNDTRIP_READS {
+            let n = self.conn.recv_bytes(&mut chunk)?;
+            self.recv_buf.extend_from_slice(&chunk[..n]);
+            let (events, consumed) = decode_events(&self.recv_buf)?;
+            self.recv_buf.drain(..consumed);
+
+            let mut done = false;
+            for ev in events {
+                if ev.object_id == WL_DISPLAY_ID {
+                    match ev.opcode {
+                        WL_DISPLAY_EV_ERROR => {
+                            let mut off = 0;
+                            let target_obj = read_u32_le(&ev.payload, &mut off).unwrap_or(0);
+                            let code = read_u32_le(&ev.payload, &mut off).unwrap_or(0);
+                            let message = read_wl_string(&ev.payload, &mut off)
+                                .unwrap_or_else(|_| "<unreadable error>".to_owned());
+                            return Err(FormaError::InvalidOperation {
+                                reason: format!(
+                                    "wl_display.error object={target_obj} code={code}: {message}"
+                                ),
+                            });
+                        }
+                        WL_DISPLAY_EV_DELETE_ID => {
+                            let mut off = 0;
+                            let _ = read_u32_le(&ev.payload, &mut off);
+                        }
+                        _ => {}
+                    }
+                } else if ev.object_id == self.registry_id && ev.opcode == WL_REGISTRY_EV_GLOBAL {
+                    let mut off = 0;
+                    let name = read_u32_le(&ev.payload, &mut off)?;
+                    let interface = read_wl_string(&ev.payload, &mut off)?;
+                    let version = read_u32_le(&ev.payload, &mut off)?;
+                    self.globals.push(WaylandGlobal {
+                        name,
+                        interface,
+                        version,
+                    });
+                } else if self.xdg_wm_base_id != 0
+                    && ev.object_id == self.xdg_wm_base_id
+                    && ev.opcode == XDG_WM_BASE_EV_PING
+                {
+                    let mut off = 0;
+                    let serial = read_u32_le(&ev.payload, &mut off)?;
+                    self.send_req(
+                        self.xdg_wm_base_id,
+                        XDG_WM_BASE_OP_PONG,
+                        &serial.to_le_bytes(),
+                    )?;
+                } else if self.xdg_surfaces.contains(&ev.object_id)
+                    && ev.opcode == XDG_SURFACE_EV_CONFIGURE
+                {
+                    let mut off = 0;
+                    let serial = read_u32_le(&ev.payload, &mut off)?;
+                    self.send_req(
+                        ev.object_id,
+                        XDG_SURFACE_OP_ACK_CONFIGURE,
+                        &serial.to_le_bytes(),
+                    )?;
+                } else if ev.object_id == cb_id && ev.opcode == WL_CALLBACK_EV_DONE {
+                    done = true;
+                }
+            }
+            if done {
+                return Ok(());
+            }
+        }
+        Err(FormaError::InvalidOperation {
+            reason: "Wayland roundtrip exceeded read iteration bound".to_owned(),
+        })
+    }
+}
 
 /// Wayland 全局协议绑定状态（`wl_compositor` / `xdg_wm_base` / `wl_seat` / `zwp_text_input_v3` / `wl_data_device_manager`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +749,9 @@ pub struct WaylandShmBuffer {
     pixels: Vec<u8>,
     damage: Vec<Rect>,
     commit_count: u64,
+    wl_surface_id: u32,
+    xdg_surface_id: u32,
+    xdg_toplevel_id: u32,
 }
 
 impl WaylandShmBuffer {
@@ -194,6 +859,9 @@ impl WaylandShmBuffer {
 pub struct WaylandWindowSurface {
     core: SurfaceCore<WaylandShmBuffer>,
     protocol: WaylandProtocolState,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    wire: Option<WaylandWireClient>,
+    wire_frames_committed: u64,
     ime: ImeBridgeState,
     vsync: VsyncScheduler,
     last_modifiers: KeyModifiers,
@@ -219,6 +887,9 @@ impl WaylandWindowSurface {
         Self {
             core: SurfaceCore::new(),
             protocol: WaylandProtocolState::default(),
+            #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+            wire: None,
+            wire_frames_committed: 0,
             ime: ImeBridgeState::new(),
             vsync: VsyncScheduler::new(60),
             last_modifiers: KeyModifiers::default(),
@@ -232,22 +903,66 @@ impl WaylandWindowSurface {
         }
     }
 
-    /// 尝试连接真实 Wayland compositor；当前容器/无 socket 环境下显式返回 [`FormaError::CapabilityDenied`]。
+    /// 尝试按环境变量（`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`）连接真实 Wayland compositor。
     ///
     /// # Errors
-    /// 未检测到 `WAYLAND_DISPLAY` 或尚未接入原生 Wayland socket 传输时返回 [`FormaError::CapabilityDenied`]。
+    /// 未检测到 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或当前目标未启用
+    /// `target_os = "linux" + linux-wayland` 时返回 [`FormaError::CapabilityDenied`]。
     pub fn connect_display() -> Result<Self, FormaError> {
-        let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        if display.is_empty() {
-            return Err(forma_runtime::capability_denied(
-                "shell.linux.wayland",
-                "WAYLAND_DISPLAY is unset; Wayland compositor unavailable",
-            ));
+        let display = std::env::var("WAYLAND_DISPLAY").ok();
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+        Self::connect_display_with(display.as_deref(), runtime_dir.as_deref())
+    }
+
+    /// 使用显式 `display` 与 `runtime_dir` 连接真实 Wayland compositor（便于无全局状态单测）。
+    ///
+    /// # Errors
+    /// 参数为空、相对路径缺少 `runtime_dir`、socket 不可达、缺少 `wl_compositor` / `wl_shm` /
+    /// `xdg_wm_base` 或未启用 `target_os = "linux" + linux-wayland` 时返回
+    /// [`FormaError::CapabilityDenied`]。
+    pub fn connect_display_with(
+        display: Option<&str>,
+        runtime_dir: Option<&str>,
+    ) -> Result<Self, FormaError> {
+        let (display_name, socket_path) = resolve_wayland_socket_path(display, runtime_dir)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let _ = display_name;
+            let (wire, proto) = WaylandWireClient::connect_and_bind(&socket_path)?;
+            let mut surface = Self::new();
+            surface.protocol = proto;
+            surface.wire = Some(wire);
+            Ok(surface)
         }
-        Err(forma_runtime::capability_denied(
-            "shell.linux.wayland",
-            format!("Wayland socket transport pending-hardware for display '{display}'"),
-        ))
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                format!(
+                    "Wayland native socket transport requires target_os=linux and feature linux-wayland (display='{display_name}', socket='{}')",
+                    socket_path.display()
+                ),
+            ))
+        }
+    }
+
+    /// 是否已连接到真实 Wayland compositor 并完成核心全局协议绑定。
+    #[must_use]
+    pub fn is_compositor_connected(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            self.wire.is_some()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            false
+        }
+    }
+
+    /// 已成功通过真实 Wayland wire (`wl_shm` + `wl_surface.commit`) 提交的帧数。
+    #[must_use]
+    pub fn wire_frames_committed(&self) -> u64 {
+        self.wire_frames_committed
     }
 
     /// 当前协议绑定状态快照。
@@ -406,7 +1121,13 @@ impl WaylandWindowSurface {
         entry.height = height.max(1);
         entry.scale_factor = scale as f32;
         let (resized_w, resized_h, resized_scale) = (entry.width, entry.height, entry.scale_factor);
-        self.protocol = WaylandProtocolState::desktop_defaults(width, height, scale);
+        if self.is_compositor_connected() {
+            self.protocol.logical_width = resized_w;
+            self.protocol.logical_height = resized_h;
+            self.protocol.scale_factor = scale;
+        } else {
+            self.protocol = WaylandProtocolState::desktop_defaults(width, height, scale);
+        }
         self.core.push_event(ShellEvent::Resized {
             id,
             width: resized_w,
@@ -430,8 +1151,29 @@ impl Surface for WaylandWindowSurface {
         let scale = spec.scale_factor.round().max(1.0) as u32;
         let phys_w = spec.width.max(1).saturating_mul(scale);
         let phys_h = spec.height.max(1).saturating_mul(scale);
-        let shm = WaylandShmBuffer::new(phys_w, phys_h)?;
-        self.protocol = WaylandProtocolState::desktop_defaults(spec.width, spec.height, scale);
+        #[cfg_attr(
+            not(all(target_os = "linux", feature = "linux-wayland")),
+            allow(unused_mut)
+        )]
+        let mut shm = WaylandShmBuffer::new(phys_w, phys_h)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            let (wl_surface_id, xdg_surface_id, xdg_toplevel_id) =
+                wire.create_toplevel(&spec.title)?;
+            shm.wl_surface_id = wl_surface_id;
+            shm.xdg_surface_id = xdg_surface_id;
+            shm.xdg_toplevel_id = xdg_toplevel_id;
+            self.protocol.logical_width = spec.width.max(1);
+            self.protocol.logical_height = spec.height.max(1);
+            self.protocol.scale_factor = scale;
+        } else {
+            self.protocol = WaylandProtocolState::desktop_defaults(spec.width, spec.height, scale);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = (shm.wl_surface_id, shm.xdg_surface_id, shm.xdg_toplevel_id);
+            self.protocol = WaylandProtocolState::desktop_defaults(spec.width, spec.height, scale);
+        }
         Ok(self.core.insert_window(shm, spec, true))
     }
 
@@ -440,12 +1182,44 @@ impl Surface for WaylandWindowSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self.core.close_window(id);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        let wire_ids = self.core.close_window(id).map(|entry| {
+            let ids = (
+                entry.handle.wl_surface_id,
+                entry.handle.xdg_surface_id,
+                entry.handle.xdg_toplevel_id,
+            );
+            entry.handle.wl_surface_id = 0;
+            entry.handle.xdg_surface_id = 0;
+            entry.handle.xdg_toplevel_id = 0;
+            ids
+        });
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let (Some(wire), Some((wl_surface_id, xdg_surface_id, xdg_toplevel_id))) =
+            (self.wire.as_mut(), wire_ids)
+        {
+            wire.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = self.core.close_window(id);
+        }
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        let _ = self.core.set_title_checked(id, title, "Wayland")?;
+        let entry = self.core.set_title_checked(id, title, "Wayland")?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let toplevel_id = entry.handle.xdg_toplevel_id;
+            if let Some(wire) = self.wire.as_ref()
+                && toplevel_id != 0
+            {
+                wire.set_toplevel_title(toplevel_id, title)?;
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        let _ = entry;
         Ok(())
     }
 
@@ -493,16 +1267,39 @@ impl PresentTarget for WaylandWindowSurface {
                 ));
             }
         };
-        let entry = self
-            .core
-            .get_mut(window)
-            .filter(|w| w.open)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: format!("Wayland window {window:?} not open"),
-            })?;
-        entry
-            .handle
-            .commit_rgba(&pixels.rgba, pixels.width, pixels.height, &damage)?;
+        let (wl_surface_id, stride, expected) = {
+            let entry = self
+                .core
+                .get_mut(window)
+                .filter(|w| w.open)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland window {window:?} not open"),
+                })?;
+            entry
+                .handle
+                .commit_rgba(&pixels.rgba, pixels.width, pixels.height, &damage)?;
+            (
+                entry.handle.wl_surface_id,
+                entry.handle.stride,
+                entry.handle.byte_len(),
+            )
+        };
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut()
+            && wl_surface_id != 0
+        {
+            wire.commit_shm_frame(
+                wl_surface_id,
+                &pixels.rgba[..expected],
+                pixels.width,
+                pixels.height,
+                stride,
+                &damage,
+            )?;
+            self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        let _ = (wl_surface_id, stride, expected);
         if damage.is_empty() {
             Ok(PresentOutcome::PresentedFull)
         } else {
@@ -593,8 +1390,166 @@ mod tests {
     #[test]
     fn wayland_connect_display_never_fakes_ok_without_socket() {
         assert!(matches!(
-            WaylandWindowSurface::connect_display(),
+            WaylandWindowSurface::connect_display_with(None, None),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert!(matches!(
+            WaylandWindowSurface::connect_display_with(
+                Some("nonexistent-forma-wl.sock"),
+                Some("/tmp")
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn wayland_wire_codec_encodes_and_decodes_frames_with_padding() {
+        // wl_display.get_registry(new_id = 2)
+        let get_reg = encode_request(
+            WL_DISPLAY_ID,
+            WL_DISPLAY_OP_GET_REGISTRY,
+            &2u32.to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!(get_reg.len(), 12);
+        assert_eq!(
+            &get_reg,
+            &[
+                0x01, 0x00, 0x00, 0x00, // object_id = 1
+                0x01, 0x00, 0x0c, 0x00, // opcode = 1, size = 12
+                0x02, 0x00, 0x00, 0x00, // new_id = 2
+            ]
+        );
+
+        // wl_registry.bind string padding ("wl_shm" -> len 7 with NUL, padded to 8).
+        let mut bind_payload = Vec::new();
+        bind_payload.extend_from_slice(&7u32.to_le_bytes());
+        encode_wl_string("wl_shm", &mut bind_payload).unwrap();
+        bind_payload.extend_from_slice(&1u32.to_le_bytes());
+        bind_payload.extend_from_slice(&3u32.to_le_bytes());
+        assert_eq!(bind_payload.len(), 4 + 4 + 8 + 4 + 4);
+        assert_eq!(&bind_payload[4..8], &7u32.to_le_bytes());
+        assert_eq!(&bind_payload[8..16], b"wl_shm\0\0");
+
+        let bind_frame = encode_request(2, WL_REGISTRY_OP_BIND, &bind_payload).unwrap();
+        assert_eq!(bind_frame.len(), 32);
+
+        // Decode concatenated get_registry + xdg_wm_base.ping + incomplete trailing header.
+        let ping = encode_request(5, XDG_WM_BASE_EV_PING, &0x42u32.to_le_bytes()).unwrap();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&get_reg);
+        stream.extend_from_slice(&ping);
+        stream.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00]); // claims 16 B, only 8 B present
+        let (events, consumed) = decode_events(&stream).unwrap();
+        assert_eq!(consumed, get_reg.len() + ping.len());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].object_id, WL_DISPLAY_ID);
+        assert_eq!(events[0].opcode, WL_DISPLAY_OP_GET_REGISTRY);
+        assert_eq!(events[0].payload, 2u32.to_le_bytes());
+        assert_eq!(events[1].object_id, 5);
+        assert_eq!(events[1].opcode, XDG_WM_BASE_EV_PING);
+        assert_eq!(events[1].payload, 0x42u32.to_le_bytes());
+
+        // Reject malformed size < 8 and misaligned size % 4 != 0.
+        let too_small = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
+        assert!(matches!(
+            decode_events(&too_small),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let misaligned = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
+        assert!(matches!(
+            decode_events(&misaligned),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Unaligned request payload is rejected.
+        assert!(matches!(
+            encode_request(1, 0, &[1, 2, 3]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    #[test]
+    fn wayland_live_compositor_shm_roundtrip_when_display_available() {
+        if std::env::var("WAYLAND_DISPLAY")
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return;
+        }
+        let mut surface = WaylandWindowSurface::connect_display().unwrap();
+        assert!(surface.is_compositor_connected());
+        assert!(surface.protocol_state().is_ready());
+
+        let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
+        spec.scale_factor = 1.0;
+        let id = surface.open(&spec).unwrap();
+
+        let frame1 = PixelBuffer {
+            width: 320,
+            height: 240,
+            rgba: vec![0x44; 320 * 240 * 4],
+        };
+        assert_eq!(
+            surface
+                .present_frame(
+                    id,
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(frame1),
+                        damage: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedFull
+        );
+
+        let frame2 = PixelBuffer {
+            width: 320,
+            height: 240,
+            rgba: vec![0x88; 320 * 240 * 4],
+        };
+        let dmg = Rect {
+            x: 16.0,
+            y: 16.0,
+            width: 64.0,
+            height: 48.0,
+        };
+        assert_eq!(
+            surface
+                .present_frame(
+                    id,
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(frame2),
+                        damage: vec![dmg],
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedPartial { rects: 1 }
+        );
+        assert_eq!(surface.wire_frames_committed(), 2);
+
+        surface.resize_window(id, 400, 300, 1).unwrap();
+        let frame3 = PixelBuffer {
+            width: 400,
+            height: 300,
+            rgba: vec![0xCC; 400 * 300 * 4],
+        };
+        assert_eq!(
+            surface
+                .present_frame(
+                    id,
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(frame3),
+                        damage: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedFull
+        );
+        assert_eq!(surface.wire_frames_committed(), 3);
+
+        surface.set_title(id, "forma-live-wl-renamed").unwrap();
+        surface.close(id).unwrap();
+        assert!(!surface.is_open(id));
     }
 }

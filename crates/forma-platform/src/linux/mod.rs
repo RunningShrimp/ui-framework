@@ -1,8 +1,8 @@
 //! FormaUI Linux 桌面(GNOME/GTK4)窗口后端(ADR-008 / `SPEC-04-R2`)。
 //!
 //! 分层:
-//! - [`ffi`]:GTK4 与嵌入式 Linux fbdev/evdev 绑定的全部 `unsafe`(ADR-008 受控破例),
-//!   仅 `target_os = "linux"` 且启用 `gtk` / `gtk-ffi` / `fbdev` feature 时编译;
+//! - [`ffi`]:GTK4、嵌入式 Linux fbdev/evdev 与原生 Wayland socket/SHM 绑定的全部 `unsafe`(ADR-008 受控破例),
+//!   仅 `target_os = "linux"` 且启用 `gtk` / `gtk-ffi` / `fbdev` / `linux-wayland` feature 时编译;
 //! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`GdkMemoryTexture` + `GtkPicture` 呈现;
 //! - [`fbdev`]:零 `unsafe` 嵌入式 Linux `/dev/fb0` 像素转换与 `evdev` 输入解码(全平台可测);
 //! - [`keymap`]:GDK 键值 → `Option<NativeKey>` 纯映射(未知键返回 `None`)。
@@ -19,7 +19,12 @@ pub use wayland::{WaylandProtocolState, WaylandShmBuffer, WaylandWindowSurface};
 
 #[cfg(all(
     target_os = "linux",
-    any(feature = "gtk", feature = "gtk-ffi", feature = "fbdev")
+    any(
+        feature = "gtk",
+        feature = "gtk-ffi",
+        feature = "fbdev",
+        feature = "linux-wayland"
+    )
 ))]
 mod ffi;
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
