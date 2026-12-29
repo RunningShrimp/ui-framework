@@ -186,3 +186,21 @@
 | 最终文档后双平台 HEAD 门禁 | pending | **pending final HEAD gate** | 待 24C-Docs 提交后执行 |
 
 - **诚实顺延项**：`wgpu/dx12` 顺延至 Wave 25（离线 `Cargo.lock`/registry 缓存缺 `range-alloc`）；`forma-embedded-rpi` `'备'` 字形重生成干净顺延（`generated_font.rs` 不在 Wave 24B5 范围内）；`set_monotonic_clock_ns` 与 `web-sys/Performance` 已导出就绪，待 Wave 25 Web 宿主接线。
+
+## 6. Wave 25 跨平台实测增量矩阵（`4dfc5d1`）
+
+> **证据边界与独立审查**：提交链路 `5edc207`（Wave 25A，`8 files, +133/-11`）→ `c4819a3`（Wave 25B，`29 files, +5570/-929`）→ `4dfc5d1`（Wave 25C-Fix，`14 files, +571/-69`，关闭独立审查 `dc0f5110` 全部 `2 Critical + 6 Important + Nits`）；最终独立复审结论 **`APPROVE`**（`0 Critical, 0 Important`，根 `Cargo.lock` `uniffi == 0`）。虚拟机 / 模拟器 / `Windows 11` ARM64 Prism（转译 `x86_64`）验证**不替代**物理硅片与商业签名签收（`pending-physical-board` / `pending-commercial-agc` 不变）；下文已明确区分 debug 峰值 RSS 与 release 单窗口 RSS。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| Web `wasm32` `release-small`（`forma-shell-web-demo`） | `4dfc5d1` | **`< 1.5 MiB` 达成** | `rustc_wasm` `4,693,737 B`（`gz9 = 1,536,066 B`）；`raw_bindgen` `3,696,922 B`（**`gz9 = 1,313,706 B` / `1.25 MiB`**，低于 `1.5 MiB` `259,158 B` / `253.1 KiB`，较 Wave 24 `5,863,273 B` [`5.59 MiB`] **`-77.6%`**）；`opt_oz`（`wasm-opt -Oz`, binaryen 134）`3,280,033 B`（**`gz9 = 1,364,815 B` / `1.30 MiB`**，低于 `1.5 MiB` `208,049 B` / `203.2 KiB`） |
+| Chrome CDP `tests/e2e/e2e.mjs` + `forma-text` + `packages/forma-ts` | `4dfc5d1` | **`E2E PASS`** / **`33/0`** / **`6/0 PASS`** | `console.error=0 pageerror=0`, `full=5 partial=0 skipped=10`, `wb:theme dark -> high-contrast`, dynamic local font `true`, cross-origin/`data:` rejected `false`, `#case=selection-controls` canonicalized (`+42 ticks / 0 rebuilds / +42 skipped`)；`FuicWebHost` 5 个 `#[wasm_bindgen]` 导出就绪；`forma-text` `33/0`（default & `--no-default-features`）；`packages/forma-ts` `npm test` `6/0 PASS`（零 npm 依赖，`node --test`） |
+| `Ubuntu 26.04 ARM64` Wayland（`wayland-0` GNOME Shell） | `4dfc5d1` | **`114/0`** + workbench exit `0` | `forma-platform --features linux-wayland,fbdev --lib` **`114/0`**（含 `wayland_live_compositor_shm_roundtrip_when_display_available ... ok`）；live `forma-workbench --features linux-wayland` 输出 `1120x700` RGBA PNG（`76,099 B`），**debug 构建**峰值 RSS `182,156 kB`（`~177.9 MiB`，非 release 单窗口 RSS） |
+| macOS `forma-platform`（default & `--features gpu`） | `4dfc5d1` | **`36/0`** / **`36/0`** | VoiceOver `accessibilityParent` 经主线程 `Weak` 探针验证弱引用/零循环引用、`Role::Tab` 省略 `"0"`/`"1"`、通知与销毁清空子节点、Retina `image_size_points` 修复、`MacShellBridge::sync_window_chrome` + `drain_into` 与 `forma-workbench` 脏帧循环/`FORMA_GPU=1` 显式回退日志 |
+| Windows `x86_64-pc-windows-gnu` 交叉编译 | `4dfc5d1` | exit `0`（0 warnings） | `forma-render --features gpu`（`wgpu/dx12` + `range-alloc v0.1.5`）与 `forma-platform --features gpu` 均零警告通过；根 `Cargo.lock` `uniffi == 0` |
+| `Windows 11` `10.0.26300` **ARM64 Prism 转译 `x86_64`** | `4dfc5d1` | **`120/0`**（`0.93s`） | `win32::*` **`27/0`**（含 `win32_surface_new_authorizes_clipboard_and_denies_file_dialog`、6 `bridge`、9 `decode`、12 `surface`）；注：Prism 为 ARM64 转译 `x86_64`，不等同于独显 DX12 真机签收 |
+| `Ubuntu 26.04 ARM64` `forma-embedded-rpi` | `4dfc5d1` | **`9/0`** + `--frames 5 --dump-ppm` | `1024x768`（`strips=48`, `evdev=11`, `font_flash=20222B`, `'备'` 重烘焙 `200/200` `missing=0` `+136 B`, debug `sustained_fps=31.40`, `2,359,312 B` P6 PPM）；`DirectBackendSink` 省 `600 KiB` @ `320x240`、`6.0 MiB` @ `1024x768` |
+| `forma-design --no-default-features --lib` & `HarmonyosSurface` | `4dfc5d1` | **`107/0`** & **`15/0`** | `use alloc::format;` 修复 `no_std` 单测；`HarmonyosSurface` 旁路队列 256 FIFO 上限 + `is_finite()` 守卫（macOS `15/0`，OHOS 测试编译通过） |
+| 最终双平台门禁（`gate.sh` + Podman Linux） | pending | **pending next step** | 将于 Wave 25 文档提交后立即执行 |
+
+- **诚实顺延至 Wave 26**：移动与鸿蒙原生宿主工程（ArkTS `XComponent` + `hvigor`、`MateBook Pro` PC `2in1`、Android Kotlin/JNI `SurfaceView` + live `rquickjs`/UniFFI、iOS SwiftPM/`UIWindowScene`/`XCFramework`/Metal `SceneDirect`）、Win32 UIA 实时树、Wayland `SceneDirect`（受限于零 `unsafe` 规则与纯 Rust `wayland-backend` 缺少 `display_ptr`/`as_ptr`）及 `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`、`examples/forma-shell-web-demo` 可选内嵌字体资源（避免默认 404 控制台告警），以及物理 RPi/桌面/移动端硅片签收。

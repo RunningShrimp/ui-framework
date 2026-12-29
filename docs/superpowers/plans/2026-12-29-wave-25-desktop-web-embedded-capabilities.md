@@ -1,6 +1,6 @@
 # Wave 25 实施计划：桌面 / Web / 嵌入式能力补齐与 `<1.5 MiB` 收敛
 
-> **基线**: `ccdf7c8`（分支 `feat/wave25-desktop-web-embedded-capabilities`）
+> **基线**: `ccdf7c8`（分支 `feat/wave25-desktop-web-embedded-capabilities`，交付提交 `5edc207` / `c4819a3` / `4dfc5d1`，最终独立复审 **`APPROVE`**）
 > **前置波次**: [Wave 24 计划](2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md)
 > **硬约束**:
 > - 遵循 `AGENTS.md` 四步工作流与 L0–L4 DAG（`ADR-017`、`ADR-018`）
@@ -30,7 +30,7 @@ flowchart LR
 
 ---
 
-## Wave 25A：清单与特性解耦（当前阶段）
+## Wave 25A：清单与特性解耦（已完成：`5edc207`，`8 files, +133/-11`）
 
 ### 交付清单
 1. 从 `ccdf7c8` 创建分支 `feat/wave25-desktop-web-embedded-capabilities`。
@@ -53,7 +53,7 @@ flowchart LR
 
 ---
 
-## Wave 25B：严格互斥文件所有权矩阵（并行执行）
+## Wave 25B：严格互斥文件所有权矩阵（已完成：`c4819a3`，`29 files, +5570/-929`）
 
 | Worker | 独占文件所有权（严禁跨界） | 核心交付任务 | 验收指标 |
 | --- | --- | --- | --- |
@@ -65,9 +65,25 @@ flowchart LR
 
 ---
 
-## Wave 25C：独立审查、验证门禁与收尾
+## Wave 25C：独立审查、实测结果与收尾（`4dfc5d1`，`14 files, +571/-69`）
 
-### 门禁清单
+### 独立审查闭环
+- 首轮独立审查 `dc0f5110` 报出 `2 Critical + 6 Important + Nits`。
+- `4dfc5d1`（Wave 25C-Fix）逐项关闭全部问题并完成 Web `<1.5 MiB` 收敛。
+- 最终独立复审结论：**`APPROVE`**（`0 Critical, 0 Important`）；根 `Cargo.lock` 中 `uniffi == 0`。
+
+### `4dfc5d1` 实测汇总
+
+| 领域 | 实际交付与验证结论 | 关键数据 / 诚实边界 |
+| --- | --- | --- |
+| **Web (`wasm32`)** | 解耦 `cjk-segmentation`、`embedded-cjk-font`、`parley/complex-scripts`，且在 `forma-shell-web-demo` 关闭默认 `embedded-latin-font`（保留 opt-in feature）；补齐 `FuicWebHost`（`CpuBackend::render_rgba()`、`register_font_data`、`dispatch_pointer`/`dispatch_key` 及 5 个 `#[wasm_bindgen]` 导出）；`TextEngine::register_font_data` 驱逐 `ShapeCache` 并注册通用/Hani 回退 | `release-small`：`rustc_wasm` `4,693,737 B`（`gz9 = 1,536,066 B`）、`raw_bindgen` `3,696,922 B`（**`gz9 = 1,313,706 B` / `1.25 MiB`**，低于 `1.5 MiB` 约 `259,158 B` / `253.1 KiB`，较 Wave 24 `5,863,273 B` [`5.59 MiB`] 下降 **`77.6%`**）、`opt_oz`（`wasm-opt -Oz`, binaryen 134）`3,280,033 B`（**`gz9 = 1,364,815 B` / `1.30 MiB`**，低于 `1.5 MiB` 约 `208,049 B` / `203.2 KiB`）；Chrome CDP `tests/e2e/e2e.mjs` **`E2E PASS`**（`console.error=0 pageerror=0`, `full=5 partial=0 skipped=10`, `wb:theme dark -> high-contrast`, dynamic local font `true`, cross-origin/`data:` rejected `false`, `#case=selection-controls` canonicalized `+42 ticks / 0 rebuilds / +42 skipped`）；`forma-text` **`33/0`**（default 与 `--no-default-features`）；`packages/forma-ts` `npm test` **`6/0 PASS`**（零 npm 依赖，`node --test`） |
+| **Linux 桌面 Wayland（`Ubuntu 26.04 ARM64`, `wayland-0` GNOME Shell）** | 零 `unsafe` SSD 协商（`zxdg_decoration_manager_v1`）、HiDPI `wl_output` 缩放（在 `commit_shm_frame` 内以 `is_multiple_of` + 曼哈顿距离对齐）、`wl_surface.frame` VSync 节拍（100 ms 超时回退，无僵尸 `frame_pacers`）、`forma-workbench --features linux-wayland` 宿端启动入口与统一 `HostLoopState` | `forma-platform --features linux-wayland,fbdev --lib` **`114/0`**（含 `wayland_live_compositor_shm_roundtrip_when_display_available ... ok`）；live `forma-workbench --features linux-wayland` exit `0`，输出 `1120x700` RGBA PNG（`76,099 B`），**debug 构建**峰值 RSS `182,156 kB`（`~177.9 MiB`，非 release 单窗口 RSS）；延后项：零 `unsafe` 规则阻塞 Wayland GPU `SceneDirect`（`GpuWindowBackend::attach` 为 `unsafe fn` 且纯 Rust `wayland-backend` 不暴露 `display_ptr`/`as_ptr`），`WorkbenchApp` 尚缺 `RecordedSceneFrame` 与 `set_scale_factor` 访问器 |
+| **macOS** | VoiceOver 层级（`accessibilityParent` 经主线程 `Weak` 析构探针验证为弱引用/零循环引用，`accessibilityEnabled`/`Focused`/`Selected`/`Value`/`Identifier`，`Role::Tab` 省略 `"0"`/`"1"`，`NSAccessibilityLayoutChangedNotification` 与 `NSAccessibilityFocusedUIElementChangedNotification`，销毁时清空子节点）；Retina 实时缩小曼哈顿距离修复（`image_size_points`）；实现 `MacShellBridge::sync_window_chrome` 并接线 `drain_into`（`is_dark_mode()` / `read_accessibility_snapshot()`）；`forma-workbench` live 环境信号排空、脏帧循环与 `FORMA_GPU=1` 显式回退日志 | `macos` **`36/0`**、`--features gpu` **`36/0`** |
+| **Windows Win32（`Windows 11` `10.0.26300` ARM64 Prism 转译 `x86_64`）** | 启用 `wgpu/dx12`（新增 `range-alloc v0.1.5`，`MIT OR Apache-2.0`，根 `Cargo.lock` `uniffi == 0`）；`SetStretchBltMode(hdc, COLORONCOLOR)`；真实 OS 偏好（`RegGetValueW` 读取 `AppsUseLightTheme`、`SPI_GETHIGHCONTRAST`、`SPI_GETCLIENTAREAANIMATION`）；安全 `WM_SETTINGCHANGE`（`wparam == 0` 守卫 `lparam`）；原生菜单 `MenuHandle` RAII + `WM_COMMAND`；`Win32ShellBridge`（`OsShellBridge` 对齐）；`SceneDirect` GPU attach（`#[cfg(feature = "gpu")]`）；恢复默认 `clipboard_authorized = true` | 交叉编译 `x86_64-pc-windows-gnu`：`forma-render --features gpu` exit `0`（0 warnings）、`forma-platform --features gpu` exit `0`（0 warnings）；Prism（ARM64 转译 `x86_64`）实跑：`forma-platform` **`120/0`**（`0.93s`），`win32::*` **`27/0`**（含 `win32_surface_new_authorizes_clipboard_and_denies_file_dialog`、6 `bridge`、9 `decode`、12 `surface`） |
+| **Embedded Linux RPi & 平台尾项** | 重烘焙 `'备'`（`U+5907`，`200/200` 字形，`missing=0`，Flash `20,222 B`，`+136 B`）；接入 `forma_design::embedded_hmi_pack()`；`DirectBackendSink` 直连条带流式（省 `600 KiB` @ `320x240`、`6.0 MiB` @ `1024x768`）；记录 DRM 双缓冲全视口契约；`forma-design` 修复 `use alloc::format;`；`HarmonyosSurface` 旁路队列 256 FIFO 上限与 `x`/`y`/`delta_x`/`delta_y` `is_finite()` 守卫 | `Ubuntu 26.04 ARM64` 实测：`forma-embedded-rpi` **`9/0`**，`--frames 5 --dump-ppm` `1024x768`（`strips=48`, `evdev=11`, `font_flash=20222B`, debug `sustained_fps=31.40`, `2,359,312 B` P6 PPM）；`forma-design --no-default-features --lib` **`107/0`**；`HarmonyosSurface` macOS **`15/0`**，OHOS 测试编译通过 |
+
+### 门禁清单与当前状态
+- **Final dual gate (`gate.sh` + Podman Linux)**：**pending next step** — 将在本文档提交后立即执行，此处不提前宣称未运行命令已通过。
 1. **格式与静态检查**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`
 2. **工作区与契约测试**：`cargo test --workspace`（含 `tests/parity/tests/v1_contract_freeze.rs`）、`cargo test -p forma-design --no-default-features --lib`
 3. **架构与预算门禁**：`cargo run -q -p forma-cli -- arch-lint`、`cargo run -q -p forma-cli -- codegen-ir --check`、`test $(wc -m < AGENTS.md) -le 3000`、`grep -c 'name = "uniffi"' Cargo.lock` == `0`
@@ -84,6 +100,8 @@ flowchart LR
    - `cargo check --offline -j 1 -p forma-workbench --features linux-wayland`
    - `cargo check --offline -j 1 --workspace`（及 `25C` 全量 `fmt`/`clippy`/`test`）
 
-### 诚实边界
-- 桌面/Web/Podman 测试不替代物理树莓派、Windows 11 独显 DX12 真机或商业 AGC 签名（`pending-physical-board` / `pending-commercial-agc`）。
+### Wave 26 遗留项与诚实边界
+- 移动与鸿蒙原生宿主工程：ArkTS `XComponent` + `hvigor`、`MateBook Pro` PC `2in1`、Android Kotlin/JNI `SurfaceView` + live `rquickjs`/UniFFI、iOS SwiftPM/`UIWindowScene`/`XCFramework`/Metal `SceneDirect`。
+- 桌面与 Web 尾项：Win32 UIA 实时树、Wayland `SceneDirect` + `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`、`examples/forma-shell-web-demo` 可选内嵌字体资源以避免默认 404 控制台告警。
+- 虚拟机 / 模拟器 / Prism 转译验证不替代物理树莓派、Windows 11 独显 DX12、桌面或移动端真机硅片签收（`pending-physical-board` / `pending-commercial-agc` 不变）。
 - 独立子工作区（`bindings/forma-ohos-napi`、`examples/forma-embedded-mcu`、`examples/forma-embedded-rpi`）构建后必须删除临时 `Cargo.lock`。
