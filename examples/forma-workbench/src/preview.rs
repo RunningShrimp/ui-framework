@@ -1943,6 +1943,7 @@ fn apca_overlay_color(abs_lc: f32) -> [u8; 4] {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn rect_i32(r: Rect) -> [i32; 4] {
     [
         r.x.round() as i32,

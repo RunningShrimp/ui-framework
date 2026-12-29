@@ -6,20 +6,30 @@ use forma_rust_dsl::{
     LogViewer, RichSpan, Text, View,
 };
 use forma_syntax::SyntaxTheme;
-use serde_json::Value;
 
 use crate::domain::{ProtocolLogLevel, filter_tool_calls};
 use crate::ui::{InspectAppState, ToolCallCard, ToolStatus};
 
+#[cfg(feature = "mcp")]
+pub use forma_ax::genui::{
+    A2uiSandboxReport, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH, MAX_GENUI_NODES,
+    TRUST_CATALOG, validate_a2ui_jsonl,
+};
+
 /// Maximum nodes permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 pub const MAX_GENUI_NODES: usize = 150;
 /// Maximum nesting depth permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 pub const MAX_GENUI_DEPTH: usize = 16;
 /// Maximum total payload size in bytes permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 pub const MAX_GENUI_BYTES: usize = 64 * 1024;
 /// Diagnostic code emitted when an A2UI destructive action requires HITL gating (`EI-07`).
+#[cfg(not(feature = "mcp"))]
 pub const DIAG_EI07_HITL_GATED: &str = "DIAG_EI07_HITL_GATED";
 /// Component allowlist for zero-iframe A2UI 1.0 sandbox preview.
+#[cfg(not(feature = "mcp"))]
 pub const TRUST_CATALOG: &[&str] = &[
     "Column",
     "Row",
@@ -31,6 +41,7 @@ pub const TRUST_CATALOG: &[&str] = &[
 ];
 
 /// Validation summary emitted by the A2UI 1.0 JSONL sandbox (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A2uiSandboxReport {
     /// Accepted component count (`<= MAX_GENUI_NODES`), counting nested nodes.
@@ -41,290 +52,14 @@ pub struct A2uiSandboxReport {
     pub preview_labels: Vec<String>,
 }
 
-/// Validate A2UI 1.0 JSONL lines recursively against [`TRUST_CATALOG`], payload/node/depth
-/// bounds, XSS/scheme/event-handler guards, and fail-closed `EI-07` HITL gating.
+/// Fail-closed stub when built without the `mcp` feature (which supplies `forma_ax::genui`).
+#[cfg(not(feature = "mcp"))]
 #[must_use]
-pub fn validate_a2ui_jsonl(source: &str) -> A2uiSandboxReport {
-    let mut accepted_nodes = 0usize;
-    let mut diagnostics = Vec::new();
-    let mut preview_labels = Vec::new();
-
-    if source.len() > MAX_GENUI_BYTES {
-        diagnostics.push(format!(
-            "payload size {} exceeded MAX_GENUI_BYTES={MAX_GENUI_BYTES}",
-            source.len()
-        ));
-        return A2uiSandboxReport {
-            accepted_nodes,
-            diagnostics,
-            preview_labels,
-        };
-    }
-
-    for (idx, raw) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if accepted_nodes >= MAX_GENUI_NODES {
-            diagnostics.push(format!(
-                "line {line_no}: exceeded MAX_GENUI_NODES={MAX_GENUI_NODES}"
-            ));
-            break;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            diagnostics.push(format!("line {line_no}: malformed JSONL isolated"));
-            continue;
-        };
-        let depth = measure_depth_capped(&value, MAX_GENUI_DEPTH);
-        if depth > MAX_GENUI_DEPTH {
-            diagnostics.push(format!(
-                "line {line_no}: depth {depth} > MAX_GENUI_DEPTH={MAX_GENUI_DEPTH}"
-            ));
-            continue;
-        }
-
-        let mut line_nodes = 0usize;
-        let mut line_labels = Vec::new();
-        let mut line_diags = Vec::new();
-        let budget = MAX_GENUI_NODES.saturating_sub(accepted_nodes);
-        if validate_component(
-            &value,
-            line_no,
-            budget,
-            &mut line_nodes,
-            &mut line_labels,
-            &mut line_diags,
-        ) {
-            accepted_nodes += line_nodes;
-            preview_labels.extend(line_labels);
-        } else {
-            diagnostics.extend(line_diags);
-        }
-    }
-
+pub fn validate_a2ui_jsonl(_source: &str) -> A2uiSandboxReport {
     A2uiSandboxReport {
-        accepted_nodes,
-        diagnostics,
-        preview_labels,
-    }
-}
-
-fn validate_component(
-    val: &Value,
-    line_no: usize,
-    budget: usize,
-    node_count: &mut usize,
-    labels: &mut Vec<String>,
-    diags: &mut Vec<String>,
-) -> bool {
-    let Some(map) = val.as_object() else {
-        diags.push(format!("line {line_no}: component must be a JSON object"));
-        return false;
-    };
-    let comp = map.get("type").and_then(Value::as_str).unwrap_or("Unknown");
-    if !TRUST_CATALOG.contains(&comp) {
-        diags.push(format!(
-            "line {line_no}: component `{comp}` blocked by TrustCatalog"
-        ));
-        return false;
-    }
-    if *node_count >= budget {
-        diags.push(format!(
-            "line {line_no}: exceeded MAX_GENUI_NODES={MAX_GENUI_NODES}"
-        ));
-        return false;
-    }
-    match map.get("destructive") {
-        Some(Value::Bool(true)) => {
-            diags.push(format!(
-                "line {line_no}: {DIAG_EI07_HITL_GATED} destructive `{comp}` blocked pending HITL"
-            ));
-            return false;
-        }
-        Some(Value::Bool(false)) | None => {}
-        Some(_) => {
-            diags.push(format!(
-                "line {line_no}: {DIAG_EI07_HITL_GATED} non-boolean `destructive` blocked on `{comp}`"
-            ));
-            return false;
-        }
-    }
-
-    *node_count += 1;
-    let label = map
-        .get("title")
-        .or_else(|| map.get("text"))
-        .or_else(|| map.get("label"))
-        .and_then(Value::as_str)
-        .unwrap_or(comp);
-    labels.push(format!("{comp}: {label}"));
-
-    for (key, prop_val) in map {
-        if is_forbidden_event_key(key) {
-            diags.push(format!(
-                "line {line_no}: forbidden event handler key `{key}` blocked"
-            ));
-            return false;
-        }
-        if let Some(pat) = find_unsafe_pattern(key) {
-            diags.push(format!(
-                "line {line_no}: unsafe pattern `{pat}` in key `{key}` blocked"
-            ));
-            return false;
-        }
-        if key == "children" {
-            let Some(children) = prop_val.as_array() else {
-                diags.push(format!(
-                    "line {line_no}: `children` must be an array of components"
-                ));
-                return false;
-            };
-            for child in children {
-                if !validate_component(child, line_no, budget, node_count, labels, diags) {
-                    return false;
-                }
-            }
-            continue;
-        }
-        if !validate_property_value(prop_val, line_no, budget, node_count, labels, diags) {
-            return false;
-        }
-    }
-    true
-}
-
-fn validate_property_value(
-    val: &Value,
-    line_no: usize,
-    budget: usize,
-    node_count: &mut usize,
-    labels: &mut Vec<String>,
-    diags: &mut Vec<String>,
-) -> bool {
-    match val {
-        Value::String(s) => {
-            if let Some(pat) = find_unsafe_pattern(s) {
-                diags.push(format!(
-                    "line {line_no}: unsafe pattern `{pat}` in value blocked"
-                ));
-                return false;
-            }
-            true
-        }
-        Value::Array(items) => items
-            .iter()
-            .all(|item| validate_property_value(item, line_no, budget, node_count, labels, diags)),
-        Value::Object(map) => {
-            if map.contains_key("type") {
-                return validate_component(val, line_no, budget, node_count, labels, diags);
-            }
-            for (k, v) in map {
-                if is_forbidden_event_key(k) {
-                    diags.push(format!(
-                        "line {line_no}: forbidden event handler key `{k}` blocked"
-                    ));
-                    return false;
-                }
-                if let Some(pat) = find_unsafe_pattern(k) {
-                    diags.push(format!(
-                        "line {line_no}: unsafe pattern `{pat}` in key `{k}` blocked"
-                    ));
-                    return false;
-                }
-                if k == "destructive" {
-                    match v {
-                        Value::Bool(false) => {}
-                        _ => {
-                            diags.push(format!(
-                                "line {line_no}: {DIAG_EI07_HITL_GATED} nested `destructive` flag blocked"
-                            ));
-                            return false;
-                        }
-                    }
-                }
-                if !validate_property_value(v, line_no, budget, node_count, labels, diags) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => true,
-    }
-}
-
-fn is_forbidden_event_key(key: &str) -> bool {
-    let trimmed = key.trim().to_ascii_lowercase();
-    trimmed.len() > 2 && trimmed.starts_with("on")
-}
-
-fn find_unsafe_pattern(raw: &str) -> Option<&'static str> {
-    let compact: String = raw
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    for needle in ["<script", "<iframe", "javascript:", "data:"] {
-        if compact.contains(needle) {
-            return Some(needle);
-        }
-    }
-    if contains_inline_event_handler(raw) {
-        return Some("on*=");
-    }
-    None
-}
-
-/// Detect inline HTML-style `on<alpha>\s*=` assignments while preserving word boundaries.
-fn contains_inline_event_handler(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    while i + 3 < bytes.len() {
-        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if boundary
-            && bytes[i] == b'o'
-            && bytes[i + 1] == b'n'
-            && bytes[i + 2].is_ascii_alphabetic()
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j].is_ascii_control())
-            {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'=') {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn measure_depth_capped(val: &Value, cap: usize) -> usize {
-    if cap == 0 {
-        return 1;
-    }
-    match val {
-        Value::Array(items) => {
-            1 + items
-                .iter()
-                .map(|v| measure_depth_capped(v, cap - 1))
-                .max()
-                .unwrap_or(0)
-        }
-        Value::Object(map) => {
-            1 + map
-                .values()
-                .map(|v| measure_depth_capped(v, cap - 1))
-                .max()
-                .unwrap_or(0)
-        }
-        _ => 1,
+        accepted_nodes: 0,
+        diagnostics: vec![String::from("A2UI sandbox validation requires mcp feature")],
+        preview_labels: Vec::new(),
     }
 }
 
@@ -477,7 +212,7 @@ pub fn build_a2ui_pane(state: &InspectAppState) -> View {
     card.into()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mcp"))]
 mod tests {
     use super::*;
 

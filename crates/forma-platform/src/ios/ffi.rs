@@ -242,3 +242,120 @@ unsafe extern "C" {
     /// 解锁基地址。
     pub fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVPixelBuffer, unlock_flags: u32) -> c_int;
 }
+
+#[cfg(all(test, target_os = "ios"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::common::blit::convert_rgba_to_bgra_opaque;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferGetWidth(buffer: *mut CVPixelBuffer) -> usize;
+    }
+
+    #[test]
+    fn owned_pixel_buffer_create_dimensions_stride_and_drop() {
+        let buffer = OwnedPixelBuffer::create(4, 3).unwrap();
+        assert!(buffer.as_handle().is_some());
+        // SAFETY: `buffer.0` is a live `CVPixelBuffer` returned by `OwnedPixelBuffer::create`.
+        let (width, height, stride, locked) = unsafe {
+            let lock_status = CVPixelBufferLockBaseAddress(buffer.0, K_CVPIXELBUFFER_LOCK_NONE);
+            let width = CVPixelBufferGetWidth(buffer.0);
+            let height = CVPixelBufferGetHeight(buffer.0);
+            let stride = CVPixelBufferGetBytesPerRow(buffer.0);
+            let base = CVPixelBufferGetBaseAddress(buffer.0);
+            if lock_status == K_CVRETURN_SUCCESS {
+                let _ = CVPixelBufferUnlockBaseAddress(buffer.0, K_CVPIXELBUFFER_LOCK_NONE);
+            }
+            (
+                width,
+                height,
+                stride,
+                lock_status == K_CVRETURN_SUCCESS && !base.is_null(),
+            )
+        };
+        assert!(locked);
+        assert_eq!(width, 4);
+        assert_eq!(height, 3);
+        assert!(stride >= 4 * 4);
+        drop(buffer);
+    }
+
+    #[test]
+    fn owned_pixel_buffer_rejects_zero_and_overflow_dimensions() {
+        for (w, h) in [(0, 0), (0, 4), (4, 0), (u32::MAX, u32::MAX)] {
+            assert!(
+                matches!(
+                    OwnedPixelBuffer::create(w, h),
+                    Err(FormaError::InvalidOperation { .. })
+                ),
+                "expected InvalidOperation for {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_handle_from_raw_rejects_null_and_wraps_non_null() {
+        // SAFETY: Passing null explicitly verifies the null-pointer rejection path.
+        assert_eq!(unsafe { layer_handle_from_raw(ptr::null_mut()) }, None);
+        let mut sentinel: u8 = 0;
+        let raw = (&raw mut sentinel).cast::<c_void>();
+        // SAFETY: `raw` is non-null and never dereferenced by `layer_handle_from_raw`.
+        let handle = unsafe { layer_handle_from_raw(raw) }.unwrap();
+        assert_eq!(handle.addr(), raw as usize);
+    }
+
+    #[test]
+    fn blit_bgra_writes_swizzled_rows_respecting_stride() {
+        let mut buffer = OwnedPixelBuffer::create(2, 2).unwrap();
+        let rgba = [
+            255, 0, 128, 12, 10, 20, 30, 0, // row 0
+            1, 2, 3, 255, 40, 50, 60, 100, // row 1
+        ];
+        let mut bgra = Vec::new();
+        convert_rgba_to_bgra_opaque(&rgba, &mut bgra);
+        buffer.blit_bgra(&bgra, 2, 2).unwrap();
+
+        // SAFETY: `buffer.0` is valid and locked for read-only inspection, then unlocked.
+        let (row0, row1) = unsafe {
+            let status = CVPixelBufferLockBaseAddress(buffer.0, K_CVPIXELBUFFER_LOCK_NONE);
+            assert_eq!(status, K_CVRETURN_SUCCESS);
+            let base = CVPixelBufferGetBaseAddress(buffer.0).cast::<u8>();
+            assert!(!base.is_null());
+            let stride = CVPixelBufferGetBytesPerRow(buffer.0);
+            assert!(stride >= 8);
+            let r0 = std::slice::from_raw_parts(base, 8).to_vec();
+            let r1 = std::slice::from_raw_parts(base.add(stride), 8).to_vec();
+            let unlock = CVPixelBufferUnlockBaseAddress(buffer.0, K_CVPIXELBUFFER_LOCK_NONE);
+            assert_eq!(unlock, K_CVRETURN_SUCCESS);
+            (r0, r1)
+        };
+        assert_eq!(row0, vec![128, 0, 255, 0xFF, 30, 20, 10, 0xFF]);
+        assert_eq!(row1, vec![3, 2, 1, 0xFF, 60, 50, 40, 0xFF]);
+    }
+
+    #[test]
+    fn blit_bgra_rejects_empty_short_and_oversized_buffers() {
+        let mut buffer = OwnedPixelBuffer::create(4, 3).unwrap();
+        assert!(matches!(
+            buffer.blit_bgra(&[], 4, 3),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            buffer.blit_bgra(&[0u8; 4], 4, 3),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            buffer.blit_bgra(&vec![0u8; 4 * 4 * 4], 4, 4),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            buffer.blit_bgra(&vec![0u8; 1024 * 4], 1024, 1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Buffer remains unlocked and usable after failed blits.
+        buffer.blit_bgra(&vec![0x7Fu8; 4 * 3 * 4], 4, 3).unwrap();
+    }
+}

@@ -382,3 +382,212 @@ impl PresentTarget for Win32Surface {
         Ok(PresentOutcome::PresentedFull)
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use forma_kernel::{PixelBuffer, RecordedSceneFrame};
+
+    use super::*;
+
+    fn test_frame(width: u32, height: u32) -> PresentFrame {
+        PresentFrame::CpuPixels {
+            pixels: Arc::new(PixelBuffer {
+                width,
+                height,
+                rgba: vec![0x11; (width * height * 4) as usize],
+            }),
+            damage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn win32_surface_capabilities_advertise_supported_flags_only() {
+        let surface = Win32Surface::default();
+        let caps = surface.capabilities();
+        assert!(caps.contains(PlatformCapabilities::PRESENT_PIXELS));
+        assert!(caps.contains(PlatformCapabilities::MULTI_WINDOW));
+        assert!(caps.contains(PlatformCapabilities::IME));
+        assert!(caps.contains(PlatformCapabilities::CLIPBOARD));
+        assert!(!caps.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(!caps.contains(PlatformCapabilities::GPU_SURFACE));
+    }
+
+    #[test]
+    fn win32_surface_unknown_window_close_and_query_guards() {
+        let mut surface = Win32Surface::default();
+        let unknown = WindowId(999);
+        assert_eq!(Surface::size(&surface, unknown), None);
+        assert_eq!(surface.scale_factor(unknown), None);
+        assert_eq!(surface.handle(unknown), None);
+        assert!(!surface.is_open(unknown));
+        assert!(matches!(
+            surface.close(unknown),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.set_title(unknown, "x"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.request_redraw(unknown),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.write_clipboard(unknown, "hello"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(surface.read_clipboard(unknown), None);
+    }
+
+    #[test]
+    fn win32_surface_present_frame_rejects_scene_direct_and_unknown_or_zero_size() {
+        let mut surface = Win32Surface::default();
+        assert!(matches!(
+            surface.present_frame(
+                WindowId(42),
+                PresentFrame::SceneDirect {
+                    scene: Arc::new(RecordedSceneFrame {
+                        frame_index: 0,
+                        items: Vec::new(),
+                    }),
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 100.0,
+                        height: 100.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.present_frame(WindowId(42), test_frame(4, 4)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.present_frame(WindowId(42), test_frame(0, 0)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn win32_surface_translate_ignores_unknown_window_and_tracks_resize_and_input() {
+        let mut surface = Win32Surface::default();
+        surface.translate(ffi::RawEvent {
+            id: 777,
+            kind: ffi::RawKind::Resize {
+                width: 640,
+                height: 480,
+                dpi: 192,
+            },
+        });
+        assert!(surface.core.drain_events().is_empty());
+
+        let spec = WindowSpec::new("win32", 320, 240);
+        let id = surface.core.insert_window(0x1234, &spec, false);
+        let _ = surface.core.drain_events();
+
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::Resize {
+                width: 800,
+                height: 600,
+                dpi: 144,
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::KeyDown {
+                key: 0x0D,
+                modifiers: KeyModifiers(KeyModifiers::SHIFT),
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::Down {
+                x: 12.5,
+                y: 24.5,
+                button: PointerButton::Primary,
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::Char { ch: '\n' },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::Char { ch: 'A' },
+        });
+
+        assert_eq!(
+            Surface::size(&surface, id),
+            Some(Size {
+                width: 800.0,
+                height: 600.0,
+            })
+        );
+        assert_eq!(surface.scale_factor(id), Some(1.5));
+        assert_eq!(surface.last_modifiers(), KeyModifiers(KeyModifiers::SHIFT));
+        assert_eq!(surface.last_pointer_button(), Some(PointerButton::Primary));
+        assert_eq!(
+            surface.take_pointer_button_events(),
+            vec![(id, PointerButton::Primary, 12.5, 24.5, true)]
+        );
+        assert_eq!(
+            surface.take_key_modifier_events(),
+            vec![(
+                id,
+                Some(NativeKey::Enter),
+                KeyModifiers(KeyModifiers::SHIFT),
+                true
+            )]
+        );
+        assert_eq!(
+            surface.core.drain_events(),
+            vec![
+                ShellEvent::Resized {
+                    id,
+                    width: 800,
+                    height: 600,
+                    scale_factor: 1.5,
+                },
+                ShellEvent::TextInput {
+                    id,
+                    text: "A".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn win32_surface_map_key_and_file_dialog_deny_by_default() {
+        assert_eq!(map_key(0x08), Some(NativeKey::Backspace));
+        assert_eq!(map_key(0x09), Some(NativeKey::Tab));
+        assert_eq!(map_key(0x0D), Some(NativeKey::Enter));
+        assert_eq!(map_key(0x1B), Some(NativeKey::Escape));
+        assert_eq!(map_key(0x20), Some(NativeKey::Space));
+        assert_eq!(map_key(0x23), Some(NativeKey::End));
+        assert_eq!(map_key(0x24), Some(NativeKey::Home));
+        assert_eq!(map_key(0x25), Some(NativeKey::ArrowLeft));
+        assert_eq!(map_key(0x26), Some(NativeKey::ArrowUp));
+        assert_eq!(map_key(0x27), Some(NativeKey::ArrowRight));
+        assert_eq!(map_key(0x28), Some(NativeKey::ArrowDown));
+        assert_eq!(map_key(0x2E), Some(NativeKey::Delete));
+        assert_eq!(map_key(0xFF), None);
+
+        let surface = Win32Surface::default();
+        let req = FileDialogRequest {
+            title: "Open".to_owned(),
+            allow_multiple: false,
+            extensions: Vec::new(),
+        };
+        assert!(matches!(
+            surface.open_file_dialog(WindowId(1), &req),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+}

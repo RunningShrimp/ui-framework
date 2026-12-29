@@ -1,11 +1,11 @@
-//! 轻量 Linux Wayland 桌面后端与原生 Unix socket / `wl_shm` 传输（`SPEC-V3-02-R5`）。
+//! 轻量 Linux Wayland 桌面后端（基于 `wayland-client 0.31` + `wayland-protocols 0.32`）。
 //!
 //! 职责边界：
-//! - 全部核心协议状态、Wayland 小端线协议编解码、`wl_shm` 缓冲生命周期、脏区追踪、
-//!   `zwp_text_input_v3` IME 桥接、有界剪贴板与 AT-SPI2 反向动作分派均为 100% 纯安全 Rust，
-//!   可在所有宿主平台直接编译与单测；
-//! - 原生 Unix domain socket (`SCM_RIGHTS`) 与 `memfd_create` 封装严格隔离在
-//!   `crate::linux::ffi::wayland_ffi`（`ADR-008/018`）；
+//! - 零 `unsafe`：全部 Wayland 协议通信经由 `wayland-client` 与 `wayland-protocols` (`xdg_shell`)，
+//!   `wl_shm` 双缓冲通过 `XDG_RUNTIME_DIR` 下创建后立即 `unlink` 的匿名临时文件 + `std::io::{Seek, Write}` 实现；
+//! - 协议状态机（`WaylandConfigureState` / `WaylandSeatState` / `DoubleBufferTracker` /
+//!   `resolve_wayland_socket_path` / `validate_xdg_runtime_dir`）、`wl_shm` 缓冲生命周期、
+//!   `zwp_text_input_v3` IME 桥接、有界剪贴板与 AT-SPI2 反向动作分派在所有宿主平台均可编译与单测；
 //! - 未配置 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或未启用
 //!   `target_os = "linux" + linux-wayland` 时，[`WaylandWindowSurface::connect_display`]
 //!   显式返回 [`FormaError::CapabilityDenied`]，绝不伪造成功。
@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use forma_kernel::{
     FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
 };
+use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
     PresentTarget, ShellEvent, Size, Surface, WindowId, WindowSpec,
@@ -25,248 +26,79 @@ use crate::VsyncScheduler;
 use crate::common::blit::checked_packed_rgba_frame;
 use crate::common::surface_core::SurfaceCore;
 
-// Standard Wayland core and stable xdg-shell object IDs / opcodes.
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-const WL_DISPLAY_ID: u32 = 1;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_DISPLAY_OP_SYNC: u16 = 0;
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-const WL_DISPLAY_OP_GET_REGISTRY: u16 = 1;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_DISPLAY_EV_ERROR: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_DISPLAY_EV_DELETE_ID: u16 = 1;
+// Linux evdev keycodes and mouse button codes received over wl_seat.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+mod seat_consts {
+    pub(super) const BTN_LEFT: u32 = 0x110;
+    pub(super) const BTN_RIGHT: u32 = 0x111;
+    pub(super) const BTN_MIDDLE: u32 = 0x112;
+    pub(super) const BTN_SIDE: u32 = 0x113;
+    pub(super) const BTN_EXTRA: u32 = 0x114;
 
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-const WL_REGISTRY_OP_BIND: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_REGISTRY_EV_GLOBAL: u16 = 0;
+    pub(super) const EVDEV_KEY_ESC: u32 = 1;
+    pub(super) const EVDEV_KEY_BACKSPACE: u32 = 14;
+    pub(super) const EVDEV_KEY_TAB: u32 = 15;
+    pub(super) const EVDEV_KEY_ENTER: u32 = 28;
+    pub(super) const EVDEV_KEY_LEFTCTRL: u32 = 29;
+    pub(super) const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+    pub(super) const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
+    pub(super) const EVDEV_KEY_LEFTALT: u32 = 56;
+    pub(super) const EVDEV_KEY_SPACE: u32 = 57;
+    pub(super) const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+    pub(super) const EVDEV_KEY_RIGHTALT: u32 = 100;
+    pub(super) const EVDEV_KEY_HOME: u32 = 102;
+    pub(super) const EVDEV_KEY_UP: u32 = 103;
+    pub(super) const EVDEV_KEY_LEFT: u32 = 105;
+    pub(super) const EVDEV_KEY_RIGHT: u32 = 106;
+    pub(super) const EVDEV_KEY_END: u32 = 107;
+    pub(super) const EVDEV_KEY_DOWN: u32 = 108;
+    pub(super) const EVDEV_KEY_DELETE: u32 = 111;
+    pub(super) const EVDEV_KEY_LEFTMETA: u32 = 125;
+    pub(super) const EVDEV_KEY_RIGHTMETA: u32 = 126;
 
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_CALLBACK_EV_DONE: u16 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_COMPOSITOR_OP_CREATE_SURFACE: u16 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SHM_OP_CREATE_POOL: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SHM_FORMAT_ARGB8888: u32 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SHM_POOL_OP_CREATE_BUFFER: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SHM_POOL_OP_DESTROY: u16 = 1;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_BUFFER_OP_DESTROY: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_BUFFER_EV_RELEASE: u16 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SURFACE_OP_DESTROY: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SURFACE_OP_ATTACH: u16 = 1;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SURFACE_OP_DAMAGE: u16 = 2;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SURFACE_OP_COMMIT: u16 = 6;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const WL_SURFACE_OP_DAMAGE_BUFFER: u16 = 9;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_WM_BASE_OP_GET_XDG_SURFACE: u16 = 2;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_WM_BASE_OP_PONG: u16 = 3;
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-const XDG_WM_BASE_EV_PING: u16 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_SURFACE_OP_DESTROY: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_SURFACE_OP_GET_TOPLEVEL: u16 = 1;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_SURFACE_OP_ACK_CONFIGURE: u16 = 4;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_SURFACE_EV_CONFIGURE: u16 = 0;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_TOPLEVEL_OP_DESTROY: u16 = 0;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const XDG_TOPLEVEL_OP_SET_TITLE: u16 = 2;
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const MAX_ROUNDTRIP_READS: usize = 256;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const MAX_CLIENT_OBJECT_ID: u32 = 0xFEFF_FFFF;
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-const MAX_PENDING_BUFFERS: usize = 64;
-
-/// 已解码的单条 Wayland 小端线协议事件帧。
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WaylandWireEvent {
-    pub(crate) object_id: u32,
-    pub(crate) opcode: u16,
-    pub(crate) payload: Vec<u8>,
+    // Standard XKB modifier indices emitted in wl_keyboard.modifiers on desktop layouts.
+    pub(super) const XKB_MOD_SHIFT: u32 = 1 << 0;
+    pub(super) const XKB_MOD_CTRL: u32 = 1 << 2;
+    pub(super) const XKB_MOD_ALT: u32 = 1 << 3;
+    pub(super) const XKB_MOD_SUPER: u32 = 1 << 6;
 }
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(unused_imports)
+)]
+use seat_consts::*;
 
-/// 编码一条 Wayland 请求帧（校验 `8 + payload.len()` 为 4 字节对齐且未超出 `u16`）。
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-pub(crate) fn encode_request(
-    object_id: u32,
-    opcode: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>, FormaError> {
-    let total = payload
-        .len()
-        .checked_add(8)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland request size overflow".to_owned(),
-        })?;
-    if !total.is_multiple_of(4) {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("Wayland request size {total} is not 4-byte aligned"),
-        });
-    }
-    let total_u16 = u16::try_from(total).map_err(|_| FormaError::InvalidOperation {
-        reason: format!("Wayland request size {total} exceeds u16::MAX"),
-    })?;
-    let size_opcode = (u32::from(total_u16) << 16) | u32::from(opcode);
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&object_id.to_le_bytes());
-    out.extend_from_slice(&size_opcode.to_le_bytes());
-    out.extend_from_slice(payload);
-    Ok(out)
-}
+const DEFAULT_REPEAT_RATE: i32 = 25;
+const DEFAULT_REPEAT_DELAY_MS: i32 = 600;
 
-/// 编码 Wayland 字符串（`u32` 含结尾 NUL 长度 + UTF-8 字节 + NUL + 4 字节零填充）。
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-pub(crate) fn encode_wl_string(s: &str, out: &mut Vec<u8>) -> Result<(), FormaError> {
-    if s.as_bytes().contains(&0) {
-        return Err(FormaError::InvalidOperation {
-            reason: "Wayland string contains embedded NUL byte".to_owned(),
-        });
+/// 校验并返回可用的 `XDG_RUNTIME_DIR` 绝对路径（拒绝空串、相对路径与 `..` 遍历）。
+///
+/// # Errors
+/// 缺失、为空、非绝对路径或含 `..` 分量时返回 [`FormaError::CapabilityDenied`]。
+pub(crate) fn validate_xdg_runtime_dir(runtime_dir: Option<&str>) -> Result<PathBuf, FormaError> {
+    let Some(raw) = runtime_dir.filter(|s| !s.trim().is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "XDG_RUNTIME_DIR is unset; cannot allocate Wayland SHM pool",
+        ));
+    };
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must be an absolute path"),
+        ));
     }
-    let len_with_nul = s
-        .len()
-        .checked_add(1)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland string length overflow".to_owned(),
-        })?;
-    let len_u32 = u32::try_from(len_with_nul).map_err(|_| FormaError::InvalidOperation {
-        reason: "Wayland string length exceeds u32::MAX".to_owned(),
-    })?;
-    let padded = len_with_nul.checked_add(3).map(|v| v & !3).ok_or_else(|| {
-        FormaError::InvalidOperation {
-            reason: "Wayland string padded length overflow".to_owned(),
-        }
-    })?;
-    let pad_bytes = padded - len_with_nul;
-    out.extend_from_slice(&len_u32.to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-    out.push(0);
-    if pad_bytes > 0 {
-        out.extend(core::iter::repeat_n(0u8, pad_bytes));
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must not contain '..' traversal"),
+        ));
     }
-    Ok(())
-}
-
-/// 从字节流解码全部完整的 Wayland 事件帧，返回 `(events, consumed_bytes)`。
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-pub(crate) fn decode_events(buf: &[u8]) -> Result<(Vec<WaylandWireEvent>, usize), FormaError> {
-    let mut events = Vec::new();
-    let mut offset = 0usize;
-    while offset.saturating_add(8) <= buf.len() {
-        let header = &buf[offset..offset + 8];
-        let object_id = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-        let size_opcode = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let opcode = (size_opcode & 0xFFFF) as u16;
-        let size = (size_opcode >> 16) as usize;
-        if size < 8 || !size.is_multiple_of(4) {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("Malformed Wayland event frame size={size} for object={object_id}"),
-            });
-        }
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Wayland event frame offset overflow".to_owned(),
-            })?;
-        if end > buf.len() {
-            break;
-        }
-        events.push(WaylandWireEvent {
-            object_id,
-            opcode,
-            payload: buf[offset + 8..end].to_vec(),
-        });
-        offset = end;
-    }
-    Ok((events, offset))
-}
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-fn read_u32_le(payload: &[u8], offset: &mut usize) -> Result<u32, FormaError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland payload offset overflow".to_owned(),
-        })?;
-    let slice = payload
-        .get(*offset..end)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland payload truncated while reading u32".to_owned(),
-        })?;
-    *offset = end;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-fn read_wl_string(payload: &[u8], offset: &mut usize) -> Result<String, FormaError> {
-    let len = read_u32_le(payload, offset)? as usize;
-    if len == 0 {
-        return Ok(String::new());
-    }
-    let padded =
-        len.checked_add(3)
-            .map(|v| v & !3)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Wayland string padded length overflow".to_owned(),
-            })?;
-    let end = offset
-        .checked_add(padded)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland string payload offset overflow".to_owned(),
-        })?;
-    let raw = payload
-        .get(*offset..end)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Wayland payload truncated while reading string".to_owned(),
-        })?;
-    *offset = end;
-    let str_end = len.saturating_sub(1);
-    Ok(String::from_utf8_lossy(&raw[..str_end]).into_owned())
-}
-
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-fn clip_damage_rect(rect: Rect, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
-    if !rect.x.is_finite()
-        || !rect.y.is_finite()
-        || !rect.width.is_finite()
-        || !rect.height.is_finite()
-    {
-        return None;
-    }
-    let max_w = width as f32;
-    let max_h = height as f32;
-    let x0 = rect.x.floor().clamp(0.0, max_w) as i32;
-    let y0 = rect.y.floor().clamp(0.0, max_h) as i32;
-    let x1 = (rect.x + rect.width).ceil().clamp(0.0, max_w) as i32;
-    let y1 = (rect.y + rect.height).ceil().clamp(0.0, max_h) as i32;
-    let w = x1.saturating_sub(x0);
-    let h = y1.saturating_sub(y0);
-    (w > 0 && h > 0).then_some((x0, y0, w, h))
+    Ok(path.to_path_buf())
 }
 
 fn resolve_wayland_socket_path(
@@ -304,442 +136,1405 @@ fn resolve_wayland_socket_path(
             format!("Invalid relative WAYLAND_DISPLAY '{display}': must be a single path segment"),
         ));
     }
-    let Some(runtime_dir) = runtime_dir.filter(|r| !r.trim().is_empty()) else {
-        return Err(forma_runtime::capability_denied(
-            "shell.linux.wayland",
-            format!("XDG_RUNTIME_DIR is unset for relative WAYLAND_DISPLAY '{display}'"),
-        ));
-    };
-    let runtime_path = Path::new(runtime_dir);
-    if !runtime_path.is_absolute() {
-        return Err(forma_runtime::capability_denied(
-            "shell.linux.wayland",
-            format!("XDG_RUNTIME_DIR '{runtime_dir}' must be an absolute path"),
-        ));
-    }
+    let runtime_path = validate_xdg_runtime_dir(runtime_dir)?;
     Ok((display.to_owned(), runtime_path.join(display_path)))
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-#[derive(Clone, Debug)]
-struct WaylandGlobal {
-    name: u32,
-    interface: String,
-    version: u32,
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn clip_damage_rect(rect: Rect, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return None;
+    }
+    let max_w = width as f32;
+    let max_h = height as f32;
+    let x0 = rect.x.floor().clamp(0.0, max_w) as i32;
+    let y0 = rect.y.floor().clamp(0.0, max_h) as i32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, max_w) as i32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, max_h) as i32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some((x0, y0, w, h))
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-#[derive(Debug)]
-struct WaylandWireClient {
-    conn: crate::linux::ffi::wayland_ffi::WaylandUnixConn,
-    next_id: u32,
-    registry_id: u32,
-    compositor_id: u32,
-    compositor_version: u32,
-    shm_id: u32,
-    xdg_wm_base_id: u32,
-    globals: Vec<WaylandGlobal>,
-    xdg_surfaces: Vec<u32>,
-    pending_buffers: Vec<u32>,
-    recv_buf: Vec<u8>,
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn rgba_to_argb8888_into(rgba: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(rgba.len());
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
+        // Little-endian WL_SHM_FORMAT_ARGB8888 stores bytes as [B, G, R, A].
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-impl WaylandWireClient {
-    fn connect_and_bind(socket_path: &Path) -> Result<(Self, WaylandProtocolState), FormaError> {
-        let conn = crate::linux::ffi::wayland_ffi::WaylandUnixConn::connect(socket_path).map_err(
-            |err| {
-                forma_runtime::capability_denied(
-                    "shell.linux.wayland",
-                    format!("Failed to connect Wayland compositor socket: {err}"),
-                )
-            },
-        )?;
-        let mut client = Self {
-            conn,
-            next_id: 2,
-            registry_id: 0,
-            compositor_id: 0,
-            compositor_version: 0,
-            shm_id: 0,
-            xdg_wm_base_id: 0,
-            globals: Vec::new(),
-            xdg_surfaces: Vec::new(),
-            pending_buffers: Vec::new(),
-            recv_buf: Vec::new(),
-        };
-        let registry_id = client.alloc_id()?;
-        client.registry_id = registry_id;
-        client.send_req(
-            WL_DISPLAY_ID,
-            WL_DISPLAY_OP_GET_REGISTRY,
-            &registry_id.to_le_bytes(),
-        )?;
-        client.roundtrip()?;
-
-        let comp = client.find_global("wl_compositor").ok_or_else(|| {
-            forma_runtime::capability_denied(
-                "shell.linux.wayland",
-                "Wayland compositor missing required global wl_compositor",
-            )
-        })?;
-        let shm = client.find_global("wl_shm").ok_or_else(|| {
-            forma_runtime::capability_denied(
-                "shell.linux.wayland",
-                "Wayland compositor missing required global wl_shm",
-            )
-        })?;
-        let wm_base = client.find_global("xdg_wm_base").ok_or_else(|| {
-            forma_runtime::capability_denied(
-                "shell.linux.wayland",
-                "Wayland compositor missing required global xdg_wm_base",
-            )
-        })?;
-
-        let comp_ver = comp.version.min(4);
-        let shm_ver = shm.version.min(1);
-        let wm_ver = wm_base.version.min(2);
-
-        client.compositor_id = client.bind_global(comp.name, "wl_compositor", comp_ver)?;
-        client.compositor_version = comp_ver;
-        client.shm_id = client.bind_global(shm.name, "wl_shm", shm_ver)?;
-        client.xdg_wm_base_id = client.bind_global(wm_base.name, "xdg_wm_base", wm_ver)?;
-        client.roundtrip()?;
-
-        let proto = WaylandProtocolState {
-            compositor: true,
-            xdg_wm_base: true,
-            seat: client.find_global("wl_seat").is_some(),
-            text_input_v3: client.find_global("zwp_text_input_v3").is_some(),
-            data_device_manager: client.find_global("wl_data_device_manager").is_some(),
-            logical_width: 0,
-            logical_height: 0,
-            scale_factor: 1,
-        };
-        Ok((client, proto))
+/// 将 Linux evdev 按键码映射为平台无关 [`NativeKey`]；未知键返回 `None`。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(crate) const fn evdev_key_to_native(keycode: u32) -> Option<NativeKey> {
+    match keycode {
+        EVDEV_KEY_ESC => Some(NativeKey::Escape),
+        EVDEV_KEY_BACKSPACE => Some(NativeKey::Backspace),
+        EVDEV_KEY_TAB => Some(NativeKey::Tab),
+        EVDEV_KEY_ENTER => Some(NativeKey::Enter),
+        EVDEV_KEY_SPACE => Some(NativeKey::Space),
+        EVDEV_KEY_HOME => Some(NativeKey::Home),
+        EVDEV_KEY_UP => Some(NativeKey::ArrowUp),
+        EVDEV_KEY_LEFT => Some(NativeKey::ArrowLeft),
+        EVDEV_KEY_RIGHT => Some(NativeKey::ArrowRight),
+        EVDEV_KEY_END => Some(NativeKey::End),
+        EVDEV_KEY_DOWN => Some(NativeKey::ArrowDown),
+        EVDEV_KEY_DELETE => Some(NativeKey::Delete),
+        _ => None,
     }
+}
 
-    fn alloc_id(&mut self) -> Result<u32, FormaError> {
-        if self.next_id > MAX_CLIENT_OBJECT_ID {
-            return Err(FormaError::InvalidOperation {
-                reason: "Wayland client object ID space exhausted".to_owned(),
-            });
+/// 无 `libxkbcommon` 时的基础 US-QWERTY evdev → 可打印 ASCII 字符回退映射。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(crate) const fn evdev_key_to_ascii(keycode: u32, shift: bool) -> Option<char> {
+    let pair: (char, char) = match keycode {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
+/// 将 Linux evdev 指针按键码映射为 [`PointerButton`]。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(crate) const fn map_wayland_pointer_button(button: u32) -> PointerButton {
+    match button {
+        BTN_LEFT => PointerButton::Primary,
+        BTN_RIGHT => PointerButton::Secondary,
+        BTN_MIDDLE => PointerButton::Middle,
+        BTN_SIDE => PointerButton::Back,
+        BTN_EXTRA => PointerButton::Forward,
+        _ => PointerButton::Primary,
+    }
+}
+
+/// 双缓冲 `wl_shm_pool` 槽位释放追踪器（以 `generation` 隔离旧池过期 `release` 事件）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DoubleBufferTracker {
+    in_use: [bool; 2],
+    generation: u64,
+    next_preferred: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl Default for DoubleBufferTracker {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl DoubleBufferTracker {
+    #[must_use]
+    pub(crate) const fn new(generation: u64) -> Self {
+        Self {
+            in_use: [false, false],
+            generation,
+            next_preferred: 0,
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        Ok(id)
     }
 
-    fn find_global(&self, interface: &str) -> Option<WaylandGlobal> {
-        self.globals
-            .iter()
-            .find(|g| g.interface == interface)
-            .cloned()
+    /// 返回当前池代际号。
+    #[must_use]
+    pub(crate) const fn generation(self) -> u64 {
+        self.generation
     }
 
-    fn send_req(&self, object_id: u32, opcode: u16, payload: &[u8]) -> Result<(), FormaError> {
-        let frame = encode_request(object_id, opcode, payload)?;
-        self.conn.send_bytes_with_fd(&frame, None)
+    /// 重置为下一代际并清空占用状态。
+    #[cfg(test)]
+    pub(crate) fn rotate_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.in_use = [false, false];
+        self.next_preferred = 0;
     }
 
-    fn send_req_with_fd(
-        &self,
-        object_id: u32,
-        opcode: u16,
-        payload: &[u8],
-        fd: i32,
-    ) -> Result<(), FormaError> {
-        let frame = encode_request(object_id, opcode, payload)?;
-        self.conn.send_bytes_with_fd(&frame, Some(fd))
-    }
-
-    fn bind_global(&mut self, name: u32, interface: &str, version: u32) -> Result<u32, FormaError> {
-        let new_id = self.alloc_id()?;
-        let mut payload = Vec::with_capacity(16 + interface.len());
-        payload.extend_from_slice(&name.to_le_bytes());
-        encode_wl_string(interface, &mut payload)?;
-        payload.extend_from_slice(&version.to_le_bytes());
-        payload.extend_from_slice(&new_id.to_le_bytes());
-        self.send_req(self.registry_id, WL_REGISTRY_OP_BIND, &payload)?;
-        Ok(new_id)
-    }
-
-    fn create_toplevel(&mut self, title: &str) -> Result<(u32, u32, u32), FormaError> {
-        let wl_surface_id = self.alloc_id()?;
-        self.send_req(
-            self.compositor_id,
-            WL_COMPOSITOR_OP_CREATE_SURFACE,
-            &wl_surface_id.to_le_bytes(),
-        )?;
-
-        let xdg_surface_id = match self.alloc_id() {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
-                return Err(err);
+    /// 选择并占用一个空闲槽位；两槽均在占用中时返回 `None`。
+    pub(crate) fn acquire_free_slot(&mut self) -> Option<usize> {
+        let first = self.next_preferred & 1;
+        let second = first ^ 1;
+        for slot in [first, second] {
+            if !self.in_use[slot] {
+                self.in_use[slot] = true;
+                self.next_preferred = slot ^ 1;
+                return Some(slot);
             }
-        };
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&xdg_surface_id.to_le_bytes());
-        payload.extend_from_slice(&wl_surface_id.to_le_bytes());
-        if let Err(err) = self.send_req(
-            self.xdg_wm_base_id,
-            XDG_WM_BASE_OP_GET_XDG_SURFACE,
-            &payload,
-        ) {
-            let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
-            return Err(err);
         }
-        self.xdg_surfaces.push(xdg_surface_id);
-
-        let xdg_toplevel_id = match self.alloc_id() {
-            Ok(id) => id,
-            Err(err) => {
-                self.destroy_window_objects(wl_surface_id, xdg_surface_id, 0);
-                return Err(err);
-            }
-        };
-        if let Err(err) = self.send_req(
-            xdg_surface_id,
-            XDG_SURFACE_OP_GET_TOPLEVEL,
-            &xdg_toplevel_id.to_le_bytes(),
-        ) {
-            self.destroy_window_objects(wl_surface_id, xdg_surface_id, 0);
-            return Err(err);
-        }
-        if let Err(err) = self.set_toplevel_title(xdg_toplevel_id, title) {
-            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
-            return Err(err);
-        }
-        // Initial empty commit triggers xdg_surface.configure per xdg-shell spec.
-        if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[]) {
-            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
-            return Err(err);
-        }
-        if let Err(err) = self.roundtrip() {
-            self.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
-            return Err(err);
-        }
-        Ok((wl_surface_id, xdg_surface_id, xdg_toplevel_id))
+        None
     }
 
-    fn set_toplevel_title(&self, xdg_toplevel_id: u32, title: &str) -> Result<(), FormaError> {
-        let mut payload = Vec::with_capacity(8 + title.len());
-        encode_wl_string(title, &mut payload)?;
-        self.send_req(xdg_toplevel_id, XDG_TOPLEVEL_OP_SET_TITLE, &payload)
+    /// 处理 `wl_buffer.release`：仅当 `generation` 与当前池一致时归还槽位。
+    pub(crate) fn release_slot(&mut self, slot: usize, generation: u64) -> bool {
+        if generation != self.generation || slot >= 2 {
+            return false;
+        }
+        self.in_use[slot] = false;
+        true
     }
 
-    fn commit_shm_frame(
+    /// 查询槽位是否仍被 compositor 持有。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn is_in_use(self, slot: usize) -> bool {
+        if slot >= 2 { false } else { self.in_use[slot] }
+    }
+}
+
+/// `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` 协议状态机（纯安全可测）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaylandConfigureState {
+    pending_size: Option<(u32, u32)>,
+    last_ack_serial: Option<u32>,
+    #[cfg(test)]
+    last_pong_serial: Option<u32>,
+    close_requested: bool,
+    configured: bool,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl WaylandConfigureState {
+    /// 响应 `xdg_wm_base.ping`，记录并返回应回复的 `pong(serial)`。
+    #[cfg(test)]
+    pub(crate) fn on_ping(&mut self, serial: u32) -> u32 {
+        self.last_pong_serial = Some(serial);
+        serial
+    }
+
+    /// 缓存 `xdg_toplevel.configure(width, height)` 建议尺寸（0 表示由客户端自定）。
+    pub(crate) fn on_toplevel_configure(&mut self, width: i32, height: i32) {
+        if width > 0 && height > 0 {
+            self.pending_size = Some((width as u32, height as u32));
+        }
+    }
+
+    /// 处理 `xdg_surface.configure(serial)`：返回需 `ack_configure` 的序列号与可选新尺寸。
+    pub(crate) fn on_surface_configure(&mut self, serial: u32) -> (u32, Option<(u32, u32)>) {
+        self.last_ack_serial = Some(serial);
+        self.configured = true;
+        (serial, self.pending_size.take())
+    }
+
+    /// 标记 compositor 请求关闭顶层窗口。
+    pub(crate) fn on_close(&mut self) {
+        self.close_requested = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn last_ack_serial(&self) -> Option<u32> {
+        self.last_ack_serial
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn last_pong_serial(&self) -> Option<u32> {
+        self.last_pong_serial
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_close_requested(&self) -> bool {
+        self.close_requested
+    }
+}
+
+/// `wl_seat` 指针/键盘/修饰键/按键重复状态机（将 Wayland 输入翻译为 [`ShellEvent`] / [`NativeEvent`]）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WaylandSeatState {
+    pointer_focus: Option<WindowId>,
+    pointer_pos: (f32, f32),
+    last_pointer_button: Option<PointerButton>,
+    keyboard_focus: Option<WindowId>,
+    modifiers: KeyModifiers,
+    repeat_rate: i32,
+    repeat_delay_ms: i32,
+    pressed_keys: Vec<u32>,
+}
+
+impl Default for WaylandSeatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandSeatState {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            pointer_focus: None,
+            pointer_pos: (0.0, 0.0),
+            last_pointer_button: None,
+            keyboard_focus: None,
+            modifiers: KeyModifiers::from_bits(KeyModifiers::NONE),
+            repeat_rate: DEFAULT_REPEAT_RATE,
+            repeat_delay_ms: DEFAULT_REPEAT_DELAY_MS,
+            pressed_keys: Vec::new(),
+        }
+    }
+
+    pub(crate) fn on_pointer_enter(&mut self, window: WindowId, x: f64, y: f64) -> NativeEvent {
+        self.pointer_focus = Some(window);
+        self.pointer_pos = (x as f32, y as f32);
+        NativeEvent::PointerMoved {
+            id: window,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        }
+    }
+
+    pub(crate) fn on_pointer_leave(&mut self, window: WindowId) {
+        if self.pointer_focus == Some(window) {
+            self.pointer_focus = None;
+        }
+    }
+
+    pub(crate) fn on_pointer_motion(&mut self, x: f64, y: f64) -> Option<NativeEvent> {
+        self.pointer_pos = (x as f32, y as f32);
+        self.pointer_focus.map(|id| NativeEvent::PointerMoved {
+            id,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        })
+    }
+
+    pub(crate) fn on_pointer_button(
         &mut self,
-        wl_surface_id: u32,
-        rgba: &[u8],
+        button_code: u32,
+        pressed: bool,
+    ) -> Option<NativeEvent> {
+        self.last_pointer_button = Some(map_wayland_pointer_button(button_code));
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(if pressed {
+            NativeEvent::PointerPressed { id, x, y }
+        } else {
+            NativeEvent::PointerReleased { id, x, y }
+        })
+    }
+
+    pub(crate) fn on_pointer_axis(&mut self, is_vertical: bool, value: f64) -> Option<NativeEvent> {
+        if !is_vertical {
+            return None;
+        }
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(NativeEvent::Wheel {
+            id,
+            x,
+            y,
+            delta_y: value as f32,
+        })
+    }
+
+    pub(crate) fn on_keyboard_enter(&mut self, window: WindowId) -> ShellEvent {
+        self.keyboard_focus = Some(window);
+        ShellEvent::FocusChanged {
+            id: window,
+            focused: true,
+        }
+    }
+
+    pub(crate) fn on_keyboard_leave(&mut self, window: WindowId) -> Option<ShellEvent> {
+        if self.keyboard_focus == Some(window) {
+            self.keyboard_focus = None;
+            self.pressed_keys.clear();
+            Some(ShellEvent::FocusChanged {
+                id: window,
+                focused: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_keyboard_modifiers(&mut self, depressed: u32, latched: u32, locked: u32) {
+        let active = depressed | latched | locked;
+        let mut bits = KeyModifiers::NONE;
+        if (active & XKB_MOD_SHIFT) != 0 {
+            bits |= KeyModifiers::SHIFT;
+        }
+        if (active & XKB_MOD_CTRL) != 0 {
+            bits |= KeyModifiers::CTRL;
+        }
+        if (active & XKB_MOD_ALT) != 0 {
+            bits |= KeyModifiers::ALT;
+        }
+        if (active & XKB_MOD_SUPER) != 0 {
+            bits |= KeyModifiers::META;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(crate) fn on_keyboard_repeat_info(&mut self, rate: i32, delay_ms: i32) {
+        self.repeat_rate = rate.max(0);
+        self.repeat_delay_ms = delay_ms.max(0);
+    }
+
+    /// 处理 `wl_keyboard.key` 并返回可选的 `(Option<NativeEvent>, Option<ShellEvent>)`。
+    pub(crate) fn on_keyboard_key(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        self.update_modifier_from_key(keycode, pressed);
+        if pressed {
+            if !self.pressed_keys.contains(&keycode) {
+                self.pressed_keys.push(keycode);
+            }
+        } else {
+            self.pressed_keys.retain(|&k| k != keycode);
+        }
+        let Some(id) = self.keyboard_focus else {
+            return (None, None);
+        };
+        let shift = self.modifiers.contains(KeyModifiers::SHIFT);
+        let shortcut = self.modifiers.contains(KeyModifiers::CTRL)
+            || self.modifiers.contains(KeyModifiers::ALT)
+            || self.modifiers.contains(KeyModifiers::META);
+
+        let native = evdev_key_to_native(keycode).map(|key| {
+            if pressed {
+                NativeEvent::KeyPressed { id, key, shift }
+            } else {
+                NativeEvent::KeyReleased { id, key, shift }
+            }
+        });
+        let shell = if pressed && !shortcut {
+            evdev_key_to_ascii(keycode, shift).map(|ch| ShellEvent::TextInput {
+                id,
+                text: ch.to_string(),
+            })
+        } else {
+            None
+        };
+        (native, shell)
+    }
+
+    fn update_modifier_from_key(&mut self, keycode: u32, pressed: bool) {
+        let mask = match keycode {
+            EVDEV_KEY_LEFTSHIFT | EVDEV_KEY_RIGHTSHIFT => KeyModifiers::SHIFT,
+            EVDEV_KEY_LEFTCTRL | EVDEV_KEY_RIGHTCTRL => KeyModifiers::CTRL,
+            EVDEV_KEY_LEFTALT | EVDEV_KEY_RIGHTALT => KeyModifiers::ALT,
+            EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => KeyModifiers::META,
+            _ => return,
+        };
+        let mut bits = self.modifiers.bits();
+        if pressed {
+            bits |= mask;
+        } else {
+            bits &= !mask;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(crate) const fn modifiers(&self) -> KeyModifiers {
+        self.modifiers
+    }
+
+    pub(crate) fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.modifiers = modifiers;
+    }
+
+    pub(crate) const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+
+    pub(crate) fn set_pointer_button(&mut self, button: PointerButton) {
+        self.last_pointer_button = Some(button);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn repeat_info(&self) -> (i32, i32) {
+        (self.repeat_rate, self.repeat_delay_ms)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+mod wire {
+    use std::collections::{BTreeMap, HashMap};
+    use std::fs::{File, OpenOptions};
+    use std::io::{ErrorKind, Seek, SeekFrom, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forma_kernel::{FormaError, Rect};
+    use forma_runtime::native::NativeEvent;
+    use forma_runtime::{ShellEvent, WindowId};
+    use wayland_client::globals::{GlobalListContents, registry_queue_init};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    use super::{
+        DoubleBufferTracker, WaylandConfigureState, WaylandProtocolState, WaylandSeatState,
+        clip_damage_rect, rgba_to_argb8888_into, validate_xdg_runtime_dir,
+    };
+
+    static SHM_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// `wl_buffer` user data identifying which window, slot, and pool generation owns it.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct BufferSlotKey {
+        window: WindowId,
+        slot: usize,
+        generation: u64,
+    }
+
+    /// Double-buffered `wl_shm_pool` backed by an unlinked tempfile inside `XDG_RUNTIME_DIR`.
+    pub(super) struct DoubleShmPool {
+        file: File,
+        pool: wl_shm_pool::WlShmPool,
         width: u32,
         height: u32,
         stride: usize,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
-        let w_i32 = i32::try_from(width).map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Wayland frame width {width} exceeds i32::MAX"),
-        })?;
-        let h_i32 = i32::try_from(height).map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Wayland frame height {height} exceeds i32::MAX"),
-        })?;
-        let stride_i32 = i32::try_from(stride).map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Wayland frame stride {stride} exceeds i32::MAX"),
-        })?;
-        let size_i32 = i32::try_from(rgba.len()).map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Wayland frame byte size {} exceeds i32::MAX", rgba.len()),
-        })?;
-
-        let mut memfd = crate::linux::ffi::wayland_ffi::ShmMemfd::create(rgba.len())?;
-        memfd.write_argb8888_from_rgba(rgba)?;
-        debug_assert_eq!(memfd.byte_len(), rgba.len());
-
-        let pool_id = self.alloc_id()?;
-        let mut pool_payload = Vec::with_capacity(8);
-        pool_payload.extend_from_slice(&pool_id.to_le_bytes());
-        pool_payload.extend_from_slice(&size_i32.to_le_bytes());
-        self.send_req_with_fd(
-            self.shm_id,
-            WL_SHM_OP_CREATE_POOL,
-            &pool_payload,
-            memfd.raw_fd(),
-        )?;
-
-        let result = (|| {
-            let buffer_id = self.alloc_id()?;
-            let mut buf_payload = Vec::with_capacity(24);
-            buf_payload.extend_from_slice(&buffer_id.to_le_bytes());
-            buf_payload.extend_from_slice(&0i32.to_le_bytes()); // offset
-            buf_payload.extend_from_slice(&w_i32.to_le_bytes());
-            buf_payload.extend_from_slice(&h_i32.to_le_bytes());
-            buf_payload.extend_from_slice(&stride_i32.to_le_bytes());
-            buf_payload.extend_from_slice(&WL_SHM_FORMAT_ARGB8888.to_le_bytes());
-            self.send_req(pool_id, WL_SHM_POOL_OP_CREATE_BUFFER, &buf_payload)?;
-
-            let mut attach_payload = Vec::with_capacity(12);
-            attach_payload.extend_from_slice(&buffer_id.to_le_bytes());
-            attach_payload.extend_from_slice(&0i32.to_le_bytes()); // x
-            attach_payload.extend_from_slice(&0i32.to_le_bytes()); // y
-            if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_ATTACH, &attach_payload) {
-                let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
-                return Err(err);
-            }
-
-            let damage_op = if self.compositor_version >= 4 {
-                WL_SURFACE_OP_DAMAGE_BUFFER
-            } else {
-                WL_SURFACE_OP_DAMAGE
-            };
-            let send_damage = |x: i32, y: i32, w: i32, h: i32| -> Result<(), FormaError> {
-                let mut dmg = Vec::with_capacity(16);
-                dmg.extend_from_slice(&x.to_le_bytes());
-                dmg.extend_from_slice(&y.to_le_bytes());
-                dmg.extend_from_slice(&w.to_le_bytes());
-                dmg.extend_from_slice(&h.to_le_bytes());
-                self.send_req(wl_surface_id, damage_op, &dmg)
-            };
-            if damage.is_empty() {
-                if let Err(err) = send_damage(0, 0, w_i32, h_i32) {
-                    let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
-                    return Err(err);
-                }
-            } else {
-                for &rect in damage {
-                    if let Some((x, y, w, h)) = clip_damage_rect(rect, w_i32, h_i32)
-                        && let Err(err) = send_damage(x, y, w, h)
-                    {
-                        let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
-                        return Err(err);
-                    }
-                }
-            }
-
-            if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[]) {
-                let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
-                return Err(err);
-            }
-            // Wait for wl_buffer.release before destroying committed buffers; bound queue defensively.
-            if self.pending_buffers.len() >= MAX_PENDING_BUFFERS {
-                let oldest = self.pending_buffers.remove(0);
-                let _ = self.send_req(oldest, WL_BUFFER_OP_DESTROY, &[]);
-            }
-            self.pending_buffers.push(buffer_id);
-            self.roundtrip()
-        })();
-
-        let _ = self.send_req(pool_id, WL_SHM_POOL_OP_DESTROY, &[]);
-        drop(memfd);
-        result
+        slot_size: usize,
+        buffers: [Option<wl_buffer::WlBuffer>; 2],
+        tracker: DoubleBufferTracker,
+        scratch: Vec<u8>,
+        destroyed: bool,
     }
 
-    fn destroy_window_objects(
-        &mut self,
-        wl_surface_id: u32,
-        xdg_surface_id: u32,
-        xdg_toplevel_id: u32,
-    ) {
-        if xdg_toplevel_id != 0 {
-            let _ = self.send_req(xdg_toplevel_id, XDG_TOPLEVEL_OP_DESTROY, &[]);
-        }
-        if xdg_surface_id != 0 {
-            let _ = self.send_req(xdg_surface_id, XDG_SURFACE_OP_DESTROY, &[]);
-            self.xdg_surfaces.retain(|&id| id != xdg_surface_id);
-        }
-        if wl_surface_id != 0 {
-            let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
-        }
-        if self.xdg_surfaces.is_empty() {
-            let pending = core::mem::take(&mut self.pending_buffers);
-            for buf_id in pending {
-                let _ = self.send_req(buf_id, WL_BUFFER_OP_DESTROY, &[]);
+    impl DoubleShmPool {
+        fn create(
+            shm: &wl_shm::WlShm,
+            qh: &QueueHandle<DispatchState>,
+            width: u32,
+            height: u32,
+            stride: usize,
+            generation: u64,
+        ) -> Result<Self, FormaError> {
+            let slot_size = usize::try_from(height)
+                .ok()
+                .and_then(|h| stride.checked_mul(h))
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: "Wayland SHM slot size overflow".to_owned(),
+                })?;
+            let pool_bytes =
+                slot_size
+                    .checked_mul(2)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "Wayland double-buffer SHM pool size overflow".to_owned(),
+                    })?;
+            let pool_i32 = i32::try_from(pool_bytes).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("Wayland SHM pool size {pool_bytes} exceeds i32::MAX"),
+            })?;
+            if pool_i32 <= 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: "Wayland SHM pool size must be positive".to_owned(),
+                });
             }
+
+            let file = create_unlinked_shm_file(pool_bytes as u64)?;
+            let pool = shm.create_pool(file.as_fd(), pool_i32, qh, ());
+            Ok(Self {
+                file,
+                pool,
+                width,
+                height,
+                stride,
+                slot_size,
+                buffers: [None, None],
+                tracker: DoubleBufferTracker::new(generation),
+                scratch: Vec::with_capacity(slot_size),
+                destroyed: false,
+            })
+        }
+
+        fn matches_geometry(&self, width: u32, height: u32, stride: usize) -> bool {
+            self.width == width && self.height == height && self.stride == stride
+        }
+
+        fn write_next_buffer(
+            &mut self,
+            window: WindowId,
+            rgba: &[u8],
+            qh: &QueueHandle<DispatchState>,
+        ) -> Result<Option<wl_buffer::WlBuffer>, FormaError> {
+            let Some(slot) = self.tracker.acquire_free_slot() else {
+                return Ok(None);
+            };
+            let offset_bytes =
+                slot.checked_mul(self.slot_size)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "Wayland SHM slot offset overflow".to_owned(),
+                    })?;
+            let offset_i32 =
+                i32::try_from(offset_bytes).map_err(|_| FormaError::InvalidOperation {
+                    reason: "Wayland SHM slot offset exceeds i32::MAX".to_owned(),
+                })?;
+            let w_i32 = i32::try_from(self.width).map_err(|_| FormaError::InvalidOperation {
+                reason: "Wayland SHM width exceeds i32::MAX".to_owned(),
+            })?;
+            let h_i32 = i32::try_from(self.height).map_err(|_| FormaError::InvalidOperation {
+                reason: "Wayland SHM height exceeds i32::MAX".to_owned(),
+            })?;
+            let stride_i32 =
+                i32::try_from(self.stride).map_err(|_| FormaError::InvalidOperation {
+                    reason: "Wayland SHM stride exceeds i32::MAX".to_owned(),
+                })?;
+
+            rgba_to_argb8888_into(&rgba[..self.slot_size], &mut self.scratch);
+            if let Err(err) = self
+                .file
+                .seek(SeekFrom::Start(offset_bytes as u64))
+                .and_then(|_| self.file.write_all(&self.scratch))
+            {
+                let _ = self.tracker.release_slot(slot, self.tracker.generation());
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland SHM tempfile write failed: {err}"),
+                });
+            }
+
+            if self.buffers[slot].is_none() {
+                let buf = self.pool.create_buffer(
+                    offset_i32,
+                    w_i32,
+                    h_i32,
+                    stride_i32,
+                    wl_shm::Format::Argb8888,
+                    qh,
+                    BufferSlotKey {
+                        window,
+                        slot,
+                        generation: self.tracker.generation(),
+                    },
+                );
+                self.buffers[slot] = Some(buf);
+            }
+            Ok(self.buffers[slot].clone())
+        }
+
+        fn destroy_objects(&mut self) {
+            if self.destroyed {
+                return;
+            }
+            self.destroyed = true;
+            for slot in &mut self.buffers {
+                if let Some(buf) = slot.take() {
+                    buf.destroy();
+                }
+            }
+            self.pool.destroy();
         }
     }
 
-    fn roundtrip(&mut self) -> Result<(), FormaError> {
-        let cb_id = self.alloc_id()?;
-        self.send_req(WL_DISPLAY_ID, WL_DISPLAY_OP_SYNC, &cb_id.to_le_bytes())?;
+    impl Drop for DoubleShmPool {
+        fn drop(&mut self) {
+            self.destroy_objects();
+        }
+    }
 
-        let mut chunk = [0u8; 4096];
-        for _ in 0..MAX_ROUNDTRIP_READS {
-            let n = self.conn.recv_bytes(&mut chunk)?;
-            self.recv_buf.extend_from_slice(&chunk[..n]);
-            let (events, consumed) = decode_events(&self.recv_buf)?;
-            self.recv_buf.drain(..consumed);
-
-            let mut done = false;
-            for ev in events {
-                if ev.object_id == WL_DISPLAY_ID {
-                    match ev.opcode {
-                        WL_DISPLAY_EV_ERROR => {
-                            let mut off = 0;
-                            let target_obj = read_u32_le(&ev.payload, &mut off).unwrap_or(0);
-                            let code = read_u32_le(&ev.payload, &mut off).unwrap_or(0);
-                            let message = read_wl_string(&ev.payload, &mut off)
-                                .unwrap_or_else(|_| "<unreadable error>".to_owned());
-                            return Err(FormaError::InvalidOperation {
-                                reason: format!(
-                                    "wl_display.error object={target_obj} code={code}: {message}"
-                                ),
-                            });
-                        }
-                        WL_DISPLAY_EV_DELETE_ID => {
-                            let mut off = 0;
-                            let _ = read_u32_le(&ev.payload, &mut off);
-                        }
-                        _ => {}
+    fn create_unlinked_shm_file(len: u64) -> Result<File, FormaError> {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+        let base_dir = validate_xdg_runtime_dir(runtime_dir.as_deref())?;
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = SHM_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!("forma-wl-shm-{pid}-{seq}"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => {
+                    // Unlink immediately so the backing file leaves no stale entry on exit/crash.
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        drop(file);
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!(
+                                "Failed to unlink Wayland SHM tempfile '{}': {err}",
+                                path.display()
+                            ),
+                        });
                     }
-                } else if ev.object_id == self.registry_id && ev.opcode == WL_REGISTRY_EV_GLOBAL {
-                    let mut off = 0;
-                    let name = read_u32_le(&ev.payload, &mut off)?;
-                    let interface = read_wl_string(&ev.payload, &mut off)?;
-                    let version = read_u32_le(&ev.payload, &mut off)?;
-                    self.globals.push(WaylandGlobal {
-                        name,
-                        interface,
-                        version,
+                    file.set_len(len)
+                        .map_err(|err| FormaError::InvalidOperation {
+                            reason: format!(
+                                "Failed to size Wayland SHM tempfile to {len} bytes: {err}"
+                            ),
+                        })?;
+                    return Ok(file);
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "Failed to create Wayland SHM tempfile in '{}': {err}",
+                            base_dir.display()
+                        ),
                     });
-                } else if self.xdg_wm_base_id != 0
-                    && ev.object_id == self.xdg_wm_base_id
-                    && ev.opcode == XDG_WM_BASE_EV_PING
-                {
-                    let mut off = 0;
-                    let serial = read_u32_le(&ev.payload, &mut off)?;
-                    self.send_req(
-                        self.xdg_wm_base_id,
-                        XDG_WM_BASE_OP_PONG,
-                        &serial.to_le_bytes(),
-                    )?;
-                } else if self.xdg_surfaces.contains(&ev.object_id)
-                    && ev.opcode == XDG_SURFACE_EV_CONFIGURE
-                {
-                    let mut off = 0;
-                    let serial = read_u32_le(&ev.payload, &mut off)?;
-                    self.send_req(
-                        ev.object_id,
-                        XDG_SURFACE_OP_ACK_CONFIGURE,
-                        &serial.to_le_bytes(),
-                    )?;
-                } else if ev.opcode == WL_BUFFER_EV_RELEASE
-                    && let Some(pos) = self
-                        .pending_buffers
-                        .iter()
-                        .position(|&id| id == ev.object_id)
-                {
-                    self.pending_buffers.swap_remove(pos);
-                    let _ = self.send_req(ev.object_id, WL_BUFFER_OP_DESTROY, &[]);
-                } else if ev.object_id == cb_id && ev.opcode == WL_CALLBACK_EV_DONE {
-                    done = true;
                 }
-            }
-            if done {
-                return Ok(());
             }
         }
         Err(FormaError::InvalidOperation {
-            reason: "Wayland roundtrip exceeded read iteration bound".to_owned(),
+            reason: "Exhausted attempts creating unique Wayland SHM tempfile".to_owned(),
         })
+    }
+
+    pub(super) struct WireWindow {
+        wl_surface: wl_surface::WlSurface,
+        xdg_surface: xdg_surface::XdgSurface,
+        xdg_toplevel: xdg_toplevel::XdgToplevel,
+        pool: Option<DoubleShmPool>,
+        pool_gen: u64,
+        configure: WaylandConfigureState,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    }
+
+    impl WireWindow {
+        fn destroy(&mut self) {
+            if let Some(mut pool) = self.pool.take() {
+                pool.destroy_objects();
+            }
+            self.xdg_toplevel.destroy();
+            self.xdg_surface.destroy();
+            self.wl_surface.destroy();
+        }
+    }
+
+    /// Internal `wayland-client` event dispatch state.
+    pub(super) struct DispatchState {
+        pub(super) seat_state: WaylandSeatState,
+        pub(super) surface_to_window: HashMap<wayland_client::backend::ObjectId, WindowId>,
+        pub(super) windows: BTreeMap<u64, WireWindow>,
+        pub(super) shell_events: Vec<ShellEvent>,
+        pub(super) native_events: Vec<NativeEvent>,
+        pointer: Option<wl_pointer::WlPointer>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+    }
+
+    impl DispatchState {
+        fn new() -> Self {
+            Self {
+                seat_state: WaylandSeatState::new(),
+                surface_to_window: HashMap::new(),
+                windows: BTreeMap::new(),
+                shell_events: Vec::new(),
+                native_events: Vec::new(),
+                pointer: None,
+                keyboard: None,
+            }
+        }
+
+        fn register_surface(&mut self, surface: &wl_surface::WlSurface, id: WindowId) {
+            self.surface_to_window.insert(surface.id(), id);
+        }
+
+        fn unregister_surface(&mut self, surface: &wl_surface::WlSurface) {
+            self.surface_to_window.remove(&surface.id());
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_registry::WlRegistry,
+            _event: wl_registry::Event,
+            _data: &GlobalListContents,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_compositor::WlCompositor, ()> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_compositor::WlCompositor,
+            _event: wl_compositor::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, ()> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_shm::WlShm,
+            _event: wl_shm::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_shm_pool::WlShmPool,
+            _event: wl_shm_pool::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, BufferSlotKey> for DispatchState {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            data: &BufferSlotKey,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_buffer::Event::Release)
+                && let Some(win) = state.windows.get_mut(&data.window.0)
+                && let Some(pool) = win.pool.as_mut()
+            {
+                let _ = pool.tracker.release_slot(data.slot, data.generation);
+            }
+        }
+    }
+
+    impl Dispatch<wl_surface::WlSurface, WindowId> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_surface::WlSurface,
+            _event: wl_surface::Event,
+            _data: &WindowId,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for DispatchState {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _data: &(),
+            _conn: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = event
+            {
+                if caps.contains(wl_seat::Capability::Pointer) {
+                    if state.pointer.is_none() {
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                    }
+                } else if let Some(pointer) = state.pointer.take() {
+                    pointer.release();
+                }
+
+                if caps.contains(wl_seat::Capability::Keyboard) {
+                    if state.keyboard.is_none() {
+                        state.keyboard = Some(seat.get_keyboard(qh, ()));
+                    }
+                } else if let Some(keyboard) = state.keyboard.take() {
+                    keyboard.release();
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_pointer::WlPointer,
+            event: wl_pointer::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_pointer::Event::Enter {
+                    surface,
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                        let ev = state
+                            .seat_state
+                            .on_pointer_enter(win_id, surface_x, surface_y);
+                        state.native_events.push(ev);
+                    }
+                }
+                wl_pointer::Event::Leave { surface, .. } => {
+                    if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                        state.seat_state.on_pointer_leave(win_id);
+                    }
+                }
+                wl_pointer::Event::Motion {
+                    surface_x,
+                    surface_y,
+                    ..
+                } => {
+                    if let Some(ev) = state.seat_state.on_pointer_motion(surface_x, surface_y) {
+                        state.native_events.push(ev);
+                    }
+                }
+                wl_pointer::Event::Button {
+                    button,
+                    state: WEnum::Value(btn_state),
+                    ..
+                } => {
+                    let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
+                    if let Some(ev) = state.seat_state.on_pointer_button(button, pressed) {
+                        state.native_events.push(ev);
+                    }
+                }
+                wl_pointer::Event::Axis {
+                    axis: WEnum::Value(axis),
+                    value,
+                    ..
+                } => {
+                    let is_vertical = matches!(axis, wl_pointer::Axis::VerticalScroll);
+                    if let Some(ev) = state.seat_state.on_pointer_axis(is_vertical, value) {
+                        state.native_events.push(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
+        fn event(
+            state: &mut Self,
+            _proxy: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_keyboard::Event::Enter { surface, .. } => {
+                    if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                        let ev = state.seat_state.on_keyboard_enter(win_id);
+                        state.shell_events.push(ev);
+                    }
+                }
+                wl_keyboard::Event::Leave { surface, .. } => {
+                    if let Some(&win_id) = state.surface_to_window.get(&surface.id())
+                        && let Some(ev) = state.seat_state.on_keyboard_leave(win_id)
+                    {
+                        state.shell_events.push(ev);
+                    }
+                }
+                wl_keyboard::Event::Modifiers {
+                    mods_depressed,
+                    mods_latched,
+                    mods_locked,
+                    ..
+                } => {
+                    state.seat_state.on_keyboard_modifiers(
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                    );
+                }
+                wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                    state.seat_state.on_keyboard_repeat_info(rate, delay);
+                }
+                wl_keyboard::Event::Key {
+                    key,
+                    state: WEnum::Value(key_state),
+                    ..
+                } => {
+                    let pressed = matches!(key_state, wl_keyboard::KeyState::Pressed);
+                    let (native, shell) = state.seat_state.on_keyboard_key(key, pressed);
+                    if let Some(ev) = native {
+                        state.native_events.push(ev);
+                    }
+                    if let Some(ev) = shell {
+                        state.shell_events.push(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DispatchState {
+        fn event(
+            _state: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, WindowId> for DispatchState {
+        fn event(
+            state: &mut Self,
+            xdg_surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            &window_id: &WindowId,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                let Some(win) = state.windows.get_mut(&window_id.0) else {
+                    xdg_surface.ack_configure(serial);
+                    return;
+                };
+                let (ack, resized) = win.configure.on_surface_configure(serial);
+                xdg_surface.ack_configure(ack);
+                if let Some((w, h)) = resized
+                    && (w != win.width || h != win.height)
+                {
+                    win.width = w;
+                    win.height = h;
+                    state.shell_events.push(ShellEvent::Resized {
+                        id: window_id,
+                        width: w,
+                        height: h,
+                        scale_factor: win.scale_factor,
+                    });
+                }
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, WindowId> for DispatchState {
+        fn event(
+            state: &mut Self,
+            _toplevel: &xdg_toplevel::XdgToplevel,
+            event: xdg_toplevel::Event,
+            &window_id: &WindowId,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+            match event {
+                xdg_toplevel::Event::Configure { width, height, .. } => {
+                    if let Some(win) = state.windows.get_mut(&window_id.0) {
+                        win.configure.on_toplevel_configure(width, height);
+                    }
+                }
+                xdg_toplevel::Event::Close => {
+                    if let Some(win) = state.windows.get_mut(&window_id.0) {
+                        win.configure.on_close();
+                    }
+                    state
+                        .shell_events
+                        .push(ShellEvent::CloseRequested { id: window_id });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Safe `wayland-client` + `xdg_shell` connection wrapper.
+    pub(super) struct WaylandClient {
+        conn: Connection,
+        queue: EventQueue<DispatchState>,
+        qh: QueueHandle<DispatchState>,
+        compositor: wl_compositor::WlCompositor,
+        shm: wl_shm::WlShm,
+        wm_base: xdg_wm_base::XdgWmBase,
+        _seat: Option<wl_seat::WlSeat>,
+        pub(super) state: DispatchState,
+    }
+
+    impl std::fmt::Debug for WaylandClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("WaylandClient")
+                .field("windows", &self.state.windows.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl WaylandClient {
+        pub(super) fn connect_and_bind(
+            socket_path: &Path,
+        ) -> Result<(Self, WaylandProtocolState), FormaError> {
+            let stream = UnixStream::connect(socket_path).map_err(|err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!(
+                        "Failed to connect Wayland socket '{}': {err}",
+                        socket_path.display()
+                    ),
+                )
+            })?;
+            let conn = Connection::from_socket(stream).map_err(|err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!("Failed to initialize wayland-client connection: {err}"),
+                )
+            })?;
+            let mut state = DispatchState::new();
+            let (globals, mut queue) =
+                registry_queue_init::<DispatchState>(&conn).map_err(|err| {
+                    forma_runtime::capability_denied(
+                        "shell.linux.wayland",
+                        format!("Failed to initialize Wayland registry: {err}"),
+                    )
+                })?;
+            let qh = queue.handle();
+
+            let compositor: wl_compositor::WlCompositor =
+                globals.bind(&qh, 1..=4, ()).map_err(|err| {
+                    forma_runtime::capability_denied(
+                        "shell.linux.wayland",
+                        format!("Wayland compositor missing required global wl_compositor: {err}"),
+                    )
+                })?;
+            let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!("Wayland compositor missing required global wl_shm: {err}"),
+                )
+            })?;
+            let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=5, ()).map_err(|err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!("Wayland compositor missing required global xdg_wm_base: {err}"),
+                )
+            })?;
+
+            let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+            let has_text_input = globals.contents().with_list(|list| {
+                list.iter()
+                    .any(|g| g.interface == "zwp_text_input_manager_v3")
+            });
+            let has_data_device = globals
+                .contents()
+                .with_list(|list| list.iter().any(|g| g.interface == "wl_data_device_manager"));
+
+            queue.roundtrip(&mut state).map_err(|err| {
+                forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    format!("Wayland initial roundtrip failed: {err}"),
+                )
+            })?;
+
+            let proto = WaylandProtocolState {
+                compositor: true,
+                xdg_wm_base: true,
+                seat: seat.is_some(),
+                text_input_v3: has_text_input,
+                data_device_manager: has_data_device,
+                logical_width: 0,
+                logical_height: 0,
+                scale_factor: 1,
+            };
+            Ok((
+                Self {
+                    conn,
+                    queue,
+                    qh,
+                    compositor,
+                    shm,
+                    wm_base,
+                    _seat: seat,
+                    state,
+                },
+                proto,
+            ))
+        }
+
+        pub(super) fn create_toplevel(
+            &mut self,
+            window_id: WindowId,
+            title: &str,
+            width: u32,
+            height: u32,
+            scale_factor: f32,
+        ) -> Result<(), FormaError> {
+            let wl_surface = self.compositor.create_surface(&self.qh, window_id);
+            let xdg_surface = self
+                .wm_base
+                .get_xdg_surface(&wl_surface, &self.qh, window_id);
+            let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, window_id);
+            xdg_toplevel.set_title(title.to_owned());
+            // Initial empty commit triggers xdg_surface.configure per xdg-shell specification.
+            wl_surface.commit();
+
+            self.state.register_surface(&wl_surface, window_id);
+            self.state.windows.insert(
+                window_id.0,
+                WireWindow {
+                    wl_surface,
+                    xdg_surface,
+                    xdg_toplevel,
+                    pool: None,
+                    pool_gen: 0,
+                    configure: WaylandConfigureState::default(),
+                    width: width.max(1),
+                    height: height.max(1),
+                    scale_factor,
+                },
+            );
+
+            if let Err(err) = self.queue.roundtrip(&mut self.state) {
+                self.destroy_window(window_id);
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland xdg_toplevel initial roundtrip failed: {err}"),
+                });
+            }
+            Ok(())
+        }
+
+        pub(super) fn set_title(&self, window_id: WindowId, title: &str) {
+            if let Some(win) = self.state.windows.get(&window_id.0) {
+                win.xdg_toplevel.set_title(title.to_owned());
+                let _ = self.conn.flush();
+            }
+        }
+
+        pub(super) fn commit_shm_frame(
+            &mut self,
+            window_id: WindowId,
+            rgba: &[u8],
+            width: u32,
+            height: u32,
+            stride: usize,
+            damage: &[Rect],
+        ) -> Result<(), FormaError> {
+            let w_i32 = i32::try_from(width).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("Wayland frame width {width} exceeds i32::MAX"),
+            })?;
+            let h_i32 = i32::try_from(height).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("Wayland frame height {height} exceeds i32::MAX"),
+            })?;
+
+            // Collect any pending wl_buffer.release events before acquiring a slot.
+            self.dispatch_nonblocking();
+
+            let shm = self.shm.clone();
+            let qh = self.qh.clone();
+            let compositor_version = self.compositor.version();
+
+            let needs_new_pool = self
+                .state
+                .windows
+                .get(&window_id.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                })?
+                .pool
+                .as_ref()
+                .is_none_or(|p| !p.matches_geometry(width, height, stride));
+
+            let mut maybe_buf = if needs_new_pool {
+                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: format!("Wayland wire window {window_id:?} not found"),
+                    }
+                })?;
+                let _ = win.pool.take();
+                win.pool_gen = win.pool_gen.saturating_add(1);
+                let mut fresh =
+                    DoubleShmPool::create(&shm, &qh, width, height, stride, win.pool_gen)?;
+                let buf = fresh.write_next_buffer(window_id, rgba, &qh)?;
+                win.pool = Some(fresh);
+                buf
+            } else {
+                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: format!("Wayland wire window {window_id:?} not found"),
+                    }
+                })?;
+                match win.pool.as_mut() {
+                    Some(pool) => pool.write_next_buffer(window_id, rgba, &qh)?,
+                    None => None,
+                }
+            };
+
+            if maybe_buf.is_none() {
+                // Give the compositor one sync roundtrip to emit wl_buffer.release before rotating.
+                let _ = self.queue.roundtrip(&mut self.state);
+                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: format!("Wayland wire window {window_id:?} not found"),
+                    }
+                })?;
+                maybe_buf = match win.pool.as_mut() {
+                    Some(pool) => pool.write_next_buffer(window_id, rgba, &qh)?,
+                    None => None,
+                };
+                if maybe_buf.is_none() {
+                    let _ = win.pool.take();
+                    win.pool_gen = win.pool_gen.saturating_add(1);
+                    let mut fresh =
+                        DoubleShmPool::create(&shm, &qh, width, height, stride, win.pool_gen)?;
+                    maybe_buf = fresh.write_next_buffer(window_id, rgba, &qh)?;
+                    win.pool = Some(fresh);
+                }
+            }
+
+            let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                }
+            })?;
+
+            let buffer = maybe_buf.ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland double-buffered SHM pool failed to acquire a free buffer"
+                    .to_owned(),
+            })?;
+
+            win.wl_surface.attach(Some(&buffer), 0, 0);
+            if damage.is_empty() {
+                send_damage(&win.wl_surface, compositor_version, 0, 0, w_i32, h_i32);
+            } else {
+                for &rect in damage {
+                    if let Some((x, y, w, h)) = clip_damage_rect(rect, w_i32, h_i32) {
+                        send_damage(&win.wl_surface, compositor_version, x, y, w, h);
+                    }
+                }
+            }
+            win.wl_surface.commit();
+            self.conn
+                .flush()
+                .map_err(|err| FormaError::InvalidOperation {
+                    reason: format!("Wayland connection flush failed: {err}"),
+                })?;
+            Ok(())
+        }
+
+        pub(super) fn destroy_window(&mut self, window_id: WindowId) {
+            if let Some(mut win) = self.state.windows.remove(&window_id.0) {
+                self.state.unregister_surface(&win.wl_surface);
+                win.destroy();
+                let _ = self.conn.flush();
+            }
+        }
+
+        pub(super) fn dispatch_nonblocking(&mut self) {
+            let _ = self.queue.dispatch_pending(&mut self.state);
+            let _ = self.conn.flush();
+            if let Some(guard) = self.conn.prepare_read() {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(err))
+                        if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => {}
+                }
+            }
+            let _ = self.queue.dispatch_pending(&mut self.state);
+        }
+    }
+
+    impl Drop for WaylandClient {
+        fn drop(&mut self) {
+            let ids: Vec<u64> = self.state.windows.keys().copied().collect();
+            for id in ids {
+                if let Some(mut win) = self.state.windows.remove(&id) {
+                    win.destroy();
+                }
+            }
+            if let Some(pointer) = self.state.pointer.take() {
+                pointer.release();
+            }
+            if let Some(keyboard) = self.state.keyboard.take() {
+                keyboard.release();
+            }
+            self.wm_base.destroy();
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn send_damage(
+        surface: &wl_surface::WlSurface,
+        compositor_version: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        if compositor_version >= 4 {
+            surface.damage_buffer(x, y, w, h);
+        } else {
+            surface.damage(x, y, w, h);
+        }
     }
 }
 
@@ -810,12 +1605,6 @@ pub struct WaylandShmBuffer {
     pixels: Vec<u8>,
     damage: Vec<Rect>,
     commit_count: u64,
-    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-    wl_surface_id: u32,
-    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-    xdg_surface_id: u32,
-    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-    xdg_toplevel_id: u32,
 }
 
 impl WaylandShmBuffer {
@@ -919,17 +1708,16 @@ impl WaylandShmBuffer {
     }
 }
 
-/// 轻量 Wayland 窗口表面（无 GTK4/GLib/Pango 链接，默认回退 `wl_shm` 呈现）。
+/// 轻量 Wayland 窗口表面（纯安全 `wayland-client` + `xdg_shell`，双缓冲 `wl_shm` 呈现）。
 pub struct WaylandWindowSurface {
     core: SurfaceCore<WaylandShmBuffer>,
     protocol: WaylandProtocolState,
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-    wire: Option<WaylandWireClient>,
+    wire: Option<wire::WaylandClient>,
     wire_frames_committed: u64,
     ime: ImeBridgeState,
     vsync: VsyncScheduler,
-    last_modifiers: KeyModifiers,
-    last_pointer_button: Option<PointerButton>,
+    seat: WaylandSeatState,
     active_touches: TouchBatch,
     clipboard: Option<String>,
     clipboard_authorized: bool,
@@ -945,7 +1733,7 @@ impl Default for WaylandWindowSurface {
 }
 
 impl WaylandWindowSurface {
-    /// 构造轻量 Wayland 表面（无 GTK4 符号依赖）。
+    /// 构造未连接的 Wayland 表面（`capabilities()` 为 [`PlatformCapabilities::NONE`]）。
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -956,8 +1744,7 @@ impl WaylandWindowSurface {
             wire_frames_committed: 0,
             ime: ImeBridgeState::new(),
             vsync: VsyncScheduler::new(60),
-            last_modifiers: KeyModifiers::default(),
-            last_pointer_button: None,
+            seat: WaylandSeatState::new(),
             active_touches: TouchBatch::new(),
             clipboard: None,
             clipboard_authorized: true,
@@ -992,7 +1779,7 @@ impl WaylandWindowSurface {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         {
             let _ = display_name;
-            let (wire, proto) = WaylandWireClient::connect_and_bind(&socket_path)?;
+            let (wire, proto) = wire::WaylandClient::connect_and_bind(&socket_path)?;
             let mut surface = Self::new();
             surface.protocol = proto;
             surface.wire = Some(wire);
@@ -1003,7 +1790,7 @@ impl WaylandWindowSurface {
             Err(forma_runtime::capability_denied(
                 "shell.linux.wayland",
                 format!(
-                    "Wayland native socket transport requires target_os=linux and feature linux-wayland (display='{display_name}', socket='{}')",
+                    "Wayland client transport requires target_os=linux and feature linux-wayland (display='{display_name}', socket='{}')",
                     socket_path.display()
                 ),
             ))
@@ -1035,6 +1822,39 @@ impl WaylandWindowSurface {
         self.protocol
     }
 
+    /// 排空累积的原生指针/滚轮/按键事件（供 `tick_with_inputs` 消费）。
+    pub fn take_native_events(&mut self) -> Vec<NativeEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
+        self.core.drain_native()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn pump_wire_events(&mut self) {
+        let Some(wire) = self.wire.as_mut() else {
+            return;
+        };
+        wire.dispatch_nonblocking();
+        for ev in wire.state.shell_events.drain(..) {
+            if let ShellEvent::Resized {
+                id,
+                width,
+                height,
+                scale_factor,
+            } = ev
+                && let Some(entry) = self.core.get_mut(id)
+            {
+                entry.width = width;
+                entry.height = height;
+                entry.scale_factor = scale_factor;
+            }
+            self.core.push_event(ev);
+        }
+        for ev in wire.state.native_events.drain(..) {
+            self.core.push_native(ev);
+        }
+    }
+
     /// 更新 `zwp_text_input_v3` 预编辑文本（空串取消组合并保持 Undo 干净）。
     pub fn push_ime_preedit(&mut self, text: &str, cursor_utf16: u32) {
         let ev = self.ime.set_preedit(text, cursor_utf16);
@@ -1060,24 +1880,32 @@ impl WaylandWindowSurface {
 
     /// 注入键盘修饰键快照。
     pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
-        self.last_modifiers = modifiers;
+        self.seat.set_modifiers(modifiers);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.state.seat_state.set_modifiers(modifiers);
+        }
     }
 
     /// 最近一次修饰键位掩码。
     #[must_use]
     pub const fn last_modifiers(&self) -> KeyModifiers {
-        self.last_modifiers
+        self.seat.modifiers()
     }
 
     /// 注入指针按键快照。
     pub fn set_pointer_button(&mut self, button: PointerButton) {
-        self.last_pointer_button = Some(button);
+        self.seat.set_pointer_button(button);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.state.seat_state.set_pointer_button(button);
+        }
     }
 
     /// 最近一次指针按键。
     #[must_use]
     pub const fn last_pointer_button(&self) -> Option<PointerButton> {
-        self.last_pointer_button
+        self.seat.last_pointer_button()
     }
 
     /// 更新有界多指触控快照（最多 10 点）。
@@ -1213,18 +2041,41 @@ impl WaylandWindowSurface {
 impl Surface for WaylandWindowSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        let (wl_surface_id, xdg_surface_id, xdg_toplevel_id, scale) = {
-            let scale = spec.scale_factor.round().max(1.0) as u32;
-            let Some(wire) = self.wire.as_mut() else {
+        {
+            if self.wire.is_none() {
                 return Err(forma_runtime::capability_denied(
                     "shell.linux.wayland",
                     "WaylandWindowSurface is not connected to a compositor",
                 ));
-            };
-            let (wl_surface_id, xdg_surface_id, xdg_toplevel_id) =
-                wire.create_toplevel(&spec.title)?;
-            (wl_surface_id, xdg_surface_id, xdg_toplevel_id, scale)
-        };
+            }
+            let scale = spec.scale_factor.round().max(1.0) as u32;
+            let phys_w = spec.width.max(1).saturating_mul(scale);
+            let phys_h = spec.height.max(1).saturating_mul(scale);
+            let placeholder = WaylandShmBuffer::default();
+            let wire = self.wire.as_mut();
+            let id = self
+                .core
+                .insert_window_with(placeholder, spec, true, |win_id| {
+                    let Some(wire) = wire else {
+                        return Err(forma_runtime::capability_denied(
+                            "shell.linux.wayland",
+                            "WaylandWindowSurface is not connected to a compositor",
+                        ));
+                    };
+                    wire.create_toplevel(
+                        win_id,
+                        &spec.title,
+                        spec.width,
+                        spec.height,
+                        spec.scale_factor,
+                    )?;
+                    WaylandShmBuffer::new(phys_w, phys_h)
+                })?;
+            self.protocol.logical_width = spec.width.max(1);
+            self.protocol.logical_height = spec.height.max(1);
+            self.protocol.scale_factor = scale;
+            Ok(id)
+        }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
         {
             let _ = spec;
@@ -1233,72 +2084,31 @@ impl Surface for WaylandWindowSurface {
                 "WaylandWindowSurface is not connected to a compositor",
             ))
         }
-        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        {
-            let phys_w = spec.width.max(1).saturating_mul(scale);
-            let phys_h = spec.height.max(1).saturating_mul(scale);
-            let mut shm = match WaylandShmBuffer::new(phys_w, phys_h) {
-                Ok(buf) => buf,
-                Err(err) => {
-                    if let Some(wire) = self.wire.as_mut() {
-                        wire.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
-                    }
-                    return Err(err);
-                }
-            };
-            shm.wl_surface_id = wl_surface_id;
-            shm.xdg_surface_id = xdg_surface_id;
-            shm.xdg_toplevel_id = xdg_toplevel_id;
-            self.protocol.logical_width = spec.width.max(1);
-            self.protocol.logical_height = spec.height.max(1);
-            self.protocol.scale_factor = scale;
-            Ok(self.core.insert_window(shm, spec, true))
-        }
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
         self.core.drain_events()
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        let was_open = self.core.close_window_checked(id, "Wayland")?.is_some();
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        let wire_ids = self.core.close_window_checked(id, "Wayland")?.map(|entry| {
-            let ids = (
-                entry.handle.wl_surface_id,
-                entry.handle.xdg_surface_id,
-                entry.handle.xdg_toplevel_id,
-            );
-            entry.handle.wl_surface_id = 0;
-            entry.handle.xdg_surface_id = 0;
-            entry.handle.xdg_toplevel_id = 0;
-            ids
-        });
-        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if let (Some(wire), Some((wl_surface_id, xdg_surface_id, xdg_toplevel_id))) =
-            (self.wire.as_mut(), wire_ids)
-        {
-            wire.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+        if was_open && let Some(wire) = self.wire.as_mut() {
+            wire.destroy_window(id);
         }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
-        {
-            let _ = self.core.close_window_checked(id, "Wayland")?;
-        }
+        let _ = was_open;
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        let entry = self.core.set_title_checked(id, title, "Wayland")?;
+        let _ = self.core.set_title_checked(id, title, "Wayland")?;
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        {
-            let toplevel_id = entry.handle.xdg_toplevel_id;
-            if let Some(wire) = self.wire.as_ref()
-                && toplevel_id != 0
-            {
-                wire.set_toplevel_title(toplevel_id, title)?;
-            }
+        if let Some(wire) = self.wire.as_ref() {
+            wire.set_title(id, title);
         }
-        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
-        let _ = entry;
         Ok(())
     }
 
@@ -1320,7 +2130,7 @@ impl Surface for WaylandWindowSurface {
 
     fn capabilities(&self) -> PlatformCapabilities {
         if self.is_compositor_connected() {
-            PlatformCapabilities::PRESENT_PIXELS
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
         } else {
             PlatformCapabilities::NONE
         }
@@ -1353,7 +2163,7 @@ impl PresentTarget for WaylandWindowSurface {
             }
         };
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        let (wl_surface_id, stride, expected) = {
+        let (stride, expected) = {
             let entry = self
                 .core
                 .get_mut(window)
@@ -1364,11 +2174,7 @@ impl PresentTarget for WaylandWindowSurface {
             entry
                 .handle
                 .commit_rgba(&pixels.rgba, pixels.width, pixels.height, &damage)?;
-            (
-                entry.handle.wl_surface_id,
-                entry.handle.stride,
-                entry.handle.byte_len(),
-            )
+            (entry.handle.stride, entry.handle.byte_len())
         };
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
         {
@@ -1379,11 +2185,9 @@ impl PresentTarget for WaylandWindowSurface {
             ))
         }
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if let Some(wire) = self.wire.as_mut()
-            && wl_surface_id != 0
-        {
+        if let Some(wire) = self.wire.as_mut() {
             wire.commit_shm_frame(
-                wl_surface_id,
+                window,
                 &pixels.rgba[..expected],
                 pixels.width,
                 pixels.height,
@@ -1418,7 +2222,6 @@ mod tests {
         let mut shm = WaylandShmBuffer::new(100, 50).unwrap();
         assert_eq!(shm.size(), (100, 50));
 
-        // Resize to 2x HiDPI 120x60 -> 240x120 physical pixels.
         shm.resize(240, 120).unwrap();
         assert_eq!(shm.size(), (240, 120));
 
@@ -1436,9 +2239,238 @@ mod tests {
     }
 
     #[test]
+    fn double_buffer_tracker_alternates_slots_and_ignores_stale_releases() {
+        let mut tracker = DoubleBufferTracker::new(1);
+        assert_eq!(tracker.acquire_free_slot(), Some(0));
+        assert_eq!(tracker.acquire_free_slot(), Some(1));
+        assert_eq!(tracker.acquire_free_slot(), None);
+        assert!(tracker.is_in_use(0) && tracker.is_in_use(1));
+
+        // Stale generation release must be ignored.
+        assert!(!tracker.release_slot(0, 0));
+        assert!(tracker.is_in_use(0));
+        assert!(!tracker.release_slot(2, 1));
+
+        assert!(tracker.release_slot(0, 1));
+        assert_eq!(tracker.acquire_free_slot(), Some(0));
+
+        tracker.rotate_generation();
+        assert_eq!(tracker.generation(), 2);
+        assert!(!tracker.release_slot(1, 1));
+        assert!(!tracker.is_in_use(0) && !tracker.is_in_use(1));
+    }
+
+    #[test]
+    fn xdg_configure_ping_pong_and_close_state_machine() {
+        let mut cfg = WaylandConfigureState::default();
+        assert!(!cfg.is_configured());
+        assert_eq!(cfg.on_ping(42), 42);
+        assert_eq!(cfg.last_pong_serial(), Some(42));
+
+        // Zero dimensions mean client-chosen size.
+        cfg.on_toplevel_configure(0, 0);
+        let (ack1, sz1) = cfg.on_surface_configure(100);
+        assert_eq!((ack1, sz1), (100, None));
+        assert!(cfg.is_configured());
+        assert_eq!(cfg.last_ack_serial(), Some(100));
+
+        cfg.on_toplevel_configure(800, 600);
+        let (ack2, sz2) = cfg.on_surface_configure(101);
+        assert_eq!((ack2, sz2), (101, Some((800, 600))));
+
+        cfg.on_close();
+        assert!(cfg.is_close_requested());
+    }
+
+    #[test]
+    fn wl_seat_state_maps_pointer_keyboard_modifiers_and_repeat_info() {
+        let mut seat = WaylandSeatState::new();
+        let win = WindowId(7);
+
+        // Pointer enter / motion / button / axis / leave.
+        assert_eq!(
+            seat.on_pointer_enter(win, 10.5, 20.0),
+            NativeEvent::PointerMoved {
+                id: win,
+                x: 10.5,
+                y: 20.0,
+            }
+        );
+        assert_eq!(
+            seat.on_pointer_motion(30.0, 40.0),
+            Some(NativeEvent::PointerMoved {
+                id: win,
+                x: 30.0,
+                y: 40.0,
+            })
+        );
+        assert_eq!(
+            seat.on_pointer_button(BTN_RIGHT, true),
+            Some(NativeEvent::PointerPressed {
+                id: win,
+                x: 30.0,
+                y: 40.0,
+            })
+        );
+        assert_eq!(seat.last_pointer_button(), Some(PointerButton::Secondary));
+        assert_eq!(
+            seat.on_pointer_button(BTN_RIGHT, false),
+            Some(NativeEvent::PointerReleased {
+                id: win,
+                x: 30.0,
+                y: 40.0,
+            })
+        );
+        assert_eq!(
+            seat.on_pointer_axis(true, -15.0),
+            Some(NativeEvent::Wheel {
+                id: win,
+                x: 30.0,
+                y: 40.0,
+                delta_y: -15.0,
+            })
+        );
+        assert_eq!(seat.on_pointer_axis(false, 12.0), None);
+        seat.on_pointer_leave(win);
+        assert_eq!(seat.on_pointer_motion(1.0, 2.0), None);
+
+        // Keyboard enter / repeat / modifiers / key / text / leave.
+        assert_eq!(
+            seat.on_keyboard_enter(win),
+            ShellEvent::FocusChanged {
+                id: win,
+                focused: true,
+            }
+        );
+        seat.on_keyboard_repeat_info(30, 400);
+        assert_eq!(seat.repeat_info(), (30, 400));
+        seat.on_keyboard_repeat_info(-5, -10);
+        assert_eq!(seat.repeat_info(), (0, 0));
+
+        // Plain 'a' emits TextInput, no NativeEvent.
+        assert_eq!(
+            seat.on_keyboard_key(30, true),
+            (
+                None,
+                Some(ShellEvent::TextInput {
+                    id: win,
+                    text: "a".to_owned(),
+                })
+            )
+        );
+        // Shift + 'a' emits uppercase 'A'.
+        seat.on_keyboard_modifiers(XKB_MOD_SHIFT, 0, 0);
+        assert!(seat.modifiers().contains(KeyModifiers::SHIFT));
+        assert_eq!(
+            seat.on_keyboard_key(30, true),
+            (
+                None,
+                Some(ShellEvent::TextInput {
+                    id: win,
+                    text: "A".to_owned(),
+                })
+            )
+        );
+        // Shift + Tab emits NativeEvent::KeyPressed with shift=true, no TextInput.
+        assert_eq!(
+            seat.on_keyboard_key(EVDEV_KEY_TAB, true),
+            (
+                Some(NativeEvent::KeyPressed {
+                    id: win,
+                    key: NativeKey::Tab,
+                    shift: true,
+                }),
+                None
+            )
+        );
+        // Ctrl shortcut suppresses TextInput.
+        seat.on_keyboard_modifiers(XKB_MOD_CTRL, 0, 0);
+        assert_eq!(seat.on_keyboard_key(30, true), (None, None));
+        assert_eq!(seat.on_keyboard_key(30, false), (None, None));
+
+        // Modifier key tracking via evdev keycodes.
+        seat.on_keyboard_modifiers(0, 0, 0);
+        assert_eq!(seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, true), (None, None));
+        assert!(seat.modifiers().contains(KeyModifiers::META));
+        assert_eq!(
+            seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, false),
+            (None, None)
+        );
+        assert!(!seat.modifiers().contains(KeyModifiers::META));
+
+        // Unknown evdev keycode never maps to Escape.
+        assert_eq!(evdev_key_to_native(999), None);
+        assert_eq!(
+            seat.on_keyboard_leave(win),
+            Some(ShellEvent::FocusChanged {
+                id: win,
+                focused: false,
+            })
+        );
+    }
+
+    #[test]
+    fn xdg_runtime_dir_validation_rejects_missing_relative_and_traversal() {
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("rel/dir"),
+            Some("/run/../tmp"),
+        ] {
+            assert!(matches!(
+                validate_xdg_runtime_dir(bad),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+        assert_eq!(
+            validate_xdg_runtime_dir(Some("/run/user/1000")).unwrap(),
+            PathBuf::from("/run/user/1000")
+        );
+    }
+
+    #[test]
+    fn rgba_to_argb8888_swaps_red_and_blue_channels() {
+        let mut out = Vec::new();
+        rgba_to_argb8888_into(&[0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80], &mut out);
+        assert_eq!(out, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+    }
+
+    #[test]
+    fn clip_damage_rect_clamps_and_discards_empty_or_nonfinite() {
+        assert_eq!(
+            clip_damage_rect(
+                Rect {
+                    x: -2.0,
+                    y: 1.2,
+                    width: 10.5,
+                    height: 20.3,
+                },
+                100,
+                50
+            ),
+            Some((0, 1, 9, 21))
+        );
+        assert_eq!(
+            clip_damage_rect(
+                Rect {
+                    x: f32::NAN,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                100,
+                50
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn wayland_disconnected_surface_reports_empty_caps_and_denies_open_present() {
         let mut surface = WaylandWindowSurface::new();
         assert!(!surface.is_compositor_connected());
+        assert_eq!(surface.capabilities(), PlatformCapabilities::NONE);
         assert!(surface.capabilities().is_empty());
         assert!(matches!(
             surface.open(&WindowSpec::new("wayland-test", 100, 50)),
@@ -1531,78 +2563,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn wayland_wire_codec_encodes_and_decodes_frames_with_padding() {
-        // wl_display.get_registry(new_id = 2)
-        let get_reg = encode_request(
-            WL_DISPLAY_ID,
-            WL_DISPLAY_OP_GET_REGISTRY,
-            &2u32.to_le_bytes(),
-        )
-        .unwrap();
-        assert_eq!(get_reg.len(), 12);
-        assert_eq!(
-            &get_reg,
-            &[
-                0x01, 0x00, 0x00, 0x00, // object_id = 1
-                0x01, 0x00, 0x0c, 0x00, // opcode = 1, size = 12
-                0x02, 0x00, 0x00, 0x00, // new_id = 2
-            ]
-        );
-
-        // wl_registry.bind string padding ("wl_shm" -> len 7 with NUL, padded to 8).
-        let mut bind_payload = Vec::new();
-        bind_payload.extend_from_slice(&7u32.to_le_bytes());
-        encode_wl_string("wl_shm", &mut bind_payload).unwrap();
-        bind_payload.extend_from_slice(&1u32.to_le_bytes());
-        bind_payload.extend_from_slice(&3u32.to_le_bytes());
-        assert_eq!(bind_payload.len(), 4 + 4 + 8 + 4 + 4);
-        assert_eq!(&bind_payload[4..8], &7u32.to_le_bytes());
-        assert_eq!(&bind_payload[8..16], b"wl_shm\0\0");
-
-        let bind_frame = encode_request(2, WL_REGISTRY_OP_BIND, &bind_payload).unwrap();
-        assert_eq!(bind_frame.len(), 32);
-
-        // Decode concatenated get_registry + xdg_wm_base.ping + incomplete trailing header.
-        let ping = encode_request(5, XDG_WM_BASE_EV_PING, &0x42u32.to_le_bytes()).unwrap();
-        let mut stream = Vec::new();
-        stream.extend_from_slice(&get_reg);
-        stream.extend_from_slice(&ping);
-        stream.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00]); // claims 16 B, only 8 B present
-        let (events, consumed) = decode_events(&stream).unwrap();
-        assert_eq!(consumed, get_reg.len() + ping.len());
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].object_id, WL_DISPLAY_ID);
-        assert_eq!(events[0].opcode, WL_DISPLAY_OP_GET_REGISTRY);
-        assert_eq!(events[0].payload, 2u32.to_le_bytes());
-        assert_eq!(events[1].object_id, 5);
-        assert_eq!(events[1].opcode, XDG_WM_BASE_EV_PING);
-        assert_eq!(events[1].payload, 0x42u32.to_le_bytes());
-
-        // Reject malformed size < 8 and misaligned size % 4 != 0.
-        let too_small = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00];
-        assert!(matches!(
-            decode_events(&too_small),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        let misaligned = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
-        assert!(matches!(
-            decode_events(&misaligned),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        // Unaligned request payload is rejected.
-        assert!(matches!(
-            encode_request(1, 0, &[1, 2, 3]),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        // Embedded NUL byte in wl_string is rejected.
-        let mut nul_buf = Vec::new();
-        assert!(matches!(
-            encode_wl_string("a\0b", &mut nul_buf),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-    }
-
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     #[test]
     fn wayland_live_compositor_shm_roundtrip_when_display_available() {
@@ -1615,6 +2575,10 @@ mod tests {
         let mut surface = WaylandWindowSurface::connect_display().unwrap();
         assert!(surface.is_compositor_connected());
         assert!(surface.protocol_state().is_ready());
+        assert_eq!(
+            surface.capabilities(),
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+        );
 
         let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
         spec.scale_factor = 1.0;
@@ -1684,6 +2648,8 @@ mod tests {
         assert_eq!(surface.wire_frames_committed(), 3);
 
         surface.set_title(id, "forma-live-wl-renamed").unwrap();
+        let _ = surface.poll();
+        let _ = surface.take_native_events();
         surface.close(id).unwrap();
         assert!(!surface.is_open(id));
     }

@@ -15,7 +15,10 @@ use crate::input::{
     DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, GestureBinding, GestureOutcome,
     expand_hit_slop, rect_contains,
 };
-use crate::motion::{ScrollInertia, TransitionSpec};
+use crate::modifier::{
+    ModifierTransition, TRANSITION_OPACITY, TRANSITION_SCALE, TRANSITION_TRANSLATE,
+};
+use crate::motion::{ScrollInertia, SpringTier, TransitionSpec};
 
 impl FrameEngine {
     // -----------------------------------------------------------------------
@@ -31,6 +34,8 @@ impl FrameEngine {
                 &self.scene.styles,
                 &self.cache,
                 &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
             );
             self.last_geometry_root = Some(root);
         }
@@ -53,6 +58,8 @@ impl FrameEngine {
             &self.scene.styles,
             &self.cache,
             &self.motion,
+            &self.visual.opacity,
+            &self.scene.z_indices,
         );
         scratch.insert(built)
     }
@@ -103,6 +110,8 @@ impl FrameEngine {
                 &self.scene.styles,
                 &self.cache,
                 &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
             );
             temp = built;
             &temp
@@ -549,18 +558,49 @@ impl FrameEngine {
         self.motion_physics = physics;
     }
 
-    /// 启动子树入场过渡(标记几何/绘制脏)。
+    /// 启动子树入场过渡(标记几何/绘制脏;若节点声明了 `transitions` 则按其掩码构建)。
     pub fn begin_enter_transition(&mut self, node: NodeId) {
         if self.visual.adaptive_env.reduced_motion || self.scene.tree.children(node).is_err() {
             return;
         }
+        let spec = self.effective_enter_transition(node);
         self.motion.begin_enter(
             node,
-            TransitionSpec::fade_rise(),
+            spec,
             self.motion_physics,
             self.visual.adaptive_env.reduced_motion,
         );
         self.scene.mark_geometry_dirty();
+    }
+
+    fn effective_enter_transition(&self, node: NodeId) -> TransitionSpec {
+        let Some(rules) = self.node_transitions.get(node) else {
+            return TransitionSpec::fade_rise();
+        };
+        let mut mask = 0u16;
+        for rule in rules {
+            match *rule {
+                ModifierTransition::Spring { property_mask, .. }
+                | ModifierTransition::LinearMs { property_mask, .. } => mask |= property_mask,
+            }
+        }
+        let reduced = self.visual.adaptive_env.reduced_motion;
+        TransitionSpec {
+            spatial: SpringTier::Fast,
+            effects: SpringTier::Default,
+            offset_dp: if !reduced && (mask & TRANSITION_TRANSLATE) != 0 {
+                (0.0, 8.0)
+            } else {
+                (0.0, 0.0)
+            },
+            scale_from: if !reduced && (mask & TRANSITION_SCALE) != 0 {
+                0.92
+            } else {
+                1.0
+            },
+            fade: (mask & TRANSITION_OPACITY) != 0,
+            shared_key: None,
+        }
     }
 
     fn max_scroll(&self, node: NodeId) -> f32 {
@@ -606,8 +646,14 @@ impl FrameEngine {
         let prev = self.ax.focus();
         self.focus_trap_stack.push((trap_root, prev));
         let mut focusables = Vec::new();
-        self.input
-            .collect_focusables(&self.scene.tree, &self.ax, trap_root, &mut focusables)?;
+        self.input.collect_focusables(
+            &self.scene.tree,
+            &self.ax,
+            trap_root,
+            &self.focusables,
+            &self.focus_orders,
+            &mut focusables,
+        )?;
         if let Some(&first) = focusables.first() {
             let _ = self.ax.set_focus(Some(first));
             self.scene.mark_paint_dirty();
@@ -640,8 +686,14 @@ impl FrameEngine {
     pub fn focus_step(&mut self, root: NodeId, forward: bool) -> Result<(), FormaError> {
         let prev = self.ax.focus();
         let scope_root = self.active_focus_trap().unwrap_or(root);
-        self.input
-            .focus_step(&self.scene.tree, &mut self.ax, scope_root, forward)?;
+        self.input.focus_step(
+            &self.scene.tree,
+            &mut self.ax,
+            scope_root,
+            &self.focusables,
+            &self.focus_orders,
+            forward,
+        )?;
         if self.ax.focus() != prev {
             self.scene.mark_paint_dirty();
         }

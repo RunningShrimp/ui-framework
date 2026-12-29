@@ -291,7 +291,7 @@ pub fn mount(
     validate_ax_relations(&ctx)?;
     draft.commands.push(UiCommand::Commit { root: cmd_root });
     executor.apply_batch(engine, &draft.commands)?;
-    let finalized = apply_post_batch(engine, &executor, ctx, &[], draft.resolved_tokens)?;
+    let finalized = apply_post_batch(engine, &executor, ctx, &[])?;
     let root = executor
         .node_id(cmd_root)
         .ok_or_else(|| FormaError::InvalidOperation {
@@ -351,13 +351,7 @@ pub fn update(
         root: mounted.cmd_root,
     });
     mounted.executor.apply_batch(engine, &draft.commands)?;
-    let finalized = apply_post_batch(
-        engine,
-        &mounted.executor,
-        ctx,
-        &mounted.ax_relations,
-        draft.resolved_tokens,
-    )?;
+    let finalized = apply_post_batch(engine, &mounted.executor, ctx, &mounted.ax_relations)?;
     mounted.semantics = finalized.semantics;
     mounted.actions = finalized.actions;
     mounted.agent_actions = finalized.agent_actions;
@@ -424,7 +418,6 @@ struct PendingTextPayload {
 struct PendingElementExtras {
     id: CommandNodeId,
     surface_material: Option<ResolvedMaterial>,
-    shadow: Option<BoxShadowSpec>,
     dynamic_paint: Option<CustomPaint>,
     scroll_offset: Option<f32>,
     gestures: Vec<(GestureBinding, Option<CommandId>, Option<CallbackId>)>,
@@ -434,7 +427,6 @@ struct PendingElementExtras {
 struct EmitCtx {
     semantics: Vec<(CommandNodeId, Role, String, AxStates)>,
     actions: Vec<(String, CommandNodeId)>,
-    agent_actions: Vec<(String, String, RiskTier, CommandNodeId)>,
     overlays: Vec<(CommandNodeId, OverlaySpec)>,
     text_payloads: Vec<PendingTextPayload>,
     element_extras: Vec<PendingElementExtras>,
@@ -735,7 +727,6 @@ fn apply_post_batch(
     executor: &UiCommandExecutor,
     ctx: EmitCtx,
     prev_ax_relations: &[(CommandNodeId, AxRelation)],
-    resolved_tokens: ResolvedTokenSet,
 ) -> Result<FinalizedCtx, FormaError> {
     // 文本叶子精确排版(字号/字重/行高/富文本 span)与前景色绑定。
     for entry in &ctx.text_payloads {
@@ -788,9 +779,6 @@ fn apply_post_batch(
             engine.bind_surface_material(node, Some(material));
         } else {
             engine.bind_surface_material(node, None);
-        }
-        if let Some(shadow) = extra.shadow {
-            engine.set_shadow(node, Some(shadow));
         }
         if let Some(paint) = extra.dynamic_paint {
             engine.set_custom_paint(node, Some(paint));
@@ -849,8 +837,6 @@ fn apply_post_batch(
         }
     }
 
-    let _ = resolved_tokens;
-
     let mut semantics = Vec::with_capacity(ctx.semantics.len());
     for (id, role, name, states) in ctx.semantics {
         let node = executor
@@ -874,19 +860,18 @@ fn apply_post_batch(
             })?;
         actions.push(ActionRef { name, node });
     }
-    let mut agent_actions = Vec::with_capacity(ctx.agent_actions.len());
-    for (name, description, risk, id) in ctx.agent_actions {
-        let node = executor
-            .node_id(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: format!("unresolved agent action CommandNodeId {}", id.0),
-            })?;
-        agent_actions.push(AgentActionRef {
-            name,
-            description,
-            risk,
-            node,
-        });
+    let mut agent_actions = Vec::new();
+    for &(id, _) in &ctx.node_keys {
+        if let Some(node) = executor.node_id(id) {
+            for (name, description, risk) in engine.agent_actions(node) {
+                agent_actions.push(AgentActionRef {
+                    name,
+                    description,
+                    risk,
+                    node,
+                });
+            }
+        }
     }
     let mut overlays = Vec::with_capacity(ctx.overlays.len());
     for (id, spec) in ctx.overlays {
@@ -1139,14 +1124,6 @@ impl EmitCtx {
                     states_set = states_set.union(effective_set).minus(*clear);
                     states_clear = states_clear.union(*clear).minus(effective_set);
                 }
-                ModifierOp::AgentAction {
-                    name,
-                    description,
-                    risk,
-                } => {
-                    self.agent_actions
-                        .push((name.clone(), description.clone(), *risk, id));
-                }
                 _ => {}
             }
         }
@@ -1285,10 +1262,6 @@ impl<'a> MountDraft<'a> {
         }
         if let Some(name) = &element.action {
             ctx.actions.push((name.clone(), id));
-        }
-        if let Some(tool) = &element.agent {
-            ctx.agent_actions
-                .push((tool.name.clone(), tool.description.clone(), tool.risk, id));
         }
         let child_shrink = pin_children.then_some(0.0);
         for (idx, child) in element.children.iter().enumerate() {
@@ -1512,7 +1485,7 @@ impl<'a> MountDraft<'a> {
         }
 
         let resolved_shadow_level = element.shadow_level.and_then(shadow_level_to_box_shadow);
-        if let Some(shadow) = element.shadow {
+        if let Some(shadow) = element.shadow.or(resolved_shadow_level) {
             ops.push(ModifierOp::Shadow(shadow));
         }
         if element.overflow_hidden {
@@ -1547,6 +1520,14 @@ impl<'a> MountDraft<'a> {
             });
         }
 
+        if let Some(tool) = &element.agent {
+            ops.push(ModifierOp::AgentAction {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                risk: tool.risk,
+            });
+        }
+
         // 追加调用方正交 Modifier(左到右折算,允许覆盖或叠加以上字段)。
         ops.extend(element.modifier.ops.iter().cloned());
 
@@ -1559,11 +1540,6 @@ impl<'a> MountDraft<'a> {
         ctx.element_extras.push(PendingElementExtras {
             id,
             surface_material,
-            shadow: if element.shadow.is_none() {
-                resolved_shadow_level
-            } else {
-                None
-            },
             dynamic_paint,
             scroll_offset: element.scroll_offset,
             gestures: element.gestures.clone(),
@@ -1643,10 +1619,6 @@ impl<'a> MountDraft<'a> {
         }
         if let Some(name) = &new_element.action {
             ctx.actions.push((name.clone(), id));
-        }
-        if let Some(tool) = &new_element.agent {
-            ctx.agent_actions
-                .push((tool.name.clone(), tool.description.clone(), tool.risk, id));
         }
         let child_shrink = pin_children.then_some(0.0);
 

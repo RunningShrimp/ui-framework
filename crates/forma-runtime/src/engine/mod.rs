@@ -19,17 +19,20 @@ use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
     FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
     LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome,
-    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, TouchBatch,
-    VirtualClock, run_layout_passes,
+    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier, SurfaceRole,
+    TouchBatch, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
-    LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
+    Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
 };
 use forma_text::{CacheStats, TextEngine};
 
 use crate::bridge::TextBridgeAdapter;
 use crate::geometry::GeometryIndex;
 use crate::input::{GestureOutcome, InputRouter};
+use crate::modifier::{
+    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
+};
 use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -59,6 +62,9 @@ const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
 /// 脏矩形上限:超过则退化为整视口重绘(避免宿主端逐项开销失控)。
 const MAX_DAMAGE_RECTS: usize = 32;
+
+/// `content_clamp_ch` 换算像素宽度的保守字符均宽系数(em)。
+const CH_WIDTH_EM: f32 = 0.6;
 
 /// 浮层类别(ADR-021:G3 Overlay Portal 栈)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -276,6 +282,26 @@ pub struct TableCounts {
     pub shadows: usize,
     /// `custom_paint` 自定义绘制表条目数。
     pub custom_paint: usize,
+    /// `visual.opacity` 节点不透明度表条目数。
+    pub opacity: usize,
+    /// `scene.z_indices` 节点层级表条目数。
+    pub z_indices: usize,
+    /// `scene.content_clamps` 节点行宽上限表条目数。
+    pub content_clamps: usize,
+    /// `cursors` 节点光标形状表条目数。
+    pub cursors: usize,
+    /// `focusables` 节点显式可聚焦覆盖表条目数。
+    pub focusables: usize,
+    /// `focus_orders` 节点焦点顺序权重表条目数。
+    pub focus_orders: usize,
+    /// `ax_live_regions` 无障碍实时播报策略表条目数。
+    pub ax_live_regions: usize,
+    /// `node_transitions` 节点声明式过渡表条目数。
+    pub node_transitions: usize,
+    /// `when_states` 节点条件视觉状态覆盖表条目数。
+    pub when_states: usize,
+    /// `agent_actions` 节点 Agent 工具动作表条目数。
+    pub agent_actions: usize,
     /// `text_backgrounds` 富文本背景高亮表条目数。
     pub text_backgrounds: usize,
     /// `text_underlines` 富文本下划线表条目数。
@@ -357,6 +383,13 @@ pub struct FrameEngine {
     overlay_stack: Vec<OverlayEntry>,
     trapped_overlay_nodes: NodeTable<()>,
     command_handlers: NodeTable<Vec<CommandId>>,
+    cursors: NodeTable<CursorKind>,
+    focusables: NodeTable<bool>,
+    focus_orders: NodeTable<i16>,
+    ax_live_regions: NodeTable<LiveRegion>,
+    node_transitions: NodeTable<Vec<ModifierTransition>>,
+    when_states: NodeTable<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
+    agent_actions: NodeTable<Vec<(String, String, RiskTier)>>,
     shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
@@ -408,6 +441,13 @@ impl FrameEngine {
             overlay_stack: Vec::new(),
             trapped_overlay_nodes: NodeTable::new(),
             command_handlers: NodeTable::new(),
+            cursors: NodeTable::new(),
+            focusables: NodeTable::new(),
+            focus_orders: NodeTable::new(),
+            ax_live_regions: NodeTable::new(),
+            node_transitions: NodeTable::new(),
+            when_states: NodeTable::new(),
+            agent_actions: NodeTable::new(),
             shortcut_bindings: Vec::new(),
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),
@@ -1264,6 +1304,33 @@ impl FrameEngine {
         let mut layout_passes = 0u32;
         let mut settle_round = 0u32;
         if relayout {
+            let clamped_styles = (!self.scene.content_clamps.is_empty()).then(|| {
+                let mut out = StyleTable::new();
+                self.scene.styles.for_each(|node, style| {
+                    out.insert(node, style.clone());
+                });
+                let text_scale = self.visual.adaptive_env.text_scale;
+                self.scene.content_clamps.for_each(|node, &max_ch| {
+                    let font_size = self
+                        .scene
+                        .leaf_texts
+                        .get(node)
+                        .map_or(16.0, |l| l.font_size);
+                    let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
+                    if let Some(style) = out.get_mut(node) {
+                        let next_max = match style.max_size.width.into_option() {
+                            Some(existing) if existing.is_finite() => existing.min(limit),
+                            _ => limit,
+                        };
+                        style.max_size.width = Dimension::length(next_max);
+                    } else {
+                        let mut style = Style::default();
+                        style.max_size.width = Dimension::length(limit);
+                        out.insert(node, style);
+                    }
+                });
+                out
+            });
             let mut prev_sizes: NodeTable<(f32, f32)> = NodeTable::new();
             if !full_relayout {
                 self.cache.for_each_final_layout(|id, layout| {
@@ -1272,6 +1339,7 @@ impl FrameEngine {
             }
             let mut round_dirty: Option<Vec<NodeId>> = (!full_relayout).then_some(dirty_nodes);
             loop {
+                let active_styles = clamped_styles.as_ref().unwrap_or(&self.scene.styles);
                 layout_passes += run_layout_passes(|_round| {
                     let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
                         .with_text_scale(self.visual.adaptive_env.text_scale);
@@ -1279,7 +1347,7 @@ impl FrameEngine {
                         &self.scene.tree,
                         root,
                         self.viewport,
-                        &self.scene.styles,
+                        active_styles,
                         &mut self.cache,
                         Some(&mut bridge),
                         round_dirty.as_deref(),

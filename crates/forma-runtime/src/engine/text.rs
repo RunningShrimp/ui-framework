@@ -11,6 +11,9 @@ use forma_layout::{LeafSpan, Size, Style};
 
 use super::FrameEngine;
 use crate::bridge::{text_spans_at_scale, text_style_at_scale};
+use crate::modifier::{
+    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
+};
 use crate::paint::CustomPaint;
 use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
 use crate::visual::NodeTokenInfo;
@@ -66,6 +69,13 @@ impl FrameEngine {
             self.state_store.remove_all_for_node(node);
             self.cache.remove_node(node);
             self.command_handlers.remove(node);
+            self.cursors.remove(node);
+            self.focusables.remove(node);
+            self.focus_orders.remove(node);
+            self.ax_live_regions.remove(node);
+            self.node_transitions.remove(node);
+            self.when_states.remove(node);
+            self.agent_actions.remove(node);
             let _ = self.ax.unregister(node);
             self.bus.remove_node_listeners(node);
             self.input.clear_if_captured(node);
@@ -204,6 +214,259 @@ impl FrameEngine {
         intent: Option<ActionIntent>,
     ) -> Result<(), FormaError> {
         self.scene.set_action_intent(node, intent)
+    }
+
+    /// 设置节点自身不透明度(`[0.0, 1.0]`;非有限值忽略,`1.0` 移除稀疏项)。
+    pub fn set_opacity(&mut self, node: NodeId, opacity: f32) {
+        if self.visual.set_opacity(node, opacity) {
+            self.scene.mark_geometry_dirty();
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点自身不透明度(默认 `1.0`)。
+    #[must_use]
+    pub fn opacity(&self, node: NodeId) -> f32 {
+        self.visual.node_opacity(node)
+    }
+
+    /// 设置或清除节点同父绘制层级(`z_index`,未设置视为 `0`)。
+    pub fn set_z_index(&mut self, node: NodeId, z_index: Option<i16>) {
+        let changed = match z_index {
+            Some(z) => self.scene.z_indices.insert(node, z) != Some(z),
+            None => self.scene.z_indices.remove(node).is_some(),
+        };
+        if changed {
+            self.scene.mark_geometry_dirty();
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点显式绘制层级(`z_index`)。
+    #[must_use]
+    pub fn z_index(&self, node: NodeId) -> Option<i16> {
+        self.scene.z_indices.get(node).copied()
+    }
+
+    /// 设置或清除节点行宽字符上限(`EI-03`,布局阶段钳制 `max_size.width`)。
+    pub fn set_content_clamp_ch(&mut self, node: NodeId, max_ch: Option<u16>) {
+        let changed = match max_ch {
+            Some(ch) => self.scene.content_clamps.insert(node, ch) != Some(ch),
+            None => self.scene.content_clamps.remove(node).is_some(),
+        };
+        if changed {
+            self.scene.mark_layout_node_dirty(node);
+        }
+    }
+
+    /// 查询节点行宽字符上限(`content_clamp_ch`)。
+    #[must_use]
+    pub fn content_clamp_ch(&self, node: NodeId) -> Option<u16> {
+        self.scene.content_clamps.get(node).copied()
+    }
+
+    /// 设置或清除节点指针光标形状。
+    pub fn set_cursor(&mut self, node: NodeId, cursor: Option<CursorKind>) {
+        match cursor {
+            Some(c) => {
+                self.cursors.insert(node, c);
+            }
+            None => {
+                self.cursors.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点自身显式光标形状。
+    #[must_use]
+    pub fn cursor(&self, node: NodeId) -> Option<CursorKind> {
+        self.cursors.get(node).copied()
+    }
+
+    /// 沿节点向祖先链解析生效光标形状(未声明时回退 [`CursorKind::Default`])。
+    #[must_use]
+    pub fn effective_cursor(&self, node: NodeId) -> CursorKind {
+        let mut cursor = Some(node);
+        while let Some(cur) = cursor {
+            if let Some(kind) = self.cursors.get(cur).copied() {
+                return kind;
+            }
+            cursor = self.scene.tree.parent(cur).ok().flatten();
+        }
+        CursorKind::Default
+    }
+
+    /// 设置或清除节点显式可聚焦覆盖(`None` 回退至 `Role::is_interactive()`)。
+    pub fn set_focusable(&mut self, node: NodeId, focusable: Option<bool>) {
+        match focusable {
+            Some(flag) => {
+                self.focusables.insert(node, flag);
+            }
+            None => {
+                self.focusables.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点显式可聚焦覆盖。
+    #[must_use]
+    pub fn focusable(&self, node: NodeId) -> Option<bool> {
+        self.focusables.get(node).copied()
+    }
+
+    /// 设置或清除节点 Tab 焦点顺序权重(升序排列,未设置视为 `0`)。
+    pub fn set_focus_order(&mut self, node: NodeId, order: Option<i16>) {
+        match order {
+            Some(weight) => {
+                self.focus_orders.insert(node, weight);
+            }
+            None => {
+                self.focus_orders.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点 Tab 焦点顺序权重。
+    #[must_use]
+    pub fn focus_order(&self, node: NodeId) -> Option<i16> {
+        self.focus_orders.get(node).copied()
+    }
+
+    /// 设置或清除节点无障碍实时播报策略(`ax_live`)。
+    pub fn set_ax_live(&mut self, node: NodeId, live: Option<LiveRegion>) {
+        let changed = match live {
+            Some(region) => self.ax_live_regions.insert(node, region) != Some(region),
+            None => self.ax_live_regions.remove(node).is_some(),
+        };
+        if changed {
+            let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+        }
+    }
+
+    /// 查询节点无障碍实时播报策略。
+    #[must_use]
+    pub fn ax_live(&self, node: NodeId) -> Option<LiveRegion> {
+        self.ax_live_regions.get(node).copied()
+    }
+
+    /// 查询全部已配置 `ax_live` 的 `(NodeId, LiveRegion)` 列表(无借用生命周期)。
+    #[must_use]
+    pub fn ax_live_entries(&self) -> Vec<(NodeId, LiveRegion)> {
+        let mut out = Vec::with_capacity(self.ax_live_regions.len());
+        self.ax_live_regions
+            .for_each(|node, &region| out.push((node, region)));
+        out
+    }
+
+    /// 设置节点声明式过渡列表(空列表自动移除稀疏项)。
+    pub fn set_transitions(&mut self, node: NodeId, transitions: Vec<ModifierTransition>) {
+        if transitions.is_empty() {
+            self.node_transitions.remove(node);
+        } else {
+            self.node_transitions.insert(node, transitions);
+        }
+    }
+
+    /// 查询节点声明式过渡列表(owned 副本)。
+    #[must_use]
+    pub fn transitions(&self, node: NodeId) -> Vec<ModifierTransition> {
+        self.node_transitions.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 设置节点条件视觉状态覆盖列表(空列表自动移除稀疏项)。
+    pub fn set_when_state(
+        &mut self,
+        node: NodeId,
+        rules: Vec<(VisualStateSelector, Vec<ModifierOp>)>,
+    ) {
+        if rules.is_empty() {
+            if self.when_states.remove(node).is_some() {
+                self.scene.mark_paint_dirty();
+            }
+        } else {
+            self.when_states.insert(node, rules);
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点条件视觉状态覆盖列表(owned 副本)。
+    #[must_use]
+    pub fn when_state(&self, node: NodeId) -> Vec<(VisualStateSelector, Vec<ModifierOp>)> {
+        self.when_states.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 返回节点当前由无障碍/焦点状态推导出的活跃视觉状态选择器。
+    #[must_use]
+    pub fn active_visual_states(&self, node: NodeId) -> Vec<VisualStateSelector> {
+        let mut active = Vec::new();
+        if self.ax.focus() == Some(node) {
+            active.push(VisualStateSelector::Focused);
+        }
+        if let Ok(states) = self.ax.states(node) {
+            if states.intersects(AxStates::DISABLED) {
+                active.push(VisualStateSelector::Disabled);
+            }
+            if states.intersects(AxStates::SELECTED) {
+                active.push(VisualStateSelector::Selected);
+            }
+            if states.intersects(AxStates::CHECKED) {
+                active.push(VisualStateSelector::Checked);
+            }
+        }
+        active
+    }
+
+    /// 按声明序解析节点在指定活跃视觉状态集合下命中的修饰操作。
+    #[must_use]
+    pub fn resolve_when_state_ops(
+        &self,
+        node: NodeId,
+        active: &[VisualStateSelector],
+    ) -> Vec<ModifierOp> {
+        let Some(rules) = self.when_states.get(node) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (selector, ops) in rules {
+            if active.contains(selector) {
+                out.extend(ops.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// 设置节点 Agent 工具动作列表(空列表自动移除稀疏项)。
+    pub fn set_agent_actions(
+        &mut self,
+        node: NodeId,
+        actions: Vec<(String, String, forma_kernel::RiskTier)>,
+    ) {
+        if actions.is_empty() {
+            if self.agent_actions.remove(node).is_some() {
+                let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+            }
+        } else {
+            self.agent_actions.insert(node, actions);
+            let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+        }
+    }
+
+    /// 查询节点 Agent 工具动作列表(owned 副本)。
+    #[must_use]
+    pub fn agent_actions(&self, node: NodeId) -> Vec<(String, String, forma_kernel::RiskTier)> {
+        self.agent_actions.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 查询全部已配置 Agent 工具动作的扁平列表(无借用生命周期)。
+    #[must_use]
+    pub fn agent_action_entries(&self) -> Vec<(NodeId, String, String, forma_kernel::RiskTier)> {
+        let mut out = Vec::new();
+        self.agent_actions.for_each(|node, list| {
+            for (name, description, risk) in list {
+                out.push((node, name.clone(), description.clone(), *risk));
+            }
+        });
+        out
     }
 
     // -----------------------------------------------------------------------

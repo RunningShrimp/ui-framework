@@ -151,8 +151,9 @@ impl Surface for IosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self.core.close_window(id);
-        self.release_buffer();
+        if self.core.close_window_checked(id, "iOS")?.is_some() {
+            self.release_buffer();
+        }
         Ok(())
     }
 
@@ -223,5 +224,189 @@ impl PresentTarget for IosSurface {
             })?;
         buf.blit_bgra(&self.bgra, pixels.width, pixels.height)?;
         Ok(PresentOutcome::PresentedFull)
+    }
+}
+
+#[cfg(all(test, target_os = "ios"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use forma_kernel::{PixelBuffer, RecordedSceneFrame};
+    use forma_runtime::native::NativeKey;
+
+    use super::*;
+    use crate::ios::keymap::HID_USAGE_RETURN_OR_ENTER;
+
+    fn dummy_layer() -> OpaqueLayerHandle {
+        OpaqueLayerHandle::from_raw_addr(0x1000).unwrap()
+    }
+
+    fn test_frame(width: u32, height: u32) -> PresentFrame {
+        let pixels = PixelBuffer {
+            width,
+            height,
+            rgba: vec![0x42; (width * height * 4) as usize],
+        };
+        PresentFrame::CpuPixels {
+            pixels: Arc::new(pixels),
+            damage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ios_surface_capabilities_only_advertise_present_pixels() {
+        let surface = IosSurface::new();
+        assert_eq!(surface.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::MULTI_WINDOW)
+        );
+        assert!(!surface.capabilities().contains(PlatformCapabilities::IME));
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CLIPBOARD)
+        );
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::SAFE_AREA)
+        );
+        assert_eq!(surface.pixel_buffer(), None);
+        assert!(format!("{surface:?}").contains("IosSurface"));
+    }
+
+    #[test]
+    fn ios_surface_open_requires_attached_layer() {
+        let mut surface = IosSurface::new();
+        assert!(matches!(
+            surface.open(&WindowSpec::new("ios", 100, 100)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn ios_surface_unknown_window_close_and_query_guards() {
+        let mut surface = IosSurface::new();
+        let unknown = WindowId(999);
+        assert_eq!(Surface::size(&surface, unknown), None);
+        assert_eq!(surface.scale_factor(unknown), None);
+        assert!(!surface.is_open(unknown));
+        assert!(matches!(
+            surface.close(unknown),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.set_title(unknown, "x"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.request_redraw(unknown),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(surface.pixel_buffer(), None);
+    }
+
+    #[test]
+    fn ios_surface_present_frame_rejects_scene_direct_and_closed_window() {
+        let mut surface = IosSurface::new();
+        assert!(matches!(
+            surface.present_frame(
+                WindowId(42),
+                PresentFrame::SceneDirect {
+                    scene: Arc::new(RecordedSceneFrame {
+                        frame_index: 0,
+                        items: Vec::new(),
+                    }),
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.present_frame(WindowId(42), test_frame(4, 4)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        surface.attach_layer(dummy_layer()).unwrap();
+        let id = surface.open(&WindowSpec::new("ios", 16, 16)).unwrap();
+        surface.close(id).unwrap();
+        assert!(!surface.is_open(id));
+        // Repeated close on an already-closed known window is idempotent.
+        surface.close(id).unwrap();
+        assert_eq!(surface.pixel_buffer(), None);
+        assert!(matches!(
+            surface.present_frame(id, test_frame(4, 4)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn ios_surface_resize_releases_buffer_and_emits_resized_event() {
+        let mut surface = IosSurface::new();
+        surface.attach_layer(dummy_layer()).unwrap();
+        let id = surface.open(&WindowSpec::new("ios", 4, 4)).unwrap();
+        assert_eq!(surface.poll(), vec![ShellEvent::Opened { id }]);
+
+        let outcome = surface.present_frame(id, test_frame(4, 4)).unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert!(surface.pixel_buffer().is_some());
+
+        surface.resize(8, 6);
+        assert_eq!(surface.pixel_buffer(), None);
+        let events = surface.poll();
+        assert!(matches!(
+            events.as_slice(),
+            [ShellEvent::Resized {
+                id: ev_id,
+                width: 8,
+                height: 6,
+                ..
+            }] if *ev_id == id
+        ));
+        surface.close(id).unwrap();
+        assert_eq!(surface.pixel_buffer(), None);
+    }
+
+    #[test]
+    fn ios_surface_events_push_and_drain_safely() {
+        let mut surface = IosSurface::new();
+        surface.attach_layer(dummy_layer()).unwrap();
+        let id = surface.open(&WindowSpec::new("ios", 32, 32)).unwrap();
+        let _ = surface.poll();
+
+        // Unknown HID usage (0xFFFF) must be ignored rather than emitting Escape.
+        surface.push_hid_key(id, 0xFFFF, false);
+        surface.push_hid_key(id, HID_USAGE_RETURN_OR_ENTER, true);
+        surface.push_touch_began(id, 1.0, 2.0);
+        surface.push_touch_moved(id, 3.0, 4.0);
+        surface.push_touch_ended(id, 5.0, 6.0);
+        surface.set_focus(id, false);
+
+        assert_eq!(
+            surface.take_native_events(),
+            vec![
+                NativeEvent::KeyPressed {
+                    id,
+                    key: NativeKey::Enter,
+                    shift: true,
+                },
+                NativeEvent::PointerPressed { id, x: 1.0, y: 2.0 },
+                NativeEvent::PointerMoved { id, x: 3.0, y: 4.0 },
+                NativeEvent::PointerReleased { id, x: 5.0, y: 6.0 },
+            ]
+        );
+        assert_eq!(
+            surface.poll(),
+            vec![ShellEvent::FocusChanged { id, focused: false }]
+        );
     }
 }

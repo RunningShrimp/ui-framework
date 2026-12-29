@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use forma_kernel::{
-    AccessibilityTree, AxStates, EventType, FormaError, NodeArena, NodeId, NodeTable, Rect,
+    AccessibilityTree, AxStates, EventType, FormaError, NodeArena, NodeId, NodeTable, Rect, Role,
 };
 use forma_layout::Point;
 
@@ -1039,12 +1039,15 @@ impl InputRouter {
         Ok(pushes)
     }
 
-    /// 文档序(DFS 先序)收集可聚焦节点;DISABLED 节点跳过。
+    /// 文档序(DFS 先序)收集可聚焦节点;`focusable` 显式覆盖交互角色,`DISABLED` 跳过,
+    /// 并按 `focus_order` 升序稳定排序(未设置视为 `0`)。
     pub(crate) fn collect_focusables(
         &self,
         tree: &NodeArena,
         ax: &AccessibilityTree,
         root: NodeId,
+        focusables: &NodeTable<bool>,
+        focus_orders: &NodeTable<i16>,
         out: &mut Vec<NodeId>,
     ) -> Result<(), FormaError> {
         let mut stack = vec![root];
@@ -1054,12 +1057,19 @@ impl InputRouter {
                 .states(node)
                 .map(|s| s.intersects(AxStates::DISABLED))
                 .unwrap_or(false);
-            if role.map(|r| r.is_interactive()).unwrap_or(false) && !disabled {
+            let eligible = focusables
+                .get(node)
+                .copied()
+                .unwrap_or_else(|| role.is_some_and(Role::is_interactive));
+            if eligible && !disabled {
                 out.push(node);
             }
             let mut children = tree.children(node)?;
             children.reverse();
             stack.extend(children);
+        }
+        if !focus_orders.is_empty() && out.iter().any(|node| focus_orders.get(*node).is_some()) {
+            out.sort_by_key(|node| focus_orders.get(*node).copied().unwrap_or(0));
         }
         Ok(())
     }
@@ -1070,10 +1080,12 @@ impl InputRouter {
         tree: &NodeArena,
         ax: &mut AccessibilityTree,
         root: NodeId,
+        focusables: &NodeTable<bool>,
+        focus_orders: &NodeTable<i16>,
         forward: bool,
     ) -> Result<(), FormaError> {
         let mut nodes = Vec::new();
-        self.collect_focusables(tree, ax, root, &mut nodes)?;
+        self.collect_focusables(tree, ax, root, focusables, focus_orders, &mut nodes)?;
         if nodes.is_empty() {
             return Ok(());
         }
@@ -1094,7 +1106,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use forma_kernel::{EventType, Role};
+    use forma_kernel::EventType;
 
     #[test]
     fn gesture_arena_suppresses_click_on_drag_and_clears_on_unmount() {

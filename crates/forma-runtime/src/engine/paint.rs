@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use forma_design::{FocusKind, FocusRingSpec};
 use forma_kernel::{
-    ColorRole, FormaError, FramePhase, FrameStats, NodeId, NodeTable, Paint, Path, PathCommand,
-    PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem, Stroke,
+    AxStates, ColorRole, FormaError, FramePhase, FrameStats, NodeId, NodeTable, Paint, Path,
+    PathCommand, PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem, Stroke,
 };
 
 use super::{FrameEngine, MAX_DAMAGE_RECTS, MemoryWatermark, TableCounts};
 use crate::geometry::{GeometryEntry, GeometryIndex};
+use crate::modifier::{ColorSpec, ModifierOp, RadiusSpec, VisualStateSelector};
 use crate::paint::CustomPaint;
 
 pub(super) fn with_alpha(rgba: [u8; 4], alpha: f32) -> [u8; 4] {
@@ -507,6 +508,8 @@ impl FrameEngine {
                 &self.scene.styles,
                 &self.cache,
                 &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
             );
             temp = built;
             &temp
@@ -581,15 +584,70 @@ impl FrameEngine {
     ) {
         let node_rect = entry.world_rect;
         let (width, height) = (node_rect.width, node_rect.height);
-        let node_alpha = entry.node_alpha;
-        let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
+        let mut node_alpha = entry.node_alpha;
         let glyph_runs = self.editor.glyph_runs.get(node);
         let material = self.visual.surface_materials.get(node);
-        let node_radii = self.visual.corner_radii.get(node).copied();
-        let node_border = self.visual.node_border(node);
+        let mut node_radii = self.visual.corner_radii.get(node).copied();
+        let mut node_border = self.visual.node_border(node);
+        let mut node_shadow = self.visual.shadows.get(node).copied();
+        let mut fill_override: Option<[u8; 4]> = None;
+        let mut ink_override: Option<[u8; 4]> = None;
+        if let Some(rules) = self.when_states.get(node) {
+            let states = self.ax.states(node).unwrap_or_default();
+            let is_active = |sel: VisualStateSelector| match sel {
+                VisualStateSelector::Focused => focus == Some(node),
+                VisualStateSelector::Disabled => states.intersects(AxStates::DISABLED),
+                VisualStateSelector::Selected => states.intersects(AxStates::SELECTED),
+                VisualStateSelector::Checked => states.intersects(AxStates::CHECKED),
+                VisualStateSelector::Hovered
+                | VisualStateSelector::Pressed
+                | VisualStateSelector::Error => false,
+            };
+            let resolve_spec = |spec: ColorSpec| match spec {
+                ColorSpec::Literal(rgba) => rgba,
+                ColorSpec::Role { role, fallback } => self
+                    .visual
+                    .resolved
+                    .map(|t| t.get(role))
+                    .or(fallback)
+                    .unwrap_or([0, 0, 0, 255]),
+            };
+            for (selector, ops) in rules {
+                if !is_active(*selector) {
+                    continue;
+                }
+                for op in ops {
+                    match op {
+                        ModifierOp::Opacity(v) if v.is_finite() => {
+                            node_alpha *= v.clamp(0.0, 1.0);
+                        }
+                        ModifierOp::Background(spec) => {
+                            fill_override = Some(resolve_spec(*spec));
+                        }
+                        ModifierOp::Foreground(spec) => {
+                            ink_override = Some(resolve_spec(*spec));
+                        }
+                        ModifierOp::Border(spec) => {
+                            node_border = Some(Stroke {
+                                width: spec.width,
+                                color: resolve_spec(spec.color),
+                            });
+                        }
+                        ModifierOp::CornerRadius(RadiusSpec::Explicit(r)) => {
+                            node_radii = Some(*r);
+                        }
+                        ModifierOp::Shadow(spec) => {
+                            node_shadow = Some(*spec);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
         if width > 0.0
             && height > 0.0
-            && let Some(shadow) = self.visual.shadows.get(node).copied()
+            && let Some(shadow) = node_shadow
             && shadow.color[3] > 0
         {
             items.push(SceneItem::BoxShadow {
@@ -628,8 +686,8 @@ impl FrameEngine {
         } else if glyph_runs.is_none()
             && width > 0.0
             && height > 0.0
-            && let Some(rgba) = material
-                .map(|m| m.color)
+            && let Some(rgba) = fill_override
+                .or_else(|| material.map(|m| m.color))
                 .or_else(|| self.visual.node_color(node))
             && (rgba[3] > 0 || node_border.is_some())
         {
@@ -713,7 +771,7 @@ impl FrameEngine {
             clip,
         );
         if let Some(runs) = glyph_runs {
-            let default_rgba = self.visual.ink_color(node);
+            let default_rgba = ink_override.unwrap_or_else(|| self.visual.ink_color(node));
             for entry in runs {
                 let rgba = entry.color_override.unwrap_or(default_rgba);
                 if rgba[3] > 0 && !entry.run.glyphs.is_empty() {
@@ -873,6 +931,16 @@ impl FrameEngine {
             border_roles: self.visual.border_roles.len(),
             shadows: self.visual.shadows.len(),
             custom_paint: self.visual.custom_paint.len(),
+            opacity: self.visual.opacity.len(),
+            z_indices: self.scene.z_indices.len(),
+            content_clamps: self.scene.content_clamps.len(),
+            cursors: self.cursors.len(),
+            focusables: self.focusables.len(),
+            focus_orders: self.focus_orders.len(),
+            ax_live_regions: self.ax_live_regions.len(),
+            node_transitions: self.node_transitions.len(),
+            when_states: self.when_states.len(),
+            agent_actions: self.agent_actions.len(),
             text_backgrounds: self.editor.text_backgrounds.len(),
             text_underlines: self.editor.text_underlines.len(),
             state_store_entries: self.state_store.total_entries(),

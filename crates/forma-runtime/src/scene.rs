@@ -17,6 +17,10 @@ pub(crate) struct SceneGraph {
     pub(crate) leaf_texts: NodeTable<LeafText>,
     /// 节点动作意图表(EI-07)。
     pub(crate) action_intents: NodeTable<ActionIntent>,
+    /// 节点绘制层级表(同父兄弟按升序绘制,未设置视为 `0`)。
+    pub(crate) z_indices: NodeTable<i16>,
+    /// 节点行宽字符上限表(`EI-03`,布局阶段钳制 `max_size.width`)。
+    pub(crate) content_clamps: NodeTable<u16>,
     /// 需要全树重排(结构变更、视口/字体倍率变更、显式失效)。
     pub(crate) full_layout_dirty: bool,
     /// 需局部失效并向上传播至祖先链的布局脏节点。
@@ -90,6 +94,8 @@ impl SceneGraph {
             self.styles.remove(*node);
             self.leaf_texts.remove(*node);
             self.action_intents.remove(*node);
+            self.z_indices.remove(*node);
+            self.content_clamps.remove(*node);
             self.dirty_layout_nodes.remove(*node);
         }
         let _ = self.tree.remove_subtree(root)?;
