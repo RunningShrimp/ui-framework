@@ -18,15 +18,16 @@ use forma_runtime::{Surface, WindowId};
 use crate::win32::Win32Surface;
 use crate::win32::decode::{EnvironmentEvent, MAX_ENV_EVENT_QUEUE, push_bounded_fifo};
 
-/// 按 FIFO 顺序将桥接排空的 AccessKit v3 载荷逐条转发给目标回调。
+/// 按 FIFO 顺序将桥接排空的 AccessKit v3 载荷逐条转发给目标回调,仅统计成功应用的条数。
 pub(crate) fn forward_accesskit_updates(
     updates: Vec<AccessKitTreeUpdate>,
     mut apply: impl FnMut(&[u8]) -> Result<(), FormaError>,
 ) -> usize {
     let mut count = 0;
     for update in updates {
-        let _ = apply(&update.serialized);
-        count += 1;
+        if apply(&update.serialized).is_ok() {
+            count += 1;
+        }
     }
     count
 }
@@ -752,5 +753,38 @@ mod tests {
             assert_eq!(surface.accessibility_elements().len(), 2);
             assert_eq!(surface.accessibility_focus(), Some(packed2));
         }
+    }
+
+    #[test]
+    fn forward_accesskit_updates_skips_counting_corrupt_payloads_and_applies_valid_ones() {
+        use crate::win32::decode::Win32HostAxState;
+        use forma_kernel::{AccessibilityTree, NodeId, Role};
+
+        let mut tree = AccessibilityTree::default();
+        let node = NodeId {
+            index: 7,
+            generation: 1,
+        };
+        tree.register(node, Role::Button, "Retry").unwrap();
+        let valid_bytes =
+            forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        let updates = vec![
+            AccessKitTreeUpdate {
+                serialized: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            },
+            AccessKitTreeUpdate {
+                serialized: valid_bytes,
+            },
+            AccessKitTreeUpdate {
+                serialized: vec![0xFF],
+            },
+        ];
+
+        let mut host_ax = Win32HostAxState::new();
+        let applied =
+            forward_accesskit_updates(updates, |bytes| host_ax.apply_accesskit(bytes).map(|_| ()));
+        assert_eq!(applied, 1);
+        assert_eq!(host_ax.elements().len(), 1);
     }
 }

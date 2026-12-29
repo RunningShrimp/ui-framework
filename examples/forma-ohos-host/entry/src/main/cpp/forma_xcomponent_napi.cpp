@@ -478,12 +478,15 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.window = native_window;
-        g_state.width = width;
-        g_state.height = height;
         sid = g_state.session_id;
         dark_mode = g_state.dark_mode;
     }
     if (api == nullptr) {
+        if (sid == 0) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.width = width;
+            g_state.height = height;
+        }
         return;
     }
 
@@ -491,6 +494,12 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
     uint32_t rh = 0;
     if (sid == 0) {
         sid = EnsureSessionCreatedLocked(api, native_window, width, height, dark_mode, &rw, &rh);
+        if (sid == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.width = width;
+        g_state.height = height;
     } else {
         ComputeRenderSize(width, height, &rw, &rh);
         const int32_t rc = api->resize(sid, rw, rh);
@@ -499,6 +508,8 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.width = width;
+        g_state.height = height;
         g_state.render_w = rw;
         g_state.render_h = rh;
     }
@@ -678,7 +689,7 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
         return MakeBool(env, false);
     }
     if (!std::isfinite(w_raw) || !std::isfinite(h_raw) ||
-        w_raw <= 0.0 || h_raw <= 0.0 ||
+        w_raw < 1.0 || h_raw < 1.0 ||
         w_raw > static_cast<double>(kMaxSurfaceDim) ||
         h_raw > static_cast<double>(kMaxSurfaceDim)) {
         return MakeBool(env, false);
@@ -693,8 +704,6 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.width = width;
-        g_state.height = height;
         target = g_state.window;
         sid = g_state.session_id;
         dark_mode = g_state.dark_mode;
@@ -708,6 +717,8 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
         }
         {
             std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.width = width;
+            g_state.height = height;
             g_state.render_w = rw;
             g_state.render_h = rh;
         }
@@ -717,6 +728,12 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
             g_state.frames_presented += 1;
             g_state.last_ax_count = ax_count;
         }
+    } else if (sid == 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.width = width;
+        g_state.height = height;
+    } else {
+        return MakeBool(env, false);
     }
     return MakeBool(env, true);
 }
