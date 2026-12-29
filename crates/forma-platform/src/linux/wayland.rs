@@ -639,7 +639,8 @@ impl WaylandWireClient {
             let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
         }
         if self.xdg_surfaces.is_empty() {
-            for buf_id in self.pending_buffers.drain(..) {
+            let pending = core::mem::take(&mut self.pending_buffers);
+            for buf_id in pending {
                 let _ = self.send_req(buf_id, WL_BUFFER_OP_DESTROY, &[]);
             }
         }
