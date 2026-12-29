@@ -2,7 +2,7 @@ $date
   2026-12-29
 $end
 $version
-  FormaUI Wave 18 (QEMU virt RV32IMAC ST7789 320x240 RGB565 SPI)
+  FormaUI Wave 19 (QEMU virt RV32IMAC ST7789 320x240 RGB565 SPI)
 $end
 $timescale 10ns $end
 $scope module spi_bus $end
