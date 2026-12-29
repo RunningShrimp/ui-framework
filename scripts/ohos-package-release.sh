@@ -3,6 +3,12 @@
 # SPEC-V3-03-R4: zero checked-in keys/certificates/passwords; strictly env-driven.
 set -euo pipefail
 
+SET_OUT=0
+SET_MODULE=0
+SET_COMPAT_API=0
+SET_BUNDLE=0
+SET_UDID=0
+SET_MODE=0
 DRY_RUN=0
 OUTPUT_DIR="${OHOS_OUTPUT_DIR:-build/ohos-release}"
 HAP_MODULE="${OHOS_HAP_MODULE:-entry}"
@@ -21,6 +27,8 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -42,6 +50,7 @@ Modes:
                              write <dir>/dev-sign.env (chmod 600), and exit 0
     --bundle <name>          Bundle name for the debug profile (default: com.forma.demo)
     --udid <udid>            Optional device UDID for debug-info.device-ids
+                             (if omitted, retains sample UDIDs from the SDK template)
     --mode <mode>            self-signed (default) or openharmony-sdk
 
 Required environment variables for signing mode (inject via CI secrets or local shell; never commit):
@@ -55,43 +64,59 @@ Optional environment variables:
   OHOS_SIGN_KEY_PASSWORD    Key password (defaults to OHOS_SIGN_STORE_PASSWORD)
   DEVECO_STUDIO_HOME        DevEco Studio Contents dir (default: /Applications/DevEco-Studio.app/Contents)
   JAVA_HOME                 Override bundled DevEco JBR for hap-sign-tool.jar / keytool
-  OHOS_SDK_STORE_PASSWORD   Override OpenHarmony SDK test keystore password in openharmony-sdk mode
+  OHOS_SDK_STORE_PASSWORD   Override public OpenHarmony SDK test keystore password in openharmony-sdk
+                            mode (default: 123456; test only, never for commercial/production signing)
 EOF
 }
 
 shell_quote() {
-  printf "'%s'" "${1//\'/\'\\\'\'}"
+  local sq="'\\''"
+  printf "'%s'" "${1//\'/$sq}"
 }
 
 canonical_path() {
   local target="$1"
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target"
-  else
-    local dir="$target"
-    local suffix=""
-    while [[ ! -d "$dir" ]]; do
-      local base
-      base="$(basename "$dir")"
-      local parent
-      parent="$(dirname "$dir")"
-      if [[ "$parent" == "$dir" ]]; then
-        break
-      fi
-      suffix="/${base}${suffix}"
-      dir="$parent"
-    done
-    local abs_dir
-    abs_dir="$(cd "$dir" && pwd -P)"
-    if [[ "$abs_dir" == "/" ]]; then
-      printf '%s\n' "${suffix:-/}"
-    else
-      printf '%s%s\n' "$abs_dir" "$suffix"
+    return 0
+  fi
+  local resolved
+  if command -v readlink >/dev/null 2>&1 && resolved="$(readlink -f "$target" 2>/dev/null)" && [[ -n "$resolved" ]]; then
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+  if [[ -L "$target" ]]; then
+    echo "ERROR: cannot canonicalize symlink '$target' without python3 or readlink -f." >&2
+    exit 1
+  fi
+  local dir="$target"
+  local suffix=""
+  while [[ ! -d "$dir" ]]; do
+    if [[ -L "$dir" ]]; then
+      echo "ERROR: cannot canonicalize symlink '$dir' without python3 or readlink -f." >&2
+      exit 1
     fi
+    local base
+    base="$(basename "$dir")"
+    local parent
+    parent="$(dirname "$dir")"
+    if [[ "$parent" == "$dir" ]]; then
+      break
+    fi
+    suffix="/${base}${suffix}"
+    dir="$parent"
+  done
+  local abs_dir
+  abs_dir="$(cd "$dir" && pwd -P)"
+  if [[ "$abs_dir" == "/" ]]; then
+    printf '%s\n' "${suffix:-/}"
+  else
+    printf '%s%s\n' "$abs_dir" "$suffix"
   fi
 }
 
-check_repo_secrets() {
+scan_single_repo_secrets() {
+  local REPO_ROOT="$1"
   if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if git -C "$REPO_ROOT" grep -nE '(BEGIN.*PRIVATE KEY|\.p12|\.cer)' -- ':!scripts/ohos-package-release.sh' ':!docs/' >/dev/null 2>&1; then
       echo "ERROR: detected potential signing material or private key pattern in repository." >&2
@@ -100,17 +125,35 @@ check_repo_secrets() {
   fi
 }
 
+check_repo_secrets() {
+  scan_single_repo_secrets "$SCRIPT_REPO_ROOT"
+  if [[ -n "$CALLER_REPO_ROOT_REAL" && "$CALLER_REPO_ROOT_REAL" != "$SCRIPT_REPO_ROOT_REAL" ]]; then
+    scan_single_repo_secrets "$CALLER_REPO_ROOT"
+  fi
+}
+
+reject_if_in_root() {
+  local label="$1"
+  local abs_target="$2"
+  local root="$3"
+  local root_real="$4"
+  case "$abs_target" in
+    "$root"|"$root"/*|"$root_real"|"$root_real"/*)
+      echo "ERROR: $label must reside outside the Git repository root ($root)." >&2
+      exit 1
+      ;;
+  esac
+}
+
 reject_if_in_repo() {
   local label="$1"
   local target="$2"
   local abs_target
   abs_target="$(canonical_path "$target")"
-  case "$abs_target" in
-    "$REPO_ROOT"|"$REPO_ROOT"/*|"$REPO_ROOT_REAL"|"$REPO_ROOT_REAL"/*)
-      echo "ERROR: $label must reside outside the Git repository root ($REPO_ROOT)." >&2
-      exit 1
-      ;;
-  esac
+  reject_if_in_root "$label" "$abs_target" "$SCRIPT_REPO_ROOT" "$SCRIPT_REPO_ROOT_REAL"
+  if [[ -n "$CALLER_REPO_ROOT_REAL" && "$CALLER_REPO_ROOT_REAL" != "$SCRIPT_REPO_ROOT_REAL" ]]; then
+    reject_if_in_root "$label" "$abs_target" "$CALLER_REPO_ROOT" "$CALLER_REPO_ROOT_REAL"
+  fi
 }
 
 resolve_java_bin() {
@@ -271,8 +314,19 @@ gen_dev_certs() {
   ensure_hap_sign_tool
 
   umask 077
-  mkdir -p "$ext_dir"
-  chmod 700 "$ext_dir"
+  if [[ -e "$ext_dir" && ! -d "$ext_dir" ]]; then
+    echo "ERROR: --gen-dev-certs target exists and is not a directory: $ext_dir" >&2
+    exit 1
+  fi
+  if [[ ! -d "$ext_dir" ]]; then
+    mkdir -p "$ext_dir"
+    chmod 700 "$ext_dir"
+  elif [[ ! -O "$ext_dir" ]]; then
+    echo "ERROR: refusing to write dev signing assets into existing directory not owned by current user: $ext_dir" >&2
+    exit 1
+  else
+    echo "WARNING: reusing existing directory '$ext_dir'; leaving directory permissions unchanged." >&2
+  fi
 
   local unsigned_profile="$ext_dir/unsigned-profile.json"
   local signed_profile="$ext_dir/dev-profile.p7b"
@@ -433,6 +487,7 @@ gen_dev_certs() {
         echo "ERROR: openssl is required for --mode openharmony-sdk certificate chain verification." >&2
         exit 1
       fi
+      # Public OpenHarmony SDK test keystore password only; never use for commercial/production signing.
       local sdk_pwd="${OHOS_SDK_STORE_PASSWORD:-123456}"
       local dev_keystore="$ext_dir/dev-keystore.p12"
       rm -f "$dev_keystore" "$app_cert" "$unsigned_profile" "$signed_profile" "$env_file"
@@ -518,19 +573,21 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --out)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "ERROR: --out requires a directory argument" >&2
         exit 2
       fi
       OUTPUT_DIR="$2"
+      SET_OUT=1
       shift 2
       ;;
     --module)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "ERROR: --module requires a module name argument" >&2
         exit 2
       fi
       HAP_MODULE="$2"
+      SET_MODULE=1
       shift 2
       ;;
     --unsigned-hap)
@@ -547,6 +604,7 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       COMPAT_API="$2"
+      SET_COMPAT_API=1
       shift 2
       ;;
     --gen-dev-certs)
@@ -563,6 +621,7 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       BUNDLE_NAME="$2"
+      SET_BUNDLE=1
       shift 2
       ;;
     --udid)
@@ -571,14 +630,16 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       DEVICE_UDID="$2"
+      SET_UDID=1
       shift 2
       ;;
     --mode)
-      if [[ $# -lt 2 ]]; then
+      if [[ $# -lt 2 || -z "$2" ]]; then
         echo "ERROR: --mode requires self-signed or openharmony-sdk" >&2
         exit 2
       fi
       DEV_CERT_MODE="$2"
+      SET_MODE=1
       shift 2
       ;;
     -h|--help)
@@ -593,8 +654,26 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-REPO_ROOT_REAL="$(canonical_path "$REPO_ROOT")"
+if [[ -n "$GEN_DEV_CERTS_DIR" ]]; then
+  if [[ "$DRY_RUN" -eq 1 || -n "$UNSIGNED_HAP_ARG" || "$SET_OUT" -eq 1 || "$SET_MODULE" -eq 1 || "$SET_COMPAT_API" -eq 1 ]]; then
+    echo "ERROR: --gen-dev-certs cannot be combined with --dry-run, --unsigned-hap, --out, --module, or --compat-api." >&2
+    exit 2
+  fi
+else
+  if [[ "$SET_BUNDLE" -eq 1 || "$SET_UDID" -eq 1 || "$SET_MODE" -eq 1 ]]; then
+    echo "ERROR: --bundle, --udid, and --mode are only valid with --gen-dev-certs." >&2
+    exit 2
+  fi
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SCRIPT_REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || dirname "$SCRIPT_DIR")"
+SCRIPT_REPO_ROOT_REAL="$(canonical_path "$SCRIPT_REPO_ROOT")"
+CALLER_REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+CALLER_REPO_ROOT_REAL=""
+if [[ -n "$CALLER_REPO_ROOT" ]]; then
+  CALLER_REPO_ROOT_REAL="$(canonical_path "$CALLER_REPO_ROOT")"
+fi
 
 if [[ -n "$GEN_DEV_CERTS_DIR" ]]; then
   gen_dev_certs "$GEN_DEV_CERTS_DIR"
