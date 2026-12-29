@@ -34,7 +34,7 @@ const SSD1306_INIT_CMDS: [u8; 19] = [
     0xD3, 0x00, // Set display offset (0)
     0x40, // Set start line (0)
     0x8D, 0x14, // Enable charge pump
-    0x20, 0x00, // Horizontal addressing mode
+    0x20, 0x02, // Page addressing mode (matches 0xB0 | page, col lo/hi in flush_strip)
     0xA1, // Segment remap
     0xC8, // COM output scan direction remapped
     0xDA, 0x12, // COM pins hardware config (128x64)
@@ -63,6 +63,8 @@ const HMI_CARD_X: f32 = 16.0;
 const HMI_CARD_Y: f32 = 56.0;
 const HMI_CARD_W: f32 = 288.0;
 const HMI_CARD_H: f32 = 160.0;
+const SSD1306_LINES: [&str; 2] = ["温度24C", "湿度52%"];
+const ST7789_LINES: [&str; 4] = ["FormaUI HMI", "温度: 24C", "湿度: 52%", "设定: OK"];
 
 /// Minimal blocking SPI panel bus interface (`no_std`, zero external HAL dependency).
 pub trait SpiBus {
@@ -127,6 +129,11 @@ fn invalid_op(reason: &str) -> FormaError {
 }
 
 /// SSD1306 `128x64` `Mono1Bpp` SPI display sink implementing [`DisplaySink`].
+///
+/// Intentionally forwards [`StripRenderer`]'s row-major MSB-first `Mono1Bpp` bytes
+/// verbatim (matching QEMU golden `crc32 = 0x6af6_2b04`). Real SSD1306 GDDRAM stores
+/// vertical 8-pixel column-major pages (LSB = top row); hardware transpose remains
+/// a `pending-hardware` bring-up requirement.
 pub struct Ssd1306SpiSink<B: SpiBus> {
     bus: B,
     cmd_bytes: usize,
@@ -245,6 +252,10 @@ impl<B: SpiBus> DisplaySink for Ssd1306SpiSink<B> {
 ///
 /// Accepts `Rgb565Le` strips from [`StripRenderer`] and byte-swaps into big-endian
 /// ST7789 wire order through a fixed 64-byte stack buffer (zero heap allocation in `flush_strip`).
+///
+/// `init()` sends `MADCTL = 0x00` (native `240x320` portrait RAM). Physical `320x240`
+/// landscape panels require setting `MV` (`0x20`, e.g. `0x60`/`0xA0`) and inserting
+/// `SWRESET`/`SLPOUT` delays (~120-150 ms) in the board HAL driver (`pending-hardware`).
 pub struct St7789SpiSink<B: SpiBus> {
     bus: B,
     cmd_bytes: usize,
@@ -387,7 +398,9 @@ impl<B: SpiBus> DisplaySink for St7789SpiSink<B> {
             // Fixed stack buffer avoids heap allocation on every strip flush on bare-metal MCUs.
             let mut swap = [0u8; ST7789_SWAP_BUF_LEN];
             for chunk in pixels.chunks(ST7789_SWAP_BUF_LEN) {
-                let wire = &mut swap[..chunk.len()];
+                let wire = swap
+                    .get_mut(..chunk.len())
+                    .ok_or_else(|| invalid_op("ST7789 swap buffer slice out of bounds"))?;
                 let (dst_pairs, _) = wire.as_chunks_mut::<2>();
                 let (src_pairs, _) = chunk.as_chunks::<2>();
                 for (dst, src) in dst_pairs.iter_mut().zip(src_pairs.iter()) {
@@ -473,8 +486,22 @@ pub fn render_ssd1306_scene<B: SpiBus>(
         rgba: [255, 255, 255, 255],
         clip: None,
     }];
-    push_baked_text(&mut items, 4.0, 12.0, "温度24C", [255, 255, 255, 255], 6.0);
-    push_baked_text(&mut items, 4.0, 36.0, "湿度52%", [255, 255, 255, 255], 6.0);
+    push_baked_text(
+        &mut items,
+        4.0,
+        12.0,
+        SSD1306_LINES[0],
+        [255, 255, 255, 255],
+        6.0,
+    );
+    push_baked_text(
+        &mut items,
+        4.0,
+        36.0,
+        SSD1306_LINES[1],
+        [255, 255, 255, 255],
+        6.0,
+    );
     let stats = renderer.render_items(&items, [0, 0, 0, 255], None, sink)?;
     Ok((renderer.strip_buffer_bytes(), stats))
 }
@@ -516,7 +543,7 @@ pub fn render_st7789_scene<B: SpiBus>(
         &mut items,
         20.0,
         12.0,
-        "FormaUI HMI",
+        ST7789_LINES[0],
         [235, 242, 255, 255],
         8.0,
     );
@@ -524,7 +551,7 @@ pub fn render_st7789_scene<B: SpiBus>(
         &mut items,
         32.0,
         88.0,
-        "温度: 24C",
+        ST7789_LINES[1],
         [120, 210, 255, 255],
         8.0,
     );
@@ -532,7 +559,7 @@ pub fn render_st7789_scene<B: SpiBus>(
         &mut items,
         32.0,
         128.0,
-        "湿度: 52%",
+        ST7789_LINES[2],
         [140, 240, 190, 255],
         8.0,
     );
@@ -540,7 +567,7 @@ pub fn render_st7789_scene<B: SpiBus>(
         &mut items,
         32.0,
         168.0,
-        "设备: OK",
+        ST7789_LINES[3],
         [240, 245, 255, 255],
         8.0,
     );
@@ -645,9 +672,23 @@ mod tests {
         assert!(!bus.cs_asserted);
         assert_eq!(bus.cs_low_count, bus.cs_high_count);
         assert_eq!(&bus.cmd_bytes[..19], &SSD1306_INIT_CMDS);
+        assert_eq!(&bus.cmd_bytes[10..12], &[0x20, 0x02]);
         assert_eq!(&bus.cmd_bytes[19..22], &[0xB0, 0x00, 0x10]);
         assert_eq!(&bus.cmd_bytes[40..43], &[0xB7, 0x00, 0x10]);
         assert_eq!(bus.data_bytes.len(), 1024);
+    }
+
+    #[test]
+    fn all_scene_string_glyphs_are_baked_in_hmi_cjk_16() {
+        for line in SSD1306_LINES.into_iter().chain(ST7789_LINES) {
+            for ch in line.chars() {
+                assert!(
+                    HMI_CJK_16.glyph(ch).is_some(),
+                    "missing baked glyph '{ch}' (U+{:04X}) in HMI_CJK_16",
+                    ch as u32
+                );
+            }
+        }
     }
 
     #[test]
@@ -675,14 +716,29 @@ mod tests {
         assert_eq!(spi_stats.data_bytes, 153_600);
         assert_eq!(spi_stats.cmd_bytes, 7 + 24 * 3);
         assert_eq!(spi_stats.transactions, 7 + 24);
+        assert_eq!(spi_stats.crc32, 0x826e_ffc9);
         assert!(!bus.cs_asserted);
         assert_eq!(bus.cs_low_count, bus.cs_high_count);
+        assert_eq!(
+            &bus.tx_log[..9],
+            &[
+                (false, vec![ST7789_CMD_SWRESET]),
+                (false, vec![ST7789_CMD_SLPOUT]),
+                (false, vec![ST7789_CMD_COLMOD]),
+                (true, vec![0x55]),
+                (false, vec![ST7789_CMD_MADCTL]),
+                (true, vec![0x00]),
+                (false, vec![ST7789_CMD_INVON]),
+                (false, vec![ST7789_CMD_NORON]),
+                (false, vec![ST7789_CMD_DISPON]),
+            ]
+        );
     }
 
     #[test]
     fn st7789_flush_frames_caset_raset_ramwr_and_swaps_le_to_be() {
         let mut sink = St7789SpiSink::new(MockSpiBus::new());
-        // Single Rgb565Le pixel 0xF81F -> bytes [0x1F, 0xF8] -> wire BE [0xF8, 0x1F].
+        // Two Rgb565Le pixels: 0xF81F ([0x1F, 0xF8]) and 0x07E0 ([0xE0, 0x07]) -> BE wire order.
         sink.flush_strip(10, 20, 2, 1, &[0x1F, 0xF8, 0xE0, 0x07])
             .unwrap();
         let stats = sink.stats();
@@ -704,10 +760,7 @@ mod tests {
                 (true, vec![0xF8, 0x1F, 0x07, 0xE0]),
             ]
         );
-        assert_eq!(
-            stats.crc32,
-            !update_crc32(CRC32_INIT, &[0xF8, 0x1F, 0x07, 0xE0])
-        );
+        assert_eq!(stats.crc32, 0x9aa7_71a6);
     }
 
     #[test]
@@ -739,12 +792,14 @@ mod tests {
         let mut tft_init = St7789SpiSink::new(MockSpiBus::failing_after(2));
         assert!(tft_init.init().is_err());
         assert!(!tft_init.bus().cs_asserted);
-        assert_eq!(tft_init.bus().cs_low_count, tft_init.bus().cs_high_count);
+        assert_eq!(tft_init.bus().cs_low_count, 3);
+        assert_eq!(tft_init.bus().cs_high_count, 3);
 
-        let mut tft_data = St7789SpiSink::new(MockSpiBus::failing_after(3));
+        let mut tft_data = St7789SpiSink::new(MockSpiBus::failing_after(5));
         assert!(tft_data.flush_strip(0, 0, 2, 1, &[0u8; 4]).is_err());
         assert!(!tft_data.bus().cs_asserted);
         assert_eq!(tft_data.bus().cs_low_count, 1);
         assert_eq!(tft_data.bus().cs_high_count, 1);
+        assert_eq!(tft_data.stats().data_bytes, 0);
     }
 }
