@@ -1,31 +1,40 @@
 //! 鸿蒙表面:实现 [`Surface`] 与 [`PresentTarget`] (零 `unsafe`,全部 FFI 收口 `ffi.rs`)。
+//!
+//! 通过 [`HarmonySurfaceAdapter`] 驱动 `OH_ArkUI_SurfaceHolder` 生命周期、避让区与
+//! `VK_OHOS_SURFACE` GPU 直通(不可用时自动回退 `OH_NativeWindow` CPU 拷贝,`SPEC-V3-03-R1`)。
 
 use std::time::Duration;
 
 use forma_kernel::FormaError;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, Surface,
-    WindowId, WindowSpec,
+    PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
+    Size, Surface, WindowId, WindowSpec,
 };
 
 use crate::OpaqueWindowHandle;
 use crate::common::surface_core::SurfaceCore;
 
+use crate::harmonyos::desktop_2in1::ImmersiveTitlebarChain;
 use crate::harmonyos::ffi;
 use crate::harmonyos::framebuffer::HarmonyFormFactor;
+use crate::harmonyos::ime_a11y::OhosA11yInput;
 use crate::harmonyos::keymap::map_harmonyos_key;
+use crate::harmonyos::stage::{
+    HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosPresentPath,
+};
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// 等待 `RequestBuffer` 同步栅栏的超时上限(毫秒),避免异常合成器卡死主线程。
 const FENCE_WAIT_TIMEOUT_MS: i32 = 1_000;
 
-/// 鸿蒙平台表面(`Surface` + `PresentTarget` 的 NativeWindow capi 实现)。
+/// 鸿蒙平台表面(`Surface` + `PresentTarget` 的 ArkUI SurfaceHolder / NativeWindow 实现)。
 pub struct HarmonyosSurface {
     core: SurfaceCore<OpaqueWindowHandle>,
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
+    adapter: HarmonySurfaceAdapter,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -33,6 +42,7 @@ impl std::fmt::Debug for HarmonyosSurface {
         f.debug_struct("HarmonyosSurface")
             .field("windows", &self.core.len())
             .field("form_factor", &self.form_factor)
+            .field("present_path", &self.adapter.active_present_path())
             .finish_non_exhaustive()
     }
 }
@@ -51,6 +61,7 @@ impl HarmonyosSurface {
             core: SurfaceCore::new(),
             pending_window: None,
             form_factor,
+            adapter: HarmonySurfaceAdapter::new(),
         }
     }
 
@@ -60,7 +71,42 @@ impl HarmonyosSurface {
         self.form_factor
     }
 
-    /// 挂接 XComponent 宿主传入的安全不透明 `OHNativeWindow` 句柄。
+    /// 返回内部表面适配器(生命周期状态机与避让区)。
+    #[must_use]
+    pub const fn adapter(&self) -> &HarmonySurfaceAdapter {
+        &self.adapter
+    }
+
+    /// 返回当前激活的呈现路径(`VulkanDirect` 或回退 `NativeWindowCpu`)。
+    #[must_use]
+    pub const fn present_path(&self) -> Option<OhosPresentPath> {
+        self.adapter.active_present_path()
+    }
+
+    /// 更新 `Window.AvoidArea` 实时避让内边距。
+    ///
+    /// # Errors
+    /// 内边距非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn set_avoid_area(
+        &mut self,
+        area_type: HarmonyAvoidAreaType,
+        insets: HarmonySafeInsets,
+    ) -> Result<(), FormaError> {
+        self.adapter.avoid_area_mut().set_area(area_type, insets)
+    }
+
+    /// 将完成的 PC `2in1` 5 步沉浸式标题栏链应用到表面避让区。
+    ///
+    /// # Errors
+    /// 配置链未完成时返回 [`FormaError::InvalidOperation`]。
+    pub fn apply_titlebar_chain(
+        &mut self,
+        chain: &ImmersiveTitlebarChain,
+    ) -> Result<(), FormaError> {
+        chain.apply_to_avoid_area(self.adapter.avoid_area_mut())
+    }
+
+    /// 挂接 `OH_ArkUI_SurfaceHolder` 宿主传入的安全不透明 `OHNativeWindow` 句柄。
     pub fn attach_window(&mut self, window: OpaqueWindowHandle) -> Result<(), FormaError> {
         self.pending_window = Some(window);
         Ok(())
@@ -98,13 +144,43 @@ impl HarmonyosSurface {
             .push_native(NativeEvent::Wheel { id, x, y, delta_y });
     }
 
-    /// 焦点变化(宿主回调):更新状态并推 `FocusChanged`。
+    /// 焦点变化(宿主回调):仅推 `FocusChanged`,不隐藏表面(确保 PC `2in1` 失焦窗口仍可正常渲染)。
     pub fn set_focus(&mut self, id: WindowId, focused: bool) {
         self.core.set_focus(id, focused);
     }
 
-    /// 视口变化(宿主 XComponent 尺寸回调):更新尺寸并推 `Resized`。
+    /// 表面进入可见态(对应 `OnSurfaceShow`):允许后续帧提交。
+    ///
+    /// # Errors
+    /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_surface_shown(&mut self) -> Result<(), FormaError> {
+        self.adapter.on_surface_shown()
+    }
+
+    /// 表面进入隐藏态(对应 `OnSurfaceHide`):暂停后续帧提交。
+    ///
+    /// # Errors
+    /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_surface_hidden(&mut self) -> Result<(), FormaError> {
+        self.adapter.on_surface_hidden()
+    }
+
+    /// 将来自 `OH_ArkUI_AccessibilityProvider` 的反向动作码映射为安全输入 DTO。
+    ///
+    /// # Errors
+    /// 未知动作码或 `SET_TEXT` 缺失文本参数时返回 [`FormaError::InvalidOperation`]。
+    pub fn map_a11y_action(
+        &self,
+        element_id: i64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<OhosA11yInput, FormaError> {
+        ffi::dispatch_a11y_action_from_capi(element_id, action_code, text_arg)
+    }
+
+    /// 视口变化(宿主 SurfaceHolder 尺寸回调):更新状态机尺寸并推 `Resized`。
     pub fn resize(&mut self, width: u32, height: u32) {
+        let _ = self.adapter.on_surface_resized(width, height);
         self.core.resize_all(width, height, |_| {});
     }
 
@@ -127,6 +203,13 @@ impl Surface for HarmonyosSurface {
                 reason: "鸿蒙后端需先 attach_window(OpaqueWindowHandle)".to_owned(),
             });
         };
+        let _ = self.adapter.on_surface_created_with_probe(
+            spec.width,
+            spec.height,
+            pending.addr() as u64,
+            ffi::probe_vulkan_ohos_surface,
+        )?;
+        self.adapter.on_surface_shown()?;
         Ok(self.core.insert_window(pending, spec, true))
     }
 
@@ -135,7 +218,9 @@ impl Surface for HarmonyosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self.core.close_window(id);
+        if self.core.close_window(id).is_some() {
+            self.adapter.on_surface_destroyed();
+        }
         Ok(())
     }
 
@@ -175,8 +260,8 @@ impl PresentTarget for HarmonyosSurface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
-        let pixels = match frame {
-            PresentFrame::CpuPixels { pixels, .. } => pixels,
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { .. } => {
                 return Err(FormaError::CapabilityDenied {
                     extension: "platform.harmonyos".to_owned(),
@@ -184,7 +269,20 @@ impl PresentTarget for HarmonyosSurface {
                 });
             }
         };
+        let decision = self
+            .adapter
+            .plan_present((pixels.width, pixels.height), &damage);
+        if decision == PresentDecision::Skip {
+            return Ok(PresentOutcome::SkippedStatic);
+        }
         let native_window = self.core.open_handle(window, "鸿蒙")?;
+        if self.adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
+            && let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64)
+        {
+            self.adapter.fallback_to_cpu(err.to_string());
+        }
+        // `ffi::flush_frame` 当前提交 `Region { rectangles: null, rect_number: 0 }`(全帧),
+        // 故须如实上报 `PresentedFull`,直至局部脏区矩形直通 NativeWindow。
         ffi::flush_frame(native_window, &pixels, FENCE_WAIT_TIMEOUT_MS)?;
         Ok(PresentOutcome::PresentedFull)
     }

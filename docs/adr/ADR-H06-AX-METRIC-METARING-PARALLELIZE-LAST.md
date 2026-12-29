@@ -1,6 +1,8 @@
 # ADR-H06: 治理演进采用六大 AX 指标元环 + FormaBench 对照 + Parallelize Last 四级解锁
 
-状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §6/§8.2/§8.3 Phase 4 红线
+状态:Superseded by ADR-018 / ADR-024 (2026-12-28) · 原状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §6/§8.2/§8.3 Phase 4 红线
+
+> **历史归档说明**：原 `forma metrics report` / `forma metrics hce` 与旧 `forma-harness` 元环规划已按 `ADR-018` / `ADR-024` 收敛归档；现行性能基准由 `forma-cli bench` 与 `forma-cli size-report` 提供，治理门禁由 `forma-cli arch-lint` 与 `forma-ax` 执行。
 
 ## 背景
 无度量地堆砌规则会过约束并反降 HCE;未建好裁判与回滚就开多路并发,会重演"关灯工厂"式缺陷雪崩。治理必须由证据驱动,并发必须由红线解锁。

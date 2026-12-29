@@ -1,0 +1,136 @@
+# Reusable headless matrix verification Action for FormaUI (`SPEC-V3-05-R5`).
+#
+# Supply-chain contract:
+# - Composite actions inherit permissions from the calling workflow job; callers
+#   MUST set minimal permissions:
+#     permissions:
+#       contents: read
+# - Pins the Rust toolchain version (default "1.99.1") and never forwards host
+#   secrets or arbitrary environment variables into `forma test`.
+name: forma-test
+description: Run FormaUI headless semantic, EI-01..08, and APCA matrix verification and upload a compact (<2k token) diagnostic bundle.
+
+inputs:
+  manifest:
+    description: Path to workspace or app Cargo.toml containing or building `forma-cli`.
+    required: false
+    default: Cargo.toml
+  story:
+    description: Optional built-in or workbench story ID passed to `forma test --story`.
+    required: false
+    default: ""
+  scales:
+    description: Comma-separated dynamic text scale factors in 0.8..=3.0.
+    required: false
+    default: "1.0,2.0,3.0"
+  include-web:
+    description: Include `web-adaptive` in the `--matrix-dlp` sweep.
+    required: false
+    default: "false"
+  include-hmi:
+    description: Include `embedded-hmi` in the `--matrix-dlp` sweep.
+    required: false
+    default: "false"
+  include-hc:
+    description: Include `high-contrast` in the `--matrix-dlp` sweep.
+    required: false
+    default: "false"
+  min-target-px:
+    description: Minimum interactive hit target size (logical px) for EI-01.
+    required: false
+    default: "24.0"
+  max-diagnostic-chars:
+    description: Hard character budget for the JSON diagnostic bundle (<2k tokens).
+    required: false
+    default: "6000"
+  artifact-dir:
+    description: Directory where `forma-test-report.json` is written and uploaded.
+    required: false
+    default: target/forma-test
+  artifact-name:
+    description: Uploaded GitHub Actions artifact name.
+    required: false
+    default: forma-test-diagnostics
+  rust-toolchain:
+    description: Pinned Rust toolchain version used when `forma-cli` is built from source.
+    required: false
+    default: "1.99.1"
+
+outputs:
+  report-path:
+    description: Path to the emitted JSON diagnostic bundle.
+    value: ${{ steps.run-matrix.outputs.report-path }}
+  exit-code:
+    description: Exit code returned by `forma test` (0 = pass, 1 = gate violation).
+    value: ${{ steps.run-matrix.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust toolchain
+      uses: dtolnay/rust-toolchain@1.99
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+
+    - name: Run headless DLP matrix audit
+      id: run-matrix
+      shell: bash
+      env:
+        FORMA_MANIFEST: ${{ inputs.manifest }}
+        FORMA_STORY: ${{ inputs.story }}
+        FORMA_SCALES: ${{ inputs.scales }}
+        FORMA_INCLUDE_WEB: ${{ inputs.include-web }}
+        FORMA_INCLUDE_HMI: ${{ inputs.include-hmi }}
+        FORMA_INCLUDE_HC: ${{ inputs.include-hc }}
+        FORMA_MIN_TARGET_PX: ${{ inputs.min-target-px }}
+        FORMA_MAX_DIAG_CHARS: ${{ inputs.max-diagnostic-chars }}
+        FORMA_ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${FORMA_ARTIFACT_DIR}"
+        REPORT="${FORMA_ARTIFACT_DIR}/forma-test-report.json"
+
+        ARGS=(
+          test
+          --matrix-dlp
+          --scale "${FORMA_SCALES}"
+          --min-target-px "${FORMA_MIN_TARGET_PX}"
+          --max-diagnostic-chars "${FORMA_MAX_DIAG_CHARS}"
+          --json
+        )
+        if [[ -n "${FORMA_STORY}" ]]; then
+          ARGS+=(--story "${FORMA_STORY}")
+        fi
+        if [[ "${FORMA_INCLUDE_WEB}" == "true" ]]; then
+          ARGS+=(--include-web)
+        fi
+        if [[ "${FORMA_INCLUDE_HMI}" == "true" ]]; then
+          ARGS+=(--include-hmi)
+        fi
+        if [[ "${FORMA_INCLUDE_HC}" == "true" ]]; then
+          ARGS+=(--include-hc)
+        fi
+
+        set +e
+        cargo run --quiet --manifest-path "${FORMA_MANIFEST}" -p forma-cli -- "${ARGS[@]}" > "${REPORT}"
+        CODE=$?
+        set -e
+
+        if [[ ! -s "${REPORT}" ]]; then
+          printf '{"passed":false,"error":"forma test exited without emitting a report","exit_code":%d}\n' "${CODE}" > "${REPORT}"
+        fi
+
+        BYTES=$(wc -c < "${REPORT}" | tr -d ' ')
+        echo "forma-test report bytes: ${BYTES} (budget <= ${FORMA_MAX_DIAG_CHARS})"
+        echo "report-path=${REPORT}" >> "${GITHUB_OUTPUT}"
+        echo "exit-code=${CODE}" >> "${GITHUB_OUTPUT}"
+        exit "${CODE}"
+
+    - name: Upload diagnostic bundle
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.artifact-dir }}/forma-test-report.json
+        if-no-files-found: ignore
+        retention-days: 14

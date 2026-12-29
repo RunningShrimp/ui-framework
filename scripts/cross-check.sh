@@ -34,10 +34,10 @@ SLOTS=0
 for target in "${TARGETS[@]}"; do
   echo "== cross-check: $target"
   crates=("${CRATES[@]}")
-  if [[ "$target" == *windows* ]]; then
+  if [[ "$target" == *windows* && ${#WINDOWS_EXTRA[@]} -gt 0 ]]; then
     crates+=("${WINDOWS_EXTRA[@]}")
   fi
-  if [[ "$target" == *android* ]]; then
+  if [[ "$target" == *android* && ${#ANDROID_EXTRA[@]} -gt 0 ]]; then
     crates+=("${ANDROID_EXTRA[@]}")
   fi
   for crate in "${crates[@]}"; do

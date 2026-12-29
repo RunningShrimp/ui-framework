@@ -15,7 +15,8 @@ GEN_DATE: 2026-12-13T02:39:04Z
 | PROJECT_DESC | FormaUI：`<15k LOC` `no_std` Rust 微内核 + 双同构前端的跨端 UI 框架（MIT OR Apache-2.0） | 现有项目与战略路线图 | 2026-12-27 |
 | PROJECT_NAME | FormaUI | 用户确认（2026-12-27） | 2026-12-27 |
 | PROJECT_CODE | FormaUI | 用户确认（2026-12-27） | 2026-12-27 |
-| INPUT_SOURCE | 战略调研报告与对话框锁定决策 | `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` | 2026-12-27 |
+| LICENSE | `MIT OR Apache-2.0`（根目录 `LICENSE-MIT` / `LICENSE-APACHE`） | `Cargo.toml` 与根目录许可全文 | 2026-12-28 |
+| INPUT_SOURCE | 战略调研报告与对话框锁定决策 | `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` §7 | 2026-12-27 |
 | GEN_DATE | 2026-12-13T02:39:04Z | 系统 UTC 时间 | 2026-12-13T02:39:04Z |
 
 一句话原文：用 SuperProject 初始化现有项目；目标目录 /Users/rs/Desktop/project/ui-framework
@@ -32,7 +33,7 @@ GEN_DATE: 2026-12-13T02:39:04Z
 - build 命令：`cargo build --workspace`（内核 `no_std`：`cargo build -p forma-kernel --no-default-features`）
 - test 命令：`cargo test --workspace`（双跑 macOS + Linux Podman `rust:1.99-trixie`）
 - lint 命令：`cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo run -q -p forma-cli -- arch-lint`
-- 探索结论只是事实，不等于用户答案；问卷项仍为 UNKNOWN，八道 Gate（含 G1.5 / G3.5 / G5.5）仍为 pending，书单五矩阵仍为 UNKNOWN。
+- 探索结论只是事实，不等于用户答案；四轮问卷状态见第三节，未获人工正式签收的 Gate 与书单矩阵继续保持 `pending` / `UNKNOWN`。
 - 明细报告：docs/discovery/superproject-discovery.md（请让 agent 读取后进入 bootstrap S-0E → S0 汇总 → S1 轮 1 问卷）。
 
 ## 二、决策总览
@@ -41,7 +42,7 @@ GEN_DATE: 2026-12-13T02:39:04Z
 
 - **A1 主定位（三锚并行）**：AI 可操作桌面/工具 + 宽松协议（MIT OR Apache-2.0）Rust 嵌入式/边缘 HMI + 鸿蒙 NEXT（Mobile + PC `2in1`）差异化突破（iOS/Android 维持 Tier-2 Preview）。
 - **A2 语言策略**：Rust 微内核作为唯一真相源，通过 `ADR-019` UniFFI、HarmonyOS NAPI/Web 宿主桥与对齐的 `Forma-TS` 契约提供多语言 API。
-- **A3 切入顺序**：先收口 Wave 10（`ADR-023`），再按 Wave 11–14 依次补齐 P0–P2。
+- **A3 切入顺序**：先收口 Wave 10（`ADR-023`），经 Wave 11–15 补齐运行时/GPU/桌面/鸿蒙/嵌入式闭环，并以 Wave 16（`SPEC-V3-05`）完成开源治理、`crates.io` 预发与 `ADR-025` `v1.0` API 契约冻结。
 
 ## 三、四轮问卷状态
 
@@ -54,16 +55,16 @@ GEN_DATE: 2026-12-13T02:39:04Z
 
 轮末得到用户"确认"后，才把对应行的状态、值、来源与来源日期改为真实记录；用户答"暂无/跳过"时保持 `UNKNOWN` 并补记来源与日期。
 
-### 三·补 轮 1~4 结构化小结（待各轮确认后填写）
+### 三·补 轮 1~4 结构化小结（已确认项回填；未拍板项诚实保持 `UNKNOWN`）
 
 | 轮次 | 结构化字段 | 当前值 | 来源与日期 |
 |---|---|---|---|
-| 轮 1 | 商业模式与当前阶段 | UNKNOWN | UNKNOWN |
-| 轮 1 | OMTM 与产品阶段 | UNKNOWN | UNKNOWN |
-| 轮 1 | 关键决策权归属 | UNKNOWN | UNKNOWN |
-| 轮 3 | 主编程语言（用于语言惯用法校验） | UNKNOWN | UNKNOWN |
-| 轮 4 | 质量档位与四项强度开关（档位 / 严格 TDD / 规格先行 / 依赖准入 / 技能行数上限 / 复杂度预算） | UNKNOWN | UNKNOWN |
-| 轮 4 | 帧率与内存预算（L-D 启用填，对应 FRAME_BUDGET / MEMORY_BUDGET；未启用填 N/A） | UNKNOWN | UNKNOWN |
+| 轮 1 | 商业模式与当前阶段 | Open Core 方向（核心运行时与嵌入式永久 `MIT OR Apache-2.0`，商业化细节待独立确认）；当前 `0.1.0` 迈向 `v1.0` 契约冻结 | `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` §6（2026-12-27，最终商业条款仍 `UNKNOWN`） |
+| 轮 1 | OMTM 与产品阶段 | UNKNOWN（生态北极星草案见路线图 §6，未做正式 OMTM 签收） | UNKNOWN |
+| 轮 1 | 关键决策权归属 | UNKNOWN（仓库负责人拍板战略决策，正式治理矩阵待定） | UNKNOWN |
+| 轮 3 | 主编程语言（用于语言惯用法校验） | Rust（Edition 2024，MSRV `1.92`，CI `1.99`）；`Forma-TS` 作为对齐 Rust 单一真相源的可选脚本/插件层 | `Cargo.toml` / `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` §7（2026-12-27） |
+| 轮 4 | 质量档位与四项强度开关（档位 / 严格 TDD / 规格先行 / 依赖准入 / 技能行数上限 / 复杂度预算） | 生产级工程门禁：先复现再修改（4 步工作流）、SDD 规格先行（`docs/sdd/`）、外依登记准入（`DEPENDENCY-REGISTRY.md`）、`AGENTS.md <= 3000` chars；技能行数上限与复杂度数值预算为 UNKNOWN | `AGENTS.md`（2026-12-27） |
+| 轮 4 | 帧率与内存预算（L-D 启用填，对应 FRAME_BUDGET / MEMORY_BUDGET；未启用填 N/A） | 目标基线：120 FPS（`8.33 ms`）与 `Forma-Inspect` stripped `< 8 MiB` / RSS `< 30 MB`；`RELEASE-SIGN-OFF.md` 实测 Linux GTK4 Live RSS 仍 `215.9 MB`（持续优化中） | `docs/sdd/v3/SPEC-V3-05-*.md` / `docs/acceptance/RELEASE-SIGN-OFF.md`（2026-12-28） |
 
 ## 四、八道 Gate 状态（G1 / G1.5 / G2 / G3 / G3.5 / G4 / G5 / G5.5，原编号不重排）
 
@@ -158,6 +159,6 @@ UPSTREAM_STATUS: pending
 
 ## 八、下一步
 
-1. 请回答轮 1 项目定位问卷（questionnaires/01-project-positioning.md）。
-2. 按 bootstrap S1 → S7 顺序推进：四轮问卷逐轮确认，G1 / G1.5 / G2 / G3 / G3.5 / G4 / G5 / G5.5 逐道人工确认；G1.5 未确认不得写规格，G3.5 未确认不得写代码，G5.5 未确认不得进入实现。
-3. 规则生成属于 bootstrap S6；未经轮 3 命令与轮 4 档位确认，不调用 `scripts/generate-rules.sh`。
+1. 四轮问卷已于 `2026-12-27` 确认；后续如补充商业模式、OMTM、决策权归属或签收 `G1–G5.5` Gate，须经人工明确确认后更新第四节（不得把 `pending` 写成已确认）。
+2. 当前工程推进以 `docs/sdd/v3/`（`SPEC-V3-01..05`）与 `docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md` 为准；保持 `crates/` 严格 `11` 核心 crate（`ADR-018`）与 `AGENTS.md <= 3000` chars。
+3. 规则生成属于 bootstrap S6；未经人工确认不调用 `scripts/generate-rules.sh`。

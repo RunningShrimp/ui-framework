@@ -228,7 +228,37 @@ fn next_image_content_id() -> u64 {
     }
 }
 
-/// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 Paint IR)。
+/// 单个已定位字形（设备像素坐标，零生命周期借用；SPEC-V3-01-R1）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    /// 字体内字形 ID。
+    pub glyph_id: u32,
+    /// X 坐标（设备像素）。
+    pub x: f32,
+    /// Y 基线坐标（设备像素）。
+    pub y: f32,
+}
+
+/// 连续字形运行批次，支持单色字形图集与彩色 Emoji 标识（SPEC-V3-01-R1）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRunData {
+    /// 由 `forma-text` 共享注册表分配的单调非零字体 ID。
+    pub font_id: u64,
+    /// 字体索引（TTC 集合）。
+    pub font_index: u32,
+    /// 字号（设备像素）。
+    pub font_size: f32,
+    /// 非预乘 RGBA8 前景色（彩色字形时仅作透明度乘数）。
+    pub rgba: [u8; 4],
+    /// 是否包含彩色字形表（`COLR`/`sbix`/`CBDT`）。
+    pub is_color: bool,
+    /// 可变字体归一化轴坐标（可选；空切片不占堆）。
+    pub variations: Vec<(u32, f32)>,
+    /// 已定位字形序列。
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+/// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 / SPEC-V3-01-R1 Paint IR)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneItem {
     /// 实心矩形(背景/分隔线/占位块)。
@@ -303,6 +333,15 @@ pub enum SceneItem {
         /// 四角半径(顺时针:左上、右上、右下、左下)。
         radii: [f32; 4],
         /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 连续字形运行批次（直接送往字形图集与 GPU `draw_glyphs`；SPEC-V3-01-R1）。
+    GlyphRun {
+        /// 已塑形并定位的字形批次。
+        run: GlyphRunData,
+        /// 批次保守包围盒（设备像素，用于脏区裁剪与增量重绘）。
+        bounds: Rect,
+        /// 裁剪矩形（设备像素；`None` 表示无裁剪）。
         clip: Option<Rect>,
     },
     /// 压入合成层(可选圆角裁剪、透明度与仿射变换)。
@@ -382,6 +421,14 @@ pub trait RenderBackend: Send + Sync {
     /// 窗口不符(§5.2 呈现契约)。
     fn on_resize(&mut self, width: u16, height: u16) {
         let _ = (width, height);
+    }
+    /// 注册字体字节供 [`SceneItem::GlyphRun`] 直接光栅化(默认无操作;SPEC-V3-01-R2)。
+    fn register_font_bytes(
+        &mut self,
+        _font_id: u64,
+        _bytes: alloc::sync::Arc<[u8]>,
+    ) -> Result<(), crate::FormaError> {
+        Ok(())
     }
     /// 显存水位(GPU 后端:持久纹理 + 交换链估算;§6.2 诊断面)。
     ///
@@ -476,6 +523,206 @@ impl CommandItem {
 pub struct FilePickerRequest {
     /// 是否允许多选。
     pub allow_multiple: bool,
+}
+
+/// 跨端键盘修饰键位掩码（零外依 `no_std`，SPEC-V3-02-R1）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeyModifiers(pub u8);
+
+impl KeyModifiers {
+    /// 无修饰键。
+    pub const NONE: u8 = 0;
+    /// Shift 修饰键。
+    pub const SHIFT: u8 = 1 << 0;
+    /// Control 修饰键。
+    pub const CTRL: u8 = 1 << 1;
+    /// Alt / Option 修饰键。
+    pub const ALT: u8 = 1 << 2;
+    /// Meta / Command / Super 修饰键。
+    pub const META: u8 = 1 << 3;
+    /// 全部已定义修饰位掩码。
+    pub const ALL: u8 = Self::SHIFT | Self::CTRL | Self::ALT | Self::META;
+
+    /// 从原始位值构造（保留已定义 4 位，忽略保留高位）。
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits & Self::ALL)
+    }
+
+    /// 返回底层位值。
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// 是否为空（无任何修饰键按下）。
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 是否包含指定全部位。
+    #[must_use]
+    pub const fn contains(self, mask: u8) -> bool {
+        (self.0 & mask) == mask
+    }
+
+    /// 合并修饰键位。
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self((self.0 | other.0) & Self::ALL)
+    }
+}
+
+impl core::ops::BitOr for KeyModifiers {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+/// 跨端指针按键（SPEC-V3-02-R1）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    /// 主键（左键 / 触控）。
+    #[default]
+    Primary,
+    /// 次键（右键菜单触发）。
+    Secondary,
+    /// 中键。
+    Middle,
+    /// 浏览器/鼠标后退键。
+    Back,
+    /// 浏览器/鼠标前进键。
+    Forward,
+}
+
+/// 单帧多指触控上限（有界数组无堆分配，SPEC-V3-02-R1）。
+pub const MAX_TOUCH_POINTS: usize = 10;
+
+/// 剪贴板文本字节上限（4 MiB，SPEC-V3-02-R3）。
+pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+/// 校验剪贴板文本长度不超过 [`MAX_CLIPBOARD_BYTES`]。
+///
+/// # Errors
+/// 载荷超过 4 MiB 时返回 [`FormaError::InvalidOperation`]。
+pub fn validate_clipboard_text(text: &str) -> Result<(), FormaError> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(FormaError::InvalidOperation {
+            reason: alloc::format!(
+                "clipboard payload exceeds MAX_CLIPBOARD_BYTES ({} > {})",
+                text.len(),
+                MAX_CLIPBOARD_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 多指触控单点快照（最多 [`MAX_TOUCH_POINTS`] 点有界数组，无堆分配）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchPoint {
+    /// 触点 ID。
+    pub id: u32,
+    /// 视口逻辑 X 坐标。
+    pub x: f32,
+    /// 视口逻辑 Y 坐标。
+    pub y: f32,
+    /// 归一化压感（0.0..=1.0）。
+    pub pressure: f32,
+}
+
+/// 有界多指触控快照批次（栈上固定 10 点，超出静默截断不 panic，无堆分配）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchBatch {
+    points: [Option<TouchPoint>; MAX_TOUCH_POINTS],
+    len: usize,
+}
+
+impl Default for TouchBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TouchBatch {
+    /// 构造空批次。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            points: [None; MAX_TOUCH_POINTS],
+            len: 0,
+        }
+    }
+
+    /// 推入单点；超过 [`MAX_TOUCH_POINTS`] 时安全丢弃并返回 `false`。
+    pub fn push(&mut self, point: TouchPoint) -> bool {
+        if self.len >= MAX_TOUCH_POINTS {
+            return false;
+        }
+        self.points[self.len] = Some(point);
+        self.len += 1;
+        true
+    }
+
+    /// 从切片构造有界批次（超出 10 点安全截断）。
+    #[must_use]
+    pub fn from_slice(points: &[TouchPoint]) -> Self {
+        let mut batch = Self::new();
+        for &pt in points {
+            if !batch.push(pt) {
+                break;
+            }
+        }
+        batch
+    }
+
+    /// 当前保留的触点数（`<= MAX_TOUCH_POINTS`）。
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 批次是否为空。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 按下标读取触点。
+    #[must_use]
+    pub const fn get(&self, index: usize) -> Option<TouchPoint> {
+        if index < self.len {
+            self.points[index]
+        } else {
+            None
+        }
+    }
+
+    /// 转换为 owned `Vec<TouchPoint>`（公共 API 不返回借用切片）。
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<TouchPoint> {
+        let mut out = Vec::with_capacity(self.len);
+        for slot in self.points.iter().take(self.len) {
+            if let Some(pt) = *slot {
+                out.push(pt);
+            }
+        }
+        out
+    }
+}
+
+/// 跨端原生文件对话框请求（SPEC-V3-02-R3）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileDialogRequest {
+    /// 对话框标题。
+    pub title: String,
+    /// 是否允许多选。
+    pub allow_multiple: bool,
+    /// 允许的文件扩展名（不含前导点，空表示不限）。
+    pub extensions: Vec<String>,
 }
 
 /// 文件选择器结果句柄(M1 占位:M2 落异步 Future 与焦点恢复)。
@@ -581,6 +828,14 @@ pub trait OsShellBridge: Send + Sync {
         Err(FormaError::CapabilityDenied {
             extension: String::from("clipboard"),
             reason: String::from("clipboard not supported on this platform"),
+        })
+    }
+    /// 打开原生文件对话框并返回选中的规范路径列表（SPEC-V3-02-R3）；
+    /// 未授权或不支持的平台默认返回 [`FormaError::CapabilityDenied`]。
+    fn open_file_dialog(&mut self, _req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("file_dialog"),
+            reason: String::from("file dialog capability denied on this platform"),
         })
     }
 }
@@ -1155,5 +1410,126 @@ mod tests {
             }
         }
         assert!(CpuLike.gpu_memory_bytes().is_none());
+    }
+
+    #[test]
+    fn glyph_run_scene_item_is_constructible_no_std() {
+        let item = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 42,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [10, 20, 30, 255],
+                is_color: true,
+                variations: alloc::vec![],
+                glyphs: alloc::vec![
+                    PositionedGlyph {
+                        glyph_id: 7,
+                        x: 12.0,
+                        y: 24.0,
+                    },
+                    PositionedGlyph {
+                        glyph_id: 8,
+                        x: 20.0,
+                        y: 24.0,
+                    },
+                ],
+            },
+            bounds: Rect {
+                x: 12.0,
+                y: 8.0,
+                width: 18.0,
+                height: 20.0,
+            },
+            clip: None,
+        };
+        match item {
+            SceneItem::GlyphRun { run, bounds, clip } => {
+                assert_eq!(run.font_id, 42);
+                assert!(run.is_color);
+                assert_eq!(run.glyphs.len(), 2);
+                assert_eq!(bounds.width, 18.0);
+                assert!(clip.is_none());
+            }
+            other => panic!("expected GlyphRun, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn key_modifiers_bitmask_roundtrips_all_four_bits() {
+        let mods = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT | 0xF0);
+        assert_eq!(mods.bits(), KeyModifiers::CTRL | KeyModifiers::SHIFT);
+        assert!(mods.contains(KeyModifiers::CTRL));
+        assert!(mods.contains(KeyModifiers::SHIFT));
+        assert!(!mods.contains(KeyModifiers::ALT));
+        assert!(!mods.contains(KeyModifiers::META));
+        let combined = mods | KeyModifiers::from_bits(KeyModifiers::ALT | KeyModifiers::META);
+        assert_eq!(combined.bits(), KeyModifiers::ALL);
+        assert!(KeyModifiers::default().is_empty());
+        assert_eq!(PointerButton::default(), PointerButton::Primary);
+    }
+
+    #[test]
+    fn touch_batch_caps_at_ten_points_without_panic() {
+        let mut raw = Vec::new();
+        for id in 0..12u32 {
+            raw.push(TouchPoint {
+                id,
+                x: id as f32 * 10.0,
+                y: id as f32 * 5.0,
+                pressure: 0.5,
+            });
+        }
+        let batch = TouchBatch::from_slice(&raw);
+        assert_eq!(batch.len(), MAX_TOUCH_POINTS);
+        assert_eq!(batch.get(0).map(|p| p.id), Some(0));
+        assert_eq!(batch.get(9).map(|p| p.id), Some(9));
+        assert_eq!(batch.get(10), None);
+        assert_eq!(batch.to_vec().len(), 10);
+    }
+
+    #[test]
+    fn clipboard_validation_allows_4mib_and_rejects_oversized_payload() {
+        let ok = "a".repeat(MAX_CLIPBOARD_BYTES);
+        assert!(validate_clipboard_text(&ok).is_ok());
+        let too_big = "a".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(matches!(
+            validate_clipboard_text(&too_big),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn default_open_file_dialog_returns_capability_denied() {
+        struct HeadlessBridge;
+        impl OsShellBridge for HeadlessBridge {
+            fn sync_window_chrome(&self, _spec: &WindowChromeSpec) {}
+            fn attach_compositor_backdrop(
+                &self,
+                _region: Rect,
+                _radius: f32,
+                _material: NativeBackdrop,
+            ) -> bool {
+                false
+            }
+            fn sync_global_menu_bar(&self, _commands: &CommandTree) {}
+            fn open_native_file_picker(&self, _req: FilePickerRequest) -> PickerFuture {
+                PickerFuture { request_id: 0 }
+            }
+            fn update_ime_caret_rect(&self, _rect: Rect) {}
+            fn push_accesskit_update(&self, _update: &AccessKitTreeUpdate) {}
+            fn subscribe_environment_signals(&self, _sink: EnvSignalSink) {}
+        }
+
+        let mut bridge = HeadlessBridge;
+        let req = FileDialogRequest {
+            title: String::from("Open"),
+            allow_multiple: false,
+            extensions: alloc::vec![String::from("rs")],
+        };
+        assert!(matches!(
+            bridge.open_file_dialog(&req),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

@@ -7,8 +7,12 @@ license.workspace = true
 description = "FormaUI optional low-resource strip/embedded renderer (extracted from forma-render)"
 publish = false
 
+[features]
+default = []
+std = ["forma-kernel/std"]
+
 [dependencies]
-forma-kernel = { path = "../../crates/forma-kernel" }
+forma-kernel = { path = "../../crates/forma-kernel", default-features = false }
 
 [lints]
 workspace = true

@@ -3,11 +3,15 @@ name = "forma-design"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI L2 语义原语层:四族原语目录 + 无头行为状态机(platform-dlp §3.2)"
-publish = false
+license.workspace = true
+description = "FormaUI L2 semantic primitives, DTCG 2025.10 tokens, composable Theme, vector icons, and headless state machines"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "no-std", "accessibility"]
+keywords = ["formaui", "ui", "design-tokens", "dtcg", "no-std"]
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel", default-features = false }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
 
 [features]
 default = ["std"]
