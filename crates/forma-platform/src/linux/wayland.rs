@@ -10,7 +10,7 @@
 //!   `target_os = "linux" + linux-wayland` 时，[`WaylandWindowSurface::connect_display`]
 //!   显式返回 [`FormaError::CapabilityDenied`]，绝不伪造成功。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use forma_kernel::{
     FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
@@ -60,6 +60,8 @@ const WL_SHM_POOL_OP_DESTROY: u16 = 1;
 
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 const WL_BUFFER_OP_DESTROY: u16 = 0;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const WL_BUFFER_EV_RELEASE: u16 = 0;
 
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 const WL_SURFACE_OP_DESTROY: u16 = 0;
@@ -95,6 +97,10 @@ const XDG_TOPLEVEL_OP_SET_TITLE: u16 = 2;
 
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 const MAX_ROUNDTRIP_READS: usize = 256;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const MAX_CLIENT_OBJECT_ID: u32 = 0xFEFF_FFFF;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+const MAX_PENDING_BUFFERS: usize = 64;
 
 /// 已解码的单条 Wayland 小端线协议事件帧。
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
@@ -137,6 +143,11 @@ pub(crate) fn encode_request(
 /// 编码 Wayland 字符串（`u32` 含结尾 NUL 长度 + UTF-8 字节 + NUL + 4 字节零填充）。
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
 pub(crate) fn encode_wl_string(s: &str, out: &mut Vec<u8>) -> Result<(), FormaError> {
+    if s.as_bytes().contains(&0) {
+        return Err(FormaError::InvalidOperation {
+            reason: "Wayland string contains embedded NUL byte".to_owned(),
+        });
+    }
     let len_with_nul = s
         .len()
         .checked_add(1)
@@ -262,7 +273,7 @@ fn resolve_wayland_socket_path(
     display: Option<&str>,
     runtime_dir: Option<&str>,
 ) -> Result<(String, PathBuf), FormaError> {
-    let Some(display) = display.filter(|d| !d.is_empty()) else {
+    let Some(display) = display.filter(|d| !d.trim().is_empty()) else {
         return Err(forma_runtime::capability_denied(
             "shell.linux.wayland",
             "WAYLAND_DISPLAY is unset; Wayland compositor unavailable",
@@ -272,13 +283,30 @@ fn resolve_wayland_socket_path(
     if display_path.is_absolute() {
         return Ok((display.to_owned(), display_path.to_path_buf()));
     }
-    let Some(runtime_dir) = runtime_dir.filter(|r| !r.is_empty()) else {
+    let mut comps = display_path.components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("Invalid relative WAYLAND_DISPLAY '{display}': must be a single path segment"),
+        ));
+    }
+    let Some(runtime_dir) = runtime_dir.filter(|r| !r.trim().is_empty()) else {
         return Err(forma_runtime::capability_denied(
             "shell.linux.wayland",
             format!("XDG_RUNTIME_DIR is unset for relative WAYLAND_DISPLAY '{display}'"),
         ));
     };
-    Ok((display.to_owned(), Path::new(runtime_dir).join(display)))
+    let runtime_path = Path::new(runtime_dir);
+    if !runtime_path.is_absolute() {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{runtime_dir}' must be an absolute path"),
+        ));
+    }
+    Ok((display.to_owned(), runtime_path.join(display_path)))
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
@@ -301,6 +329,7 @@ struct WaylandWireClient {
     xdg_wm_base_id: u32,
     globals: Vec<WaylandGlobal>,
     xdg_surfaces: Vec<u32>,
+    pending_buffers: Vec<u32>,
     recv_buf: Vec<u8>,
 }
 
@@ -325,6 +354,7 @@ impl WaylandWireClient {
             xdg_wm_base_id: 0,
             globals: Vec::new(),
             xdg_surfaces: Vec::new(),
+            pending_buffers: Vec::new(),
             recv_buf: Vec::new(),
         };
         let registry_id = client.alloc_id()?;
@@ -379,13 +409,13 @@ impl WaylandWireClient {
     }
 
     fn alloc_id(&mut self) -> Result<u32, FormaError> {
+        if self.next_id > MAX_CLIENT_OBJECT_ID {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland client object ID space exhausted".to_owned(),
+            });
+        }
         let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Wayland object ID space exhausted".to_owned(),
-            })?;
+        self.next_id = self.next_id.saturating_add(1);
         Ok(id)
     }
 
@@ -574,11 +604,17 @@ impl WaylandWireClient {
                 }
             }
 
-            let commit_res = self
-                .send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[])
-                .and_then(|()| self.roundtrip());
-            let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
-            commit_res
+            if let Err(err) = self.send_req(wl_surface_id, WL_SURFACE_OP_COMMIT, &[]) {
+                let _ = self.send_req(buffer_id, WL_BUFFER_OP_DESTROY, &[]);
+                return Err(err);
+            }
+            // Wait for wl_buffer.release before destroying committed buffers; bound queue defensively.
+            if self.pending_buffers.len() >= MAX_PENDING_BUFFERS {
+                let oldest = self.pending_buffers.remove(0);
+                let _ = self.send_req(oldest, WL_BUFFER_OP_DESTROY, &[]);
+            }
+            self.pending_buffers.push(buffer_id);
+            self.roundtrip()
         })();
 
         let _ = self.send_req(pool_id, WL_SHM_POOL_OP_DESTROY, &[]);
@@ -601,6 +637,11 @@ impl WaylandWireClient {
         }
         if wl_surface_id != 0 {
             let _ = self.send_req(wl_surface_id, WL_SURFACE_OP_DESTROY, &[]);
+        }
+        if self.xdg_surfaces.is_empty() {
+            for buf_id in self.pending_buffers.drain(..) {
+                let _ = self.send_req(buf_id, WL_BUFFER_OP_DESTROY, &[]);
+            }
         }
     }
 
@@ -668,6 +709,14 @@ impl WaylandWireClient {
                         XDG_SURFACE_OP_ACK_CONFIGURE,
                         &serial.to_le_bytes(),
                     )?;
+                } else if ev.opcode == WL_BUFFER_EV_RELEASE
+                    && let Some(pos) = self
+                        .pending_buffers
+                        .iter()
+                        .position(|&id| id == ev.object_id)
+                {
+                    self.pending_buffers.swap_remove(pos);
+                    let _ = self.send_req(ev.object_id, WL_BUFFER_OP_DESTROY, &[]);
                 } else if ev.object_id == cb_id && ev.opcode == WL_CALLBACK_EV_DONE {
                     done = true;
                 }
@@ -1389,10 +1438,27 @@ mod tests {
 
     #[test]
     fn wayland_connect_display_never_fakes_ok_without_socket() {
-        assert!(matches!(
-            WaylandWindowSurface::connect_display_with(None, None),
-            Err(FormaError::CapabilityDenied { .. })
-        ));
+        for (display, runtime_dir) in [
+            (None, None),
+            (Some("   "), Some("/tmp")),
+            (Some("wayland-0"), Some("   ")),
+            (Some("wayland-0"), Some("relative/dir")),
+            (Some("../wayland-0"), Some("/tmp")),
+            (Some("../../tmp/x.sock"), Some("/tmp")),
+            (Some("sub/wayland-0"), Some("/tmp")),
+        ] {
+            assert!(
+                matches!(
+                    resolve_wayland_socket_path(display, runtime_dir),
+                    Err(FormaError::CapabilityDenied { .. })
+                ),
+                "expected resolve_wayland_socket_path to reject display={display:?} runtime_dir={runtime_dir:?}"
+            );
+            assert!(matches!(
+                WaylandWindowSurface::connect_display_with(display, runtime_dir),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
         assert!(matches!(
             WaylandWindowSurface::connect_display_with(
                 Some("nonexistent-forma-wl.sock"),
@@ -1464,6 +1530,12 @@ mod tests {
         // Unaligned request payload is rejected.
         assert!(matches!(
             encode_request(1, 0, &[1, 2, 3]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Embedded NUL byte in wl_string is rejected.
+        let mut nul_buf = Vec::new();
+        assert!(matches!(
+            encode_wl_string("a\0b", &mut nul_buf),
             Err(FormaError::InvalidOperation { .. })
         ));
     }
