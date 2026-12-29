@@ -61,8 +61,8 @@ qemu-system-riscv32 -M virt -bios none -nographic \
 
 | 目录 | 目标板与外设 | 串口断言 |
 | --- | --- | --- |
-| `wokwi/rp2350-ssd1306/` | `board-pi-pico-2` (`rp2350`) + `board-ssd1306` (`128x64` I2C) | `strip=128B`、`crc32=0x6af62b04` |
-| `wokwi/esp32s3-st7789/` | `board-esp32-s3-devkit-1` (`esp32-s3`) + `board-st7789` (SPI `320x240`) | `strip=128B`、`flushed=` |
+| `wokwi/rp2350-ssd1306/` | `board-pi-pico-2`（Target: `rp2350`）+ `board-ssd1306`（`128x64` I2C `Mono1Bpp`） | `strip=128B`、`crc32=0x6af62b04` |
+| `wokwi/esp32s3-st7789/` | `board-esp32-s3-devkitc-1`（Target: `esp32-s3`）+ `wokwi-ili9341`（SPI `320x240` `Rgb565Le` 仿真替身） | `strip=6400B`、`flushed=` |
 
 运行命令：
 
@@ -74,15 +74,16 @@ wokwi-cli examples/forma-embedded-mcu/wokwi/rp2350-ssd1306 \
   --scenario scenario.yml \
   --timeout 30000
 
-# ESP32-S3 + ST7789 SPI TFT
+# ESP32-S3 + SPI TFT (wokwi-ili9341 stand-in for ST7789)
 wokwi-cli examples/forma-embedded-mcu/wokwi/esp32s3-st7789 \
   --scenario scenario.yml \
   --timeout 30000
 ```
 
 说明：
-- `wokwi.toml` 中的 `firmware` 与 `elf` 指向 board-HAL / ESP-IDF 构建输出占位路径；接入具体板级 HAL 固件后可直接驱动上述场景。
-- 根据 Wokwi CLI 版本差异，部分目录可能需要使用 `board-esp32-s3-devkitc-1` 或自定义 `chip-st7789` 外设模型。
+- `wokwi.toml` 严格遵循官方 `[wokwi]` schema（`version`、`firmware`、`elf`），`firmware` 与 `elf` 指向 board-HAL / ESP-IDF 构建输出占位路径；接入具体板级 HAL 固件后可直接驱动上述场景。
+- Wokwi 官方内置器件库目前不含 `ST7789`，因此 `esp32s3-st7789/diagram.json` 采用内置 `wokwi-ili9341` 作为 SPI TFT 仿真替身（标准引脚 `VCC`/`GND`/`CS`/`RST`/`D/C`/`MOSI`/`SCK`）；如需精确校验 ST7789 初始化命令序列，需接入自定义 `chip-st7789` 模型或在物理实板上验证。
+- `strip=128B` 对应 `128x64 Mono1Bpp`（`strip_height=8`），`strip=6400B` 对应 `320x240 Rgb565Le`（`strip_height=10`）。
 - 未配置 `WOKWI_CLI_TOKEN` 时仅做本地 JSON/TOML/YAML 语法校验；Wokwi 云端/CLI 实跑与物理板实测均待凭据/硬件就绪（`pending-hardware`）。
 
 ## 5. Espressif QEMU（ESP32-S3）

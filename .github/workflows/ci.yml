@@ -150,6 +150,6 @@ jobs:
               find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} + || true
             else
               echo "size tool not available; reporting artifact byte lengths"
-              ls -lh "target/${target}/release"/deps/libforma_*.rlib || true
+              ls -lh "target/${target}/release"/libforma_*.rlib || true
             fi
           done

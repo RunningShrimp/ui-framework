@@ -1,7 +1,7 @@
-name: FormaUI ESP32-S3 ST7789 SPI frame flush verification
+name: FormaUI ESP32-S3 SPI TFT (wokwi-ili9341 stand-in) frame flush verification
 version: 1
 author: FormaUI
 steps:
-  # Assert StripRenderer strip buffer and frame flush serial telemetry.
-  - wait-serial: "strip=128B"
+  # For 320x240 Rgb565Le with strip_height=10 -> strip=6400B (note: strip=128B is for 128x64 Mono1Bpp).
+  - wait-serial: "strip=6400B"
   - wait-serial: "flushed="
