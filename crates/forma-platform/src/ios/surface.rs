@@ -104,20 +104,29 @@ impl IosSurface {
         }
     }
 
-    /// 宿主投递触摸按下事件(`touchesBegan`)。
+    /// 宿主投递触摸按下事件(`touchesBegan`,忽略非有限坐标与未知/已关闭窗口)。
     pub fn push_touch_began(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || !self.is_active_open(id) {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerPressed { id, x, y });
     }
 
-    /// 宿主投递触摸移动事件(`touchesMoved`)。
+    /// 宿主投递触摸移动事件(`touchesMoved`,忽略非有限坐标与未知/已关闭窗口)。
     pub fn push_touch_moved(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || !self.is_active_open(id) {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerMoved { id, x, y });
     }
 
-    /// 宿主投递触摸结束事件(`touchesEnded`)。
+    /// 宿主投递触摸结束事件(`touchesEnded`,忽略非有限坐标与未知/已关闭窗口)。
     pub fn push_touch_ended(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || !self.is_active_open(id) {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerReleased { id, x, y });
     }
@@ -860,6 +869,12 @@ mod tests {
         // Unknown HID usage (0xFFFF) must be ignored rather than emitting Escape.
         surface.push_hid_key(id, 0xFFFF, false);
         surface.push_hid_key(id, HID_USAGE_RETURN_OR_ENTER, true);
+        surface.push_touch_began(id, f32::NAN, 2.0);
+        surface.push_touch_moved(id, 3.0, f32::INFINITY);
+        surface.push_touch_ended(id, f32::NEG_INFINITY, 6.0);
+        surface.push_touch_began(WindowId(999), 1.0, 2.0);
+        surface.push_touch_moved(WindowId(999), 3.0, 4.0);
+        surface.push_touch_ended(WindowId(999), 5.0, 6.0);
         surface.push_touch_began(id, 1.0, 2.0);
         surface.push_touch_moved(id, 3.0, 4.0);
         surface.push_touch_ended(id, 5.0, 6.0);
@@ -882,6 +897,12 @@ mod tests {
             surface.poll(),
             vec![ShellEvent::FocusChanged { id, focused: false }]
         );
+
+        surface.close(id).unwrap();
+        surface.push_touch_began(id, 1.0, 2.0);
+        surface.push_touch_moved(id, 3.0, 4.0);
+        surface.push_touch_ended(id, 5.0, 6.0);
+        assert!(surface.take_native_events().is_empty());
     }
 
     #[test]

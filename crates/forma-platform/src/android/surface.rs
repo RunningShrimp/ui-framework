@@ -42,7 +42,7 @@ const IDENT_INPUT: i32 = 2;
 /// 确保析构时先释放 `wgpu::Surface` 再释放底层 `ANativeWindow`。
 pub struct AndroidSurface {
     #[cfg(all(target_os = "android", feature = "gpu"))]
-    gpu_backends: BTreeMap<u64, forma_render::GpuWindowBackend>,
+    gpu_backends: BTreeMap<u64, (forma_render::GpuWindowBackend, (u16, u16))>,
     #[cfg(all(target_os = "android", feature = "gpu"))]
     registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     core: SurfaceCore<OpaqueWindowHandle>,
@@ -385,7 +385,7 @@ impl PresentTarget for AndroidSurface {
                 reason: String::from("font_id must be non-zero"),
             });
         }
-        for backend in self.gpu_backends.values_mut() {
+        for (backend, _) in self.gpu_backends.values_mut() {
             backend.register_font_bytes(font_id, Arc::clone(&bytes))?;
         }
         self.registered_fonts.insert(font_id, bytes);
@@ -448,9 +448,16 @@ impl PresentTarget for AndroidSurface {
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
-                        self.gpu_backends.insert(window.0, backend);
+                        self.gpu_backends
+                            .insert(window.0, (backend, (width, height)));
                     }
-                    let result = if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
+                    let result = if let Some((backend, stored_size)) =
+                        self.gpu_backends.get_mut(&window.0)
+                    {
+                        if *stored_size != (width, height) {
+                            backend.resize(width, height);
+                            *stored_size = (width, height);
+                        }
                         if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {

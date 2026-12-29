@@ -343,18 +343,24 @@ public struct FormaImeState: Equatable, Sendable {
         return true
     }
 
-    /// Replaces a UTF-16 range safely, clamping to valid UTF-16 boundaries.
+    /// Replaces a UTF-16 range safely, ignoring out-of-bounds or mid-surrogate ranges.
     public mutating func replaceUtf16Range(_ range: NSRange, with replacement: String) {
         let full = currentText
         let utf16 = full.utf16
         let total = utf16.count
-        let startOffset = min(max(range.location, 0), total)
-        let endOffset = min(max(startOffset + max(range.length, 0), startOffset), total)
+        guard range.location >= 0, range.location <= total else { return }
+        let startOffset = range.location
+        let maxLen = total - startOffset
+        let safeLen = min(max(range.length, 0), maxLen)
+        let endOffset = startOffset + safeLen
 
         let rawStart = utf16.index(utf16.startIndex, offsetBy: startOffset)
         let rawEnd = utf16.index(utf16.startIndex, offsetBy: endOffset)
-        let start = String.Index(rawStart, within: full) ?? full.startIndex
-        let end = String.Index(rawEnd, within: full) ?? full.endIndex
+        guard let start = String.Index(rawStart, within: full),
+              let end = String.Index(rawEnd, within: full),
+              start <= end else {
+            return
+        }
 
         beforeCursor = String(full[..<start]) + replacement
         afterCursor = String(full[end...])
@@ -381,12 +387,14 @@ public struct FormaImeState: Equatable, Sendable {
         let utf16 = full.utf16
         let total = utf16.count
         guard range.location <= total else { return nil }
-        let endOffset = min(range.location + range.length, total)
+        let safeLen = min(max(range.length, 0), total - range.location)
+        let endOffset = range.location + safeLen
 
         let rawStart = utf16.index(utf16.startIndex, offsetBy: range.location)
         let rawEnd = utf16.index(utf16.startIndex, offsetBy: endOffset)
         guard let start = String.Index(rawStart, within: full),
-              let end = String.Index(rawEnd, within: full) else {
+              let end = String.Index(rawEnd, within: full),
+              start <= end else {
             return nil
         }
         return String(full[start..<end])

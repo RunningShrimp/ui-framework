@@ -42,7 +42,7 @@ export default class EntryAbility extends UIAbility {
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FHMC export bytes=%{public}d', packet.byteLength);
       return AbilityConstant.OnContinueResult.AGREE;
     }
-    return AbilityConstant.OnContinueResult.MISMATCH;
+    return AbilityConstant.OnContinueResult.REJECT;
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {

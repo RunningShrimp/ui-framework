@@ -93,6 +93,34 @@ mod ndk {
     }
 }
 
+/// RAII guard that releases an `ANativeWindow*` acquired from `ANativeWindow_fromSurface`.
+struct NativeWindowGuard(*mut ndk::ANativeWindow);
+
+impl NativeWindowGuard {
+    /// Wrap a non-null `ANativeWindow*` reference owned by the caller.
+    ///
+    /// # Safety
+    /// If non-null, `raw` must hold a live reference from `ANativeWindow_fromSurface`
+    /// that no other owner will release.
+    unsafe fn new(raw: *mut ndk::ANativeWindow) -> Option<Self> {
+        (!raw.is_null()).then_some(Self(raw))
+    }
+
+    /// Borrow the guarded pointer without transferring ownership.
+    fn as_ptr(&self) -> *mut ndk::ANativeWindow {
+        self.0
+    }
+}
+
+impl Drop for NativeWindowGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: constructor guarantees `self.0` owns one `ANativeWindow` reference.
+            unsafe { ndk::ANativeWindow_release(self.0) };
+        }
+    }
+}
+
 /// Minimal zero-dependency JNI vtable helpers.
 ///
 /// Every index below was verified against NDK 27.2
@@ -192,8 +220,9 @@ mod jni {
         let get_chars: GetCharsFn = unsafe { core::mem::transmute(get_fp) };
         let release_chars: ReleaseCharsFn = unsafe { core::mem::transmute(rel_fp) };
 
+        const MAX_JNI_UTF16_LEN: i32 = 1024 * 1024;
         let len = unsafe { get_len(env, js) };
-        if len < 0 {
+        if !(0..=MAX_JNI_UTF16_LEN).contains(&len) {
             return None;
         }
         if len == 0 {
@@ -418,19 +447,17 @@ fn catch_jni<R>(label: &'static std::ffi::CStr, fallback: R, f: impl FnOnce() ->
     }
 }
 
-/// Attach a freshly acquired `ANativeWindow*` (consumes the caller's reference).
+/// Attach an acquired `ANativeWindow*` while the caller's RAII guard retains ownership.
 ///
 /// # Safety
-/// `raw_window` must either be null or come directly from `ANativeWindow_fromSurface`.
+/// `window` must guard a live `ANativeWindow*` for the duration of this call.
 unsafe fn bind_acquired_window(
     rt: &mut HostRuntime,
-    raw_window: *mut ndk::ANativeWindow,
+    window: &NativeWindowGuard,
     hint_width: u32,
     hint_height: u32,
 ) {
-    if raw_window.is_null() {
-        return;
-    }
+    let raw_window = window.as_ptr();
     let handle = unsafe { window_handle_from_raw(raw_window.cast()) };
     match rt.lifecycle.on_init_window(handle) {
         LifecycleAction::BindWindow(_) => {
@@ -453,8 +480,6 @@ unsafe fn bind_acquired_window(
         }
         LifecycleAction::None => {}
     }
-    // `AndroidSurface::attach_window` acquires its own ref; release the `fromSurface` ref here.
-    unsafe { ndk::ANativeWindow_release(raw_window) };
 }
 
 /// Open `AndroidSurface`, construct mobile `WorkbenchApp`, present first frame, log coords.
@@ -686,15 +711,12 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceC
         }
         // SAFETY: `env` and `surface_obj` are live JNI arguments for this call.
         let raw_window = unsafe { ndk::ANativeWindow_fromSurface(env, surface_obj) };
-        if raw_window.is_null() {
+        // SAFETY: `raw_window` is either null or holds a fresh ref from `ANativeWindow_fromSurface`.
+        let Some(window) = (unsafe { NativeWindowGuard::new(raw_window) }) else {
             e2e_log("e2e_fatal ANativeWindow_fromSurface returned null");
             return;
-        }
-        let Some(()) = with_runtime(|rt| unsafe { bind_acquired_window(rt, raw_window, 0, 0) })
-        else {
-            unsafe { ndk::ANativeWindow_release(raw_window) };
-            return;
         };
+        let _ = with_runtime(|rt| unsafe { bind_acquired_window(rt, &window, 0, 0) });
     });
 }
 
@@ -718,11 +740,9 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceC
             }
             // SAFETY: `env` and `surface_obj` are live JNI arguments for this call.
             let raw_window = unsafe { ndk::ANativeWindow_fromSurface(env, surface_obj) };
-            if !raw_window.is_null()
-                && with_runtime(|rt| unsafe { bind_acquired_window(rt, raw_window, dw, dh) })
-                    .is_none()
-            {
-                unsafe { ndk::ANativeWindow_release(raw_window) };
+            // SAFETY: `raw_window` is either null or holds a fresh ref from `ANativeWindow_fromSurface`.
+            if let Some(window) = unsafe { NativeWindowGuard::new(raw_window) } {
+                let _ = with_runtime(|rt| unsafe { bind_acquired_window(rt, &window, dw, dh) });
             }
             return;
         }
@@ -774,8 +794,10 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
             let Some(host) = rt.host.as_mut() else {
                 return true;
             };
-            let mut drained = host.surface.take_native_events();
-            drained.append(&mut rt.pending_events);
+            // `nativeOnKey` and `nativePerformAxAction` flush older surface events into
+            // `pending_events` before appending, so pending events always precede surface events.
+            let mut drained = std::mem::take(&mut rt.pending_events);
+            drained.extend(host.surface.take_native_events());
             let inputs: Vec<EngineInput> = drained.iter().filter_map(input_event).collect();
             let had_inputs = !inputs.is_empty();
             let step: Result<bool, FormaError> = (|| {
@@ -1080,6 +1102,8 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativePerformAxA
                     {
                         let cx = x + w * 0.5;
                         let cy = y + h * 0.5;
+                        // Preserve strict FIFO ordering with any earlier touch events.
+                        rt.pending_events.extend(host.surface.take_native_events());
                         rt.pending_events.push(NativeEvent::PointerPressed {
                             id: host.window_id,
                             x: cx,

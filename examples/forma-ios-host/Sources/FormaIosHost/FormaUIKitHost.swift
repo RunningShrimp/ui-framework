@@ -39,10 +39,15 @@ public final class FormaTextRange: UITextRange {
         super.init()
     }
 
-    public convenience init(nsRange: NSRange) {
-        let start = max(nsRange.location, 0)
-        let len = max(nsRange.length, 0)
-        self.init(startOffset: start, endOffset: start + len)
+    public convenience init?(nsRange: NSRange) {
+        guard nsRange.location != NSNotFound,
+              nsRange.location >= 0,
+              nsRange.length >= 0 else {
+            return nil
+        }
+        let (end, overflow) = nsRange.location.addingReportingOverflow(nsRange.length)
+        guard !overflow else { return nil }
+        self.init(startOffset: nsRange.location, endOffset: end)
     }
 
     public override var start: UITextPosition {
@@ -464,8 +469,8 @@ public final class FormaMetalView: UIView, UITextInput {
     public func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
         guard let pos = position as? FormaTextPosition else { return nil }
         let len = registry.scene(id: sceneId)?.ime.currentText.utf16.count ?? 0
-        let next = pos.offset + offset
-        guard next >= 0, next <= len else { return nil }
+        let (next, overflow) = pos.offset.addingReportingOverflow(offset)
+        guard !overflow, next >= 0, next <= len else { return nil }
         return FormaTextPosition(offset: next)
     }
 

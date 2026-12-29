@@ -213,6 +213,9 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
             }
 
             for (String row : rows) {
+                if (row == null) {
+                    continue;
+                }
                 String[] parts = row.split("\t", 8);
                 if (parts.length < 8) {
                     continue;

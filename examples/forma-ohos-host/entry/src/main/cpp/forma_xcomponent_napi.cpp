@@ -49,6 +49,11 @@ struct HostState {
     std::vector<uint8_t> state_json = {'{', '}'};
 };
 
+// Lock order: always acquire g_draw_mutex before g_mutex (never reverse).
+// Holding g_draw_mutex across PresentInitialFrame blocks OnSurfaceDestroyedCB
+// until in-flight draws finish (avoiding non-thread-safe OHNativeWindow refcount
+// calls) while keeping g_mutex free during poll(fence_fd).
+std::mutex g_draw_mutex;
 std::mutex g_mutex;
 HostState g_state;
 
@@ -348,18 +353,21 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     }
 
     auto* native_window = static_cast<OHNativeWindow*>(window);
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    OHNativeWindow* target = nullptr;
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.window = native_window;
         g_state.width = width;
         g_state.height = height;
+        target = g_state.window;
         dark_mode = g_state.dark_mode;
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED w=%{public}llu h=%{public}llu",
                static_cast<unsigned long long>(width),
                static_cast<unsigned long long>(height));
-    if (PresentInitialFrame(native_window, width, height, dark_mode)) {
+    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
     }
@@ -377,15 +385,18 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
         return;
     }
     auto* native_window = static_cast<OHNativeWindow*>(window);
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    OHNativeWindow* target = nullptr;
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.window = native_window;
         g_state.width = width;
         g_state.height = height;
+        target = g_state.window;
         dark_mode = g_state.dark_mode;
     }
-    if (PresentInitialFrame(native_window, width, height, dark_mode)) {
+    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
     }
@@ -393,11 +404,14 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
 
 void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     (void)component;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_state.window == window || window == nullptr) {
-        g_state.window = nullptr;
-        g_state.width = 0;
-        g_state.height = 0;
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_state.window == window || window == nullptr) {
+            g_state.window = nullptr;
+            g_state.width = 0;
+            g_state.height = 0;
+        }
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED");
 }
@@ -481,18 +495,19 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
         h_raw > static_cast<double>(kMaxSurfaceDim)) {
         return MakeBool(env, false);
     }
-    OHNativeWindow* window = nullptr;
-    bool dark_mode = false;
     const uint64_t width = static_cast<uint64_t>(w_raw);
     const uint64_t height = static_cast<uint64_t>(h_raw);
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    OHNativeWindow* target = nullptr;
+    bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.width = width;
         g_state.height = height;
-        window = g_state.window;
+        target = g_state.window;
         dark_mode = g_state.dark_mode;
     }
-    if (window != nullptr && PresentInitialFrame(window, width, height, dark_mode)) {
+    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
     }
@@ -509,17 +524,18 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     if (napi_get_value_bool(env, args[0], &dark) != napi_ok) {
         return MakeBool(env, false);
     }
-    OHNativeWindow* window = nullptr;
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    OHNativeWindow* target = nullptr;
     uint64_t width = 0;
     uint64_t height = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.dark_mode = dark;
-        window = g_state.window;
+        target = g_state.window;
         width = g_state.width;
         height = g_state.height;
     }
-    if (window != nullptr && width > 0 && height > 0 && PresentInitialFrame(window, width, height, dark)) {
+    if (target != nullptr && width > 0 && height > 0 && PresentInitialFrame(target, width, height, dark)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
     }
@@ -624,11 +640,18 @@ napi_value Init(napi_env env, napi_value exports) {
     if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &export_instance) == napi_ok &&
         export_instance != nullptr) {
         OH_NativeXComponent* native_xc = nullptr;
-        if (napi_unwrap(env, export_instance, reinterpret_cast<void**>(&native_xc)) == napi_ok &&
-            native_xc != nullptr) {
+        const napi_status unwrap_rc =
+            napi_unwrap(env, export_instance, reinterpret_cast<void**>(&native_xc));
+        if (unwrap_rc == napi_ok && native_xc != nullptr) {
             const int32_t reg_rc = OH_NativeXComponent_RegisterCallback(native_xc, &g_xc_callback);
             if (reg_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
                 FORMA_LOGE("OH_NativeXComponent_RegisterCallback failed rc=%{public}d", reg_rc);
+            }
+        } else {
+            bool pending = false;
+            if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+                napi_value exc = nullptr;
+                (void)napi_get_and_clear_last_exception(env, &exc);
             }
         }
     }

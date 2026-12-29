@@ -188,6 +188,42 @@ struct FormaIosHostTests {
         #expect(ime.currentText == "嗨")
     }
 
+    @Test("IME UTF-16 range operations avoid integer overflow and preserve split surrogate pairs")
+    func imeUtf16RangeOverflowAndSurrogateSafety() {
+        var ime = FormaImeState()
+        ime.commitText("a😀b")
+
+        // Out-of-bounds and Int.max lengths must not trap or corrupt text.
+        #expect(ime.substring(inUtf16Range: NSRange(location: 2, length: Int.max)) == nil)
+        #expect(ime.substring(inUtf16Range: NSRange(location: 1, length: Int.max)) == "😀b")
+        #expect(ime.substring(inUtf16Range: NSRange(location: 3, length: Int.max)) == "b")
+        #expect(ime.substring(inUtf16Range: NSRange(location: Int.max, length: 1)) == nil)
+        #expect(ime.substring(inUtf16Range: NSRange(location: NSNotFound, length: 0)) == nil)
+
+        ime.replaceUtf16Range(NSRange(location: Int.max, length: 1), with: "X")
+        #expect(ime.currentText == "a😀b")
+        ime.replaceUtf16Range(NSRange(location: NSNotFound, length: 0), with: "X")
+        #expect(ime.currentText == "a😀b")
+        ime.replaceUtf16Range(NSRange(location: -1, length: 2), with: "X")
+        #expect(ime.currentText == "a😀b")
+
+        // Offsets splitting the emoji surrogate pair (UTF-16 offsets 1..<3) must not wipe text.
+        ime.replaceUtf16Range(NSRange(location: 2, length: 1), with: "X")
+        #expect(ime.currentText == "a😀b")
+        ime.replaceUtf16Range(NSRange(location: 1, length: 1), with: "X")
+        #expect(ime.currentText == "a😀b")
+        ime.replaceUtf16Range(NSRange(location: 2, length: Int.max), with: "X")
+        #expect(ime.currentText == "a😀b")
+
+        // Valid clamped overflow length replaces only the suffix from a valid scalar boundary.
+        ime.replaceUtf16Range(NSRange(location: 3, length: Int.max), with: "Z")
+        #expect(ime.currentText == "a😀Z")
+
+        // Replacing an entire surrogate pair works normally.
+        ime.replaceUtf16Range(NSRange(location: 1, length: 2), with: "!")
+        #expect(ime.currentText == "a!Z")
+    }
+
     @Test("VoiceOver projection preserves parent chain, focus, values, disabled propagation, and cycles")
     func voiceOverNodeProjectionAndActivation() throws {
         let registry = FormaSceneRegistry()

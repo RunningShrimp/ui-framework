@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use forma_kernel::{
     AxStates, ColorScheme, ContrastMode, DirtyFlags, EventType, FormaError, InputSource,
-    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph,
+    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect,
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
@@ -396,12 +396,7 @@ impl OhosNapiHost {
                 "false"
             });
             out.push_str(",\"rect\":");
-            match session.engine.world_rect(node).or(entry.rect) {
-                Some(r) => {
-                    let _ = write!(out, "[{},{},{},{}]", r.x, r.y, r.width, r.height);
-                }
-                None => out.push_str("null"),
-            }
+            push_ax_rect_json(&mut out, session.engine.world_rect(node).or(entry.rect));
             out.push('}');
         }
         out.push_str("]}");
@@ -881,6 +876,15 @@ fn mark_focus_text_dirty(session: &mut OhosNapiSession) {
 
 fn pack_node_id(node: NodeId) -> u64 {
     (u64::from(node.index) << 32) | u64::from(node.generation)
+}
+
+fn push_ax_rect_json(out: &mut String, rect: Option<Rect>) {
+    match rect {
+        Some(r) if [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) => {
+            let _ = write!(out, "[{},{},{},{}]", r.x, r.y, r.width, r.height);
+        }
+        _ => out.push_str("null"),
+    }
 }
 
 fn push_json_escaped(out: &mut String, input: &str) {
@@ -1528,6 +1532,42 @@ mod tests {
             ax_json.contains("Search \\\"field\\\""),
             "ax_json={ax_json}"
         );
+        let mut rect_buf = String::new();
+        push_ax_rect_json(
+            &mut rect_buf,
+            Some(Rect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            }),
+        );
+        assert_eq!(rect_buf, "[1,2,3,4]");
+        for bad in [
+            Some(Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            }),
+            Some(Rect {
+                x: 0.0,
+                y: f32::INFINITY,
+                width: 10.0,
+                height: 10.0,
+            }),
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f32::NEG_INFINITY,
+                height: 10.0,
+            }),
+            None,
+        ] {
+            rect_buf.clear();
+            push_ax_rect_json(&mut rect_buf, bad);
+            assert_eq!(rect_buf, "null");
+        }
 
         assert!(register_font_data(sid, Vec::new()).is_err());
         assert!(create_session(u32::from(u16::MAX) + 1, 64, 1).is_err());
