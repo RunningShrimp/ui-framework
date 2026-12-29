@@ -28,14 +28,14 @@ Supporting directories outside `crates/`:
 - `tests/`: E2E and dual-frontend parity suites (`tests/e2e`, `tests/parity`).
 - `recipes/`: 8 reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `charts`, `crud-table`, `dashboard-kpi`, `markdown`, `master-detail`, `settings-shell`).
 
-See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants. Note: [ADR-025](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (`v1.0` API freeze) is **Deferred** until Wave 22 / Stage-3 convergence completes.
+See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants. [ADR-025](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (`v1.0` API freeze) is **Accepted (`v1.0` Locked — Wave 23)** and enforced by `tests/parity/tests/v1_contract_freeze.rs` (`8/8`).
 
 ## Platform Maturity
 
 FormaUI is **not** 8/8 GA. Current backend status:
 
 - **Most advanced**: macOS (`NSPasteboard` clipboard implemented; macOS IME / `NSTextInputClient` pending; optional `gpu` surface) and Web (`wasm32-unknown-unknown`).
-- **Early / preview** (not yet hardware-signed GA; unit tests, emulators, and VMs do not replace physical silicon sign-off; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / zero-`unsafe` Wayland via `wayland-client 0.31` + `wayland-protocols 0.32` replacing hand-rolled `wayland_ffi` / DRM-KMS & `fbdev` ioctls), Android (`scripts/check-android.sh` green with `rquickjs/bindgen` + dynamic `LIBCLANG_PATH`/`BINDGEN_EXTRA_CLANG_ARGS`), iOS, and HarmonyOS (Mobile & PC `2in1`).
+- **Early / preview** (not yet hardware-signed GA; unit tests, emulators, and VMs do not replace physical silicon sign-off; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / zero-`unsafe` Wayland split into `wayland/{mod,state,wire,tests}.rs` using `wayland-client 0.31` + `wayland-protocols 0.32` replacing hand-rolled `wayland_ffi` / DRM-KMS & `fbdev` ioctls), Android (`scripts/check-android.sh` green with `rquickjs/bindgen` + dynamic `LIBCLANG_PATH`/`BINDGEN_EXTRA_CLANG_ARGS`), iOS, and HarmonyOS (Mobile & PC `2in1`; `Mate 90 Pro` AppSpawn `.hap` in-process `dlopen` verified `22/22` `harmonyos::*` tests, `pending-physical-board` / `pending-commercial-agc` unchanged).
 
 Remaining cross-platform gaps include native display-link VSync (currently paced via a software-timer `VsyncScheduler`), partial IME and accessibility (A11Y) reverse-action bridges across backends, and pending real-device sign-off for HarmonyOS, Win32, iOS, and Android.
 
