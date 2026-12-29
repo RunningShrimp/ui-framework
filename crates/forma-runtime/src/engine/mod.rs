@@ -710,7 +710,7 @@ impl FrameEngine {
                 Ok(true)
             }
             AxAction::ScrollBy { dx, dy } => {
-                if dx.is_finite() && dx != 0.0 {
+                if dx != 0.0 {
                     return Err(FormaError::InvalidOperation {
                         reason: "horizontal ScrollBy (dx != 0) is not yet supported in FrameEngine"
                             .to_owned(),
@@ -1351,3 +1351,26 @@ pub fn parse_key_name(name: &str) -> Option<Key> {
 #[cfg(test)]
 #[path = "../engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod scroll_by_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn apply_semantic_action_rejects_non_finite_horizontal_scroll() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let root = engine.create_node();
+        engine.register_ax(root, Role::List, "list").unwrap();
+        for dx in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                engine.apply_semantic_action(root, root, AxAction::ScrollBy { dx, dy: 0.0 }),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+        }
+    }
+}

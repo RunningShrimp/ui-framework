@@ -1,4 +1,4 @@
-//! `forma-cli`: lean `clap`-driven developer & agent CLI (`ADR-024`, `SPEC-V2-05` 12 + retained `attach` = 13 commands).
+//! `forma-cli`: lean `clap`-driven developer & agent CLI (`ADR-024`, `SPEC-V2-05` 12 + `attach` + `bake-font` + `export-ohos-intents` = 15 commands).
 //!
 //! Structured subcommand dispatch with deterministic exit codes `0..6`.
 

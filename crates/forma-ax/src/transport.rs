@@ -758,7 +758,12 @@ fn tool_result(output: &PayloadValue) -> Value {
             }
             _ => match map.get("untrusted_text") {
                 Some(PayloadValue::Str(s)) => json!({ "type": "text", "text": s }),
-                _ => json!({ "type": "text", "text": "ok" }),
+                _ => {
+                    let encoded =
+                        serde_json::to_string(&crate::governance::payload_to_json(output))
+                            .unwrap_or_else(|_| "{}".into());
+                    json!({ "type": "text", "text": encoded })
+                }
             },
         },
         other => json!({ "type": "text", "text": format!("{other:?}") }),
@@ -1044,6 +1049,71 @@ mod tests {
                 .unwrap()
                 .starts_with("iVBORw0KGgo")
         );
+    }
+
+    #[test]
+    fn tools_call_audit_ergonomics_returns_json_payload() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        engine.register_ax(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::with_initialized_session();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": crate::TOOL_AUDIT_ERGONOMICS, "arguments": {} },
+        });
+        let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        let text = content[0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed.get("checked").is_some(), "{parsed}");
+        assert!(parsed.get("violations").is_some(), "{parsed}");
+    }
+
+    #[test]
+    fn tools_call_query_telemetry_returns_json_payload() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::with_initialized_session();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": crate::TOOL_QUERY_TELEMETRY, "arguments": {} },
+        });
+        let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        let text = content[0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed.get("frame_ns").is_some(), "{parsed}");
+        assert!(parsed.get("rss_supported").is_some(), "{parsed}");
     }
 
     #[test]

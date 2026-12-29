@@ -588,6 +588,7 @@ impl Surface for MacSurface {
             ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
         let id = self.next_id;
         self.next_id += 1;
+        #[cfg(any(feature = "cpu", feature = "gpu"))]
         let gpu_layer = if forma_render::gpu_env_requested() {
             let layer = ffi::make_metal_layer(f64::from(spec.width), f64::from(spec.height));
             ffi::attach_layer(&view, &layer);
@@ -595,6 +596,8 @@ impl Surface for MacSurface {
         } else {
             None
         };
+        #[cfg(not(any(feature = "cpu", feature = "gpu")))]
+        let gpu_layer = None;
         let focused = ffi::window_is_key(&window);
         self.windows.insert(
             id,
