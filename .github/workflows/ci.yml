@@ -77,6 +77,21 @@ jobs:
           echo "forma-kernel LOC: $total / 15000"
           [ "$total" -le 15000 ]
 
+      # Wave 22 A5: ensure MPL-2.0 uniffi crates stay isolated outside root Cargo.lock.
+      - name: uniffi isolation check
+        if: runner.os == 'Linux'
+        run: |
+          count=$(grep -c 'name = "uniffi' Cargo.lock || true)
+          echo "uniffi entries in root Cargo.lock: $count"
+          [ "$count" -eq 0 ]
+
+      # Wave 22 A3: pure-Rust wayland-client/wayland-protocols + fbdev require no libwayland-dev headers.
+      - name: linux wayland & fbdev clippy/test
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
+          cargo test -p forma-platform --features "linux-wayland,fbdev"
+
       # JS/E2E syntax smoke (no browser required).
       - name: js syntax check
         if: runner.os == 'Linux'
@@ -139,7 +154,7 @@ jobs:
       - run: bash scripts/cross-check.sh
 
   standalone-workspaces:
-    name: standalone workspaces (apps + ohos-napi + embedded)
+    name: standalone workspaces (apps + ohos-napi + uniffi + embedded)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -152,6 +167,7 @@ jobs:
             apps/forma-inspect/Cargo.toml \
             apps/forma-hmi-twin/Cargo.toml \
             bindings/forma-ohos-napi/Cargo.toml \
+            bindings/forma-uniffi/Cargo.toml \
             examples/forma-embedded-mcu/Cargo.toml \
             examples/forma-embedded-rpi/Cargo.toml; do
             echo "=== ${manifest} ==="

@@ -8,9 +8,9 @@
   - `L0`: `forma-kernel` (`no_std + alloc`, zero external dependencies)
   - `L1`: `forma-layout` (Taffy), `forma-text` (Parley + highlighting), `forma-render` (`vello_cpu`, optional `gpu` via `wgpu`/`vello`)
   - `L2`: `forma-design` (`no_std + alloc`, zero external dependencies; DTCG 2025.10, composable `Theme` + `ControlSkinSpec`, 11 built-in `PackSpec`s + `embedded_hmi_pack()`, 25 vector `IconId`s)
-  - `L3`: `forma-runtime` (`FrameEngine`, `UnifiedHostLoop`, `CommandRegistry`, `HitlLedger`, `FUIC v2`/`FUEV v2` IR), `forma-platform` (unified OS backends), `forma-rust-dsl` (isomorphic Rust DSL), `forma-runtime-ts` (QuickJS-NG host)
-  - `L4`: `forma-ax` (11 MCP tools, `@eN` compact snapshots, `LiveAxBridge`, `EI-01..08` audit, `TransactionLog`, `AuditJournal`), `forma-cli` (15 commands)
-- **Supporting Directories (outside `crates/`)**: `bindings/forma-uniffi`, `packages/{forma-render-embedded,forma-syntax,forma-ts}`, `examples/`, `recipes/`, `tests/parity/`.
+  - `L3`: `forma-runtime` (`FrameEngine`, `UnifiedHostLoop`, `CommandRegistry`, `HitlLedger`, `FUIC v2`/`FUEV v2` IR, all 10 `FoldedNode` modifier fields backed), `forma-platform` (unified OS backends; zero-`unsafe` Linux `linux-wayland` via `wayland-client 0.31` + `wayland-protocols 0.32`), `forma-rust-dsl` (isomorphic Rust DSL), `forma-runtime-ts` (QuickJS-NG host; Android `rquickjs/bindgen` via `scripts/check-android.sh`)
+  - `L4`: `forma-ax` (11 MCP tools, `@eN` compact snapshots, `LiveAxBridge`, A2UI 1.0 `genui` with `TrustCatalog`/`EI-08`/`EI-07` `HitlLedger` gate, truthful `EI-01..05/07/08` audit + `EI-06` status table, `TransactionLog`, `AuditJournal`), `forma-cli` (15 commands)
+- **Supporting Directories (outside `crates/`)**: 6 standalone `[workspace]` manifests (`apps/{forma-inspect,forma-hmi-twin}`, `bindings/{forma-ohos-napi,forma-uniffi}`, `examples/{forma-embedded-mcu,forma-embedded-rpi}`), plus `packages/{forma-render-embedded,forma-syntax,forma-ts}`, `examples/`, `recipes/`, `tests/parity/`. Root `Cargo.toml`/`Cargo.lock` are pure `MIT OR Apache-2.0` (`bindings/forma-uniffi` isolates 9 `MPL-2.0` `uniffi* 0.33.0` crates with `bindings/forma-uniffi/NOTICE`).
 - **Edition & MSRV**: Rust Edition 2024, MSRV `1.96` (required by `parley 0.14.0`; CI pinned to `1.99`).
 - **Safety**: `unsafe_code = deny` (isolated FFI boundaries only), `unwrap_used = deny`, `expect_used = deny`, unified `forma_kernel::FormaError`.
 
@@ -58,9 +58,9 @@ cargo run -q -p forma-cli -- codegen-ir --check
 
 - `crates/forma-kernel/src/lib.rs` — `NodeId`, `DirtyFlags`, `FormaError`, `SceneItem`, `ImageBuffer`, `NodeTable`, `Signal`/`Memo`/`Effect`/`Owner`, `Role`, `ColorRole`, `AxStates`.
 - `crates/forma-design/src/lib.rs` — `Theme`, `ControlSkinSpec`, `PackSpec`, `load_dtcg_json`, `TextRole`, `IconId::BUILTINS` (25), `ComponentMeta`.
-- `crates/forma-ax/src/lib.rs` — 11 MCP tools (`forma/{inspect_tree,inspect_node,dispatch_input,invoke_agent_action,escalate_to_human,advance_clock,query_telemetry,capture_frame,audit_ergonomics,patch_nodes,set_adaptive_env}`), `"ui-state-not-instructions"` boundary, `LiveAxBridge`, `EI-01..08`.
+- `crates/forma-ax/src/lib.rs` — 11 MCP tools (`forma/{inspect_tree,inspect_node,dispatch_input,invoke_agent_action,escalate_to_human,advance_clock,query_telemetry,capture_frame,audit_ergonomics,patch_nodes,set_adaptive_env}`), `"ui-state-not-instructions"` boundary, `LiveAxBridge`, A2UI 1.0 `genui` (`TrustCatalog`, `A2uiCompiler`, `validate_a2ui_jsonl`), `EI-01..08`.
 - `crates/forma-runtime/src/ir_schema.rs` — `FUIC v2` (`b"FUIC"`, v2, 10-byte header, tags `0x01..=0x0A`) & `FUEV v2` (`b"FUEV"`, v2, 10-byte header, tags `0x01..=0x05`).
-- Stability contract: [`docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md`](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (pinned by `tests/parity/tests/v1_contract_freeze.rs`).
+- Stability contract: [`docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md`](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (**Deferred** — Post-Wave-22 / Stage-3 Convergence; guard test at `tests/parity/tests/v1_contract_freeze.rs`).
 
 ## Agent Skills & Governance Docs
 

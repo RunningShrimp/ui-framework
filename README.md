@@ -16,25 +16,26 @@ Core crates live under `crates/` with strict downward-only dependencies enforced
 | **L0** | `forma-kernel` | Zero-dependency `no_std` microkernel: reactive DAG, retained node tree, dirty flags, environment keys, command IDs/chords, accesskit semantics tree, event bus, and error contracts (`FormaError`). L0 purification moves `HitlLedger`/`CommandRegistry`/`accesskit_wire` to `forma-runtime`, `MotionPhysicsTable`/`FocusKind`/`BoxShadowSpec` to `forma-design`, and `AgentTool*` to `forma-ax`. |
 | **L1** | `forma-layout`, `forma-text`, `forma-render` | Independent engines depending only on `forma-kernel`: Taffy-based layout, text shaping/layout, and `vello_cpu` headless rendering (plus optional `gpu` feature via `wgpu`/`vello`). |
 | **L2** | `forma-design` | Semantic primitive catalog, DTCG tokens, pure composable `Theme` + `ControlSkinSpec` (replacing `DlpRegistry`; all 4 legacy traits removed), motion/focus/shadow specs, headless behavior state machines, and form schemas (depends only on `forma-kernel`). |
-| **L3** | `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts` | Frame-loop orchestrator (with `HitlLedger`, `CommandRegistry`, `accesskit_wire`), unified cross-platform shell backends (`rlib`), `Forma-Rust` isomorphic DSL, and `Forma-TS` QuickJS-NG host runtime. |
-| **L4** | `forma-ax`, `forma-cli` | Embedded MCP/AX tool surface (single MCP JSON-RPC 2.0 protocol; phantom `AttachProtocol` v1 removed; `AgentTool*` hosted here) and developer CLI (`arch-lint`, `codegen-ir`, diagnostics, scaffolding). |
+| **L3** | `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts` | Frame-loop orchestrator (with `HitlLedger`, `CommandRegistry`, `accesskit_wire`, and all 10 `FoldedNode` modifier fields backed), unified cross-platform shell backends (`rlib`, including zero-`unsafe` Linux `wayland-client 0.31` + `wayland-protocols 0.32`), `Forma-Rust` isomorphic DSL, and `Forma-TS` QuickJS-NG host runtime (Android enables `rquickjs/bindgen` via `scripts/check-android.sh`). |
+| **L4** | `forma-ax`, `forma-cli` | Embedded MCP/AX tool surface (single MCP JSON-RPC 2.0 protocol; phantom `AttachProtocol` v1 removed; `AgentTool*` hosted here; A2UI 1.0 `genui` compiler with `TrustCatalog`, `EI-08`, and `EI-07` `HitlLedger` gating; truthful `EI-05`/`EI-07` runtime checks in `audit_with`) and developer CLI (`arch-lint`, `codegen-ir`, diagnostics, scaffolding). |
 
 Supporting directories outside `crates/`:
 
-- `bindings/`: UniFFI bindings (`forma-uniffi`) for multi-language hosts.
+- `bindings/`: Standalone multi-language binding workspaces (`forma-uniffi`, `forma-ohos-napi`) isolated outside the root `Cargo.toml` workspace.
 - `packages/`: Extracted optional packages (`forma-syntax`, `forma-render-embedded`, `forma-ts`).
-- `examples/`: Demo and verification apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-demo-ts`, `forma-window-demo`).
+- `examples/`: Demo and verification apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-demo-ts`, `forma-window-demo`, plus standalone `forma-embedded-mcu` and `forma-embedded-rpi`).
+- `apps/`: Standalone flagship applications (`forma-inspect`, `forma-hmi-twin`).
 - `tests/`: E2E and dual-frontend parity suites (`tests/e2e`, `tests/parity`).
 - `recipes/`: 8 reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `charts`, `crud-table`, `dashboard-kpi`, `markdown`, `master-detail`, `settings-shell`).
 
-See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants.
+See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants. Note: [ADR-025](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (`v1.0` API freeze) is **Deferred** until Wave 22 / Stage-3 convergence completes.
 
 ## Platform Maturity
 
 FormaUI is **not** 8/8 GA. Current backend status:
 
 - **Most advanced**: macOS (`NSPasteboard` clipboard implemented; macOS IME / `NSTextInputClient` pending; optional `gpu` surface) and Web (`wasm32-unknown-unknown`).
-- **Early / preview** (not yet hardware-signed GA; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / Wayland `wl_shm` socket transport / DRM-KMS & `fbdev` ioctls), Android, iOS, and HarmonyOS (Mobile & PC `2in1`).
+- **Early / preview** (not yet hardware-signed GA; unit tests, emulators, and VMs do not replace physical silicon sign-off; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / zero-`unsafe` Wayland via `wayland-client 0.31` + `wayland-protocols 0.32` replacing hand-rolled `wayland_ffi` / DRM-KMS & `fbdev` ioctls), Android (`scripts/check-android.sh` green with `rquickjs/bindgen` + dynamic `LIBCLANG_PATH`/`BINDGEN_EXTRA_CLANG_ARGS`), iOS, and HarmonyOS (Mobile & PC `2in1`).
 
 Remaining cross-platform gaps include native display-link VSync (currently paced via a software-timer `VsyncScheduler`), partial IME and accessibility (A11Y) reverse-action bridges across backends, and pending real-device sign-off for HarmonyOS, Win32, iOS, and Android.
 
@@ -71,4 +72,4 @@ Dual-licensed under either of:
 
 at your option (`MIT OR Apache-2.0`).
 
-> **Note (`MPL-2.0` isolation boundary)**: The optional `bindings/forma-uniffi` crate depends on `uniffi 0.33.0` (`MPL-2.0`). It is strictly isolated outside the 11 core `MIT OR Apache-2.0` crates under `crates/`; see [docs/design/DEPENDENCY-REGISTRY.md](docs/design/DEPENDENCY-REGISTRY.md).
+> **Note (`MPL-2.0` isolation boundary)**: The root Cargo workspace (`Cargo.toml` / `Cargo.lock`) is pure `MIT OR Apache-2.0` with **zero `uniffi` entries**. The optional `bindings/forma-uniffi` crate depends on `uniffi 0.33.0` (9 transitive `MPL-2.0` crates) and is physically isolated as a standalone `[workspace]` with its own `Cargo.lock` and [`bindings/forma-uniffi/NOTICE`](bindings/forma-uniffi/NOTICE). Enforced by `forma-cli arch-lint` and CI; see [docs/design/DEPENDENCY-REGISTRY.md](docs/design/DEPENDENCY-REGISTRY.md).

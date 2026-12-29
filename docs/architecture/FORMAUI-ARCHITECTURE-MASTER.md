@@ -271,14 +271,16 @@ FormaUI 将《AI 友好型开发框架特征》中的五大支柱与 `Constrain 
 
 ---
 
-## 8. 当前实现状态对账（Wave 11A–21，2026-12-29）
+## 8. 当前实现状态对账（Wave 11A–22，2026-12-29）
 
-截至 Waves 12–20 合入与 Wave 21 P0/P1 整改启动（详见 [2026-12-29 批判性架构审查报告](../research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md) 与 [Wave 21 实施计划](../superpowers/plans/2026-12-29-wave-21-p0-remediation-and-slimming.md)），核心组件的实际状态如下：
+截至 Waves 12–20 合入、Wave 21 P0/P1 整改与 Wave 22（A1–A5，commit `0de5bcf` / `2b47a73`）落地（详见 [2026-12-29 批判性架构审查报告](../research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md) 与 [Wave 22 执行计划](../superpowers/plans/2026-12-29-wave-22-a1-to-a5-execution.md)），核心组件的实际状态如下：
 
 - **`UnifiedHostLoop<S, W>`**（`crates/forma-runtime/src/host.rs`）：模块与单元测试已存在，但**尚未接入生产宿主主循环**（暂不宣称已全面替代旧轮询路径）。
-- **`CommandRegistry`**（`crates/forma-runtime/src/command.rs`）：作为控件、快捷键、`UiActionRegistry` 与多协议 MCP 投影的单一真相源；破坏性命令统一经 `HitlLedger::redeem` 强制人工放行（Wave 21 正收紧防绕过与审批证明强绑定）。
-- **`UiCommand` 与 `FUIC` v2 / `FUEV` v2**（`crates/forma-runtime/src/ir.rs`）：收口为统一 `UiCommand`（零 `*V2`/`*V3` 公共 API），并通过 `forma codegen-ir --check` 校验 `Forma-TS` 与 Rust 常量一致性。
-- **未落地项诚实标注**：`crates/forma-ax/src/genui.rs`（A2UI 1.0 编译器）、`ErrorBoundary` 与 `Resource<T>` 当前**不在** `crates/` 实现树中，切勿视为已上线生产能力。
-- **`EI-07` 覆盖状态**：`crates/forma-ax/src/audit.rs` 仅依据 `CommandRegistry::invoke_with_ledger`、`Modifier` 快捷键守卫与 `AutoForm` 破坏性确认标记 `EI-07` 为 `implemented`（不再引用不存在的 `genui.rs`）。
+- **`CommandRegistry`**（`crates/forma-runtime/src/command.rs`）：作为控件、快捷键、`UiActionRegistry` 与多协议 MCP 投影的单一真相源；破坏性命令统一经 `HitlLedger::redeem` 强制人工放行。
+- **`UiCommand`、`FoldedNode` 修饰符与 `FUIC` v2 / `FUEV` v2**（`crates/forma-runtime/src/ir.rs`）：收口为统一 `UiCommand`（零 `*V2`/`*V3` 公共 API），并通过 `forma codegen-ir --check` 校验 `Forma-TS` 与 Rust 常量一致性。Wave 22B 已补齐全部 **10 个** `FoldedNode` 修饰符字段（`opacity`、`z_index`、`content_clamp_ch`、`cursor`、`focusable`、`focus_order`、`ax_live`、`transitions`、`when_state`、`agent_actions`）的运行时写入、替换与卸载清理。
+- **`crates/forma-ax/src/genui.rs`（A2UI 1.0 编译器）**：已在 Wave 22B 重建（`TrustCatalog`、递归 default-deny 校验、`EI-08` 交互角色/非空名检查及 `EI-07` `HitlLedger` 审批门控）；`apps/forma-inspect/src/ui/log_pane.rs` 在 `feature = "mcp"` 下直接复用该模块。
+- **未落地项诚实标注**：`ErrorBoundary` 与 `Resource<T>` 当前**不在** `crates/` 实现树中，切勿视为已上线生产能力。
+- **`EI-05` / `EI-07` 覆盖状态**：`crates/forma-ax/src/audit.rs::audit_with` 已落实真实运行时检查——`EI-05` 检测 `reduced_motion && motion_active`，`EI-07` 检测 `ActionIntent::Destructive` 节点缺少交互 `Role` 或非空 `AccessibleName`，并结合 `CommandRegistry::invoke_with_ledger`、`A2uiCompiler` HITL 门控、`Modifier` 快捷键守卫与 `AutoForm` 破坏性确认。
+- **Linux Wayland 后端与 `bindings/forma-uniffi` 隔离**：`crates/forma-platform/src/linux/wayland.rs` 已切换为零 `unsafe` 的官方 `wayland-client 0.31` + `wayland-protocols 0.32`（移除 `linux/ffi.rs` 中手写 `wayland_ffi`）；`bindings/forma-uniffi` 已按 Wave 22 A5 隔离为独立 `[workspace]`（附 `bindings/forma-uniffi/NOTICE`，根 `Cargo.lock` 含 `0` 条 `uniffi` 依赖，共 6 个独立 manifest 由 `arch-lint` 与 CI 校验）。
 - **15 命令 `forma-cli`**：命令表提供 `mcp`、`attach`、`inspect`、`audit`、`capture`、`bench`、`arch-lint`、`size-report`、`new`、`dev`、`add`、`test`、`codegen-ir`、`bake-font`、`export-ohos-intents`。
 - **外置 `recipes/` 与 Live DX Workbench**：根级 `recipes/` 托管 **8 份**可弹射 Tier-3 配方（`settings-shell`、`crud-table`、`ai-chat-stream`、`auth-form`、`master-detail`、`dashboard-kpi`、`charts`、`markdown`）；`examples/forma-workbench` 基于 `CORE_WIDGET_META`（7 项）提供 `31` 个 Stories（`24` 精选 + `7` 元数据派生），详见 [COMPONENT-EXPLORER.md](../design/COMPONENT-EXPLORER.md)。

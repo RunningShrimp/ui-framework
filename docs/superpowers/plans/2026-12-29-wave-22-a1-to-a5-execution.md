@@ -17,36 +17,39 @@
 
 ## 2. Sub-Wave Scope Breakdown
 
-### Wave 22A — Governance, Dependency & Workspace Isolation (current)
-- Create this plan document (`docs/superpowers/plans/2026-12-29-wave-22-a1-to-a5-execution.md`).
-- **A1**: Update `docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md` status to `Deferred (Post-Wave-22 / Stage-3 Convergence)` with rationale.
+### Wave 22A — Governance, Dependency & Workspace Isolation — Completed (`0de5bcf`)
+- Created this plan document (`docs/superpowers/plans/2026-12-29-wave-22-a1-to-a5-execution.md`).
+- **A1**: Updated `docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md` status to `Deferred (Post-Wave-22 / Stage-3 Convergence)` with rationale.
 - **A5**:
-  - Remove `"bindings/forma-uniffi"` from root `Cargo.toml`.
-  - Convert `bindings/forma-uniffi/Cargo.toml` to a standalone `[workspace]` with explicit package metadata and lints.
-  - Add `bindings/forma-uniffi/NOTICE` documenting the 9 `MPL-2.0` `uniffi* 0.33.0` crates.
-  - Update `scripts/gen-uniffi-bindings.sh` to use `--manifest-path bindings/forma-uniffi/Cargo.toml`.
-  - Add `"bindings/forma-uniffi/Cargo.toml"` to `STANDALONE_MANIFESTS` in `crates/forma-cli/src/arch_lint.rs` (6 standalone manifests total; keep `forma-uniffi` in `OUTER_MEMBERS` to forbid core reverse dependencies).
+  - Removed `"bindings/forma-uniffi"` from root `Cargo.toml`.
+  - Converted `bindings/forma-uniffi/Cargo.toml` to a standalone `[workspace]` with explicit package metadata, lints, and `bindings/forma-uniffi/Cargo.lock`.
+  - Added `bindings/forma-uniffi/NOTICE` documenting the 9 `MPL-2.0` `uniffi* 0.33.0` crates (root `Cargo.lock` has `0` `uniffi` entries).
+  - Updated `scripts/gen-uniffi-bindings.sh` to use `--manifest-path bindings/forma-uniffi/Cargo.toml`.
+  - Added `"bindings/forma-uniffi/Cargo.toml"` to `STANDALONE_MANIFESTS` in `crates/forma-cli/src/arch_lint.rs` (6 standalone manifests total; `forma-uniffi` remains in `OUTER_MEMBERS` to forbid core reverse dependencies).
 - **A3**:
-  - Register `wayland-client` (`0.31`, MIT) and `wayland-protocols` (`0.32`, MIT, `features = ["client"]`) in `docs/design/DEPENDENCY-REGISTRY.md`.
-  - Add Linux-only optional deps and wire `linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]` in `crates/forma-platform/Cargo.toml`.
-  - Allow `wayland-client` and `wayland-protocols` for `forma-platform` in `crates/forma-cli/src/arch_lint.rs`.
+  - Registered `wayland-client` (`0.31`, MIT) and `wayland-protocols` (`0.32`, MIT, `features = ["client"]`) in `docs/design/DEPENDENCY-REGISTRY.md`.
+  - Added Linux-only optional deps and wired `linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]` in `crates/forma-platform/Cargo.toml`.
+  - Allowed `wayland-client` and `wayland-protocols` for `forma-platform` in `crates/forma-cli/src/arch_lint.rs`.
 - **A2**:
-  - Document Android `rquickjs` `bindgen` feature (and transitive `bindgen 0.69` BSD-3-Clause build-dep impact) in `docs/design/DEPENDENCY-REGISTRY.md`.
-  - Add `[target.'cfg(target_os = "android")'.dependencies]` enabling `rquickjs = { version = "0.9.0", features = ["bindgen"] }` in `crates/forma-runtime-ts/Cargo.toml`.
-  - Export dynamic `LIBCLANG_PATH` and `BINDGEN_EXTRA_CLANG_ARGS` (derived from `ANDROID_NDK_HOME`, no hardcoded home paths) in `scripts/check-android.sh`.
+  - Documented Android `rquickjs` `bindgen` feature (and transitive `bindgen 0.69` BSD-3-Clause build-dep impact) in `docs/design/DEPENDENCY-REGISTRY.md`.
+  - Added `[target.'cfg(target_os = "android")'.dependencies]` enabling `rquickjs = { version = "0.9.0", features = ["bindgen"] }` in `crates/forma-runtime-ts/Cargo.toml`.
+  - Exported dynamic `LIBCLANG_PATH` and `BINDGEN_EXTRA_CLANG_ARGS` (derived from `ANDROID_NDK_HOME`, no hardcoded home paths) in `scripts/check-android.sh`.
 
-### Wave 22B — Runtime Backing, Truthful Ergonomics & `genui.rs`
-- Back the remaining 10 `FoldedNode` modifier fields in `forma-runtime`.
-- Replace placeholder `EI-05`/`EI-07` status entries with truthful runtime checks in `forma-ax`.
-- **A4**: Implement lean recursive default-deny `crates/forma-ax/src/genui.rs` (~400 LOC) connected to `HitlLedger`.
-- Fix `forma-uniffi` `CommandNodeId` vs packed `NodeId` mapping bug noted in the 2026-12-29 critical review.
+### Wave 22B — Runtime Backing, `genui.rs`, `wayland-client` Rewrite & 8-Platform Tests — Completed (`2b47a73`)
+- Backed all 10 `FoldedNode` modifier fields (`opacity`, `z_index`, `content_clamp_ch`, `cursor`, `focusable`, `focus_order`, `ax_live`, `transitions`, `when_state`, `agent_actions`) in `forma-runtime` (with replace/unmount cleanup).
+- Added truthful runtime checks for `EI-05` (`reduced_motion && motion_active`) and `EI-07` (`ActionIntent::Destructive` role + non-empty accessible name) in `crates/forma-ax/src/audit.rs::audit_with`.
+- **A4**: Rebuilt recursive default-deny `crates/forma-ax/src/genui.rs` (`TrustCatalog`, `EI-08`, `EI-07` `HitlLedger` gate) with `crates/forma-ax/tests/genui_tests.rs`; `apps/forma-inspect/src/ui/log_pane.rs` re-exports from `forma-ax::genui` under `feature = "mcp"`.
+- **A3 (implementation)**: Replaced hand-rolled `wayland_ffi` in `crates/forma-platform/src/linux/ffi.rs` with zero-`unsafe` `wayland-client 0.31` + `wayland-protocols 0.32` in `crates/forma-platform/src/linux/wayland.rs`.
+- Fixed HarmonyOS API 19+ symbol `OH_ArkUI_XComponent_GetNativeWindow` in `crates/forma-platform/src/harmonyos/ffi.rs`, aligned `IosSurface::close` to `close_window_checked` in `crates/forma-platform/src/ios/surface.rs`, and added unit test suites across `win32`, `ios`, and `harmonyos` surfaces/FFI.
+- Note: `bindings/forma-uniffi` `CommandNodeId` vs packed `NodeId` mapping review remains pending (not modified in `2b47a73`).
 
-### Wave 22C — Pure-Rust Linux Wayland Backend & 8-Target Parity
-- Replace the zero-input Linux Wayland skeleton in `crates/forma-platform/src/linux/` with `wayland-client` + `wayland-protocols` (`xdg-shell`, `wl_seat` keyboard/pointer input, `wl_shm` CPU buffer presentation).
-- Verify CI wiring for standalone `bindings/forma-uniffi` and Linux `--features "linux-wayland,fbdev"`.
+### Wave 22C — CI & Docs Reconciliation — In Progress (uncommitted working tree)
+- Updated `.github/workflows/ci.yml`: added `bindings/forma-uniffi/Cargo.toml` (6 standalone manifests), `linux-wayland,fbdev` clippy/test on `ubuntu-latest`, and root `Cargo.lock` `uniffi` isolation check.
+- Reconciled `README.md`, `CHANGELOG.md`, `llms.txt`, `docs/sdd/README.md`, `docs/architecture/FORMAUI-ARCHITECTURE-MASTER.md`, and this plan with verified Wave 22A/22B state while keeping platform maturity claims honest.
 
-### Wave 22D — Stage-3 Convergence & `ADR-025` Re-Lock
-- Full matrix verification across macOS, Linux (Podman), `wasm32-unknown-unknown`, Android (`aarch64-linux-android`), HarmonyOS NAPI, MCU, and RPi.
+### Wave 22D — Live VM/Hardware Verification, Review & `ADR-025` Re-Lock — Pending
+- Full matrix verification across macOS, Linux (Podman), `wasm32-unknown-unknown`, Android (`aarch64-linux-android`), HarmonyOS NAPI, MCU, and RPi, plus live VM/emulator/hardware checks (unit tests and VMs do not replace physical silicon sign-off).
+- Complete remaining `bindings/forma-uniffi` `CommandNodeId` mapping audit/fix if required.
 - Re-review public surface and update `ADR-025` + `tests/parity/tests/v1_contract_freeze.rs` to lock `v1.0`.
 
 ## 3. Verification Gates (Wave 22A)
