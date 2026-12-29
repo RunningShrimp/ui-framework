@@ -9,19 +9,22 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
-use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton};
+use forma_kernel::{
+    CommandItem, CommandTree, FileDialogRequest, FormaError, KeyModifiers, MAX_MENU_DEPTH,
+    NativeBackdrop, PointerButton,
+};
 use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, InvalidateRect, ReleaseDC,
-    SRCCOPY, ScreenToClient, StretchDIBits, ValidateRect,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, InvalidateRect,
+    ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits, ValidateRect,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -30,6 +33,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OPENFILENAMEW,
@@ -46,26 +51,35 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
+    GetClientRect, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetMenu, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::win32::decode::{
-    DEFAULT_DPI, Utf16CharDecoder, classify_imm_buffer_bytes, decode_win32_modifiers,
-    decode_win32_pointer_button, dwm_backdrop_value, logical_to_physical, signed_hiword,
-    signed_loword, take_ime_end_should_cancel,
+    DEFAULT_DPI, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, SPI_SETANIMATION_CODE,
+    SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, Utf16CharDecoder,
+    classify_imm_buffer_bytes, classify_setting_change, decode_apps_use_light_theme,
+    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
+    dwm_backdrop_value, format_menu_label, logical_to_physical, push_bounded_fifo,
+    setting_change_events, signed_hiword, signed_loword, take_ime_end_should_cancel,
 };
 
 const _: () = {
     assert!(dwm_backdrop_value(NativeBackdrop::None) == DWMSBT_NONE);
     assert!(dwm_backdrop_value(NativeBackdrop::Mica) == DWMSBT_MAINWINDOW);
     assert!(dwm_backdrop_value(NativeBackdrop::Acrylic) == DWMSBT_TRANSIENTWINDOW);
+    assert!(SPI_SETHIGHCONTRAST_CODE == SPI_SETHIGHCONTRAST);
+    assert!(SPI_SETANIMATION_CODE == SPI_SETANIMATION);
+    assert!(SPI_SETCLIENTAREAANIMATION_CODE == SPI_SETCLIENTAREAANIMATION);
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -172,6 +186,11 @@ pub enum RawKind {
     },
     /// IME 结束组合。
     ImeEnd,
+    /// 原生菜单命令触发(`WM_COMMAND`)。
+    MenuCommand {
+        /// `CommandItem::id`。
+        command_id: String,
+    },
     /// UIA 反向语义动作请求。
     #[allow(dead_code)] // Constructed by COM IInvokeProvider vtable (pending-hardware).
     SemanticAction {
@@ -180,6 +199,49 @@ pub enum RawKind {
         /// 动作。
         action: AxAction,
     },
+}
+
+/// Owning RAII wrapper around an unattached Win32 `HMENU`.
+///
+/// Stored as `isize` to keep raw pointers confined; `Drop` destroys the handle unless
+/// ownership is explicitly transferred via [`Self::disarm`] after `AppendMenuW(MF_POPUP)`
+/// or `SetMenu` succeeds.
+struct MenuHandle(isize);
+
+impl MenuHandle {
+    fn new_bar() -> Option<Self> {
+        // SAFETY: CreateMenu takes no pointers and returns null on failure.
+        let handle = unsafe { CreateMenu() };
+        (!handle.is_null()).then_some(Self(handle as isize))
+    }
+
+    fn new_popup() -> Option<Self> {
+        // SAFETY: CreatePopupMenu takes no pointers and returns null on failure.
+        let handle = unsafe { CreatePopupMenu() };
+        (!handle.is_null()).then_some(Self(handle as isize))
+    }
+
+    fn as_hmenu(&self) -> HMENU {
+        self.0 as HMENU
+    }
+
+    fn disarm(mut self) -> isize {
+        let raw = self.0;
+        self.0 = 0;
+        raw
+    }
+}
+
+impl Drop for MenuHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: self.0 is an unattached live HMENU owned exclusively by this guard.
+            unsafe {
+                let _ = DestroyMenu(self.0 as HMENU);
+            }
+            self.0 = 0;
+        }
+    }
 }
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
@@ -210,7 +272,10 @@ impl Drop for GlobalLockGuard {
 
 struct UiState {
     queue: VecDeque<RawEvent>,
+    env_queue: VecDeque<EnvironmentEvent>,
     windows: BTreeMap<isize, u64>,
+    window_menus: BTreeMap<isize, isize>,
+    menu_commands: BTreeMap<isize, BTreeMap<u16, String>>,
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
     ime_committed: BTreeMap<isize, bool>,
     ime_cursor_rect: Option<ImeCursorRect>,
@@ -220,7 +285,10 @@ thread_local! {
     static UI: RefCell<UiState> = const {
         RefCell::new(UiState {
             queue: VecDeque::new(),
+            env_queue: VecDeque::new(),
             windows: BTreeMap::new(),
+            window_menus: BTreeMap::new(),
+            menu_commands: BTreeMap::new(),
             utf16_decoders: BTreeMap::new(),
             ime_committed: BTreeMap::new(),
             ime_cursor_rect: None,
@@ -317,15 +385,56 @@ unsafe extern "system" fn wnd_proc(
                 WM_DESTROY => {
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
-                        state.windows.remove(&(hwnd as isize));
-                        state.utf16_decoders.remove(&(hwnd as isize));
-                        state.ime_committed.remove(&(hwnd as isize));
+                        let key = hwnd as isize;
+                        state.windows.remove(&key);
+                        // Windows destroys any HMENU currently attached to hwnd during WM_DESTROY,
+                        // so drop tracking without calling DestroyMenu to avoid double-free.
+                        state.window_menus.remove(&key);
+                        state.menu_commands.remove(&key);
+                        state.utf16_decoders.remove(&key);
+                        state.ime_committed.remove(&key);
                         state.windows.len()
                     });
                     if remaining == 0 {
                         PostQuitMessage(0);
                     }
                     0
+                }
+                WM_COMMAND => {
+                    if let Some(cmd_id) = decode_wm_command_menu_id(wparam, lparam) {
+                        let command_id = UI.with(|ui| {
+                            ui.borrow()
+                                .menu_commands
+                                .get(&(hwnd as isize))
+                                .and_then(|map| map.get(&cmd_id).cloned())
+                        });
+                        if let Some(command_id) = command_id {
+                            push(id, RawKind::MenuCommand { command_id });
+                            return 0;
+                        }
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_SETTINGCHANGE => {
+                    let setting = read_setting_name(lparam);
+                    let flags = classify_setting_change(wparam as u32, setting.as_deref());
+                    if flags.any() {
+                        let dark = flags.theme && is_dark_mode();
+                        if flags.theme {
+                            // Best-effort refresh: older Windows 10 builds may reject attribute 20.
+                            let _ = set_dark_titlebar(hwnd as isize, dark);
+                        }
+                        let hc = flags.high_contrast && prefers_high_contrast();
+                        let rm = flags.reduced_motion && prefers_reduced_motion();
+                        let events = setting_change_events(flags, dark, hc, rm);
+                        UI.with(|ui| {
+                            let mut state = ui.borrow_mut();
+                            for ev in events {
+                                push_bounded_fifo(&mut state.env_queue, ev, MAX_ENV_EVENT_QUEUE);
+                            }
+                        });
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_MOUSEMOVE => {
                     push(
@@ -554,6 +663,234 @@ unsafe fn apply_ime_window_position(hwnd: HWND) {
         let _ = ImmSetCompositionWindow(himc, &form);
         let _ = ImmReleaseContext(hwnd, himc);
     }
+}
+
+/// 从 `WM_SETTINGCHANGE` 的 `lParam` 有界读取 UTF-16 设置名(最多 64 单元,防无界扫描)。
+unsafe fn read_setting_name(lparam: LPARAM) -> Option<String> {
+    if lparam == 0 {
+        return None;
+    }
+    let ptr = lparam as *const u16;
+    let mut units = Vec::with_capacity(32);
+    for idx in 0..64usize {
+        // SAFETY: caller runs inside wnd_proc for WM_SETTINGCHANGE where non-null lParam
+        // points to a NUL-terminated UTF-16 string; read_unaligned avoids alignment UB.
+        let ch = unsafe { core::ptr::read_unaligned(ptr.add(idx)) };
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+/// 查询注册表 `HKCU\...\Themes\Personalize\AppsUseLightTheme`(读取失败或缺失时安全回退 `false`)。
+pub(crate) fn is_dark_mode() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: subkey/value are NUL-terminated UTF-16 buffers; data/size are stack-local valid pointers.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast::<core::ffi::c_void>(),
+            &mut size,
+        )
+    };
+    if status == ERROR_SUCCESS && size == std::mem::size_of::<u32>() as u32 {
+        decode_apps_use_light_theme(data)
+    } else {
+        false
+    }
+}
+
+/// 查询系统高对比度开关(`SPI_GETHIGHCONTRAST`;失败时安全回退 `false`)。
+pub(crate) fn prefers_high_contrast() -> bool {
+    // SAFETY: HIGHCONTRASTW is a plain C struct; cbSize is set before calling SystemParametersInfoW.
+    let mut hc: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
+    hc.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+    // SAFETY: pvParam points to initialized stack-local HIGHCONTRASTW of size cbSize.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            (&mut hc as *mut HIGHCONTRASTW).cast::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
+}
+
+/// 查询系统客户区动画开关(`SPI_GETCLIENTAREAANIMATION`;关闭时返回 `true`,失败安全回退 `false`)。
+pub(crate) fn prefers_reduced_motion() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: pvParam points to a valid stack-local BOOL (i32) for SPI_GETCLIENTAREAANIMATION.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    ok != 0 && enabled == 0
+}
+
+/// 排空 `WM_SETTINGCHANGE` 产生的有界环境事件队列(FIFO)。
+pub(crate) fn drain_env_events() -> Vec<EnvironmentEvent> {
+    UI.with(|ui| ui.borrow_mut().env_queue.drain(..).collect())
+}
+
+/// 查询 `hwnd` 在当前线程窗口表中是否仍处于存活状态。
+pub(crate) fn is_hwnd_live(hwnd: isize) -> bool {
+    hwnd != 0 && UI.with(|ui| ui.borrow().windows.contains_key(&hwnd))
+}
+
+/// 查询 `(id, hwnd)` 在当前线程窗口表中是否仍匹配同一存活窗口。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) fn is_window_live(id: u64, hwnd: isize) -> bool {
+    hwnd != 0 && UI.with(|ui| ui.borrow().windows.get(&hwnd).copied() == Some(id))
+}
+
+fn append_menu_items(
+    parent: &MenuHandle,
+    items: &[CommandItem],
+    next_id: &mut u16,
+    commands: &mut BTreeMap<u16, String>,
+    depth: u32,
+) -> Result<(), FormaError> {
+    for item in items {
+        let mut flags = if item.enabled {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED | MF_DISABLED
+        };
+        let label = wide(&format_menu_label(&item.label, item.shortcut.as_deref()));
+        if !item.children.is_empty() {
+            if depth >= MAX_MENU_DEPTH {
+                continue;
+            }
+            let submenu = MenuHandle::new_popup().ok_or_else(|| FormaError::InvalidOperation {
+                reason: "CreatePopupMenu failed".to_owned(),
+            })?;
+            append_menu_items(&submenu, &item.children, next_id, commands, depth + 1)?;
+            flags |= MF_POPUP;
+            // SAFETY: parent and submenu are live HMENUs; label is NUL-terminated UTF-16.
+            // Ownership of submenu transfers to parent iff AppendMenuW returns non-zero.
+            let ok = unsafe {
+                AppendMenuW(
+                    parent.as_hmenu(),
+                    flags,
+                    submenu.as_hmenu() as usize,
+                    label.as_ptr(),
+                )
+            };
+            if ok == 0 {
+                // Dropping submenu here calls DestroyMenu automatically.
+                return Err(FormaError::InvalidOperation {
+                    reason: "AppendMenuW(MF_POPUP) failed".to_owned(),
+                });
+            }
+            let _ = submenu.disarm();
+        } else {
+            let cmd_id = *next_id;
+            *next_id = cmd_id
+                .checked_add(1)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: "Win32 menu command ID space exhausted".to_owned(),
+                })?;
+            // SAFETY: parent is a live HMENU; label is NUL-terminated UTF-16.
+            let ok = unsafe {
+                AppendMenuW(
+                    parent.as_hmenu(),
+                    flags,
+                    usize::from(cmd_id),
+                    label.as_ptr(),
+                )
+            };
+            if ok == 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: "AppendMenuW(MF_STRING) failed".to_owned(),
+                });
+            }
+            commands.insert(cmd_id, item.id.clone());
+        }
+    }
+    Ok(())
+}
+
+/// 构建并挂接 Win32 原生菜单栏;替换成功后自动销毁旧 `HMENU`,失败时保持旧菜单不变。
+pub(crate) fn set_menu(hwnd: isize, tree: &CommandTree) -> Result<(), FormaError> {
+    if !is_hwnd_live(hwnd) {
+        return Err(FormaError::InvalidOperation {
+            reason: "Win32 menu target HWND is not live on this thread".to_owned(),
+        });
+    }
+    let menu = MenuHandle::new_bar().ok_or_else(|| FormaError::InvalidOperation {
+        reason: "CreateMenu failed".to_owned(),
+    })?;
+    let mut next_id: u16 = 1;
+    let mut commands = BTreeMap::new();
+    append_menu_items(&menu, &tree.items, &mut next_id, &mut commands, 0)?;
+
+    // SAFETY: hwnd is a live window registered on this thread; menu is an unattached live HMENU.
+    // Ownership transfers to hwnd iff SetMenu returns non-zero.
+    let ok = unsafe { SetMenu(hwnd as HWND, menu.as_hmenu()) };
+    if ok == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "SetMenu failed".to_owned(),
+        });
+    }
+    let attached = menu.disarm();
+    let prev = UI.with(|ui| {
+        let mut state = ui.borrow_mut();
+        state.menu_commands.insert(hwnd, commands);
+        state.window_menus.insert(hwnd, attached)
+    });
+    if let Some(old) = prev.filter(|&old| old != 0 && old != attached) {
+        // Destroy the detached previous HMENU; SetMenu does not free it automatically.
+        let _old_guard = MenuHandle(old);
+    }
+    // SAFETY: hwnd is live on this thread and now owns the newly attached menu bar.
+    unsafe {
+        let _ = DrawMenuBar(hwnd as HWND);
+    }
+    Ok(())
+}
+
+/// 将 `Win32Surface` 持有的存活 `HWND` 与当前模块 `HINSTANCE` 挂接到 `GpuWindowBackend`。
+#[cfg(feature = "gpu")]
+pub(crate) fn attach_gpu_window(
+    hwnd: isize,
+    width: u16,
+    height: u16,
+) -> Result<forma_render::GpuWindowBackend, FormaError> {
+    if hwnd == 0 {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: String::from("Win32 HWND is null"),
+        });
+    }
+    // SAFETY: GetModuleHandleW(null) returns the current module handle with no pointer deref.
+    let hinstance = unsafe { GetModuleHandleW(null()) } as isize;
+    if hinstance == 0 {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: String::from("GetModuleHandleW returned null"),
+        });
+    }
+    let source = forma_render::GpuSurfaceSource::Win32Hwnd {
+        hwnd: hwnd as usize as u64,
+        hinstance: hinstance as usize as u64,
+    };
+    // SAFETY: caller verifies `hwnd` is live in `UI` and guarantees `GpuWindowBackend` is
+    // dropped before `DestroyWindow(hwnd)` is called.
+    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
 }
 
 /// 更新 Win32 IME 候选窗光标矩形。
@@ -856,12 +1193,27 @@ pub fn destroy(id: u64, hwnd: isize) {
     if !matches_live {
         return;
     }
+    let detached_menu = UI.with(|ui| {
+        let mut state = ui.borrow_mut();
+        state.menu_commands.remove(&hwnd);
+        state.window_menus.remove(&hwnd)
+    });
+    if let Some(old_menu) = detached_menu.filter(|&h| h != 0) {
+        // SAFETY: hwnd is live and owns old_menu; detaching transfers ownership back to MenuHandle
+        // so DestroyMenu runs once and DestroyWindow will not double-free it.
+        let ok = unsafe { SetMenu(hwnd as HWND, null_mut()) };
+        if ok != 0 {
+            let _guard = MenuHandle(old_menu);
+        }
+    }
     // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
     UI.with(|ui| {
         let mut state = ui.borrow_mut();
         if state.windows.get(&hwnd).copied() == Some(id) {
             state.windows.remove(&hwnd);
+            state.window_menus.remove(&hwnd);
+            state.menu_commands.remove(&hwnd);
             state.utf16_decoders.remove(&hwnd);
             state.ime_committed.remove(&hwnd);
         }
@@ -947,6 +1299,8 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
         if hdc.is_null() {
             return Err("GetDC 失败".to_owned());
         }
+        // Use COLORONCOLOR so downscaled frames drop scanlines cleanly without black/halftone artifacts.
+        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
         let rows = StretchDIBits(
             hdc,
             0,

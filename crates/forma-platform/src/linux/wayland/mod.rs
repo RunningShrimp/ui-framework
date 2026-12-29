@@ -16,6 +16,9 @@ mod tests;
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 mod wire;
 
+use std::collections::BTreeMap;
+use std::time::Instant;
+
 use forma_kernel::{
     FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
 };
@@ -30,7 +33,7 @@ use crate::VsyncScheduler;
 use crate::common::blit::checked_packed_rgba_frame;
 use crate::common::surface_core::SurfaceCore;
 
-use state::{WaylandSeatState, resolve_wayland_socket_path};
+use state::{WaylandFramePacer, WaylandSeatState, resolve_wayland_socket_path};
 
 /// 仅在 wire 提交成功后更新本地 CPU 备份与 `commit_count`，并清空脏区防无界增长。
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
@@ -46,7 +49,19 @@ fn commit_cpu_backup_after_wire(
     shm.commit_rgba_with_damage(rgba, width, height, damage, false)
 }
 
-/// Wayland 全局协议绑定状态（`wl_compositor` / `xdg_wm_base` / `wl_seat` / `zwp_text_input_v3` / `wl_data_device_manager`）。
+/// Wayland 窗口装饰协商模式（`zxdg_decoration_manager_v1`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaylandDecorationMode {
+    /// 合成器未通告 `zxdg_decoration_manager_v1` 或尚未完成首次 `configure`。
+    #[default]
+    Unknown,
+    /// 客户端自绘装饰（CSD）或合成器强制回退。
+    ClientSide,
+    /// 合成器托管装饰（SSD）。
+    ServerSide,
+}
+
+/// Wayland 全局协议绑定状态（`wl_compositor` / `xdg_wm_base` / `wl_seat` / `zwp_text_input_v3` / `wl_data_device_manager` / `zxdg_decoration_manager_v1`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaylandProtocolState {
     /// `wl_compositor` 已绑定。
@@ -59,6 +74,10 @@ pub struct WaylandProtocolState {
     pub text_input_v3: bool,
     /// `wl_data_device_manager` 已绑定。
     pub data_device_manager: bool,
+    /// `zxdg_decoration_manager_v1` 已绑定。
+    pub decoration_manager: bool,
+    /// 协商后的窗口装饰模式。
+    pub decoration_mode: WaylandDecorationMode,
     /// 逻辑宽度（dp）。
     pub logical_width: u32,
     /// 逻辑高度（dp）。
@@ -77,6 +96,8 @@ impl WaylandProtocolState {
             seat: true,
             text_input_v3: true,
             data_device_manager: true,
+            decoration_manager: true,
+            decoration_mode: WaylandDecorationMode::ServerSide,
             logical_width: if width == 0 { 1 } else { width },
             logical_height: if height == 0 { 1 } else { height },
             scale_factor: if scale_factor == 0 { 1 } else { scale_factor },
@@ -251,6 +272,12 @@ pub struct WaylandWindowSurface {
     wire_frames_committed: u64,
     ime: ImeBridgeState,
     vsync: VsyncScheduler,
+    clock_origin: Instant,
+    #[cfg_attr(
+        not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+        allow(dead_code)
+    )]
+    frame_pacers: BTreeMap<u64, WaylandFramePacer>,
     seat: WaylandSeatState,
     active_touches: TouchBatch,
     clipboard: Option<String>,
@@ -278,6 +305,8 @@ impl WaylandWindowSurface {
             wire_frames_committed: 0,
             ime: ImeBridgeState::new(),
             vsync: VsyncScheduler::new(60),
+            clock_origin: Instant::now(),
+            frame_pacers: BTreeMap::new(),
             seat: WaylandSeatState::new(),
             active_touches: TouchBatch::new(),
             clipboard: None,
@@ -363,10 +392,24 @@ impl WaylandWindowSurface {
         self.core.drain_native()
     }
 
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.clock_origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// 检查 `wl_surface.frame` 节拍是否允许提交下一帧（遮挡/最小化超时后自动放行防死锁）。
+    #[must_use]
+    pub fn is_frame_pacing_ready(&self) -> bool {
+        let now_ns = self.now_ns();
+        self.frame_pacers
+            .values()
+            .all(|pacer| pacer.is_ready(now_ns))
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     fn disconnect_wire(&mut self) {
         self.wire = None;
         self.protocol = WaylandProtocolState::default();
+        self.frame_pacers.clear();
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
@@ -375,18 +418,45 @@ impl WaylandWindowSurface {
             return;
         };
         let dispatch_res = wire.dispatch_nonblocking();
+        self.protocol.decoration_mode = wire.state.decoration_mode;
+        for (win_id, callback_ms) in wire.state.frame_done_events.drain(..) {
+            self.frame_pacers
+                .entry(win_id.0)
+                .or_default()
+                .on_frame_done(callback_ms);
+        }
         for ev in wire.state.shell_events.drain(..) {
-            if let ShellEvent::Resized {
-                id,
-                width,
-                height,
-                scale_factor,
-            } = ev
-                && let Some(entry) = self.core.get_mut(id)
-            {
-                entry.width = width;
-                entry.height = height;
-                entry.scale_factor = scale_factor;
+            match ev {
+                ShellEvent::Resized {
+                    id,
+                    width,
+                    height,
+                    scale_factor,
+                } => {
+                    if let Some(entry) = self.core.get_mut(id) {
+                        entry.width = width;
+                        entry.height = height;
+                        entry.scale_factor = scale_factor;
+                        let scale = scale_factor.round().max(1.0) as u32;
+                        let (phys_w, phys_h) =
+                            state::apply_scale_to_buffer_dims(width, height, scale);
+                        let _ = entry.handle.resize(phys_w, phys_h);
+                        self.protocol.logical_width = width;
+                        self.protocol.logical_height = height;
+                        self.protocol.scale_factor = scale;
+                    }
+                }
+                ShellEvent::ScaleChanged { id, scale_factor } => {
+                    if let Some(entry) = self.core.get_mut(id) {
+                        entry.scale_factor = scale_factor;
+                        let scale = scale_factor.round().max(1.0) as u32;
+                        let (phys_w, phys_h) =
+                            state::apply_scale_to_buffer_dims(entry.width, entry.height, scale);
+                        let _ = entry.handle.resize(phys_w, phys_h);
+                        self.protocol.scale_factor = scale;
+                    }
+                }
+                _ => {}
             }
             self.core.push_event(ev);
         }
@@ -594,6 +664,7 @@ impl Surface for WaylandWindowSurface {
             let phys_w = spec.width.max(1).saturating_mul(scale);
             let phys_h = spec.height.max(1).saturating_mul(scale);
             let placeholder = WaylandShmBuffer::default();
+            let mut decoration_mode = self.protocol.decoration_mode;
             let wire = self.wire.as_mut();
             let id = self
                 .core
@@ -611,11 +682,14 @@ impl Surface for WaylandWindowSurface {
                         spec.height,
                         spec.scale_factor,
                     )?;
+                    decoration_mode = wire.state.decoration_mode;
                     WaylandShmBuffer::new(phys_w, phys_h)
                 })?;
             self.protocol.logical_width = spec.width.max(1);
             self.protocol.logical_height = spec.height.max(1);
             self.protocol.scale_factor = scale;
+            self.protocol.decoration_mode = decoration_mode;
+            self.frame_pacers.insert(id.0, WaylandFramePacer::default());
             Ok(id)
         }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
@@ -636,6 +710,9 @@ impl Surface for WaylandWindowSurface {
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         let was_open = self.core.close_window_checked(id, "Wayland")?.is_some();
+        if was_open {
+            self.frame_pacers.remove(&id.0);
+        }
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         if was_open && let Some(wire) = self.wire.as_mut() {
             wire.destroy_window(id);
@@ -698,6 +775,9 @@ impl PresentTarget for WaylandWindowSurface {
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { .. } => {
+                // Zero-unsafe blocker: `GpuWindowBackend::attach` is `unsafe fn`, and
+                // pure-Rust `wayland-client 0.31` (without `client_system`) does not expose
+                // `display_ptr`/`ObjectId::as_ptr` needed by `GpuSurfaceSource::WaylandSurface`.
                 return Err(forma_runtime::capability_denied(
                     "platform.linux.wayland",
                     "WaylandWindowSurface falls back to wl_shm when GPU compositor is unavailable",
@@ -736,6 +816,7 @@ impl PresentTarget for WaylandWindowSurface {
             if disconnected {
                 self.disconnect_wire();
             }
+            let armed_frame_cb = matches!(wire_result, Ok(true));
             let entry = self
                 .core
                 .get_mut(window)
@@ -749,8 +830,15 @@ impl PresentTarget for WaylandWindowSurface {
                 pixels.width,
                 pixels.height,
                 &damage,
-                wire_result,
+                wire_result.map(|_| ()),
             )?;
+            if armed_frame_cb {
+                let now_ns = self.now_ns();
+                self.frame_pacers
+                    .entry(window.0)
+                    .or_default()
+                    .on_frame_requested(now_ns);
+            }
             self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
             if damage.is_empty() {
                 Ok(PresentOutcome::PresentedFull)

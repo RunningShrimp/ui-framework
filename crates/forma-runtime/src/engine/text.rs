@@ -991,6 +991,18 @@ impl FrameEngine {
         (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
     }
 
+    /// 动态注册字体字节(如 Web/按需加载字体),并失效字形/布局/绘制缓存以在下一帧生效。
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.text.register_font_data(data);
+        self.editor.glyph_keys.clear();
+        self.editor.glyph_runs.clear();
+        self.editor.text_backgrounds.clear();
+        self.editor.text_underlines.clear();
+        self.editor.registered_font_ids.clear();
+        self.cache.clear();
+        self.scene.mark_structure_dirty();
+    }
+
     /// 返回渲染后端字体字节注册失败累计次数（诊断面，不静默吞错）。
     #[must_use]
     pub const fn font_register_failures(&self) -> u64 {
@@ -1367,5 +1379,49 @@ mod tests {
             phase_engine.end_frame_guard();
             assert!(phase_engine.try_create_node().is_ok());
         }
+    }
+
+    #[test]
+    fn register_font_data_marks_layout_and_paint_dirty_and_tolerates_empty_invalid_and_valid_bytes()
+    {
+        let mut engine = FrameEngine::new(Size {
+            width: 120.0,
+            height: 60.0,
+        });
+        let graph = forma_kernel::ReactiveGraph::new();
+        let root = engine.create_node();
+        engine.set_leaf_text(root, "Hi", 14.0, 400, None);
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Empty bytes: must not panic and must invalidate layout/paint/glyph caches.
+        engine.register_font_data(Vec::new());
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.geometry_dirty);
+        assert!(engine.scene.paint_dirty);
+        assert!(engine.editor.glyph_keys.is_empty());
+
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Invalid font bytes: must not panic and must invalidate layout/paint.
+        engine.register_font_data(b"not-a-valid-font".to_vec());
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.paint_dirty);
+
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Valid embedded TTF bytes: must not panic and must invalidate layout/paint.
+        let valid_ttf = include_bytes!("../../../forma-text/assets/NotoSans-Regular.ttf").to_vec();
+        engine.register_font_data(valid_ttf);
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.geometry_dirty);
+        assert!(engine.scene.paint_dirty);
+        assert!(engine.editor.glyph_runs.is_empty());
+        assert!(engine.tick(&graph, root).is_ok());
     }
 }

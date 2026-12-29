@@ -15,18 +15,22 @@ use forma_runtime::{ShellEvent, WindowId};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+    wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use super::WaylandProtocolState;
 use super::state::{
     DoubleBufferTracker, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue, WaylandConfigureState,
-    WaylandSeatState, clip_damage_rect, is_fatal_wayland_io_kind, rgba_to_argb8888_into,
+    WaylandDecorationState, WaylandOutputTracker, WaylandSeatState, clip_damage_rect,
+    is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
     validate_xdg_runtime_dir,
 };
+use super::{WaylandDecorationMode, WaylandProtocolState};
 
 static SHM_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -317,6 +321,11 @@ pub(super) struct WireWindow {
     wl_surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
     xdg_toplevel: xdg_toplevel::XdgToplevel,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    decoration_state: WaylandDecorationState,
+    pending_frame_callback: Option<wl_callback::WlCallback>,
+    frame_callback_pending: bool,
+    applied_buffer_scale: u32,
     pool: Option<DoubleShmPool>,
     retired_pools: RetiredPoolQueue<wl_buffer::WlBuffer, ShmPoolResource>,
     pool_gen: u64,
@@ -328,10 +337,16 @@ pub(super) struct WireWindow {
 
 impl WireWindow {
     fn destroy(&mut self) {
+        // Per xdg-decoration spec, destroy decoration before xdg_toplevel.
+        if let Some(decoration) = self.decoration.take() {
+            decoration.destroy();
+        }
         // Destroy surface roles before backing buffers/pools so no attached buffer is freed early.
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
         self.wl_surface.destroy();
+        self.pending_frame_callback = None;
+        self.frame_callback_pending = false;
         if let Some(mut pool) = self.pool.take() {
             pool.destroy_objects();
         }
@@ -343,10 +358,15 @@ impl WireWindow {
 /// Internal `wayland-client` event dispatch state.
 pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
+    pub(super) output_tracker: WaylandOutputTracker,
+    output_object_to_name: HashMap<wayland_client::backend::ObjectId, u32>,
+    compositor_version: u32,
+    pub(super) decoration_mode: WaylandDecorationMode,
     pub(super) surface_to_window: HashMap<wayland_client::backend::ObjectId, WindowId>,
     pub(super) windows: BTreeMap<u64, WireWindow>,
     pub(super) shell_events: Vec<ShellEvent>,
     pub(super) native_events: Vec<NativeEvent>,
+    pub(super) frame_done_events: Vec<(WindowId, u32)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
 }
@@ -355,13 +375,32 @@ impl DispatchState {
     fn new() -> Self {
         Self {
             seat_state: WaylandSeatState::new(),
+            output_tracker: WaylandOutputTracker::new(),
+            output_object_to_name: HashMap::new(),
+            compositor_version: 1,
+            decoration_mode: WaylandDecorationMode::Unknown,
             surface_to_window: HashMap::new(),
             windows: BTreeMap::new(),
             shell_events: Vec::new(),
             native_events: Vec::new(),
+            frame_done_events: Vec::new(),
             pointer: None,
             keyboard: None,
         }
+    }
+
+    fn apply_window_scale(&mut self, window_id: WindowId, new_scale: u32) {
+        if let Some(win) = self.windows.get_mut(&window_id.0) {
+            win.scale_factor = new_scale as f32;
+            if self.compositor_version >= 3 && win.applied_buffer_scale != new_scale {
+                win.wl_surface.set_buffer_scale(new_scale as i32);
+                win.applied_buffer_scale = new_scale;
+            }
+        }
+        self.shell_events.push(ShellEvent::ScaleChanged {
+            id: window_id,
+            scale_factor: new_scale as f32,
+        });
     }
 
     fn register_surface(&mut self, surface: &wl_surface::WlSurface, id: WindowId) {
@@ -452,15 +491,111 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlotKey> for DispatchState {
     }
 }
 
-impl Dispatch<wl_surface::WlSurface, WindowId> for DispatchState {
+impl Dispatch<wl_output::WlOutput, u32> for DispatchState {
     fn event(
-        _state: &mut Self,
-        _proxy: &wl_surface::WlSurface,
-        _event: wl_surface::Event,
-        _data: &WindowId,
+        state: &mut Self,
+        _proxy: &wl_output::WlOutput,
+        event: wl_output::Event,
+        &output_name: &u32,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if let wl_output::Event::Scale { factor } = event {
+            let changed = state.output_tracker.set_output_scale(output_name, factor);
+            for (window_id, new_scale) in changed {
+                state.apply_window_scale(window_id, new_scale);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, WindowId> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        &window_id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { callback_data } = event {
+            if let Some(win) = state.windows.get_mut(&window_id.0) {
+                win.frame_callback_pending = false;
+                win.pending_frame_callback = None;
+            }
+            state.frame_done_events.push((window_id, callback_data));
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, WindowId> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        &window_id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                if let Some(output_name) = state.output_object_to_name.get(&output.id()).copied()
+                    && let Some(new_scale) = state
+                        .output_tracker
+                        .on_surface_enter(window_id, output_name)
+                {
+                    state.apply_window_scale(window_id, new_scale);
+                }
+            }
+            wl_surface::Event::Leave { output } => {
+                if let Some(output_name) = state.output_object_to_name.get(&output.id()).copied()
+                    && let Some(new_scale) = state
+                        .output_tracker
+                        .on_surface_leave(window_id, output_name)
+                {
+                    state.apply_window_scale(window_id, new_scale);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        _event: zxdg_decoration_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, WindowId> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        &window_id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            let mapped = match mode {
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
+                    WaylandDecorationMode::ServerSide
+                }
+                WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
+                    WaylandDecorationMode::ClientSide
+                }
+                _ => WaylandDecorationMode::Unknown,
+            };
+            if let Some(win) = state.windows.get_mut(&window_id.0) {
+                state.decoration_mode = win.decoration_state.on_configure(mapped);
+            }
+        }
     }
 }
 
@@ -696,6 +831,8 @@ pub(super) struct WaylandClient {
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     wm_base: xdg_wm_base::XdgWmBase,
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    outputs: Vec<wl_output::WlOutput>,
     _seat: Option<wl_seat::WlSeat>,
     disconnected: bool,
     pub(super) state: DispatchState,
@@ -758,6 +895,28 @@ impl WaylandClient {
         })?;
 
         let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+        let decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
+            globals.bind(&qh, 1..=2, ()).ok();
+        let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
+            list.iter()
+                .filter(|g| g.interface == "wl_output" && g.version >= 1)
+                .map(|g| (g.name, g.version.min(4)))
+                .collect()
+        });
+        let mut outputs = Vec::with_capacity(output_globals.len());
+        for (name, version) in output_globals {
+            let output: wl_output::WlOutput = globals.registry().bind(name, version, &qh, name);
+            state.output_object_to_name.insert(output.id(), name);
+            state.output_tracker.register_output(name, 1);
+            outputs.push(output);
+        }
+        state.compositor_version = compositor.version();
+        state.decoration_mode = if decoration_manager.is_some() {
+            WaylandDecorationMode::Unknown
+        } else {
+            WaylandDecorationMode::ClientSide
+        };
+
         let has_text_input = globals.contents().with_list(|list| {
             list.iter()
                 .any(|g| g.interface == "zwp_text_input_manager_v3")
@@ -779,6 +938,8 @@ impl WaylandClient {
             seat: seat.is_some(),
             text_input_v3: has_text_input,
             data_device_manager: has_data_device,
+            decoration_manager: decoration_manager.is_some(),
+            decoration_mode: state.decoration_mode,
             logical_width: 0,
             logical_height: 0,
             scale_factor: 1,
@@ -791,6 +952,8 @@ impl WaylandClient {
                 compositor,
                 shm,
                 wm_base,
+                decoration_manager,
+                outputs,
                 _seat: seat,
                 disconnected: false,
                 state,
@@ -813,7 +976,21 @@ impl WaylandClient {
             .get_xdg_surface(&wl_surface, &self.qh, window_id);
         let xdg_toplevel = xdg_surface.get_toplevel(&self.qh, window_id);
         xdg_toplevel.set_title(title.to_owned());
-        // Initial empty commit triggers xdg_surface.configure per xdg-shell specification.
+
+        let mut decoration_state = WaylandDecorationState::new(self.decoration_manager.is_some());
+        let decoration = self.decoration_manager.as_ref().map(|mgr| {
+            let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, window_id);
+            deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            decoration_state.on_request_server_side();
+            deco
+        });
+        self.state.decoration_mode = decoration_state.effective_mode();
+        let initial_scale = scale_factor.round().max(1.0) as u32;
+        self.state
+            .output_tracker
+            .register_window(window_id, initial_scale);
+
+        // Initial empty commit triggers decoration.configure and xdg_surface.configure per spec.
         wl_surface.commit();
 
         self.state.register_surface(&wl_surface, window_id);
@@ -823,6 +1000,11 @@ impl WaylandClient {
                 wl_surface,
                 xdg_surface,
                 xdg_toplevel,
+                decoration,
+                decoration_state,
+                pending_frame_callback: None,
+                frame_callback_pending: false,
+                applied_buffer_scale: 1,
                 pool: None,
                 retired_pools: RetiredPoolQueue::new(MAX_RETIRED_SHM_POOLS),
                 pool_gen: 0,
@@ -926,7 +1108,7 @@ impl WaylandClient {
         height: u32,
         stride: usize,
         damage: &[Rect],
-    ) -> Result<(), FormaError> {
+    ) -> Result<bool, FormaError> {
         let w_i32 = i32::try_from(width).map_err(|_| FormaError::InvalidOperation {
             reason: format!("Wayland frame width {width} exceeds i32::MAX"),
         })?;
@@ -1002,15 +1184,45 @@ impl WaylandClient {
             }
         })?;
 
+        let desired_scale = win.scale_factor.round().max(1.0) as u32;
+        let commit_scale =
+            resolve_commit_buffer_scale(win.width, win.height, width, height, desired_scale);
+        if compositor_version >= 3 && win.applied_buffer_scale != commit_scale {
+            win.wl_surface.set_buffer_scale(commit_scale as i32);
+            win.applied_buffer_scale = commit_scale;
+        }
         win.wl_surface.attach(Some(&buffer), 0, 0);
         if damage.is_empty() {
-            send_damage(&win.wl_surface, compositor_version, 0, 0, w_i32, h_i32);
+            send_damage(
+                &win.wl_surface,
+                compositor_version,
+                commit_scale as i32,
+                0,
+                0,
+                w_i32,
+                h_i32,
+            );
         } else {
             for &rect in damage {
                 if let Some((x, y, w, h)) = clip_damage_rect(rect, w_i32, h_i32) {
-                    send_damage(&win.wl_surface, compositor_version, x, y, w, h);
+                    send_damage(
+                        &win.wl_surface,
+                        compositor_version,
+                        commit_scale as i32,
+                        x,
+                        y,
+                        w,
+                        h,
+                    );
                 }
             }
+        }
+        let mut armed_frame_cb = false;
+        if !win.frame_callback_pending {
+            let cb = win.wl_surface.frame(&self.qh, window_id);
+            win.pending_frame_callback = Some(cb);
+            win.frame_callback_pending = true;
+            armed_frame_cb = true;
         }
         win.wl_surface.commit();
         self.conn.flush().map_err(|err| {
@@ -1021,10 +1233,11 @@ impl WaylandClient {
                 reason: format!("Wayland connection flush failed: {err}"),
             }
         })?;
-        Ok(())
+        Ok(armed_frame_cb)
     }
 
     pub(super) fn destroy_window(&mut self, window_id: WindowId) {
+        self.state.output_tracker.unregister_window(window_id);
         if let Some(mut win) = self.state.windows.remove(&window_id.0) {
             self.state.unregister_surface(&win.wl_surface);
             win.destroy();
@@ -1084,6 +1297,14 @@ impl Drop for WaylandClient {
         if let Some(keyboard) = self.state.keyboard.take() {
             keyboard.release();
         }
+        if let Some(deco_mgr) = self.decoration_manager.take() {
+            deco_mgr.destroy();
+        }
+        for output in self.outputs.drain(..) {
+            if output.version() >= 3 {
+                output.release();
+            }
+        }
         self.wm_base.destroy();
         let _ = self.conn.flush();
     }
@@ -1092,6 +1313,7 @@ impl Drop for WaylandClient {
 fn send_damage(
     surface: &wl_surface::WlSurface,
     compositor_version: u32,
+    scale: i32,
     x: i32,
     y: i32,
     w: i32,
@@ -1100,6 +1322,11 @@ fn send_damage(
     if compositor_version >= 4 {
         surface.damage_buffer(x, y, w, h);
     } else {
-        surface.damage(x, y, w, h);
+        let s = scale.max(1);
+        let lx = x.div_euclid(s);
+        let ly = y.div_euclid(s);
+        let lx1 = x.saturating_add(w).saturating_add(s - 1).div_euclid(s);
+        let ly1 = y.saturating_add(h).saturating_add(s - 1).div_euclid(s);
+        surface.damage(lx, ly, lx1.saturating_sub(lx), ly1.saturating_sub(ly));
     }
 }

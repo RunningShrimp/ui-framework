@@ -146,11 +146,11 @@ impl ShellPalette {
 pub struct WorkbenchApp {
     catalog: DefaultCatalog,
     shell_graph: ReactiveGraph,
-    shell_engine: FrameEngine,
+    pub(crate) shell_engine: FrameEngine,
     shell_mounted: Mounted,
     shell_listeners: Vec<ListenerId>,
     pending_actions: Rc<RefCell<Vec<String>>>,
-    preview: PreviewViewport,
+    pub(crate) preview: PreviewViewport,
     search_query: String,
     inspector_tab: usize,
     mobile_tab: usize,
@@ -1212,7 +1212,7 @@ impl WorkbenchApp {
         }
     }
 
-    fn sync_shell(&mut self) -> Result<(), FormaError> {
+    pub(crate) fn sync_shell(&mut self) -> Result<(), FormaError> {
         // Clear stale listeners before updating nodes.
         self.clear_shell_listeners();
         let palette = ShellPalette::from_preview(&self.preview);

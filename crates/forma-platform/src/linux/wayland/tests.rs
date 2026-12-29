@@ -720,3 +720,177 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     surface.close(id).unwrap();
     assert!(!surface.is_open(id));
 }
+
+#[test]
+fn ssd_decoration_negotiation_and_absent_compositor_fallback() {
+    // Default disconnected state reports unknown decoration and absent manager.
+    let defaults = WaylandProtocolState::default();
+    assert!(!defaults.decoration_manager);
+    assert_eq!(defaults.decoration_mode, WaylandDecorationMode::Unknown);
+
+    let desktop = WaylandProtocolState::desktop_defaults(800, 600, 1);
+    assert!(desktop.decoration_manager);
+    assert_eq!(desktop.decoration_mode, WaylandDecorationMode::ServerSide);
+
+    // Absent compositor manager falls back gracefully to ClientSide even if SSD is requested.
+    let mut absent = WaylandDecorationState::new(false);
+    assert_eq!(absent.effective_mode(), WaylandDecorationMode::ClientSide);
+    absent.on_request_server_side();
+    assert_eq!(absent.requested_mode(), WaylandDecorationMode::Unknown);
+    assert_eq!(
+        absent.on_configure(WaylandDecorationMode::Unknown),
+        WaylandDecorationMode::ClientSide
+    );
+    assert_eq!(
+        absent.on_configure(WaylandDecorationMode::ServerSide),
+        WaylandDecorationMode::ClientSide
+    );
+
+    // Present manager requests ServerSide and obeys compositor configure decisions.
+    let mut present = WaylandDecorationState::new(true);
+    assert_eq!(present.effective_mode(), WaylandDecorationMode::Unknown);
+    present.on_request_server_side();
+    assert_eq!(present.requested_mode(), WaylandDecorationMode::ServerSide);
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::ServerSide),
+        WaylandDecorationMode::ServerSide
+    );
+    // Compositor may override back to CSD at any time.
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::ClientSide),
+        WaylandDecorationMode::ClientSide
+    );
+    // Unknown enum values do not overwrite a previously negotiated mode.
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::Unknown),
+        WaylandDecorationMode::ClientSide
+    );
+}
+
+#[test]
+fn hidpi_wl_output_scale_updates_emit_scale_changed_and_size_shm_physically() {
+    let win = WindowId(42);
+    let mut tracker = WaylandOutputTracker::new();
+    tracker.register_output(10, 1);
+    tracker.register_output(20, 2);
+    tracker.register_window(win, 1);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Entering 1x output produces no change.
+    assert_eq!(tracker.on_surface_enter(win, 10), None);
+    // Entering 2x output upgrades effective scale to max(1, 2) = 2.
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(2));
+    assert_eq!(tracker.effective_scale(win), 2);
+    // Duplicate enter is idempotent.
+    assert_eq!(tracker.on_surface_enter(win, 20), None);
+
+    // Dynamic wl_output.scale update propagates to windows residing on that output.
+    assert_eq!(tracker.set_output_scale(20, 3), vec![(win, 3)]);
+    assert_eq!(tracker.effective_scale(win), 3);
+    // Invalid non-positive factors clamp to 1.
+    assert_eq!(tracker.set_output_scale(20, 0), vec![(win, 1)]);
+    assert_eq!(tracker.set_output_scale(20, -2), Vec::new());
+    assert_eq!(tracker.set_output_scale(20, 2), vec![(win, 2)]);
+
+    // Leaving the 2x output drops back to the remaining 1x output.
+    assert_eq!(tracker.on_surface_leave(win, 20), Some(1));
+    assert_eq!(tracker.effective_scale(win), 1);
+    // Leaving the last output retains the previous scale to avoid thrashing.
+    assert_eq!(tracker.on_surface_leave(win, 10), None);
+    assert_eq!(tracker.effective_scale(win), 1);
+    // Unregistering a closed window stops further wl_output.scale notifications.
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(2));
+    tracker.unregister_window(win);
+    assert_eq!(tracker.set_output_scale(20, 4), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Physical buffer scale reconciliation prevents invalid_size protocol errors.
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 640, 480, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 321, 241, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 1), 1);
+
+    // Physical SHM buffer allocation uses logical * scale dimensions.
+    assert_eq!(apply_scale_to_buffer_dims(320, 240, 2), (640, 480));
+    assert_eq!(apply_scale_to_buffer_dims(0, 0, 0), (1, 1));
+    let mut surface = WaylandWindowSurface::new();
+    let spec = WindowSpec::new("hidpi-wl", 320, 240);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(320, 240).unwrap(), &spec, true);
+    let _ = surface.poll();
+    surface.resize_window(id, 320, 240, 2).unwrap();
+    let entry = surface.core.get_mut(id).unwrap();
+    assert_eq!(entry.handle.size(), (640, 480));
+    assert_eq!(entry.handle.byte_len(), 640 * 480 * 4);
+    assert_eq!(surface.protocol_state().physical_size(), (640, 480));
+    assert_eq!(
+        surface.poll(),
+        vec![ShellEvent::Resized {
+            id,
+            width: 320,
+            height: 240,
+            scale_factor: 2.0,
+        }]
+    );
+}
+
+#[test]
+fn frame_callback_pacing_transitions_and_occluded_timeout_fallback() {
+    let mut pacer = WaylandFramePacer::new(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS);
+    assert!(!pacer.is_pending());
+    assert!(pacer.is_ready(0));
+
+    pacer.on_frame_requested(1_000);
+    assert!(pacer.is_pending());
+    assert!(!pacer.is_ready(1_000));
+    assert!(!pacer.is_ready(1_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+
+    // Normal wl_callback.done clears pending state and records callback timestamp.
+    pacer.on_frame_done(16_667);
+    assert!(!pacer.is_pending());
+    assert!(pacer.is_ready(1_500));
+    assert_eq!(pacer.last_callback_time_ms(), Some(16_667));
+
+    // Occluded/minimized window timeout fallback prevents deadlocking frame submission.
+    pacer.on_frame_requested(10_000);
+    assert!(!pacer.is_ready(10_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+    assert!(pacer.is_ready(10_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS));
+
+    // Zero timeout clamps to the default bounded fallback.
+    let mut zero_cfg = WaylandFramePacer::new(0);
+    zero_cfg.on_frame_requested(0);
+    assert!(!zero_cfg.is_ready(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+    assert!(zero_cfg.is_ready(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS));
+
+    // Surface-level readiness tracks open windows and clears on close.
+    let mut surface = WaylandWindowSurface::new();
+    assert!(surface.is_frame_pacing_ready());
+    let spec = WindowSpec::new("pacing-wl", 64, 64);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(64, 64).unwrap(), &spec, true);
+    let now_ns = surface.now_ns();
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_requested(now_ns);
+    assert!(!surface.is_frame_pacing_ready());
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_done(33);
+    assert!(surface.is_frame_pacing_ready());
+
+    let now_ns = surface.now_ns();
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_requested(now_ns);
+    assert!(!surface.is_frame_pacing_ready());
+    surface.close(id).unwrap();
+    assert!(surface.is_frame_pacing_ready());
+}

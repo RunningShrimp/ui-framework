@@ -17,6 +17,8 @@ use crate::macos::surface::MacSurface;
 
 /// macOS 桥接:跨线程收集意图,主线程消费。
 pub struct MacShellBridge {
+    /// 挂起的窗口壳层规格（标题等，覆盖式）。
+    pending_chrome: Mutex<Option<WindowChromeSpec>>,
     /// 挂起的合成器背景意图(区域、圆角、材质)。
     backdrops: Mutex<BackdropQueue>,
     /// 挂起的文件选择器请求(与 request_id 出队顺序一一对应)。
@@ -51,6 +53,7 @@ pub struct MacShellBridge {
 impl Default for MacShellBridge {
     fn default() -> Self {
         Self {
+            pending_chrome: Mutex::default(),
             backdrops: Mutex::default(),
             picker_requests: Mutex::default(),
             picker_counter: Mutex::default(),
@@ -139,8 +142,16 @@ type PickerResultMap = BTreeMap<u64, Vec<String>>;
 type BackdropQueue = Vec<(Rect, f32, NativeBackdrop)>;
 
 impl MacShellBridge {
-    /// 取走全部挂起背景意图并应用到表面;随后处理文件选择请求(主线程调用)。
+    /// 取走全部挂起壳层/背景/菜单/文件选择/环境信号/IME/无障碍意图并应用到表面(主线程调用)。
     pub fn drain_into(&self, surface: &mut MacSurface) {
+        if let Some(spec) = self.take_window_chrome()
+            && !surface.apply_window_chrome(&spec)
+            && let Ok(mut slot) = self.pending_chrome.lock()
+            && slot.is_none()
+        {
+            // Keep the queued title until a window opens.
+            *slot = Some(spec);
+        }
         for (region, radius, material) in self.take_backdrops() {
             let _applied = surface.apply_backdrop(region, radius, material);
         }
@@ -148,7 +159,7 @@ impl MacShellBridge {
             surface.apply_menu(&tree);
         }
         self.drain_pickers_if_main();
-        self.drain_environment_signals_if_main();
+        self.drain_environment_signals_from_surface(surface);
         if let Some(rect) = self.take_ime_caret_rect() {
             surface.update_ime_caret_rect(forma_runtime::ImeCursorRect {
                 x: rect.x,
@@ -157,8 +168,8 @@ impl MacShellBridge {
                 height: rect.height,
             });
         }
-        // AccessKit 更新按 FIFO 主线程生效(E-M12n §2.2);本里程碑消费点
-        // 先落生效序语义,NSAccessibility 元素映射在 E-M12o 挂点追加。
+        // AccessKit 更新按 FIFO 主线程生效(E-M12n §2.2),由 `MacSurface::apply_accesskit`
+        // 同步到 `NSAccessibilityElement` 层级与 VoiceOver 通知。
         for update in self.take_accesskit_updates() {
             surface.apply_accesskit(&update);
         }
@@ -178,23 +189,18 @@ impl MacShellBridge {
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 轮询 NSWorkspace 无障碍偏好与系统外观并 diff 入队(主线程调用);非主线程跳过,
-    /// 快照留待下次泵循环(E-M12l §2.3)。
-    fn drain_environment_signals_if_main(&self) {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        let dark = crate::macos::ffi::is_dark_mode(mtm);
+    /// 通过已绑定主线程的 `MacSurface` 轮询深色外观与 `NSWorkspace` 无障碍偏好并 diff 入队。
+    fn drain_environment_signals_from_surface(&self, surface: &MacSurface) {
+        let dark = surface.is_dark_mode();
         self.dark_mode
             .store(dark, std::sync::atomic::Ordering::Relaxed);
-        let snap = crate::macos::ffi::read_accessibility_snapshot(mtm);
+        let snap = surface.read_accessibility_snapshot();
         let Ok(mut cache) = self.signal_cache.lock() else {
             return;
         };
         let signals = diff_snapshot(cache.take(), snap);
         *cache = Some(snap);
         drop(cache);
-        // 空表 extend 是 no-op,无需分支。
         if let Ok(mut m) = self.pending_signals.lock() {
             m.extend(signals);
         }
@@ -265,6 +271,11 @@ impl MacShellBridge {
         self.ime_caret_rect.lock().ok().and_then(|mut g| g.take())
     }
 
+    /// 取走最近一次挂起的窗口壳层规格（标题等，覆盖式）。
+    pub fn take_window_chrome(&self) -> Option<WindowChromeSpec> {
+        self.pending_chrome.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// 取走最后一条菜单请求(菜单是覆盖式状态,连续同步只保留最新)。
     pub fn take_last_menu(&self) -> Option<CommandTree> {
         let mut q = self.menu_requests.lock().ok()?;
@@ -273,7 +284,11 @@ impl MacShellBridge {
 }
 
 impl OsShellBridge for MacShellBridge {
-    fn sync_window_chrome(&self, _spec: &WindowChromeSpec) {}
+    fn sync_window_chrome(&self, spec: &WindowChromeSpec) {
+        if let Ok(mut slot) = self.pending_chrome.lock() {
+            *slot = Some(spec.clone());
+        }
+    }
 
     fn attach_compositor_backdrop(
         &self,
@@ -638,5 +653,99 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn window_chrome_requests_keep_only_last_on_drain() {
+        let bridge = MacShellBridge::default();
+        bridge.sync_window_chrome(&WindowChromeSpec {
+            title: "First".to_owned(),
+        });
+        bridge.sync_window_chrome(&WindowChromeSpec {
+            title: "Second".to_owned(),
+        });
+        assert_eq!(
+            bridge.take_window_chrome().map(|s| s.title),
+            Some("Second".to_owned())
+        );
+        assert!(bridge.take_window_chrome().is_none());
+    }
+
+    #[test]
+    fn drain_into_applies_chrome_backdrop_menu_signals_and_accesskit() {
+        use forma_kernel::{AccessibilityTree, NodeId, Role};
+        use forma_runtime::{Surface, WindowSpec};
+
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let mut surface = MacSurface::new(mtm);
+        let bridge = MacShellBridge::default();
+
+        // Chrome queued before a window opens stays pending until drain_into finds an open window.
+        bridge.sync_window_chrome(&WindowChromeSpec {
+            title: "Wave25B2 Title".to_owned(),
+        });
+        bridge.drain_into(&mut surface);
+        assert_eq!(
+            bridge.take_environment_signals().len(),
+            3,
+            "first snapshot emits all three axes"
+        );
+        assert_eq!(bridge.is_dark_mode(), surface.is_dark_mode());
+
+        let id = surface
+            .open(&WindowSpec {
+                title: "Initial".to_owned(),
+                width: 320,
+                height: 240,
+                scale_factor: 1.0,
+            })
+            .unwrap();
+        assert!(bridge.attach_compositor_backdrop(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            8.0,
+            NativeBackdrop::Mica,
+        ));
+        bridge.sync_global_menu_bar(&CommandTree {
+            root_label: "App".to_owned(),
+            items: vec![CommandItem::leaf("quit", "Quit", true)],
+        });
+        let mut tree = AccessibilityTree::default();
+        tree.register(
+            NodeId {
+                index: 1,
+                generation: 1,
+            },
+            Role::Button,
+            "OK",
+        )
+        .unwrap();
+        let update = tree.take_tree_update().unwrap();
+        bridge.push_accesskit_update(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&update, &tree),
+        });
+
+        bridge.drain_into(&mut surface);
+
+        let win = surface.window_state(id).unwrap();
+        assert_eq!(win.window.title().to_string(), "Wave25B2 Title");
+        assert!(win.effect.is_some());
+        assert!(surface.accesskit_live());
+        assert_eq!(surface.accessibility_elements().len(), 1);
+        assert!(bridge.take_window_chrome().is_none());
+        assert!(bridge.take_last_menu().is_none());
+        assert!(bridge.take_accesskit_updates().is_empty());
+        assert!(
+            bridge.take_environment_signals().is_empty(),
+            "unchanged snapshot emits no duplicate signals"
+        );
+
+        surface.close(id).unwrap();
     }
 }

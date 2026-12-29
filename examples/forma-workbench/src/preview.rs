@@ -221,6 +221,11 @@ impl PreviewViewport {
         self.ts_clicks
     }
 
+    /// Forward dynamically loaded font bytes to the isolated preview engine.
+    pub(crate) fn register_font_data(&mut self, data: Vec<u8>) {
+        self.engine.register_font_data(data);
+    }
+
     /// Switch the active story while keeping `self.instance_id` and `self.engine` alive.
     ///
     /// # Errors

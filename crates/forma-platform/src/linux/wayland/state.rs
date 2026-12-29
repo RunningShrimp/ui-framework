@@ -1,5 +1,6 @@
 //! 跨平台 Wayland 协议状态机、输入映射与 SHM 缓冲池释放追踪。
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
@@ -7,6 +8,8 @@ use forma_kernel::Rect;
 use forma_kernel::{FormaError, KeyModifiers, PointerButton};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{ShellEvent, WindowId};
+
+use super::WaylandDecorationMode;
 
 // Linux evdev keycodes and mouse button codes received over wl_seat.
 #[cfg_attr(
@@ -762,5 +765,293 @@ impl WaylandSeatState {
     #[cfg(test)]
     pub(super) const fn repeat_info(&self) -> (i32, i32) {
         (self.repeat_rate, self.repeat_delay_ms)
+    }
+}
+
+/// Default bounded fallback timeout (100 ms) for `wl_surface.frame` callbacks so
+/// occluded or minimized windows never deadlock frame submission.
+pub(super) const DEFAULT_FRAME_CALLBACK_TIMEOUT_NS: u64 = 100_000_000;
+
+/// Computes saturated physical pixel dimensions `(logical_w * scale, logical_h * scale)`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn apply_scale_to_buffer_dims(
+    logical_w: u32,
+    logical_h: u32,
+    scale: u32,
+) -> (u32, u32) {
+    let w = if logical_w == 0 { 1 } else { logical_w };
+    let h = if logical_h == 0 { 1 } else { logical_h };
+    let s = if scale == 0 { 1 } else { scale };
+    (w.saturating_mul(s), h.saturating_mul(s))
+}
+
+/// Resolves a Wayland-safe integer `wl_surface.set_buffer_scale` value for the buffer being
+/// committed, falling back to `1` if the host has not yet scaled the buffer up to avoid
+/// triggering a protocol `invalid_size` error.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn resolve_commit_buffer_scale(
+    logical_w: u32,
+    logical_h: u32,
+    buf_w: u32,
+    buf_h: u32,
+    desired_scale: u32,
+) -> u32 {
+    if desired_scale <= 1 {
+        return 1;
+    }
+    let expected_w = logical_w.saturating_mul(desired_scale);
+    let expected_h = logical_h.saturating_mul(desired_scale);
+    if buf_w == expected_w && buf_h == expected_h {
+        return desired_scale;
+    }
+    if buf_w.is_multiple_of(desired_scale)
+        && buf_h.is_multiple_of(desired_scale)
+        && buf_w > logical_w
+        && buf_h > logical_h
+    {
+        return desired_scale;
+    }
+    1
+}
+
+/// Tracks `zxdg_toplevel_decoration_v1` SSD/CSD negotiation with graceful fallback when
+/// the compositor does not advertise `zxdg_decoration_manager_v1`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WaylandDecorationState {
+    manager_available: bool,
+    requested_mode: WaylandDecorationMode,
+    configured_mode: WaylandDecorationMode,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandDecorationState {
+    #[must_use]
+    pub(super) const fn new(manager_available: bool) -> Self {
+        Self {
+            manager_available,
+            requested_mode: WaylandDecorationMode::Unknown,
+            configured_mode: if manager_available {
+                WaylandDecorationMode::Unknown
+            } else {
+                WaylandDecorationMode::ClientSide
+            },
+        }
+    }
+
+    pub(super) fn on_request_server_side(&mut self) {
+        if self.manager_available {
+            self.requested_mode = WaylandDecorationMode::ServerSide;
+        }
+    }
+
+    pub(super) fn on_configure(&mut self, mode: WaylandDecorationMode) -> WaylandDecorationMode {
+        if !self.manager_available {
+            self.configured_mode = WaylandDecorationMode::ClientSide;
+            return self.configured_mode;
+        }
+        if matches!(
+            mode,
+            WaylandDecorationMode::ClientSide | WaylandDecorationMode::ServerSide
+        ) {
+            self.configured_mode = mode;
+        }
+        self.configured_mode
+    }
+
+    #[must_use]
+    pub(super) const fn effective_mode(self) -> WaylandDecorationMode {
+        self.configured_mode
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn requested_mode(self) -> WaylandDecorationMode {
+        self.requested_mode
+    }
+}
+
+/// Tracks bound `wl_output` integer scales and per-window output membership to compute
+/// effective HiDPI scale transitions.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandOutputTracker {
+    outputs: BTreeMap<u32, u32>,
+    surface_outputs: BTreeMap<u64, Vec<u32>>,
+    window_scales: BTreeMap<u64, u32>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandOutputTracker {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            outputs: BTreeMap::new(),
+            surface_outputs: BTreeMap::new(),
+            window_scales: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn register_output(&mut self, name: u32, scale: u32) {
+        self.outputs.insert(name, scale.max(1));
+    }
+
+    pub(super) fn register_window(&mut self, window: WindowId, initial_scale: u32) {
+        self.window_scales.insert(window.0, initial_scale.max(1));
+        self.surface_outputs.entry(window.0).or_default();
+    }
+
+    pub(super) fn unregister_window(&mut self, window: WindowId) {
+        self.surface_outputs.remove(&window.0);
+        self.window_scales.remove(&window.0);
+    }
+
+    /// Records a `wl_output.scale` event and returns every window whose effective integer
+    /// scale changed.
+    pub(super) fn set_output_scale(&mut self, name: u32, factor: i32) -> Vec<(WindowId, u32)> {
+        let clamped = u32::try_from(factor).unwrap_or(1).max(1);
+        self.outputs.insert(name, clamped);
+        let affected: Vec<u64> = self
+            .surface_outputs
+            .iter()
+            .filter_map(|(&win_id, outs)| outs.contains(&name).then_some(win_id))
+            .collect();
+        let mut changed = Vec::new();
+        for win_id in affected {
+            if let Some(new_scale) = self.recompute_window_scale(win_id) {
+                changed.push((WindowId(win_id), new_scale));
+            }
+        }
+        changed
+    }
+
+    /// Records `wl_surface.enter` on an output and returns `Some(new_scale)` if effective
+    /// scale changed.
+    pub(super) fn on_surface_enter(&mut self, window: WindowId, output_name: u32) -> Option<u32> {
+        let outs = self.surface_outputs.entry(window.0).or_default();
+        if !outs.contains(&output_name) {
+            outs.push(output_name);
+        }
+        self.recompute_window_scale(window.0)
+    }
+
+    /// Records `wl_surface.leave` on an output and returns `Some(new_scale)` if effective
+    /// scale changed. When no outputs remain, the previous scale is retained to avoid
+    /// transient leave/enter thrashing to 1x.
+    pub(super) fn on_surface_leave(&mut self, window: WindowId, output_name: u32) -> Option<u32> {
+        let outs = self.surface_outputs.get_mut(&window.0)?;
+        outs.retain(|&o| o != output_name);
+        if outs.is_empty() {
+            return None;
+        }
+        self.recompute_window_scale(window.0)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn effective_scale(&self, window: WindowId) -> u32 {
+        self.window_scales.get(&window.0).copied().unwrap_or(1)
+    }
+
+    fn recompute_window_scale(&mut self, win_id: u64) -> Option<u32> {
+        let outs = self.surface_outputs.get(&win_id)?;
+        let next = outs
+            .iter()
+            .filter_map(|name| self.outputs.get(name).copied())
+            .max()?;
+        let prev = self.window_scales.get(&win_id).copied().unwrap_or(1);
+        if next == prev {
+            return None;
+        }
+        self.window_scales.insert(win_id, next);
+        Some(next)
+    }
+}
+
+/// Tracks `wl_surface.frame` callback pacing with a bounded fallback timeout so occluded
+/// or minimized windows never stall indefinitely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WaylandFramePacer {
+    pending: bool,
+    requested_at_ns: Option<u64>,
+    last_callback_time_ms: Option<u32>,
+    timeout_ns: u64,
+}
+
+impl Default for WaylandFramePacer {
+    fn default() -> Self {
+        Self::new(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS)
+    }
+}
+
+impl WaylandFramePacer {
+    #[must_use]
+    pub(super) const fn new(timeout_ns: u64) -> Self {
+        Self {
+            pending: false,
+            requested_at_ns: None,
+            last_callback_time_ms: None,
+            timeout_ns: if timeout_ns == 0 {
+                DEFAULT_FRAME_CALLBACK_TIMEOUT_NS
+            } else {
+                timeout_ns
+            },
+        }
+    }
+
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    pub(super) fn on_frame_requested(&mut self, now_ns: u64) {
+        self.pending = true;
+        self.requested_at_ns = Some(now_ns);
+    }
+
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    pub(super) fn on_frame_done(&mut self, callback_time_ms: u32) {
+        self.pending = false;
+        self.requested_at_ns = None;
+        self.last_callback_time_ms = Some(callback_time_ms);
+    }
+
+    #[must_use]
+    pub(super) const fn is_ready(&self, now_ns: u64) -> bool {
+        if !self.pending {
+            return true;
+        }
+        match self.requested_at_ns {
+            Some(requested) => now_ns.saturating_sub(requested) >= self.timeout_ns,
+            None => true,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn last_callback_time_ms(&self) -> Option<u32> {
+        self.last_callback_time_ms
     }
 }

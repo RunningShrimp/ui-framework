@@ -29,6 +29,16 @@ use crate::harmonyos::stage::{
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// 等待 `RequestBuffer` 同步栅栏的超时上限(毫秒),避免异常合成器卡死主线程。
 const FENCE_WAIT_TIMEOUT_MS: i32 = 1_000;
+/// 辅助队列(修饰键/指针按键/双轴滚轮)FIFO 上限,防止宿主未排空时无界增长。
+const MAX_SIDE_QUEUE_EVENTS: usize = 256;
+
+fn push_bounded<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_SIDE_QUEUE_EVENTS {
+        let overflow = queue.len() + 1 - MAX_SIDE_QUEUE_EVENTS;
+        queue.drain(..overflow);
+    }
+    queue.push(item);
+}
 
 /// 鸿蒙平台表面(`Surface` + `PresentTarget` 的 ArkUI SurfaceHolder / NativeWindow 实现)。
 ///
@@ -168,8 +178,10 @@ impl HarmonyosSurface {
     ) {
         let key = map_harmonyos_key(key_code);
         self.last_modifiers = modifiers;
-        self.pending_key_modifiers
-            .push((id, key, modifiers, pressed));
+        push_bounded(
+            &mut self.pending_key_modifiers,
+            (id, key, modifiers, pressed),
+        );
         if let Some(key) = key {
             let shift = modifiers.contains(KeyModifiers::SHIFT);
             let event = if pressed {
@@ -208,8 +220,10 @@ impl HarmonyosSurface {
         pressed: bool,
     ) {
         self.last_pointer_button = Some(button);
-        self.pending_pointer_buttons
-            .push((id, button, x, y, pressed));
+        push_bounded(
+            &mut self.pending_pointer_buttons,
+            (id, button, x, y, pressed),
+        );
         if button == PointerButton::Primary {
             let event = if pressed {
                 NativeEvent::PointerPressed { id, x, y }
@@ -234,6 +248,9 @@ impl HarmonyosSurface {
 
     /// 宿主投递滚轮事件(`Pc2In1` 键鼠滚动)。
     pub fn push_wheel(&mut self, id: WindowId, x: f32, y: f32, delta_y: f32) {
+        if !delta_y.is_finite() {
+            return;
+        }
         self.core
             .push_native(NativeEvent::Wheel { id, x, y, delta_y });
     }
@@ -241,9 +258,12 @@ impl HarmonyosSurface {
     /// 宿主投递双轴滚轮/触控板平移事件(`delta_x`, `delta_y`)。
     ///
     /// 双轴原始增量存入 [`Self::take_wheel_2d_events`];存在垂直分量(或双零)时同步投递
-    /// 基础 [`NativeEvent::Wheel`] 兼容既有消费者。
+    /// 基础 [`NativeEvent::Wheel`] 兼容既有消费者。非有限增量(`NaN`/`Inf`)直接丢弃。
     pub fn push_wheel_2d(&mut self, id: WindowId, x: f32, y: f32, delta_x: f32, delta_y: f32) {
-        self.pending_wheel_2d.push((id, x, y, delta_x, delta_y));
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return;
+        }
+        push_bounded(&mut self.pending_wheel_2d, (id, x, y, delta_x, delta_y));
         if delta_y != 0.0 || delta_x == 0.0 {
             self.core
                 .push_native(NativeEvent::Wheel { id, x, y, delta_y });
@@ -873,5 +893,64 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn harmonyos_side_queues_bound_at_256_fifo_and_drop_non_finite_wheel() {
+        let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+        let id = WindowId(7);
+        let mods = KeyModifiers::from_bits(KeyModifiers::CTRL);
+
+        for i in 0..300u32 {
+            let pressed = (i % 2) == 0;
+            surface.push_key_with_modifiers(id, KEYCODE_ENTER, mods, pressed);
+            surface.push_pointer_button(id, PointerButton::Secondary, i as f32, 1.0, pressed);
+            surface.push_wheel_2d(id, 2.0, 3.0, i as f32, -(i as f32));
+        }
+
+        let keys = surface.take_key_modifier_events();
+        assert_eq!(keys.len(), 256);
+        assert_eq!(
+            keys.first().copied(),
+            Some((id, Some(NativeKey::Enter), mods, true))
+        );
+        assert_eq!(
+            keys.last().copied(),
+            Some((id, Some(NativeKey::Enter), mods, false))
+        );
+        // Verify FIFO drop count (300 - 256 = 44): index 44 is even (pressed=true), index 45 is odd (false).
+        assert_eq!(keys[1], (id, Some(NativeKey::Enter), mods, false));
+
+        let buttons = surface.take_pointer_button_events();
+        assert_eq!(buttons.len(), 256);
+        assert_eq!(
+            buttons.first().copied(),
+            Some((id, PointerButton::Secondary, 44.0, 1.0, true))
+        );
+        assert_eq!(
+            buttons.last().copied(),
+            Some((id, PointerButton::Secondary, 299.0, 1.0, false))
+        );
+
+        let wheels = surface.take_wheel_2d_events();
+        assert_eq!(wheels.len(), 256);
+        assert_eq!(wheels.first().copied(), Some((id, 2.0, 3.0, 44.0, -44.0)));
+        assert_eq!(wheels.last().copied(), Some((id, 2.0, 3.0, 299.0, -299.0)));
+
+        let _ = surface.take_native_events();
+        for (dx, dy) in [
+            (f32::NAN, 0.0),
+            (0.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+            (1.0, f32::NEG_INFINITY),
+            (f32::INFINITY, f32::NAN),
+        ] {
+            surface.push_wheel_2d(id, 1.0, 1.0, dx, dy);
+        }
+        surface.push_wheel(id, 1.0, 1.0, f32::NAN);
+        surface.push_wheel(id, 1.0, 1.0, f32::INFINITY);
+        surface.push_wheel(id, 1.0, 1.0, f32::NEG_INFINITY);
+        assert!(surface.take_wheel_2d_events().is_empty());
+        assert!(surface.take_native_events().is_empty());
     }
 }

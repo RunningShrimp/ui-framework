@@ -19,8 +19,8 @@ use forma_runtime::{
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityElement, NSApplication, NSEventType, NSImageView,
-    NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowOrderingMode,
+    NSAccessibilityElement, NSApplication, NSEventType, NSImageView, NSVisualEffectMaterial,
+    NSVisualEffectView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_quartz_core::CAMetalLayer;
 
@@ -180,10 +180,30 @@ fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
     }
 }
 
+/// 判断状态摘要串中是否包含精确状态词（按 `,` 分隔，避免子串误匹配）。
+fn ax_has_state(states: &str, needle: &str) -> bool {
+    states.split(',').any(|s| s == needle)
+}
+
+/// 推导元素的 `accessibilityValue`（仅对可勾选控件输出 `"1"` / `"0"`，其余保持 `None`）。
+fn ax_element_value(el: &AxElement) -> Option<&'static str> {
+    if matches!(el.role, "AXCheckBox" | "AXSwitch" | "AXRadioButton") {
+        Some(if ax_has_state(&el.states, "checked") {
+            "1"
+        } else {
+            "0"
+        })
+    } else {
+        None
+    }
+}
+
 /// 把 AX 元素表转成 `NSAccessibilityElement` 列表(集中 unsafe 写入至 `ffi`)。
 fn build_ax_elements(
     mtm: MainThreadMarker,
+    parent: &objc2_app_kit::NSView,
     elements: &[AxElement],
+    focus: Option<u64>,
     frame: objc2_foundation::NSRect,
 ) -> Vec<Retained<NSAccessibilityElement>> {
     let container = [
@@ -197,12 +217,22 @@ fn build_ax_elements(
         .map(|e| {
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
             let el = ffi::FormaAxElement::new(mtm, e.id);
-            el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
-            el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
-            el.setAccessibilityFrame(objc2_foundation::NSRect::new(
-                objc2_foundation::NSPoint::new(fx, fy),
-                objc2_foundation::NSSize::new(fw, fh),
-            ));
+            let identifier = format!("forma-ax-{}", e.id);
+            ffi::configure_ax_element(
+                &el,
+                parent,
+                e.role,
+                &e.label,
+                objc2_foundation::NSRect::new(
+                    objc2_foundation::NSPoint::new(fx, fy),
+                    objc2_foundation::NSSize::new(fw, fh),
+                ),
+                !ax_has_state(&e.states, "disabled"),
+                focus == Some(e.id),
+                ax_has_state(&e.states, "selected"),
+                ax_element_value(e),
+                &identifier,
+            );
             // FormaAxElement inherits directly from NSAccessibilityElement.
             let base: Retained<NSAccessibilityElement> = objc2::rc::Retained::into_super(el);
             base
@@ -338,10 +368,35 @@ impl MacSurface {
         self.menu_installed = true;
     }
 
+    /// 检测当前 macOS 应用有效外观是否为深色模式。
+    #[must_use]
+    pub fn is_dark_mode(&self) -> bool {
+        ffi::is_dark_mode(self.mtm)
+    }
+
+    /// 读取当前 macOS `NSWorkspace` 无障碍偏好快照。
+    #[must_use]
+    pub fn read_accessibility_snapshot(&self) -> crate::macos::bridge::SignalSnapshot {
+        ffi::read_accessibility_snapshot(self.mtm)
+    }
+
+    /// 应用窗口壳层规格（标题）到当前活动且已打开的窗口；若无可用窗口返回 `false`。
+    pub fn apply_window_chrome(&mut self, spec: &forma_kernel::WindowChromeSpec) -> bool {
+        let Some(id) = self.active else {
+            return false;
+        };
+        if !self.is_open(id) {
+            return false;
+        }
+        self.set_title(id, &spec.title).is_ok()
+    }
+
     /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
     pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
         if let Some(decoded) = decode_tree_update(&update.serialized) {
             self.accesskit_snapshot = true;
+            let prev_elements = self.ax_elements.clone();
+            let prev_focus = self.ax_focus;
             merge_ax_update(
                 &mut self.ax_elements,
                 &mut self.ax_focus,
@@ -356,7 +411,11 @@ impl MacSurface {
                 },
                 |el| el.id,
             );
-            self.attach_ax_children();
+            let layout_changed = self.ax_elements != prev_elements;
+            let focus_changed = self.ax_focus != prev_focus;
+            if layout_changed || focus_changed {
+                self.attach_ax_children(layout_changed, focus_changed);
+            }
         }
     }
 
@@ -378,17 +437,34 @@ impl MacSurface {
         self.ax_focus
     }
 
-    /// 把 `ax_elements` 挂到活动窗口容器。
-    fn attach_ax_children(&mut self) {
+    /// 把 `ax_elements` 挂到活动窗口容器，并按变化类型发布 VoiceOver 通知。
+    fn attach_ax_children(&mut self, layout_changed: bool, focus_changed: bool) {
         let Some(id) = self.active else {
             return;
         };
-        let Some(win) = self.windows.get(&id.0) else {
+        let Some(win) = self.windows.get(&id.0).filter(|w| w.open) else {
             return;
         };
         let frame = win.window.convertRectToScreen(win.container.bounds());
-        let elements = build_ax_elements(self.mtm, &self.ax_elements, frame);
+        let elements = build_ax_elements(
+            self.mtm,
+            &win.container,
+            &self.ax_elements,
+            self.ax_focus,
+            frame,
+        );
         ffi::set_accessibility_children(&win.container, &elements);
+        if layout_changed {
+            ffi::post_ax_layout_changed(&win.container);
+        }
+        if focus_changed {
+            let focused_el = self
+                .ax_focus
+                .and_then(|focused_id| self.ax_elements.iter().position(|e| e.id == focused_id))
+                .and_then(|idx| elements.get(idx))
+                .map(Retained::as_ref);
+            ffi::post_ax_focus_changed(&win.container, focused_el);
+        }
     }
 
     /// 窗口内部状态(测试与诊断只读入口)。
@@ -521,6 +597,7 @@ impl MacSurface {
                 if let Some(effect) = window.effect.take() {
                     effect.removeFromSuperview();
                 }
+                ffi::set_accessibility_children(&window.container, &[]);
                 ffi::clear_menu_for_window(*raw);
                 window.open = false;
                 window.focused = false;
@@ -672,10 +749,14 @@ impl Drop for MacSurface {
     fn drop(&mut self) {
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
-        for &window_id in self.windows.keys() {
+        let on_main = MainThreadMarker::new().is_some();
+        for (&window_id, window) in &self.windows {
+            if on_main {
+                ffi::set_accessibility_children(&window.container, &[]);
+            }
             ffi::clear_menu_for_window(window_id);
         }
-        if self.menu_installed && MainThreadMarker::new().is_some() {
+        if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
             self.app.setMainMenu(None);
         }
@@ -749,6 +830,7 @@ impl Surface for MacSurface {
             if let Some(effect) = window.effect.take() {
                 effect.removeFromSuperview();
             }
+            ffi::set_accessibility_children(&window.container, &[]);
             ffi::window_close(&window.window);
             ffi::clear_menu_for_window(id.0);
             window.open = false;
@@ -1257,5 +1339,154 @@ mod tests {
         assert!(!should_emit_text_input(KeyModifiers::from_bits(
             KeyModifiers::CTRL | KeyModifiers::ALT
         )));
+    }
+
+    #[test]
+    fn ax_has_state_and_element_value_match_exact_tokens() {
+        use super::{AxElement, ax_element_value, ax_has_state};
+
+        assert!(ax_has_state("disabled", "disabled"));
+        assert!(ax_has_state("focused,selected", "selected"));
+        assert!(!ax_has_state("multiselectable", "selected"));
+        assert!(!ax_has_state("", "disabled"));
+
+        let checkbox = |states: &str| AxElement {
+            id: 1,
+            role: "AXCheckBox",
+            label: "Accept".to_owned(),
+            states: states.to_owned(),
+            action: "AXPress",
+            rect: None,
+        };
+        assert_eq!(ax_element_value(&checkbox("checked")), Some("1"));
+        assert_eq!(ax_element_value(&checkbox("")), Some("0"));
+        assert_eq!(
+            ax_element_value(&AxElement {
+                role: "AXSwitch",
+                ..checkbox("checked")
+            }),
+            Some("1")
+        );
+        assert_eq!(
+            ax_element_value(&AxElement {
+                role: "AXRadioButton",
+                ..checkbox("")
+            }),
+            Some("0")
+        );
+        assert_eq!(
+            ax_element_value(&AxElement {
+                role: "AXButton",
+                ..checkbox("checked")
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_accesskit_sets_voiceover_hierarchy_notifications_and_clears_on_close() {
+        use forma_kernel::{AccessKitTreeUpdate, AxStates};
+        use forma_runtime::{Surface, WindowSpec};
+        use objc2_app_kit::NSAccessibility;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let mut surface = super::MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec {
+                title: String::from("ax-test"),
+                width: 320,
+                height: 240,
+                scale_factor: 1.0,
+            })
+            .unwrap();
+
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "Submit").unwrap();
+        tree.update_states(node(1), AxStates::DISABLED.union(AxStates::SELECTED))
+            .unwrap();
+        tree.register(node(2), Role::Checkbox, "Agree").unwrap();
+        tree.update_states(node(2), AxStates::CHECKED).unwrap();
+        tree.set_focus(Some(node(1))).unwrap();
+        let update = tree.take_tree_update().unwrap();
+        let bytes = forma_runtime::encode_tree_update(&update, &tree);
+        surface.apply_accesskit(&AccessKitTreeUpdate { serialized: bytes });
+
+        assert_eq!(surface.accessibility_elements().len(), 2);
+        let n1 = (u64::from(node(1).index) << 32) | u64::from(node(1).generation);
+        let n2 = (u64::from(node(2).index) << 32) | u64::from(node(2).generation);
+        assert_eq!(surface.accessibility_focus(), Some(n1));
+
+        let container = &surface.window_state(id).unwrap().container;
+        let children = container
+            .accessibilityChildren()
+            .expect("children attached");
+        assert_eq!(children.len(), 2);
+        let el0 = children
+            .objectAtIndex(0)
+            .downcast::<objc2_app_kit::NSAccessibilityElement>()
+            .expect("NSAccessibilityElement");
+        let el1 = children
+            .objectAtIndex(1)
+            .downcast::<objc2_app_kit::NSAccessibilityElement>()
+            .expect("NSAccessibilityElement");
+        assert_eq!(
+            el0.accessibilityIdentifier().unwrap().to_string(),
+            format!("forma-ax-{n1}")
+        );
+        assert!(!el0.isAccessibilityEnabled());
+        assert!(el0.isAccessibilityFocused());
+        assert!(el0.isAccessibilitySelected());
+        assert!(el0.accessibilityValue().is_none());
+        let p0 = el0.accessibilityParent().expect("parent set");
+        assert!(core::ptr::eq(
+            objc2::rc::Retained::as_ptr(&p0).cast::<objc2_app_kit::NSView>(),
+            objc2::rc::Retained::as_ptr(container)
+        ));
+        assert_eq!(
+            el1.accessibilityIdentifier().unwrap().to_string(),
+            format!("forma-ax-{n2}")
+        );
+        assert!(el1.isAccessibilityEnabled());
+        assert!(!el1.isAccessibilityFocused());
+        assert!(!el1.isAccessibilitySelected());
+        assert_eq!(
+            el1.accessibilityValue()
+                .expect("checkbox value")
+                .downcast::<objc2_foundation::NSString>()
+                .expect("NSString")
+                .to_string(),
+            "1"
+        );
+        drop((p0, el0, el1, children));
+
+        // Move focus to node(2) without changing element list.
+        tree.set_focus(Some(node(2))).unwrap();
+        let focus_update = tree.take_tree_update().unwrap();
+        surface.apply_accesskit(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&focus_update, &tree),
+        });
+        assert_eq!(surface.accessibility_focus(), Some(n2));
+
+        // Removing focused node clears focus and updates VoiceOver tree cleanly.
+        tree.unregister(node(2)).unwrap();
+        let remove_update = tree.take_tree_update().unwrap();
+        surface.apply_accesskit(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&remove_update, &tree),
+        });
+        assert_eq!(surface.accessibility_focus(), None);
+        assert_eq!(surface.accessibility_elements().len(), 1);
+
+        // Closing the window clears accessibilityChildren from the container.
+        surface.close(id).unwrap();
+        assert!(
+            surface
+                .window_state(id)
+                .unwrap()
+                .container
+                .accessibilityChildren()
+                .is_none_or(|c| c.is_empty())
+        );
     }
 }

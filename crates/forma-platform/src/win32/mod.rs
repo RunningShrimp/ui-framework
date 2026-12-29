@@ -1,13 +1,15 @@
 //! FormaUI Win32 平台后端(ADR-008;能力矩阵见 `SPEC-04-R2`)。
 //!
 //! 分层:
+//! - [`bridge`]:内核 `OsShellBridge` 的 Win32 意图队列;
 //! - [`ffi`]:Win32 绑定的全部 `unsafe`(ADR-008 受控破例);
-//! - [`decode`]:有符号坐标解包与 UTF-16 代理对增量解码(全平台可测);
+//! - [`decode`]:有符号坐标解包、偏好/命令解码与 UTF-16 代理对增量解码(全平台可测);
 //! - [`surface`]:安全逻辑——`Surface` 事件泵、`PresentTarget` 帧提交、WM_* 翻译。
 //!
 //! 非 Windows 目标编译为空壳,签名与目标 OS 保持完全一致,未实现能力一律返回
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
 
+mod bridge;
 pub mod decode;
 
 #[cfg(windows)]
@@ -15,7 +17,10 @@ mod ffi;
 #[cfg(windows)]
 mod surface;
 
-pub use decode::{Utf16CharDecoder, signed_hiword, signed_loword};
+pub use bridge::Win32ShellBridge;
+pub use decode::{
+    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Utf16CharDecoder, signed_hiword, signed_loword,
+};
 
 #[cfg(windows)]
 pub use surface::{POLL_INTERVAL, Win32Surface};
@@ -28,8 +33,10 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 
 #[cfg(not(windows))]
 mod stub {
-    use forma_kernel::{FormaError, NativeBackdrop};
-    use forma_runtime::{WindowId, capability_denied};
+    use forma_kernel::{CommandTree, FormaError, NativeBackdrop};
+    use forma_runtime::{ImeCursorRect, WindowId, capability_denied};
+
+    use super::decode::EnvironmentEvent;
 
     const EXT: &str = "shell.win32";
     const REASON: &str = "Win32 后端仅支持 Windows 目标";
@@ -66,6 +73,63 @@ mod stub {
             /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
             pub fn set_dark_titlebar(&self, _window: WindowId, _dark: bool) -> Result<(), FormaError> {
                 Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳深色模式查询(非 Windows 目标恒返回 `false`)。
+            #[must_use]
+            pub fn is_dark_mode(&self) -> bool {
+                false
+            }
+
+            /// 空壳高对比度偏好查询(非 Windows 目标恒返回 `false`)。
+            #[must_use]
+            pub fn prefers_high_contrast(&self) -> bool {
+                false
+            }
+
+            /// 空壳减少动效偏好查询(非 Windows 目标恒返回 `false`)。
+            #[must_use]
+            pub fn prefers_reduced_motion(&self) -> bool {
+                false
+            }
+
+            /// 空壳环境变化事件队列排空。
+            #[must_use]
+            pub fn take_environment_events(&mut self) -> Vec<EnvironmentEvent> {
+                Vec::new()
+            }
+
+            /// 空壳原生菜单栏应用。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn apply_menu(
+                &mut self,
+                _window: WindowId,
+                _tree: &CommandTree,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳原生菜单命令队列排空。
+            #[must_use]
+            pub fn take_menu_commands(&mut self) -> Vec<String> {
+                Vec::new()
+            }
+
+            /// 空壳 IME 候选窗光标矩形更新。
+            pub fn update_ime_caret_rect(&mut self, _rect: ImeCursorRect) {}
+
+            /// 空壳窗口句柄查询。
+            #[must_use]
+            pub fn handle(&self, _id: WindowId) -> Option<isize> {
+                None
+            }
+
+            /// 空壳首个打开窗口查询。
+            #[must_use]
+            pub fn first_open_window(&self) -> Option<WindowId> {
+                None
             }
         }
     }
@@ -111,6 +175,23 @@ mod tests {
             s.set_dark_titlebar(WindowId(1), true),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert!(!s.is_dark_mode());
+        assert!(!s.prefers_high_contrast());
+        assert!(!s.prefers_reduced_motion());
+        assert!(s.take_environment_events().is_empty());
+        assert!(matches!(
+            s.apply_menu(
+                WindowId(1),
+                &forma_kernel::CommandTree {
+                    root_label: "App".to_owned(),
+                    items: Vec::new(),
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.take_menu_commands().is_empty());
+        assert_eq!(s.handle(WindowId(1)), None);
+        assert_eq!(s.first_open_window(), None);
         let buf = PixelBuffer {
             width: 1,
             height: 1,

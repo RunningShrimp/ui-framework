@@ -167,6 +167,8 @@ impl Platform {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use alloc::format;
+
     use super::*;
 
     #[test]

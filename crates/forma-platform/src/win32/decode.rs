@@ -1,10 +1,142 @@
 //! Win32 坐标解包、修饰键/按键/触控/UIA 映射与 UTF-16 代理对解码(纯逻辑,全平台可测)。
 
-use forma_kernel::{KeyModifiers, NativeBackdrop, NodeId, PointerButton, TouchBatch, TouchPoint};
+use std::collections::VecDeque;
+
+use forma_kernel::{
+    ColorScheme, ContrastMode, EnvironmentSignal, KeyModifiers, NativeBackdrop, NodeId,
+    PointerButton, TouchBatch, TouchPoint,
+};
 use forma_runtime::AxAction;
 
 /// Win32 标准 100% 缩放 DPI 基准。
 pub const DEFAULT_DPI: u32 = 96;
+
+/// Win32 环境偏好变化事件队列容量上限(FIFO,队满丢弃最旧)。
+pub const MAX_ENV_EVENT_QUEUE: usize = 256;
+
+/// Win32 `SPI_SETHIGHCONTRAST` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETHIGHCONTRAST_CODE: u32 = 67;
+/// Win32 `SPI_SETANIMATION` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETANIMATION_CODE: u32 = 73;
+/// Win32 `SPI_SETCLIENTAREAANIMATION` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETCLIENTAREAANIMATION_CODE: u32 = 4163;
+
+/// Win32 `WM_SETTINGCHANGE` 翻译后的环境偏好变化事件(对齐 `web::WebEnvironmentEvent`)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvironmentEvent {
+    /// 系统配色方案变化(`AppsUseLightTheme` / `ImmersiveColorSet`)。
+    ColorSchemeChanged(ColorScheme),
+    /// 可直接注入引擎的环境偏好信号(高对比度、减少动效等)。
+    Signal(EnvironmentSignal),
+}
+
+/// `WM_SETTINGCHANGE` 影响的系统偏好轴分类结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingChangeFlags {
+    /// 配色方案/深浅主题变化(`ImmersiveColorSet`)。
+    pub theme: bool,
+    /// 高对比度模式变化(`SPI_SETHIGHCONTRAST` / `"HighContrast"`)。
+    pub high_contrast: bool,
+    /// 客户区动画/减少动效偏好变化(`SPI_SETCLIENTAREAANIMATION` / `SPI_SETANIMATION`)。
+    pub reduced_motion: bool,
+}
+
+impl SettingChangeFlags {
+    /// 是否命中任意已订阅轴。
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.theme || self.high_contrast || self.reduced_motion
+    }
+}
+
+/// 将 `AppsUseLightTheme` DWORD 解析为是否为深色模式(`0` 为深色,非零为浅色)。
+#[must_use]
+pub const fn decode_apps_use_light_theme(dword: u32) -> bool {
+    dword == 0
+}
+
+/// 分类 `WM_SETTINGCHANGE(wparam, setting_name)` 影响的偏好轴(纯逻辑,全平台可测)。
+#[must_use]
+pub fn classify_setting_change(wparam: u32, setting_name: Option<&str>) -> SettingChangeFlags {
+    let theme = setting_name.is_some_and(|s| s.eq_ignore_ascii_case("ImmersiveColorSet"));
+    let high_contrast = wparam == SPI_SETHIGHCONTRAST_CODE
+        || setting_name.is_some_and(|s| s.eq_ignore_ascii_case("HighContrast"));
+    let reduced_motion = matches!(
+        wparam,
+        SPI_SETCLIENTAREAANIMATION_CODE | SPI_SETANIMATION_CODE
+    );
+    SettingChangeFlags {
+        theme,
+        high_contrast,
+        reduced_motion,
+    }
+}
+
+/// 按 `WM_SETTINGCHANGE` 分类结果与最新 OS 偏好值生成对应环境事件列表。
+#[must_use]
+pub fn setting_change_events(
+    flags: SettingChangeFlags,
+    dark_mode: bool,
+    high_contrast: bool,
+    reduced_motion: bool,
+) -> Vec<EnvironmentEvent> {
+    let mut out = Vec::new();
+    if flags.theme {
+        out.push(EnvironmentEvent::ColorSchemeChanged(if dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }));
+    }
+    if flags.high_contrast {
+        out.push(EnvironmentEvent::Signal(
+            EnvironmentSignal::ContrastModeChanged(if high_contrast {
+                ContrastMode::ForcedColors
+            } else {
+                ContrastMode::Standard
+            }),
+        ));
+    }
+    if flags.reduced_motion {
+        out.push(EnvironmentEvent::Signal(
+            EnvironmentSignal::ReducedMotionChanged(reduced_motion),
+        ));
+    }
+    out
+}
+
+/// 向有界 FIFO 队列尾部追加元素;队满时丢弃最旧元素。
+pub fn push_bounded_fifo<T>(queue: &mut VecDeque<T>, item: T, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    while queue.len() >= cap {
+        let _ = queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+/// 解码 `WM_COMMAND` 菜单项 ID(`HIWORD(wparam) == 0 && lparam == 0 && LOWORD(wparam) != 0`)。
+#[must_use]
+pub const fn decode_wm_command_menu_id(wparam: usize, lparam: isize) -> Option<u16> {
+    let notify_code = (wparam >> 16) as u16;
+    let id = (wparam & 0xFFFF) as u16;
+    if notify_code == 0 && lparam == 0 && id != 0 {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 格式化 Win32 菜单项标签:转义标签中的字面 `&` 以免误触发助记符,并按 `\t` 追加快捷键提示。
+#[must_use]
+pub fn format_menu_label(label: &str, shortcut: Option<&str>) -> String {
+    let escaped = label.replace('&', "&&");
+    match shortcut.filter(|s| !s.is_empty()) {
+        Some(s) => format!("{escaped}\t{s}"),
+        None => escaped,
+    }
+}
 
 /// 将 Win32 DPI 换算为逻辑缩放因子(`0` 回退为 `1.0`,避免除零)。
 #[must_use]
@@ -295,5 +427,85 @@ mod tests {
         assert_eq!(dwm_backdrop_value(NativeBackdrop::None), 1);
         assert_eq!(dwm_backdrop_value(NativeBackdrop::Mica), 2);
         assert_eq!(dwm_backdrop_value(NativeBackdrop::Acrylic), 3);
+    }
+
+    #[test]
+    fn setting_change_classification_and_event_generation_cover_all_axes() {
+        assert!(decode_apps_use_light_theme(0));
+        assert!(!decode_apps_use_light_theme(1));
+
+        let theme = classify_setting_change(0, Some("immersivecolorset"));
+        assert_eq!(
+            theme,
+            SettingChangeFlags {
+                theme: true,
+                high_contrast: false,
+                reduced_motion: false,
+            }
+        );
+        assert_eq!(
+            setting_change_events(theme, true, false, false),
+            vec![EnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark)]
+        );
+
+        let hc = classify_setting_change(SPI_SETHIGHCONTRAST_CODE, None);
+        assert!(hc.high_contrast && !hc.theme && !hc.reduced_motion);
+        assert_eq!(
+            setting_change_events(hc, false, true, false),
+            vec![EnvironmentEvent::Signal(
+                EnvironmentSignal::ContrastModeChanged(ContrastMode::ForcedColors)
+            )]
+        );
+
+        let hc_name = classify_setting_change(0, Some("HighContrast"));
+        assert!(hc_name.high_contrast);
+
+        let rm = classify_setting_change(SPI_SETCLIENTAREAANIMATION_CODE, None);
+        assert!(rm.reduced_motion && !rm.theme && !rm.high_contrast);
+        assert_eq!(
+            setting_change_events(rm, false, false, true),
+            vec![EnvironmentEvent::Signal(
+                EnvironmentSignal::ReducedMotionChanged(true)
+            )]
+        );
+
+        let rm_legacy = classify_setting_change(SPI_SETANIMATION_CODE, None);
+        assert!(rm_legacy.reduced_motion);
+
+        let unrelated = classify_setting_change(0, Some("Environment"));
+        assert!(!unrelated.any());
+        assert!(setting_change_events(unrelated, true, true, true).is_empty());
+        assert!(!classify_setting_change(0, None).any());
+    }
+
+    #[test]
+    fn bounded_env_queue_drops_oldest_in_fifo_order() {
+        let mut queue = VecDeque::new();
+        for idx in 0..(MAX_ENV_EVENT_QUEUE + 5) {
+            push_bounded_fifo(&mut queue, idx, MAX_ENV_EVENT_QUEUE);
+        }
+        assert_eq!(queue.len(), MAX_ENV_EVENT_QUEUE);
+        assert_eq!(queue.front().copied(), Some(5));
+        assert_eq!(queue.back().copied(), Some(MAX_ENV_EVENT_QUEUE + 4));
+
+        let mut zero_cap = VecDeque::new();
+        push_bounded_fifo(&mut zero_cap, 1, 0);
+        assert!(zero_cap.is_empty());
+    }
+
+    #[test]
+    fn wm_command_menu_id_and_label_formatting_behave_safely() {
+        assert_eq!(decode_wm_command_menu_id(0x0000_002A, 0), Some(42));
+        // Accelerator (HIWORD == 1), control lparam != 0, and id == 0 must be ignored.
+        assert_eq!(decode_wm_command_menu_id(0x0001_002A, 0), None);
+        assert_eq!(decode_wm_command_menu_id(0x0000_002A, 0x1234), None);
+        assert_eq!(decode_wm_command_menu_id(0x0000_0000, 0), None);
+
+        assert_eq!(format_menu_label("Save", None), "Save");
+        assert_eq!(format_menu_label("Save & Exit", Some("")), "Save && Exit");
+        assert_eq!(
+            format_menu_label("Save & Exit", Some("Ctrl+S")),
+            "Save && Exit\tCtrl+S"
+        );
     }
 }

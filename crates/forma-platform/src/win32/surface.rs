@@ -3,11 +3,13 @@
 //!
 //! 坐标约定:Win32 客户区原点在左上、y 轴向下,与 UI 一致,无需翻转。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton};
+use forma_kernel::{
+    CommandTree, FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton,
+};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
@@ -16,7 +18,10 @@ use forma_runtime::{
 
 use crate::common::blit::convert_rgba_to_bgra_opaque;
 use crate::common::surface_core::SurfaceCore;
-use crate::win32::decode::{physical_to_logical, scale_from_dpi, take_ime_end_should_cancel};
+use crate::win32::decode::{
+    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, physical_to_logical, push_bounded_fifo, scale_from_dpi,
+    take_ime_end_should_cancel,
+};
 use crate::win32::ffi;
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
@@ -29,9 +34,15 @@ struct WindowImeState {
 }
 
 /// Win32 表面:窗口表 + 事件队列 + 待上屏帧缓冲(`!Send + !Sync`,绑定创建线程消息队列与 `HWND`)。
-#[derive(Debug, Default)]
+///
+/// 字段声明顺序具有安全性含义:Rust 按自上而下顺序 `Drop`,故 `gpu_backends` 必须排在
+/// 最前,确保先释放 `wgpu::Surface` 再调用 `DestroyWindow(hwnd)`。
+#[derive(Default)]
 pub struct Win32Surface {
+    #[cfg(feature = "gpu")]
+    gpu_backends: BTreeMap<u64, forma_render::GpuWindowBackend>,
     core: SurfaceCore<isize>,
+    open_windows: BTreeMap<u64, isize>,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
     ime_states: BTreeMap<u64, WindowImeState>,
@@ -41,30 +52,89 @@ pub struct Win32Surface {
     pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_ime_events: Vec<ImeEvent>,
     pending_ax_actions: Vec<(u64, AxAction)>,
+    pending_menu_commands: Vec<String>,
+    env_events: VecDeque<EnvironmentEvent>,
+    registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     clipboard_authorized: bool,
     file_dialog_authorized: bool,
     _not_send_sync: PhantomData<*const ()>,
+}
+
+impl std::fmt::Debug for Win32Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32Surface")
+            .field("open_windows", &self.open_windows.len())
+            .field("env_events", &self.env_events.len())
+            .field("pending_menu_commands", &self.pending_menu_commands.len())
+            .field("clipboard_authorized", &self.clipboard_authorized)
+            .field("file_dialog_authorized", &self.file_dialog_authorized)
+            .finish()
+    }
+}
+
+impl Drop for Win32Surface {
+    fn drop(&mut self) {
+        // Release GPU surfaces before destroying any owning HWNDs.
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_backends.clear();
+        }
+        for (id, hwnd) in core::mem::take(&mut self.open_windows) {
+            ffi::destroy(id, hwnd);
+        }
+    }
 }
 
 impl Win32Surface {
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
-        Ok(Self {
-            core: SurfaceCore::new(),
-            bgra: Vec::new(),
-            ime: crate::ImeBridgeState::new(),
-            ime_states: BTreeMap::new(),
-            last_modifiers: KeyModifiers::default(),
-            last_pointer_button: None,
-            pending_pointer_buttons: Vec::new(),
-            pending_key_modifiers: Vec::new(),
-            pending_ime_events: Vec::new(),
-            pending_ax_actions: Vec::new(),
-            clipboard_authorized: true,
-            file_dialog_authorized: false,
-            _not_send_sync: PhantomData,
-        })
+        Ok(Self::default())
+    }
+
+    /// 查询当前 Windows 系统应用主题是否为深色模式(`AppsUseLightTheme == 0`,失败回退 `false`)。
+    #[must_use]
+    pub fn is_dark_mode(&self) -> bool {
+        ffi::is_dark_mode()
+    }
+
+    /// 查询当前 Windows 系统是否开启高对比度模式(`SPI_GETHIGHCONTRAST`,失败回退 `false`)。
+    #[must_use]
+    pub fn prefers_high_contrast(&self) -> bool {
+        ffi::prefers_high_contrast()
+    }
+
+    /// 查询当前 Windows 系统是否偏好减少动效(`!SPI_GETCLIENTAREAANIMATION`,失败回退 `false`)。
+    #[must_use]
+    pub fn prefers_reduced_motion(&self) -> bool {
+        ffi::prefers_reduced_motion()
+    }
+
+    /// 排空 `WM_SETTINGCHANGE` 产生的有界环境偏好变化事件(FIFO,容量 256)。
+    #[must_use]
+    pub fn take_environment_events(&mut self) -> Vec<EnvironmentEvent> {
+        self.env_events.drain(..).collect()
+    }
+
+    /// 应用原生 Win32 菜单栏到指定窗口。
+    ///
+    /// # Errors
+    /// 窗口未知/已关闭/无存活 `HWND` 或 Win32 菜单构建/挂接失败时返回 [`FormaError`]。
+    pub fn apply_menu(&mut self, window: WindowId, tree: &CommandTree) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::set_menu(hwnd, tree)
+    }
+
+    /// 排空已触发的原生菜单命令 ID(`WM_COMMAND`)。
+    #[must_use]
+    pub fn take_menu_commands(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.pending_menu_commands)
+    }
+
+    /// 返回当前首个打开窗口 ID(供桥接默认路由使用)。
+    #[must_use]
+    pub fn first_open_window(&self) -> Option<WindowId> {
+        self.open_windows.keys().next().copied().map(WindowId)
     }
 
     /// 设置是否允许打开原生文件对话框(默认 `false`)。
@@ -181,6 +251,9 @@ impl Win32Surface {
         for raw in ffi::pump() {
             self.translate(raw);
         }
+        for ev in ffi::drain_env_events() {
+            push_bounded_fifo(&mut self.env_events, ev, MAX_ENV_EVENT_QUEUE);
+        }
     }
 
     /// 取走自上次调用以来的平台事件(供宿主转换成 `EngineInput`)。
@@ -222,6 +295,12 @@ impl Win32Surface {
                 window.width = logical_w;
                 window.height = logical_h;
                 window.scale_factor = scale;
+                #[cfg(feature = "gpu")]
+                if let Some(backend) = self.gpu_backends.get_mut(&id.0) {
+                    let bw = width.min(u32::from(u16::MAX)) as u16;
+                    let bh = height.min(u32::from(u16::MAX)) as u16;
+                    backend.resize(bw, bh);
+                }
                 shell_event = Some(ShellEvent::Resized {
                     id,
                     width: logical_w,
@@ -351,6 +430,9 @@ impl Win32Surface {
                     shell_event = Some(ShellEvent::CompositionCancelled { id });
                 }
             }
+            ffi::RawKind::MenuCommand { command_id } => {
+                self.pending_menu_commands.push(command_id);
+            }
             ffi::RawKind::SemanticAction { node_id, action } => {
                 self.pending_ax_actions.push((node_id, action));
             }
@@ -390,6 +472,7 @@ impl Surface for Win32Surface {
                 .map_err(|reason| FormaError::InvalidOperation { reason })
         })?;
         if let Some(window) = self.core.get(id) {
+            self.open_windows.insert(id.0, window.handle);
             ffi::show(window.handle);
         }
         Ok(id)
@@ -403,6 +486,12 @@ impl Surface for Win32Surface {
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         if let Some(window) = self.core.close_window_checked(id, "Win32")? {
             let hwnd = window.handle;
+            // Drop GPU surface before DestroyWindow tears down the HWND.
+            #[cfg(feature = "gpu")]
+            {
+                self.gpu_backends.remove(&id.0);
+            }
+            self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
             ffi::destroy(id.0, hwnd);
         }
@@ -435,16 +524,54 @@ impl Surface for Win32Surface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS
+        let base = PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::IME
             | PlatformCapabilities::CLIPBOARD
+            | PlatformCapabilities::NATIVE_MENU;
+        if cfg!(feature = "gpu") {
+            base | PlatformCapabilities::GPU_SURFACE
+        } else {
+            base
+        }
     }
 }
 
 impl PresentTarget for Win32Surface {
     fn size(&self, window: WindowId) -> Option<Size<f32>> {
         self.core.size(window)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn supports_scene_direct(&self) -> bool {
+        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
+            compositor_materials: true,
+            gpu_available: true,
+            ..Default::default()
+        });
+        matches!(
+            decision.level,
+            forma_render::ladder::RenderLevel::FullGpu
+                | forma_render::ladder::RenderLevel::VelloGpuFallback
+        ) && !self.open_windows.is_empty()
+    }
+
+    fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        if font_id == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("font_id must be non-zero"),
+            });
+        }
+        #[cfg(feature = "gpu")]
+        for backend in self.gpu_backends.values_mut() {
+            backend.register_font_bytes(font_id, std::sync::Arc::clone(&bytes))?;
+        }
+        self.registered_fonts.insert(font_id, bytes);
+        Ok(())
     }
 
     fn present_frame(
@@ -454,11 +581,90 @@ impl PresentTarget for Win32Surface {
     ) -> Result<PresentOutcome, FormaError> {
         let pixels = match frame {
             PresentFrame::CpuPixels { pixels, .. } => pixels,
-            PresentFrame::SceneDirect { .. } => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: "platform.win32".to_owned(),
-                    reason: "Win32Surface does not support SceneDirect".to_owned(),
-                });
+            PresentFrame::SceneDirect {
+                scene,
+                damage,
+                viewport,
+                scale_factor,
+            } => {
+                #[cfg(feature = "gpu")]
+                {
+                    let (hwnd, width, height) = {
+                        let target = self
+                            .core
+                            .get(window)
+                            .filter(|w| w.open && ffi::is_window_live(window.0, w.handle))
+                            .ok_or_else(|| FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: String::from("window has no live Win32 HWND"),
+                            })?;
+                        let eff_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+                            scale_factor
+                        } else if target.scale_factor.is_finite() && target.scale_factor > 0.0 {
+                            target.scale_factor
+                        } else {
+                            1.0
+                        };
+                        let vw = if viewport.width.is_finite() && viewport.width > 0.0 {
+                            viewport.width
+                        } else {
+                            target.width as f32
+                        };
+                        let vh = if viewport.height.is_finite() && viewport.height > 0.0 {
+                            viewport.height
+                        } else {
+                            target.height as f32
+                        };
+                        let pw = (vw * eff_scale).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+                        let ph = (vh * eff_scale).round().clamp(0.0, f32::from(u16::MAX)) as u16;
+                        if pw == 0 || ph == 0 {
+                            return Err(FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: String::from("SceneDirect surface size must be non-zero"),
+                            });
+                        }
+                        (target.handle, pw, ph)
+                    };
+                    if !self.gpu_backends.contains_key(&window.0) {
+                        let mut backend = ffi::attach_gpu_window(hwnd, width, height)?;
+                        for (&font_id, bytes) in &self.registered_fonts {
+                            backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                        }
+                        self.gpu_backends.insert(window.0, backend);
+                    }
+                    let result = if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
+                        if damage.is_empty() {
+                            backend.present_frame(&scene).map(|_| ())
+                        } else {
+                            backend.present_frame_damaged(&scene, &damage).map(|_| ())
+                        }
+                    } else {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("GPU backend unavailable"),
+                        });
+                    };
+                    if result.is_err() {
+                        self.gpu_backends.remove(&window.0);
+                    }
+                    result?;
+                    return Ok(if damage.is_empty() {
+                        PresentOutcome::PresentedFull
+                    } else {
+                        PresentOutcome::PresentedPartial {
+                            rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                        }
+                    });
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    let _ = (scene, damage, viewport, scale_factor);
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "platform.win32".to_owned(),
+                        reason: "Win32Surface does not support SceneDirect without gpu feature"
+                            .to_owned(),
+                    });
+                }
             }
         };
         let Some(target) = self.core.get(window).filter(|w| w.open) else {
@@ -502,8 +708,12 @@ mod tests {
         assert!(caps.contains(PlatformCapabilities::MULTI_WINDOW));
         assert!(caps.contains(PlatformCapabilities::IME));
         assert!(caps.contains(PlatformCapabilities::CLIPBOARD));
+        assert!(caps.contains(PlatformCapabilities::NATIVE_MENU));
         assert!(!caps.contains(PlatformCapabilities::SAFE_AREA));
-        assert!(!caps.contains(PlatformCapabilities::GPU_SURFACE));
+        assert_eq!(
+            caps.contains(PlatformCapabilities::GPU_SURFACE),
+            cfg!(feature = "gpu")
+        );
     }
 
     #[test]
@@ -992,6 +1202,49 @@ mod tests {
         ));
         assert!(matches!(
             surface.set_dark_titlebar(id, false),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn win32_surface_menu_command_and_env_events_drain_in_order() {
+        let mut surface = Win32Surface::default();
+        let spec = WindowSpec::new("menu-env", 320, 240);
+        let id = surface.core.insert_window(0x3001, &spec, true);
+        let _ = surface.core.drain_events();
+
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::MenuCommand {
+                command_id: "file.open".to_owned(),
+            },
+        });
+        assert_eq!(surface.take_menu_commands(), vec!["file.open".to_owned()]);
+        assert!(surface.take_menu_commands().is_empty());
+
+        for idx in 0..(MAX_ENV_EVENT_QUEUE + 3) {
+            push_bounded_fifo(
+                &mut surface.env_events,
+                EnvironmentEvent::Signal(forma_kernel::EnvironmentSignal::ReducedMotionChanged(
+                    idx % 2 == 0,
+                )),
+                MAX_ENV_EVENT_QUEUE,
+            );
+        }
+        let drained = surface.take_environment_events();
+        assert_eq!(drained.len(), MAX_ENV_EVENT_QUEUE);
+        assert!(surface.take_environment_events().is_empty());
+    }
+
+    #[test]
+    fn win32_surface_apply_menu_rejects_unknown_window() {
+        let mut surface = Win32Surface::default();
+        let tree = CommandTree {
+            root_label: "App".to_owned(),
+            items: vec![forma_kernel::CommandItem::leaf("q", "Quit", true)],
+        };
+        assert!(matches!(
+            surface.apply_menu(WindowId(77), &tree),
             Err(FormaError::InvalidOperation { .. })
         ));
     }

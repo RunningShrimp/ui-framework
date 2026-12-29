@@ -518,8 +518,9 @@ pub(crate) fn physical_dims(width: f32, height: f32, scale: f32) -> (f32, f32) {
 
 /// 把帧像素尺寸换算为 AppKit `NSImage` 的逻辑点尺寸。
 ///
-/// 帧匹配窗口 Retina 物理像素尺寸（或 `scale > 1.0` 且超出逻辑窗口尺寸）时除以 `scale`
-/// 以保持 2× 清晰度；否则按逻辑 1× 原样铺满窗口，避免缩小为 ¼ 面积。
+/// 在 `scale > 1.0` 且窗口尺寸有效时，按帧尺寸与逻辑窗口尺寸 / Retina 物理尺寸的
+/// 曼哈顿距离判定帧 density：仅当帧严格更接近物理像素尺寸时除以 `scale` 以保持 2×
+/// 清晰度；否则按逻辑 1× 原样提交，避免窗口实时缩小时 1× 帧被误除导致 ¼ 面积闪烁。
 /// 非有限或非正缩放系数回退为 `1.0`。
 pub(crate) fn image_size_points(
     px_w: u32,
@@ -534,10 +535,11 @@ pub(crate) fn image_size_points(
         1.0
     };
     let (phys_w, phys_h) = physical_dims(win_w as f32, win_h as f32, s);
-    let is_hidpi_frame = s > 1.0
-        && win_w > 0
-        && win_h > 0
-        && ((px_w == phys_w as u32 && px_h == phys_h as u32) || px_w > win_w || px_h > win_h);
+    let logical_dist =
+        (f64::from(px_w) - f64::from(win_w)).abs() + (f64::from(px_h) - f64::from(win_h)).abs();
+    let physical_dist =
+        (f64::from(px_w) - f64::from(phys_w)).abs() + (f64::from(px_h) - f64::from(phys_h)).abs();
+    let is_hidpi_frame = s > 1.0 && win_w > 0 && win_h > 0 && physical_dist < logical_dist;
     if is_hidpi_frame {
         (
             f64::from(px_w) / f64::from(s),
@@ -799,6 +801,78 @@ pub(crate) fn window_is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
 }
 
+/// 配置单个 `FormaAxElement` 的 VoiceOver 层级与属性（集中 `unsafe` 于 `ffi.rs`）。
+///
+/// `accessibilityParent` 在 AppKit 中声明为 `@property (nullable, weak)`
+/// （`NSAccessibilityProtocols.h` / `objc2-app-kit` `setAccessibilityParent:`），
+/// 不会与容器持有的 `accessibilityChildren` 构成强引用环。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn configure_ax_element(
+    el: &FormaAxElement,
+    parent: &NSView,
+    role: &str,
+    label: &str,
+    frame: NSRect,
+    enabled: bool,
+    focused: bool,
+    selected: bool,
+    value: Option<&str>,
+    identifier: &str,
+) {
+    use objc2_app_kit::NSAccessibility;
+
+    el.setAccessibilityRole(Some(&NSString::from_str(role)));
+    el.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    el.setAccessibilityFrame(frame);
+    // SAFETY: `NSAccessibilityElement.accessibilityParent` is declared weak in AppKit;
+    // pointing to the owning container `NSView` establishes hierarchy without a retain cycle.
+    unsafe {
+        let parent_obj: &AnyObject = parent.as_ref();
+        el.setAccessibilityParent(Some(parent_obj));
+    }
+    el.setAccessibilityEnabled(enabled);
+    el.setAccessibilityFocused(focused);
+    el.setAccessibilitySelected(selected);
+    if let Some(val) = value
+        && !val.is_empty()
+    {
+        let ns_val = NSString::from_str(val);
+        // SAFETY: `ns_val` is a valid immutable `NSString` accepted by `accessibilityValue`
+        // (`@property (nullable, strong) id`).
+        unsafe {
+            let val_obj: &AnyObject = ns_val.as_ref();
+            el.setAccessibilityValue(Some(val_obj));
+        }
+    }
+    el.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+}
+
+/// 发布 VoiceOver 焦点变更通知（`focused` 为 `None` 时投递到容器视图）。
+pub(crate) fn post_ax_focus_changed(container: &NSView, focused: Option<&NSAccessibilityElement>) {
+    use objc2_app_kit::{
+        NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityPostNotification,
+    };
+    let target: &AnyObject = focused.map_or_else(|| container.as_ref(), AsRef::as_ref);
+    // SAFETY: `NSAccessibilityFocusedUIElementChangedNotification` is an immutable AppKit
+    // global constant; `target` is a live `NSView` or `NSAccessibilityElement` on the main thread.
+    unsafe {
+        NSAccessibilityPostNotification(target, NSAccessibilityFocusedUIElementChangedNotification);
+    }
+}
+
+/// 发布 VoiceOver 布局/树变更通知到容器视图。
+pub(crate) fn post_ax_layout_changed(container: &NSView) {
+    use objc2_app_kit::{
+        NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification,
+    };
+    // SAFETY: `NSAccessibilityLayoutChangedNotification` is an immutable AppKit global
+    // constant; `container` is a live `NSView` on the main thread.
+    unsafe {
+        let target: &AnyObject = container.as_ref();
+        NSAccessibilityPostNotification(target, NSAccessibilityLayoutChangedNotification);
+    }
+}
+
 /// 把元素数组安全挂载到窗口容器的无障碍子节点列表(集中 unsafe 于 ffi.rs)。
 pub(crate) fn set_accessibility_children(
     container: &NSView,
@@ -842,8 +916,17 @@ pub(crate) fn read_accessibility_snapshot(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{NSEventModifierFlags, image_size_points, parse_shortcut, resolve_scale_factor};
+    use super::{
+        FormaAxElement, NSEventModifierFlags, configure_ax_element, image_size_points,
+        parse_shortcut, post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
+        set_accessibility_children, take_ax_actions,
+    };
+    use objc2::MainThreadMarker;
+    use objc2::rc::{Retained, Weak, autoreleasepool};
+    use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     #[test]
     fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
@@ -899,8 +982,18 @@ mod tests {
         assert_eq!(image_size_points(1600, 1200, 800, 600, 2.0), (800.0, 600.0));
         // Fractional HiDPI physical frame matching rounded physical_dims divides by scale.
         assert_eq!(image_size_points(1200, 900, 800, 600, 1.5), (800.0, 600.0));
-        // Frame larger than logical window at scale > 1.0 divides by scale (e.g. live resize).
+        // Frame larger than logical window at scale > 1.0 divides by scale (e.g. live shrink of 2x frame).
         assert_eq!(image_size_points(1600, 1200, 790, 600, 2.0), (800.0, 600.0));
+        // Logical 1x frame during a live Retina window shrink stays at logical 1x (no 1/4 shrink flicker).
+        assert_eq!(image_size_points(800, 600, 790, 590, 2.0), (800.0, 600.0));
+        assert_eq!(image_size_points(800, 600, 799, 599, 2.0), (800.0, 600.0));
+        assert_eq!(image_size_points(800, 600, 780, 590, 1.5), (800.0, 600.0));
+        // Physical 1.5x frame during a live window shrink stays HiDPI.
+        assert_eq!(image_size_points(1200, 900, 780, 590, 1.5), (800.0, 600.0));
+        // Physical 2x frame during a live window grow stays HiDPI.
+        assert_eq!(image_size_points(1600, 1200, 820, 610, 2.0), (800.0, 600.0));
+        // Degenerate fractional rounding where physical_dims equals logical dims stays 1x.
+        assert_eq!(image_size_points(1, 1, 1, 1, 1.4), (1.0, 1.0));
         // 1x display and degenerate window dimensions preserve pixel dimensions.
         assert_eq!(image_size_points(800, 600, 800, 600, 1.0), (800.0, 600.0));
         assert_eq!(image_size_points(1, 1, 0, 0, 2.0), (1.0, 1.0));
@@ -927,5 +1020,107 @@ mod tests {
         assert_eq!(resolve_scale_factor(0.0, 2.0), 2.0);
         assert_eq!(resolve_scale_factor(f32::NAN, 1.5), 1.5);
         assert_eq!(resolve_scale_factor(-1.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn configure_ax_element_sets_voiceover_properties_and_breaks_parent_cycle() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let _ = take_ax_actions();
+        let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
+            autoreleasepool(|_| {
+                let container = NSView::new(mtm);
+                let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
+                let el = FormaAxElement::new(mtm, 42);
+                configure_ax_element(
+                    &el,
+                    &container,
+                    "AXButton",
+                    "Save",
+                    frame,
+                    false,
+                    true,
+                    true,
+                    Some("ready"),
+                    "forma-ax-42",
+                );
+
+                let parent = el.accessibilityParent().expect("parent set");
+                assert!(core::ptr::eq(
+                    Retained::as_ptr(&parent).cast::<NSView>(),
+                    Retained::as_ptr(&container)
+                ));
+                drop(parent);
+                assert!(!el.isAccessibilityEnabled());
+                assert!(el.isAccessibilityFocused());
+                assert!(el.isAccessibilitySelected());
+                let value = el
+                    .accessibilityValue()
+                    .expect("value set")
+                    .downcast::<NSString>()
+                    .expect("NSString value");
+                assert_eq!(value.to_string(), "ready");
+                assert_eq!(
+                    el.accessibilityIdentifier().expect("id set").to_string(),
+                    "forma-ax-42"
+                );
+
+                // Empty value leaves accessibilityValue unset.
+                let empty_el = FormaAxElement::new(mtm, 43);
+                configure_ax_element(
+                    &empty_el,
+                    &container,
+                    "AXButton",
+                    "Empty",
+                    frame,
+                    true,
+                    false,
+                    false,
+                    Some(""),
+                    "forma-ax-43",
+                );
+                assert!(empty_el.accessibilityValue().is_none());
+
+                // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
+                // SAFETY: selector matches FormaAxElement's registered method.
+                let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
+                assert!(pressed);
+                assert_eq!(
+                    take_ax_actions(),
+                    vec![(42, forma_runtime::AxAction::Press)]
+                );
+
+                let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
+                let weak_container = Weak::from_retained(&container);
+                let weak_child = Weak::from_retained(&base);
+
+                set_accessibility_children(&container, &[base]);
+                post_ax_layout_changed(&container);
+                let children = container
+                    .accessibilityChildren()
+                    .expect("children attached");
+                assert_eq!(children.len(), 1);
+                drop(children);
+                post_ax_focus_changed(&container, weak_child.load().as_deref());
+                post_ax_focus_changed(&container, None);
+
+                set_accessibility_children(&container, &[]);
+                assert!(
+                    container
+                        .accessibilityChildren()
+                        .is_none_or(|c| c.is_empty())
+                );
+                (weak_container, weak_child)
+            });
+
+        assert!(
+            weak_child.load().is_none(),
+            "AX child must deallocate cleanly after clearing children"
+        );
+        assert!(
+            weak_container.load().is_none(),
+            "Container view must deallocate cleanly without parent retain cycle"
+        );
     }
 }

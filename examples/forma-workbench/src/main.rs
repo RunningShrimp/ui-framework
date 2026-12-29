@@ -3,10 +3,11 @@
 //! Supports:
 //! - `--headless-export <out_dir>`: writes `smoke-two-frames.png`, `workbench-walkthrough.png`,
 //!   `ax-tree.json`, and `interaction-log.json` and prints SHA-256 digests of the two smoke frames.
-//! - Native GUI launch on macOS (`MacSurface`), Windows 11 (`Win32Surface`), and
+//! - Native GUI launch on macOS (`MacSurface` + `MacShellBridge`), Windows 11 (`Win32Surface`),
+//!   Linux Wayland (`WaylandWindowSurface` under `--features linux-wayland`), and
 //!   Linux GNOME GTK4 (`LinuxSurface` under `--features gtk`).
 //! - Environment controls: `FORMA_SMOKE_SECS=<n>`, `FORMA_SNAPSHOT=<path>`,
-//!   `FORMA_WIDTH=<px>`, `FORMA_HEIGHT=<px>`.
+//!   `FORMA_WIDTH=<px>`, `FORMA_HEIGHT=<px>`, `FORMA_GPU=1`.
 //! - Launch overrides: `--platform`, `--case`, `--brand`, `--theme`, `--locale`, `--scale`,
 //!   `--hash`, `--mobile-tab <0..3>`, `--safe-area <top,right,bottom,left>`.
 
@@ -282,67 +283,193 @@ mod host {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
+    ))]
+    struct HostLoopState {
+        smoke_limit: std::time::Duration,
+        snapshot_path: Option<PathBuf>,
+        snapshot_saved: bool,
+        started: std::time::Instant,
+        dirty: bool,
+        search_query: String,
+        #[cfg(feature = "gpu")]
+        gpu_fallback_logged: bool,
+    }
 
-        use forma_platform::macos::{MacSurface, MainThreadMarker, POLL_INTERVAL};
-        use forma_runtime::PresentTarget;
-        use forma_runtime::native::input_event;
-        use forma_runtime::{Surface, WindowSpec};
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
+    ))]
+    impl HostLoopState {
+        fn from_env() -> Self {
+            let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(30);
+            Self {
+                smoke_limit: std::time::Duration::from_secs(smoke_secs),
+                snapshot_path: std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from),
+                snapshot_saved: false,
+                started: std::time::Instant::now(),
+                dirty: true,
+                search_query: String::new(),
+                #[cfg(feature = "gpu")]
+                gpu_fallback_logged: false,
+            }
+        }
+
+        fn process_shell_events(
+            &mut self,
+            app: &mut WorkbenchApp,
+            events: Vec<forma_runtime::ShellEvent>,
+        ) -> Result<bool, FormaError> {
+            use forma_runtime::ShellEvent;
+
+            let mut should_close = false;
+            for ev in events {
+                match ev {
+                    ShellEvent::CloseRequested { .. } => {
+                        should_close = true;
+                    }
+                    ShellEvent::Resized { width, height, .. } => {
+                        app.resize(width, height)?;
+                        self.dirty = true;
+                    }
+                    ShellEvent::ScaleChanged { .. }
+                    | ShellEvent::FocusChanged { .. }
+                    | ShellEvent::RedrawRequested { .. } => {
+                        self.dirty = true;
+                    }
+                    ShellEvent::TextInput { text, .. }
+                    | ShellEvent::CompositionEnded { text, .. } => {
+                        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                        if !filtered.is_empty() {
+                            self.search_query.push_str(&filtered);
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(should_close)
+        }
+
+        fn process_native_inputs(
+            &mut self,
+            app: &mut WorkbenchApp,
+            native: &[forma_runtime::native::NativeEvent],
+        ) -> Result<(), FormaError> {
+            use forma_runtime::native::input_event;
+
+            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
+            if !inputs.is_empty() {
+                app.dispatch_shell_inputs(&inputs)?;
+                self.dirty = true;
+            }
+            Ok(())
+        }
+
+        fn maybe_save_snapshot(&mut self, frame: &PixelBuffer) -> Result<(), FormaError> {
+            if self.snapshot_saved {
+                return Ok(());
+            }
+            let Some(path) = self.snapshot_path.as_deref() else {
+                return Ok(());
+            };
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("failed to create snapshot dir: {e}"),
+                })?;
+            }
+            let png = encode_png(frame)?;
+            write_bytes(path, &png)?;
+            self.snapshot_saved = true;
+            Ok(())
+        }
+
+        fn check_gpu_opt_in(&mut self) {
+            #[cfg(feature = "gpu")]
+            {
+                if self.gpu_fallback_logged {
+                    return;
+                }
+                let requested = std::env::var("FORMA_GPU")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                    .unwrap_or(false);
+                if requested {
+                    // `WorkbenchApp` does not expose a public `RecordedSceneFrame` accessor yet;
+                    // fall back cleanly to `PresentFrame::CpuPixels`.
+                    eprintln!(
+                        "forma-workbench: FORMA_GPU=1 requested, but WorkbenchApp has no public RecordedSceneFrame export yet; falling back to PresentFrame::CpuPixels"
+                    );
+                    self.gpu_fallback_logged = true;
+                }
+            }
+        }
+
+        fn is_smoke_expired(&self) -> bool {
+            self.started.elapsed() >= self.smoke_limit
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use forma_platform::macos::{MacShellBridge, MacSurface, MainThreadMarker, POLL_INTERVAL};
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
         let mtm = MainThreadMarker::new().ok_or_else(|| FormaError::InvalidOperation {
             reason: String::from("macOS GUI must run on the main thread"),
         })?;
         let mut surface = MacSurface::new(mtm);
+        let bridge = MacShellBridge::default();
+        bridge.drain_into(&mut surface);
+        if !explicit_theme && bridge.is_dark_mode() {
+            app.set_theme(ThemeMode::Dark)?;
+        }
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let mut loop_state = HostLoopState::from_env();
 
         loop {
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, forma_runtime::ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let forma_runtime::ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
-                }
-            }
-            if should_close {
+            bridge.drain_into(&mut surface);
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
             let native = surface.take_native();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                let _ = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                );
+                loop_state.dirty = false;
             }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
-                }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
-            }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -351,63 +478,43 @@ mod host {
     }
 
     #[cfg(target_os = "windows")]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
-
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
         use forma_platform::win32::{POLL_INTERVAL, Win32Surface};
-        use forma_runtime::native::input_event;
-        use forma_runtime::{PresentTarget, ShellEvent, Surface, WindowSpec};
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
         let mut surface = Win32Surface::new()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let dark = matches!(app.preview().addons().theme, ThemeMode::Dark);
+        let _ = surface.set_dark_titlebar(win, dark);
+        let _ = surface.set_backdrop(win, forma_kernel::NativeBackdrop::Mica);
+        let mut loop_state = HostLoopState::from_env();
 
         loop {
             surface.pump_os();
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
-                }
-            }
-            if should_close {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
             let native = surface.take_native();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                let _ = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                );
+                loop_state.dirty = false;
             }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
-                }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
-            }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -415,63 +522,98 @@ mod host {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gtk"))]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-wayland"
+    ))]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use std::time::Duration;
 
-        use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
-        use forma_runtime::native::input_event;
-        use forma_runtime::{PresentTarget, ShellEvent, Surface, WindowSpec};
+        use forma_platform::linux::WaylandWindowSurface;
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
-        let mut surface = LinuxSurface::new();
+        let mut surface = WaylandWindowSurface::connect_display()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let mut loop_state = HostLoopState::from_env();
+        let poll_interval = Duration::from_millis(8);
 
         loop {
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
-                }
-            }
-            if should_close {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
             let native = surface.take_native_events();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
-            }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty && surface.is_frame_pacing_ready() {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                if let Err(err) = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                ) {
+                    if !surface.is_compositor_connected() {
+                        break;
+                    }
+                    return Err(err);
                 }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
+                loop_state.dirty = false;
             }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if loop_state.is_smoke_expired() {
+                break;
+            }
+            std::thread::sleep(poll_interval);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "gtk",
+        not(feature = "linux-wayland")
+    ))]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
+
+        let mut surface = LinuxSurface::new();
+        let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
+        let mut loop_state = HostLoopState::from_env();
+
+        loop {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
+                break;
+            }
+            let native = surface.take_native_events();
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                let _ = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                );
+                loop_state.dirty = false;
+            }
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -482,13 +624,22 @@ mod host {
     #[cfg(not(any(
         target_os = "macos",
         target_os = "windows",
-        all(target_os = "linux", not(target_env = "ohos"), feature = "gtk")
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
     )))]
-    fn run_native(_app: WorkbenchApp, _width: u32, _height: u32) -> Result<(), FormaError> {
+    fn run_native(
+        _app: WorkbenchApp,
+        _width: u32,
+        _height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
         Err(FormaError::CapabilityDenied {
             extension: String::from("forma-workbench.native"),
             reason: String::from(
-                "Native GUI requires macOS, Windows, or Linux with --features gtk; use --headless-export",
+                "Native GUI requires macOS, Windows, or Linux with --features linux-wayland or --features gtk; use --headless-export",
             ),
         })
     }
@@ -518,7 +669,7 @@ mod host {
         } else if let Some(out_dir) = args.headless_export.as_deref() {
             export_headless(app, out_dir)
         } else {
-            run_native(app, width, height)
+            run_native(app, width, height, args.theme.is_some())
         }
     }
 }
