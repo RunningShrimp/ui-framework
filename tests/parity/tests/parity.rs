@@ -832,8 +832,11 @@ fn focus_ring_pixels_match_on_both_frontends() {
     let rs = engine.capture_rgba().unwrap();
 
     // 诊断落盘(像素对拍产物,可人工查看)。
-    let dir = std::path::Path::new("target/parity-m5");
-    std::fs::create_dir_all(dir).unwrap();
+    let dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target"))
+        .join("parity-m5");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ts.png"), forma_render::encode_png(&ts).unwrap()).unwrap();
     std::fs::write(dir.join("rs.png"), forma_render::encode_png(&rs).unwrap()).unwrap();
     // 焦点环颜色由引擎统一提供(两端共用同一 P5 场景生成器)。

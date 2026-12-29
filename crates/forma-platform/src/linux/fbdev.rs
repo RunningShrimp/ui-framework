@@ -123,7 +123,7 @@ pub struct FbdevGeometry {
 enum FbdevBacking {
     Memory(Vec<u8>),
     #[cfg(all(target_os = "linux", feature = "fbdev"))]
-    Device(crate::linux::ffi::FbdevDevice),
+    Device(Box<crate::linux::ffi::FbdevDevice>),
 }
 
 impl std::fmt::Debug for FbdevBacking {
@@ -189,7 +189,7 @@ impl FbdevSurface {
         }
         Ok(Self {
             geometry,
-            backing: FbdevBacking::Device(dev),
+            backing: FbdevBacking::Device(Box::new(dev)),
             window_id: WindowId(1),
             open: true,
             events: vec![ShellEvent::Opened { id: WindowId(1) }],
@@ -1186,7 +1186,7 @@ impl EmbeddedDisplayBackend {
                     return Ok(Self::DrmKms(pipeline));
                 }
             }
-            return FbdevSurface::open("/dev/fb0").map(Self::Fbdev);
+            FbdevSurface::open("/dev/fb0").map(Self::Fbdev)
         }
         #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
         {
