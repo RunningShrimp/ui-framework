@@ -38,10 +38,28 @@ Full source OTF size: `1,822,536 B` (`1.74 MiB`). Charset: `examples/forma-embed
 
 ## 4. Bare-Metal Cross-Compilation Matrix
 
+> Local toolchain: Rust `1.99.1` with both `thumbv7em-none-eabihf` and `riscv32imac-unknown-none-elf` targets installed.
+
 | Target | Toolchain Status (Local Host) | Build Command | Status |
 | --- | --- | --- | --- |
-| `thumbv7em-none-eabihf` | Not installed locally (`rustup target list --installed` omits it) | `cargo build --target thumbv7em-none-eabihf --release -p forma-kernel -p forma-layout -p forma-design --no-default-features` | `pending-hardware` / CI job wired in `.github/workflows/ci.yml` |
-| `riscv32imac-unknown-none-elf` | Not installed locally (`rustup target list --installed` omits it) | `cargo build --target riscv32imac-unknown-none-elf --release -p forma-kernel -p forma-layout -p forma-design --no-default-features` | `pending-hardware` / CI job wired in `.github/workflows/ci.yml` |
+| `thumbv7em-none-eabihf` | Installed locally (Rust `1.99.1`) | `cargo build --target thumbv7em-none-eabihf --release -p forma-kernel -p forma-layout -p forma-design --no-default-features` + `cargo build --target thumbv7em-none-eabihf --release --manifest-path packages/forma-render-embedded/Cargo.toml --no-default-features` | **PASS (local cross-build)** |
+| `riscv32imac-unknown-none-elf` | Installed locally (Rust `1.99.1`) | `cargo build --target riscv32imac-unknown-none-elf --release -p forma-kernel -p forma-layout -p forma-design --no-default-features` + `cargo build --target riscv32imac-unknown-none-elf --release --manifest-path packages/forma-render-embedded/Cargo.toml --no-default-features` | **PASS (local cross-build)** |
+
+## VM & QEMU Emulation Verification (Non-Physical Hardware)
+
+> **Evidence boundary**: All measurements in this section come from virtual machines, kernel virtual devices (`vkms` / `uinput`), containers, QEMU bare-metal emulation, or local CLI dry-runs. They do **not** replace physical board proof in Section 5 (`pending-hardware`) or HarmonyOS DevEco signing (`pending-sdk`).
+
+| Surface | Environment | Measured Result | Notes / Known Gaps |
+| --- | --- | --- | --- |
+| Linux DRM/KMS (`vkms`) | Linux `7.2.7` (`podman-machine-default`, Fedora 44 AppleHV VM, `/dev/dri/card0`) | **PASS** (`VKMS_DRM_OK`): `EmbeddedDisplayBackend::open_best_effort()` negotiated real **`mode=Atomic`** (`DRM_IOCTL_MODE_ATOMIC`) at `1024x768`, `open_ms=16.44`, frames `seq=16219..16221` at `14.63 / 16.55 / 16.23 ms` (~60 Hz) | `examples/forma-embedded-rpi` currently hardcodes a `320x240` frame and therefore returned `InvalidOperation { reason: "DRM 帧尺寸 320x240 与模式 1024x768 不一致" }` when run directly against the `1024x768` `vkms` mode (demo-sizing follow-up, not a kernel ioctl bug) |
+| Linux `/dev/uinput` Virtual Touchscreen Hot-Plug | Linux `7.2.7` (`EvdevHotplugManager::new_linux`) | **PASS** (`HOTPLUG_OK events=2`): auto-attached kernel `event1` (`t_ms=1048 attached=1`), decoded calibrated `Down`/`Up` at `(512.12506, 384.09378)` from raw `(2048, 2048)` mapped to `1024x768`, detached on kernel `ENODEV` (`t_ms=2258 attached=0`), re-attached second virtual touchscreen preserving `TouchAxisCalibration` (`t_ms=3610 attached=1`) | Virtual `/dev/uinput` device; physical USB/I2C touch panels remain `pending-hardware` |
+| Headless Wayland (`weston`) | `localhost/forma-wayland-vm:trixie`, `weston 14.0.2-1` | **PASS** (`3/3` Wayland tests in `0.00s`): live socket `/tmp/xdg-rt/wayland-0`, `ldd` confirms **0** `libgtk-4`/`libglib-2`/`libpango-1` links, test runner `max_rss_kb=10,968 (10.71 MiB)` (`weston` `15.4 MiB`) | Full native Wayland socket transport remains `pending-hardware` |
+| Linux VM Flagship Apps | `rust:1.99-trixie` (`aarch64`) | **PASS**: `forma-hmi-twin` `device` (`15 passed; 0 failed`), `console` (`12 passed; 0 failed`); `forma-inspect` `--all-features --locked` (`26 lib + 1 bin + 10 e2e = 37 passed; 0 failed`), release binary `3,806,776 B` (`~3.63 MiB < 8 MiB`), `max_rss_kb=10,368 (10.12 MiB)` | Headless Linux VM verification; native desktop windowing remains `pending-hardware` |
+| QEMU Bare-Metal ARM Cortex-M4 | `mps2-an386` (`thumbv7em-none-eabihf`), `128x64` `Mono1Bpp`, `strip_height=8`, `HMI_CJK_16`, `64 KiB` bump heap, `opt-level="z"`, LTO | **PASS** (exit `0`): `ELF=144,320 B`, `strip=128B font_flash=7980B strips=8 flushed=1024B heap_used=59136B crc32=0x6af62b04` | Identical CRC32 (`0x6af62b04`) to RISC-V 32; physical RP2350 timing remains `pending-hardware` |
+| QEMU Bare-Metal RISC-V 32 | `virt` (`riscv32imac-unknown-none-elf`), `128x64` `Mono1Bpp`, `strip_height=8`, `HMI_CJK_16`, `64 KiB` bump heap, `opt-level="z"`, LTO | **PASS** (exit `0`): `ELF=99,692 B`, `strip=128B font_flash=7980B strips=8 flushed=1024B heap_used=59136B crc32=0x6af62b04` | Byte-for-byte identical CRC32 (`0x6af62b04`) across both architectures; physical ESP32-S3 timing remains `pending-hardware` |
+| Web `wasm-opt -Oz` (`web-slim` probe) | `binaryen 134`; `forma-platform --no-default-features --features web-slim`, `forma-runtime --no-default-features`, `forma-render`, `forma-design`, `forma-layout`, `forma-kernel` | **PASS** (`< 1.5 MiB` gzip): `raw=3,089,986 B` (`gzip-9=937,944 B`), `opt=2,233,077 B` / **`opt_gzip9=824,262 B` (`~0.79 MiB`)** | Core `web-slim` runtime probe only |
+| Web `wasm-opt -Oz` (full demo) | `binaryen 134`; `examples/forma-shell-web-demo` (includes `forma-workbench` + embedded fonts + demos) | Measured: `raw=11,845,852 B` (`gzip-9=6,030,498 B`), `opt=10,409,719 B` (`gzip-9=5,863,273 B`, `~5.59 MiB`) | Full demo bundle, not `web-slim` profile |
+| HarmonyOS Release Packaging Dry-Run | `scripts/ohos-package-release.sh --dry-run` | **PASS** (validation gates): missing env rejected, repo-internal cert path rejected, external temp cert dry-run passed | `hvigorw` / `hap-sign-tool` signing remains `pending-sdk`; real HarmonyOS NEXT device remains `pending-hardware` |
 
 ## 5. Physical Board Cold-Boot & Frame-Rate Proof (`< 100 ms` Target)
 

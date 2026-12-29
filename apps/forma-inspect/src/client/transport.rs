@@ -467,7 +467,9 @@ impl InspectClient for LoopbackMcpClient {
 /// Unwrap JSON embedded inside an MCP `tools/call` `content[0].text` block.
 ///
 /// Matches `crates/forma-cli/src/attach.rs::unwrap_tool_json`, failing closed when missing or
-/// non-JSON (upstream `forma-ax/src/transport.rs:761` emits `"ok"` when `untrusted_text` is absent).
+/// non-JSON (since Wave A `d51de50`, upstream `crates/forma-ax/src/transport.rs` serializes
+/// structured `PayloadValue::Map` via `payload_to_json(output)` when `untrusted_text` is absent,
+/// while `forma-inspect` parsers still fail closed against malformed or legacy `"ok"` replies).
 ///
 /// # Errors
 /// Returns [`FormaError::InvalidOperation`] if `raw` is not valid JSON or lacks a JSON payload.

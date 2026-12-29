@@ -25,7 +25,8 @@ linux-wayland = []
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
 # Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
-# Linked `.wasm` `wasm-opt -Oz` < 1.5 MiB 验收状态: pending-tooling（本地未安装 `wasm-opt`）。
+# `wasm-opt -Oz`（binaryen 134）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
+# 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）为 `opt_gzip9 = 5,863,273 B`（`~5.59 MiB`）。
 web-slim = []
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
