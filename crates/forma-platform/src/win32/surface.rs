@@ -3,6 +3,7 @@
 //!
 //! 坐标约定:Win32 客户区原点在左上、y 轴向下,与 UI 一致,无需翻转。
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::time::Duration;
 
@@ -21,13 +22,19 @@ use crate::win32::ffi;
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowImeState {
+    committed: bool,
+    cancelled_empty: bool,
+}
+
 /// Win32 表面:窗口表 + 事件队列 + 待上屏帧缓冲(`!Send + !Sync`,绑定创建线程消息队列与 `HWND`)。
 #[derive(Debug, Default)]
 pub struct Win32Surface {
     core: SurfaceCore<isize>,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
-    ime_committed: bool,
+    ime_states: BTreeMap<u64, WindowImeState>,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
@@ -47,7 +54,7 @@ impl Win32Surface {
             core: SurfaceCore::new(),
             bgra: Vec::new(),
             ime: crate::ImeBridgeState::new(),
-            ime_committed: false,
+            ime_states: BTreeMap::new(),
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
             pending_pointer_buttons: Vec::new(),
@@ -194,7 +201,7 @@ impl Win32Surface {
         };
         let mut shell_event = None;
         let mut native_event = None;
-        let ptr_scale = if window.scale_factor > 0.0 {
+        let ptr_scale = if window.scale_factor.is_finite() && window.scale_factor > 0.0 {
             window.scale_factor
         } else {
             1.0
@@ -299,13 +306,19 @@ impl Win32Surface {
                 }
             }
             ffi::RawKind::ImeStart => {
-                self.ime_committed = false;
+                let st = self.ime_states.entry(id.0).or_default();
+                st.committed = false;
+                st.cancelled_empty = false;
                 self.pending_ime_events.push(ImeEvent::Begin);
                 shell_event = Some(ShellEvent::CompositionBegan { id });
             }
             ffi::RawKind::ImePreedit { text } => {
-                if !text.is_empty() {
-                    self.ime_committed = false;
+                let st = self.ime_states.entry(id.0).or_default();
+                if text.is_empty() {
+                    st.cancelled_empty = true;
+                } else {
+                    st.committed = false;
+                    st.cancelled_empty = false;
                 }
                 let ev = self
                     .ime
@@ -318,15 +331,21 @@ impl Win32Surface {
                 };
             }
             ffi::RawKind::ImeCommit { text } => {
+                let st = self.ime_states.entry(id.0).or_default();
+                st.cancelled_empty = false;
                 if !text.is_empty() {
-                    self.ime_committed = true;
+                    st.committed = true;
                 }
                 let ev = self.ime.commit(&text);
                 self.pending_ime_events.push(ev);
                 shell_event = Some(ShellEvent::CompositionEnded { id, text });
             }
             ffi::RawKind::ImeEnd => {
-                if take_ime_end_should_cancel(&mut self.ime_committed) {
+                let st = self.ime_states.entry(id.0).or_default();
+                if st.cancelled_empty {
+                    st.committed = false;
+                    st.cancelled_empty = false;
+                } else if take_ime_end_should_cancel(&mut st.committed) {
                     let ev = self.ime.cancel();
                     self.pending_ime_events.push(ev);
                     shell_event = Some(ShellEvent::CompositionCancelled { id });
@@ -384,6 +403,7 @@ impl Surface for Win32Surface {
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         if let Some(window) = self.core.close_window_checked(id, "Win32")? {
             let hwnd = window.handle;
+            self.ime_states.remove(&id.0);
             ffi::destroy(id.0, hwnd);
         }
         Ok(())
@@ -770,6 +790,140 @@ mod tests {
         );
 
         // Uncommitted composition end emits Cancel.
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImeStart,
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImeEnd,
+        });
+        assert_eq!(
+            surface.take_ime_events(),
+            vec![ImeEvent::Begin, ImeEvent::Cancel]
+        );
+    }
+
+    #[test]
+    fn win32_surface_ime_state_is_isolated_per_window_and_cleared_on_close() {
+        let mut surface = Win32Surface::default();
+        let spec = WindowSpec::new("ime-multi", 320, 240);
+        let id_a = surface.core.insert_window(0x1001, &spec, true);
+        let id_b = surface.core.insert_window(0x1002, &spec, false);
+        let _ = surface.core.drain_events();
+
+        // Commit on window A must not suppress Cancel on window B.
+        surface.translate(ffi::RawEvent {
+            id: id_a.0,
+            kind: ffi::RawKind::ImeStart,
+        });
+        surface.translate(ffi::RawEvent {
+            id: id_a.0,
+            kind: ffi::RawKind::ImePreedit {
+                text: "ni".to_owned(),
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id_a.0,
+            kind: ffi::RawKind::ImeCommit {
+                text: "你".to_owned(),
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id_b.0,
+            kind: ffi::RawKind::ImeStart,
+        });
+        surface.translate(ffi::RawEvent {
+            id: id_b.0,
+            kind: ffi::RawKind::ImeEnd,
+        });
+        surface.translate(ffi::RawEvent {
+            id: id_a.0,
+            kind: ffi::RawKind::ImeEnd,
+        });
+
+        assert_eq!(
+            surface.take_ime_events(),
+            vec![
+                ImeEvent::Begin,
+                ImeEvent::Preedit("ni".to_owned()),
+                ImeEvent::Commit("你".to_owned()),
+                ImeEvent::Begin,
+                ImeEvent::Cancel,
+            ]
+        );
+        assert_eq!(
+            surface.core.drain_events(),
+            vec![
+                ShellEvent::CompositionBegan { id: id_a },
+                ShellEvent::CompositionUpdated {
+                    id: id_a,
+                    text: "ni".to_owned(),
+                },
+                ShellEvent::CompositionEnded {
+                    id: id_a,
+                    text: "你".to_owned(),
+                },
+                ShellEvent::CompositionBegan { id: id_b },
+                ShellEvent::CompositionCancelled { id: id_b },
+            ]
+        );
+
+        assert!(surface.ime_states.contains_key(&id_a.0));
+        assert!(surface.close(id_a).is_ok());
+        assert!(!surface.ime_states.contains_key(&id_a.0));
+        assert!(surface.ime_states.contains_key(&id_b.0));
+    }
+
+    #[test]
+    fn win32_surface_empty_preedit_followed_by_ime_end_emits_single_cancel() {
+        let mut surface = Win32Surface::default();
+        let spec = WindowSpec::new("ime-empty", 320, 240);
+        let id = surface.core.insert_window(0x2001, &spec, true);
+        let _ = surface.core.drain_events();
+
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImeStart,
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImePreedit {
+                text: "a".to_owned(),
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImePreedit {
+                text: String::new(),
+            },
+        });
+        surface.translate(ffi::RawEvent {
+            id: id.0,
+            kind: ffi::RawKind::ImeEnd,
+        });
+
+        assert_eq!(
+            surface.take_ime_events(),
+            vec![
+                ImeEvent::Begin,
+                ImeEvent::Preedit("a".to_owned()),
+                ImeEvent::Cancel,
+            ]
+        );
+        assert_eq!(
+            surface.core.drain_events(),
+            vec![
+                ShellEvent::CompositionBegan { id },
+                ShellEvent::CompositionUpdated {
+                    id,
+                    text: "a".to_owned(),
+                },
+                ShellEvent::CompositionCancelled { id },
+            ]
+        );
+
+        // Next composition must still emit Cancel when ended without commit.
         surface.translate(ffi::RawEvent {
             id: id.0,
             kind: ffi::RawKind::ImeStart,

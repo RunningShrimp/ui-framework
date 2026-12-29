@@ -931,6 +931,18 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
     };
     // SAFETY: 所有指针指向本函数持有的切片/结构;DC 一取一还。
     unsafe {
+        let mut client: RECT = std::mem::zeroed();
+        let (dst_w, dst_h) = if GetClientRect(hwnd as HWND, &mut client) != 0 {
+            let cw = client.right.saturating_sub(client.left);
+            let ch = client.bottom.saturating_sub(client.top);
+            if cw > 0 && ch > 0 {
+                (cw, ch)
+            } else {
+                (width_i32, height_i32)
+            }
+        } else {
+            (width_i32, height_i32)
+        };
         let hdc = GetDC(hwnd as HWND);
         if hdc.is_null() {
             return Err("GetDC 失败".to_owned());
@@ -939,8 +951,8 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
             hdc,
             0,
             0,
-            width_i32,
-            height_i32,
+            dst_w,
+            dst_h,
             0,
             0,
             width_i32,

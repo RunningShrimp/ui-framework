@@ -335,6 +335,43 @@ pub(crate) fn pick_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgp
     }
 }
 
+/// 解析交换链格式、usage 与是否需要 WGSL blit 管线。
+///
+/// 仅当 `Rgba8Unorm` 且表面支持 `COPY_DST` 时走直拷；否则回退至 `Bgra8Unorm`（若可用）
+/// 或 `Rgba8Unorm` + `RENDER_ATTACHMENT` WGSL blit 管线。
+fn resolve_surface_config(
+    formats: &[wgpu::TextureFormat],
+    usages: wgpu::TextureUsages,
+) -> Result<(wgpu::TextureFormat, wgpu::TextureUsages, bool), FormaError> {
+    let format = pick_surface_format(formats).ok_or_else(|| FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason: format!(
+            "surface does not support Rgba8Unorm or Bgra8Unorm; advertised={formats:?}"
+        ),
+    })?;
+    if format == wgpu::TextureFormat::Rgba8Unorm && usages.contains(wgpu::TextureUsages::COPY_DST) {
+        return Ok((
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            false,
+        ));
+    }
+    if !usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: format!(
+                "surface format {format:?} requires RENDER_ATTACHMENT when COPY_DST is unavailable; advertised={usages:?}"
+            ),
+        });
+    }
+    let blit_format = if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
+        wgpu::TextureFormat::Bgra8Unorm
+    } else {
+        format
+    };
+    Ok((blit_format, wgpu::TextureUsages::RENDER_ATTACHMENT, true))
+}
+
 /// 将 `GpuSurfaceSource` 映射为 `wgpu::SurfaceTargetUnsafe`（纯映射，不执行 `unsafe` 调用）。
 fn map_surface_target(
     source: GpuSurfaceSource,
@@ -386,7 +423,7 @@ fn map_surface_target(
             display_ptr,
             surface_ptr,
         } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             {
                 let display =
                     core::ptr::NonNull::new(display_ptr as usize as *mut core::ffi::c_void)
@@ -403,7 +440,7 @@ fn map_surface_target(
                     ),
                 })
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             {
                 let _ = (display_ptr, surface_ptr);
                 Err(denied(format!(
@@ -522,11 +559,16 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
 }
 
 impl GpuWindowBackend {
-    /// 从平台层指针构造 surface 并完成一次 configure。
+    /// 从平台原生窗口句柄构造 surface 并完成一次 configure。
     ///
     /// # Safety
-    /// 在 Apple 目标上,当 `source.calayer_ptr != 0` 时,调用方须保证该地址指向有效的
-    /// `CAMetalLayer`,且在返回的 `GpuWindowBackend` 存活期间持续有效(先 drop 后端再释放层)。
+    /// 调用方须保证所传非空原生句柄真实有效,并在返回的 [`GpuWindowBackend`] 存活期间持续有效
+    /// (必须先 drop 后端,再销毁底层原生层/窗口/表面):
+    /// - [`GpuSurfaceSource::AppleMetalLayer`]: `layer_ptr` 指向存活的 `CAMetalLayer`。
+    /// - [`GpuSurfaceSource::Win32Hwnd`]: `hwnd` 与非零 `hinstance` 标识当前进程存活的 Win32 窗口句柄。
+    /// - [`GpuSurfaceSource::WaylandSurface`]: `display_ptr` 与 `surface_ptr` 分别指向存活的
+    ///   `wl_display` 与 `wl_surface`。
+    /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
     /// 非当前平台支持的目标 / 指针无效 / 尺寸为 0 / adapter 或 device 请求失败 /
@@ -573,14 +615,7 @@ impl GpuWindowBackend {
         })?;
         let (device, queue) = request_device_pair(&adapter)?;
         let caps = surface.get_capabilities(&adapter);
-        let format =
-            pick_surface_format(&caps.formats).ok_or_else(|| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: format!(
-                    "surface does not support Rgba8Unorm or Bgra8Unorm; advertised={:?}",
-                    caps.formats
-                ),
-            })?;
+        let (format, usage, needs_blit) = resolve_surface_config(&caps.formats, caps.usages)?;
         let alpha_mode =
             caps.alpha_modes
                 .first()
@@ -589,11 +624,6 @@ impl GpuWindowBackend {
                     extension: String::from("render-gpu-window"),
                     reason: String::from("surface 未报告任何 alpha_mode"),
                 })?;
-        let usage = if format == wgpu::TextureFormat::Rgba8Unorm {
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
         let config = wgpu::SurfaceConfiguration {
             usage,
             format,
@@ -605,8 +635,7 @@ impl GpuWindowBackend {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
-        let blit = (format != wgpu::TextureFormat::Rgba8Unorm)
-            .then(|| PresentBlitPipeline::new(&device, format));
+        let blit = needs_blit.then(|| PresentBlitPipeline::new(&device, format));
         let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
             &device,
             "render-gpu-window",
@@ -986,17 +1015,19 @@ fn encode_present_to_surface(
     dst: &wgpu::Texture,
     scissor: Option<(u32, u32, u32, u32)>,
 ) -> Result<(), FormaError> {
+    if let Some(pipeline) = blit.as_mut() {
+        pipeline.encode(encoder, device, src, dst, scissor);
+        return Ok(());
+    }
     if surface_format == wgpu::TextureFormat::Rgba8Unorm {
         let (x, y, rw, rh) = scissor.unwrap_or((0, 0, dst.width(), dst.height()));
         copy_region_at(encoder, src, (x, y), dst, (x, y), (rw, rh));
         return Ok(());
     }
-    let pipeline = blit.as_mut().ok_or_else(|| FormaError::CapabilityDenied {
+    Err(FormaError::CapabilityDenied {
         extension: String::from("render-gpu-window"),
         reason: format!("blit pipeline missing for surface format {surface_format:?}"),
-    })?;
-    pipeline.encode(encoder, device, src, dst, scissor);
-    Ok(())
+    })
 }
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
@@ -1402,6 +1433,48 @@ mod tests {
             Some(TextureFormat::Rgba8Unorm)
         );
         assert_eq!(pick_surface_format(&[TextureFormat::Bgra8UnormSrgb]), None);
+    }
+
+    #[test]
+    fn resolve_surface_config_checks_copy_dst_before_direct_copy() {
+        use super::resolve_surface_config;
+        use wgpu::{TextureFormat, TextureUsages};
+
+        let ra_and_copy = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST;
+        assert_eq!(
+            resolve_surface_config(&[TextureFormat::Rgba8Unorm], ra_and_copy).unwrap(),
+            (TextureFormat::Rgba8Unorm, ra_and_copy, false)
+        );
+        // Without COPY_DST, fall back to Bgra8Unorm blit if advertised.
+        assert_eq!(
+            resolve_surface_config(
+                &[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm],
+                TextureUsages::RENDER_ATTACHMENT
+            )
+            .unwrap(),
+            (
+                TextureFormat::Bgra8Unorm,
+                TextureUsages::RENDER_ATTACHMENT,
+                true
+            )
+        );
+        // Without COPY_DST or Bgra8Unorm, still blit into Rgba8Unorm via RENDER_ATTACHMENT.
+        assert_eq!(
+            resolve_surface_config(
+                &[TextureFormat::Rgba8Unorm],
+                TextureUsages::RENDER_ATTACHMENT
+            )
+            .unwrap(),
+            (
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT,
+                true
+            )
+        );
+        assert!(matches!(
+            resolve_surface_config(&[TextureFormat::Rgba8Unorm], TextureUsages::COPY_SRC),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 
     #[test]

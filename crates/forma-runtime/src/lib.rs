@@ -43,6 +43,8 @@ pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
     TaskPriority,
 };
+#[cfg(target_arch = "wasm32")]
+pub use engine::set_monotonic_clock_ns;
 pub use engine::{
     AxAction, EngineInput, ExtendedEngineInput, FrameEngine, ImeCursorRect, MemoryWatermark,
     OverlayEntry, OverlayKind, TableCounts, TelemetryClock, TickReport, parse_key_name,

@@ -3,9 +3,10 @@
 # Proves inside u:r:normal_hap:s0 (AppSpawn):
 #   1. dlopen/dlsym resolution of OH_ArkUI_XComponent_GetNativeWindow (libace_ndk.z.so),
 #      OH_NativeWindow_NativeWindowRequestBuffer (libnative_window.so), and
-#      OH_InputMethodProxy_NotifyCursorUpdate (libohinputmethod.so).
+#      OH_CursorInfo_Create / OH_CursorInfo_Destroy / OH_InputMethodProxy_NotifyCursorUpdate
+#      (libohinputmethod.so).
 #   2. Honest execve probe on bundled forma-platform lib test binary (bundle libs/arm64 + cacheDir).
-#   3. In-process dlopen execution of all 22 harmonyos::* tests (5 ffi + 5 surface + 12 core)
+#   3. In-process dlopen execution of all 26 harmonyos::* tests (5 ffi + 7 surface + 14 core)
 #      via forma_ohos_run_ffi_selftest (libforma_platform.so) and forma_ohos_run_pub_selftest
 #      (temporary /tmp cdylib wrapper).
 #
@@ -143,9 +144,48 @@ cleanup() {
   if [[ "$KEEP_RUNNING" -eq 0 && "$STARTED_EMU" -eq 1 && -x "$EMULATOR" ]]; then
     "$EMULATOR" -stop "$EMU_NAME" >/dev/null 2>&1 || true
     for _ in $(seq 1 15); do
-      local status
-      status="$("$EMULATOR" -list -details 2>/dev/null | grep -F -B 1 "\"name\": \"${EMU_NAME}\"" || true)"
-      if echo "$status" | grep -q '"isRunning": "false"'; then
+      local is_running=""
+      local emu_details
+      emu_details="$("$EMULATOR" -list -details 2>/dev/null || true)"
+      if command -v python3 >/dev/null 2>&1; then
+        is_running="$(printf '%s' "$emu_details" | python3 -c '
+import json, sys
+target = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(data, list):
+    for entry in data:
+        if isinstance(entry, dict) and entry.get("name") == target:
+            val = entry.get("isRunning")
+            if isinstance(val, bool):
+                print("true" if val else "false")
+            elif val is not None:
+                print(str(val).strip().lower())
+            break
+' "$EMU_NAME" 2>/dev/null || true)"
+      else
+        is_running="$(printf '%s\n' "$emu_details" | awk -v name="$EMU_NAME" '
+          /^[[:space:]]*\{/ { cur_run = ""; cur_name = "" }
+          /"isRunning"[[:space:]]*:/ {
+            v = $0
+            sub(/.*"isRunning"[[:space:]]*:[[:space:]]*"?/, "", v)
+            sub(/["},[:space:]].*/, "", v)
+            cur_run = tolower(v)
+          }
+          /"name"[[:space:]]*:/ {
+            n = $0
+            sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", n)
+            sub(/".*/, "", n)
+            cur_name = n
+          }
+          /^[[:space:]]*\}/ {
+            if (cur_name == name && cur_run != "") { print cur_run; exit }
+          }
+        ')"
+      fi
+      if [[ "$is_running" == "false" ]]; then
         break
       fi
       sleep 1
@@ -233,14 +273,17 @@ EOF
 cat > "$WORK_DIR/selftest-crate/src/lib.rs" <<'EOF'
 use std::sync::Arc;
 
-use forma_kernel::{AccessibilityTree, FormaError, NodeId, PixelBuffer, Rect, RecordedSceneFrame, Role};
+use forma_kernel::{
+    AccessibilityTree, FormaError, KeyModifiers, NodeId, PixelBuffer, PointerButton, Rect,
+    RecordedSceneFrame, Role,
+};
 use forma_platform::harmonyos::continuity::{ContinuityEnvelope, MAX_CONTINUITY_BYTES};
 use forma_platform::harmonyos::desktop_2in1::{ImmersiveTitlebarChain, UdmfDropPayload};
 use forma_platform::harmonyos::framebuffer::{HarmonyFormFactor, copy_rgba_rows_by_stride};
 use forma_platform::harmonyos::ime_a11y::{
     ImeCursorRect, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction, OhosImeBridge,
-    OhosImeEvent, OhosSemanticAction, a11y_action_code, map_ohos_a11y_action,
-    project_accesskit_to_ohos_elements,
+    OhosImeEvent, OhosSemanticAction, a11y_action_code, element_id_to_i32, map_ohos_a11y_action,
+    packed_element_id_to_i32, project_accesskit_to_ohos_elements, scale_a11y_rect_to_px,
 };
 use forma_platform::harmonyos::keymap::{
     KEYCODE_DEL, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_UP,
@@ -758,6 +801,159 @@ fn t_continuity_fhmc() -> CheckResult {
     Ok(())
 }
 
+fn t_a11y_action_codes_ndk_api26() -> CheckResult {
+    if a11y_action_code::CLICK != 0x10
+        || a11y_action_code::LONG_CLICK != 0x20
+        || a11y_action_code::GAIN_FOCUS != 0x40
+        || a11y_action_code::CLEAR_FOCUS != 0x80
+        || a11y_action_code::SCROLL_FORWARD != 0x100
+        || a11y_action_code::SCROLL_BACKWARD != 0x200
+        || a11y_action_code::SET_TEXT != 0x4000
+    {
+        return Err("a11y action code constants mismatch");
+    }
+    let id = (7u64 << 32) | 2;
+    if map_ohos_a11y_action(id, 0x10, None).map_err(|_| "click failed")?.action != OhosSemanticAction::Press
+        || map_ohos_a11y_action(id, 0x20, None).map_err(|_| "long click failed")?.action != OhosSemanticAction::LongPress
+        || map_ohos_a11y_action(id, 0x40, None).map_err(|_| "gain focus failed")?.action != OhosSemanticAction::Focus
+        || map_ohos_a11y_action(id, 0x80, None).map_err(|_| "clear focus failed")?.action != OhosSemanticAction::ClearFocus
+        || map_ohos_a11y_action(id, 0x100, None).map_err(|_| "scroll fwd failed")?.action != OhosSemanticAction::ScrollForward
+        || map_ohos_a11y_action(id, 0x200, None).map_err(|_| "scroll back failed")?.action != OhosSemanticAction::ScrollBackward
+        || map_ohos_a11y_action(id, 0x4000, Some("hi".to_owned())).map_err(|_| "set text failed")?.action
+            != OhosSemanticAction::SetText("hi".to_owned())
+    {
+        return Err("a11y action mapping mismatch");
+    }
+    for legacy in [1u32, 2, 4, 8] {
+        if map_ohos_a11y_action(id, legacy, None).is_ok() {
+            return Err("legacy bit position accepted");
+        }
+    }
+    Ok(())
+}
+
+fn t_element_id_and_scaled_rect_helpers() -> CheckResult {
+    if element_id_to_i32(0).map_err(|_| "id 0 failed")? != 0
+        || element_id_to_i32(i32::MAX as u64).map_err(|_| "id MAX failed")? != i32::MAX
+        || element_id_to_i32(i32::MAX as u64 + 1).is_ok()
+        || element_id_to_i32((7u64 << 32) | 2).is_ok()
+        || packed_element_id_to_i32((7u64 << 32) | 2).map_err(|_| "packed 7 failed")? != 7
+        || packed_element_id_to_i32(((i32::MAX as u64) << 32) | 9).map_err(|_| "packed MAX failed")? != i32::MAX
+        || packed_element_id_to_i32(((i32::MAX as u64 + 1) << 32) | 1).is_ok()
+    {
+        return Err("element id helper mismatch");
+    }
+    if scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 3.0).map_err(|_| "scale rect failed")? != [30, 60, 330, 180] {
+        return Err("scaled rect mismatch");
+    }
+    for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        if scale_a11y_rect_to_px([0.0, 0.0, 10.0, 10.0], bad_scale).is_ok() {
+            return Err("invalid scale accepted");
+        }
+    }
+    if scale_a11y_rect_to_px([0.0, 0.0, -1.0, 10.0], 2.0).is_ok()
+        || scale_a11y_rect_to_px([f32::NAN, 0.0, 10.0, 10.0], 2.0).is_ok()
+        || scale_a11y_rect_to_px([1e12, 0.0, 10.0, 10.0], 2.0).is_ok()
+    {
+        return Err("invalid rect accepted");
+    }
+    Ok(())
+}
+
+fn t_surface_multi_window_isolation() -> CheckResult {
+    let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+    // SAFETY: Dummy non-null handles are never dereferenced (resize/hide/close checks only).
+    let h1 = unsafe {
+        forma_platform::harmonyos::window_handle_from_raw(std::ptr::without_provenance_mut(0x3000))
+    }
+    .ok_or("dummy handle h1 failed")?;
+    // SAFETY: Dummy non-null handles are never dereferenced (resize/hide/close checks only).
+    let h2 = unsafe {
+        forma_platform::harmonyos::window_handle_from_raw(std::ptr::without_provenance_mut(0x4000))
+    }
+    .ok_or("dummy handle h2 failed")?;
+    surface.attach_window(h1).map_err(|_| "attach h1 failed")?;
+    let w1 = surface.open(&WindowSpec::new("win-1", 800, 600)).map_err(|_| "open w1 failed")?;
+    surface.attach_window(h2).map_err(|_| "attach h2 failed")?;
+    let w2 = surface.open(&WindowSpec::new("win-2", 1280, 720)).map_err(|_| "open w2 failed")?;
+    if w1 == w2 {
+        return Err("duplicate window ids");
+    }
+    let _ = surface.poll();
+    surface.resize_window(w1, 1024, 768).map_err(|_| "resize w1 failed")?;
+    if surface.resize_window(w1, 0, 768).is_ok()
+        || Surface::size(&surface, w1) != Some(Size { width: 1024.0, height: 768.0 })
+        || Surface::size(&surface, w2) != Some(Size { width: 1280.0, height: 720.0 })
+        || surface.window_adapter(w1).and_then(|a| a.holder().surface_size()) != Some((1024, 768))
+        || surface.window_adapter(w2).and_then(|a| a.holder().surface_size()) != Some((1280, 720))
+        || surface.poll() != vec![ShellEvent::Resized { id: w1, width: 1024, height: 768, scale_factor: 1.0 }]
+    {
+        return Err("resize isolation failed");
+    }
+    surface.on_window_surface_hidden(w1).map_err(|_| "hide w1 failed")?;
+    if surface.present_frame(w1, test_frame(4, 4)).map_err(|_| "present w1 failed")? != PresentOutcome::SkippedStatic
+        || !surface.window_adapter(w2).is_some_and(|a| a.holder().can_present())
+    {
+        return Err("hide isolation failed");
+    }
+    surface.close(w1).map_err(|_| "close w1 failed")?;
+    if surface.is_open(w1)
+        || surface.window_adapter(w1).is_some()
+        || surface.resize_window(w1, 640, 480).is_ok()
+        || !surface.is_open(w2)
+        || surface.present_path() != Some(OhosPresentPath::NativeWindowCpu)
+        || !surface.window_adapter(w2).is_some_and(|a| a.holder().can_present())
+    {
+        return Err("close isolation failed");
+    }
+    Ok(())
+}
+
+fn t_surface_desktop_inputs_modifiers_wheel_2d() -> CheckResult {
+    let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+    let id = WindowId(42);
+    let ctrl_shift = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT);
+    surface.push_key_with_modifiers(id, KEYCODE_ENTER, ctrl_shift, true);
+    surface.push_key_with_modifiers(id, 999_999, ctrl_shift, false);
+    if surface.last_modifiers() != ctrl_shift
+        || surface.take_key_modifier_events()
+            != vec![(id, Some(NativeKey::Enter), ctrl_shift, true), (id, None, ctrl_shift, false)]
+    {
+        return Err("modifier events mismatch");
+    }
+    surface.push_text_input(id, "");
+    surface.push_text_input(id, "鸿蒙");
+    if surface.poll() != vec![ShellEvent::TextInput { id, text: "鸿蒙".to_owned() }] {
+        return Err("text input mismatch");
+    }
+    surface.push_pointer_button(id, PointerButton::Secondary, 10.0, 20.0, true);
+    surface.push_pointer_button(id, PointerButton::Primary, 30.0, 40.0, true);
+    if surface.last_pointer_button() != Some(PointerButton::Primary)
+        || surface.take_pointer_button_events()
+            != vec![
+                (id, PointerButton::Secondary, 10.0, 20.0, true),
+                (id, PointerButton::Primary, 30.0, 40.0, true),
+            ]
+    {
+        return Err("pointer button events mismatch");
+    }
+    surface.push_wheel_2d(id, 5.0, 6.0, 12.0, 0.0);
+    surface.push_wheel_2d(id, 5.0, 6.0, -3.0, 24.0);
+    if surface.take_wheel_2d_events() != vec![(id, 5.0, 6.0, 12.0, 0.0), (id, 5.0, 6.0, -3.0, 24.0)] {
+        return Err("wheel 2d events mismatch");
+    }
+    if surface.take_native_events()
+        != vec![
+            NativeEvent::KeyPressed { id, key: NativeKey::Enter, shift: true },
+            NativeEvent::PointerPressed { id, x: 30.0, y: 40.0 },
+            NativeEvent::Wheel { id, x: 5.0, y: 6.0, delta_y: 24.0 },
+        ]
+    {
+        return Err("legacy native events mismatch");
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn forma_ohos_run_pub_selftest(index: u32) -> i32 {
     let res = match index {
@@ -778,6 +974,10 @@ pub extern "C" fn forma_ohos_run_pub_selftest(index: u32) -> i32 {
         14 => t_stage_vulkan_direct(),
         15 => t_stage_avoid_area(),
         16 => t_continuity_fhmc(),
+        17 => t_a11y_action_codes_ndk_api26(),
+        18 => t_element_id_and_scaled_rect_helpers(),
+        19 => t_surface_multi_window_isolation(),
+        20 => t_surface_desktop_inputs_modifiers_wheel_2d(),
         _ => return -1,
     };
     i32::from(res.is_ok())
@@ -840,6 +1040,10 @@ static const char *const PUB_TEST_NAMES[] = {
     "stage::tests::harmonyos_surface_selects_vulkan_when_probe_succeeds",
     "stage::tests::avoid_area_merges_max_insets_and_rejects_invalid_values",
     "continuity::tests::fhmc_roundtrip_and_rejects_bad_magic_version_oversize_and_route",
+    "ime_a11y::tests::a11y_action_codes_match_ndk_api26_and_reject_old_bit_positions",
+    "ime_a11y::tests::element_id_and_scaled_rect_helpers_reject_overflow_and_invalid_scale",
+    "surface::tests::harmonyos_multi_window_isolates_resize_hide_and_close_per_window",
+    "surface::tests::harmonyos_desktop_inputs_preserve_modifiers_text_buttons_and_wheel_2d",
 };
 
 static void log_selinux_and_id(void) {
@@ -1002,8 +1206,10 @@ static int run_all_checks(const char *cache_dir) {
     int sym_ok = 0;
     sym_ok += check_symbol("libace_ndk.z.so", "OH_ArkUI_XComponent_GetNativeWindow");
     sym_ok += check_symbol("libnative_window.so", "OH_NativeWindow_NativeWindowRequestBuffer");
+    sym_ok += check_symbol("libohinputmethod.so", "OH_CursorInfo_Create");
+    sym_ok += check_symbol("libohinputmethod.so", "OH_CursorInfo_Destroy");
     sym_ok += check_symbol("libohinputmethod.so", "OH_InputMethodProxy_NotifyCursorUpdate");
-    LOGW("DLSYM_SUMMARY ok=%{public}d/3", sym_ok);
+    LOGW("DLSYM_SUMMARY ok=%{public}d/5", sym_ok);
 
     char libdir[512];
     int exec_rc = -1;
@@ -1056,12 +1262,12 @@ static int run_all_checks(const char *cache_dir) {
         );
     } else {
         LOGE("LIBPATH not found");
-        failed = 22;
+        failed = 26;
     }
 
-    LOGW("FORMA_TEST_RESULT passed=%{public}d failed=%{public}d exec_rc=%{public}d sym_ok=%{public}d/3",
+    LOGW("FORMA_TEST_RESULT passed=%{public}d failed=%{public}d exec_rc=%{public}d sym_ok=%{public}d/5",
          passed, failed, exec_rc, sym_ok);
-    return (sym_ok == 3 && failed == 0 && passed == 22) ? 0 : 1;
+    return (sym_ok == 5 && failed == 0 && passed == 26) ? 0 : 1;
 }
 
 static napi_value RunProbe(napi_env env, napi_callback_info info) {
@@ -1399,13 +1605,13 @@ echo "$HILOG_OUT"
 
 "$HDC" -t "$TARGET" uninstall "$BUNDLE_NAME"
 
-if ! echo "$HILOG_OUT" | grep -q 'DLSYM_SUMMARY ok=3/3'; then
-  echo "ERROR: missing DLSYM_SUMMARY ok=3/3 in hilog" >&2
+if ! echo "$HILOG_OUT" | grep -q 'DLSYM_SUMMARY ok=5/5'; then
+  echo "ERROR: missing DLSYM_SUMMARY ok=5/5 in hilog" >&2
   exit 1
 fi
-if ! echo "$HILOG_OUT" | grep -q 'FORMA_TEST_RESULT passed=22 failed=0'; then
-  echo "ERROR: missing FORMA_TEST_RESULT passed=22 failed=0 in hilog" >&2
+if ! echo "$HILOG_OUT" | grep -q 'FORMA_TEST_RESULT passed=26 failed=0'; then
+  echo "ERROR: missing FORMA_TEST_RESULT passed=26 failed=0 in hilog" >&2
   exit 1
 fi
 
-echo "PASS: HarmonyOS NEXT AppSpawn signed .hap verification succeeded (3/3 dlsym, 22 passed; 0 failed)."
+echo "PASS: HarmonyOS NEXT AppSpawn signed .hap verification succeeded (5/5 dlsym, 26 passed; 0 failed)."

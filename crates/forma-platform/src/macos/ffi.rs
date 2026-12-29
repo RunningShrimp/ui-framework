@@ -506,14 +506,46 @@ pub(crate) fn fit_view_to_content(view: &NSImageView, window: &NSWindow) {
     }
 }
 
-/// 把物理像素尺寸换算为 AppKit `NSImage` 的逻辑尺寸（非有限或非正缩放系数回退为 `1.0`）。
-pub(crate) fn logical_image_size(px_w: u32, px_h: u32, scale: f32) -> (f64, f64) {
+/// 按缩放系数将逻辑尺寸换算为物理像素尺寸（非有限或非正缩放系数回退为 `1.0`）。
+pub(crate) fn physical_dims(width: f32, height: f32, scale: f32) -> (f32, f32) {
     let s = if scale.is_finite() && scale > 0.0 {
-        f64::from(scale)
+        scale
     } else {
         1.0
     };
-    (f64::from(px_w) / s, f64::from(px_h) / s)
+    ((width * s).round().max(1.0), (height * s).round().max(1.0))
+}
+
+/// 把帧像素尺寸换算为 AppKit `NSImage` 的逻辑点尺寸。
+///
+/// 帧匹配窗口 Retina 物理像素尺寸（或 `scale > 1.0` 且超出逻辑窗口尺寸）时除以 `scale`
+/// 以保持 2× 清晰度；否则按逻辑 1× 原样铺满窗口，避免缩小为 ¼ 面积。
+/// 非有限或非正缩放系数回退为 `1.0`。
+pub(crate) fn image_size_points(
+    px_w: u32,
+    px_h: u32,
+    win_w: u32,
+    win_h: u32,
+    scale: f32,
+) -> (f64, f64) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (phys_w, phys_h) = physical_dims(win_w as f32, win_h as f32, s);
+    let is_hidpi_frame = s > 1.0
+        && win_w > 0
+        && win_h > 0
+        && ((px_w == phys_w as u32 && px_h == phys_h as u32) || px_w > win_w || px_h > win_h);
+    if is_hidpi_frame {
+        (
+            f64::from(px_w) / f64::from(s),
+            f64::from(px_h) / f64::from(s),
+        )
+    } else {
+        (f64::from(px_w), f64::from(px_h))
+    }
 }
 
 /// 直接把 RGBA8 像素缓冲提交到 `NSImageView`(通过 `NSBitmapImageRep`,无逐帧 PNG 编解码)。
@@ -521,6 +553,8 @@ pub(crate) fn show_rgba(
     view: &NSImageView,
     window: &NSWindow,
     frame: &PixelBuffer,
+    win_w: u32,
+    win_h: u32,
     scale_factor: f32,
 ) -> Result<(), FormaError> {
     let expected = (frame.width as usize)
@@ -613,7 +647,8 @@ pub(crate) fn show_rgba(
             );
         }
     }
-    let (logical_w, logical_h) = logical_image_size(frame.width, frame.height, scale_factor);
+    let (logical_w, logical_h) =
+        image_size_points(frame.width, frame.height, win_w, win_h, scale_factor);
     let image = NSImage::initWithSize(
         NSImage::alloc(),
         NSSize {
@@ -808,7 +843,7 @@ pub(crate) fn read_accessibility_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::{NSEventModifierFlags, logical_image_size, parse_shortcut, resolve_scale_factor};
+    use super::{NSEventModifierFlags, image_size_points, parse_shortcut, resolve_scale_factor};
 
     #[test]
     fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
@@ -857,13 +892,33 @@ mod tests {
     }
 
     #[test]
-    fn logical_image_size_divides_by_valid_scale_and_guards_invalid_values() {
-        assert_eq!(logical_image_size(800, 600, 2.0), (400.0, 300.0));
-        assert_eq!(logical_image_size(800, 600, 1.0), (800.0, 600.0));
-        assert_eq!(logical_image_size(800, 600, 0.0), (800.0, 600.0));
-        assert_eq!(logical_image_size(800, 600, -2.0), (800.0, 600.0));
-        assert_eq!(logical_image_size(800, 600, f32::NAN), (800.0, 600.0));
-        assert_eq!(logical_image_size(800, 600, f32::INFINITY), (800.0, 600.0));
+    fn image_size_points_distinguishes_logical_1x_from_retina_2x_and_guards_scale() {
+        // Logical 1x frame on a 2x Retina window fills the full window instead of shrinking to 1/4 area.
+        assert_eq!(image_size_points(800, 600, 800, 600, 2.0), (800.0, 600.0));
+        // Native 2x physical frame on a 2x Retina window scales down to crisp logical points.
+        assert_eq!(image_size_points(1600, 1200, 800, 600, 2.0), (800.0, 600.0));
+        // Fractional HiDPI physical frame matching rounded physical_dims divides by scale.
+        assert_eq!(image_size_points(1200, 900, 800, 600, 1.5), (800.0, 600.0));
+        // Frame larger than logical window at scale > 1.0 divides by scale (e.g. live resize).
+        assert_eq!(image_size_points(1600, 1200, 790, 600, 2.0), (800.0, 600.0));
+        // 1x display and degenerate window dimensions preserve pixel dimensions.
+        assert_eq!(image_size_points(800, 600, 800, 600, 1.0), (800.0, 600.0));
+        assert_eq!(image_size_points(1, 1, 0, 0, 2.0), (1.0, 1.0));
+        // Invalid scale factors fall back to 1.0 without dividing.
+        assert_eq!(image_size_points(800, 600, 800, 600, 0.0), (800.0, 600.0));
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, 0.0),
+            (1600.0, 1200.0)
+        );
+        assert_eq!(image_size_points(800, 600, 800, 600, -2.0), (800.0, 600.0));
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, f32::NAN),
+            (1600.0, 1200.0)
+        );
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, f32::INFINITY),
+            (1600.0, 1200.0)
+        );
     }
 
     #[test]

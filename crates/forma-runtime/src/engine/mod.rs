@@ -332,23 +332,36 @@ static WASM_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "wasm32")]
 static WASM_MONOTONIC_SET: AtomicBool = AtomicBool::new(false);
 
-/// 设置 `wasm32` 单调观测时钟(纳秒);未设置时 [`monotonic_now_ns`] 使用自增单调兜底。
+/// 设置 `wasm32` 单调观测时钟(纳秒);只接受单调推进(`fetch_max`)以防回退。
+///
+/// 未设置时 [`monotonic_now_ns`] 每次递增 `1_000` ns;设置后每次读取递增 `1` ns,
+/// 确保同一帧内连续采样的耗时差值仍严格单调非零。
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)] // Pending re-export from `crates/forma-runtime/src/lib.rs` (outside Wave 24B5 scope).
 pub fn set_monotonic_clock_ns(ns: u64) {
-    WASM_MONOTONIC_NS.store(ns, Ordering::Relaxed);
-    WASM_MONOTONIC_SET.store(true, Ordering::Relaxed);
+    WASM_MONOTONIC_NS.fetch_max(ns, Ordering::Release);
+    WASM_MONOTONIC_SET.store(true, Ordering::Release);
 }
 
 pub(crate) fn monotonic_now_ns() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
-        if WASM_MONOTONIC_SET.load(Ordering::Relaxed) {
-            WASM_MONOTONIC_NS.load(Ordering::Relaxed)
+        let step = if WASM_MONOTONIC_SET.load(Ordering::Acquire) {
+            1
         } else {
-            WASM_MONOTONIC_NS
-                .fetch_add(1_000, Ordering::Relaxed)
-                .saturating_add(1_000)
+            1_000
+        };
+        let mut cur = WASM_MONOTONIC_NS.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(step);
+            match WASM_MONOTONIC_NS.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

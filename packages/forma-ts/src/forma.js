@@ -1497,10 +1497,21 @@
         if (typeof wasmHost.request_approval === "function") {
           try {
             const rc = wasmHost.request_approval(String(name));
-            lastErrorMessage = "";
-            return typeof rc === "number" ? rc : -1;
+            if (typeof rc === "number" && Number.isInteger(rc) && rc >= 0) {
+              lastErrorMessage = "";
+              return rc;
+            }
+            if (typeof rc === "number" && Number.isInteger(rc) && rc < 0) {
+              if (!lastErrorMessage) {
+                lastErrorMessage = "HITL approval request failed with code " + String(rc);
+              }
+              return -1;
+            }
+            lastErrorMessage = "HITL approval host returned invalid request id: " + String(rc);
+            return -1;
           } catch (err) {
-            lastErrorMessage = String((err && err.message) || err);
+            lastErrorMessage =
+              String((err && err.message) || err) || "HITL approval request failed";
             return -1;
           }
         }
@@ -1511,10 +1522,15 @@
         if (typeof wasmHost.pending_approvals === "function") {
           try {
             const count = wasmHost.pending_approvals();
-            lastErrorMessage = "";
-            return typeof count === "number" && count >= 0 ? count : 0;
+            if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+              lastErrorMessage = "";
+              return count;
+            }
+            lastErrorMessage = "HITL pending_approvals returned invalid count: " + String(count);
+            return 0;
           } catch (err) {
-            lastErrorMessage = String((err && err.message) || err);
+            lastErrorMessage =
+              String((err && err.message) || err) || "HITL pending_approvals failed";
             return 0;
           }
         }

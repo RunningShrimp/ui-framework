@@ -234,8 +234,7 @@ impl Theme {
         let dlp_id = if high_contrast {
             "high-contrast"
         } else if matches!(platform, Platform::Ios) {
-            // `Platform::Ios.profile().dlp_id` stays bound to the legacy `dlp-apple-hig`
-            // alias for frozen matrix tests, while `Theme` selects the dedicated iOS spec.
+            // `Platform::Ios.profile().dlp_id` now returns `"apple-hig-ios"`.
             "apple-hig-ios"
         } else {
             platform.profile().dlp_id

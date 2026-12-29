@@ -96,7 +96,20 @@ impl IosSurface {
     /// 视口变化(宿主 viewLayoutMargins 回调时调用):释放旧缓冲并推 `Resized`。
     pub fn resize(&mut self, width: u32, height: u32) {
         self.release_buffer();
-        self.core.resize_all(width, height, |_| {});
+        if let Some(id) = self.active_window
+            && let Some(window) = self.core.get_mut(id)
+            && window.open
+        {
+            window.width = width;
+            window.height = height;
+            let scale_factor = window.scale_factor;
+            self.core.push_event(ShellEvent::Resized {
+                id,
+                width,
+                height,
+                scale_factor,
+            });
+        }
     }
 
     /// 取走累积的原生事件(引擎 tick 前交给 `tick_with_inputs`)。
@@ -140,6 +153,12 @@ impl Default for IosSurface {
 
 impl Surface for IosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        if self.active_window.is_some() {
+            return Err(FormaError::CapabilityDenied {
+                extension: "platform.ios".to_owned(),
+                reason: "iOS single-window surface already has an open window".to_owned(),
+            });
+        }
         let Some(layer) = self.pending_layer.take() else {
             return Err(FormaError::InvalidOperation {
                 reason: "iOS 后端需先 attach_layer(OpaqueLayerHandle)".to_owned(),
@@ -434,5 +453,68 @@ mod tests {
         assert_eq!(outcome, PresentOutcome::PresentedFull);
         assert!(surface.pixel_buffer().is_some());
         surface.close(second).unwrap();
+    }
+
+    #[test]
+    fn ios_surface_rejects_second_open_while_window_is_active() {
+        let mut surface = IosSurface::new();
+        surface.attach_layer(dummy_layer()).unwrap();
+        let first = surface.open(&WindowSpec::new("ios-1", 4, 4)).unwrap();
+        let _ = surface.poll();
+
+        surface.attach_layer(dummy_layer()).unwrap();
+        assert!(matches!(
+            surface.open(&WindowSpec::new("ios-2", 6, 6)),
+            Err(FormaError::CapabilityDenied { extension, .. }) if extension == "platform.ios"
+        ));
+        assert!(surface.is_open(first));
+
+        surface.close(first).unwrap();
+        assert!(!surface.is_open(first));
+
+        surface.attach_layer(dummy_layer()).unwrap();
+        let second = surface.open(&WindowSpec::new("ios-2", 6, 6)).unwrap();
+        assert_ne!(second, first);
+        let _ = surface.poll();
+
+        surface.resize(10, 8);
+        assert_eq!(
+            Surface::size(&surface, first),
+            Some(Size {
+                width: 4.0,
+                height: 4.0,
+            })
+        );
+        assert_eq!(
+            Surface::size(&surface, second),
+            Some(Size {
+                width: 10.0,
+                height: 8.0,
+            })
+        );
+        assert!(matches!(
+            surface.poll().as_slice(),
+            [ShellEvent::Resized {
+                id,
+                width: 10,
+                height: 8,
+                ..
+            }] if *id == second
+        ));
+
+        let outcome = surface.present_frame(second, test_frame(10, 8)).unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert!(surface.pixel_buffer().is_some());
+
+        surface.close(second).unwrap();
+        surface.resize(12, 12);
+        assert!(surface.poll().is_empty());
+        assert_eq!(
+            Surface::size(&surface, second),
+            Some(Size {
+                width: 10.0,
+                height: 8.0,
+            })
+        );
     }
 }

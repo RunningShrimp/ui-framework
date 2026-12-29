@@ -65,6 +65,8 @@ pub struct MacSurface {
     mtm: MainThreadMarker,
     app: Retained<NSApplication>,
     menu_target: Retained<ffi::FormaMenuTarget>,
+    /// 本表面是否通过 `apply_menu` 接管过应用主菜单(`Drop` 时仅在此情况下清空)。
+    menu_installed: bool,
     windows: BTreeMap<u64, MacWindow>,
     next_id: u64,
     pending_shell: VecDeque<ShellEvent>,
@@ -218,6 +220,7 @@ impl MacSurface {
             mtm,
             app,
             menu_target,
+            menu_installed: false,
             windows: BTreeMap::new(),
             next_id: 1,
             pending_shell: VecDeque::new(),
@@ -332,6 +335,7 @@ impl MacSurface {
         let window_id = self.active.map_or(0, |w| w.0);
         let menu = ffi::build_menu(self.mtm, &self.menu_target, window_id, tree);
         self.app.setMainMenu(Some(&menu));
+        self.menu_installed = true;
     }
 
     /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
@@ -552,7 +556,7 @@ impl MacSurface {
             if size_changed || scale_changed {
                 window.width = width;
                 window.height = height;
-                let (phys_w, phys_h) = physical_dims(width, height, window.scale);
+                let (phys_w, phys_h) = ffi::physical_dims(width, height, window.scale);
                 if let Some(layer) = window.gpu_layer.as_ref() {
                     ffi::set_layer_drawable_size(layer, f64::from(phys_w), f64::from(phys_h));
                     #[cfg(feature = "gpu")]
@@ -606,36 +610,61 @@ impl MacSurface {
             })?;
         #[cfg(feature = "gpu")]
         if window.gpu_layer.is_some() {
-            if window.gpu_backend.is_none() {
-                let layer =
-                    window
-                        .gpu_layer
-                        .as_ref()
-                        .ok_or_else(|| FormaError::InvalidOperation {
-                            reason: String::from("GPU 分派竞态:金属层已撤下"),
-                        })?;
-                let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
-                let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
-                if let Ok(mut backend) = ffi::attach_gpu_window(layer, width, height) {
-                    for (&font_id, bytes) in &self.registered_fonts {
-                        backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+            let (phys_w, phys_h) = ffi::physical_dims(window.width, window.height, window.scale);
+            let target_w = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
+            let target_h = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
+            let dims_match =
+                frame.width == u32::from(target_w) && frame.height == u32::from(target_h);
+            if dims_match {
+                if window.gpu_backend.is_none() {
+                    let layer =
+                        window
+                            .gpu_layer
+                            .as_ref()
+                            .ok_or_else(|| FormaError::InvalidOperation {
+                                reason: String::from("GPU 分派竞态:金属层已撤下"),
+                            })?;
+                    if let Ok(mut backend) = ffi::attach_gpu_window(layer, target_w, target_h) {
+                        for (&font_id, bytes) in &self.registered_fonts {
+                            backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                        }
+                        window.gpu_backend = Some(backend);
                     }
-                    window.gpu_backend = Some(backend);
                 }
-            }
-            let damage = window.pending_damage.take();
-            if let Some(backend) = window.gpu_backend.as_mut() {
-                let ok = match damage.as_deref() {
-                    Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
-                    None => backend.present_bitmap(frame).is_ok(),
-                };
-                if ok {
-                    return Ok(());
+                let damage = window.pending_damage.take();
+                if let Some(backend) = window.gpu_backend.as_mut() {
+                    let ok = match damage.as_deref() {
+                        Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
+                        None => backend.present_bitmap(frame).is_ok(),
+                    };
+                    if ok {
+                        return Ok(());
+                    }
+                    window.gpu_backend = None;
                 }
-                window.gpu_backend = None;
+            } else {
+                // Skip GPU bitmap attach when caller frame size does not match Retina physical dims.
+                let _ = window.pending_damage.take();
             }
         }
-        ffi::show_rgba(&window.view, &window.window, frame, window.scale)
+        let win_w = if window.width.is_finite() {
+            window.width.round().max(0.0) as u32
+        } else {
+            0
+        };
+        let win_h = if window.height.is_finite() {
+            window.height.round().max(0.0) as u32
+        } else {
+            0
+        };
+        ffi::show_rgba(
+            &window.view,
+            &window.window,
+            frame,
+            win_w,
+            win_h,
+            window.scale,
+        )
     }
 }
 
@@ -646,7 +675,7 @@ impl Drop for MacSurface {
         for &window_id in self.windows.keys() {
             ffi::clear_menu_for_window(window_id);
         }
-        if MainThreadMarker::new().is_some() {
+        if self.menu_installed && MainThreadMarker::new().is_some() {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
             self.app.setMainMenu(None);
         }
@@ -663,7 +692,7 @@ impl Surface for MacSurface {
         self.next_id += 1;
         #[cfg(any(feature = "cpu", feature = "gpu"))]
         let gpu_layer = if forma_render::gpu_env_requested() {
-            let (phys_w, phys_h) = physical_dims(spec.width as f32, spec.height as f32, scale);
+            let (phys_w, phys_h) = ffi::physical_dims(spec.width as f32, spec.height as f32, scale);
             let layer = ffi::make_metal_layer(f64::from(phys_w), f64::from(phys_h));
             #[cfg(feature = "gpu")]
             ffi::set_layer_contents_scale(&layer, f64::from(scale));
@@ -858,7 +887,7 @@ impl PresentTarget for MacSurface {
                             }
                         })?;
                         let (phys_w, phys_h) =
-                            physical_dims(target.width, target.height, target.scale);
+                            ffi::physical_dims(target.width, target.height, target.scale);
                         let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
                         let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
                         let mut backend = ffi::attach_gpu_window(layer, width, height)?;
@@ -928,16 +957,6 @@ pub(crate) fn should_treat_as_closed(visible: bool, miniaturized: bool, app_hidd
 /// 判断给定修饰键下的按键是否应发出 `TextInput`（`Cmd`/`Ctrl` 快捷键禁止注入文本）。
 pub(crate) fn should_emit_text_input(mods: KeyModifiers) -> bool {
     !mods.contains(KeyModifiers::META) && !mods.contains(KeyModifiers::CTRL)
-}
-
-/// 逻辑尺寸乘以缩放系数得到物理像素尺寸（非有限或非正缩放系数回退为 `1.0`）。
-fn physical_dims(width: f32, height: f32, scale: f32) -> (f32, f32) {
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    ((width * s).round().max(1.0), (height * s).round().max(1.0))
 }
 
 /// NSEvent → 内核键位。
