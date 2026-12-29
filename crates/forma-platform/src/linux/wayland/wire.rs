@@ -360,7 +360,6 @@ pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
     pub(super) output_tracker: WaylandOutputTracker,
     output_object_to_name: HashMap<wayland_client::backend::ObjectId, u32>,
-    compositor_version: u32,
     pub(super) decoration_mode: WaylandDecorationMode,
     pub(super) surface_to_window: HashMap<wayland_client::backend::ObjectId, WindowId>,
     pub(super) windows: BTreeMap<u64, WireWindow>,
@@ -377,7 +376,6 @@ impl DispatchState {
             seat_state: WaylandSeatState::new(),
             output_tracker: WaylandOutputTracker::new(),
             output_object_to_name: HashMap::new(),
-            compositor_version: 1,
             decoration_mode: WaylandDecorationMode::Unknown,
             surface_to_window: HashMap::new(),
             windows: BTreeMap::new(),
@@ -391,11 +389,9 @@ impl DispatchState {
 
     fn apply_window_scale(&mut self, window_id: WindowId, new_scale: u32) {
         if let Some(win) = self.windows.get_mut(&window_id.0) {
+            // Reconcile wl_surface.set_buffer_scale inside commit_frame against the
+            // actual committed buffer dimensions to avoid invalid_size protocol errors.
             win.scale_factor = new_scale as f32;
-            if self.compositor_version >= 3 && win.applied_buffer_scale != new_scale {
-                win.wl_surface.set_buffer_scale(new_scale as i32);
-                win.applied_buffer_scale = new_scale;
-            }
         }
         self.shell_events.push(ShellEvent::ScaleChanged {
             id: window_id,
@@ -910,7 +906,6 @@ impl WaylandClient {
             state.output_tracker.register_output(name, 1);
             outputs.push(output);
         }
-        state.compositor_version = compositor.version();
         state.decoration_mode = if decoration_manager.is_some() {
             WaylandDecorationMode::Unknown
         } else {

@@ -35,6 +35,7 @@ struct Demo {
     backing_w: u32,
     backing_h: u32,
     last_hash: String,
+    prefers_dark: bool,
     search_query: String,
     preedit: String,
     dirty: bool,
@@ -58,10 +59,12 @@ impl Demo {
         for env_event in self.surface.take_environment_events() {
             match env_event {
                 WebEnvironmentEvent::ColorSchemeChanged(scheme) => {
+                    self.prefers_dark = matches!(scheme, ColorScheme::Dark);
                     let current = self.app.preview().addons().theme;
-                    let target = match scheme {
-                        ColorScheme::Dark => ThemeMode::Dark,
-                        ColorScheme::Light => ThemeMode::Light,
+                    let target = if self.prefers_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
                     };
                     if current != ThemeMode::HighContrast && current != target {
                         self.app.set_theme(target)?;
@@ -70,10 +73,18 @@ impl Demo {
                 }
                 WebEnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
                     let current = self.app.preview().addons().theme;
-                    if matches!(mode, ContrastMode::High | ContrastMode::ForcedColors)
-                        && current != ThemeMode::HighContrast
-                    {
-                        self.app.set_theme(ThemeMode::HighContrast)?;
+                    if matches!(mode, ContrastMode::High | ContrastMode::ForcedColors) {
+                        if current != ThemeMode::HighContrast {
+                            self.app.set_theme(ThemeMode::HighContrast)?;
+                            state_changed = true;
+                        }
+                    } else if current == ThemeMode::HighContrast {
+                        let target = if self.prefers_dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                        self.app.set_theme(target)?;
                         state_changed = true;
                     }
                 }
@@ -93,6 +104,9 @@ impl Demo {
                 let _ = restored.set_safe_area(SafeAreaInsets::zero());
                 self.app = restored;
                 self.last_hash = self.app.router_hash();
+                if self.last_hash != current_hash {
+                    replace_window_hash(&self.last_hash);
+                }
                 state_changed = true;
             } else {
                 self.last_hash = current_hash;
@@ -226,13 +240,19 @@ fn start_impl() -> Result<(), JsValue> {
 
     let initial_hash = read_window_hash();
     let has_explicit_hash = !initial_hash.is_empty() && initial_hash != "#";
+    let mut prefers_dark = false;
     let app = if has_explicit_hash {
         match WorkbenchApp::from_router_hash(&initial_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT) {
             Ok(mut restored) => {
                 // Keep Web platform semantics when restoring a generic hash.
                 let _ = restored.set_safe_area(SafeAreaInsets::zero());
-                // Preserve explicitly restored hash theme over initial matchMedia snapshot.
-                let _ = surface.take_environment_events();
+                // Preserve explicitly restored hash theme over initial matchMedia snapshot,
+                // while still capturing OS dark preference for HighContrast recovery.
+                for env_event in surface.take_environment_events() {
+                    if let WebEnvironmentEvent::ColorSchemeChanged(scheme) = env_event {
+                        prefers_dark = matches!(scheme, ColorScheme::Dark);
+                    }
+                }
                 restored
             }
             Err(_) => WorkbenchApp::new_for_platform(
@@ -266,6 +286,7 @@ fn start_impl() -> Result<(), JsValue> {
         backing_w: backing_w.max(1),
         backing_h: backing_h.max(1),
         last_hash,
+        prefers_dark,
         search_query: String::new(),
         preedit: String::new(),
         dirty: true,

@@ -35,15 +35,28 @@
     // WebSurface mounts hidden <input> IME bridge and DOM ARIA mirror automatically.
     // Offscreen #forma-logical-buffer receives 1120x700 logical pixels via CanvasTarget
     // and blits cleanly onto 2x DPR #stage backing buffer (2240x1400) for crisp scaling.
+    const MAX_FONT_BYTES = 16 * 1024 * 1024;
     window.formaLoadFont = async (url) => {
       if (!url || !window.__forma || typeof window.__forma.register_font_bytes !== "function") {
         return false;
       }
       try {
-        const res = await fetch(url);
+        const parsed = new URL(url, window.location.href);
+        if (
+          (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+          parsed.origin !== window.location.origin
+        ) {
+          return false;
+        }
+        const res = await fetch(parsed.href);
         if (!res.ok) return false;
+        const contentLength = res.headers.get("Content-Length");
+        if (contentLength !== null) {
+          const declared = Number(contentLength);
+          if (Number.isFinite(declared) && declared > MAX_FONT_BYTES) return false;
+        }
         const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.byteLength === 0) return false;
+        if (bytes.byteLength === 0 || bytes.byteLength > MAX_FONT_BYTES) return false;
         window.__forma.register_font_bytes(bytes);
         return true;
       } catch {
@@ -59,6 +72,8 @@
         const fontUrl = new URLSearchParams(window.location.search).get("font");
         if (fontUrl) {
           void window.formaLoadFont(fontUrl);
+        } else {
+          void window.formaLoadFont("./fonts/NotoSans-Regular.ttf");
         }
         const loop = () => {
           try { m.tick(); } catch (e) { console.error("FormaUI tick failed:", e); }

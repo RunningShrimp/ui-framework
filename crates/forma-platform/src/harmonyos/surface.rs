@@ -248,7 +248,7 @@ impl HarmonyosSurface {
 
     /// 宿主投递滚轮事件(`Pc2In1` 键鼠滚动)。
     pub fn push_wheel(&mut self, id: WindowId, x: f32, y: f32, delta_y: f32) {
-        if !delta_y.is_finite() {
+        if !x.is_finite() || !y.is_finite() || !delta_y.is_finite() {
             return;
         }
         self.core
@@ -258,9 +258,9 @@ impl HarmonyosSurface {
     /// 宿主投递双轴滚轮/触控板平移事件(`delta_x`, `delta_y`)。
     ///
     /// 双轴原始增量存入 [`Self::take_wheel_2d_events`];存在垂直分量(或双零)时同步投递
-    /// 基础 [`NativeEvent::Wheel`] 兼容既有消费者。非有限增量(`NaN`/`Inf`)直接丢弃。
+    /// 基础 [`NativeEvent::Wheel`] 兼容既有消费者。非有限坐标或增量(`NaN`/`Inf`)直接丢弃。
     pub fn push_wheel_2d(&mut self, id: WindowId, x: f32, y: f32, delta_x: f32, delta_y: f32) {
-        if !delta_x.is_finite() || !delta_y.is_finite() {
+        if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
         push_bounded(&mut self.pending_wheel_2d, (id, x, y, delta_x, delta_y));
@@ -946,6 +946,15 @@ mod tests {
             (f32::INFINITY, f32::NAN),
         ] {
             surface.push_wheel_2d(id, 1.0, 1.0, dx, dy);
+        }
+        for (x, y) in [
+            (f32::NAN, 1.0),
+            (1.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+            (1.0, f32::NEG_INFINITY),
+        ] {
+            surface.push_wheel_2d(id, x, y, 0.0, 1.0);
+            surface.push_wheel(id, x, y, 1.0);
         }
         surface.push_wheel(id, 1.0, 1.0, f32::NAN);
         surface.push_wheel(id, 1.0, 1.0, f32::INFINITY);

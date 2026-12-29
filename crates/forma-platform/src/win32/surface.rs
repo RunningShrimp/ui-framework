@@ -37,7 +37,6 @@ struct WindowImeState {
 ///
 /// 字段声明顺序具有安全性含义:Rust 按自上而下顺序 `Drop`,故 `gpu_backends` 必须排在
 /// 最前,确保先释放 `wgpu::Surface` 再调用 `DestroyWindow(hwnd)`。
-#[derive(Default)]
 pub struct Win32Surface {
     #[cfg(feature = "gpu")]
     gpu_backends: BTreeMap<u64, forma_render::GpuWindowBackend>,
@@ -58,6 +57,33 @@ pub struct Win32Surface {
     clipboard_authorized: bool,
     file_dialog_authorized: bool,
     _not_send_sync: PhantomData<*const ()>,
+}
+
+impl Default for Win32Surface {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "gpu")]
+            gpu_backends: BTreeMap::new(),
+            core: SurfaceCore::default(),
+            open_windows: BTreeMap::new(),
+            bgra: Vec::new(),
+            ime: crate::ImeBridgeState::default(),
+            ime_states: BTreeMap::new(),
+            last_modifiers: KeyModifiers::default(),
+            last_pointer_button: None,
+            pending_pointer_buttons: Vec::new(),
+            pending_key_modifiers: Vec::new(),
+            pending_ime_events: Vec::new(),
+            pending_ax_actions: Vec::new(),
+            pending_menu_commands: Vec::new(),
+            env_events: VecDeque::new(),
+            registered_fonts: BTreeMap::new(),
+            // Match pre-Wave-25 behavior and Win32ShellBridge::default().
+            clipboard_authorized: true,
+            file_dialog_authorized: false,
+            _not_send_sync: PhantomData,
+        }
+    }
 }
 
 impl std::fmt::Debug for Win32Surface {
@@ -698,6 +724,17 @@ mod tests {
             }),
             damage: Vec::new(),
         }
+    }
+
+    #[test]
+    fn win32_surface_new_authorizes_clipboard_and_denies_file_dialog() {
+        let default_surface = Win32Surface::default();
+        assert!(default_surface.clipboard_authorized);
+        assert!(!default_surface.file_dialog_authorized);
+
+        let surface = Win32Surface::new().expect("Win32Surface::new");
+        assert!(surface.clipboard_authorized);
+        assert!(!surface.file_dialog_authorized);
     }
 
     #[test]

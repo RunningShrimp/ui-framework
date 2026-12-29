@@ -1148,6 +1148,11 @@ impl DrmKmsPipeline {
     ///
     /// Call [`Self::flush_frame`] after all strips of the frame have been written to flip pages.
     ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// [`Self::flush_frame`], because `flush_frame()` flips directly without copying or clearing
+    /// stale pixels from frame `N - 2`.
+    ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] on out-of-bounds strip, overflow, short buffer, or driver error.
     pub fn present_rgba_strip(
@@ -1186,6 +1191,11 @@ impl DrmKmsPipeline {
     /// Submits a page flip for strips written via [`Self::present_rgba_strip`] and waits for VBlank.
     ///
     /// Drains any previously pending flip first. Returns `Ok(0)` if no strips were written.
+    ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// `flush_frame()`, because it flips directly without copying or clearing stale pixels from
+    /// frame `N - 2`.
     ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] if page flip submission or VBlank wait fails.
@@ -1430,6 +1440,11 @@ impl EmbeddedDisplayBackend {
     /// Streams an RGBA8 strip directly into the active display backbuffer without a full-frame heap buffer.
     ///
     /// For DRM/KMS, call [`Self::flush_frame`] after all strips of a frame have been written.
+    ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// [`Self::flush_frame`], because `flush_frame()` flips directly without copying or clearing
+    /// stale pixels from frame `N - 2`.
     ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] on out-of-bounds strip, overflow, short buffer, or driver error.

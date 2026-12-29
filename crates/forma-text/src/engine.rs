@@ -185,6 +185,8 @@ pub struct TextEngine {
     font_ctx: FontContext,
     layout_ctx: LayoutContext<[u8; 4]>,
     cache: ShapeCache,
+    // Retained so `register_font_data` can reset `cache` without modifying `cache.rs`.
+    cache_capacity: usize,
     /// 已解析字体面元数据缓存,键为 `(font.data.id(), font.index)`。
     face_cache: HashMap<(u64, u32), FontFaceMeta>,
     face_cache_order: VecDeque<(u64, u32)>,
@@ -209,10 +211,12 @@ impl TextEngine {
 
     /// 以自定义 L1 容量建引擎(测试小容量用)。
     pub fn with_cache_capacity(capacity: usize) -> Self {
+        let cache_capacity = capacity.max(1);
         Self {
             font_ctx: FontContext::new(),
             layout_ctx: LayoutContext::new(),
-            cache: ShapeCache::new(capacity),
+            cache: ShapeCache::new(cache_capacity),
+            cache_capacity,
             face_cache: HashMap::new(),
             face_cache_order: VecDeque::new(),
             font_blobs: HashMap::new(),
@@ -286,10 +290,37 @@ impl TextEngine {
     }
 
     /// 注册任意字体数据(生产面动态字体;测试内嵌字体优先)。
+    ///
+    /// 注册成功后将该字体族追加到通用字体族与 `Hani` 回退链尾部,并驱逐
+    /// 字体加载前的 `ShapeCache` 过期度量与布局条目。
     pub fn register_font_data(&mut self, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
         let boxed: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data.into_boxed_slice());
         let blob = Blob::new(boxed);
-        let _ = self.font_ctx.collection.register_fonts(blob, None);
+        let registered = self.font_ctx.collection.register_fonts(blob, None);
+        if let Some((family, _)) = registered.first() {
+            use parley::fontique::{FallbackKey, Script};
+
+            for generic in [
+                GenericFamily::SansSerif,
+                GenericFamily::Serif,
+                GenericFamily::Monospace,
+                GenericFamily::SystemUi,
+            ] {
+                self.font_ctx
+                    .collection
+                    .append_generic_families(generic, core::iter::once(*family));
+            }
+            let key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
+            let _ = self
+                .font_ctx
+                .collection
+                .append_fallbacks(key, core::iter::once(*family));
+            // Evict stale pre-font entries; preserves capacity while staying within `engine.rs`.
+            self.cache = ShapeCache::new(self.cache_capacity);
+        }
     }
 
     /// 缓存命中统计只读快照。
@@ -1391,5 +1422,39 @@ mod tests {
             assert!(!r.run.glyphs.is_empty());
             assert!(r.bounds.width > 0.0 && r.bounds.height > 0.0);
         }
+    }
+
+    #[test]
+    fn register_font_data_evicts_cache_and_shapes_generic_sans_serif() {
+        let mut e = TextEngine::new();
+        let spec = TextSpec::body()
+            .with_family(FontFamily::SansSerif)
+            .with_embedded_noto(false);
+        let _ = e.measure_spec_rich("Dynamic font", &spec, &[], None);
+        let _ = e.measure_spec_rich("Dynamic font", &spec, &[], None);
+        let before = e.cache_stats();
+        assert_eq!(before.shape_misses, 1);
+        assert_eq!(before.shape_hits, 1);
+
+        // Empty data is a no-op and must not evict cached entries.
+        e.register_font_data(Vec::new());
+        let _ = e.measure_spec_rich("Dynamic font", &spec, &[], None);
+        assert_eq!(e.cache_stats().shape_hits, 2);
+
+        let latin_ttf = include_bytes!("../assets/NotoSans-Regular.ttf").to_vec();
+        e.register_font_data(latin_ttf);
+        assert_eq!(e.cache_stats(), CacheStats::default());
+
+        let _ = e.measure_spec_rich("Dynamic font", &spec, &[], None);
+        let after = e.cache_stats();
+        assert_eq!(after.shape_misses, 1);
+        assert_eq!(after.shape_hits, 0);
+
+        let shaped = e.shape_glyph_runs_spec("Dynamic font", &spec, &[], None, (0.0, 20.0));
+        assert!(!shaped.runs.is_empty());
+        assert!(
+            shaped.runs.iter().any(|r| !r.run.glyphs.is_empty()),
+            "generic SansSerif must shape non-empty glyphs after register_font_data"
+        );
     }
 }

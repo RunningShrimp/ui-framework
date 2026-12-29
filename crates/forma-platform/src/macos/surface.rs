@@ -76,6 +76,8 @@ pub struct MacSurface {
     accesskit_snapshot: bool,
     /// AX 元素表(增量合并,保留未变更节点并移除 deleted)。
     ax_elements: Vec<AxElement>,
+    /// 节点 ID → 原始内核 `Role as u8`（区分映射为同一 AppKit 角色的 `Radio` 与 `Tab`）。
+    ax_roles: BTreeMap<u64, u8>,
     /// 当前无障碍焦点节点 ID。
     ax_focus: Option<u64>,
     /// 最近一次键盘事件修饰键掩码。
@@ -185,9 +187,14 @@ fn ax_has_state(states: &str, needle: &str) -> bool {
     states.split(',').any(|s| s == needle)
 }
 
-/// 推导元素的 `accessibilityValue`（仅对可勾选控件输出 `"1"` / `"0"`，其余保持 `None`）。
-fn ax_element_value(el: &AxElement) -> Option<&'static str> {
-    if matches!(el.role, "AXCheckBox" | "AXSwitch" | "AXRadioButton") {
+/// 推导元素的 `accessibilityValue`（仅对可勾选控件 `Switch`/`Checkbox`/`Radio` 输出 `"1"` / `"0"`；
+/// `Tab` 虽在 AppKit 中映射为 `AXRadioButton`，但不得输出复选值，其余保持 `None`）。
+fn ax_element_value(el: &AxElement, raw_role: Option<u8>) -> Option<&'static str> {
+    use forma_kernel::Role;
+    let checkable = raw_role.is_some_and(|role| {
+        role == Role::Switch as u8 || role == Role::Checkbox as u8 || role == Role::Radio as u8
+    });
+    if checkable {
         Some(if ax_has_state(&el.states, "checked") {
             "1"
         } else {
@@ -203,6 +210,7 @@ fn build_ax_elements(
     mtm: MainThreadMarker,
     parent: &objc2_app_kit::NSView,
     elements: &[AxElement],
+    roles: &BTreeMap<u64, u8>,
     focus: Option<u64>,
     frame: objc2_foundation::NSRect,
 ) -> Vec<Retained<NSAccessibilityElement>> {
@@ -230,7 +238,7 @@ fn build_ax_elements(
                 !ax_has_state(&e.states, "disabled"),
                 focus == Some(e.id),
                 ax_has_state(&e.states, "selected"),
-                ax_element_value(e),
+                ax_element_value(e, roles.get(&e.id).copied()),
                 &identifier,
             );
             // FormaAxElement inherits directly from NSAccessibilityElement.
@@ -258,6 +266,7 @@ impl MacSurface {
             active: None,
             accesskit_snapshot: false,
             ax_elements: Vec::new(),
+            ax_roles: BTreeMap::new(),
             ax_focus: None,
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
@@ -396,7 +405,14 @@ impl MacSurface {
         if let Some(decoded) = decode_tree_update(&update.serialized) {
             self.accesskit_snapshot = true;
             let prev_elements = self.ax_elements.clone();
+            let prev_roles = self.ax_roles.clone();
             let prev_focus = self.ax_focus;
+            for &removed in &decoded.removed {
+                self.ax_roles.remove(&removed);
+            }
+            for node in &decoded.changed {
+                self.ax_roles.insert(node.id, node.role);
+            }
             merge_ax_update(
                 &mut self.ax_elements,
                 &mut self.ax_focus,
@@ -411,7 +427,7 @@ impl MacSurface {
                 },
                 |el| el.id,
             );
-            let layout_changed = self.ax_elements != prev_elements;
+            let layout_changed = self.ax_elements != prev_elements || self.ax_roles != prev_roles;
             let focus_changed = self.ax_focus != prev_focus;
             if layout_changed || focus_changed {
                 self.attach_ax_children(layout_changed, focus_changed);
@@ -450,6 +466,7 @@ impl MacSurface {
             self.mtm,
             &win.container,
             &self.ax_elements,
+            &self.ax_roles,
             self.ax_focus,
             frame,
         );
@@ -1358,29 +1375,132 @@ mod tests {
             action: "AXPress",
             rect: None,
         };
-        assert_eq!(ax_element_value(&checkbox("checked")), Some("1"));
-        assert_eq!(ax_element_value(&checkbox("")), Some("0"));
         assert_eq!(
-            ax_element_value(&AxElement {
-                role: "AXSwitch",
-                ..checkbox("checked")
-            }),
+            ax_element_value(&checkbox("checked"), Some(Role::Checkbox as u8)),
             Some("1")
         );
         assert_eq!(
-            ax_element_value(&AxElement {
-                role: "AXRadioButton",
-                ..checkbox("")
-            }),
+            ax_element_value(&checkbox(""), Some(Role::Checkbox as u8)),
             Some("0")
         );
         assert_eq!(
-            ax_element_value(&AxElement {
-                role: "AXButton",
-                ..checkbox("checked")
-            }),
+            ax_element_value(
+                &AxElement {
+                    role: "AXSwitch",
+                    ..checkbox("checked")
+                },
+                Some(Role::Switch as u8),
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXSwitch",
+                    ..checkbox("")
+                },
+                Some(Role::Switch as u8),
+            ),
+            Some("0")
+        );
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXRadioButton",
+                    ..checkbox("checked")
+                },
+                Some(Role::Radio as u8),
+            ),
+            Some("1")
+        );
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXRadioButton",
+                    ..checkbox("")
+                },
+                Some(Role::Radio as u8),
+            ),
+            Some("0")
+        );
+        // Tab maps to "AXRadioButton" in AppKit but must not emit a checkbox value.
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXRadioButton",
+                    ..checkbox("selected")
+                },
+                Some(Role::Tab as u8),
+            ),
             None
         );
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXRadioButton",
+                    ..checkbox("")
+                },
+                Some(Role::Tab as u8),
+            ),
+            None
+        );
+        assert_eq!(
+            ax_element_value(
+                &AxElement {
+                    role: "AXButton",
+                    ..checkbox("checked")
+                },
+                Some(Role::Button as u8),
+            ),
+            None
+        );
+        assert_eq!(ax_element_value(&checkbox("checked"), None), None);
+    }
+
+    #[test]
+    fn tab_ax_element_omits_accessibility_value_on_voiceover() {
+        use forma_kernel::{AccessKitTreeUpdate, AxStates};
+        use forma_runtime::{Surface, WindowSpec};
+        use objc2_app_kit::NSAccessibility;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let mut surface = super::MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec {
+                title: String::from("ax-tab-test"),
+                width: 320,
+                height: 240,
+                scale_factor: 1.0,
+            })
+            .unwrap();
+
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Tab, "Overview").unwrap();
+        tree.update_states(node(1), AxStates::SELECTED).unwrap();
+        let update = tree.take_tree_update().unwrap();
+        surface.apply_accesskit(&AccessKitTreeUpdate {
+            serialized: forma_runtime::encode_tree_update(&update, &tree),
+        });
+        assert_eq!(
+            surface.ax_roles.get(&((1u64 << 32) | 7)),
+            Some(&(Role::Tab as u8))
+        );
+
+        let container = &surface.window_state(id).unwrap().container;
+        let children = container
+            .accessibilityChildren()
+            .expect("children attached");
+        assert_eq!(children.len(), 1);
+        let tab_el = children
+            .objectAtIndex(0)
+            .downcast::<objc2_app_kit::NSAccessibilityElement>()
+            .expect("NSAccessibilityElement");
+        assert!(tab_el.isAccessibilitySelected());
+        assert!(tab_el.accessibilityValue().is_none());
+        drop((tab_el, children));
+        surface.close(id).unwrap();
     }
 
     #[test]

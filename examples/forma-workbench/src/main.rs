@@ -349,7 +349,8 @@ mod host {
                     }
                     ShellEvent::ScaleChanged { .. }
                     | ShellEvent::FocusChanged { .. }
-                    | ShellEvent::RedrawRequested { .. } => {
+                    | ShellEvent::RedrawRequested { .. }
+                    | ShellEvent::CompositionUpdated { .. } => {
                         self.dirty = true;
                     }
                     ShellEvent::TextInput { text, .. }
@@ -372,12 +373,32 @@ mod host {
             app: &mut WorkbenchApp,
             native: &[forma_runtime::native::NativeEvent],
         ) -> Result<(), FormaError> {
-            use forma_runtime::native::input_event;
+            use forma_runtime::native::{NativeEvent, NativeKey, input_event};
 
             let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
             if !inputs.is_empty() {
                 app.dispatch_shell_inputs(&inputs)?;
                 self.dirty = true;
+            }
+            // Mirror editing keys into local search_query because WorkbenchApp exposes no getter.
+            for ev in native {
+                if let NativeEvent::KeyPressed { key, .. } = ev {
+                    match key {
+                        NativeKey::Backspace if !self.search_query.is_empty() => {
+                            self.search_query.pop();
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                        NativeKey::Escape
+                            if !app.command_palette_open() && !self.search_query.is_empty() =>
+                        {
+                            self.search_query.clear();
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
             Ok(())
         }
@@ -427,6 +448,17 @@ mod host {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn resolve_os_theme(dark: bool, high_contrast: bool) -> ThemeMode {
+        if high_contrast {
+            ThemeMode::HighContrast
+        } else if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn run_native(
         mut app: WorkbenchApp,
@@ -434,6 +466,7 @@ mod host {
         height: u32,
         explicit_theme: bool,
     ) -> Result<(), FormaError> {
+        use forma_kernel::{ContrastMode, EnvironmentSignal, OsShellBridge};
         use forma_platform::macos::{MacShellBridge, MacSurface, MainThreadMarker, POLL_INTERVAL};
         use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
@@ -443,14 +476,43 @@ mod host {
         let mut surface = MacSurface::new(mtm);
         let bridge = MacShellBridge::default();
         bridge.drain_into(&mut surface);
-        if !explicit_theme && bridge.is_dark_mode() {
-            app.set_theme(ThemeMode::Dark)?;
+        let mut os_dark = bridge.is_dark_mode();
+        let mut os_high_contrast = false;
+        for signal in bridge.take_environment_signals() {
+            if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
+                os_high_contrast = !matches!(mode, ContrastMode::Standard);
+            }
+        }
+        if !explicit_theme {
+            let target = resolve_os_theme(os_dark, os_high_contrast);
+            if app.preview().addons().theme != target {
+                app.set_theme(target)?;
+            }
         }
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
         let mut loop_state = HostLoopState::from_env();
 
         loop {
             bridge.drain_into(&mut surface);
+            let dark_now = bridge.is_dark_mode();
+            let mut theme_signal_changed = dark_now != os_dark;
+            os_dark = dark_now;
+            for signal in bridge.take_environment_signals() {
+                if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
+                    let hc = !matches!(mode, ContrastMode::Standard);
+                    if hc != os_high_contrast {
+                        os_high_contrast = hc;
+                        theme_signal_changed = true;
+                    }
+                }
+            }
+            if !explicit_theme && theme_signal_changed {
+                let target = resolve_os_theme(os_dark, os_high_contrast);
+                if app.preview().addons().theme != target {
+                    app.set_theme(target)?;
+                    loop_state.dirty = true;
+                }
+            }
             if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
@@ -482,13 +544,22 @@ mod host {
         mut app: WorkbenchApp,
         width: u32,
         height: u32,
-        _explicit_theme: bool,
+        explicit_theme: bool,
     ) -> Result<(), FormaError> {
-        use forma_platform::win32::{POLL_INTERVAL, Win32Surface};
+        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+        use forma_platform::win32::{EnvironmentEvent, POLL_INTERVAL, Win32Surface};
         use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
         let mut surface = Win32Surface::new()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
+        let mut os_dark = surface.is_dark_mode();
+        let mut os_high_contrast = surface.prefers_high_contrast();
+        if !explicit_theme {
+            let target = resolve_os_theme(os_dark, os_high_contrast);
+            if app.preview().addons().theme != target {
+                app.set_theme(target)?;
+            }
+        }
         let dark = matches!(app.preview().addons().theme, ThemeMode::Dark);
         let _ = surface.set_dark_titlebar(win, dark);
         let _ = surface.set_backdrop(win, forma_kernel::NativeBackdrop::Mica);
@@ -498,6 +569,34 @@ mod host {
             surface.pump_os();
             if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
+            }
+            let mut theme_signal_changed = false;
+            for ev in surface.take_environment_events() {
+                match ev {
+                    EnvironmentEvent::ColorSchemeChanged(scheme) => {
+                        let d = matches!(scheme, ColorScheme::Dark);
+                        if d != os_dark {
+                            os_dark = d;
+                            theme_signal_changed = true;
+                        }
+                    }
+                    EnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
+                        let hc = !matches!(mode, ContrastMode::Standard);
+                        if hc != os_high_contrast {
+                            os_high_contrast = hc;
+                            theme_signal_changed = true;
+                        }
+                    }
+                    EnvironmentEvent::Signal(_) => {}
+                }
+            }
+            if !explicit_theme && theme_signal_changed {
+                let target = resolve_os_theme(os_dark, os_high_contrast);
+                if app.preview().addons().theme != target {
+                    app.set_theme(target)?;
+                    let _ = surface.set_dark_titlebar(win, os_dark);
+                    loop_state.dirty = true;
+                }
             }
             let native = surface.take_native();
             loop_state.process_native_inputs(&mut app, &native)?;
@@ -670,6 +769,100 @@ mod host {
             export_headless(app, out_dir)
         } else {
             run_native(app, width, height, args.theme.is_some())
+        }
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                any(feature = "linux-wayland", feature = "gtk")
+            )
+        )
+    ))]
+    mod tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+        use forma_runtime::native::{NativeEvent, NativeKey};
+        use forma_runtime::{ShellEvent, WindowId};
+
+        use super::*;
+
+        #[test]
+        fn host_loop_marks_dirty_on_composition_updated() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+            state.dirty = false;
+
+            let close = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::CompositionUpdated {
+                        id: WindowId(1),
+                        text: "ni".to_owned(),
+                    }],
+                )
+                .unwrap();
+            assert!(!close);
+            assert!(state.dirty);
+        }
+
+        #[test]
+        fn host_loop_mirrors_backspace_and_escape_into_search_query() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+
+            let _ = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::TextInput {
+                        id: WindowId(1),
+                        text: "btn".to_owned(),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(state.search_query, "btn");
+
+            state.dirty = false;
+            state
+                .process_native_inputs(
+                    &mut app,
+                    &[NativeEvent::KeyPressed {
+                        id: WindowId(1),
+                        key: NativeKey::Backspace,
+                        shift: false,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(state.search_query, "bt");
+            assert!(state.dirty);
+
+            state.dirty = false;
+            state
+                .process_native_inputs(
+                    &mut app,
+                    &[NativeEvent::KeyPressed {
+                        id: WindowId(1),
+                        key: NativeKey::Escape,
+                        shift: false,
+                    }],
+                )
+                .unwrap();
+            assert!(state.search_query.is_empty());
+            assert!(state.dirty);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[test]
+        fn resolve_os_theme_prefers_high_contrast_then_dark_then_light() {
+            assert_eq!(resolve_os_theme(false, false), ThemeMode::Light);
+            assert_eq!(resolve_os_theme(true, false), ThemeMode::Dark);
+            assert_eq!(resolve_os_theme(false, true), ThemeMode::HighContrast);
+            assert_eq!(resolve_os_theme(true, true), ThemeMode::HighContrast);
         }
     }
 }

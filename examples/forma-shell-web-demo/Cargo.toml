@@ -23,7 +23,11 @@ forma-platform = { path = "../../crates/forma-platform", default-features = fals
 forma-render = { path = "../../crates/forma-render" }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
-forma-workbench = { path = "../forma-workbench", default-features = false, features = ["embedded-latin-font"] }
+forma-workbench = { path = "../forma-workbench", default-features = false }
+
+[features]
+default = []
+embedded-latin-font = ["forma-workbench/embedded-latin-font"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

@@ -416,7 +416,7 @@ unsafe extern "system" fn wnd_proc(
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_SETTINGCHANGE => {
-                    let setting = read_setting_name(lparam);
+                    let setting = (wparam == 0).then(|| read_setting_name(lparam)).flatten();
                     let flags = classify_setting_change(wparam as u32, setting.as_deref());
                     if flags.any() {
                         let dark = flags.theme && is_dark_mode();
@@ -666,6 +666,10 @@ unsafe fn apply_ime_window_position(hwnd: HWND) {
 }
 
 /// 从 `WM_SETTINGCHANGE` 的 `lParam` 有界读取 UTF-16 设置名(最多 64 单元,防无界扫描)。
+///
+/// # Safety
+/// Windows requires `wparam == 0` on `WM_SETTINGCHANGE` for a non-null `lparam` to point to a
+/// valid, readable, NUL-terminated UTF-16 string; the 64-unit cap bounds scanning.
 unsafe fn read_setting_name(lparam: LPARAM) -> Option<String> {
     if lparam == 0 {
         return None;
@@ -673,8 +677,9 @@ unsafe fn read_setting_name(lparam: LPARAM) -> Option<String> {
     let ptr = lparam as *const u16;
     let mut units = Vec::with_capacity(32);
     for idx in 0..64usize {
-        // SAFETY: caller runs inside wnd_proc for WM_SETTINGCHANGE where non-null lParam
-        // points to a NUL-terminated UTF-16 string; read_unaligned avoids alignment UB.
+        // SAFETY: caller enforces WM_SETTINGCHANGE with wparam == 0 and non-null lparam
+        // pointing to a readable NUL-terminated UTF-16 string; the 64-unit cap bounds scanning
+        // and read_unaligned avoids alignment UB.
         let ch = unsafe { core::ptr::read_unaligned(ptr.add(idx)) };
         if ch == 0 {
             break;

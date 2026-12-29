@@ -807,19 +807,23 @@ pub(super) const fn resolve_commit_buffer_scale(
     if desired_scale <= 1 {
         return 1;
     }
-    let expected_w = logical_w.saturating_mul(desired_scale);
-    let expected_h = logical_h.saturating_mul(desired_scale);
-    if buf_w == expected_w && buf_h == expected_h {
-        return desired_scale;
+    // Protocol safety: Wayland requires buffer dimensions to be exact multiples of buffer_scale.
+    if !buf_w.is_multiple_of(desired_scale) || !buf_h.is_multiple_of(desired_scale) {
+        return 1;
     }
-    if buf_w.is_multiple_of(desired_scale)
-        && buf_h.is_multiple_of(desired_scale)
-        && buf_w > logical_w
-        && buf_h > logical_h
-    {
-        return desired_scale;
+    let bw = buf_w as u64;
+    let bh = buf_h as u64;
+    let lw = logical_w as u64;
+    let lh = logical_h as u64;
+    let pw = lw.saturating_mul(desired_scale as u64);
+    let ph = lh.saturating_mul(desired_scale as u64);
+    let dist_phys = bw.abs_diff(pw).saturating_add(bh.abs_diff(ph));
+    let dist_logical = bw.abs_diff(lw).saturating_add(bh.abs_diff(lh));
+    if dist_phys < dist_logical {
+        desired_scale
+    } else {
+        1
     }
-    1
 }
 
 /// Tracks `zxdg_toplevel_decoration_v1` SSD/CSD negotiation with graceful fallback when

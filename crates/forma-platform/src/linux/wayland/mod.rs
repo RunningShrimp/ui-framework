@@ -412,6 +412,18 @@ impl WaylandWindowSurface {
         self.frame_pacers.clear();
     }
 
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    fn record_frame_done(
+        frame_pacers: &mut BTreeMap<u64, WaylandFramePacer>,
+        win_id: WindowId,
+        callback_ms: u32,
+    ) {
+        // Ignore late frame callbacks for windows that have already been closed.
+        if let Some(pacer) = frame_pacers.get_mut(&win_id.0) {
+            pacer.on_frame_done(callback_ms);
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     fn pump_wire_events(&mut self) {
         let Some(wire) = self.wire.as_mut() else {
@@ -420,10 +432,7 @@ impl WaylandWindowSurface {
         let dispatch_res = wire.dispatch_nonblocking();
         self.protocol.decoration_mode = wire.state.decoration_mode;
         for (win_id, callback_ms) in wire.state.frame_done_events.drain(..) {
-            self.frame_pacers
-                .entry(win_id.0)
-                .or_default()
-                .on_frame_done(callback_ms);
+            Self::record_frame_done(&mut self.frame_pacers, win_id, callback_ms);
         }
         for ev in wire.state.shell_events.drain(..) {
             match ev {

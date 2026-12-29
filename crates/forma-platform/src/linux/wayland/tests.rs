@@ -809,6 +809,11 @@ fn hidpi_wl_output_scale_updates_emit_scale_changed_and_size_shm_physically() {
     assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 2), 1);
     assert_eq!(resolve_commit_buffer_scale(320, 240, 321, 241, 2), 1);
     assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 1), 1);
+    // Slight 1x grow stays at scale 1; near-physical 2x stays at scale 2; odd dims fall back to 1.
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 802, 602, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1600, 1200, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1604, 1204, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1601, 1200, 2), 1);
 
     // Physical SHM buffer allocation uses logical * scale dimensions.
     assert_eq!(apply_scale_to_buffer_dims(320, 240, 2), (640, 480));
@@ -892,5 +897,10 @@ fn frame_callback_pacing_transitions_and_occluded_timeout_fallback() {
         .on_frame_requested(now_ns);
     assert!(!surface.is_frame_pacing_ready());
     surface.close(id).unwrap();
+    assert!(surface.is_frame_pacing_ready());
+    assert!(!surface.frame_pacers.contains_key(&id.0));
+    // Late wl_callback.done for a closed window must not re-insert a pacer entry.
+    WaylandWindowSurface::record_frame_done(&mut surface.frame_pacers, id, 49);
+    assert!(!surface.frame_pacers.contains_key(&id.0));
     assert!(surface.is_frame_pacing_ready());
 }
