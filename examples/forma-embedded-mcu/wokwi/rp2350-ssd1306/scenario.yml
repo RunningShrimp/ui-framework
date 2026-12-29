@@ -1,0 +1,7 @@
+name: FormaUI RP2350 SSD1306 OLED strip flush verification
+version: 1
+author: FormaUI
+steps:
+  # Match bare-metal StripRenderer output (see docs/acceptance/EMBEDDED-HARDWARE-PROOF.md).
+  - wait-serial: "strip=128B"
+  - wait-serial: "crc32=0x6af62b04"
