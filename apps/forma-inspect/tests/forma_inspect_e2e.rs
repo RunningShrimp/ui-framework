@@ -462,3 +462,115 @@ fn ergonomics_audit_breakdown_by_invariant() {
         "expected 0 app-owned EI-01/EI-02 violations, found: {app_owned_violations:?}"
     );
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn live_ax_server_wire_roundtrip_parses_audit_and_telemetry() {
+    use forma_inspect::client::{parse_audit_ergonomics_reply, parse_telemetry_reply};
+    use forma_kernel::Role;
+    use forma_layout::{Dimension, Style};
+
+    struct NoopActions;
+    impl forma_ax::AgentActionDispatcher for NoopActions {
+        fn describe(&self, _action: &str) -> Option<forma_ax::AgentActionSpec> {
+            None
+        }
+
+        fn invoke(
+            &mut self,
+            action: &str,
+            _payload: &forma_runtime::PayloadValue,
+        ) -> Result<forma_runtime::PayloadValue, FormaError> {
+            Err(FormaError::CapabilityDenied {
+                extension: String::from("test"),
+                reason: format!("unexpected action `{action}`"),
+            })
+        }
+    }
+
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(240.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    // Create an undersized button (10x10 < 24x24) so EI-01 produces a real violation.
+    let small_btn = engine.create_node();
+    engine
+        .set_style(
+            small_btn,
+            Style {
+                size: Size {
+                    width: Dimension::length(10.0),
+                    height: Dimension::length(10.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .insert_child(root, small_btn, forma_kernel::InsertPos::Append)
+        .unwrap();
+    engine.register_ax(small_btn, Role::Button, "Tiny").unwrap();
+
+    let graph = ReactiveGraph::new();
+    let _ = engine.tick(&graph, root).unwrap();
+
+    let mut hitl = forma_runtime::HitlLedger::new();
+    let mut actions = NoopActions;
+    // Note: `forma_ax` exposes `AxServer::handle_line` (no `McpServer`/`handle_jsonrpc_value`).
+    let mut server = forma_ax::AxServer::with_initialized_session();
+    let mut ctx = forma_ax::AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+
+    let audit_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": forma_ax::TOOL_AUDIT_ERGONOMICS, "arguments": {} },
+    });
+    let audit_resp = server
+        .handle_line(&mut ctx, &audit_req.to_string())
+        .expect("audit response");
+    assert_eq!(audit_resp["result"]["isError"], false);
+    let issues = parse_audit_ergonomics_reply(&audit_resp["result"].to_string())
+        .expect("live audit_ergonomics reply must parse");
+    assert!(
+        !issues.is_empty(),
+        "expected >= 1 real EI violation from live AxServer, got empty"
+    );
+
+    let tel_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": forma_ax::TOOL_QUERY_TELEMETRY, "arguments": {} },
+    });
+    let tel_resp = server
+        .handle_line(&mut ctx, &tel_req.to_string())
+        .expect("telemetry response");
+    assert_eq!(tel_resp["result"]["isError"], false);
+    let (frame_ms, rss_mb) = parse_telemetry_reply(&tel_resp["result"].to_string())
+        .expect("live query_telemetry reply must parse");
+    assert!(
+        frame_ms.is_finite() && frame_ms >= 0.0,
+        "frame_ms={frame_ms}"
+    );
+    assert!(rss_mb.is_finite() && rss_mb >= 0.0, "rss_mb={rss_mb}");
+}

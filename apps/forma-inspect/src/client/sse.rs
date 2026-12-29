@@ -33,6 +33,7 @@ pub struct SseCoalescer {
     current_data: Vec<String>,
     current_data_bytes: usize,
     oversized_frame: bool,
+    discarding_line: bool,
     dropped_oversized_frames: u64,
     pending: Option<SseEvent>,
     last_emit_ns: Option<u64>,
@@ -50,6 +51,7 @@ impl SseCoalescer {
             current_data: Vec::new(),
             current_data_bytes: 0,
             oversized_frame: false,
+            discarding_line: false,
             dropped_oversized_frames: 0,
             pending: None,
             last_emit_ns: None,
@@ -66,16 +68,25 @@ impl SseCoalescer {
                 continue;
             }
             if ch == '\n' {
+                if self.discarding_line {
+                    self.discarding_line = false;
+                    continue;
+                }
                 let line = std::mem::take(&mut self.line_buf);
                 if let Some(ev) = self.process_line(&line, now_ns)
                     && let Some(out) = self.push_event(ev)
                 {
                     emitted.push(out);
                 }
-            } else if !self.oversized_frame {
+            } else if self.oversized_frame {
+                // Track non-empty trailing lines in an oversized frame so their `\n`
+                // does not close the frame prematurely before the blank-line terminator.
+                self.discarding_line = true;
+            } else {
                 // Check final UTF-8 byte length BEFORE pushing so oversized lines drop the frame.
                 if self.line_buf.len().saturating_add(ch.len_utf8()) > MAX_SSE_FRAME_BYTES {
                     self.oversized_frame = true;
+                    self.discarding_line = true;
                     self.line_buf.clear();
                     self.current_data.clear();
                     self.current_data_bytes = 0;
@@ -92,6 +103,7 @@ impl SseCoalescer {
         if line.is_empty() {
             if self.oversized_frame {
                 self.oversized_frame = false;
+                self.discarding_line = false;
                 self.current_event.clear();
                 self.current_data.clear();
                 self.current_data_bytes = 0;
@@ -237,5 +249,48 @@ mod tests {
         let valid = coalescer.feed_chunk("data: ok\n\n", 100_000_000);
         assert_eq!(valid.len(), 1);
         assert_eq!(valid[0].data, "ok");
+    }
+
+    #[test]
+    fn sse_drops_multiline_intraline_overflow_without_orphan_event() {
+        let mut coalescer = SseCoalescer::new();
+        let overflow = format!(
+            "event: x\ndata: {}\ndata: trailing\n\n",
+            "a".repeat(MAX_SSE_FRAME_BYTES + 16)
+        );
+        assert!(coalescer.feed_chunk(&overflow, 0).is_empty());
+        assert!(coalescer.flush_due(100_000_000).is_none());
+        assert_eq!(coalescer.dropped_oversized_frames(), 1);
+
+        let after = coalescer.feed_chunk("event: ok\ndata: after\n\n", 200_000_000);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].event, "ok");
+        assert_eq!(after[0].data, "after");
+    }
+
+    #[test]
+    fn sse_drops_multiline_overflow_with_multiple_trailing_lines() {
+        let mut coalescer = SseCoalescer::new();
+        let overflow = format!(
+            "event: x\ndata: {}\ndata: trailing\ndata: more\n\n",
+            "c".repeat(MAX_SSE_FRAME_BYTES + 16)
+        );
+        assert!(coalescer.feed_chunk(&overflow, 0).is_empty());
+        assert!(coalescer.flush_due(100_000_000).is_none());
+        assert_eq!(coalescer.dropped_oversized_frames(), 1);
+
+        let after = coalescer.feed_chunk("event: ok\ndata: clean\n\n", 200_000_000);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].event, "ok");
+        assert_eq!(after[0].data, "clean");
+    }
+
+    #[test]
+    fn sse_drops_single_line_overflow_cleanly() {
+        let mut coalescer = SseCoalescer::new();
+        let overflow = format!("data: {}\n\n", "b".repeat(MAX_SSE_FRAME_BYTES + 16));
+        assert!(coalescer.feed_chunk(&overflow, 0).is_empty());
+        assert!(coalescer.flush_due(100_000_000).is_none());
+        assert_eq!(coalescer.dropped_oversized_frames(), 1);
     }
 }
