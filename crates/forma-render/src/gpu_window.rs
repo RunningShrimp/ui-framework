@@ -271,7 +271,7 @@ pub struct GpuWindowBackend {
     offscreen: Option<wgpu::Texture>,
     /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
     damage_offscreen: Option<wgpu::Texture>,
-    fonts: HashMap<u64, Arc<[u8]>>,
+    fonts: HashMap<u64, crate::gpu::CachedFont>,
     missing_font_count: u64,
     blur: crate::dual_kawase::DualKawasePipelines,
     /// 可选 `wgpu::PipelineCache`（仅适配器支持 `wgpu::Features::PIPELINE_CACHE` 且非 `wasm32` 时启用）。
@@ -595,7 +595,7 @@ impl GpuWindowBackend {
                 reason: format!("invalid font bytes for font_id={font_id}"),
             });
         }
-        self.fonts.insert(font_id, bytes);
+        crate::gpu::insert_cached_font(&mut self.fonts, font_id, bytes);
         Ok(())
     }
 
@@ -1214,6 +1214,46 @@ mod tests {
             super::damage_copy_origins(r(0.0, 0.0, 0.0, 10.0), 100, 100),
             None
         );
+    }
+
+    #[test]
+    fn gpu_window_cached_font_preserves_blob_id_across_reregistration() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let make_font = || -> Arc<[u8]> {
+            let mut f = vec![0u8; 12 + 16];
+            f[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            f[4..6].copy_from_slice(&1u16.to_be_bytes());
+            f[12..16].copy_from_slice(b"head");
+            f[20..24].copy_from_slice(&28u32.to_be_bytes());
+            f[24..28].copy_from_slice(&0u32.to_be_bytes());
+            Arc::from(f)
+        };
+
+        let font_a = make_font();
+        let font_b = make_font();
+        let mut fonts = HashMap::new();
+        crate::gpu::insert_cached_font(&mut fonts, 11, Arc::clone(&font_a));
+        let first_id = fonts.get(&11).unwrap().blob_id();
+
+        crate::gpu::insert_cached_font(&mut fonts, 11, Arc::clone(&font_a));
+        assert_eq!(fonts.get(&11).unwrap().blob_id(), first_id);
+
+        crate::gpu::insert_cached_font(&mut fonts, 11, font_b);
+        assert_ne!(fonts.get(&11).unwrap().blob_id(), first_id);
+
+        let mut scene = vello::Scene::new();
+        let mut missing = 0u64;
+        let dc = crate::gpu::encode_items_with_fonts(
+            &mut scene,
+            &[],
+            (64.0, 64.0),
+            &fonts,
+            &mut missing,
+        );
+        assert_eq!(dc, 0);
+        assert_eq!(missing, 0);
     }
 
     fn upload_bitmap_stub_probe(

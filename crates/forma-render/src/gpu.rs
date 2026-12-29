@@ -30,46 +30,38 @@ struct ReadbackCache {
 
 /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿图集缓存。
 #[derive(Debug)]
-struct CachedFont {
+pub(crate) struct CachedFont {
     bytes: Arc<[u8]>,
     blob: vello::peniko::Blob<u8>,
 }
 
-/// 字体查找视图:同时兼容 `GpuBackend` 的稳定 `CachedFont` 缓存与 `gpu_window` 的原始字节表。
-#[derive(Clone, Copy)]
-enum FontTable<'a> {
-    Cached(&'a HashMap<u64, CachedFont>),
-    Raw(&'a HashMap<u64, Arc<[u8]>>),
-}
-
-impl FontTable<'_> {
-    fn resolve(self, font_id: u64, font_index: u32) -> Option<vello::peniko::FontData> {
-        match self {
-            Self::Cached(map) => {
-                let cached = map.get(&font_id)?;
-                if !crate::common::is_valid_font_bytes(&cached.bytes, font_index) {
-                    return None;
-                }
-                Some(vello::peniko::FontData::new(
-                    cached.blob.clone(),
-                    font_index,
-                ))
-            }
-            Self::Raw(map) => {
-                let bytes = map.get(&font_id)?;
-                if !crate::common::is_valid_font_bytes(bytes, font_index) {
-                    return None;
-                }
-                Some(vello::peniko::FontData::new(
-                    crate::common::shared_blob(bytes),
-                    font_index,
-                ))
-            }
-        }
+#[cfg(test)]
+impl CachedFont {
+    pub(crate) fn blob_id(&self) -> u64 {
+        self.blob.id()
     }
 }
 
-fn insert_cached_font(fonts: &mut HashMap<u64, CachedFont>, font_id: u64, bytes: Arc<[u8]>) {
+fn resolve_cached_font(
+    fonts: &HashMap<u64, CachedFont>,
+    font_id: u64,
+    font_index: u32,
+) -> Option<vello::peniko::FontData> {
+    let cached = fonts.get(&font_id)?;
+    if !crate::common::is_valid_font_bytes(&cached.bytes, font_index) {
+        return None;
+    }
+    Some(vello::peniko::FontData::new(
+        cached.blob.clone(),
+        font_index,
+    ))
+}
+
+pub(crate) fn insert_cached_font(
+    fonts: &mut HashMap<u64, CachedFont>,
+    font_id: u64,
+    bytes: Arc<[u8]>,
+) {
     if fonts
         .get(&font_id)
         .is_some_and(|existing| Arc::ptr_eq(&existing.bytes, &bytes))
@@ -112,7 +104,7 @@ pub(crate) fn encode_items_with_fonts(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
-    fonts: &HashMap<u64, Arc<[u8]>>,
+    fonts: &HashMap<u64, CachedFont>,
     missing_font_count: &mut u64,
 ) -> u32 {
     encode_items_with_bounds(scene, items, viewport, fonts, missing_font_count)
@@ -123,23 +115,7 @@ pub(crate) fn encode_items_with_bounds(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
-    fonts: &HashMap<u64, Arc<[u8]>>,
-    missing_font_count: &mut u64,
-) -> u32 {
-    encode_items_inner(
-        scene,
-        items,
-        viewport,
-        FontTable::Raw(fonts),
-        missing_font_count,
-    )
-}
-
-fn encode_items_inner(
-    scene: &mut vello::Scene,
-    items: &[forma_kernel::SceneItem],
-    viewport: (f64, f64),
-    fonts: FontTable<'_>,
+    fonts: &HashMap<u64, CachedFont>,
     missing_font_count: &mut u64,
 ) -> u32 {
     use forma_kernel::{ImageFit, Paint, SceneItem};
@@ -398,7 +374,7 @@ fn encode_items_inner(
                 {
                     continue;
                 }
-                let Some(font) = fonts.resolve(run.font_id, run.font_index) else {
+                let Some(font) = resolve_cached_font(fonts, run.font_id, run.font_index) else {
                     *missing_font_count = missing_font_count.saturating_add(1);
                     continue;
                 };
@@ -494,38 +470,7 @@ pub(crate) fn render_items_with_blur(
     target: &wgpu::Texture,
     width: u32,
     height: u32,
-    fonts: &HashMap<u64, Arc<[u8]>>,
-    missing_font_count: &mut u64,
-    items: &[forma_kernel::SceneItem],
-    extension: &str,
-) -> Result<u32, FormaError> {
-    render_items_with_blur_inner(
-        scene,
-        renderer_mtx,
-        blur,
-        device,
-        queue,
-        target,
-        width,
-        height,
-        FontTable::Raw(fonts),
-        missing_font_count,
-        items,
-        extension,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_items_with_blur_inner(
-    scene: &mut vello::Scene,
-    renderer_mtx: &std::sync::Mutex<vello::Renderer>,
-    blur: &mut DualKawasePipelines,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    target: &wgpu::Texture,
-    width: u32,
-    height: u32,
-    fonts: FontTable<'_>,
+    fonts: &HashMap<u64, CachedFont>,
     missing_font_count: &mut u64,
     items: &[forma_kernel::SceneItem],
     extension: &str,
@@ -550,7 +495,7 @@ fn render_items_with_blur_inner(
                          blur_slot: &mut usize|
      -> Result<u32, FormaError> {
         scene.reset();
-        let dc = encode_items_inner(scene, seg_items, viewport, fonts, missing);
+        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, missing);
         let dst_tex = if *rendered_any {
             match blur.overlay_tex.as_ref() {
                 Some(t) if t.width() == width && t.height() == height => t.clone(),
@@ -782,7 +727,7 @@ impl GpuBackend {
             cache.latest = None;
         }
 
-        let draw_calls = render_items_with_blur_inner(
+        let draw_calls = render_items_with_blur(
             &mut self.scene,
             &self.renderer,
             &mut self.blur,
@@ -791,7 +736,7 @@ impl GpuBackend {
             &texture,
             width,
             height,
-            FontTable::Cached(&self.fonts),
+            &self.fonts,
             &mut self.missing_font_count,
             &frame.items,
             "render-gpu",
@@ -1346,7 +1291,7 @@ mod tests {
             f
         };
         let mut fonts = HashMap::new();
-        fonts.insert(11u64, Arc::<[u8]>::from(font_bytes));
+        super::insert_cached_font(&mut fonts, 11u64, Arc::<[u8]>::from(font_bytes));
         let mut missing = 0u64;
         let mut scene = vello::Scene::new();
         let unknown = SceneItem::GlyphRun {

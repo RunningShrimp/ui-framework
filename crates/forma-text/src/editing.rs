@@ -16,9 +16,9 @@ static SHARED_FONT_REGISTRY_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn shared_font_registry() -> &'static Mutex<TextEngine> {
     SHARED_FONT_REGISTRY.get_or_init(|| {
-        SHARED_FONT_REGISTRY_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
         let mut engine = TextEngine::new();
         engine.register_embedded_noto_sans();
+        SHARED_FONT_REGISTRY_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
         Mutex::new(engine)
     })
 }

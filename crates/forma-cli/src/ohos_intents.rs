@@ -355,5 +355,33 @@ mod tests {
                 .code,
             EXIT_USAGE
         );
+
+        let dup_intent_name = r#"{"commands":[
+            {"command_id": 1, "name": "a.one", "intent_name": "SharedIntent", "risk_tier": "read_only"},
+            {"command_id": 2, "name": "a.two", "intent_name": "SharedIntent", "risk_tier": "read_only"}
+        ]}"#;
+        assert_eq!(
+            generate_insight_intents_from_manifest(dup_intent_name)
+                .unwrap_err()
+                .code,
+            EXIT_USAGE
+        );
+
+        let array_schema =
+            r#"{"commands":[{"name": "a.one", "risk_tier": "read_only", "input_schema": [1, 2]}]}"#;
+        assert_eq!(
+            generate_insight_intents_from_manifest(array_schema)
+                .unwrap_err()
+                .code,
+            EXIT_USAGE
+        );
+
+        let punctuation_only = r#"{"commands":[{"name": "...", "risk_tier": "read_only"}]}"#;
+        assert_eq!(
+            generate_insight_intents_from_manifest(punctuation_only)
+                .unwrap_err()
+                .code,
+            EXIT_USAGE
+        );
     }
 }
