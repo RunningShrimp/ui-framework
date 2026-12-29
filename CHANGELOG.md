@@ -4,6 +4,20 @@ All notable changes to FormaUI are documented in this file.
 
 ## [Unreleased]
 
+- **Wave 24 8-platform P0 hemostasis, capability unblock & review sign-off (`d569306`, `0778499`, `6f49db9`)** ([plan](docs/superpowers/plans/2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md)):
+  - **24A (`d569306`, 6 files, `+158/-4`)**: Recorded 8-platform audit and roadmap, replaced banner in `docs/acceptance/RELEASE-SIGN-OFF.md`, prepared platform Cargo features (`NSAppearance`, `Win32_Graphics_Dwm`, `Performance`), and extended `rquickjs/bindgen` targets; `wgpu/dx12` deferred to Wave 25 (`range-alloc` absent from offline `Cargo.lock`/registry cache).
+  - **24B (`0778499`, 24 files, `+2775/-404`)**: Executed 5 parallel workers fixing GPU window format negotiation (`forma-render`), macOS lifecycle/shortcut/appearance handling, Win32 `!Send + !Sync`/DWM/IME/VK safety, HarmonyOS API 26 NDK ABI & multi-window + `bindings/forma-ohos-napi` skeleton, and Android/iOS/Web/`forma-design`/`forma-ax` P0 gaps. `llvm-nm -u` verified `OH_CursorInfo_Create`/`Destroy` and `OH_ArkUI_AccessibilityElementInfoSetElementId` cleanly linked (`0778499`).
+  - **24C-Fix (`6f49db9`, 13 files, `+754/-123`)**: Closed 2 Critical + 4 Important review findings (HiDPI regressions, Win32 IME, iOS single-window lifecycle, `forma.js` `NaN`, wasm clock export `set_monotonic_clock_ns`) and upgraded `scripts/test-ohos-hap.sh` to a 26-test harness.
+  - **Independent review (`75f69d26`)**: Scoped re-review of `0778499..6f49db9` returned **`APPROVE`** (`0 Critical, 0 Important`, zero prod `unwrap`/`expect`, zero personal absolute paths, `Cargo.lock` untouched / `uniffi == 0`).
+  - **Verified matrix (`6f49db9`)**:
+    - macOS `forma-render --features gpu`: **48 passed / 0 failed** (live GPU `Bgra8Unorm` WGSL blit pipeline verified, `0 SKIPPED`).
+    - macOS `forma-platform --features gpu`: **123 passed / 0 failed** + `backdrop` `2/2`.
+    - Windows `x86_64-pc-windows-gnu` `forma-render --features gpu`: `cargo check` exit `0`, `0` warnings (`Win32Hwnd` `wgpu::rwh` arm).
+    - iOS `27.2` Simulator (`iPhone 18 Pro`): **106 passed / 0 failed** (`16/16` `ios::*`, incl. `ios_surface_rejects_second_open_while_window_is_active` & `ios_surface_reopen_after_close_presents_to_new_window`, `0` warnings).
+    - HarmonyOS NEXT `Mate 90 Pro` (API `26`, `OpenHarmony-7.0.0.130`): `scripts/test-ohos-hap.sh` exit `0` (`1m24s`), `DLSYM_SUMMARY ok=5/5` (incl. `OH_CursorInfo_Create` & `OH_CursorInfo_Destroy`), `FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5` (all 4 new Wave 24B tests `ok`, clean JSON-verified shutdown of all 5 emulators).
+    - Parallels `Windows 11` Prism `x86-64`: **101 passed / 0 failed** (`15/15` `win32::*`, `0.39s`, incl. `win32_surface_ime_state_is_isolated_per_window_and_cleared_on_close`, `win32_surface_empty_preedit_followed_by_ime_end_emits_single_cancel`, `win32_surface_is_not_send_or_sync`).
+  - **Pending / caveats**: Final post-doc dual gate is **pending final HEAD gate**; VM/emulator verification != physical silicon sign-off (`pending-physical-board` / `pending-commercial-agc` unchanged); `wgpu/dx12` deferred to Wave 25 (`range-alloc` absent from offline `Cargo.lock`/registry cache); `forma-embedded-rpi` `'备'` glyph regeneration deferred cleanly (`generated_font.rs` out of Wave 24B5 scope); `set_monotonic_clock_ns` + `web-sys/Performance` exported and ready for Wave 25 Web host wiring.
+
 - **Wave 23 convergence, HarmonyOS AppSpawn verification & `v1.0` lock (`0fea54b`, `ceb80a3`, `dc3077d`)** ([plan](docs/superpowers/plans/2026-12-29-wave-23-convergence-and-v1-lock.md)):
   - **23A (`0fea54b`)**:
     - Split `crates/forma-platform/src/linux/wayland.rs` (3,356 lines) into `crates/forma-platform/src/linux/wayland/{mod,state,wire,tests}.rs` (`772` / `766` / `1,105` / `722` lines; `0` `unsafe`, `0` prod `unwrap`/`expect`, preserving `#[cfg(unix)]` on `xdg_runtime_dir_validation_rejects_missing_relative_and_traversal`).

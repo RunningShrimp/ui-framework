@@ -3,6 +3,7 @@
 > **基线**: `7cbc80d`（分支 `feat/wave24-8-platform-p0-and-capabilities`）
 > **审计依据**: [`docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md`](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md)
 > **硬约束**: 遵循 `AGENTS.md` 四步工作流与 L0–L4 DAG（`ADR-018`）、`ADR-025` v1.0 契约冻结（`tests/parity/tests/v1_contract_freeze.rs`）；零 `unwrap`/`expect`、零未批准 `unsafe`、根 `Cargo.lock` 中 `uniffi` 计数恒为 `0`。
+> **当前状态（Wave 24C）**: `24A`（`d569306`）、`24B`（`0778499`）、`24C-Fix`（`6f49db9`）已完成；独立复审 `75f69d26` 结论 **`APPROVE`**（`0 Critical, 0 Important`）；`24C-Docs` 记录中，**最终文档后双平台 HEAD 门禁待执行（pending final HEAD gate）**。
 
 ---
 
@@ -39,6 +40,27 @@ flowchart LR
 ### 24A 已知阻断记录
 - `crates/forma-render/Cargo.toml` 的 `wgpu/dx12` 特性在离线 `cargo check -p forma-render --features gpu --offline` 中失败（缺未入锁的 `range-alloc`），已干净回退，待 Wave 25 经 `DEPENDENCY-REGISTRY.md` 评审与联网锁包后单独引入。
 - `crates/forma-runtime-ts` 对 Android/iOS/OHOS/Windows ARM64 开启 `rquickjs/bindgen` 后，各交叉构建环境须具备 `libclang` 与对应 `BINDGEN_EXTRA_CLANG_ARGS`。
+
+### 24C 独立审查与实测矩阵（`6f49db9`）
+
+- **提交链路**：`d569306`（Wave 24A 文档/清单/Cargo 特性，6 文件，`+158/-4`）→ `0778499`（Wave 24B 5 路并行修复，24 文件，`+2775/-404`）→ `6f49db9`（Wave 24C-Fix 关闭 2 项 Critical + 4 项 Important 审查发现并升级 `scripts/test-ohos-hap.sh` 至 26 项自检，13 文件，`+754/-123`）。
+- **独立复审（`75f69d26`）**：针对 `0778499..6f49db9` 的限定范围复审返回 **`APPROVE`**（`0 Critical, 0 Important`；零生产 `unwrap`/`expect`；零个人绝对路径；根 `Cargo.lock` 未改动且 `uniffi == 0`）。
+
+| 验证项 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| macOS `forma-render --features gpu` | `6f49db9` | **48 passed / 0 failed** | 实测 live GPU `Bgra8Unorm` WGSL blit 管线通过，`0 SKIPPED` |
+| macOS `forma-platform --features gpu` | `6f49db9` | **123 passed / 0 failed** | 另 `backdrop` `2/2` |
+| Windows `x86_64-pc-windows-gnu` `forma-render --features gpu` | `6f49db9` | `cargo check` exit `0`（0 warnings） | `Win32Hwnd` `wgpu::rwh` 分支编译通过 |
+| iOS `27.2` Simulator（`iPhone 18 Pro`） | `6f49db9` | **106 passed / 0 failed** | `16/16` `ios::*`（含 `ios_surface_rejects_second_open_while_window_is_active` 与 `ios_surface_reopen_after_close_presents_to_new_window`），`0` warnings |
+| HarmonyOS NEXT `Mate 90 Pro`（API `26`，`OpenHarmony-7.0.0.130`） | `6f49db9`（符号核验 `0778499`） | `scripts/test-ohos-hap.sh` exit `0`（`1m24s`） | `DLSYM_SUMMARY ok=5/5`（含 `OH_CursorInfo_Create` 与 `OH_CursorInfo_Destroy`）；`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`（4 项新增 Wave 24B 测试全 `ok`，5 台模拟器 JSON 校验干净关闭）；`llvm-nm -u` 确认 `OH_CursorInfo_Create`/`Destroy` 与 `OH_ArkUI_AccessibilityElementInfoSetElementId` 干净链接（`0778499`） |
+| Parallels `Windows 11` Prism `x86-64` | `6f49db9` | **101 passed / 0 failed** | `15/15` `win32::*`（`0.39s`，含 `win32_surface_ime_state_is_isolated_per_window_and_cleared_on_close`、`win32_surface_empty_preedit_followed_by_ime_end_emits_single_cancel`、`win32_surface_is_not_send_or_sync`） |
+| 最终文档后双平台 HEAD 门禁 | pending | **pending final HEAD gate** | 待 24C-Docs 提交后执行 macOS + Podman `rust:1.99-trixie` 全量门禁 |
+
+- **诚实边界与顺延项**：
+  - 虚拟机与模拟器验证不替代物理硅片签收（`pending-physical-board` / `pending-commercial-agc` 不变）。
+  - `wgpu/dx12` 顺延至 Wave 25（离线 `Cargo.lock`/registry 缓存缺 `range-alloc`）。
+  - `forma-embedded-rpi` `'备'` 字形重生成干净顺延（`generated_font.rs` 不在 Wave 24B5 范围内）。
+  - `set_monotonic_clock_ns` 与 `web-sys/Performance` 已导出就绪，待 Wave 25 Web 宿主接线。
 
 ---
 

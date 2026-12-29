@@ -10,7 +10,7 @@
 | Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`) | **Wave 18 已闭环（`verified-vm-drm`）**（`podman-machine-default` Linux `7.2.7` + `vkms` 120 帧 `60.00 FPS` + 零卡顿 `/dev/uinput` 热插拔；stripped ELF `529,240 B`，冷启动 `24.07–32.50 ms`） | 层级 2：UTM 或 `qemu-system-aarch64 -M virt,accel=hvf -cpu host -device virtio-gpu-pci`；证据见 [`rpi-vkms-vblank.csv`](./evidence/rpi-vkms-vblank.csv) 与 [`rpi-vkms-first-frame.png`](./evidence/rpi-vkms-first-frame.png) | 物理树莓派冷启动 `< 100 ms`、真实 `vc4-kms-v3d` HDMI VBlank 与 USB/I2C 触摸面板（`pending-physical-board`） |
 | RP2350 (Cortex-M33 / Hazard3 + SSD1306 SPI OLED) | **Wave 18–19 已闭环（`verified-qemu-spi`）**（`mps2-an505` Cortex-M33 PL022 SSP0 `pl022_writes=1067`，`ELF=50,808 B`，`heap_used=15,168 B` [`-74.4%` vs `59,232 B`]，`tick_frame_done_cs_high=176,360` [`-52.5%` vs `371,580`]，`crc32=0x6af62b04`；CI 已接线 `thumbv8m.main-none-eabihf`） | Wokwi 配置已落仓 `examples/forma-embedded-mcu/wokwi/rp2350-ssd1306/`（`board-pi-pico-2` + `board-ssd1306`）；波形证据见 [`rp2350-m33-ssd1306-spi.csv`](./evidence/rp2350-m33-ssd1306-spi.csv) / [`.vcd`](./evidence/rp2350-m33-ssd1306-spi.vcd) / [`.png`](./evidence/rp2350-m33-ssd1306-waveform.png) | 物理 SSD1306 列优先 GDDRAM 转置、真实 SPI 时钟/上电复位至首帧 CS-low 波形与物理 OLED 对比度（`pending-physical-board`） |
 | ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT) | **Wave 18–19 已闭环（`verified-qemu-spi`，RV32 `virt`）**（`St7789SpiSink` `320x240` `Rgb565Le`，`data=153,600B`，`ELF=119,168 B`，`heap_used=31,584 B` [`-85.8%` vs `222,528 B`]，`done_cyc=40,472,000` [`-70.2%` vs `135,699,000`]，`crc32=0x826effc9`）；上游 `qemu-system-xtensa` (QEMU `11.1.4`) 不含 `esp32s3` 机型 | 官方 Espressif QEMU fork (`espressif/qemu`, `esp_lcd_qemu_rgb`)；Wokwi `examples/forma-embedded-mcu/wokwi/esp32s3-st7789/`；波形证据见 [`esp32-rv32-st7789-spi.csv`](./evidence/esp32-rv32-st7789-spi.csv) / [`.vcd`](./evidence/esp32-rv32-st7789-spi.vcd) / [`.png`](./evidence/esp32-rv32-st7789-waveform.png) | 物理 ESP32-S3 SPI DMA 吞吐、ST7789 `MADCTL` `MV` 横屏与 `SWRESET`/`SLPOUT` 延时（~120–150 ms）及实板冷启动（`pending-physical-board`） |
-| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **Wave 18 & 23B 已闭环（`verified-dev-cert` / `verified-emulator`）**（`Mate 90 Pro` API `26`；`self-signed` `.hap` `437,386 B` `hdc install`/dump/uninstall 全通；`openharmony-sdk` `439,085 B` 验签通过并触发 BMS `9568332` 签名不一致检查；`forma-ohos-bench` 5x `0.179–59.883 ms`；Wave 23B AppSpawn `.hap` `dlopen` 实测 `22/22` `harmonyos::*` 测试与 `3/3` `dlsym`） | 直接调用 `Emulator -noWindow -hdcPort 10000` + `clang --target=aarch64-linux-ohos` + `restool` / `app_packing_tool.jar` + `scripts/ohos-package-release.sh --gen-dev-certs` + `scripts/test-ohos-hap.sh` + `hdc` | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（`pending-commercial-agc`，注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-physical-board`） |
+| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **Wave 18 / 23B / 24C 已闭环（`verified-dev-cert` / `verified-emulator`）**（`Mate 90 Pro` API `26`；`self-signed` `.hap` `437,386 B` `hdc install`/dump/uninstall 全通；`openharmony-sdk` `439,085 B` 验签通过并触发 BMS `9568332` 签名不一致检查；`forma-ohos-bench` 5x `0.179–59.883 ms`；Wave 23B AppSpawn `.hap` `22/22` 与 `3/3` `dlsym`；Wave 24C `6f49db9` 实测 `26/26` `harmonyos::*` 与 `5/5` `dlsym`） | 直接调用 `Emulator -noWindow -hdcPort 10000` + `clang --target=aarch64-linux-ohos` + `restool` / `app_packing_tool.jar` + `scripts/ohos-package-release.sh --gen-dev-certs` + `scripts/test-ohos-hap.sh` + `hdc` | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（`pending-commercial-agc`，注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-physical-board`） |
 
 ## 2. 分目标方案说明
 
@@ -104,6 +104,9 @@
     - 沙箱限制：`normal_hap` SELinux 明确拦截对包内 `libs/arm64/` 与 `cacheDir` 的 `execve`（`errno=13`），因此不能在 `normal_hap` 中直接运行独立测试二进制；
     - 进程内 `dlopen` 运行：**`22/22` `harmonyos::*` 测试通过**（`5/5` Wave 22 `ffi` + `5/5` Wave 22 `surface` + `12/12` 既有测试，`0 failed`）；`dc3077d` 加固后复测：`DLSYM_SUMMARY ok=3/3`、`FORMA_TEST_RESULT passed=22 failed=0 exec_rc=127 sym_ok=3/3`，并干净卸载。
   - 边界声明：模拟器与 VM 验证不替代物理实板签收（`pending-physical-board` 与 `pending-commercial-agc` 状态保持不变）。
+- **Wave 24C AppSpawn `.hap` 26 项自检实测（`0778499` / `6f49db9`，`verified-dev-cert` / `verified-emulator`，`Mate 90 Pro`）**：
+  - 符号链接核验（`0778499`）：`llvm-nm -u` 确认 `OH_CursorInfo_Create`、`OH_CursorInfo_Destroy` 与 `OH_ArkUI_AccessibilityElementInfoSetElementId` 干净链接。
+  - AppSpawn 实测（`6f49db9`，API `26`，`OpenHarmony-7.0.0.130`）：`scripts/test-ohos-hap.sh` exit `0`（`1m24s`），**`DLSYM_SUMMARY ok=5/5`**（含 `OH_CursorInfo_Create` 与 `OH_CursorInfo_Destroy`），**`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`**（全部 4 项新增 Wave 24B 测试 `ok`）；结束后经 JSON 校验确认全部 5 台模拟器干净关闭。
 - **开源补充**：OpenHarmony `arm64_virt` QEMU 镜像适合验证底层 NAPI 与 OS 适配层，但不包含商业 HarmonyOS NEXT 的 HMAF/AGC 能力。
 - **待闭环与商业发布边界**：仍需将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH`；正式上架所需的商业 AGC 签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`（严禁入仓，**`pending-commercial-agc`**），物理 HarmonyOS 真机签收标记 **`pending-physical-board`**。
 
@@ -167,3 +170,19 @@
 > **已知说明**：
 > - `forma-platform` 的 Windows 测试已包含在全量 75 项 `forma_platform_test.exe` 运行中并通过；后续按 `windows` 过滤重跑时触发了 Parallels CLI 的 `PrlJob_GetResult: Invalid argument` 怪癖。
 > - `x86_64-pc-windows-gnu` 交叉编译发现的 `crates/forma-ax/src/live.rs:12` 未使用 `Path` 导入警告已在本分支（`feat/wave16-pd-vm-evidence`）通过 `#[cfg(unix)]` 门控修复。
+
+## 5. Wave 24C 跨平台实测增量矩阵（`6f49db9`）
+
+> **证据边界与独立审查**：提交链路 `d569306`（Wave 24A，6 文件，`+158/-4`）→ `0778499`（Wave 24B，24 文件，`+2775/-404`）→ `6f49db9`（Wave 24C-Fix，13 文件，`+754/-123`）；独立复审 `75f69d26` 结论 **`APPROVE`**（`0 Critical, 0 Important`，零生产 `unwrap`/`expect`，零个人绝对路径，根 `Cargo.lock` 未改动且 `uniffi == 0`）。虚拟机/模拟器结果不替代真实物理硅片签收（`pending-physical-board` / `pending-commercial-agc` 状态保持不变）。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| macOS `forma-render --features gpu` | `6f49db9` | **48 passed / 0 failed** | live GPU `Bgra8Unorm` WGSL blit 管线实测通过，`0 SKIPPED` |
+| macOS `forma-platform --features gpu` | `6f49db9` | **123 passed / 0 failed** | 另 `backdrop` `2/2` |
+| Windows `x86_64-pc-windows-gnu` `forma-render --features gpu` | `6f49db9` | `cargo check` exit `0`（0 warnings） | `Win32Hwnd` `wgpu::rwh` 分支编译通过 |
+| iOS `27.2` Simulator（`iPhone 18 Pro`） | `6f49db9` | **106 passed / 0 failed** | `16/16` `ios::*`（含 `ios_surface_rejects_second_open_while_window_is_active` 与 `ios_surface_reopen_after_close_presents_to_new_window`），`0` warnings |
+| HarmonyOS NEXT `Mate 90 Pro`（API `26`，`OpenHarmony-7.0.0.130`） | `6f49db9`（符号 `0778499`） | `scripts/test-ohos-hap.sh` exit `0`（`1m24s`） | `DLSYM_SUMMARY ok=5/5`（含 `OH_CursorInfo_Create` 与 `OH_CursorInfo_Destroy`）；`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`（全部 4 项 Wave 24B 新增测试 `ok`，5 台模拟器 JSON 校验干净关闭）；`llvm-nm -u` 验证 `OH_CursorInfo_Create`/`Destroy` 与 `OH_ArkUI_AccessibilityElementInfoSetElementId` 链接（`0778499`） |
+| Parallels `Windows 11` Prism `x86-64` | `6f49db9` | **101 passed / 0 failed** | `15/15` `win32::*`（`0.39s`，含 `win32_surface_ime_state_is_isolated_per_window_and_cleared_on_close`、`win32_surface_empty_preedit_followed_by_ime_end_emits_single_cancel`、`win32_surface_is_not_send_or_sync`） |
+| 最终文档后双平台 HEAD 门禁 | pending | **pending final HEAD gate** | 待 24C-Docs 提交后执行 |
+
+- **诚实顺延项**：`wgpu/dx12` 顺延至 Wave 25（离线 `Cargo.lock`/registry 缓存缺 `range-alloc`）；`forma-embedded-rpi` `'备'` 字形重生成干净顺延（`generated_font.rs` 不在 Wave 24B5 范围内）；`set_monotonic_clock_ns` 与 `web-sys/Performance` 已导出就绪，待 Wave 25 Web 宿主接线。
