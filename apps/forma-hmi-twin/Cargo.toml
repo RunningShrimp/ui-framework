@@ -19,7 +19,7 @@ console = ["forma-runtime/embedded-latin-font", "forma-runtime/embedded-cjk-font
 forma-ax = { path = "../../crates/forma-ax" }
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
-forma-platform = { path = "../../crates/forma-platform" }
+forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 forma-render-embedded = { path = "../../packages/forma-render-embedded", optional = true }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }

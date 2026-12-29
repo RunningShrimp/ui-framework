@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-render = { path = "../../crates/forma-render" }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
-forma-platform = { path = "../../crates/forma-platform", features = ["cpu"] }
+forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 
 [features]
 default = []
@@ -29,6 +29,9 @@ default = []
 # Kept out of active dependencies here so host checks run offline with zero network fetches:
 #   cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml --offline
 ohos-napi = []
+embedded-latin-font = ["forma-runtime/embedded-latin-font"]
+embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
+cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 
 [lints.rust]
 unsafe_code = "deny"
