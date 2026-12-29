@@ -12,7 +12,7 @@
 | **A1** | Defer `ADR-025` `v1.0` freeze | Mark `ADR-025` as `Deferred (Post-Wave-22 / Stage-3 Convergence)` until the 10 unbacked `FoldedNode` modifier fields, truthful `EI-05`/`EI-07` checks, and Stage-3 cleanup are complete. |
 | **A2** | Keep 8-target parity & fix Android `rquickjs` | Enable `rquickjs/bindgen` only on `target_os = "android"`, export dynamic `LIBCLANG_PATH` and `BINDGEN_EXTRA_CLANG_ARGS` in `scripts/check-android.sh`, and keep all 8 platform targets moving together. |
 | **A3** | Official Linux Wayland crates | Register and add optional Linux-only `wayland-client` (`0.31`, MIT) and `wayland-protocols` (`0.32`, MIT, `features = ["client"]`) under `forma-platform`'s `linux-wayland` feature to replace the zero-input skeleton without pulling GTK4. |
-| **A4** | Rebuild lean `genui.rs` in `forma-ax` | Rebuild a recursive default-deny `genui.rs` (~400 LOC) reusing hardened `forma-inspect` rules and wired to `HitlLedger` (deferred to Wave 22B). |
+| **A4** | Rebuild lean `genui.rs` in `forma-ax` | Rebuild a recursive default-deny `genui.rs` (rebuilt, ~700 LOC formatted) reusing hardened `forma-inspect` rules and wired to `HitlLedger` (deferred to Wave 22B). |
 | **A5** | Isolate `bindings/forma-uniffi` | Remove `bindings/forma-uniffi` from root `Cargo.toml` `[workspace] members`, convert it into a standalone `[workspace]` with `bindings/forma-uniffi/NOTICE`, keeping the root workspace pure `MIT OR Apache-2.0` (zero `uniffi` entries in root `Cargo.lock`). |
 
 ## 2. Sub-Wave Scope Breakdown
@@ -43,7 +43,7 @@
 - Fixed HarmonyOS API 19+ symbol `OH_ArkUI_XComponent_GetNativeWindow` in `crates/forma-platform/src/harmonyos/ffi.rs`, aligned `IosSurface::close` to `close_window_checked` in `crates/forma-platform/src/ios/surface.rs`, and added unit test suites across `win32`, `ios`, and `harmonyos` surfaces/FFI.
 - Note: `bindings/forma-uniffi` `CommandNodeId` vs packed `NodeId` mapping review remains pending (not modified in `2b47a73`).
 
-### Wave 22C — CI & Docs Reconciliation — In Progress (uncommitted working tree)
+### Wave 22C — CI & Docs Reconciliation — Completed (`3e0f7dc`)
 - Updated `.github/workflows/ci.yml`: added `bindings/forma-uniffi/Cargo.toml` (6 standalone manifests), `linux-wayland,fbdev` clippy/test on `ubuntu-latest`, and root `Cargo.lock` `uniffi` isolation check.
 - Reconciled `README.md`, `CHANGELOG.md`, `llms.txt`, `docs/sdd/README.md`, `docs/architecture/FORMAUI-ARCHITECTURE-MASTER.md`, and this plan with verified Wave 22A/22B state while keeping platform maturity claims honest.
 

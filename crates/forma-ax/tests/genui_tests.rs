@@ -4,11 +4,28 @@
 
 use forma_ax::genui::{
     A2uiCompiler, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH, MAX_GENUI_NODES,
-    TOOL_GENUI_DESTRUCTIVE, TrustCatalog, validate_a2ui_jsonl, validate_a2ui_jsonl_bytes,
+    TOOL_GENUI_DESTRUCTIVE, TrustCatalog, genui_payload_digest, validate_a2ui_jsonl,
+    validate_a2ui_jsonl_bytes,
 };
 use forma_kernel::{ActionIntent, FormaError, InputSource, Role};
 use forma_runtime::ir_schema::{CommandNodeId, LayoutDirection, NodeKind};
-use forma_runtime::{HitlLedger, ModifierOp, UiCommand};
+use forma_runtime::{HitlApprovalProof, HitlLedger, ModifierOp, UiCommand};
+
+fn confirm_payload(
+    hitl: &mut HitlLedger,
+    source: &str,
+    expires_at_ms: Option<u64>,
+) -> HitlApprovalProof {
+    let req = hitl.request_approval(TOOL_GENUI_DESTRUCTIVE).unwrap();
+    hitl.confirm_bound(
+        req,
+        InputSource::Human,
+        None,
+        Some(genui_payload_digest(source)),
+        expires_at_ms,
+    )
+    .unwrap()
+}
 
 #[test]
 fn valid_single_root_tree_compiles_to_real_ui_commands() {
@@ -326,12 +343,36 @@ fn destructive_actions_require_real_single_use_hitl_proof_from_ledger() {
         Err(FormaError::HitlApprovalRequired { .. })
     ));
 
-    // Human-confirmed proof works once after validation passes; failed batch preserves proof.
-    let proof = hitl.confirm(req, InputSource::Human).unwrap();
+    // Human-confirmed payload-bound proof works once after validation passes; failed batch preserves proof.
+    let proof = hitl
+        .confirm_bound(
+            req,
+            InputSource::Human,
+            None,
+            Some(genui_payload_digest(destructive)),
+            None,
+        )
+        .unwrap();
     let bad_batch = format!("{destructive}\n{{\"type\":\"Button\"}}");
     assert!(matches!(
         compiler.compile_jsonl(&bad_batch, &mut hitl, Some(&proof)),
         Err(FormaError::MissingAccessibleName { .. })
+    ));
+    assert!(hitl.is_outstanding(proof.serial()));
+
+    // Unbound proof cannot authorize destructive compilation.
+    let unbound_req = hitl.request_approval(TOOL_GENUI_DESTRUCTIVE).unwrap();
+    let unbound_proof = hitl.confirm(unbound_req, InputSource::Human).unwrap();
+    assert!(matches!(
+        compiler.compile_jsonl(destructive, &mut hitl, Some(&unbound_proof)),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+
+    // Payload substitution fails closed.
+    let substituted_proof = confirm_payload(&mut hitl, risk_destructive, None);
+    assert!(matches!(
+        compiler.compile_jsonl(destructive, &mut hitl, Some(&substituted_proof)),
+        Err(FormaError::HitlApprovalRequired { .. })
     ));
 
     let compiled = compiler
@@ -350,12 +391,130 @@ fn destructive_actions_require_real_single_use_hitl_proof_from_ledger() {
         Err(FormaError::HitlApprovalRequired { .. })
     ));
 
-    // Batch with two destructive nodes cannot reuse a single proof.
-    let req2 = hitl.request_approval(TOOL_GENUI_DESTRUCTIVE).unwrap();
-    let proof2 = hitl.confirm(req2, InputSource::Human).unwrap();
+    // Multi-destructive batch with 1 valid bound proof succeeds and redeems exactly once.
     let two_destructive = format!("{destructive}\n{risk_destructive}");
+    let proof2 = confirm_payload(&mut hitl, &two_destructive, Some(10_000));
+    let invalid_multi = format!("{two_destructive}\n{{\"type\":\"Button\"}}");
     assert!(matches!(
-        compiler.compile_jsonl(&two_destructive, &mut hitl, Some(&proof2)),
+        compiler.compile_jsonl_at(&invalid_multi, &mut hitl, Some(&proof2), 1_000),
+        Err(FormaError::MissingAccessibleName { .. })
+    ));
+    assert!(hitl.is_outstanding(proof2.serial()));
+
+    // Expired proof fails closed at now_ms == expires_at_ms.
+    let expired_proof = confirm_payload(&mut hitl, &two_destructive, Some(1_000));
+    assert!(matches!(
+        compiler.compile_jsonl_at(&two_destructive, &mut hitl, Some(&expired_proof), 1_000),
         Err(FormaError::HitlApprovalRequired { .. })
     ));
+
+    let compiled_multi = compiler
+        .compile_jsonl_at(&two_destructive, &mut hitl, Some(&proof2), 9_999)
+        .unwrap();
+    assert_eq!(compiled_multi.node_count, 2);
+    assert!(!hitl.is_outstanding(proof2.serial()));
+    let destructive_modifiers = compiled_multi
+        .commands
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                UiCommand::SetModifiers { ops, .. }
+                    if ops.contains(&ModifierOp::ActionIntent(ActionIntent::Destructive))
+            )
+        })
+        .count();
+    assert_eq!(destructive_modifiers, 2);
+
+    // Replaying the multi-destructive proof fails closed.
+    assert!(matches!(
+        compiler.compile_jsonl_at(&two_destructive, &mut hitl, Some(&proof2), 9_999),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+}
+
+#[test]
+fn nested_props_risk_and_destructive_cannot_bypass_ei07() {
+    let nested_destructive = r#"{"type":"Button","label":"Run","props":{"risk":"destructive"}}"#;
+    let nested_bogus = r#"{"type":"Button","label":"Run","props":{"risk":"bogus"}}"#;
+    let nested_deep =
+        r#"{"type":"Button","label":"Run","props":{"action":[{"risk":"destructive"}]}}"#;
+    let nested_typed = r#"{"type":"Button","label":"Run","props":{"action":{"type":"Text","text":"Warn","risk":"destructive"}}}"#;
+
+    for payload in [nested_destructive, nested_bogus, nested_deep, nested_typed] {
+        let report = validate_a2ui_jsonl(payload);
+        assert_eq!(report.accepted_nodes, 0, "should gate: {payload}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(DIAG_EI07_HITL_GATED)),
+            "missing EI-07 diagnostic for {payload}: {report:?}"
+        );
+    }
+
+    let compiler = A2uiCompiler::default_a2ui();
+    let mut hitl = HitlLedger::new();
+
+    // Bogus nested risk is rejected even if a proof is supplied, without burning the proof.
+    let bogus_proof = confirm_payload(&mut hitl, nested_bogus, None);
+    assert!(
+        compiler
+            .compile_jsonl(nested_bogus, &mut hitl, Some(&bogus_proof))
+            .is_err()
+    );
+    assert!(hitl.is_outstanding(bogus_proof.serial()));
+
+    // Valid nested destructive risk requires HITL proof and emits ActionIntent::Destructive.
+    for payload in [nested_destructive, nested_deep, nested_typed] {
+        assert!(matches!(
+            compiler.compile_jsonl(payload, &mut hitl, None),
+            Err(FormaError::HitlApprovalRequired { .. })
+        ));
+        let proof = confirm_payload(&mut hitl, payload, None);
+        let result = compiler
+            .compile_jsonl(payload, &mut hitl, Some(&proof))
+            .unwrap();
+        assert!(result.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SetModifiers { ops, .. }
+                if ops.contains(&ModifierOp::ActionIntent(ActionIntent::Destructive))
+        )));
+    }
+}
+
+#[test]
+fn rejects_obfuscated_inline_handlers_and_control_char_urls_without_false_positives() {
+    let obfuscated = [
+        r#"{"type":"Text","text":"on\u0000click=alert(1)"}"#,
+        r#"{"type":"Text","text":"o\tnclick=alert(1)"}"#,
+        r#"{"type":"Text","text":"o\nnclick=alert(1)"}"#,
+        r#"{"type":"Text","text":"<img on\u0000click=alert(1)>"}"#,
+        r#"{"type":"Text","text":"<img o\tnclick=alert(1)>"}"#,
+        r#"{"type":"Button","label":"Bad","href":"https://example.com/\u0000evil"}"#,
+        r#"{"type":"Button","label":"Bad","href":"https://example.com/\nX-Test:1"}"#,
+        r#"{"type":"Button","label":"Bad","src":"https://example.com/\tfoo"}"#,
+    ];
+    let compiler = A2uiCompiler::default_a2ui();
+    let mut hitl = HitlLedger::new();
+    for payload in obfuscated {
+        let report = validate_a2ui_jsonl(payload);
+        assert_eq!(report.accepted_nodes, 0, "should reject: {payload}");
+        assert!(!report.diagnostics.is_empty(), "missing diag: {payload}");
+        assert!(
+            compiler.compile_jsonl(payload, &mut hitl, None).is_err(),
+            "compiler should reject: {payload}"
+        );
+    }
+
+    // Benign strings containing words ending in "on=" must not false-positive.
+    let benign = [
+        r#"{"type":"Text","text":"button=1"}"#,
+        r#"{"type":"Text","text":"action=save&option=2"}"#,
+    ];
+    for payload in benign {
+        let report = validate_a2ui_jsonl(payload);
+        assert_eq!(report.accepted_nodes, 1, "false positive: {payload}");
+        assert!(report.diagnostics.is_empty(), "{report:?}");
+    }
 }

@@ -337,11 +337,180 @@ impl DoubleBufferTracker {
     }
 
     /// 查询槽位是否仍被 compositor 持有。
-    #[cfg(test)]
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
     #[must_use]
     pub(crate) const fn is_in_use(self, slot: usize) -> bool {
         if slot >= 2 { false } else { self.in_use[slot] }
     }
+}
+
+/// 退休 `wl_shm_pool` 有界队列上限，防止快速 resize 风暴无界积压内存/fd。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(crate) const MAX_RETIRED_SHM_POOLS: usize = 4;
+
+/// 判定 Wayland socket `std::io::ErrorKind` 是否为不可恢复断连错误。
+///
+/// `wayland-backend` 在读入缓冲遇到任意非 `WouldBlock` 错误时会永久记录 `last_error`，
+/// 因此仅 `WouldBlock` 视作连接仍可继续使用。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[must_use]
+pub(crate) const fn is_fatal_wayland_io_kind(kind: std::io::ErrorKind) -> bool {
+    !matches!(kind, std::io::ErrorKind::WouldBlock)
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+struct RetiredPoolEntry<B, P> {
+    tracker: DoubleBufferTracker,
+    buffers: [Option<B>; 2],
+    pool: Option<P>,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolEntry<B, P> {
+    fn has_live_busy_buffer(&self) -> bool {
+        (0..2).any(|slot| self.tracker.is_in_use(slot) && self.buffers[slot].is_some())
+    }
+
+    fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for slot in &mut self.buffers {
+            if let Some(buf) = slot.take() {
+                on_destroy_buf(buf);
+            }
+        }
+        if let Some(pool) = self.pool.take() {
+            on_destroy_pool(pool);
+        }
+    }
+}
+
+/// 有界退休 SHM 池队列：在 `wl_buffer.release` 到达前保留在用缓冲与底层池句柄。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(crate) struct RetiredPoolQueue<B, P> {
+    entries: Vec<RetiredPoolEntry<B, P>>,
+    max_len: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolQueue<B, P> {
+    #[must_use]
+    pub(crate) const fn new(max_len: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_len,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn can_retire(&self) -> bool {
+        self.entries.len() < self.max_len
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 尝试退休一个池：无在用缓冲时立即销毁；仍有在用缓冲时入队等待 `release`。
+    /// 队列已满且仍有在用缓冲时返回 `Err`（调用方应施加背压而非提前销毁）。
+    pub(crate) fn try_retire(
+        &mut self,
+        tracker: DoubleBufferTracker,
+        mut buffers: [Option<B>; 2],
+        pool: P,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> Result<(), (DoubleBufferTracker, [Option<B>; 2], P)> {
+        let has_busy = (0..2).any(|slot| tracker.is_in_use(slot) && buffers[slot].is_some());
+        if !has_busy {
+            for slot in &mut buffers {
+                if let Some(buf) = slot.take() {
+                    on_destroy_buf(buf);
+                }
+            }
+            on_destroy_pool(pool);
+            return Ok(());
+        }
+        if self.entries.len() >= self.max_len {
+            return Err((tracker, buffers, pool));
+        }
+        for (slot, buf_slot) in buffers.iter_mut().enumerate() {
+            if !tracker.is_in_use(slot)
+                && let Some(buf) = buf_slot.take()
+            {
+                on_destroy_buf(buf);
+            }
+        }
+        self.entries.push(RetiredPoolEntry {
+            tracker,
+            buffers,
+            pool: Some(pool),
+        });
+        Ok(())
+    }
+
+    /// 处理退休池的 `wl_buffer.release`：按 `(generation, slot)` 与 `matches_buf` 匹配并销毁。
+    /// 若该池所有在用缓冲均已释放，则立即销毁底层池并移除记录。
+    pub(crate) fn release(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        matches_buf: impl Fn(&B) -> bool,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> bool {
+        let Some(idx) = self.entries.iter().position(|entry| {
+            entry.tracker.generation() == generation
+                && slot < 2
+                && entry.tracker.is_in_use(slot)
+                && entry.buffers[slot].as_ref().is_some_and(&matches_buf)
+        }) else {
+            return false;
+        };
+        let entry = &mut self.entries[idx];
+        if !entry.tracker.release_slot(slot, generation) {
+            return false;
+        }
+        if let Some(buf) = entry.buffers[slot].take() {
+            on_destroy_buf(buf);
+        }
+        if !entry.has_live_busy_buffer() {
+            if let Some(pool) = entry.pool.take() {
+                on_destroy_pool(pool);
+            }
+            let _ = self.entries.swap_remove(idx);
+        }
+        true
+    }
+
+    /// 表面销毁或连接关闭时清理全部退休缓冲与池。
+    pub(crate) fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for mut entry in self.entries.drain(..) {
+            entry.destroy_all(&mut on_destroy_buf, &mut on_destroy_pool);
+        }
+    }
+}
+
+/// 仅在 wire 提交成功后更新本地 CPU 备份与 `commit_count`，并清空脏区防无界增长。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn commit_cpu_backup_after_wire(
+    shm: &mut WaylandShmBuffer,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    damage: &[Rect],
+    wire_result: Result<(), FormaError>,
+) -> Result<(), FormaError> {
+    wire_result?;
+    shm.commit_rgba_with_damage(rgba, width, height, damage, false)
 }
 
 /// `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` 协议状态机（纯安全可测）。
@@ -634,20 +803,52 @@ mod wire {
     use forma_kernel::{FormaError, Rect};
     use forma_runtime::native::NativeEvent;
     use forma_runtime::{ShellEvent, WindowId};
+    use wayland_client::backend::WaylandError;
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     };
-    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_client::{
+        Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+    };
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
     use super::{
-        DoubleBufferTracker, WaylandConfigureState, WaylandProtocolState, WaylandSeatState,
-        clip_damage_rect, rgba_to_argb8888_into, validate_xdg_runtime_dir,
+        DoubleBufferTracker, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue, WaylandConfigureState,
+        WaylandProtocolState, WaylandSeatState, clip_damage_rect, is_fatal_wayland_io_kind,
+        rgba_to_argb8888_into, validate_xdg_runtime_dir,
     };
 
     static SHM_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    pub(super) fn is_fatal_wayland_error(err: &WaylandError) -> bool {
+        match err {
+            WaylandError::Io(io_err) => is_fatal_wayland_io_kind(io_err.kind()),
+            WaylandError::Protocol(_) => true,
+        }
+    }
+
+    pub(super) fn is_fatal_dispatch_error(err: &DispatchError) -> bool {
+        match err {
+            DispatchError::BadMessage { .. } => true,
+            DispatchError::Backend(backend_err) => is_fatal_wayland_error(backend_err),
+        }
+    }
+
+    pub(super) struct ShmPoolResource {
+        file: File,
+        pool: wl_shm_pool::WlShmPool,
+    }
+
+    fn destroy_retired_buffer(buf: wl_buffer::WlBuffer) {
+        buf.destroy();
+    }
+
+    fn destroy_retired_pool(res: ShmPoolResource) {
+        res.pool.destroy();
+        drop(res.file);
+    }
 
     /// `wl_buffer` user data identifying which window, slot, and pool generation owns it.
     #[derive(Clone, Copy, Debug)]
@@ -659,8 +860,7 @@ mod wire {
 
     /// Double-buffered `wl_shm_pool` backed by an unlinked tempfile inside `XDG_RUNTIME_DIR`.
     pub(super) struct DoubleShmPool {
-        file: File,
-        pool: wl_shm_pool::WlShmPool,
+        resource: Option<ShmPoolResource>,
         width: u32,
         height: u32,
         stride: usize,
@@ -704,8 +904,7 @@ mod wire {
             let file = create_unlinked_shm_file(pool_bytes as u64)?;
             let pool = shm.create_pool(file.as_fd(), pool_i32, qh, ());
             Ok(Self {
-                file,
-                pool,
+                resource: Some(ShmPoolResource { file, pool }),
                 width,
                 height,
                 stride,
@@ -719,6 +918,10 @@ mod wire {
 
         fn matches_geometry(&self, width: u32, height: u32, stride: usize) -> bool {
             self.width == width && self.height == height && self.stride == stride
+        }
+
+        fn has_live_busy_buffer(&self) -> bool {
+            (0..2).any(|slot| self.tracker.is_in_use(slot) && self.buffers[slot].is_some())
         }
 
         fn write_next_buffer(
@@ -750,11 +953,18 @@ mod wire {
                     reason: "Wayland SHM stride exceeds i32::MAX".to_owned(),
                 })?;
 
+            let Some(resource) = self.resource.as_mut() else {
+                let _ = self.tracker.release_slot(slot, self.tracker.generation());
+                return Err(FormaError::InvalidOperation {
+                    reason: "Wayland SHM pool is no longer active".to_owned(),
+                });
+            };
+
             rgba_to_argb8888_into(&rgba[..self.slot_size], &mut self.scratch);
-            if let Err(err) = self
+            if let Err(err) = resource
                 .file
                 .seek(SeekFrom::Start(offset_bytes as u64))
-                .and_then(|_| self.file.write_all(&self.scratch))
+                .and_then(|_| resource.file.write_all(&self.scratch))
             {
                 let _ = self.tracker.release_slot(slot, self.tracker.generation());
                 return Err(FormaError::InvalidOperation {
@@ -763,7 +973,7 @@ mod wire {
             }
 
             if self.buffers[slot].is_none() {
-                let buf = self.pool.create_buffer(
+                let buf = resource.pool.create_buffer(
                     offset_i32,
                     w_i32,
                     h_i32,
@@ -781,6 +991,52 @@ mod wire {
             Ok(self.buffers[slot].clone())
         }
 
+        fn retire_into(
+            &mut self,
+            queue: &mut RetiredPoolQueue<wl_buffer::WlBuffer, ShmPoolResource>,
+        ) -> Result<(), FormaError> {
+            if self.destroyed {
+                return Ok(());
+            }
+            if !self.has_live_busy_buffer() {
+                self.destroy_objects();
+                return Ok(());
+            }
+            if !queue.can_retire() {
+                return Err(FormaError::InvalidOperation {
+                    reason:
+                        "Wayland SHM retired pool limit reached; waiting for compositor wl_buffer.release"
+                            .to_owned(),
+                });
+            }
+            let Some(resource) = self.resource.take() else {
+                self.destroyed = true;
+                return Ok(());
+            };
+            let buffers = [self.buffers[0].take(), self.buffers[1].take()];
+            match queue.try_retire(
+                self.tracker,
+                buffers,
+                resource,
+                destroy_retired_buffer,
+                destroy_retired_pool,
+            ) {
+                Ok(()) => {
+                    self.destroyed = true;
+                    Ok(())
+                }
+                Err((_tracker, returned_bufs, returned_res)) => {
+                    self.buffers = returned_bufs;
+                    self.resource = Some(returned_res);
+                    Err(FormaError::InvalidOperation {
+                        reason:
+                            "Wayland SHM retired pool limit reached; waiting for compositor wl_buffer.release"
+                                .to_owned(),
+                    })
+                }
+            }
+        }
+
         fn destroy_objects(&mut self) {
             if self.destroyed {
                 return;
@@ -791,7 +1047,9 @@ mod wire {
                     buf.destroy();
                 }
             }
-            self.pool.destroy();
+            if let Some(res) = self.resource.take() {
+                destroy_retired_pool(res);
+            }
         }
     }
 
@@ -855,6 +1113,7 @@ mod wire {
         xdg_surface: xdg_surface::XdgSurface,
         xdg_toplevel: xdg_toplevel::XdgToplevel,
         pool: Option<DoubleShmPool>,
+        retired_pools: RetiredPoolQueue<wl_buffer::WlBuffer, ShmPoolResource>,
         pool_gen: u64,
         configure: WaylandConfigureState,
         width: u32,
@@ -864,12 +1123,15 @@ mod wire {
 
     impl WireWindow {
         fn destroy(&mut self) {
-            if let Some(mut pool) = self.pool.take() {
-                pool.destroy_objects();
-            }
+            // Destroy surface roles before backing buffers/pools so no attached buffer is freed early.
             self.xdg_toplevel.destroy();
             self.xdg_surface.destroy();
             self.wl_surface.destroy();
+            if let Some(mut pool) = self.pool.take() {
+                pool.destroy_objects();
+            }
+            self.retired_pools
+                .destroy_all(destroy_retired_buffer, destroy_retired_pool);
         }
     }
 
@@ -957,18 +1219,31 @@ mod wire {
     impl Dispatch<wl_buffer::WlBuffer, BufferSlotKey> for DispatchState {
         fn event(
             state: &mut Self,
-            _proxy: &wl_buffer::WlBuffer,
+            proxy: &wl_buffer::WlBuffer,
             event: wl_buffer::Event,
             data: &BufferSlotKey,
             _conn: &Connection,
             _qh: &QueueHandle<Self>,
         ) {
-            if matches!(event, wl_buffer::Event::Release)
-                && let Some(win) = state.windows.get_mut(&data.window.0)
-                && let Some(pool) = win.pool.as_mut()
-            {
-                let _ = pool.tracker.release_slot(data.slot, data.generation);
+            if !matches!(event, wl_buffer::Event::Release) {
+                return;
             }
+            let Some(win) = state.windows.get_mut(&data.window.0) else {
+                return;
+            };
+            if let Some(pool) = win.pool.as_mut()
+                && pool.tracker.release_slot(data.slot, data.generation)
+            {
+                return;
+            }
+            let proxy_id = proxy.id();
+            let _ = win.retired_pools.release(
+                data.slot,
+                data.generation,
+                |buf| buf.id() == proxy_id,
+                destroy_retired_buffer,
+                destroy_retired_pool,
+            );
         }
     }
 
@@ -1219,6 +1494,7 @@ mod wire {
         shm: wl_shm::WlShm,
         wm_base: xdg_wm_base::XdgWmBase,
         _seat: Option<wl_seat::WlSeat>,
+        disconnected: bool,
         pub(super) state: DispatchState,
     }
 
@@ -1314,6 +1590,7 @@ mod wire {
                     shm,
                     wm_base,
                     _seat: seat,
+                    disconnected: false,
                     state,
                 },
                 proto,
@@ -1345,6 +1622,7 @@ mod wire {
                     xdg_surface,
                     xdg_toplevel,
                     pool: None,
+                    retired_pools: RetiredPoolQueue::new(MAX_RETIRED_SHM_POOLS),
                     pool_gen: 0,
                     configure: WaylandConfigureState::default(),
                     width: width.max(1),
@@ -1369,6 +1647,75 @@ mod wire {
             }
         }
 
+        pub(super) const fn is_disconnected(&self) -> bool {
+            self.disconnected
+        }
+
+        fn roundtrip_checked(&mut self) -> Result<(), FormaError> {
+            if let Err(err) = self.queue.roundtrip(&mut self.state) {
+                if is_fatal_dispatch_error(&err) {
+                    self.disconnected = true;
+                }
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland roundtrip failed: {err}"),
+                });
+            }
+            Ok(())
+        }
+
+        fn rotate_pool_and_write(
+            &mut self,
+            window_id: WindowId,
+            rgba: &[u8],
+            width: u32,
+            height: u32,
+            stride: usize,
+        ) -> Result<wl_buffer::WlBuffer, FormaError> {
+            let (next_gen, needs_retire_capacity) = {
+                let win = self.state.windows.get(&window_id.0).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: format!("Wayland wire window {window_id:?} not found"),
+                    }
+                })?;
+                let old_busy = win
+                    .pool
+                    .as_ref()
+                    .is_some_and(DoubleShmPool::has_live_busy_buffer);
+                (
+                    win.pool_gen.saturating_add(1),
+                    old_busy && !win.retired_pools.can_retire(),
+                )
+            };
+            if needs_retire_capacity {
+                return Err(FormaError::InvalidOperation {
+                    reason:
+                        "Wayland SHM retired pool limit reached; waiting for compositor wl_buffer.release"
+                            .to_owned(),
+                });
+            }
+
+            let mut fresh =
+                DoubleShmPool::create(&self.shm, &self.qh, width, height, stride, next_gen)?;
+            let buf = fresh
+                .write_next_buffer(window_id, rgba, &self.qh)?
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: "Wayland double-buffered SHM pool failed to acquire a free buffer"
+                        .to_owned(),
+                })?;
+
+            let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                }
+            })?;
+            if let Some(old_pool) = win.pool.as_mut() {
+                old_pool.retire_into(&mut win.retired_pools)?;
+            }
+            win.pool_gen = next_gen;
+            win.pool = Some(fresh);
+            Ok(buf)
+        }
+
         pub(super) fn commit_shm_frame(
             &mut self,
             window_id: WindowId,
@@ -1386,79 +1733,73 @@ mod wire {
             })?;
 
             // Collect any pending wl_buffer.release events before acquiring a slot.
-            self.dispatch_nonblocking();
+            self.dispatch_nonblocking()?;
 
-            let shm = self.shm.clone();
-            let qh = self.qh.clone();
             let compositor_version = self.compositor.version();
-
-            let needs_new_pool = self
-                .state
-                .windows
-                .get(&window_id.0)
-                .ok_or_else(|| FormaError::InvalidOperation {
-                    reason: format!("Wayland wire window {window_id:?} not found"),
-                })?
-                .pool
-                .as_ref()
-                .is_none_or(|p| !p.matches_geometry(width, height, stride));
-
-            let mut maybe_buf = if needs_new_pool {
-                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+            let (needs_new_pool, retire_full_for_busy_old) = {
+                let win = self.state.windows.get(&window_id.0).ok_or_else(|| {
                     FormaError::InvalidOperation {
                         reason: format!("Wayland wire window {window_id:?} not found"),
                     }
                 })?;
-                let _ = win.pool.take();
-                win.pool_gen = win.pool_gen.saturating_add(1);
-                let mut fresh =
-                    DoubleShmPool::create(&shm, &qh, width, height, stride, win.pool_gen)?;
-                let buf = fresh.write_next_buffer(window_id, rgba, &qh)?;
-                win.pool = Some(fresh);
-                buf
-            } else {
-                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
-                    FormaError::InvalidOperation {
-                        reason: format!("Wayland wire window {window_id:?} not found"),
-                    }
-                })?;
-                match win.pool.as_mut() {
-                    Some(pool) => pool.write_next_buffer(window_id, rgba, &qh)?,
-                    None => None,
-                }
+                let needs_new = win
+                    .pool
+                    .as_ref()
+                    .is_none_or(|p| !p.matches_geometry(width, height, stride));
+                let old_busy = win
+                    .pool
+                    .as_ref()
+                    .is_some_and(DoubleShmPool::has_live_busy_buffer);
+                (needs_new, old_busy && !win.retired_pools.can_retire())
             };
 
-            if maybe_buf.is_none() {
-                // Give the compositor one sync roundtrip to emit wl_buffer.release before rotating.
-                let _ = self.queue.roundtrip(&mut self.state);
-                let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
-                    FormaError::InvalidOperation {
-                        reason: format!("Wayland wire window {window_id:?} not found"),
-                    }
-                })?;
-                maybe_buf = match win.pool.as_mut() {
-                    Some(pool) => pool.write_next_buffer(window_id, rgba, &qh)?,
-                    None => None,
-                };
-                if maybe_buf.is_none() {
-                    let _ = win.pool.take();
-                    win.pool_gen = win.pool_gen.saturating_add(1);
-                    let mut fresh =
-                        DoubleShmPool::create(&shm, &qh, width, height, stride, win.pool_gen)?;
-                    maybe_buf = fresh.write_next_buffer(window_id, rgba, &qh)?;
-                    win.pool = Some(fresh);
+            let buffer = if needs_new_pool {
+                if retire_full_for_busy_old {
+                    // Give the compositor one sync roundtrip to release retired buffers first.
+                    self.roundtrip_checked()?;
                 }
-            }
+                self.rotate_pool_and_write(window_id, rgba, width, height, stride)?
+            } else {
+                let acquired = {
+                    let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                        FormaError::InvalidOperation {
+                            reason: format!("Wayland wire window {window_id:?} not found"),
+                        }
+                    })?;
+                    match win.pool.as_mut() {
+                        Some(pool) => pool.write_next_buffer(window_id, rgba, &self.qh)?,
+                        None => None,
+                    }
+                };
+                if let Some(buf) = acquired {
+                    buf
+                } else {
+                    // Give the compositor one sync roundtrip to emit wl_buffer.release before rotating.
+                    self.roundtrip_checked()?;
+                    let retried = {
+                        let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+                            FormaError::InvalidOperation {
+                                reason: format!("Wayland wire window {window_id:?} not found"),
+                            }
+                        })?;
+                        match win.pool.as_mut() {
+                            Some(pool) => pool.write_next_buffer(window_id, rgba, &self.qh)?,
+                            None => None,
+                        }
+                    };
+                    match retried {
+                        Some(buf) => buf,
+                        None => {
+                            self.rotate_pool_and_write(window_id, rgba, width, height, stride)?
+                        }
+                    }
+                }
+            };
 
             let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
                 FormaError::InvalidOperation {
                     reason: format!("Wayland wire window {window_id:?} not found"),
                 }
-            })?;
-
-            let buffer = maybe_buf.ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Wayland double-buffered SHM pool failed to acquire a free buffer"
-                    .to_owned(),
             })?;
 
             win.wl_surface.attach(Some(&buffer), 0, 0);
@@ -1472,11 +1813,14 @@ mod wire {
                 }
             }
             win.wl_surface.commit();
-            self.conn
-                .flush()
-                .map_err(|err| FormaError::InvalidOperation {
+            self.conn.flush().map_err(|err| {
+                if is_fatal_wayland_error(&err) {
+                    self.disconnected = true;
+                }
+                FormaError::InvalidOperation {
                     reason: format!("Wayland connection flush failed: {err}"),
-                })?;
+                }
+            })?;
             Ok(())
         }
 
@@ -1488,18 +1832,41 @@ mod wire {
             }
         }
 
-        pub(super) fn dispatch_nonblocking(&mut self) {
-            let _ = self.queue.dispatch_pending(&mut self.state);
-            let _ = self.conn.flush();
-            if let Some(guard) = self.conn.prepare_read() {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(err))
-                        if err.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => {}
-                }
+        pub(super) fn dispatch_nonblocking(&mut self) -> Result<(), FormaError> {
+            if let Err(err) = self.queue.dispatch_pending(&mut self.state)
+                && is_fatal_dispatch_error(&err)
+            {
+                self.disconnected = true;
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland event dispatch failed: {err}"),
+                });
             }
-            let _ = self.queue.dispatch_pending(&mut self.state);
+            if let Err(err) = self.conn.flush()
+                && is_fatal_wayland_error(&err)
+            {
+                self.disconnected = true;
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland connection flush failed: {err}"),
+                });
+            }
+            if let Some(guard) = self.conn.prepare_read()
+                && let Err(err) = guard.read()
+                && is_fatal_wayland_error(&err)
+            {
+                self.disconnected = true;
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland socket read failed: {err}"),
+                });
+            }
+            if let Err(err) = self.queue.dispatch_pending(&mut self.state)
+                && is_fatal_dispatch_error(&err)
+            {
+                self.disconnected = true;
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland event dispatch failed: {err}"),
+                });
+            }
+            Ok(())
         }
     }
 
@@ -1659,23 +2026,49 @@ impl WaylandShmBuffer {
         height: u32,
         damage: &[Rect],
     ) -> Result<(), FormaError> {
+        self.commit_rgba_with_damage(rgba, width, height, damage, true)
+    }
+
+    fn commit_rgba_with_damage(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        damage: &[Rect],
+        queue_damage: bool,
+    ) -> Result<(), FormaError> {
         let (stride, expected) = checked_packed_rgba_frame("Wayland", width, height, rgba.len())?;
         if self.width != width || self.height != height || self.stride != stride {
             self.resize(width, height)?;
         }
         self.pixels[..expected].copy_from_slice(&rgba[..expected]);
-        if damage.is_empty() {
-            self.damage.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: width as f32,
-                height: height as f32,
-            });
+        if queue_damage {
+            if damage.is_empty() {
+                self.damage.push(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                });
+            } else {
+                self.damage.extend_from_slice(damage);
+            }
         } else {
-            self.damage.extend_from_slice(damage);
+            // Wire present already forwards damage directly; clear to avoid unbounded Vec growth.
+            self.damage.clear();
         }
         self.commit_count = self.commit_count.saturating_add(1);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_damage_len(&self) -> usize {
+        self.damage.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 
     /// 取走待提交给 `wl_surface.damage_buffer` 的脏矩形。
@@ -1830,11 +2223,17 @@ impl WaylandWindowSurface {
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn disconnect_wire(&mut self) {
+        self.wire = None;
+        self.protocol = WaylandProtocolState::default();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     fn pump_wire_events(&mut self) {
         let Some(wire) = self.wire.as_mut() else {
             return;
         };
-        wire.dispatch_nonblocking();
+        let dispatch_res = wire.dispatch_nonblocking();
         for ev in wire.state.shell_events.drain(..) {
             if let ShellEvent::Resized {
                 id,
@@ -1852,6 +2251,9 @@ impl WaylandWindowSurface {
         }
         for ev in wire.state.native_events.drain(..) {
             self.core.push_native(ev);
+        }
+        if dispatch_res.is_err() {
+            self.disconnect_wire();
         }
     }
 
@@ -2000,12 +2402,11 @@ impl WaylandWindowSurface {
         scale_factor: u32,
     ) -> Result<(), FormaError> {
         let scale = scale_factor.max(1);
-        let entry = self
-            .core
-            .get_mut(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
+        let entry = self.core.get_mut(id).filter(|w| w.open).ok_or_else(|| {
+            FormaError::InvalidOperation {
                 reason: format!("Wayland window {id:?} not open"),
-            })?;
+            }
+        })?;
         let phys_w = width.max(1).saturating_mul(scale);
         let phys_h = height.max(1).saturating_mul(scale);
         entry.handle.resize(phys_w, phys_h)?;
@@ -2163,7 +2564,37 @@ impl PresentTarget for WaylandWindowSurface {
             }
         };
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        let (stride, expected) = {
+        {
+            let (stride, expected) = checked_packed_rgba_frame(
+                "Wayland",
+                pixels.width,
+                pixels.height,
+                pixels.rgba.len(),
+            )?;
+            if !self.core.is_open(window) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland window {window:?} not open"),
+                });
+            }
+            let (wire_result, disconnected) = if let Some(wire) = self.wire.as_mut() {
+                let res = wire.commit_shm_frame(
+                    window,
+                    &pixels.rgba[..expected],
+                    pixels.width,
+                    pixels.height,
+                    stride,
+                    &damage,
+                );
+                (res, wire.is_disconnected())
+            } else {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
+            if disconnected {
+                self.disconnect_wire();
+            }
             let entry = self
                 .core
                 .get_mut(window)
@@ -2171,11 +2602,23 @@ impl PresentTarget for WaylandWindowSurface {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("Wayland window {window:?} not open"),
                 })?;
-            entry
-                .handle
-                .commit_rgba(&pixels.rgba, pixels.width, pixels.height, &damage)?;
-            (entry.handle.stride, entry.handle.byte_len())
-        };
+            commit_cpu_backup_after_wire(
+                &mut entry.handle,
+                &pixels.rgba,
+                pixels.width,
+                pixels.height,
+                &damage,
+                wire_result,
+            )?;
+            self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
+            if damage.is_empty() {
+                Ok(PresentOutcome::PresentedFull)
+            } else {
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                })
+            }
+        }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
         {
             let _ = (window, &pixels, &damage);
@@ -2183,26 +2626,6 @@ impl PresentTarget for WaylandWindowSurface {
                 "shell.linux.wayland",
                 "WaylandWindowSurface is not connected to a compositor",
             ))
-        }
-        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if let Some(wire) = self.wire.as_mut() {
-            wire.commit_shm_frame(
-                window,
-                &pixels.rgba[..expected],
-                pixels.width,
-                pixels.height,
-                stride,
-                &damage,
-            )?;
-            self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
-        }
-        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if damage.is_empty() {
-            Ok(PresentOutcome::PresentedFull)
-        } else {
-            Ok(PresentOutcome::PresentedPartial {
-                rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
-            })
         }
     }
 }
@@ -2561,6 +2984,282 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
+        let mut shm = WaylandShmBuffer::new(4, 4).unwrap();
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        let frame_ok = vec![0x33; 4 * 4 * 4];
+        for _ in 0..500 {
+            commit_cpu_backup_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
+            assert_eq!(shm.pending_damage_len(), 0);
+        }
+        assert_eq!(shm.commit_count(), 500);
+        assert!(shm.pixels().iter().all(|&b| b == 0x33));
+
+        let frame_fail = vec![0xEE; 4 * 4 * 4];
+        let err = commit_cpu_backup_after_wire(
+            &mut shm,
+            &frame_fail,
+            4,
+            4,
+            &[rect],
+            Err(FormaError::InvalidOperation {
+                reason: "simulated wire failure".to_owned(),
+            }),
+        );
+        assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+        assert_eq!(shm.commit_count(), 500);
+        assert_eq!(shm.pending_damage_len(), 0);
+        assert!(shm.pixels().iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn retired_pool_queue_defers_destroy_until_release_and_enforces_bound() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakeBuf(u64, usize);
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakePool(u64);
+
+        let mut destroyed_bufs = Vec::new();
+        let mut destroyed_pools = Vec::new();
+        let mut queue = RetiredPoolQueue::<FakeBuf, FakePool>::new(MAX_RETIRED_SHM_POOLS);
+
+        // Retire a pool with both slots busy: nothing may be destroyed yet.
+        let mut t1 = DoubleBufferTracker::new(1);
+        assert_eq!(t1.acquire_free_slot(), Some(0));
+        assert_eq!(t1.acquire_free_slot(), Some(1));
+        assert!(
+            queue
+                .try_retire(
+                    t1,
+                    [Some(FakeBuf(1, 0)), Some(FakeBuf(1, 1))],
+                    FakePool(1),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_ok()
+        );
+        assert_eq!(queue.len(), 1);
+        assert!(destroyed_bufs.is_empty());
+        assert!(destroyed_pools.is_empty());
+
+        // Stale release for another generation or mismatched ObjectId must be ignored.
+        assert!(!queue.release(
+            0,
+            99,
+            |_| true,
+            |b| destroyed_bufs.push(b),
+            |p| destroyed_pools.push(p),
+        ));
+        assert!(!queue.release(
+            0,
+            1,
+            |b| b.0 == 42,
+            |b| destroyed_bufs.push(b),
+            |p| destroyed_pools.push(p),
+        ));
+        assert!(destroyed_bufs.is_empty());
+        assert!(destroyed_pools.is_empty());
+
+        // Release slot 0: destroys only slot 0 buffer; pool remains alive for slot 1.
+        assert!(queue.release(
+            0,
+            1,
+            |b| b.0 == 1 && b.1 == 0,
+            |b| destroyed_bufs.push(b),
+            |p| destroyed_pools.push(p),
+        ));
+        assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0)]);
+        assert!(destroyed_pools.is_empty());
+        assert_eq!(queue.len(), 1);
+
+        // Release slot 1: destroys slot 1 buffer and backing pool, removing entry.
+        assert!(queue.release(
+            1,
+            1,
+            |b| b.0 == 1 && b.1 == 1,
+            |b| destroyed_bufs.push(b),
+            |p| destroyed_pools.push(p),
+        ));
+        assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0), FakeBuf(1, 1)]);
+        assert_eq!(destroyed_pools, vec![FakePool(1)]);
+        assert_eq!(queue.len(), 0);
+
+        // Pool with only slot 0 busy destroys free slot 1 immediately.
+        destroyed_bufs.clear();
+        destroyed_pools.clear();
+        let mut t2 = DoubleBufferTracker::new(2);
+        assert_eq!(t2.acquire_free_slot(), Some(0));
+        assert!(
+            queue
+                .try_retire(
+                    t2,
+                    [Some(FakeBuf(2, 0)), Some(FakeBuf(2, 1))],
+                    FakePool(2),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_ok()
+        );
+        assert_eq!(destroyed_bufs, vec![FakeBuf(2, 1)]);
+        assert!(destroyed_pools.is_empty());
+        assert_eq!(queue.len(), 1);
+
+        // Fill queue to MAX_RETIRED_SHM_POOLS and verify backpressure without destruction.
+        for g in 3..(2 + MAX_RETIRED_SHM_POOLS as u64) {
+            let mut tg = DoubleBufferTracker::new(g);
+            assert_eq!(tg.acquire_free_slot(), Some(0));
+            assert!(
+                queue
+                    .try_retire(
+                        tg,
+                        [Some(FakeBuf(g, 0)), None],
+                        FakePool(g),
+                        |b| destroyed_bufs.push(b),
+                        |p| destroyed_pools.push(p),
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(!queue.can_retire());
+        let mut t_over = DoubleBufferTracker::new(100);
+        assert_eq!(t_over.acquire_free_slot(), Some(0));
+        assert!(
+            queue
+                .try_retire(
+                    t_over,
+                    [Some(FakeBuf(100, 0)), None],
+                    FakePool(100),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_err()
+        );
+
+        // Idle pool with zero busy buffers still destroys immediately even when queue is full.
+        let t_idle = DoubleBufferTracker::new(101);
+        assert!(
+            queue
+                .try_retire(
+                    t_idle,
+                    [Some(FakeBuf(101, 0)), Some(FakeBuf(101, 1))],
+                    FakePool(101),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_ok()
+        );
+        assert!(destroyed_pools.contains(&FakePool(101)));
+
+        // Teardown cleans all remaining retired buffers and pools.
+        queue.destroy_all(|b| destroyed_bufs.push(b), |p| destroyed_pools.push(p));
+        assert_eq!(queue.len(), 0);
+        assert!(destroyed_pools.contains(&FakePool(2)));
+    }
+
+    #[test]
+    fn wayland_io_error_classification_distinguishes_wouldblock_from_fatal() {
+        use std::io::ErrorKind;
+
+        assert!(!is_fatal_wayland_io_kind(ErrorKind::WouldBlock));
+        for fatal in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                is_fatal_wayland_io_kind(fatal),
+                "expected {fatal:?} to be classified as fatal"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_window_rejects_closed_and_unknown_windows() {
+        let mut surface = WaylandWindowSurface::new();
+        assert!(matches!(
+            surface.resize_window(WindowId(999), 100, 100, 1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let spec = WindowSpec::new("resize-guard", 64, 48);
+        let id = surface
+            .core
+            .insert_window(WaylandShmBuffer::new(64, 48).unwrap(), &spec, true);
+        surface.resize_window(id, 128, 96, 1).unwrap();
+        assert_eq!(
+            Surface::size(&surface, id),
+            Some(Size {
+                width: 128.0,
+                height: 96.0,
+            })
+        );
+
+        surface.close(id).unwrap();
+        assert!(!surface.is_open(id));
+        assert!(matches!(
+            surface.resize_window(id, 200, 150, 1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    #[test]
+    fn wayland_dispatch_error_classification_and_eof_disconnect() {
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::backend::WaylandError;
+        use wayland_client::backend::protocol::ProtocolError;
+        use wayland_client::{Connection, DispatchError, Proxy};
+
+        assert!(!wire::is_fatal_wayland_error(&WaylandError::Io(
+            ErrorKind::WouldBlock.into()
+        )));
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert!(wire::is_fatal_wayland_error(&WaylandError::Io(kind.into())));
+        }
+        assert!(wire::is_fatal_wayland_error(&WaylandError::Protocol(
+            ProtocolError {
+                code: 1,
+                object_id: 1,
+                object_interface: "wl_display".to_owned(),
+                message: "test".to_owned(),
+            }
+        )));
+        assert!(!wire::is_fatal_dispatch_error(&DispatchError::Backend(
+            WaylandError::Io(ErrorKind::WouldBlock.into())
+        )));
+        assert!(wire::is_fatal_dispatch_error(&DispatchError::Backend(
+            WaylandError::Io(ErrorKind::BrokenPipe.into())
+        )));
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        drop(server_sock);
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let display_id = conn.display().id();
+        assert!(wire::is_fatal_dispatch_error(&DispatchError::BadMessage {
+            sender_id: display_id,
+            interface: "wl_display",
+            opcode: 0,
+        }));
+        let guard = conn.prepare_read().unwrap();
+        let err = guard.read().unwrap_err();
+        assert!(wire::is_fatal_wayland_error(&err));
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]

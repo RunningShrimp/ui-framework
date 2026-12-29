@@ -599,6 +599,8 @@ impl FrameEngine {
                 VisualStateSelector::Disabled => states.intersects(AxStates::DISABLED),
                 VisualStateSelector::Selected => states.intersects(AxStates::SELECTED),
                 VisualStateSelector::Checked => states.intersects(AxStates::CHECKED),
+                // Hovered/Pressed/Error are not tracked by FrameEngine; keep in sync with
+                // `FrameEngine::when_state_has_unbacked` so `unapplied_modifiers` reports them.
                 VisualStateSelector::Hovered
                 | VisualStateSelector::Pressed
                 | VisualStateSelector::Error => false,

@@ -158,6 +158,13 @@ pub struct A2uiCompileResult {
     pub root: Option<CommandNodeId>,
 }
 
+/// Compute the canonical SHA-256 payload digest bound via [`HitlLedger::confirm_bound`]
+/// when authorizing destructive A2UI 1.0 JSONL compilations (`EI-07`).
+#[must_use]
+pub fn genui_payload_digest(source: &str) -> String {
+    format!("sha256:{}", crate::journal::sha256_hex(source.as_bytes()))
+}
+
 /// Recursive default-deny A2UI 1.0 JSONL compiler backed by [`TrustCatalog`].
 #[derive(Clone, Debug, Default)]
 pub struct A2uiCompiler {
@@ -192,12 +199,24 @@ impl A2uiCompiler {
     }
     /// Compile A2UI 1.0 JSONL into a [`forma_runtime::UiCommand`] batch.
     ///
-    /// Full validation finishes before redeeming any [`HitlApprovalProof`] against `hitl`.
+    /// Full validation and command emission finish before redeeming a single payload-bound
+    /// [`HitlApprovalProof`] against `hitl` (at most once per batch even with multiple
+    /// destructive nodes), using current epoch time for expiry checks.
     pub fn compile_jsonl(
         &self,
         source: &str,
         hitl: &mut HitlLedger,
         approval: Option<&HitlApprovalProof>,
+    ) -> Result<A2uiCompileResult, FormaError> {
+        self.compile_jsonl_at(source, hitl, approval, current_time_ms())
+    }
+    /// Compile A2UI 1.0 JSONL with an explicit `now_ms` timestamp for deterministic proof expiry checks.
+    pub fn compile_jsonl_at(
+        &self,
+        source: &str,
+        hitl: &mut HitlLedger,
+        approval: Option<&HitlApprovalProof>,
+        now_ms: u64,
     ) -> Result<A2uiCompileResult, FormaError> {
         let (roots, report, destructive_count) = scan_jsonl(source, &self.catalog, true)?;
         if roots.is_empty() {
@@ -206,13 +225,6 @@ impl A2uiCompiler {
                 node_count: 0,
                 root: None,
             });
-        }
-        for _ in 0..destructive_count {
-            require_hitl_approval(RiskTier::Destructive, TOOL_GENUI_DESTRUCTIVE, approval)?;
-            let proof = approval.ok_or_else(|| FormaError::HitlApprovalRequired {
-                tool: String::from(TOOL_GENUI_DESTRUCTIVE),
-            })?;
-            hitl.redeem(proof)?;
         }
         let (mut next_id, mut commands) = (1u32, Vec::new());
         let root = if roots.len() == 1 {
@@ -243,6 +255,20 @@ impl A2uiCompiler {
             wrap
         };
         commands.push(UiCommand::Commit { root });
+        if destructive_count >= 1 {
+            require_hitl_approval(RiskTier::Destructive, TOOL_GENUI_DESTRUCTIVE, approval)?;
+            let proof = approval.ok_or_else(|| FormaError::HitlApprovalRequired {
+                tool: String::from(TOOL_GENUI_DESTRUCTIVE),
+            })?;
+            let digest = genui_payload_digest(source);
+            hitl.redeem_bound(
+                proof,
+                TOOL_GENUI_DESTRUCTIVE,
+                None,
+                Some(digest.as_str()),
+                now_ms,
+            )?;
+        }
         Ok(A2uiCompileResult {
             commands,
             node_count: report.accepted_nodes,
@@ -413,6 +439,19 @@ impl<'a> Validator<'a> {
         self.diag = Some(format!("line {}: {msg}", self.line_no));
         false
     }
+    fn check_destructive(&mut self, map: &Map<String, Value>, label: &str) -> bool {
+        match classify_destructive(map) {
+            Some(Err(why)) => self.fail(format!("{DIAG_EI07_HITL_GATED} {why} on `{label}`")),
+            Some(Ok(())) if !self.strict => self.fail(format!(
+                "{DIAG_EI07_HITL_GATED} destructive `{label}` blocked pending HITL"
+            )),
+            Some(Ok(())) => {
+                self.destructive += 1;
+                true
+            }
+            None => true,
+        }
+    }
     fn component(&mut self, val: &Value) -> bool {
         let Some(map) = val.as_object() else {
             return self.fail(String::from("component must be a JSON object"));
@@ -427,17 +466,8 @@ impl<'a> Validator<'a> {
                 self.catalog.max_nodes
             ));
         }
-        match classify_destructive(map) {
-            Some(Err(why)) => {
-                return self.fail(format!("{DIAG_EI07_HITL_GATED} {why} on `{comp}`"));
-            }
-            Some(Ok(())) if !self.strict => {
-                return self.fail(format!(
-                    "{DIAG_EI07_HITL_GATED} destructive `{comp}` blocked pending HITL"
-                ));
-            }
-            Some(Ok(())) => self.destructive += 1,
-            None => {}
+        if !self.check_destructive(map, comp) {
+            return false;
         }
         let role = resolve_role(comp, map.get("role").and_then(Value::as_str));
         let name = node_label(map);
@@ -472,23 +502,27 @@ impl<'a> Validator<'a> {
                 if let Some(pat) = find_unsafe_pattern(s) {
                     return self.fail(format!("unsafe pattern `{pat}` in value blocked"));
                 }
-                if is_url && let Some(scheme) = find_disallowed_scheme(s, self.catalog) {
-                    return self.fail(format!(
-                        "disallowed URL scheme `{scheme}:` blocked by TrustCatalog"
-                    ));
+                if is_url {
+                    if s.bytes().any(|b| b.is_ascii_control()) {
+                        return self.fail(String::from("control character in URL value blocked"));
+                    }
+                    if let Some(scheme) = find_disallowed_scheme(s, self.catalog) {
+                        return self.fail(format!(
+                            "disallowed URL scheme `{scheme}:` blocked by TrustCatalog"
+                        ));
+                    }
                 }
                 true
             }
             Value::Array(items) => items.iter().all(|item| self.value(item, false)),
             Value::Object(map) if map.contains_key("type") => self.component(val),
-            Value::Object(map) => map.iter().all(|(k, v)| {
-                self.key(k)
-                    && (!(k == "destructive" && !matches!(v, Value::Bool(false)))
-                        || self.fail(format!(
-                            "{DIAG_EI07_HITL_GATED} nested `destructive` flag blocked"
-                        )))
-                    && self.value(v, k == "href" || k == "src")
-            }),
+            Value::Object(map) => {
+                if !self.check_destructive(map, "nested object") {
+                    return false;
+                }
+                map.iter()
+                    .all(|(k, v)| self.key(k) && self.value(v, k == "href" || k == "src"))
+            }
             _ => true,
         }
     }
@@ -523,6 +557,24 @@ fn classify_destructive(map: &Map<String, Value>) -> Option<Result<(), &'static 
     hit.then_some(Ok(()))
 }
 
+fn component_is_destructive(map: &Map<String, Value>) -> bool {
+    matches!(classify_destructive(map), Some(Ok(())))
+        || map
+            .iter()
+            .any(|(k, v)| k != "children" && value_is_destructive(v))
+}
+
+fn value_is_destructive(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            matches!(classify_destructive(map), Some(Ok(())))
+                || map.values().any(value_is_destructive)
+        }
+        Value::Array(items) => items.iter().any(value_is_destructive),
+        _ => false,
+    }
+}
+
 fn emit_node(
     value: &Value,
     next_id: &mut u32,
@@ -555,7 +607,7 @@ fn emit_node(
     if let Some(name) = node_label(map) {
         ops.push(ModifierOp::AxName(name.to_owned()));
     }
-    if matches!(classify_destructive(map), Some(Ok(()))) {
+    if component_is_destructive(map) {
         ops.push(ModifierOp::ActionIntent(ActionIntent::Destructive));
     }
     cmds.push(UiCommand::SetModifiers {
@@ -645,22 +697,51 @@ fn find_disallowed_scheme(raw: &str, catalog: &TrustCatalog) -> Option<String> {
 fn has_inline_handler(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     let b = lower.as_bytes();
-    (0..b.len().saturating_sub(3)).any(|i| {
-        (i == 0 || !b[i - 1].is_ascii_alphanumeric())
-            && b[i] == b'o'
-            && b[i + 1] == b'n'
-            && b[i + 2].is_ascii_alphabetic()
-            && {
-                let mut j = i + 3;
-                while j < b.len() && b[j].is_ascii_alphabetic() {
-                    j += 1;
-                }
-                while j < b.len() && (b[j].is_ascii_whitespace() || b[j].is_ascii_control()) {
-                    j += 1;
-                }
-                b.get(j) == Some(&b'=')
-            }
-    })
+    let skip_ws_ctl = |mut idx: usize| {
+        while b
+            .get(idx)
+            .is_some_and(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        {
+            idx += 1;
+        }
+        idx
+    };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'o' || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let n_idx = skip_ws_ctl(i + 1);
+        if b.get(n_idx) != Some(&b'n') {
+            i = n_idx.max(i + 1);
+            continue;
+        }
+        let mut j = skip_ws_ctl(n_idx + 1);
+        if !b.get(j).is_some_and(u8::is_ascii_alphabetic) {
+            i = j.max(n_idx + 1);
+            continue;
+        }
+        while b.get(j).is_some_and(|c| {
+            c.is_ascii_alphabetic() || c.is_ascii_whitespace() || c.is_ascii_control()
+        }) {
+            j += 1;
+        }
+        if b.get(j) == Some(&b'=') {
+            return true;
+        }
+        // No start inside (i..j) can reach '=' before hitting the same stopping byte b[j].
+        i = j.saturating_add(1);
+    }
+    false
+}
+
+fn current_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(u64::MAX)
 }
 
 fn measure_depth_capped(val: &Value, cap: usize) -> usize {

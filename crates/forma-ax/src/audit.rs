@@ -221,7 +221,7 @@ pub const EI_STATUS_TABLE: &[EiStatus] = &[
     EiStatus {
         invariant: "EI-07",
         state: EiState::Implemented,
-        evidence: "audit_with flags ActionIntent::Destructive nodes missing interactive Role or non-empty AccessibleName; CommandRegistry::invoke_with_ledger (HitlLedger::redeem), A2uiCompiler HITL gate, Modifier EI-07 shortcut guard, and AutoForm destructive confirm",
+        evidence: "audit_with flags ActionIntent::Destructive and RiskTier::Destructive AgentAction nodes missing interactive Role, non-empty AccessibleName, or with focusable=false; CommandRegistry::invoke_with_ledger (HitlLedger::redeem), A2uiCompiler payload-bound HITL gate (HitlLedger::redeem_bound), Modifier EI-07 shortcut guard, and AutoForm destructive confirm",
     },
 ];
 
@@ -391,20 +391,26 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
         &mut report,
     );
 
-    // EI-07: Destructive 意图节点必须具备交互角色与非空可访问名。
+    // EI-07: Destructive 意图节点必须具备交互角色、非空可访问名且未被设为不可聚焦。
     for (node, intent) in engine.action_intent_entries() {
-        if !intent.is_destructive() {
-            continue;
-        }
-        let valid = engine
-            .ax()
-            .entry(node)
-            .is_some_and(|entry| entry.role.is_interactive() && !entry.name.trim().is_empty());
-        if !valid {
+        if intent.is_destructive() && !destructive_node_valid(engine, node) {
             report.violations.push(ErgonomicsViolation {
                 invariant: "EI-07",
                 node,
-                message: "ActionIntent::Destructive node must be registered with an interactive Role and non-empty AccessibleName".to_owned(),
+                message: "ActionIntent::Destructive node must be focusable and registered with an interactive Role and non-empty AccessibleName".to_owned(),
+            });
+        }
+    }
+
+    // EI-07: Destructive AgentAction 绑定节点同样须满足交互角色、非空可访问名且可聚焦。
+    for (node, action_name, _description, risk) in engine.agent_action_entries() {
+        if risk.requires_hitl() && !destructive_node_valid(engine, node) {
+            report.violations.push(ErgonomicsViolation {
+                invariant: "EI-07",
+                node,
+                message: format!(
+                    "AgentAction `{action_name}` with RiskTier::Destructive must be focusable and registered with an interactive Role and non-empty AccessibleName"
+                ),
             });
         }
     }
@@ -420,6 +426,14 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     }
 
     report
+}
+
+fn destructive_node_valid(engine: &FrameEngine, node: NodeId) -> bool {
+    engine.focusable(node) != Some(false)
+        && engine
+            .ax()
+            .entry(node)
+            .is_some_and(|entry| entry.role.is_interactive() && !entry.name.trim().is_empty())
 }
 
 fn check_ei05(reduced_motion: bool, motion_active: bool, report: &mut ErgonomicsReport) {
@@ -973,5 +987,123 @@ mod tests {
                 .all(|v| !(v.invariant == "EI-07" && v.node == valid_btn)),
             "interactive named destructive button must pass EI-07: {report:?}"
         );
+    }
+
+    #[test]
+    fn audit_flags_ei07_for_unfocusable_destructive_intent_and_agent_actions() {
+        use forma_kernel::{ActionIntent, RiskTier};
+
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let unfocusable_intent = engine.create_node();
+        let action_no_role = engine.create_node();
+        let action_unregistered = engine.create_node();
+        let action_unfocusable = engine.create_node();
+        let action_valid = engine.create_node();
+        let action_readonly = engine.create_node();
+
+        for node in [
+            unfocusable_intent,
+            action_no_role,
+            action_unregistered,
+            action_unfocusable,
+            action_valid,
+            action_readonly,
+        ] {
+            engine
+                .insert_child(root, node, forma_kernel::InsertPos::Append)
+                .unwrap();
+        }
+        engine.register_ax(root, Role::Generic, "Root").unwrap();
+        engine
+            .register_ax(unfocusable_intent, Role::Button, "Hidden delete")
+            .unwrap();
+        let _ = engine.set_action_intent(unfocusable_intent, Some(ActionIntent::Destructive));
+        engine.set_focusable(unfocusable_intent, Some(false));
+
+        engine
+            .register_ax(action_no_role, Role::Text, "Danger text")
+            .unwrap();
+        engine.set_agent_actions(
+            action_no_role,
+            vec![(
+                String::from("wipe"),
+                String::from("Wipe data"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine.set_agent_actions(
+            action_unregistered,
+            vec![(
+                String::from("drop"),
+                String::from("Drop table"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_unfocusable, Role::Button, "Purge logs")
+            .unwrap();
+        engine.set_focusable(action_unfocusable, Some(false));
+        engine.set_agent_actions(
+            action_unfocusable,
+            vec![(
+                String::from("purge"),
+                String::from("Purge logs"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_valid, Role::Button, "Reset workspace")
+            .unwrap();
+        engine.set_agent_actions(
+            action_valid,
+            vec![(
+                String::from("reset"),
+                String::from("Reset workspace"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_readonly, Role::Text, "Read status")
+            .unwrap();
+        engine.set_agent_actions(
+            action_readonly,
+            vec![(
+                String::from("read"),
+                String::from("Read status"),
+                RiskTier::ReadOnly,
+            )],
+        );
+
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        let report = audit(&engine);
+        for expected in [
+            unfocusable_intent,
+            action_no_role,
+            action_unregistered,
+            action_unfocusable,
+        ] {
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.invariant == "EI-07" && v.node == expected),
+                "expected EI-07 violation for node {expected:?}: {report:?}"
+            );
+        }
+        for clean in [action_valid, action_readonly] {
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .all(|v| !(v.invariant == "EI-07" && v.node == clean)),
+                "unexpected EI-07 violation for node {clean:?}: {report:?}"
+            );
+        }
     }
 }

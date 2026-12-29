@@ -12,7 +12,7 @@ use forma_layout::{LeafSpan, Size, Style};
 use super::FrameEngine;
 use crate::bridge::{text_spans_at_scale, text_style_at_scale};
 use crate::modifier::{
-    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
+    CursorKind, LiveRegion, ModifierOp, ModifierTransition, RadiusSpec, VisualStateSelector,
 };
 use crate::paint::CustomPaint;
 use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
@@ -396,6 +396,10 @@ impl FrameEngine {
     }
 
     /// 返回节点当前由无障碍/焦点状态推导出的活跃视觉状态选择器。
+    ///
+    /// 当前仅实时跟踪 `Focused`、`Disabled`、`Selected`、`Checked`；
+    /// `Hovered`、`Pressed`、`Error` 暂不由 `FrameEngine` 维护，通过
+    /// `UiCommandExecutor::unapplied_modifiers` 报告 `"when_state"`。
     #[must_use]
     pub fn active_visual_states(&self, node: NodeId) -> Vec<VisualStateSelector> {
         let mut active = Vec::new();
@@ -433,6 +437,36 @@ impl FrameEngine {
             }
         }
         out
+    }
+
+    /// 判断节点 `when_state` 规则中是否包含当前 `FrameEngine` 尚未实时支持的选择器或操作。
+    ///
+    /// 必须与 `engine/paint.rs::record_node_items` 实时消费集合保持一致。
+    #[must_use]
+    pub(crate) fn when_state_has_unbacked(
+        rules: &[(VisualStateSelector, Vec<ModifierOp>)],
+    ) -> bool {
+        rules.iter().any(|(selector, ops)| {
+            let backed_selector = matches!(
+                selector,
+                VisualStateSelector::Focused
+                    | VisualStateSelector::Disabled
+                    | VisualStateSelector::Selected
+                    | VisualStateSelector::Checked
+            );
+            !backed_selector
+                || ops.iter().any(|op| {
+                    !matches!(op, ModifierOp::Opacity(v) if v.is_finite())
+                        && !matches!(
+                            op,
+                            ModifierOp::Background(_)
+                                | ModifierOp::Foreground(_)
+                                | ModifierOp::Border(_)
+                                | ModifierOp::CornerRadius(RadiusSpec::Explicit(_))
+                                | ModifierOp::Shadow(_)
+                        )
+                })
+        })
     }
 
     /// 设置节点 Agent 工具动作列表(空列表自动移除稀疏项)。

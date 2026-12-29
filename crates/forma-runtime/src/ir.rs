@@ -2172,6 +2172,7 @@ enum ValidatedCommand<'a> {
         id: CommandNodeId,
         mode: ModifierMode,
         folded: Box<FoldedNode>,
+        opacity_explicit: bool,
         existed_before: bool,
     },
     SetText {
@@ -2473,10 +2474,18 @@ impl UiCommandExecutor {
                     id,
                     mode,
                     folded,
+                    opacity_explicit,
                     existed_before,
                 } => {
                     let node = self.require_node(id)?;
-                    self.apply_folded_modifiers(engine, node, mode, *folded, existed_before)?;
+                    self.apply_folded_modifiers(
+                        engine,
+                        node,
+                        mode,
+                        *folded,
+                        opacity_explicit,
+                        existed_before,
+                    )?;
                 }
                 ValidatedCommand::SetText {
                     id,
@@ -2757,10 +2766,13 @@ impl UiCommandExecutor {
                     {
                         return Err(invalid_ir("`multiselectable` requires role \"list\""));
                     }
+                    let opacity_explicit =
+                        ops.iter().any(|op| matches!(op, ModifierOp::Opacity(_)));
                     ValidatedCommand::SetModifiers {
                         id: *id,
                         mode: *mode,
                         folded: Box::new(folded),
+                        opacity_explicit,
                         existed_before: !created_in_batch.contains(id),
                     }
                 }
@@ -2992,6 +3004,7 @@ impl UiCommandExecutor {
         node: NodeId,
         mode: ModifierMode,
         folded: FoldedNode,
+        opacity_explicit: bool,
         existed_before: bool,
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
@@ -3359,7 +3372,7 @@ impl UiCommandExecutor {
             );
         }
 
-        if mode == ModifierMode::Replace || (folded.opacity - 1.0).abs() > f32::EPSILON {
+        if mode == ModifierMode::Replace || opacity_explicit {
             engine.set_opacity(node, folded.opacity);
         }
         if let Some(z_index) = folded.z_index {
@@ -3389,6 +3402,7 @@ impl UiCommandExecutor {
             next.extend(folded.transitions);
             engine.set_transitions(node, next);
         }
+        let mut when_state_unbacked = false;
         if !folded.when_state.is_empty() {
             let mut next = if mode == ModifierMode::Append {
                 engine.when_state(node)
@@ -3396,6 +3410,7 @@ impl UiCommandExecutor {
                 Vec::new()
             };
             next.extend(folded.when_state);
+            when_state_unbacked = FrameEngine::when_state_has_unbacked(&next);
             engine.set_when_state(node, next);
         }
         if !folded.agent_actions.is_empty() {
@@ -3421,6 +3436,9 @@ impl UiCommandExecutor {
                 unapplied.push(name);
             }
         };
+        if when_state_unbacked {
+            record("when_state");
+        }
         // `min_hit_floor_px` is already enforced dynamically by `FrameEngine` hit-testing and `effective_hit_rect`.
         if folded.min_hit_floor_px > engine.adaptive_environment().primary_pointer.min_hit_px() {
             record("min_hit_floor_px");
@@ -5549,7 +5567,7 @@ mod tests {
             ModifierOp::Opacity(0.5),
             ModifierOp::ZIndex(3),
             ModifierOp::WhenState {
-                state: VisualStateSelector::Hovered,
+                state: VisualStateSelector::Focused,
                 ops: vec![ModifierOp::Opacity(0.8)],
             },
             ModifierOp::AgentAction {
@@ -5920,5 +5938,155 @@ mod tests {
         engine.step_motion(0.016);
         let root_rect = engine.world_rect(root_n).unwrap();
         assert_eq!(root_rect.y, 0.0);
+    }
+
+    #[test]
+    fn append_opacity_one_resets_prior_translucent_opacity() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::Opacity(0.4)],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+        let root_node = exec.node_id(root).unwrap();
+        assert!((engine.opacity(root_node) - 0.4).abs() < f32::EPSILON);
+
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![ModifierOp::Opacity(1.0)],
+            }],
+        )
+        .unwrap();
+        assert!(
+            (engine.opacity(root_node) - 1.0).abs() < f32::EPSILON,
+            "expected Append([Opacity(1.0)]) to reset opacity, got {}",
+            engine.opacity(root_node)
+        );
+
+        // Append without Opacity must preserve existing opacity.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::Opacity(0.3)],
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::ZIndex(2)],
+                },
+            ],
+        )
+        .unwrap();
+        assert!((engine.opacity(root_node) - 0.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn when_state_surfaces_unbacked_selectors_and_ops_truthfully() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+
+        // Backed selector + backed visual op reports empty unapplied_modifiers.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::WhenState {
+                        state: VisualStateSelector::Focused,
+                        ops: vec![
+                            ModifierOp::Opacity(0.8),
+                            ModifierOp::Background(ColorSpec::Literal([10, 20, 30, 255])),
+                            ModifierOp::CornerRadius(RadiusSpec::Explicit([4.0; 4])),
+                        ],
+                    }],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+        let root_node = exec.node_id(root).unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+
+        // Unbacked selector (Hovered / Pressed / Error) honestly surfaces "when_state".
+        for selector in [
+            VisualStateSelector::Hovered,
+            VisualStateSelector::Pressed,
+            VisualStateSelector::Error,
+        ] {
+            exec.apply_batch(
+                &mut engine,
+                &[UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::WhenState {
+                        state: selector,
+                        ops: vec![ModifierOp::Opacity(0.6)],
+                    }],
+                }],
+            )
+            .unwrap();
+            assert!(
+                exec.unapplied_modifiers(root_node).contains(&"when_state"),
+                "expected {selector:?} to surface unapplied \"when_state\""
+            );
+        }
+
+        // Backed selector with an unbacked inner op also honestly surfaces "when_state".
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::WhenState {
+                    state: VisualStateSelector::Focused,
+                    ops: vec![ModifierOp::ZIndex(5)],
+                }],
+            }],
+        )
+        .unwrap();
+        assert!(exec.unapplied_modifiers(root_node).contains(&"when_state"));
+
+        // Replacing with a backed rule clears "when_state".
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::WhenState {
+                    state: VisualStateSelector::Disabled,
+                    ops: vec![ModifierOp::Opacity(0.5)],
+                }],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
     }
 }
