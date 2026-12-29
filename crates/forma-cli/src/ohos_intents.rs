@@ -1,9 +1,8 @@
 //! `forma export-ohos-intents`: emit HarmonyOS NEXT HMAF `insight_intent.json`
 //! from a JSON command manifest (`SPEC-V3-03-R4`, `SPEC-V3-03-AC5`).
 //!
-//! Mirrors the exact output schema and validation invariants of
-//! `forma_platform::harmonyos::intents::generate_insight_intents_json` without adding
-//! a forbidden `forma-cli -> forma-platform` dependency edge (`ADR-018`).
+//! Standalone manifest-to-HMAF generator inside `forma-cli` (no `forma-platform`
+//! dependency edge, preserving `ADR-018`).
 
 use std::collections::BTreeSet;
 use std::fs;

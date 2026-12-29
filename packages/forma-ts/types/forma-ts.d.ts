@@ -458,7 +458,6 @@ declare global {
     tick(): number;
     lastError(): string;
     requestApproval(name: string): number;
-    confirmApproval(request: number): number;
     pendingApprovals(): number;
   }
   var forma: FormaHost;

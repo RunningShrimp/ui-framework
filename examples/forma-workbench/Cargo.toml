@@ -2,7 +2,9 @@
 name = "forma-workbench"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Self-hosted FormaUI multi-platform Widgetbook workbench (SPEC-04-R3)"
+publish = false
 
 [features]
 default = ["ts"]

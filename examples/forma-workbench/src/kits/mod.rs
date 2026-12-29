@@ -52,5 +52,6 @@ pub use mobile::SocialFeedCard;
 pub use settings_shell_recipe::{SettingsRow, SettingsSection, SettingsShellState, Wizard};
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../../recipes/ai-chat-stream/behavior_test.rs"]
 mod ai_chat_stream_behavior_test;

@@ -66,6 +66,15 @@ pub trait PresentTarget {
         false
     }
 
+    /// 注册原始 SFNT/TTC 字体字节,供 [`PresentFrame::SceneDirect`] 后端编码
+    /// `SceneItem::GlyphRun`。不支持直通或无需字体缓存的目标默认空操作。
+    ///
+    /// # Errors
+    /// 字体 ID 非法、字节损坏或底层后端注册失败时返回 [`FormaError`]。
+    fn register_font_bytes(&mut self, _font_id: u64, _bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        Ok(())
+    }
+
     /// 提交一帧载荷到指定窗口;尺寸与 [`PresentTarget::size`] 不一致或载荷变体不支持时
     /// 报 [`FormaError::CapabilityDenied`],窗口不匹配或未打开时报
     /// [`FormaError::InvalidOperation`]。
@@ -744,5 +753,97 @@ mod tests {
         assert_eq!(outcome, PresentOutcome::PresentedFull);
         assert!(target.got_scene_direct);
         assert_eq!(readbacks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sync_fonts_to_target_propagates_registered_fonts_before_scene_direct() {
+        use forma_kernel::{ColorRole, ReactiveGraph, Role};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RecordingTarget {
+            fonts: Arc<Mutex<Vec<(u64, usize)>>>,
+            saw_fonts_at_present: usize,
+            reject_register: bool,
+        }
+        impl PresentTarget for RecordingTarget {
+            fn size(&self, _window: WindowId) -> Option<Size<f32>> {
+                Some(Size {
+                    width: 160.0,
+                    height: 60.0,
+                })
+            }
+            fn supports_scene_direct(&self) -> bool {
+                true
+            }
+            fn register_font_bytes(
+                &mut self,
+                font_id: u64,
+                bytes: Arc<[u8]>,
+            ) -> Result<(), FormaError> {
+                if self.reject_register {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("font rejected"),
+                    });
+                }
+                self.fonts.lock().unwrap().push((font_id, bytes.len()));
+                Ok(())
+            }
+            fn present_frame(
+                &mut self,
+                _window: WindowId,
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                match frame {
+                    PresentFrame::SceneDirect { .. } => {
+                        self.saw_fonts_at_present = self.fonts.lock().unwrap().len();
+                        Ok(PresentOutcome::PresentedFull)
+                    }
+                    PresentFrame::CpuPixels { .. } => Err(FormaError::InvalidOperation {
+                        reason: String::from("expected SceneDirect"),
+                    }),
+                }
+            }
+        }
+
+        let mut engine = crate::FrameEngine::new(Size {
+            width: 160.0,
+            height: 60.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.create_node();
+        engine.register_ax(root, Role::Text, "Label").unwrap();
+        engine.set_leaf_text(root, "Hello Forma", 14.0, 400, None);
+        engine.bind_ink_color_role(root, Some(ColorRole::Text));
+        engine.tick(&graph, root).unwrap();
+
+        let mut target = RecordingTarget::default();
+        engine.sync_fonts_to_target(&mut target).unwrap();
+        let scene = engine.last_recorded_scene().unwrap();
+        let outcome = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::SceneDirect {
+                    scene,
+                    damage: Vec::new(),
+                    viewport: engine.viewport(),
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert!(
+            target.saw_fonts_at_present >= 1,
+            "expected at least one font registered before SceneDirect present"
+        );
+        let fonts = target.fonts.lock().unwrap();
+        assert!(fonts.iter().all(|(id, len)| *id != 0 && *len > 0));
+
+        // Propagation must surface target registration errors rather than swallowing them.
+        let mut failing = RecordingTarget {
+            reject_register: true,
+            ..Default::default()
+        };
+        assert!(engine.sync_fonts_to_target(&mut failing).is_err());
     }
 }

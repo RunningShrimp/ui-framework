@@ -125,7 +125,7 @@ Five input classes / failure modes the specs imply that naive task tests miss â€
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-kernel -- check_write_guard_matches_active_frame_phase && cargo test -p forma-runtime -- set_backend_and_resize_clear_last_recorded_scene reduced_motion_toggle_true_then_false_resyncs_transition_runtime frame_engine_forwards_ax_relation_and_clear_gestures executor_v2_exposes_command_id_of_and_root_command_id executor_v2_binds_and_clears_border_role_on_theme_change_and_replace executor_v2_dispatches_drag_and_gesture_events`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-kernel -- check_write_guard_matches_active_frame_phase && cargo test -p forma-runtime -- set_backend_and_resize_clear_last_recorded_scene reduced_motion_toggle_true_then_false_resyncs_transition_runtime frame_engine_forwards_ax_relation_and_clear_gestures executor_v2_exposes_command_id_of_and_root_command_id executor_v2_binds_and_clears_border_role_on_theme_change_and_replace executor_v2_dispatches_drag_and_gesture_events`
 Expected: FAIL (missing methods and stale `last_scene` / `reduced_motion` / `border_role` / discarded gesture callbacks).
 
 - [ ] **Step 3: Implement minimal edits**
@@ -144,13 +144,13 @@ Expected: FAIL (missing methods and stale `last_scene` / `reduced_motion` / `bor
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo build -p forma-kernel --no-default-features && cargo test -p forma-kernel -- check_write_guard_matches_active_frame_phase && cargo test -p forma-runtime -- set_backend_and_resize_clear_last_recorded_scene reduced_motion_toggle_true_then_false_resyncs_transition_runtime frame_engine_forwards_ax_relation_and_clear_gestures executor_v2_exposes_command_id_of_and_root_command_id executor_v2_binds_and_clears_border_role_on_theme_change_and_replace executor_v2_dispatches_drag_and_gesture_events && cargo check -p forma-platform`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo build -p forma-kernel --no-default-features && cargo test -p forma-kernel -- check_write_guard_matches_active_frame_phase && cargo test -p forma-runtime -- set_backend_and_resize_clear_last_recorded_scene reduced_motion_toggle_true_then_false_resyncs_transition_runtime frame_engine_forwards_ax_relation_and_clear_gestures executor_v2_exposes_command_id_of_and_root_command_id executor_v2_binds_and_clears_border_role_on_theme_change_and_replace executor_v2_dispatches_drag_and_gesture_events && cargo check -p forma-platform`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-kernel/src/reactive.rs crates/forma-runtime/src/engine.rs crates/forma-runtime/src/engine_tests.rs crates/forma-runtime/src/ir_v2.rs crates/forma-platform/src/android/damage.rs crates/forma-platform/src/android/surface.rs
 git commit -m "fix(kernel,runtime,platform): add write-guard getter, sync reduced_motion, clear last_scene, wire border_role/AxRelation/IRv2 gestures, and fix Android docs"
 ```
@@ -201,7 +201,7 @@ git commit -m "fix(kernel,runtime,platform): add write-guard getter, sync reduce
 
 - [ ] **Step 2: Run test to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- context::tests`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- context::tests`
 Expected: FAIL (module `context` missing).
 
 - [ ] **Step 3: Implement `crates/forma-rust-dsl/src/context.rs` and declare `pub mod context;` in `lib.rs`**
@@ -210,13 +210,13 @@ Partition callback IDs cleanly (e.g., monotonic `Cell<u32>` counter shared acros
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- context::tests`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- context::tests`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-rust-dsl/src/context.rs crates/forma-rust-dsl/src/lib.rs
 git commit -m "feat(rust-dsl): add zero-lifetime ViewContext, SignalHandle, Binding, env_get, and split callback registries"
 ```
@@ -280,7 +280,7 @@ git commit -m "feat(rust-dsl): add zero-lifetime ViewContext, SignalHandle, Bind
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- counter_dsl_v2_increments_without_signal_reset_or_stale_callbacks fold_modifiers_preserves_padding_background_order_and_single_node ax_relations_resolve_by_unique_key_and_error_on_missing destructive_shortcut_blocked_and_border_role_live`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- counter_dsl_v2_increments_without_signal_reset_or_stale_callbacks fold_modifiers_preserves_padding_background_order_and_single_node ax_relations_resolve_by_unique_key_and_error_on_missing destructive_shortcut_blocked_and_border_role_live`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement `view.rs`, `mount.rs`, `app.rs`, `primitives.rs`, `SKILL.md`, delete `scope.rs`, rewrite `counter_demo.rs`**
@@ -289,13 +289,13 @@ Keep `pub(crate) fn fallback_resolved_tokens()` in `view.rs` strictly until Task
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --lib && cargo run -p forma-rust-dsl --example counter_demo`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --lib && cargo run -p forma-rust-dsl --example counter_demo`
 Expected: PASS; `counter_demo` prints count `1` and writes `target/rust-dsl-demo/counter.png`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-rust-dsl/src/scope.rs crates/forma-rust-dsl/src/view.rs crates/forma-rust-dsl/src/mount.rs crates/forma-rust-dsl/src/app.rs crates/forma-rust-dsl/src/primitives.rs crates/forma-rust-dsl/src/lib.rs crates/forma-rust-dsl/examples/counter_demo.rs crates/forma-rust-dsl/SKILL.md
 git commit -m "feat(rust-dsl): unify DSL v2 onto View::Element, ModifierExt, UiCommandExecutorV2, and MountedApp::mount"
 ```
@@ -342,7 +342,7 @@ git commit -m "feat(rust-dsl): unify DSL v2 onto View::Element, ModifierExt, UiC
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- controllable_distinguishes_uncontrolled_and_controlled_binding icon_renders_vector_path_tinted_from_active_tokens adapt_paint_hook_receives_live_resolved_tokens merge_part_style_applies_delegate_then_style_then_modifier_and_keeps_role`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- controllable_distinguishes_uncontrolled_and_controlled_binding icon_renders_vector_path_tinted_from_active_tokens adapt_paint_hook_receives_live_resolved_tokens merge_part_style_applies_delegate_then_style_then_modifier_and_keeps_role`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement foundations in `crates/forma-rust-dsl/src/widgets/mod.rs` and re-export in `lib.rs`**
@@ -351,13 +351,13 @@ Keep `checkmark_item` temporarily strictly until Task 6 replaces its last 2 call
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- widgets::tests`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl -- widgets::tests`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-rust-dsl/src/widgets/mod.rs crates/forma-rust-dsl/src/lib.rs
 git commit -m "feat(rust-dsl): add Controllable, Slot, PartOverride, CompoundWidget, PortalSpec, PaintHook, merge_part_style, and Icon"
 ```
@@ -396,7 +396,7 @@ git commit -m "feat(rust-dsl): add Controllable, Slot, PartOverride, CompoundWid
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets`
 Expected: FAIL.
 
 - [ ] **Step 3: Consolidate Batch 1 modules (delete 4 merged files)**
@@ -405,13 +405,13 @@ Keep all public widget names re-exported from `widgets/mod.rs` and `lib.rs` (onl
 
 - [ ] **Step 4: Run tests and targeted greps**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets && ! grep -rn "fallback_resolved_tokens\|DefaultPack\|checkmark_item" crates/forma-rust-dsl/src/widgets/{display,menus,overlay,feedback,navigation,layout}.rs`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets && ! grep -rn "fallback_resolved_tokens\|DefaultPack\|checkmark_item" crates/forma-rust-dsl/src/widgets/{display,menus,overlay,feedback,navigation,layout}.rs`
 Expected: PASS; grep returns `0` matches in all 6 Batch 1 files.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-rust-dsl/src/widgets/ crates/forma-rust-dsl/src/lib.rs crates/forma-rust-dsl/tests/wave11c_widgets.rs
 git commit -m "refactor(rust-dsl): consolidate display/menus/overlay/feedback/navigation/layout widgets with icons, portals, and live theme"
 ```
@@ -456,7 +456,7 @@ git commit -m "refactor(rust-dsl): consolidate display/menus/overlay/feedback/na
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets`
 Expected: FAIL.
 
 - [ ] **Step 3: Consolidate Batch 2 modules (delete 7 merged files, `checkmark_item`, `fallback_resolved_tokens`)**
@@ -467,7 +467,7 @@ Execute merges listed above keeping all public widget names re-exported from `wi
 
 Run:
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && \
+cd <repo-root>/.forma/worktrees/dx-v2-redesign && \
 cargo test -p forma-rust-dsl --lib --test wave11c_widgets && \
 ! grep -rn "DefaultPack" crates/forma-rust-dsl/src/widgets/ && \
 ! grep -rn "fallback_resolved_tokens\|checkmark_item" crates/forma-rust-dsl/src/ && \
@@ -482,7 +482,7 @@ Expected: PASS; `0` matches for `DefaultPack`, `fallback_resolved_tokens`, `chec
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-rust-dsl/src/widgets/ crates/forma-rust-dsl/src/view.rs crates/forma-rust-dsl/src/lib.rs crates/forma-rust-dsl/tests/wave11c_widgets.rs
 git commit -m "refactor(rust-dsl): consolidate remaining widgets, close virtual/highlight/drag islands, and drop DefaultPack fallbacks"
 ```
@@ -531,7 +531,7 @@ git commit -m "refactor(rust-dsl): consolidate remaining widgets, close virtual/
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-design -- form_state_validates_sync_cross_rules_array_bounds_and_destructive_ei07 && cargo test -p forma-rust-dsl -- form_controller_ && cargo test -p forma-rust-dsl --test wave11c_widgets -- auto_form_`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-design -- form_state_validates_sync_cross_rules_array_bounds_and_destructive_ei07 && cargo test -p forma-rust-dsl -- form_controller_ && cargo test -p forma-rust-dsl --test wave11c_widgets -- auto_form_`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement unified `FormState`, `FormController`, and `AutoForm`**
@@ -540,13 +540,13 @@ In `FormController::set_value`, call `self.cx.check_signal_write()?` first (reje
 
 - [ ] **Step 4: Run tests to verify pass**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo build -p forma-design --no-default-features && cargo test -p forma-design -- state::form && cargo test -p forma-rust-dsl -- form::tests && cargo test -p forma-rust-dsl --test wave11c_widgets -- auto_form_`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo build -p forma-design --no-default-features && cargo test -p forma-design -- state::form && cargo test -p forma-rust-dsl -- form::tests && cargo test -p forma-rust-dsl --test wave11c_widgets -- auto_form_`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add crates/forma-design/src/state/form.rs crates/forma-design/src/state/mod.rs crates/forma-design/src/lib.rs crates/forma-rust-dsl/src/form.rs crates/forma-rust-dsl/src/widgets/auto_form.rs crates/forma-rust-dsl/src/widgets/mod.rs crates/forma-rust-dsl/src/lib.rs crates/forma-rust-dsl/tests/wave11c_widgets.rs
 git commit -m "feat(design,rust-dsl): unify FormState with FormSchema and add FormController + 13-variant AutoForm"
 ```
@@ -589,7 +589,7 @@ git commit -m "feat(design,rust-dsl): unify FormState with FormSchema and add Fo
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets -- core_widget_meta_covers_compound_widgets_and_auto_form mounted_app_dispatches_gesture_outcomes_and_keeps_ei08_fallbacks`
+Run: `cd <repo-root>/.forma/worktrees/dx-v2-redesign && cargo test -p forma-rust-dsl --test wave11c_widgets -- core_widget_meta_covers_compound_widgets_and_auto_form mounted_app_dispatches_gesture_outcomes_and_keeps_ei08_fallbacks`
 Expected: FAIL.
 
 - [ ] **Step 3: Add `CORE_WIDGET_META`, complete `GestureArena` dispatch verification, and migrate workspace call sites**
@@ -600,7 +600,7 @@ Migrate all consumer call sites listed above (including `bindings/forma-uniffi/s
 
 Run:
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && \
+cd <repo-root>/.forma/worktrees/dx-v2-redesign && \
 cargo build -p forma-kernel --no-default-features && \
 cargo build -p forma-design --no-default-features && \
 cargo fmt --all --check && \
@@ -617,7 +617,7 @@ test "$NON_TEST" -le 5548
 ```
 And Linux Podman gate:
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign && \
+cd <repo-root>/.forma/worktrees/dx-v2-redesign && \
 podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie env CARGO_BUILD_JOBS=1 cargo test --workspace -- --test-threads=2
 ```
 Expected: ALL commands exit `0`; `arch-lint` passes (11 core crates, zero new ext deps, zero `forma-runtime -> forma-design`); `17` widget files (`16` + `auto_form.rs`); `NON_TEST <= 5548`.
@@ -625,7 +625,7 @@ Expected: ALL commands exit `0`; `arch-lint` passes (11 core crates, zero new ex
 - [ ] **Step 5: Commit**
 
 ```bash
-cd /Users/rs/Desktop/project/ui-framework/.forma/worktrees/dx-v2-redesign
+cd <repo-root>/.forma/worktrees/dx-v2-redesign
 git add -A bindings/forma-uniffi/src/session.rs crates/forma-rust-dsl crates/forma-cli/src/bench.rs crates/forma-cli/src/scaffold.rs examples/forma-acceptance-app examples/forma-shell-web-demo/examples/explorer examples/forma-workbench tests/parity
 git commit -m "feat(rust-dsl,workspace): add CORE_WIDGET_META, wire GestureArena outcomes, and migrate DSL v2 call sites"
 ```

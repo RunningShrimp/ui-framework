@@ -7,9 +7,13 @@ use std::collections::BTreeSet;
 use forma_kernel::{FormaError, InputSource};
 use forma_runtime::HitlLedger;
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::{state, ...};`.
-use super::state::{CrudRow, CrudTableState};
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::state::{CrudRow, CrudTableState};
 
 #[test]
 fn crud_table_filters_paginates_and_requires_human_delete() {

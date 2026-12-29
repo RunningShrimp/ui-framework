@@ -331,7 +331,9 @@ fn lint_metadata_json_inner(
     }
 
     detect_cycles(&graph, &mut violations);
-    for dir_name in ["crates", "examples", "tests", "bindings", "packages"] {
+    for dir_name in [
+        "crates", "examples", "tests", "bindings", "packages", "apps", "recipes",
+    ] {
         let mut files = Vec::new();
         collect_rs_files(&canon.join(dir_name), &mut files);
         files.sort();
@@ -863,7 +865,8 @@ fn scan_unsafe_tokens(
             }
             if b.get(j) == Some(&b'[') {
                 j += 1;
-                let (mut bracket, mut has_allow_unsafe) = (1usize, false);
+                let (mut bracket, mut has_allow_unsafe, mut has_unsafe_attr) =
+                    (1usize, false, false);
                 while j < b.len() && bracket > 0 {
                     if b[j] == b'\n' {
                         j_line += 1;
@@ -875,7 +878,8 @@ fn scan_unsafe_tokens(
                         bracket -= 1;
                         j += 1;
                     } else if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                        if matches!(read_ident(b, &mut j), b"allow" | b"expect") {
+                        let ident = read_ident(b, &mut j);
+                        if matches!(ident, b"allow" | b"expect") {
                             let (mut k, mut k_line) = (j, j_line);
                             skip_ws(b, &mut k, &mut k_line);
                             if b.get(k) == Some(&b'(') {
@@ -902,6 +906,36 @@ fn scan_unsafe_tokens(
                                 j = k;
                                 j_line = k_line;
                             }
+                        } else if ident == b"unsafe" {
+                            let (mut k, mut k_line) = (j, j_line);
+                            skip_ws(b, &mut k, &mut k_line);
+                            if b.get(k) == Some(&b'(') {
+                                k += 1;
+                                let mut paren = 1usize;
+                                while k < b.len() && paren > 0 {
+                                    if b[k] == b'\n' {
+                                        k_line += 1;
+                                        k += 1;
+                                    } else if b[k] == b'(' {
+                                        paren += 1;
+                                        k += 1;
+                                    } else if b[k] == b')' {
+                                        paren -= 1;
+                                        k += 1;
+                                    } else if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+                                        if matches!(
+                                            read_ident(b, &mut k),
+                                            b"no_mangle" | b"export_name" | b"link_section"
+                                        ) {
+                                            has_unsafe_attr = true;
+                                        }
+                                    } else {
+                                        k += 1;
+                                    }
+                                }
+                                j = k;
+                                j_line = k_line;
+                            }
                         }
                     } else {
                         j += 1;
@@ -913,6 +947,16 @@ fn scan_unsafe_tokens(
                         crate_name,
                         "unsafe-forbidden",
                         "allow/expect(unsafe_code) outside ADR-008/ADR-011 exemption".into(),
+                        rel,
+                        attr_line,
+                    );
+                }
+                if has_unsafe_attr {
+                    push_v(
+                        violations,
+                        crate_name,
+                        "unsafe-forbidden",
+                        "#[unsafe(...)] attribute outside ADR-008/ADR-011 exemption".into(),
                         rel,
                         attr_line,
                     );
@@ -935,10 +979,16 @@ fn scan_unsafe_tokens(
                     .get(j)
                     .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
                 {
-                    matches!(
-                        read_ident(b, &mut j),
-                        b"fn" | b"impl" | b"trait" | b"extern" | b"mod"
-                    )
+                    match read_ident(b, &mut j) {
+                        b"fn" | b"impl" | b"trait" | b"extern" | b"mod" => true,
+                        b"auto" => {
+                            skip_ws(b, &mut j, &mut j_line);
+                            b.get(j)
+                                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                                && read_ident(b, &mut j) == b"trait"
+                        }
+                        _ => false,
+                    }
                 } else {
                     false
                 };
@@ -1622,6 +1672,48 @@ mod tests {
             report.violations.iter().any(|v| {
                 v.file == "packages/forma-extra/src/lib.rs" && v.rule == "unsafe-forbidden"
             }),
+            "{:#?}",
+            report.violations
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_scans_apps_recipes_and_detects_rust2024_unsafe_forms() {
+        let root = temp_dir("apps-recipes-rust2024");
+        let app_src = root.join("apps/demo/src");
+        let recipe_src = root.join("recipes/demo");
+        std::fs::create_dir_all(&app_src).unwrap();
+        std::fs::create_dir_all(&recipe_src).unwrap();
+        std::fs::write(
+            app_src.join("lib.rs"),
+            concat!(
+                "#[unsafe(no_mangle)]\n",
+                "pub extern \"C\" fn a() {}\n",
+                "#[unsafe(export_name = \"b\")]\n",
+                "pub fn b() {}\n",
+                "#[cfg_attr(unix, unsafe(link_section = \".text\"))]\n",
+                "pub fn c() {}\n",
+                "pub unsafe auto trait Marker {}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(recipe_src.join("view.rs"), "pub fn r() { unsafe { } }\n").unwrap();
+
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let app_unsafe: Vec<usize> = report
+            .violations
+            .iter()
+            .filter(|v| v.file == "apps/demo/src/lib.rs" && v.rule == "unsafe-forbidden")
+            .map(|v| v.line)
+            .collect();
+        assert_eq!(app_unsafe, vec![1, 3, 5, 7], "{:#?}", report.violations);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.file == "recipes/demo/view.rs" && v.rule == "unsafe-forbidden"),
             "{:#?}",
             report.violations
         );

@@ -101,11 +101,33 @@ async function main() {
         return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`,
   );
   assert(rect.w > 0 && rect.h > 0, "画布可见");
-  const scale = rect.w / 480;
+  const scaleX = rect.w / 1120;
+  const scaleY = rect.h / 700;
 
-  // 1) 真实指针点击「加一」按钮(逻辑坐标:按钮 49×40 @ x=20..69, y≈88..128)。
-  const clickX = rect.x + 44 * scale;
-  const clickY = rect.y + 108 * scale;
+  // 1) 读取真实导出的 Workbench 调试探针与无障碍节点数。
+  const initialHash = await evaluate(sessionId, "window.__forma.debug_hash()");
+  assert(typeof initialHash === "string" && initialHash.startsWith("#"), `路由 hash 异常: ${initialHash}`);
+  const axCount = await evaluate(sessionId, "window.__forma.debug_ax_count()");
+  assert(axCount > 0, `AX 节点数应 > 0: ${axCount}`);
+  const initialStats = await evaluate(sessionId, "JSON.parse(window.__forma.debug_stats())");
+  assert(initialStats.active_case && initialStats.hash === initialHash, `运行态快照异常: ${JSON.stringify(initialStats)}`);
+  console.log(`PASS 初始状态 case=${initialStats.active_case} ax=${axCount} hash=${initialHash}`);
+
+  // 2) 通过真实导出 API 测试搜索查询往返与复位。
+  await evaluate(sessionId, `window.__forma.debug_set_search_query("button")`);
+  const queryAfter = await evaluate(sessionId, "window.__forma.debug_search_query()");
+  assert(queryAfter === "button", `搜索查询应为 button,实际为 ${JSON.stringify(queryAfter)}`);
+  await evaluate(sessionId, `window.__forma.debug_set_search_query("")`);
+  const queryReset = await evaluate(sessionId, "window.__forma.debug_search_query()");
+  assert(queryReset === "", `搜索查询复位失败: ${JSON.stringify(queryReset)}`);
+  console.log("PASS 搜索查询读写与复位");
+
+  // 3) 真实指针点击主题切换动作(wb:theme),断言主题状态更新与 hash 同步。
+  const themeCenter = await evaluate(sessionId, `window.__forma.debug_action_center("wb:theme")`);
+  assert(themeCenter && themeCenter.includes(","), `未找到 wb:theme 坐标: ${JSON.stringify(themeCenter)}`);
+  const [tx, ty] = themeCenter.split(",").map(Number);
+  const clickX = rect.x + tx * scaleX;
+  const clickY = rect.y + ty * scaleY;
   for (const type of ["mousePressed", "mouseReleased"]) {
     await send(
       "Input.dispatchMouseEvent",
@@ -113,14 +135,21 @@ async function main() {
       sessionId,
     );
   }
-  await waitFor(sessionId, "window.__forma.debug_count() === 1", "点击计数 → 1");
-  console.log("PASS 指针点击 → 计数 1");
+  const initialTheme = initialStats.theme;
+  await waitFor(
+    sessionId,
+    `JSON.parse(window.__forma.debug_stats()).theme !== ${JSON.stringify(initialTheme)}`,
+    "点击 wb:theme 切换主题",
+  );
+  const afterStats = await evaluate(sessionId, "JSON.parse(window.__forma.debug_stats())");
+  assert(afterStats.hash === (await evaluate(sessionId, "window.__forma.debug_hash()")), "hash 与 stats 不一致");
+  console.log(`PASS 指针点击 wb:theme → ${initialTheme} -> ${afterStats.theme}`);
 
-  // 2) 事件队列被宿主 drain(残留 0)。
+  // 4) 事件队列被宿主 drain(残留 0)。
   await waitFor(sessionId, "window.__forma.debug_queued() === 0", "事件队列排空");
   console.log("PASS 壳事件队列排空");
 
-  // 2b) R-M6:上屏规划器在静态帧跳过贴图(全帧/局部/跳过统计)。
+  // 5) 上屏规划器在静态帧跳过贴图(全帧/局部/跳过统计)。
   await waitFor(
     sessionId,
     "JSON.parse(window.__forma.debug_present_stats()).skipped >= 1",
@@ -135,7 +164,7 @@ async function main() {
     `PASS 上屏规划器 full=${stats.full} partial=${stats.partial} skipped=${stats.skipped}`,
   );
 
-  // 3) 键盘 Tab 聚焦输入框(输出焦点 + 编辑目标)。
+  // 6) 键盘 Tab 导航事件被宿主正常消费且保持队列排空。
   await send(
     "Input.dispatchKeyEvent",
     { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
@@ -146,17 +175,24 @@ async function main() {
     { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
     sessionId,
   );
-  await waitFor(sessionId, "window.__forma.debug_text().includes('focus=Some')", "Tab 聚焦");
-  console.log("PASS Tab 聚焦");
+  await waitFor(sessionId, "window.__forma.debug_queued() === 0", "Tab 事件排空");
+  const postTabHash = await evaluate(sessionId, "window.__forma.debug_hash()");
+  assert(typeof postTabHash === "string" && postTabHash.startsWith("#"), `Tab 后 hash 异常: ${postTabHash}`);
+  console.log("PASS Tab 键盘事件派发与排空");
 
-  // 4) 画布已呈现:按钮 (44,108) 处应为不透明蓝(alpha=255);
-  //    根节点无 fill,画布其余区域本来透明,不能用中心像素当断言。
-  const pixel = await evaluate(
+  // 7) 画布已呈现非空白像素(按实际 backing buffer 尺寸采样多个位置)。
+  const nonBlank = await evaluate(
     sessionId,
     `(() => { const c = document.getElementById('stage');
-        return Array.from(c.getContext('2d').getImageData(44, 108, 1, 1).data); })()`,
+        const ctx = c.getContext('2d');
+        const w = c.width, h = c.height;
+        const sample = ctx.getImageData(0, 0, Math.min(w, 64), Math.min(h, 64)).data;
+        const mid = ctx.getImageData(Math.floor(w * 0.5), Math.floor(h * 0.5), 1, 1).data;
+        let opaque = 0;
+        for (let i = 3; i < sample.length; i += 4) if (sample[i] >= 250) opaque++;
+        return { opaque, mid: Array.from(mid) }; })()`,
   );
-  assert(pixel[3] >= 250 && pixel[2] > 200, `按钮像素异常: ${JSON.stringify(pixel)}`);
+  assert(nonBlank.opaque > 0 && nonBlank.mid[3] >= 250, `画布渲染异常: ${JSON.stringify(nonBlank)}`);
 
   if (SCREENSHOT) {
     const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);

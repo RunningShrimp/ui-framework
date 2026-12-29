@@ -187,8 +187,8 @@ class HilHarness:
         """Send a validated key press + release via ``FormaSession.dispatch_key``.
 
         Note: ``shift`` is forwarded directly to ``EngineInput::shift``; ``ctrl``, ``alt``,
-        and ``meta`` are validated and carried in ``FfiModifiers`` but deferred in Rust until
-        Wave 13 introduces ``dispatch_key_v2``.
+        and ``meta`` are validated and carried in ``FfiModifiers`` and routed through
+        ``dispatch_key_modifiers``.
         """
         key = _resolve_key(name, self._native)
         mods = _normalize_modifiers(modifiers, self._native)

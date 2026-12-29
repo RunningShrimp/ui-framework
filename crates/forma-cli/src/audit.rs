@@ -11,7 +11,9 @@ use forma_kernel::ReactiveGraph;
 use forma_runtime::{FrameEngine, Size};
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_tool_call, unwrap_tool_json};
+use crate::attach::{
+    AttachTarget, UI_STATE_BOUNDARY, parse_audit_violations, send_tool_call, unwrap_tool_json,
+};
 use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story_on};
 use crate::{CliError, EXIT_IO};
 
@@ -149,28 +151,19 @@ fn run_attached_audit(
     }
     let raw = send_tool_call(target, TOOL_AUDIT_ERGONOMICS, params)?;
     let result = unwrap_tool_json(&raw);
-    let violations = match &result {
-        Value::Array(items) => items.len(),
-        _ => match result.get("violations") {
-            Some(Value::Array(items)) => items.len(),
-            Some(Value::Number(n)) => {
-                let count = n.as_u64().ok_or_else(|| {
-                    CliError::new(
-                        EXIT_IO,
-                        "attach audit reply `violations` must be a non-negative integer",
-                    )
-                })?;
-                usize::try_from(count).map_err(|_| {
-                    CliError::new(EXIT_IO, "attach audit reply `violations` overflowed usize")
-                })?
-            }
-            _ => {
-                return Err(CliError::new(
+    let violations = match result.get("violations") {
+        Some(Value::Number(n)) => {
+            let count = n.as_u64().ok_or_else(|| {
+                CliError::new(
                     EXIT_IO,
-                    "attach audit reply missing `violations` field",
-                ));
-            }
-        },
+                    "attach audit reply `violations` must be a non-negative integer",
+                )
+            })?;
+            usize::try_from(count).map_err(|_| {
+                CliError::new(EXIT_IO, "attach audit reply `violations` overflowed usize")
+            })?
+        }
+        _ => parse_audit_violations(&result)?.len(),
     };
     let text = if config.json {
         format!(
@@ -237,7 +230,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn attached_audit_fails_closed_when_violations_missing() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
@@ -247,39 +240,42 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-            let mut init_line = String::new();
-            reader.read_line(&mut init_line).unwrap();
-            let init_req: Value = serde_json::from_str(&init_line).unwrap();
-            assert_eq!(init_req["jsonrpc"], "2.0");
-            assert_eq!(init_req["method"], "initialize");
-            writeln!(
-                stream,
-                "{}",
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": init_req["id"],
-                    "result": { "protocolVersion": "2025-03-26" }
-                })
-            )
-            .unwrap();
-            stream.flush().unwrap();
-
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["jsonrpc"], "2.0");
-            assert_eq!(req["method"], "tools/call");
-            assert_eq!(req["params"]["name"], TOOL_AUDIT_ERGONOMICS);
-            let reply = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": { "checked": 3 }
-            });
-            writeln!(stream, "{reply}").unwrap();
-            stream.flush().unwrap();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let req = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "unexpected EOF on HTTP request {idx}");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some((parsed, _)) = forma_ax::http::parse_request(&buf).unwrap() {
+                        break parsed;
+                    }
+                };
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/mcp");
+                let rpc: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(rpc["jsonrpc"], "2.0");
+                let body = if idx == 0 {
+                    assert_eq!(rpc["method"], "initialize");
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": { "protocolVersion": "2025-03-26" }
+                    })
+                } else {
+                    assert_eq!(rpc["method"], "tools/call");
+                    assert_eq!(rpc["params"]["name"], TOOL_AUDIT_ERGONOMICS);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": { "checked": 3 }
+                    })
+                };
+                let resp = forma_ax::http::response("200 OK", body.to_string().as_bytes());
+                stream.write_all(&resp).unwrap();
+                stream.flush().unwrap();
+            }
         });
 
         let err = run_audit(&AuditConfig {

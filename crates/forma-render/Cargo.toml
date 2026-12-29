@@ -13,7 +13,7 @@ keywords = ["formaui", "ui", "rendering", "vello", "wgpu"]
 [dependencies]
 forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "text"], optional = true }
-png = { version = "0.17", optional = true }
+png = { version = "0.18", optional = true }
 # ADR-011:GPU 后端(Level 0/1 执行体),可选依赖统一挂 gpu 特性,默认零感知。
 # Evaluation note (SPEC-V3-01-R3): `vello_hybrid` is NOT present in the offline Cargo cache /
 # Cargo.lock; deferred pending dependency registry evaluation against `wgpu 29`.

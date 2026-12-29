@@ -3,6 +3,7 @@ name = "forma-android-e2e"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "FormaUI Android NativeActivity E2E cdylib 宿主(从 forma-platform 拆出,ADR-018)"
 publish = false
 build = "build.rs"

@@ -30,9 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -88,6 +87,10 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo check -p forma-render --features gpu
 
+      - name: gpu test (forma-render)
+        if: runner.os != 'Windows'
+        run: cargo test -p forma-render --features gpu
+
       - name: wasm32 web
         if: runner.os != 'Windows'
         run: |
@@ -113,26 +116,44 @@ jobs:
         run: bash scripts/check-android.sh
 
   portable-cross-check:
-    name: portable cross-check (windows-gnu + android)
+    name: portable cross-check (windows-gnu + android + ios + ohos)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
-          targets: x86_64-pc-windows-gnu aarch64-linux-android
+          targets: x86_64-pc-windows-gnu aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
       - run: bash scripts/cross-check.sh
+
+  standalone-workspaces:
+    name: standalone workspaces (apps + ohos-napi + embedded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - name: test standalone manifests
+        run: |
+          set -euo pipefail
+          for manifest in \
+            apps/forma-inspect/Cargo.toml \
+            apps/forma-hmi-twin/Cargo.toml \
+            bindings/forma-ohos-napi/Cargo.toml \
+            examples/forma-embedded-mcu/Cargo.toml \
+            examples/forma-embedded-rpi/Cargo.toml; do
+            echo "=== ${manifest} ==="
+            cargo test --manifest-path "${manifest}"
+          done
 
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
           targets: thumbv8m.main-none-eabihf thumbv7em-none-eabihf riscv32imac-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
       - name: build no_std embedded core crates

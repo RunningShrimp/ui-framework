@@ -88,6 +88,8 @@ pub struct MacSurface {
     pending_ax_actions: Vec<(forma_kernel::NodeId, AxAction)>,
     /// 挂起的 IME 事件队列。
     pending_ime_events: Vec<ImeEvent>,
+    /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
+    registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
 }
 
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
@@ -230,6 +232,7 @@ impl MacSurface {
             pending_key_modifiers: Vec::new(),
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            registered_fonts: BTreeMap::new(),
         }
     }
 
@@ -601,7 +604,16 @@ impl MacSurface {
                         })?;
                 let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
                 let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
-                window.gpu_backend = ffi::attach_gpu_window(layer, width, height).ok();
+                window.gpu_backend =
+                    ffi::attach_gpu_window(layer, width, height)
+                        .ok()
+                        .map(|mut backend| {
+                            for (&font_id, bytes) in &self.registered_fonts {
+                                let _ = backend
+                                    .register_font_bytes(font_id, std::sync::Arc::clone(bytes));
+                            }
+                            backend
+                        });
             }
             let damage = window.pending_damage.take();
             if let Some(backend) = window.gpu_backend.as_mut() {
@@ -771,6 +783,26 @@ impl PresentTarget for MacSurface {
             .any(|w| w.open && w.gpu_layer.is_some())
     }
 
+    fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        if font_id == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("font_id must be non-zero"),
+            });
+        }
+        #[cfg(feature = "gpu")]
+        for win in self.windows.values_mut() {
+            if let Some(backend) = win.gpu_backend.as_mut() {
+                backend.register_font_bytes(font_id, std::sync::Arc::clone(&bytes))?;
+            }
+        }
+        self.registered_fonts.insert(font_id, bytes);
+        Ok(())
+    }
+
     fn present_frame(
         &mut self,
         window: WindowId,
@@ -799,7 +831,11 @@ impl PresentTarget for MacSurface {
                             (target.width.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
                         let height =
                             (target.height.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
-                        target.gpu_backend = Some(ffi::attach_gpu_window(layer, width, height)?);
+                        let mut backend = ffi::attach_gpu_window(layer, width, height)?;
+                        for (&font_id, bytes) in &self.registered_fonts {
+                            backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                        }
+                        target.gpu_backend = Some(backend);
                     }
                     let result = if let Some(backend) = target.gpu_backend.as_mut() {
                         if damage.is_empty() {

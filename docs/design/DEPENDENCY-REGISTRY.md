@@ -20,11 +20,14 @@
 | `serde_json` | forma-runtime-ts | ai-native §2.3:JS 执行器输入/输出信封 JSON 编解码;仅 runtime 层引入(ADR-015) |
 | `oxc_allocator` / `oxc_parser` / `oxc_semantic` / `oxc_transformer` / `oxc_codegen` / `oxc_span` | forma-runtime-ts | M6 产品面:TS 直跑示例经 oxc 解析+typescript transform 剥型+codegen 重渲 JS 后交 QuickJS 求值;仅 dev-dependencies(示例与测试消费,不进库公共面),kernel 红线不动(PHASE-4-FORMA-TS-M6;swc 路线因 swc_common→serde 地板冲突废弃,见详设决策 4 与风险段) |
 | `serde_json` | forma-acceptance-app / forma-workbench | ai-native §2 + 验收计划 §3 F8 + SPEC-04-R3:治理门工具参数/审计记录与工作台 JSON 编解码;纯 Rust 无 FFI;仅应用层引入,kernel 红线不动 |
+| `serde_json` | forma-inspect (`apps/forma-inspect`) / forma-hmi-twin (`apps/forma-hmi-twin`) | SPEC-V3-05-R1/R2:独立 `[workspace]` 旗舰应用层的 MCP / A2UI JSON 载荷与 HMI 遥测配置编解码;纯 Rust 无 FFI,严格隔离于 `crates/` 11 核心 crate 之外 |
 | `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-platform | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008/018 受控 `unsafe` 破例区(`src/macos/ffi.rs`) |
-| `uniffi` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:统一多语言绑定(Swift / Kotlin / Python 与社区生成器)与跨语言布局引擎导出;proc-macro 零 `.udl`,严格隔离于 `crates/` 11 核心 crate 之外 |
+| `uniffi` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:统一多语言绑定(Swift / Kotlin / Python 与社区生成器)与跨语言布局引擎导出;proc-macro 零 `.udl`,**许可边界为 `MPL-2.0`**(`uniffi 0.33.0`,独立 copyleft 文件级隔离),严格隔离于 `crates/` 11 核心 crate(`MIT OR Apache-2.0`)之外 |
 | `serde_json` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:`bindings/forma-uniffi/src/session.rs` 的 AX 树 JSON 导出;纯 Rust 无 FFI,严格隔离于 `crates/` 11 核心 crate 之外 |
 | `clap` | forma-cli | Wave R4 / CLI 参数解析(`derive`):替换手写命令行解析,复用 `Cargo.lock` 已锁版本(`v4.6.10`),纯 Rust 无 FFI;仅 L4 CLI 层引入,kernel 红线不动 |
 | `base64` | forma-ax / forma-cli | Wave R4 / RFC 4648 Base64 编解码:替换手写编解码实现,复用 `Cargo.lock` 已锁版本(`v0.22.1`),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
+
+> **许可与隔离说明（`MPL-2.0`）**：`bindings/forma-uniffi` 引入的 `uniffi 0.33.0` 采用 **`MPL-2.0`**（文件级 weak copyleft），与核心仓 `MIT OR Apache-2.0` 不同。该依赖严格隔离于 `bindings/forma-uniffi`（禁止任何 `crates/*` 反向依赖 `forma-uniffi`）；若下游仅需纯 `MIT OR Apache-2.0` 依赖闭包，请跳过 `bindings/forma-uniffi` 或独立分发该绑定层并随附 `MPL-2.0` 声明与对应修改源码。
 
 > **Wave 13 依赖说明（SPEC-V3-02）**：零新增外部 crate；复用既有 `objc2-app-kit`（`NSPasteboard`/`NSTextInputClient`）、`objc2-foundation`（`NSRange`/`NSAttributedString`）、`windows-sys`（`Win32_System_DataExchange`/`Win32_System_Memory`/`Win32_UI_Accessibility`/`Win32_UI_Controls_Dialogs`/`Win32_UI_Input_Ime`）与 `web-sys`（`MediaQueryList`/`MediaQueryListEvent`）条件特性。`linux-wayland`、AT-SPI2 与 WebGPU 探测采用纯安全状态机/协议骨架与零新增依赖回退路径（系统级 Wayland/UIA/AT-SPI2 实机联动标记 `pending-hardware`）。
 

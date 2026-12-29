@@ -3,7 +3,7 @@
 - **状态**：已采纳（Accepted）
 - **日期**：2026-12-09
 - **关联文档**：
-  - [AI 大模型与 Agent 时代：开发工具框架核心特征](file:///Users/rs/Desktop/AI%E5%8F%8B%E5%A5%BD%E5%9E%8B%E5%BC%80%E5%8F%91%E6%A1%86%E6%9E%B6%E7%89%B9%E5%BE%81.md)
+  - `AI 友好型开发框架特征`（外部理论基准文档，非入库文件）
   - [FormaUI AI-Native Harness 与治理体系架构规范](../architecture/ai-native-harness-and-governance.md)
 
 ---

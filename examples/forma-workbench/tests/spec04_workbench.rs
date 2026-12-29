@@ -682,24 +682,24 @@ fn is_non_blank_frame(rgba: &[u8]) -> bool {
         .is_some_and(|first| pixels.iter().any(|p| p != first))
 }
 
-#[test]
-fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
-    let interactive_roles = [
-        "Button",
-        "TextInput",
-        "Switch",
-        "Checkbox",
-        "Radio",
-        "Link",
-        "Slider",
-        "Tab",
-        "ComboBox",
-        "MenuItem",
-    ];
-    let mut app_desktop = WorkbenchApp::new(1120, 700).expect("init desktop workbench");
-    let mut app_mobile = WorkbenchApp::new(402, 874).expect("init mobile workbench");
+const INTERACTIVE_AX_ROLES: &[&str] = &[
+    "Button",
+    "TextInput",
+    "Switch",
+    "Checkbox",
+    "Radio",
+    "Link",
+    "Slider",
+    "Tab",
+    "ComboBox",
+    "MenuItem",
+];
 
-    let ids: Vec<String> = app_desktop
+fn assert_all_stories_mount_with_ax(platform: Platform, width: u32, height: u32) {
+    let safe = SafeAreaInsets::for_platform(platform);
+    let mut app = WorkbenchApp::new_for_platform(platform, width, height, safe)
+        .unwrap_or_else(|e| panic!("init workbench for {platform:?}: {e}"));
+    let ids: Vec<String> = app
         .catalog()
         .entries()
         .iter()
@@ -708,50 +708,35 @@ fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
     assert_eq!(ids.len(), 31, "expected 31 stories in catalog, got {ids:?}");
 
     for id in &ids {
-        app_desktop
-            .select_case(id)
-            .unwrap_or_else(|e| panic!("desktop select {id}: {e}"));
-        let d_frame = app_desktop
+        app.select_case(id)
+            .unwrap_or_else(|e| panic!("failed to select `{id}` on {platform:?}: {e}"));
+        let frame = app
             .render_frame()
-            .unwrap_or_else(|e| panic!("desktop render {id}: {e}"));
+            .unwrap_or_else(|e| panic!("failed to render `{id}` on {platform:?}: {e}"));
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
         assert!(
-            is_non_blank_frame(&d_frame.rgba),
-            "desktop frame blank for {id}"
+            is_non_blank_frame(&frame.rgba),
+            "blank frame rendered for `{id}` on {platform:?}"
         );
-        let d_ax = app_desktop.preview().ax_snapshot_json();
-        for node in d_ax["nodes"].as_array().expect("desktop nodes array") {
+        let ax = app.preview().ax_snapshot_json();
+        for node in ax["nodes"].as_array().expect("ax nodes array") {
             let role = node["role"].as_str().unwrap_or("");
-            let name = node["name"].as_str().unwrap_or("");
-            if interactive_roles.contains(&role) {
+            if INTERACTIVE_AX_ROLES.contains(&role) {
+                let name = node["name"].as_str().unwrap_or("");
                 assert!(
                     !name.trim().is_empty(),
-                    "empty interactive AX name on desktop for story {id}, role {role}"
-                );
-            }
-        }
-
-        app_mobile
-            .select_case(id)
-            .unwrap_or_else(|e| panic!("mobile select {id}: {e}"));
-        let m_frame = app_mobile
-            .render_frame()
-            .unwrap_or_else(|e| panic!("mobile render {id}: {e}"));
-        assert!(
-            is_non_blank_frame(&m_frame.rgba),
-            "mobile frame blank for {id}"
-        );
-        let m_ax = app_mobile.preview().ax_snapshot_json();
-        for node in m_ax["nodes"].as_array().expect("mobile nodes array") {
-            let role = node["role"].as_str().unwrap_or("");
-            let name = node["name"].as_str().unwrap_or("");
-            if interactive_roles.contains(&role) {
-                assert!(
-                    !name.trim().is_empty(),
-                    "empty interactive AX name on mobile for story {id}, role {role}"
+                    "empty interactive AX name on `{id}` ({platform:?}) role={role}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
+    assert_all_stories_mount_with_ax(Platform::MacOS, 1120, 700);
+    assert_all_stories_mount_with_ax(Platform::Ios, 402, 874);
 }
 
 #[test]
@@ -1013,7 +998,7 @@ fn wave8c_ide_kanban_markdown_and_agent_stories_are_interactive() {
 
 #[test]
 fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
-    let entries: Vec<String> = {
+    {
         let app = WorkbenchApp::new(1120, 700).expect("init workbench");
         assert_eq!(app.catalog().entries().len(), 31, "expected 31 stories");
         let rust_count = app
@@ -1030,57 +1015,10 @@ fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
             .count();
         assert_eq!(rust_count, 28, "expected 28 Rust stories");
         assert_eq!(ts_count, 3, "expected 3 Forma-TS stories");
-        app.catalog()
-            .entries()
-            .iter()
-            .map(|e| e.id.clone())
-            .collect()
-    };
-
-    let interactive_roles = [
-        "Button",
-        "TextInput",
-        "Switch",
-        "Checkbox",
-        "Radio",
-        "Link",
-        "Slider",
-        "Tab",
-        "MenuItem",
-        "ComboBox",
-    ];
-
-    for (plat, w, h) in [(Platform::MacOS, 1120, 700), (Platform::Ios, 402, 874)] {
-        let safe = SafeAreaInsets::for_platform(plat);
-        let mut app = WorkbenchApp::new_for_platform(plat, w, h, safe).expect("init app");
-        for id in &entries {
-            app.select_case(id).unwrap_or_else(|e| {
-                panic!("failed to select `{id}` on {plat:?}: {e}");
-            });
-            let frame = app.render_frame().unwrap_or_else(|e| {
-                panic!("failed to render `{id}` on {plat:?}: {e}");
-            });
-            assert_eq!(frame.width, w);
-            assert_eq!(frame.height, h);
-            assert!(
-                is_non_blank_frame(&frame.rgba),
-                "blank frame rendered for `{id}` on {plat:?}"
-            );
-
-            let ax = app.preview().ax_snapshot_json();
-            let nodes = ax["nodes"].as_array().expect("ax nodes");
-            for node in nodes {
-                let role = node["role"].as_str().unwrap_or("");
-                if interactive_roles.contains(&role) {
-                    let name = node["name"].as_str().unwrap_or("");
-                    assert!(
-                        !name.trim().is_empty(),
-                        "empty interactive AX name on `{id}` ({plat:?}) role={role}"
-                    );
-                }
-            }
-        }
     }
+
+    assert_all_stories_mount_with_ax(Platform::MacOS, 1120, 700);
+    assert_all_stories_mount_with_ax(Platform::Ios, 402, 874);
 
     // Spot-check Wave 8D interactive semantics & knobs.
     let mut app = WorkbenchApp::new(1120, 700).expect("init desktop");

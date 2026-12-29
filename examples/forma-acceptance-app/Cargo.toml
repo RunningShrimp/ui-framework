@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 description = "FormaUI 验收应用:变更审批与故障处置工作台(验收计划 §3 P0;E9-M1 无头核心)"
 license = "MIT OR Apache-2.0"
+publish = false
 
 [dependencies]
 forma-ax = { path = "../../crates/forma-ax" }

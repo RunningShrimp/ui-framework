@@ -1545,12 +1545,10 @@
     }
 
     function approve(id) {
-      const rc = global.forma.confirmApproval(id);
-      if (rc < 0) throw new Error(global.forma.lastError());
-      const entry = pending.get(id);
       pending.delete(id);
-      if (!entry) throw new Error("no pending action for request " + id);
-      return entry.action.run(entry.payload);
+      throw new Error(
+        "HITL approval request " + id + " must be confirmed by the Rust host, not from JS"
+      );
     }
 
     return { meta, invokeFromUser, invokeFromAgent, approve };

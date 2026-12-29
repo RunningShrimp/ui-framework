@@ -694,6 +694,39 @@ impl FrameEngine {
         self.editor.font_register_failures
     }
 
+    /// 将当前引擎已知且已录制场景引用的字体字节同步至 [`PresentTarget`]
+    /// （供 `PresentFrame::SceneDirect` 后端在渲染 `SceneItem::GlyphRun` 前完成注册）。
+    ///
+    /// # Errors
+    /// 目标后端拒绝注册任一字体字节时返回 [`FormaError`]。
+    pub fn sync_fonts_to_target(
+        &self,
+        target: &mut dyn crate::present::PresentTarget,
+    ) -> Result<(), FormaError> {
+        let mut ids: Vec<u64> = Vec::new();
+        for &font_id in &self.editor.registered_font_ids {
+            if font_id != 0 && !ids.contains(&font_id) {
+                ids.push(font_id);
+            }
+        }
+        if let Some(scene) = self.last_scene.as_deref() {
+            for item in &scene.items {
+                if let forma_kernel::SceneItem::GlyphRun { run, .. } = item
+                    && run.font_id != 0
+                    && !ids.contains(&run.font_id)
+                {
+                    ids.push(run.font_id);
+                }
+            }
+        }
+        for font_id in ids {
+            if let Some(bytes) = self.text.font_bytes(font_id) {
+                target.register_font_bytes(font_id, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
     pub(super) fn refresh_glyphs(&mut self) {
         self.editor.selection_rects.clear();

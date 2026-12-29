@@ -5,7 +5,7 @@
 > **核心理念**：*“Write Semantic Intent Once, Feel Native Everywhere, Verify Deterministically for Humans & Agents.”*（写一次语义意图，全端呈现宿主原生设计语言，为人类与 AI Agent 提供确定性闭环验证底座。）  
 > **设计输入依据**：
 > - 前序竞品全景调研：[2026 主流跨平台 UI 框架体系深度调研与 AI 友好度评估报告](../research/ui-frameworks-survey-report.md)
-> - AI 友好理论基准：[AI 大模型与 Agent 时代：开发工具框架核心特征](file:///Users/rs/Desktop/AI%E5%8F%8B%E5%A5%BD%E5%9E%8B%E5%BC%80%E5%8F%91%E6%A1%86%E6%9E%B6%E7%89%B9%E5%BE%81.md)
+> - AI 友好理论基准：`AI 友好型开发框架特征`（外部理论基准文档，非入库文件）
 
 > **现行 SSOT 对账说明（ADR-018 / ADR-024 / Wave R0–R4，2026-12-28）**：下文保留原始六层概念设计（L1–L6）与早期路线图供历史溯源。**当前唯一有效的工程分层、Crate 收敛拓扑（23 → 11 核心 crate，统一 L0–L4 向内单向依赖：L0 `forma-kernel` / L1 `layout`+`text`+`render` / L2 `design`（单一可组合 `Theme` + `ControlSkinSpec`，4 个遗留 trait 已全部折叠移除）/ L3 无环子层 `L3a: forma-runtime → L3b: forma-platform | forma-rust-dsl | forma-runtime-ts`（切断 `forma-platform -> forma-layout`）/ L4 `ax`+`cli`；仅保留 3 个核心扩展 trait：`RenderBackend`、`OsShellBridge`、L4 `AgentToolProvider`；`packages/{forma-syntax, forma-render-embedded, forma-ts}`、`examples/`、`tests/`、`recipes/` 与 `bindings/` 置于 `crates/` 外）以及 8 端 OS 最低版本矩阵，均以 [ADR-018](../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)、[ADR-024](../adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md) 与 [docs/sdd/v2/](../sdd/v2/README.md) 为准。**
 
@@ -271,14 +271,14 @@ FormaUI 将《AI 友好型开发框架特征》中的五大支柱与 `Constrain 
 
 ---
 
-## 8. v2 架构收敛完成状态（ADR-024 / Wave 11A–11E）
+## 8. 当前实现状态对账（Wave 11A–21，2026-12-29）
 
-随着 [SDD v2](../sdd/v2/README.md)（Wave 11A–11E）落地，核心架构已从纸面蓝图收敛为经跨端与无头门禁验证的统一底座：
+截至 Waves 12–20 合入与 Wave 21 P0/P1 整改启动（详见 [2026-12-29 批判性架构审查报告](../research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md) 与 [Wave 21 实施计划](../superpowers/plans/2026-12-29-wave-21-p0-remediation-and-slimming.md)），核心组件的实际状态如下：
 
-- **`UnifiedHostLoop<S, W>`**（`crates/forma-runtime/src/host.rs`）：统一宿主事件循环、异步状态提交与 `PresentFrame::SceneDirect(Arc<...>)`，取代旧式多套轮询循环。
-- **`CommandRegistry`**（`crates/forma-runtime/src/command.rs`）：作为控件、快捷键、`UiActionRegistry` 与多协议 MCP 投影的单一真相源；破坏性命令统一经 `HitlLedger::redeem` 强制人工放行。
-- **`UiCommand` 与 `FUIC` v2 / `FUEV` v2**（`crates/forma-runtime/src/ir.rs`）：收口为统一 `UiCommand`（零 `*V2`/`*V3` 公共 API），并通过 `forma codegen-ir --check` 保证 `Forma-TS`、`wasm32`（零 `rquickjs`）与 `Forma-UniFFI` 三端契约一致。
-- **零 iframe A2UI 1.0 编译**（`crates/forma-ax/src/genui.rs`）：默认拒绝的 `TrustCatalog` + `A2uiHitlRule` 直接将声明式组件树编译为 `UiCommand`，拒绝 `<script` / `<iframe` 及未授权组件/属性/命令，并在 `EI-08` 下拒绝缺失无障碍名的交互节点。
-- **`EI-07` 状态升级为 `implemented`**：`crates/forma-ax/src/audit.rs` 现以 `CommandRegistry::invoke_with_ledger`、`Modifier` 快捷键守卫、`AutoForm` 破坏性确认与 `genui` `A2uiHitlRule` 为证据标记 `EI-07` 为 `implemented`。
-- **13 命令 `forma-cli`**：命令表统一提供 `mcp`、`attach`、`inspect`、`audit`、`capture`、`bench`、`arch-lint`、`size-report`、`new`、`dev`、`add`、`test`、`codegen-ir`（12 条 SDD v2 规格命令 + 保留的 `attach`）。
-- **外置 `recipes/` 与 Live DX Workbench**：根级 `recipes/` 托管 6 份可弹射 Tier-3 配方（`settings-shell`、`crud-table`、`ai-chat-stream`、`auth-form`、`master-detail`、`dashboard-kpi`）；`examples/forma-workbench` 基于 `CORE_WIDGET_META`（7 项）提供 `EI-01..08` 诊断叠层、`300%` 字号、回环 `Attach` 标签与 `--export-llms` 文档缓存生成，详见 [COMPONENT-EXPLORER.md](../design/COMPONENT-EXPLORER.md)。
+- **`UnifiedHostLoop<S, W>`**（`crates/forma-runtime/src/host.rs`）：模块与单元测试已存在，但**尚未接入生产宿主主循环**（暂不宣称已全面替代旧轮询路径）。
+- **`CommandRegistry`**（`crates/forma-runtime/src/command.rs`）：作为控件、快捷键、`UiActionRegistry` 与多协议 MCP 投影的单一真相源；破坏性命令统一经 `HitlLedger::redeem` 强制人工放行（Wave 21 正收紧防绕过与审批证明强绑定）。
+- **`UiCommand` 与 `FUIC` v2 / `FUEV` v2**（`crates/forma-runtime/src/ir.rs`）：收口为统一 `UiCommand`（零 `*V2`/`*V3` 公共 API），并通过 `forma codegen-ir --check` 校验 `Forma-TS` 与 Rust 常量一致性。
+- **未落地项诚实标注**：`crates/forma-ax/src/genui.rs`（A2UI 1.0 编译器）、`ErrorBoundary` 与 `Resource<T>` 当前**不在** `crates/` 实现树中，切勿视为已上线生产能力。
+- **`EI-07` 覆盖状态**：`crates/forma-ax/src/audit.rs` 仅依据 `CommandRegistry::invoke_with_ledger`、`Modifier` 快捷键守卫与 `AutoForm` 破坏性确认标记 `EI-07` 为 `implemented`（不再引用不存在的 `genui.rs`）。
+- **15 命令 `forma-cli`**：命令表提供 `mcp`、`attach`、`inspect`、`audit`、`capture`、`bench`、`arch-lint`、`size-report`、`new`、`dev`、`add`、`test`、`codegen-ir`、`bake-font`、`export-ohos-intents`。
+- **外置 `recipes/` 与 Live DX Workbench**：根级 `recipes/` 托管 **8 份**可弹射 Tier-3 配方（`settings-shell`、`crud-table`、`ai-chat-stream`、`auth-form`、`master-detail`、`dashboard-kpi`、`charts`、`markdown`）；`examples/forma-workbench` 基于 `CORE_WIDGET_META`（7 项）提供 `31` 个 Stories（`24` 精选 + `7` 元数据派生），详见 [COMPONENT-EXPLORER.md](../design/COMPONENT-EXPLORER.md)。

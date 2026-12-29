@@ -7,6 +7,7 @@ edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Forma-Inspect: self-inspectable MCP server and AI agent desktop debugger (SPEC-V3-05-R1)"
+publish = false
 
 [[bin]]
 name = "forma-inspect"

@@ -2,7 +2,7 @@
 
 FormaUI is a Rust microkernel cross-platform UI framework with dual isomorphic frontends (`Forma-Rust` and `Forma-TS`), headless `vello_cpu` verification, and native MCP/AX tooling.
 
-- **Rust**: Edition 2024, MSRV `1.92` (CI uses `1.99`)
+- **Rust**: Edition 2024, MSRV `1.96` (required by `parley 0.14.0`; CI pinned to `1.99`)
 - **Architecture**: L0–L4 DAG ([ADR-018](docs/adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)) and ergonomic v2 design ([ADR-024](docs/adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md))
 - **Safety defaults**: workspace-wide `unsafe_code = deny` (isolated FFI boundaries only), `unwrap_used = deny`, `expect_used = deny`
 - **API & protocol hygiene**: zero `*V2`/`*V3` public Rust APIs; remote inspection uses a single MCP JSON-RPC 2.0 protocol (phantom `AttachProtocol` v1 removed)
@@ -33,10 +33,10 @@ See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for spec
 
 FormaUI is **not** 8/8 GA. Current backend status:
 
-- **Most advanced**: macOS and Web (`wasm32-unknown-unknown`).
-- **Early / preview** (under active refactoring in the Wave R0–R4 roadmap): Win32, Linux (GTK4 / fbdev), Android, iOS, and HarmonyOS.
+- **Most advanced**: macOS (`NSPasteboard` clipboard implemented; macOS IME / `NSTextInputClient` pending; optional `gpu` surface) and Web (`wasm32-unknown-unknown`).
+- **Early / preview** (not yet hardware-signed GA; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / Wayland `wl_shm` socket transport / DRM-KMS & `fbdev` ioctls), Android, iOS, and HarmonyOS (Mobile & PC `2in1`).
 
-Known gaps not yet implemented across desktop and embedded backends include clipboard integration, VSync frame pacing, a native Wayland backend, and real DRM/KMS `ioctl` rendering.
+Remaining cross-platform gaps include native display-link VSync (currently paced via a software-timer `VsyncScheduler`), partial IME and accessibility (A11Y) reverse-action bridges across backends, and pending real-device sign-off for HarmonyOS, Win32, iOS, and Android.
 
 ## Quickstart
 
@@ -70,3 +70,5 @@ Dual-licensed under either of:
 - [Apache License, Version 2.0](LICENSE-APACHE)
 
 at your option (`MIT OR Apache-2.0`).
+
+> **Note (`MPL-2.0` isolation boundary)**: The optional `bindings/forma-uniffi` crate depends on `uniffi 0.33.0` (`MPL-2.0`). It is strictly isolated outside the 11 core `MIT OR Apache-2.0` crates under `crates/`; see [docs/design/DEPENDENCY-REGISTRY.md](docs/design/DEPENDENCY-REGISTRY.md).

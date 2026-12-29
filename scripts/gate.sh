@@ -28,7 +28,9 @@ step "agents budget" bash -c 'test $(wc -m < AGENTS.md) -le 3000'
 step "cli help" cargo run -q -p forma-cli -- --help
 step "arch-lint" cargo run -q -p forma-cli -- arch-lint
 step "codegen-ir --check" cargo run -q -p forma-cli -- codegen-ir --check
+step "no_std kernel" cargo build -p forma-kernel --no-default-features
 step "gpu check (forma-render)" cargo check -p forma-render --features gpu
+step "gpu tests (forma-render)" cargo test -p forma-render --features gpu
 step "g2 reproducible build" bash scripts/reproducible-build.sh forma-kernel
 step "governance audit smoke" bash scripts/e2e-governance-smoke.sh
 
