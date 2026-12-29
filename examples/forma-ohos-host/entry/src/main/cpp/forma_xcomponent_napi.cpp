@@ -370,8 +370,15 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         std::lock_guard<std::mutex> lock(g_mutex);
         old_sid = g_state.session_id;
         g_state.session_id = 0;
+        if (old_sid != 0) {
+            g_state.window = nullptr;
+            g_state.width = 0;
+            g_state.height = 0;
+            g_state.render_w = 0;
+            g_state.render_h = 0;
+            g_state.last_ax_count = 0;
+        }
         pending_avoid = g_state.pending_avoid_area;
-        g_state.pending_avoid_area.clear();
     }
     if (old_sid != 0) {
         (void)api->close(old_sid);
@@ -403,9 +410,13 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
 
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.window = window;
+        g_state.width = width;
+        g_state.height = height;
         g_state.session_id = sid;
         g_state.render_w = rw;
         g_state.render_h = rh;
+        g_state.pending_avoid_area.clear();
     }
     *out_rw = rw;
     *out_rh = rh;
@@ -435,10 +446,12 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.window = native_window;
-        g_state.width = width;
-        g_state.height = height;
         dark_mode = g_state.dark_mode;
+        if (api == nullptr) {
+            g_state.window = native_window;
+            g_state.width = width;
+            g_state.height = height;
+        }
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED w=%{public}llu h=%{public}llu",
                static_cast<unsigned long long>(width),
@@ -477,16 +490,15 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.window = native_window;
         sid = g_state.session_id;
         dark_mode = g_state.dark_mode;
-    }
-    if (api == nullptr) {
-        if (sid == 0) {
-            std::lock_guard<std::mutex> lock(g_mutex);
+        if (api == nullptr && sid == 0) {
+            g_state.window = native_window;
             g_state.width = width;
             g_state.height = height;
         }
+    }
+    if (api == nullptr) {
         return;
     }
 
@@ -497,9 +509,6 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
         if (sid == 0) {
             return;
         }
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.width = width;
-        g_state.height = height;
     } else {
         ComputeRenderSize(width, height, &rw, &rh);
         const int32_t rc = api->resize(sid, rw, rh);
@@ -508,6 +517,7 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
             return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.window = native_window;
         g_state.width = width;
         g_state.height = height;
         g_state.render_w = rw;

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forma_kernel::{FormaError, Rect};
 use forma_runtime::native::NativeEvent;
-use forma_runtime::{ShellEvent, WindowId};
+use forma_runtime::{ImeCursorRect, ImeEvent, ShellEvent, WindowId};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -19,6 +19,9 @@ use wayland_client::protocol::{
     wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -26,8 +29,8 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use super::state::{
     DoubleBufferTracker, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue, WaylandConfigureState,
-    WaylandDecorationState, WaylandOutputTracker, WaylandSeatState, clip_damage_rect,
-    is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
+    WaylandDecorationState, WaylandOutputTracker, WaylandSeatState, WaylandTextInputState,
+    clip_damage_rect, is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
     validate_xdg_runtime_dir,
 };
 use super::{WaylandDecorationMode, WaylandProtocolState};
@@ -359,15 +362,19 @@ impl WireWindow {
 pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
     pub(super) output_tracker: WaylandOutputTracker,
+    pub(super) text_input_state: WaylandTextInputState,
+    outputs: BTreeMap<u32, wl_output::WlOutput>,
     output_object_to_name: HashMap<wayland_client::backend::ObjectId, u32>,
     pub(super) decoration_mode: WaylandDecorationMode,
     pub(super) surface_to_window: HashMap<wayland_client::backend::ObjectId, WindowId>,
     pub(super) windows: BTreeMap<u64, WireWindow>,
     pub(super) shell_events: Vec<ShellEvent>,
     pub(super) native_events: Vec<NativeEvent>,
+    pub(super) ime_events: Vec<ImeEvent>,
     pub(super) frame_done_events: Vec<(WindowId, u32)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
 }
 
 impl DispatchState {
@@ -375,15 +382,19 @@ impl DispatchState {
         Self {
             seat_state: WaylandSeatState::new(),
             output_tracker: WaylandOutputTracker::new(),
+            text_input_state: WaylandTextInputState::new(),
+            outputs: BTreeMap::new(),
             output_object_to_name: HashMap::new(),
             decoration_mode: WaylandDecorationMode::Unknown,
             surface_to_window: HashMap::new(),
             windows: BTreeMap::new(),
             shell_events: Vec::new(),
             native_events: Vec::new(),
+            ime_events: Vec::new(),
             frame_done_events: Vec::new(),
             pointer: None,
             keyboard: None,
+            text_input: None,
         }
     }
 
@@ -410,13 +421,40 @@ impl DispatchState {
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DispatchState {
     fn event(
-        _state: &mut Self,
-        _proxy: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
+        state: &mut Self,
+        proxy: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
         _data: &GlobalListContents,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == "wl_output" && version >= 1 && !state.outputs.contains_key(&name) {
+                    let output: wl_output::WlOutput = proxy.bind(name, version.min(4), qh, name);
+                    state.output_object_to_name.insert(output.id(), name);
+                    state.outputs.insert(name, output);
+                    state.output_tracker.register_output(name, 1);
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(output) = state.outputs.remove(&name) {
+                    state.output_object_to_name.remove(&output.id());
+                    if output.version() >= 3 {
+                        output.release();
+                    }
+                    let changed = state.output_tracker.unregister_output(name);
+                    for (win_id, new_scale) in changed {
+                        state.apply_window_scale(win_id, new_scale);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -744,6 +782,69 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
     }
 }
 
+impl Dispatch<zwp_text_input_manager_v3::ZwpTextInputManagerV3, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+        _event: zwp_text_input_manager_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for DispatchState {
+    fn event(
+        state: &mut Self,
+        proxy: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                    state.text_input_state.on_enter(win_id);
+                    proxy.enable();
+                    if let Some((x, y, w, h)) = state.text_input_state.cursor_rect_i32() {
+                        proxy.set_cursor_rectangle(x, y, w, h);
+                    }
+                    proxy.commit();
+                }
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                    let (shell, ime) = state.text_input_state.on_leave(win_id);
+                    state.shell_events.extend(shell);
+                    state.ime_events.extend(ime);
+                    proxy.disable();
+                    proxy.commit();
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .text_input_state
+                    .on_preedit(text, cursor_begin, cursor_end);
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.text_input_state.on_commit(text);
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                let (shell, ime) = state.text_input_state.on_done(serial);
+                state.shell_events.extend(shell);
+                state.ime_events.extend(ime);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DispatchState {
     fn event(
         _state: &mut Self,
@@ -828,7 +929,7 @@ pub(super) struct WaylandClient {
     shm: wl_shm::WlShm,
     wm_base: xdg_wm_base::XdgWmBase,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
-    outputs: Vec<wl_output::WlOutput>,
+    text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     _seat: Option<wl_seat::WlSeat>,
     disconnected: bool,
     pub(super) state: DispatchState,
@@ -893,18 +994,22 @@ impl WaylandClient {
         let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
         let decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
             globals.bind(&qh, 1..=2, ()).ok();
+        let text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3> =
+            globals.bind(&qh, 1..=1, ()).ok();
+        if let (Some(seat_proxy), Some(mgr)) = (seat.as_ref(), text_input_manager.as_ref()) {
+            state.text_input = Some(mgr.get_text_input(seat_proxy, &qh, ()));
+        }
         let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
             list.iter()
                 .filter(|g| g.interface == "wl_output" && g.version >= 1)
                 .map(|g| (g.name, g.version.min(4)))
                 .collect()
         });
-        let mut outputs = Vec::with_capacity(output_globals.len());
         for (name, version) in output_globals {
             let output: wl_output::WlOutput = globals.registry().bind(name, version, &qh, name);
             state.output_object_to_name.insert(output.id(), name);
             state.output_tracker.register_output(name, 1);
-            outputs.push(output);
+            state.outputs.insert(name, output);
         }
         state.decoration_mode = if decoration_manager.is_some() {
             WaylandDecorationMode::Unknown
@@ -912,10 +1017,7 @@ impl WaylandClient {
             WaylandDecorationMode::ClientSide
         };
 
-        let has_text_input = globals.contents().with_list(|list| {
-            list.iter()
-                .any(|g| g.interface == "zwp_text_input_manager_v3")
-        });
+        let has_text_input = text_input_manager.is_some();
         let has_data_device = globals
             .contents()
             .with_list(|list| list.iter().any(|g| g.interface == "wl_data_device_manager"));
@@ -948,7 +1050,7 @@ impl WaylandClient {
                 shm,
                 wm_base,
                 decoration_manager,
-                outputs,
+                text_input_manager,
                 _seat: seat,
                 disconnected: false,
                 state,
@@ -1022,6 +1124,20 @@ impl WaylandClient {
     pub(super) fn set_title(&self, window_id: WindowId, title: &str) {
         if let Some(win) = self.state.windows.get(&window_id.0) {
             win.xdg_toplevel.set_title(title.to_owned());
+            let _ = self.conn.flush();
+        }
+    }
+
+    pub(super) fn set_ime_cursor_rect(&mut self, rect: ImeCursorRect) {
+        self.state.text_input_state.set_cursor_rect(rect);
+        if self.state.text_input_state.focused_window().is_some()
+            && let (Some(text_input), Some((x, y, w, h))) = (
+                self.state.text_input.as_ref(),
+                self.state.text_input_state.cursor_rect_i32(),
+            )
+        {
+            text_input.set_cursor_rectangle(x, y, w, h);
+            text_input.commit();
             let _ = self.conn.flush();
         }
     }
@@ -1233,6 +1349,7 @@ impl WaylandClient {
 
     pub(super) fn destroy_window(&mut self, window_id: WindowId) {
         self.state.output_tracker.unregister_window(window_id);
+        let _ = self.state.text_input_state.on_leave(window_id);
         if let Some(mut win) = self.state.windows.remove(&window_id.0) {
             self.state.unregister_surface(&win.wl_surface);
             win.destroy();
@@ -1286,6 +1403,13 @@ impl Drop for WaylandClient {
                 win.destroy();
             }
         }
+        // Destroy text-input proxies before seat input objects, outputs, and globals.
+        if let Some(text_input) = self.state.text_input.take() {
+            text_input.destroy();
+        }
+        if let Some(text_input_mgr) = self.text_input_manager.take() {
+            text_input_mgr.destroy();
+        }
         if let Some(pointer) = self.state.pointer.take() {
             pointer.release();
         }
@@ -1295,11 +1419,12 @@ impl Drop for WaylandClient {
         if let Some(deco_mgr) = self.decoration_manager.take() {
             deco_mgr.destroy();
         }
-        for output in self.outputs.drain(..) {
+        for (_, output) in std::mem::take(&mut self.state.outputs) {
             if output.version() >= 3 {
                 output.release();
             }
         }
+        self.state.output_object_to_name.clear();
         self.wm_base.destroy();
         let _ = self.conn.flush();
     }

@@ -278,9 +278,34 @@ impl MacSurface {
         }
     }
 
-    /// 记录 IME 候选窗光标矩形到桥接状态（当前仅维护 `ImeBridgeState`，尚未挂载 `NSTextInputClient` 协议）。
+    /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
     pub fn update_ime_caret_rect(&self, rect: ImeCursorRect) {
+        if let Some(id) = self.active {
+            ffi::set_ime_cursor_rect_for_window(id.0, rect);
+        }
         ffi::set_ime_cursor_rect(rect);
+    }
+
+    /// 排空来自 `FormaContentView` (`NSTextInputClient`) 的挂起 IME 与文本输入事件。
+    fn drain_ime_dispatches(&mut self) {
+        for (raw_id, dispatch) in ffi::take_mac_ime_dispatches() {
+            let id = WindowId(raw_id);
+            let event = match dispatch {
+                ffi::MacImeDispatch::CompositionBegan => ShellEvent::CompositionBegan { id },
+                ffi::MacImeDispatch::CompositionUpdated { preedit, .. } => {
+                    ShellEvent::CompositionUpdated { id, text: preedit }
+                }
+                ffi::MacImeDispatch::CompositionEnded(text) => {
+                    ShellEvent::CompositionEnded { id, text }
+                }
+                ffi::MacImeDispatch::CompositionCancelled => {
+                    ShellEvent::CompositionCancelled { id }
+                }
+                ffi::MacImeDispatch::TextInput(text) => ShellEvent::TextInput { id, text },
+            };
+            self.pending_shell.push_back(event);
+        }
+        self.pending_ime_events.extend(ffi::take_ime_events());
     }
 
     /// 排空已触发的 VoiceOver 反向动作（已过滤过期节点 ID）。
@@ -298,7 +323,7 @@ impl MacSurface {
     /// 排空已采集的 macOS IME 预编辑/提交/取消事件。
     #[must_use]
     pub fn take_ime_events(&mut self) -> Vec<ImeEvent> {
-        self.pending_ime_events.extend(ffi::take_ime_events());
+        self.drain_ime_dispatches();
         core::mem::take(&mut self.pending_ime_events)
     }
 
@@ -501,9 +526,18 @@ impl MacSurface {
             let Some(event) = ffi::next_event(&self.app, 0.002) else {
                 break;
             };
+            ffi::clear_consumed_keydown();
             ffi::send_event(&self.app, &event);
+            let consumed_keydown =
+                ffi::event_type(&event) == NSEventType::KeyDown && ffi::take_consumed_keydown();
+            self.drain_ime_dispatches();
+            if consumed_keydown {
+                self.last_modifiers = ffi::event_modifiers(&event);
+                continue;
+            }
             self.translate(&event);
         }
+        self.drain_ime_dispatches();
         self.detect_window_changes();
     }
 
@@ -616,6 +650,7 @@ impl MacSurface {
                 }
                 ffi::set_accessibility_children(&window.container, &[]);
                 ffi::clear_menu_for_window(*raw);
+                ffi::clear_ime_state_for_window(*raw);
                 window.open = false;
                 window.focused = false;
                 if self.active == Some(id) {
@@ -772,6 +807,7 @@ impl Drop for MacSurface {
                 ffi::set_accessibility_children(&window.container, &[]);
             }
             ffi::clear_menu_for_window(window_id);
+            ffi::clear_ime_state_for_window(window_id);
         }
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
@@ -782,12 +818,17 @@ impl Drop for MacSurface {
 
 impl Surface for MacSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let (window, container, view) =
-            ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
+        let id = self.next_id;
+        let (window, container, view) = ffi::make_window(
+            self.mtm,
+            id,
+            &spec.title,
+            spec.width as f32,
+            spec.height as f32,
+        )?;
+        self.next_id += 1;
         let scale =
             ffi::resolve_scale_factor(ffi::window_backing_scale_raw(&window), spec.scale_factor);
-        let id = self.next_id;
-        self.next_id += 1;
         #[cfg(any(feature = "cpu", feature = "gpu"))]
         let gpu_layer = if forma_render::gpu_env_requested() {
             let (phys_w, phys_h) = ffi::physical_dims(spec.width as f32, spec.height as f32, scale);
@@ -850,6 +891,7 @@ impl Surface for MacSurface {
             ffi::set_accessibility_children(&window.container, &[]);
             ffi::window_close(&window.window);
             ffi::clear_menu_for_window(id.0);
+            ffi::clear_ime_state_for_window(id.0);
             window.open = false;
             window.focused = false;
         }
@@ -905,6 +947,7 @@ impl Surface for MacSurface {
     fn capabilities(&self) -> PlatformCapabilities {
         let base = PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::MULTI_WINDOW
+            | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
             | PlatformCapabilities::NATIVE_MENU
             | PlatformCapabilities::CLIPBOARD;

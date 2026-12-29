@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use forma_kernel::Rect;
 use forma_kernel::{FormaError, KeyModifiers, PointerButton};
 use forma_runtime::native::{NativeEvent, NativeKey};
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+use forma_runtime::{ImeCursorRect, ImeEvent};
 use forma_runtime::{ShellEvent, WindowId};
 
 use super::WaylandDecorationMode;
@@ -930,6 +932,38 @@ impl WaylandOutputTracker {
         self.window_scales.remove(&window.0);
     }
 
+    /// Removes a hot-unplugged `wl_output` global and recomputes affected windows' scales,
+    /// falling back to `1` when no active outputs remain.
+    pub(super) fn unregister_output(&mut self, output_name: u32) -> Vec<(WindowId, u32)> {
+        self.outputs.remove(&output_name);
+        let mut affected = Vec::new();
+        for (&win_id, outs) in &mut self.surface_outputs {
+            let before = outs.len();
+            outs.retain(|&o| o != output_name);
+            if outs.len() != before {
+                affected.push(win_id);
+            }
+        }
+        let mut changed = Vec::new();
+        for win_id in affected {
+            let next = self
+                .surface_outputs
+                .get(&win_id)
+                .and_then(|outs| {
+                    outs.iter()
+                        .filter_map(|name| self.outputs.get(name).copied())
+                        .max()
+                })
+                .unwrap_or(1);
+            let prev = self.window_scales.get(&win_id).copied().unwrap_or(1);
+            if next != prev {
+                self.window_scales.insert(win_id, next);
+                changed.push((WindowId(win_id), next));
+            }
+        }
+        changed
+    }
+
     /// Records a `wl_output.scale` event and returns every window whose effective integer
     /// scale changed.
     pub(super) fn set_output_scale(&mut self, name: u32, factor: i32) -> Vec<(WindowId, u32)> {
@@ -1057,5 +1091,204 @@ impl WaylandFramePacer {
     #[must_use]
     pub(super) const fn last_callback_time_ms(&self) -> Option<u32> {
         self.last_callback_time_ms
+    }
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn floor_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let mut boundary = byte_offset.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn preedit_cursor_utf16(text: &str, cursor_begin: i32, cursor_end: i32) -> Option<u32> {
+    // Per zwp_text_input_v3, cursor_begin == -1 && cursor_end == -1 hides the caret.
+    if cursor_begin < 0 && cursor_end < 0 {
+        return None;
+    }
+    let begin = if cursor_begin < 0 {
+        0
+    } else {
+        floor_char_boundary(text, usize::try_from(cursor_begin).unwrap_or(0))
+    };
+    let end = if cursor_end < 0 {
+        0
+    } else {
+        floor_char_boundary(text, usize::try_from(cursor_end).unwrap_or(0))
+    };
+    let offset = begin.min(end);
+    u32::try_from(text[..offset].encode_utf16().count()).ok()
+}
+
+/// Double-buffered `zwp_text_input_v3` state machine translating compositor IME events
+/// into [`ShellEvent`] and [`ImeEvent`] streams.
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct WaylandTextInputState {
+    focused_window: Option<WindowId>,
+    composing: bool,
+    pending_preedit: Option<String>,
+    pending_preedit_cursor: Option<u32>,
+    pending_commit: Option<String>,
+    cursor_rect: Option<ImeCursorRect>,
+    last_serial: u32,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl WaylandTextInputState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            focused_window: None,
+            composing: false,
+            pending_preedit: None,
+            pending_preedit_cursor: None,
+            pending_commit: None,
+            cursor_rect: None,
+            last_serial: 0,
+        }
+    }
+
+    pub(super) fn on_enter(&mut self, win: WindowId) {
+        self.focused_window = Some(win);
+        self.pending_preedit = None;
+        self.pending_preedit_cursor = None;
+        self.pending_commit = None;
+    }
+
+    pub(super) fn on_leave(&mut self, win: WindowId) -> (Vec<ShellEvent>, Vec<ImeEvent>) {
+        if self.focused_window != Some(win) {
+            return (Vec::new(), Vec::new());
+        }
+        self.focused_window = None;
+        self.pending_preedit = None;
+        self.pending_preedit_cursor = None;
+        self.pending_commit = None;
+        if self.composing {
+            self.composing = false;
+            (
+                vec![ShellEvent::CompositionCancelled { id: win }],
+                vec![ImeEvent::Cancel],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    pub(super) fn on_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        match text {
+            Some(s) if !s.is_empty() => {
+                self.pending_preedit_cursor = preedit_cursor_utf16(&s, cursor_begin, cursor_end);
+                self.pending_preedit = Some(s);
+            }
+            Some(_) | None => {
+                self.pending_preedit_cursor = None;
+                self.pending_preedit = Some(String::new());
+            }
+        }
+    }
+
+    pub(super) fn on_commit(&mut self, text: Option<String>) {
+        self.pending_commit = text;
+    }
+
+    pub(super) fn on_done(&mut self, serial: u32) -> (Vec<ShellEvent>, Vec<ImeEvent>) {
+        self.last_serial = serial;
+        let commit = self.pending_commit.take();
+        let preedit = self.pending_preedit.take();
+        let _cursor = self.pending_preedit_cursor.take();
+        let Some(id) = self.focused_window else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut shell = Vec::new();
+        let mut ime = Vec::new();
+
+        // Apply commit before preedit per text-input-unstable-v3 double-buffered ordering
+        // so committing closes an active composition without emitting a spurious cancel.
+        if let Some(text) = commit.filter(|s| !s.is_empty()) {
+            if self.composing {
+                self.composing = false;
+                shell.push(ShellEvent::CompositionEnded {
+                    id,
+                    text: text.clone(),
+                });
+                ime.push(ImeEvent::Commit(text));
+            } else {
+                let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !cleaned.is_empty() {
+                    shell.push(ShellEvent::TextInput { id, text: cleaned });
+                }
+            }
+        }
+
+        if let Some(text) = preedit {
+            if !text.is_empty() {
+                if !self.composing {
+                    self.composing = true;
+                    shell.push(ShellEvent::CompositionBegan { id });
+                    ime.push(ImeEvent::Begin);
+                }
+                shell.push(ShellEvent::CompositionUpdated {
+                    id,
+                    text: text.clone(),
+                });
+                ime.push(ImeEvent::Preedit(text));
+            } else if self.composing {
+                self.composing = false;
+                shell.push(ShellEvent::CompositionCancelled { id });
+                ime.push(ImeEvent::Cancel);
+            }
+        }
+
+        (shell, ime)
+    }
+
+    pub(super) fn set_cursor_rect(&mut self, rect: ImeCursorRect) {
+        self.cursor_rect = Some(rect);
+    }
+
+    #[must_use]
+    pub(super) fn cursor_rect_i32(&self) -> Option<(i32, i32, i32, i32)> {
+        let rect = self.cursor_rect?;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return None;
+        }
+        // Largest exact i32 representable in f32 (i32::MAX rounds up to 2^31 in f32).
+        const MAX_F32_I32: f32 = 2_147_483_520.0;
+        let x = rect.x.floor().clamp(0.0, MAX_F32_I32) as i32;
+        let y = rect.y.floor().clamp(0.0, MAX_F32_I32) as i32;
+        let w = rect.width.ceil().clamp(1.0, MAX_F32_I32) as i32;
+        let h = rect.height.ceil().clamp(1.0, MAX_F32_I32) as i32;
+        Some((x, y, w, h))
+    }
+
+    #[must_use]
+    pub(super) const fn focused_window(&self) -> Option<WindowId> {
+        self.focused_window
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn is_composing(&self) -> bool {
+        self.composing
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn pending_preedit_cursor(&self) -> Option<u32> {
+        self.pending_preedit_cursor
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn last_serial(&self) -> u32 {
+        self.last_serial
     }
 }

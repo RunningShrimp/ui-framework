@@ -239,9 +239,17 @@ fn empty_variant() -> VARIANT {
     variant
 }
 
+fn wide_no_embedded_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(Some(0))
+        .collect()
+}
+
 fn set_variant_bstr(out: &mut VARIANT, value: &str) -> HRESULT {
-    let units = wide(value);
-    // SAFETY: units is a NUL-terminated UTF-16 buffer alive during SysAllocString.
+    let units = wide_no_embedded_nul(value);
+    // SAFETY: units is a UTF-16 buffer with no embedded NULs and one trailing NUL terminator
+    // alive during SysAllocString.
     let bstr = unsafe { SysAllocString(units.as_ptr()) };
     if bstr.is_null() {
         return E_OUTOFMEMORY;
@@ -1810,7 +1818,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use forma_kernel::{AccessibilityTree, NodeId};
-    use windows_sys::Win32::Foundation::SysFreeString;
+    use windows_sys::Win32::Foundation::{SysFreeString, SysStringLen};
     use windows_sys::Win32::System::Variant::VariantClear;
 
     use super::*;
@@ -2086,5 +2094,111 @@ mod tests {
             S_OK
         );
         assert!(host.is_null());
+    }
+
+    #[test]
+    fn set_variant_bstr_strips_embedded_nul() {
+        let mut var = empty_variant();
+        assert_eq!(set_variant_bstr(&mut var, "Submit\0Order"), S_OK);
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_BSTR);
+            let bstr = var.Anonymous.Anonymous.Anonymous.bstrVal;
+            assert!(!bstr.is_null());
+            let len = SysStringLen(bstr) as usize;
+            let expected: Vec<u16> = "SubmitOrder".encode_utf16().collect();
+            assert_eq!(len, expected.len());
+            // SAFETY: bstr is non-null and SysStringLen guarantees `len` initialized UTF-16 units.
+            let actual = std::slice::from_raw_parts(bstr, len);
+            assert_eq!(actual, expected.as_slice());
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+    }
+
+    #[test]
+    fn live_hwnd_wm_getobject_returns_uia_provider_and_syncs_all_windows() {
+        use forma_runtime::{Surface, WindowSpec};
+        use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE};
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        use crate::win32::surface::Win32Surface;
+
+        struct ComInitGuard(bool);
+        impl Drop for ComInitGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: balances the matching CoInitializeEx(S_OK | S_FALSE) on this thread.
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        // SAFETY: null pvReserved and COINIT_APARTMENTTHREADED match HWND UI thread requirements.
+        let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+        assert!(
+            hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE,
+            "CoInitializeEx failed: 0x{hr:08X}"
+        );
+        let _com_guard = ComInitGuard(hr == S_OK || hr == S_FALSE);
+
+        let mut surface = Win32Surface::new().expect("Win32Surface::new");
+        let w1 = surface
+            .open(&WindowSpec::new("UIA Window 1", 320, 240))
+            .expect("open w1");
+        let w2 = surface
+            .open(&WindowSpec::new("UIA Window 2", 320, 240))
+            .expect("open w2");
+        let hwnd1 = surface.handle(w1).expect("hwnd1");
+        let hwnd2 = surface.handle(w2).expect("hwnd2");
+        let snap1 = uia_snapshot_for(hwnd1).expect("snapshot w1");
+        let snap2 = uia_snapshot_for(hwnd2).expect("snapshot w2");
+
+        let mut tree = AccessibilityTree::default();
+        let btn = NodeId {
+            index: 1,
+            generation: 1,
+        };
+        tree.register(btn, Role::Button, "Submit Order").unwrap();
+        tree.set_focus(Some(btn)).unwrap();
+        let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        surface.apply_accesskit(&bytes).expect("apply_accesskit");
+
+        for (hwnd, snap) in [(hwnd1, &snap1), (hwnd2, &snap2)] {
+            let guard = snap.lock().unwrap();
+            assert_eq!(guard.hwnd, hwnd);
+            assert_eq!(guard.name, "Submit Order");
+            assert_eq!(guard.control_type_id, UIA_ButtonControlTypeId);
+        }
+
+        // Newly opened window inherits existing AX snapshot without a second apply_accesskit call.
+        let w3 = surface
+            .open(&WindowSpec::new("UIA Window 3", 320, 240))
+            .expect("open w3");
+        let hwnd3 = surface.handle(w3).expect("hwnd3");
+        let snap3 = uia_snapshot_for(hwnd3).expect("snapshot w3");
+        {
+            let guard = snap3.lock().unwrap();
+            assert_eq!(guard.hwnd, hwnd3);
+            assert_eq!(guard.name, "Submit Order");
+            assert_eq!(guard.control_type_id, UIA_ButtonControlTypeId);
+        }
+
+        // SAFETY: hwnd1 is a live window owned by `surface` on the current thread.
+        let res =
+            unsafe { SendMessageW(hwnd1 as HWND, WM_GETOBJECT, 0, UiaRootObjectId as LPARAM) };
+        assert_ne!(
+            res, 0,
+            "WM_GETOBJECT must return non-zero UIA provider token"
+        );
+
+        surface.close(w1).expect("close w1");
+        surface.close(w2).expect("close w2");
+        surface.close(w3).expect("close w3");
+        for (hwnd, snap) in [(hwnd1, &snap1), (hwnd2, &snap2), (hwnd3, &snap3)] {
+            assert!(uia_snapshot_for(hwnd).is_none());
+            assert_eq!(snap.lock().unwrap().hwnd, 0);
+        }
     }
 }

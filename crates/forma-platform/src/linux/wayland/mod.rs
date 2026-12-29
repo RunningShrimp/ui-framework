@@ -472,6 +472,8 @@ impl WaylandWindowSurface {
         for ev in wire.state.native_events.drain(..) {
             self.core.push_native(ev);
         }
+        self.pending_ime_events
+            .extend(wire.state.ime_events.drain(..));
         if dispatch_res.is_err() {
             self.disconnect_wire();
         }
@@ -492,11 +494,17 @@ impl WaylandWindowSurface {
     /// 更新候选窗光标矩形（`zwp_text_input_v3.set_cursor_rectangle`）。
     pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
         self.ime.set_cursor_rect(rect);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.set_ime_cursor_rect(rect);
+        }
     }
 
     /// 排空 IME 事件队列。
     #[must_use]
     pub fn take_ime_events(&mut self) -> Vec<ImeEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
         core::mem::take(&mut self.pending_ime_events)
     }
 
@@ -758,7 +766,12 @@ impl Surface for WaylandWindowSurface {
 
     fn capabilities(&self) -> PlatformCapabilities {
         if self.is_compositor_connected() {
-            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+            let mut caps =
+                PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+            if self.protocol.text_input_v3 {
+                caps |= PlatformCapabilities::IME;
+            }
+            caps
         } else {
             PlatformCapabilities::NONE
         }

@@ -449,7 +449,7 @@ mod host {
             }
 
             #[cfg(feature = "gpu")]
-            if self.gpu_requested && !self.gpu_fallback_logged {
+            if self.gpu_requested && !self.gpu_fallback_logged && surface.supports_scene_direct() {
                 let scene = app.render_scene_frame()?;
                 let (w, h) = app.dimensions();
                 let viewport = forma_layout::Size {
@@ -975,6 +975,7 @@ mod host {
             use forma_runtime::{PresentFrame, PresentOutcome, PresentTarget};
 
             struct RecordingTarget {
+                supports_scene_direct: bool,
                 fail_scene_direct: bool,
                 scene_calls: usize,
                 cpu_calls: usize,
@@ -990,7 +991,7 @@ mod host {
                 }
 
                 fn supports_scene_direct(&self) -> bool {
-                    true
+                    self.supports_scene_direct
                 }
 
                 fn present_frame(
@@ -1035,6 +1036,7 @@ mod host {
                 std::env::temp_dir().join(format!("forma-wb-gpu-snap-{}.png", std::process::id()));
             state.snapshot_path = Some(snap_path.clone());
             let mut ok_target = RecordingTarget {
+                supports_scene_direct: true,
                 fail_scene_direct: false,
                 scene_calls: 0,
                 cpu_calls: 0,
@@ -1043,6 +1045,7 @@ mod host {
             state
                 .present_workbench_frame(&mut ok_target, WindowId(1), &mut app)
                 .unwrap();
+            assert!(!state.gpu_fallback_logged);
             assert!(state.snapshot_saved);
             assert!(snap_path.exists());
             let _ = std::fs::remove_file(&snap_path);
@@ -1050,12 +1053,32 @@ mod host {
             assert_eq!(ok_target.cpu_calls, 0);
             assert_eq!(ok_target.last_scale, Some(2.0));
 
+            // Surfaces without SceneDirect support skip straight to CpuPixels without latching fallback.
+            let mut no_direct_state = HostLoopState::from_env();
+            no_direct_state.gpu_requested = true;
+            no_direct_state.gpu_fallback_logged = false;
+            no_direct_state.snapshot_path = None;
+            let mut no_direct_target = RecordingTarget {
+                supports_scene_direct: false,
+                fail_scene_direct: false,
+                scene_calls: 0,
+                cpu_calls: 0,
+                last_scale: None,
+            };
+            no_direct_state
+                .present_workbench_frame(&mut no_direct_target, WindowId(1), &mut app)
+                .unwrap();
+            assert!(!no_direct_state.gpu_fallback_logged);
+            assert_eq!(no_direct_target.scene_calls, 0);
+            assert_eq!(no_direct_target.cpu_calls, 1);
+
             // SceneDirect failure triggers one-time fallback to CpuPixels.
             let mut fail_state = HostLoopState::from_env();
             fail_state.gpu_requested = true;
             fail_state.gpu_fallback_logged = false;
             fail_state.snapshot_path = None;
             let mut fail_target = RecordingTarget {
+                supports_scene_direct: true,
                 fail_scene_direct: true,
                 scene_calls: 0,
                 cpu_calls: 0,

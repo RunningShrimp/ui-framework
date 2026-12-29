@@ -642,10 +642,12 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     let mut surface = WaylandWindowSurface::connect_display().unwrap();
     assert!(surface.is_compositor_connected());
     assert!(surface.protocol_state().is_ready());
-    assert_eq!(
-        surface.capabilities(),
-        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
-    );
+    let mut expected_caps =
+        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+    if surface.protocol_state().text_input_v3 {
+        expected_caps |= PlatformCapabilities::IME;
+    }
+    assert_eq!(surface.capabilities(), expected_caps);
 
     let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
     spec.scale_factor = 1.0;
@@ -903,4 +905,251 @@ fn frame_callback_pacing_transitions_and_occluded_timeout_fallback() {
     WaylandWindowSurface::record_frame_done(&mut surface.frame_pacers, id, 49);
     assert!(!surface.frame_pacers.contains_key(&id.0));
     assert!(surface.is_frame_pacing_ready());
+}
+
+#[test]
+fn wl_output_hotplug_and_unplug_recompute_window_scales_safely() {
+    let win = WindowId(77);
+    let mut tracker = WaylandOutputTracker::new();
+    tracker.register_output(1, 1);
+    tracker.register_window(win, 1);
+    assert_eq!(tracker.on_surface_enter(win, 1), None);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Hot-plugging a 2x monitor bumps effective scale once the surface enters it.
+    tracker.register_output(2, 2);
+    assert_eq!(tracker.on_surface_enter(win, 2), Some(2));
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging a non-entered output is a no-op.
+    tracker.register_output(3, 4);
+    assert_eq!(tracker.unregister_output(3), Vec::new());
+    assert_eq!(tracker.unregister_output(999), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging the 1x monitor keeps the remaining 2x monitor's scale.
+    assert_eq!(tracker.unregister_output(1), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging the sole remaining 2x monitor falls back to 1x.
+    assert_eq!(tracker.unregister_output(2), vec![(win, 1)]);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // With two monitors (1x and 3x), unplugging the 3x monitor drops back to 1x.
+    tracker.register_output(10, 1);
+    tracker.register_output(20, 3);
+    assert_eq!(tracker.on_surface_enter(win, 10), None);
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(3));
+    assert_eq!(tracker.unregister_output(20), vec![(win, 1)]);
+    assert_eq!(tracker.effective_scale(win), 1);
+}
+
+#[test]
+fn zwp_text_input_v3_preedit_commit_and_double_buffered_done_ordering() {
+    let win = WindowId(11);
+    let mut ime = WaylandTextInputState::new();
+
+    // Events without a focused window are dropped safely while still tracking serial.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    ime.on_commit(Some("x".to_owned()));
+    assert_eq!(ime.on_done(1), (Vec::new(), Vec::new()));
+    assert_eq!(ime.last_serial(), 1);
+    assert!(!ime.is_composing());
+
+    ime.on_enter(win);
+
+    // Preedit enter -> update -> commit+done closes cleanly with no spurious cancel.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    assert_eq!(ime.pending_preedit_cursor(), Some(2));
+    assert_eq!(
+        ime.on_done(2),
+        (
+            vec![
+                ShellEvent::CompositionBegan { id: win },
+                ShellEvent::CompositionUpdated {
+                    id: win,
+                    text: "ni".to_owned(),
+                },
+            ],
+            vec![ImeEvent::Begin, ImeEvent::Preedit("ni".to_owned())],
+        )
+    );
+    assert!(ime.is_composing());
+
+    ime.on_preedit(Some("nihao".to_owned()), 5, 5);
+    assert_eq!(
+        ime.on_done(3),
+        (
+            vec![ShellEvent::CompositionUpdated {
+                id: win,
+                text: "nihao".to_owned(),
+            }],
+            vec![ImeEvent::Preedit("nihao".to_owned())],
+        )
+    );
+
+    ime.on_commit(Some("你好".to_owned()));
+    assert_eq!(
+        ime.on_done(4),
+        (
+            vec![ShellEvent::CompositionEnded {
+                id: win,
+                text: "你好".to_owned(),
+            }],
+            vec![ImeEvent::Commit("你好".to_owned())],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    // Commit + empty preedit in the same done batch also closes cleanly without cancel.
+    ime.on_preedit(Some("ma".to_owned()), 2, 2);
+    let _ = ime.on_done(5);
+    ime.on_commit(Some("吗".to_owned()));
+    ime.on_preedit(Some(String::new()), 0, 0);
+    assert_eq!(
+        ime.on_done(6),
+        (
+            vec![ShellEvent::CompositionEnded {
+                id: win,
+                text: "吗".to_owned(),
+            }],
+            vec![ImeEvent::Commit("吗".to_owned())],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    // Plain commit without active composition emits TextInput and filters control chars.
+    ime.on_commit(Some("a\x07\nb".to_owned()));
+    assert_eq!(
+        ime.on_done(7),
+        (
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "ab".to_owned(),
+            }],
+            Vec::new(),
+        )
+    );
+    ime.on_commit(Some("\r\n\t".to_owned()));
+    assert_eq!(ime.on_done(8), (Vec::new(), Vec::new()));
+
+    // Double-buffered done batch: commit closes first, then new preedit begins.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    let _ = ime.on_done(9);
+    ime.on_commit(Some("你".to_owned()));
+    ime.on_preedit(Some("hao".to_owned()), 3, 3);
+    assert_eq!(
+        ime.on_done(10),
+        (
+            vec![
+                ShellEvent::CompositionEnded {
+                    id: win,
+                    text: "你".to_owned(),
+                },
+                ShellEvent::CompositionBegan { id: win },
+                ShellEvent::CompositionUpdated {
+                    id: win,
+                    text: "hao".to_owned(),
+                },
+            ],
+            vec![
+                ImeEvent::Commit("你".to_owned()),
+                ImeEvent::Begin,
+                ImeEvent::Preedit("hao".to_owned()),
+            ],
+        )
+    );
+    assert!(ime.is_composing());
+
+    // Empty/null preedit cancels an active composition.
+    ime.on_preedit(Some(String::new()), 0, 0);
+    assert_eq!(
+        ime.on_done(11),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    ime.on_preedit(Some("z".to_owned()), 1, 1);
+    let _ = ime.on_done(12);
+    ime.on_preedit(None, -1, -1);
+    assert_eq!(
+        ime.on_done(13),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+}
+
+#[test]
+fn zwp_text_input_v3_leave_cancels_composition_and_clamps_cursors_and_rect() {
+    let win_a = WindowId(1);
+    let win_b = WindowId(2);
+    let mut ime = WaylandTextInputState::new();
+
+    ime.on_enter(win_a);
+    ime.on_preedit(Some("你😀好".to_owned()), -1, -1);
+    assert_eq!(ime.pending_preedit_cursor(), None);
+
+    // Mid-CJK byte offset walks back to boundary ('你' is 3 bytes).
+    ime.on_preedit(Some("你好".to_owned()), 4, 4);
+    assert_eq!(ime.pending_preedit_cursor(), Some(1));
+
+    // Emoji surrogate pair counts as 2 UTF-16 code units; mid-emoji walks back safely.
+    ime.on_preedit(Some("a😀b".to_owned()), 5, 5);
+    assert_eq!(ime.pending_preedit_cursor(), Some(3));
+    ime.on_preedit(Some("a😀b".to_owned()), 3, 3);
+    assert_eq!(ime.pending_preedit_cursor(), Some(1));
+    ime.on_preedit(Some("a😀b".to_owned()), 999, 999);
+    assert_eq!(ime.pending_preedit_cursor(), Some(4));
+
+    let _ = ime.on_done(1);
+    assert!(ime.is_composing());
+
+    // Leaving a different window is a no-op.
+    assert_eq!(ime.on_leave(win_b), (Vec::new(), Vec::new()));
+    assert!(ime.is_composing());
+
+    // Leaving the focused window while composing cancels and clears pending state.
+    ime.on_commit(Some("stale".to_owned()));
+    assert_eq!(
+        ime.on_leave(win_a),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win_a }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+    assert_eq!(ime.focused_window(), None);
+    assert_eq!(ime.on_done(2), (Vec::new(), Vec::new()));
+
+    // Cursor rect clamps negative coordinates and zero/negative dimensions, rejecting non-finite.
+    assert_eq!(ime.cursor_rect_i32(), None);
+    ime.set_cursor_rect(ImeCursorRect {
+        x: -10.5,
+        y: -0.2,
+        width: 0.0,
+        height: -4.0,
+    });
+    assert_eq!(ime.cursor_rect_i32(), Some((0, 0, 1, 1)));
+    ime.set_cursor_rect(ImeCursorRect {
+        x: 12.9,
+        y: 34.1,
+        width: 2.2,
+        height: 18.7,
+    });
+    assert_eq!(ime.cursor_rect_i32(), Some((12, 34, 3, 19)));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        ime.set_cursor_rect(ImeCursorRect {
+            x: bad,
+            y: 10.0,
+            width: 2.0,
+            height: 16.0,
+        });
+        assert_eq!(ime.cursor_rect_i32(), None);
+    }
 }

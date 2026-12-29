@@ -127,6 +127,64 @@ pub struct GpuWindowBackend {
     fonts: HashMap<u64, crate::gpu::CachedFont>,
     image_cache: crate::gpu::ImageBlobCache,
     missing_font_count: u64,
+    skipped_present_count: u64,
+}
+
+/// `wgpu::CurrentSurfaceTexture` 的无纹理分类标签（供纯函数策略单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceAcquireKind {
+    Success,
+    Suboptimal,
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+/// 交换链取帧结果处置策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquireDisposition {
+    Present,
+    ReconfigureAndRetry,
+    TransientSkip,
+    Fatal,
+}
+
+/// 根据取帧状态与是否已重配置重试，判定呈现处置动作。
+fn classify_surface_acquire(
+    already_retried: bool,
+    status: SurfaceAcquireKind,
+) -> AcquireDisposition {
+    match status {
+        SurfaceAcquireKind::Success | SurfaceAcquireKind::Suboptimal => AcquireDisposition::Present,
+        SurfaceAcquireKind::Occluded | SurfaceAcquireKind::Timeout => {
+            AcquireDisposition::TransientSkip
+        }
+        SurfaceAcquireKind::Outdated | SurfaceAcquireKind::Lost => {
+            if !already_retried {
+                AcquireDisposition::ReconfigureAndRetry
+            } else {
+                AcquireDisposition::Fatal
+            }
+        }
+        SurfaceAcquireKind::Validation => AcquireDisposition::Fatal,
+    }
+}
+
+/// 解构 `wgpu::CurrentSurfaceTexture` 为分类标签与可选纹理（无通配符以防升级漏判）。
+fn split_surface_acquire(
+    attempt: wgpu::CurrentSurfaceTexture,
+) -> (SurfaceAcquireKind, Option<wgpu::SurfaceTexture>) {
+    match attempt {
+        wgpu::CurrentSurfaceTexture::Success(tex) => (SurfaceAcquireKind::Success, Some(tex)),
+        wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (SurfaceAcquireKind::Suboptimal, Some(tex)),
+        wgpu::CurrentSurfaceTexture::Timeout => (SurfaceAcquireKind::Timeout, None),
+        wgpu::CurrentSurfaceTexture::Occluded => (SurfaceAcquireKind::Occluded, None),
+        wgpu::CurrentSurfaceTexture::Outdated => (SurfaceAcquireKind::Outdated, None),
+        wgpu::CurrentSurfaceTexture::Lost => (SurfaceAcquireKind::Lost, None),
+        wgpu::CurrentSurfaceTexture::Validation => (SurfaceAcquireKind::Validation, None),
+    }
 }
 
 const PRESENT_BLIT_WGSL: &str = r#"
@@ -656,6 +714,7 @@ impl GpuWindowBackend {
             fonts: HashMap::new(),
             image_cache: crate::gpu::ImageBlobCache::default(),
             missing_font_count: 0,
+            skipped_present_count: 0,
         })
     }
 
@@ -663,6 +722,12 @@ impl GpuWindowBackend {
     #[must_use]
     pub fn missing_font_count(&self) -> u64 {
         self.missing_font_count
+    }
+
+    /// 因交换链暂时不可用（`Occluded` / `Timeout`）而跳过的呈现帧累计次数。
+    #[must_use]
+    pub fn skipped_present_count(&self) -> u64 {
+        self.skipped_present_count
     }
 
     /// 注册字体原始字节供窗口 GPU 路径编码 `SceneItem::GlyphRun`。
@@ -683,19 +748,37 @@ impl GpuWindowBackend {
         Ok(())
     }
 
-    /// 取帧:Outdated 重配置后重试一次;其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
-    fn acquire_presentable(&mut self) -> Result<wgpu::SurfaceTexture, FormaError> {
-        let mut attempt = self.surface.get_current_texture();
-        if matches!(attempt, wgpu::CurrentSurfaceTexture::Outdated) {
-            self.surface.configure(&self.device, &self.config);
-            attempt = self.surface.get_current_texture();
-        }
-        match attempt {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
-            other => Err(FormaError::CapabilityDenied {
+    /// 取帧:Outdated/Lost 重配置后重试一次;Occluded/Timeout 瞬态跳过返回 `Ok(None)`;
+    /// 其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
+    fn acquire_presentable(&mut self) -> Result<Option<wgpu::SurfaceTexture>, FormaError> {
+        let (kind, tex) = split_surface_acquire(self.surface.get_current_texture());
+        match classify_surface_acquire(false, kind) {
+            AcquireDisposition::Present => Ok(tex),
+            AcquireDisposition::TransientSkip => {
+                self.skipped_present_count = self.skipped_present_count.saturating_add(1);
+                Ok(None)
+            }
+            AcquireDisposition::ReconfigureAndRetry => {
+                self.surface.configure(&self.device, &self.config);
+                let (retry_kind, retry_tex) =
+                    split_surface_acquire(self.surface.get_current_texture());
+                match classify_surface_acquire(true, retry_kind) {
+                    AcquireDisposition::Present => Ok(retry_tex),
+                    AcquireDisposition::TransientSkip => {
+                        self.skipped_present_count = self.skipped_present_count.saturating_add(1);
+                        Ok(None)
+                    }
+                    AcquireDisposition::Fatal | AcquireDisposition::ReconfigureAndRetry => {
+                        Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: format!("acquire failed after reconfigure: {retry_kind:?}"),
+                        })
+                    }
+                }
+            }
+            AcquireDisposition::Fatal => Err(FormaError::CapabilityDenied {
                 extension: String::from("render-gpu-window"),
-                reason: format!("acquire failed: {other:?}"),
+                reason: format!("acquire failed: {kind:?}"),
             }),
         }
     }
@@ -707,9 +790,23 @@ impl GpuWindowBackend {
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let start = std::time::Instant::now();
         let (w, h) = (self.config.width, self.config.height);
-        let upload =
-            upload_bitmap_into(&self.device, &self.queue, &mut self.upload_tex, frame, w, h)?;
-        let surface_tex = self.acquire_presentable()?;
+        let bytes_per_row = validate_bitmap_upload(frame, w, h)?;
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
+        let upload = upload_bitmap_into(
+            &self.device,
+            &self.queue,
+            &mut self.upload_tex,
+            frame,
+            w,
+            h,
+            bytes_per_row,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -752,9 +849,23 @@ impl GpuWindowBackend {
             });
         }
         let start = std::time::Instant::now();
-        let upload =
-            upload_bitmap_into(&self.device, &self.queue, &mut self.upload_tex, frame, w, h)?;
-        let surface_tex = self.acquire_presentable()?;
+        let bytes_per_row = validate_bitmap_upload(frame, w, h)?;
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
+        let upload = upload_bitmap_into(
+            &self.device,
+            &self.queue,
+            &mut self.upload_tex,
+            frame,
+            w,
+            h,
+            bytes_per_row,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -787,6 +898,14 @@ impl GpuWindowBackend {
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let start = std::time::Instant::now();
+        // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
+        let Some(frame_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
@@ -812,8 +931,6 @@ impl GpuWindowBackend {
             "render-gpu-window",
         )?;
 
-        // SPEC-03-R1.3 #5: 统一经 acquire_presentable() 处理 Outdated/Lost。
-        let frame_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -873,6 +990,15 @@ impl GpuWindowBackend {
             });
         };
         let start = std::time::Instant::now();
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            // Invalidate persistent offscreen so the next visible frame redraws full content instead of dropping skipped damage rects.
+            self.offscreen = None;
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
         let (bx, by, bw, bh) = bbox;
 
         // 复用尺寸匹配的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
@@ -935,11 +1061,6 @@ impl GpuWindowBackend {
                     reason: format!("render failed: {e}"),
                 })?;
         }
-        // 取帧须在借用离屏之前(acquire_presentable 需 &mut self,E0502)。
-        // wgpu 29:get_current_texture 返回枚举;Lost/Outdated 对应
-        // §6.2 RebuildDevice/reconfigure 自愈,此处先错误上抛。
-        let surface_tex = self.acquire_presentable()?;
-
         // 离屏此刻必在(开头已兜底),取回安全。
         let offscreen = self
             .offscreen
@@ -1127,8 +1248,8 @@ fn upload_bitmap_into(
     frame: &forma_kernel::PixelBuffer,
     width: u32,
     height: u32,
-) -> Result<wgpu::Texture, FormaError> {
-    let bytes_per_row = validate_bitmap_upload(frame, width, height)?;
+    bytes_per_row: u32,
+) -> wgpu::Texture {
     let texture = match cache.as_ref() {
         Some(t) if t.width() == width && t.height() == height => t.clone(),
         _ => {
@@ -1172,13 +1293,78 @@ fn upload_bitmap_into(
             depth_or_array_layers: 1,
         },
     );
-    Ok(texture)
+    texture
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::clipped_damage;
+
+    #[test]
+    fn classify_surface_acquire_handles_transient_retry_and_fatal_states() {
+        use super::{AcquireDisposition, SurfaceAcquireKind, classify_surface_acquire};
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Success),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Success),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Suboptimal),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Suboptimal),
+            AcquireDisposition::Present
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Occluded),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Occluded),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Timeout),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Timeout),
+            AcquireDisposition::TransientSkip
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Outdated),
+            AcquireDisposition::ReconfigureAndRetry
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Lost),
+            AcquireDisposition::ReconfigureAndRetry
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Outdated),
+            AcquireDisposition::Fatal
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Lost),
+            AcquireDisposition::Fatal
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Validation),
+            AcquireDisposition::Fatal
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Validation),
+            AcquireDisposition::Fatal
+        );
+    }
 
     #[test]
     fn bitmap_upload_rejects_dimension_mismatch_zero_and_overflow_without_device() {
@@ -1511,9 +1697,16 @@ mod tests {
             rgba: [255u8, 16, 32, 255].repeat((w * h) as usize),
         };
         let mut upload_cache = None;
-        let src_full =
-            super::upload_bitmap_into(&device, &queue, &mut upload_cache, &full_frame, w, h)
-                .unwrap();
+        let stride = super::validate_bitmap_upload(&full_frame, w, h).unwrap();
+        let src_full = super::upload_bitmap_into(
+            &device,
+            &queue,
+            &mut upload_cache,
+            &full_frame,
+            w,
+            h,
+            stride,
+        );
 
         let dst = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("forma-blit-test-bgra"),
@@ -1573,9 +1766,16 @@ mod tests {
             rgba: [10u8, 200, 50, 255].repeat((w * h) as usize),
         };
         let mut patch_cache = None;
-        let src_patch =
-            super::upload_bitmap_into(&device, &queue, &mut patch_cache, &patch_frame, w, h)
-                .unwrap();
+        let patch_stride = super::validate_bitmap_upload(&patch_frame, w, h).unwrap();
+        let src_patch = super::upload_bitmap_into(
+            &device,
+            &queue,
+            &mut patch_cache,
+            &patch_frame,
+            w,
+            h,
+            patch_stride,
+        );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("forma-blit-test-scissor"),
         });

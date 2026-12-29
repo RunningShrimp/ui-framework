@@ -2034,4 +2034,55 @@ mod tests {
         assert!(accessibility_node_count(sid).is_err());
         assert!(accessibility_summary(sid).is_err());
     }
+
+    #[test]
+    fn slim_default_demo_renders_distinct_light_and_dark_frames() {
+        use std::collections::HashSet;
+
+        fn count_distinct_colors(rgba: &[u8]) -> usize {
+            let mut colors = HashSet::new();
+            for &px in rgba.as_chunks::<4>().0 {
+                colors.insert(px);
+            }
+            colors.len()
+        }
+
+        let sid = create_session(320, 640, 0x1000).unwrap();
+
+        mount_demo(sid, false).unwrap();
+        let light_frame = tick_session(sid).unwrap();
+        let light = render_session_rgba(sid).unwrap();
+        assert_eq!((light.width, light.height), (320, 640));
+        assert_eq!(light.rgba.len(), 320 * 640 * 4);
+        let light_colors = count_distinct_colors(&light.rgba);
+        assert!(
+            light_colors >= 4,
+            "expected >= 4 distinct colors in light frame, got {light_colors}"
+        );
+        assert_eq!(accessibility_node_count(sid).unwrap(), 3);
+
+        mount_demo(sid, true).unwrap();
+        let dark_frame = tick_session(sid).unwrap();
+        assert_eq!(
+            dark_frame,
+            light_frame + 1,
+            "expected dark_frame ({dark_frame}) == light_frame + 1 ({})",
+            light_frame + 1
+        );
+        let dark = render_session_rgba(sid).unwrap();
+        assert_eq!((dark.width, dark.height), (320, 640));
+        assert_eq!(dark.rgba.len(), 320 * 640 * 4);
+        let dark_colors = count_distinct_colors(&dark.rgba);
+        assert!(
+            dark_colors >= 4,
+            "expected >= 4 distinct colors in dark frame, got {dark_colors}"
+        );
+        assert_eq!(accessibility_node_count(sid).unwrap(), 3);
+        assert_ne!(
+            light.rgba, dark.rgba,
+            "expected light and dark frames to differ"
+        );
+
+        assert!(close_session(sid).unwrap());
+    }
 }

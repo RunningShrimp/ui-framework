@@ -19,8 +19,8 @@ use forma_runtime::{
 use crate::common::blit::convert_rgba_to_bgra_opaque;
 use crate::common::surface_core::SurfaceCore;
 use crate::win32::decode::{
-    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Win32AxElement, Win32HostAxState, physical_to_logical,
-    push_bounded_fifo, scale_from_dpi, take_ime_end_should_cancel,
+    AxUpdateDelta, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Win32AxElement, Win32HostAxState,
+    physical_to_logical, push_bounded_fifo, scale_from_dpi, take_ime_end_should_cancel,
 };
 use crate::win32::ffi;
 
@@ -207,17 +207,26 @@ impl Win32Surface {
         core::mem::take(&mut self.pending_ime_events)
     }
 
-    /// 应用一条 AccessKit v3 语义树增量更新并同步 Win32 UIA 快照与事件。
+    /// 应用一条 AccessKit v3 语义树增量更新并同步所有已打开窗口的 Win32 UIA 快照与事件。
     ///
     /// # Errors
     /// 载荷非法时返回 [`FormaError::InvalidOperation`],且不修改既有语义状态。
     pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
         let delta = self.ax_state.apply_accesskit(bytes)?;
-        if let Some(hwnd) = self
-            .first_open_window()
-            .and_then(|id| self.open_windows.get(&id.0).copied())
-        {
-            ffi::sync_uia_snapshot(hwnd, &self.ax_state, delta);
+        // Sync snapshots on every open window, but raise focus-changed only once on the
+        // focused window (falling back to the first open window) to avoid duplicate events.
+        let focus_target = self
+            .open_windows
+            .iter()
+            .find(|(id, _)| self.core.get(WindowId(**id)).is_some_and(|w| w.focused))
+            .map(|(id, _)| *id)
+            .or_else(|| self.first_open_window().map(|id| id.0));
+        for (&win_id, &hwnd) in &self.open_windows {
+            let win_delta = AxUpdateDelta {
+                layout_changed: delta.layout_changed,
+                focus_changed: delta.focus_changed && focus_target == Some(win_id),
+            };
+            ffi::sync_uia_snapshot(hwnd, &self.ax_state, win_delta);
         }
         Ok(())
     }
@@ -527,6 +536,9 @@ impl Surface for Win32Surface {
         if let Some(window) = self.core.get(id) {
             self.open_windows.insert(id.0, window.handle);
             ffi::show(window.handle);
+            if !self.ax_state.elements().is_empty() || self.ax_state.focus().is_some() {
+                ffi::sync_uia_snapshot(window.handle, &self.ax_state, AxUpdateDelta::default());
+            }
         }
         Ok(id)
     }

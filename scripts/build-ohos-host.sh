@@ -559,6 +559,9 @@ UNSIGNED_HAP="$OUT_DIR/entry-unsigned.hap"
   --force true
 
 echo "Built unsigned HAP: $UNSIGNED_HAP"
+SO_BYTES="$(wc -c < "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so" | tr -d '[:space:]')"
+HAP_BYTES="$(wc -c < "$UNSIGNED_HAP" | tr -d '[:space:]')"
+echo "OHOS_SLIM_SIZE so_bytes=${SO_BYTES} hap_bytes=${HAP_BYTES}"
 if [[ "$SIGN_AND_TEST" -eq 0 ]]; then
   exit 0
 fi
