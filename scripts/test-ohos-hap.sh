@@ -54,7 +54,10 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --bundle)
-      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --bundle requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && "$2" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]] || {
+        echo "ERROR: --bundle must match reverse-DNS bundle format (e.g. com.forma.ohostest): ${2:-<empty>}" >&2
+        exit 2
+      }
       BUNDLE_NAME="$2"
       shift 2
       ;;
@@ -141,7 +144,7 @@ cleanup() {
     "$EMULATOR" -stop "$EMU_NAME" >/dev/null 2>&1 || true
     for _ in $(seq 1 15); do
       local status
-      status="$("$EMULATOR" -list -details 2>/dev/null | grep -B 1 "\"name\": \"${EMU_NAME}\"" || true)"
+      status="$("$EMULATOR" -list -details 2>/dev/null | grep -F -B 1 "\"name\": \"${EMU_NAME}\"" || true)"
       if echo "$status" | grep -q '"isRunning": "false"'; then
         break
       fi
@@ -179,6 +182,7 @@ export AR_aarch64_unknown_linux_ohos="$LLVM_AR"
 echo "=== [1/6] Building libforma_platform.so (cdylib) + test binary (aarch64-unknown-linux-ohos) ==="
 cargo rustc --manifest-path "$REPO_ROOT/Cargo.toml" \
   --release -p forma-platform --lib --crate-type cdylib \
+  --features ohos-selftest \
   --target aarch64-unknown-linux-ohos
 cp "$REPO_ROOT/target/aarch64-unknown-linux-ohos/release/libforma_platform.so" \
   "$PKG_DIR/libs/arm64-v8a/libforma_platform.so"

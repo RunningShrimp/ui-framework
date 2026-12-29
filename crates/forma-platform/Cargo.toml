@@ -24,6 +24,8 @@ gtk = ["gtk-ffi"]
 linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
+# 仅限 OHOS AppSpawn 自检(scripts/test-ohos-hap.sh)导出 forma_ohos_run_ffi_selftest(零新增外依)。
+ohos-selftest = []
 # Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
 # `wasm-opt -Oz`（binaryen 134）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
 # 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）为 `opt_gzip9 = 5,863,273 B`（`~5.59 MiB`）。

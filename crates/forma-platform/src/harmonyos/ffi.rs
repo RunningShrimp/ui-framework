@@ -542,23 +542,31 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
 
 /// 在 OHOS AppSpawn (`normal_hap`) 进程内运行单条 `harmonyos::ffi` 自检用例。
 ///
-/// 返回 `1` = 通过,`0` = 失败,`-1` = 索引越界(供 `scripts/test-ohos-hap.sh` 经 `dlopen`
+/// 仅在非默认 feature `ohos-selftest` 下导出;返回 `1` = 通过、`0` = 失败、
+/// `-1` = 索引越界、`-2` = 捕获到 panic(供 `scripts/test-ohos-hap.sh` 经 `dlopen`
 /// 在 SELinux 禁止 `execve` 的沙箱内实测 FFI 守卫)。
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "ohos-selftest"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn forma_ohos_run_ffi_selftest(index: u32) -> i32 {
-    let res = match index {
-        0 => selftest_wait_and_close_fence_negative_fd(),
-        1 => selftest_wait_fence_fd_negative_fd_times_out(),
-        2 => selftest_null_handle_guards(),
-        3 => selftest_dispatch_a11y_action_guards(),
-        4 => selftest_stride_and_buffer_validation(),
-        _ => return -1,
-    };
-    i32::from(res.is_ok())
+    std::panic::catch_unwind(|| {
+        let res = match index {
+            0 => selftest_wait_and_close_fence_negative_fd(),
+            1 => selftest_wait_fence_fd_negative_fd_times_out(),
+            2 => selftest_null_handle_guards(),
+            3 => selftest_dispatch_a11y_action_guards(),
+            4 => selftest_stride_and_buffer_validation(),
+            _ => return -1,
+        };
+        i32::from(res.is_ok())
+    })
+    .unwrap_or(-2)
 }
 
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
 fn selftest_wait_and_close_fence_negative_fd() -> Result<(), &'static str> {
     if wait_and_close_fence(-1, 0).is_err() {
         return Err("wait_and_close_fence(-1, 0) returned Err");
@@ -569,7 +577,11 @@ fn selftest_wait_and_close_fence_negative_fd() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
 fn selftest_wait_fence_fd_negative_fd_times_out() -> Result<(), &'static str> {
     let Err(err) = wait_fence_fd(-1, 1) else {
         return Err("wait_fence_fd(-1, 1) unexpectedly succeeded");
@@ -583,7 +595,11 @@ fn selftest_wait_fence_fd_negative_fd_times_out() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
 fn selftest_null_handle_guards() -> Result<(), &'static str> {
     let rect =
         ImeCursorRect::new(0.0, 0.0, 2.0, 16.0).map_err(|_| "valid ImeCursorRect rejected")?;
@@ -628,7 +644,11 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
 fn selftest_dispatch_a11y_action_guards() -> Result<(), &'static str> {
     use crate::harmonyos::ime_a11y::{OhosSemanticAction, a11y_action_code};
 
@@ -652,7 +672,11 @@ fn selftest_dispatch_a11y_action_guards() -> Result<(), &'static str> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
 fn selftest_stride_and_buffer_validation() -> Result<(), &'static str> {
     copy_rgba_rows_by_stride(&[], 0, 0, &mut [], 0).map_err(|_| "zero-sized copy failed")?;
 
