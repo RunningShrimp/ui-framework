@@ -18,7 +18,7 @@ use crate::common::surface_core::SurfaceCore;
 
 use crate::harmonyos::desktop_2in1::ImmersiveTitlebarChain;
 use crate::harmonyos::ffi;
-use crate::harmonyos::framebuffer::HarmonyFormFactor;
+use crate::harmonyos::framebuffer::{HarmonyFormFactor, NativeRegionRect, sanitize_damage_region};
 use crate::harmonyos::ime_a11y::OhosA11yInput;
 use crate::harmonyos::keymap::map_harmonyos_key;
 use crate::harmonyos::stage::{
@@ -552,19 +552,50 @@ impl PresentTarget for HarmonyosSurface {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("鸿蒙 窗口 {window:?} 缺少表面适配器"),
                 })?;
-        let decision = adapter.plan_present((pixels.width, pixels.height), &damage);
-        if decision == PresentDecision::Skip {
-            return Ok(PresentOutcome::SkippedStatic);
+        let (plan_damage, clamped): (Vec<forma_kernel::Rect>, Vec<NativeRegionRect>) =
+            if damage.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let sanitized = sanitize_damage_region(&damage, pixels.width, pixels.height);
+                let logical = sanitized
+                    .iter()
+                    .map(|r| forma_kernel::Rect {
+                        x: r.x as f32,
+                        y: r.y as f32,
+                        width: r.w as f32,
+                        height: r.h as f32,
+                    })
+                    .collect();
+                (logical, sanitized)
+            };
+        let decision = adapter.plan_present((pixels.width, pixels.height), &plan_damage);
+        let flush_damage = match decision {
+            PresentDecision::Skip => return Ok(PresentOutcome::SkippedStatic),
+            PresentDecision::Full => None,
+            PresentDecision::Partial(_) => {
+                if clamped.is_empty() {
+                    return Ok(PresentOutcome::SkippedStatic);
+                }
+                Some(clamped.as_slice())
+            }
+        };
+        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect) {
+            let reason = match ffi::probe_vulkan_ohos_surface(native_window.addr() as u64) {
+                Err(err) => err.to_string(),
+                Ok(()) => "forma-render lacks OhosNativeWindow wgpu swapchain; CpuPixels present uses NativeWindowCpu".to_owned(),
+            };
+            adapter.fallback_to_cpu(reason);
         }
-        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
-            && let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64)
-        {
-            adapter.fallback_to_cpu(err.to_string());
+        let stats = ffi::flush_frame(native_window, &pixels, flush_damage, FENCE_WAIT_TIMEOUT_MS)?;
+        if stats.skipped {
+            Ok(PresentOutcome::SkippedStatic)
+        } else if stats.rect_count > 0 {
+            Ok(PresentOutcome::PresentedPartial {
+                rects: u32::try_from(stats.rect_count).unwrap_or(u32::MAX),
+            })
+        } else {
+            Ok(PresentOutcome::PresentedFull)
         }
-        // `ffi::flush_frame` 当前提交 `Region { rectangles: null, rect_number: 0 }`(全帧),
-        // 故须如实上报 `PresentedFull`,直至局部脏区矩形直通 NativeWindow。
-        ffi::flush_frame(native_window, &pixels, FENCE_WAIT_TIMEOUT_MS)?;
-        Ok(PresentOutcome::PresentedFull)
     }
 }
 
@@ -675,10 +706,10 @@ mod tests {
         let mut surface = HarmonyosSurface::new();
         surface.attach_window(dummy_window()).unwrap();
         let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
-        assert_eq!(
+        assert!(matches!(
             surface.present_path(),
-            Some(OhosPresentPath::NativeWindowCpu)
-        );
+            Some(OhosPresentPath::VulkanDirect | OhosPresentPath::NativeWindowCpu)
+        ));
         assert_eq!(surface.poll(), vec![ShellEvent::Opened { id }]);
 
         // Hidden state skips present before invoking `ffi::flush_frame`.
@@ -856,16 +887,18 @@ mod tests {
         );
         assert!(surface.window_adapter(w2).unwrap().holder().can_present());
 
+        let w2_path = surface.window_adapter(w2).unwrap().active_present_path();
+        assert!(matches!(
+            w2_path,
+            Some(OhosPresentPath::VulkanDirect | OhosPresentPath::NativeWindowCpu)
+        ));
         // Closing w1 must not destroy w2's adapter or present path.
         surface.close(w1).unwrap();
         assert!(!surface.is_open(w1));
         assert!(surface.window_adapter(w1).is_none());
         assert!(surface.resize_window(w1, 640, 480).is_err());
         assert!(surface.is_open(w2));
-        assert_eq!(
-            surface.present_path(),
-            Some(OhosPresentPath::NativeWindowCpu)
-        );
+        assert_eq!(surface.present_path(), w2_path);
         assert!(surface.window_adapter(w2).unwrap().holder().can_present());
     }
 

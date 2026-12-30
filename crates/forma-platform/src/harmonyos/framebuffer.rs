@@ -127,6 +127,255 @@ pub fn copy_rgba_rows_by_stride(
     crate::common::blit::copy_rgba_rows(src, src_w, src_h, dst, dst_stride_bytes)
 }
 
+/// OHOS `Region::Rect` safe ABI description (`native_window/external_window.h:93-98`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeRegionRect {
+    /// Start X in pixels (`>= 0`).
+    pub x: i32,
+    /// Start Y in pixels (`>= 0`).
+    pub y: i32,
+    /// Width in pixels (`> 0` after sanitization).
+    pub w: u32,
+    /// Height in pixels (`> 0` after sanitization).
+    pub h: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NativeRegionRect>() == 16);
+    assert!(core::mem::offset_of!(NativeRegionRect, x) == 0);
+    assert!(core::mem::offset_of!(NativeRegionRect, y) == 4);
+    assert!(core::mem::offset_of!(NativeRegionRect, w) == 8);
+    assert!(core::mem::offset_of!(NativeRegionRect, h) == 12);
+};
+
+/// Result summary for a single OHOS CPU `NativeWindow` upload (`SPEC-V4-03-R3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OhosFlushStats {
+    /// Exact RGBA pixel bytes copied into the mapped destination buffer.
+    pub bytes_copied: usize,
+    /// Number of sanitized `Region::Rect` entries submitted (`0` = full-frame or skipped).
+    pub rect_count: usize,
+    /// `true` when explicit empty/out-of-bounds damage caused the upload to be skipped.
+    pub skipped: bool,
+}
+
+/// Outward-rounds, clamps, and filters logical damage rectangles to valid OHOS
+/// [`NativeRegionRect`] entries within `(0..width.min(i32::MAX), 0..height.min(i32::MAX))`
+/// (`SPEC-V4-03-R3`).
+///
+/// Non-finite, non-positive, out-of-bounds, and post-clamp empty rectangles are skipped.
+#[must_use]
+pub fn sanitize_damage_region(
+    rects: &[forma_kernel::Rect],
+    width: u32,
+    height: u32,
+) -> Vec<NativeRegionRect> {
+    let max_w = width.min(i32::MAX as u32);
+    let max_h = height.min(i32::MAX as u32);
+    if max_w == 0 || max_h == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for rect in rects {
+        if out.len() >= i32::MAX as usize {
+            break;
+        }
+        let Some((x0, y0, x1, y1)) =
+            crate::common::blit::clamp_damage_rect(Some(*rect), max_w, max_h)
+        else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            i32::try_from(x0),
+            i32::try_from(y0),
+            u32::try_from(x1 - x0),
+            u32::try_from(y1 - y0),
+        ) else {
+            continue;
+        };
+        out.push(NativeRegionRect { x, y, w, h });
+    }
+    out
+}
+
+/// Copies only the RGBA8 spans covered by `rects` from a tightly packed `src` frame into
+/// a stride-aligned `dst` buffer, leaving untouched pixels and row-stride padding intact
+/// (`SPEC-V4-03-R3`).
+///
+/// Returns the exact number of pixel bytes copied.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if buffer dimensions or byte counts overflow,
+/// `src` or `dst` is too small, `dst_stride_bytes < src_w * 4`, or any rectangle has negative
+/// coordinates or extends outside `(src_w, src_h)`.
+pub fn copy_rgba_damage_regions_by_stride(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    rects: &[NativeRegionRect],
+    dst: &mut [u8],
+    dst_stride_bytes: usize,
+) -> Result<usize, FormaError> {
+    let row_bytes =
+        (src_w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "OHOS 脏区拷贝行字节数溢出".to_owned(),
+            })?;
+    let expected_src =
+        row_bytes
+            .checked_mul(src_h as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "OHOS 脏区拷贝源帧字节数溢出".to_owned(),
+            })?;
+    if src.len() < expected_src {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 脏区拷贝源缓冲不足: {} < {expected_src}", src.len()),
+        });
+    }
+    if dst_stride_bytes < row_bytes {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 脏区拷贝 stride 不足: {dst_stride_bytes} < {row_bytes}"),
+        });
+    }
+    let required_dst = dst_stride_bytes
+        .checked_mul(src_h as usize)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "OHOS 脏区拷贝目标缓冲字节数溢出".to_owned(),
+        })?;
+    if dst.len() < required_dst {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 脏区拷贝目标缓冲不足: {} < {required_dst}", dst.len()),
+        });
+    }
+
+    let max_w = src_w as usize;
+    let max_h = src_h as usize;
+    let mut copied_bytes = 0usize;
+    for rect in rects {
+        let (Ok(x0), Ok(y0), Ok(w), Ok(h)) = (
+            usize::try_from(rect.x),
+            usize::try_from(rect.y),
+            usize::try_from(rect.w),
+            usize::try_from(rect.h),
+        ) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS 脏区矩形含非法坐标或尺寸: {rect:?}"),
+            });
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let (Some(x1), Some(y1)) = (x0.checked_add(w), y0.checked_add(h)) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS 脏区矩形边界溢出: {rect:?}"),
+            });
+        };
+        if x1 > max_w || y1 > max_h {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS 脏区矩形越界: {rect:?} > ({src_w}x{src_h})"),
+            });
+        }
+        let (Some(x_off), Some(span_bytes)) = (x0.checked_mul(4), w.checked_mul(4)) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OHOS 脏区矩形字节偏移溢出: {rect:?}"),
+            });
+        };
+        for y in y0..y1 {
+            let (Some(src_row), Some(dst_row)) =
+                (y.checked_mul(row_bytes), y.checked_mul(dst_stride_bytes))
+            else {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OHOS 脏区拷贝行偏移溢出".to_owned(),
+                });
+            };
+            let (Some(src_start), Some(dst_start)) =
+                (src_row.checked_add(x_off), dst_row.checked_add(x_off))
+            else {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OHOS 脏区拷贝像素偏移溢出".to_owned(),
+                });
+            };
+            let (Some(src_end), Some(dst_end)) = (
+                src_start.checked_add(span_bytes),
+                dst_start.checked_add(span_bytes),
+            ) else {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OHOS 脏区拷贝结束偏移溢出".to_owned(),
+                });
+            };
+            dst[dst_start..dst_end].copy_from_slice(&src[src_start..src_end]);
+            copied_bytes = copied_bytes.checked_add(span_bytes).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: "OHOS 脏区拷贝累计字节数溢出".to_owned(),
+                }
+            })?;
+        }
+    }
+    Ok(copied_bytes)
+}
+
+/// Coordinates writing and flushing an `OH_NativeWindow` buffer with optional sanitized
+/// damage rectangles (`SPEC-V4-03-R3`).
+///
+/// Direct callers should pass output from [`sanitize_damage_region`] (all rects positive-area
+/// and in-bounds). Passing `Some([])` or only zero-area rects skips `write_bytes`, `flush`,
+/// and `abort`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn flush_with_damage_region(
+    window_addr: usize,
+    buffer_addr: usize,
+    damage: Option<&[NativeRegionRect]>,
+    write_bytes: impl FnOnce(Option<&[NativeRegionRect]>) -> Result<usize, FormaError>,
+    flush: impl FnOnce(usize, usize, &[NativeRegionRect]) -> i32,
+    abort: impl FnOnce(usize, usize) -> i32,
+) -> Result<OhosFlushStats, FormaError> {
+    if let Some(rects) = damage
+        && (rects.is_empty() || rects.iter().all(|r| r.w == 0 || r.h == 0))
+    {
+        return Ok(OhosFlushStats {
+            bytes_copied: 0,
+            rect_count: 0,
+            skipped: true,
+        });
+    }
+    if window_addr == 0 || buffer_addr == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "FlushBuffer 收到空 native_window 或 buffer 句柄".to_owned(),
+        });
+    }
+    if let Some(rects) = damage
+        && i32::try_from(rects.len()).is_err()
+    {
+        let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort);
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 脏区矩形数量超过 i32::MAX: {}", rects.len()),
+        });
+    }
+    let bytes_copied = match write_bytes(damage) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort);
+            return Err(err);
+        }
+    };
+    flush_or_abort_buffer(
+        window_addr,
+        buffer_addr,
+        |w, b| flush(w, b, damage.unwrap_or(&[])),
+        abort,
+    )?;
+    Ok(OhosFlushStats {
+        bytes_copied,
+        rect_count: damage.map_or(0, <[_]>::len),
+        skipped: false,
+    })
+}
+
 /// 当 `OH_NativeVSync` 回调带回 `timestamp <= 0` 时由 `take_frame_ns` 返回的完成哨兵，
 /// 以便清空一次性 `request_in_flight` 标志而不发出伪造节拍（`SPEC-V4-01-R4`）。
 /// 与 `0`（空）及 `1..=i64::MAX`（合法单调 ns）严格不相交。
@@ -693,5 +942,381 @@ mod tests {
         pacer.request_fallback_tick();
         assert_eq!(pacer.advance_fallback(4_000_000), None);
         assert_eq!(pacer.advance_fallback(8_333_333), Some(8_333_333));
+    }
+
+    #[test]
+    fn sanitize_damage_region_clamps_and_skips_empty() {
+        use forma_kernel::Rect;
+
+        assert!(sanitize_damage_region(&[], 100, 80).is_empty());
+        let sample = [Rect {
+            x: 1.0,
+            y: 1.0,
+            width: 5.0,
+            height: 5.0,
+        }];
+        assert!(sanitize_damage_region(&sample, 0, 80).is_empty());
+        assert!(sanitize_damage_region(&sample, 100, 0).is_empty());
+
+        let invalid = [
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            Rect {
+                x: f32::INFINITY,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            },
+            Rect {
+                x: 0.0,
+                y: f32::NEG_INFINITY,
+                width: 4.0,
+                height: 4.0,
+            },
+            Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 0.0,
+                height: 4.0,
+            },
+            Rect {
+                x: 2.0,
+                y: 2.0,
+                width: 4.0,
+                height: -4.0,
+            },
+            Rect {
+                x: 100.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: -20.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 80.0,
+                width: 10.0,
+                height: 10.0,
+            },
+        ];
+        assert!(sanitize_damage_region(&invalid, 100, 80).is_empty());
+
+        let clamped = sanitize_damage_region(
+            &[
+                Rect {
+                    x: -2.5,
+                    y: 1.2,
+                    width: 4.0,
+                    height: 2.3,
+                },
+                Rect {
+                    x: 8.0,
+                    y: 3.0,
+                    width: 50.0,
+                    height: 50.0,
+                },
+            ],
+            10,
+            5,
+        );
+        assert_eq!(
+            clamped,
+            vec![
+                NativeRegionRect {
+                    x: 0,
+                    y: 1,
+                    w: 2,
+                    h: 3,
+                },
+                NativeRegionRect {
+                    x: 8,
+                    y: 3,
+                    w: 2,
+                    h: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ohos_cpu_flush_copies_less_than_full_frame_on_partial_damage() {
+        use forma_kernel::{PixelBuffer, Rect};
+
+        const W: u32 = 64;
+        const H: u32 = 64;
+        const ROW_BYTES: usize = (W as usize) * 4;
+        const DST_STRIDE: usize = ROW_BYTES + 16;
+        const FULL_FRAME_BYTES: usize = ROW_BYTES * (H as usize);
+
+        let mut rgba = vec![0u8; FULL_FRAME_BYTES];
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let off = y * ROW_BYTES + x * 4;
+                rgba[off] = (x as u8).wrapping_mul(2).wrapping_add(1);
+                rgba[off + 1] = (y as u8).wrapping_mul(2).wrapping_add(3);
+                rgba[off + 2] = ((x ^ y) as u8) | 1;
+                rgba[off + 3] = 0xFF;
+            }
+        }
+        let frame = PixelBuffer {
+            width: W,
+            height: H,
+            rgba,
+        };
+
+        // 1. Partial damage copies strictly less than full frame and preserves outside + padding.
+        let mut dst = vec![0xAAu8; DST_STRIDE * (H as usize)];
+        let sanitized = sanitize_damage_region(
+            &[Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 16.0,
+                height: 12.0,
+            }],
+            W,
+            H,
+        );
+        let mut seen_rects = Vec::new();
+        let mut abort_calls = 0usize;
+        let stats = flush_with_damage_region(
+            0x1000,
+            0x2000,
+            Some(&sanitized),
+            |damage| match damage {
+                Some(rects) => copy_rgba_damage_regions_by_stride(
+                    &frame.rgba,
+                    W,
+                    H,
+                    rects,
+                    &mut dst,
+                    DST_STRIDE,
+                ),
+                None => {
+                    copy_rgba_rows_by_stride(&frame.rgba, W, H, &mut dst, DST_STRIDE)?;
+                    Ok(FULL_FRAME_BYTES)
+                }
+            },
+            |_w, _b, rects| {
+                seen_rects = rects.to_vec();
+                OH_NATIVE_WINDOW_SUCCESS
+            },
+            |_w, _b| {
+                abort_calls += 1;
+                0
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            stats,
+            OhosFlushStats {
+                bytes_copied: 768,
+                rect_count: 1,
+                skipped: false,
+            }
+        );
+        assert!(stats.bytes_copied < FULL_FRAME_BYTES);
+        assert_eq!(
+            seen_rects,
+            vec![NativeRegionRect {
+                x: 8,
+                y: 8,
+                w: 16,
+                h: 12,
+            }]
+        );
+        assert_eq!(abort_calls, 0);
+
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let dst_off = y * DST_STRIDE + x * 4;
+                let src_off = y * ROW_BYTES + x * 4;
+                if (8..24).contains(&x) && (8..20).contains(&y) {
+                    assert_eq!(
+                        &dst[dst_off..dst_off + 4],
+                        &frame.rgba[src_off..src_off + 4]
+                    );
+                } else {
+                    assert_eq!(&dst[dst_off..dst_off + 4], &[0xAA, 0xAA, 0xAA, 0xAA]);
+                }
+            }
+            let pad_start = y * DST_STRIDE + ROW_BYTES;
+            assert!(dst[pad_start..pad_start + 16].iter().all(|&b| b == 0xAA));
+        }
+
+        // 2. Empty or all-zero-area explicit damage skips write, flush, and abort.
+        let oob_sanitized = sanitize_damage_region(
+            &[Rect {
+                x: 200.0,
+                y: 200.0,
+                width: 10.0,
+                height: 10.0,
+            }],
+            W,
+            H,
+        );
+        assert!(oob_sanitized.is_empty());
+        let zero_area = [NativeRegionRect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 5,
+        }];
+        for explicit in [oob_sanitized.as_slice(), zero_area.as_slice()] {
+            let mut untouched = vec![0xAAu8; DST_STRIDE * (H as usize)];
+            let (mut writes, mut flushes, mut aborts) = (0usize, 0usize, 0usize);
+            let skipped = flush_with_damage_region(
+                0x1000,
+                0x2000,
+                Some(explicit),
+                |_d| {
+                    writes += 1;
+                    untouched[0] = 0;
+                    Ok(0)
+                },
+                |_w, _b, _r| {
+                    flushes += 1;
+                    0
+                },
+                |_w, _b| {
+                    aborts += 1;
+                    0
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                skipped,
+                OhosFlushStats {
+                    bytes_copied: 0,
+                    rect_count: 0,
+                    skipped: true,
+                }
+            );
+            assert_eq!((writes, flushes, aborts), (0, 0, 0));
+            assert!(untouched.iter().all(|&b| b == 0xAA));
+        }
+
+        // 3. Full-frame None passes empty slice to flush (maps to Region { null, 0 }).
+        let mut full_dst = vec![0xAAu8; DST_STRIDE * (H as usize)];
+        let mut full_rects = vec![NativeRegionRect {
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+        }];
+        let full_stats = flush_with_damage_region(
+            0x1000,
+            0x2000,
+            None,
+            |damage| {
+                assert!(damage.is_none());
+                copy_rgba_rows_by_stride(&frame.rgba, W, H, &mut full_dst, DST_STRIDE)?;
+                Ok(FULL_FRAME_BYTES)
+            },
+            |_w, _b, rects| {
+                full_rects = rects.to_vec();
+                OH_NATIVE_WINDOW_SUCCESS
+            },
+            |_w, _b| panic!("unexpected abort on full-frame success"),
+        )
+        .unwrap();
+        assert_eq!(
+            full_stats,
+            OhosFlushStats {
+                bytes_copied: FULL_FRAME_BYTES,
+                rect_count: 0,
+                skipped: false,
+            }
+        );
+        assert!(full_rects.is_empty());
+
+        // 4. Flush failure on partial damage aborts once and preserves original error.
+        let mut aborted_handles = None;
+        let mut aborts = 0usize;
+        let flush_err = flush_with_damage_region(
+            0x1000,
+            0x2000,
+            Some(&sanitized),
+            |_d| Ok(768),
+            |_w, _b, _r| -5,
+            |w, b| {
+                aborted_handles = Some((w, b));
+                aborts += 1;
+                0
+            },
+        )
+        .unwrap_err();
+        assert_eq!(aborted_handles, Some((0x1000, 0x2000)));
+        assert_eq!(aborts, 1);
+        assert!(matches!(
+            flush_err,
+            FormaError::InvalidOperation { ref reason } if reason == "FlushBuffer 失败(-5)"
+        ));
+
+        // 5. Invalid direct NativeRegionRect is rejected and triggers abort without flush.
+        for bad in [
+            NativeRegionRect {
+                x: -1,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+            NativeRegionRect {
+                x: 62,
+                y: 0,
+                w: 4,
+                h: 4,
+            },
+        ] {
+            let mut bad_dst = vec![0xAAu8; DST_STRIDE * (H as usize)];
+            let (mut flushes, mut aborts) = (0usize, 0usize);
+            let direct_err = copy_rgba_damage_regions_by_stride(
+                &frame.rgba,
+                W,
+                H,
+                &[bad],
+                &mut bad_dst,
+                DST_STRIDE,
+            )
+            .unwrap_err();
+            assert!(matches!(direct_err, FormaError::InvalidOperation { .. }));
+
+            let wrapped_err = flush_with_damage_region(
+                0x1000,
+                0x2000,
+                Some(&[bad]),
+                |damage| {
+                    copy_rgba_damage_regions_by_stride(
+                        &frame.rgba,
+                        W,
+                        H,
+                        damage.unwrap_or(&[]),
+                        &mut bad_dst,
+                        DST_STRIDE,
+                    )
+                },
+                |_w, _b, _r| {
+                    flushes += 1;
+                    0
+                },
+                |_w, _b| {
+                    aborts += 1;
+                    0
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(wrapped_err, FormaError::InvalidOperation { .. }));
+            assert_eq!(flushes, 0);
+            assert_eq!(aborts, 1);
+        }
     }
 }

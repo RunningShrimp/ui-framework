@@ -35,8 +35,9 @@ pub use desktop_2in1::{
     HarmonyDragDropEvent, ImmersiveTitlebarChain, TitlebarStep, UdmfDropPayload,
 };
 pub use framebuffer::{
-    HarmonyFormFactor, OhosVsyncDriver, OhosVsyncFfi, capabilities_for_form_factor,
-    classify_device_type, copy_rgba_rows_by_stride,
+    HarmonyFormFactor, NativeRegionRect, OhosFlushStats, OhosVsyncDriver, OhosVsyncFfi,
+    capabilities_for_form_factor, classify_device_type, copy_rgba_damage_regions_by_stride,
+    copy_rgba_rows_by_stride, sanitize_damage_region,
 };
 pub use ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,

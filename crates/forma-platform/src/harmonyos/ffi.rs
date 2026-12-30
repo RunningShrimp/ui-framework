@@ -18,8 +18,9 @@ use forma_kernel::{FormaError, PixelBuffer};
 use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::{
-    OHOS_INVALID_TICK_SENTINEL, OhosVsyncFfi, abort_buffer_if_non_null, copy_rgba_rows_by_stride,
-    flush_or_abort_buffer,
+    NativeRegionRect, OHOS_INVALID_TICK_SENTINEL, OhosFlushStats, OhosVsyncFfi,
+    abort_buffer_if_non_null, copy_rgba_damage_regions_by_stride, copy_rgba_rows_by_stride,
+    flush_with_damage_region,
 };
 use crate::harmonyos::ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
@@ -63,12 +64,29 @@ pub unsafe fn window_handle_from_raw(ptr: *mut OHNativeWindow) -> Option<OpaqueW
     OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
 
-/// 请求缓冲、等待 `fence_fd`、映射并写入 RGBA 像素后提交。
+/// 请求缓冲、等待 `fence_fd`、映射并写入 RGBA 像素(可选局部脏区)后提交。
+///
+/// `PENDING-HARDWARE-OHOS`: 在三缓冲 `BufferQueue` 上,出队缓冲通常持有第 `N-3` 帧内容;
+/// 若无 buffer-age 追踪或滚动脏区并集,局部 CPU 上传可能保留 `N-2`/`N-1` 帧残留像素,
+/// 须在真机上复核(首帧与 resize 仍经 `PresentPlanner` 走整帧提交)。
 pub(crate) fn flush_frame(
     window: OpaqueWindowHandle,
     frame: &PixelBuffer,
+    damage: Option<&[NativeRegionRect]>,
     fence_timeout_ms: i32,
-) -> Result<(), FormaError> {
+) -> Result<OhosFlushStats, FormaError> {
+    let rect_buf: Vec<NativeRegionRect> = damage
+        .map(|raw| raw.iter().copied().filter(|r| r.w > 0 && r.h > 0).collect())
+        .unwrap_or_default();
+    if damage.is_some() && rect_buf.is_empty() {
+        return Ok(OhosFlushStats {
+            bytes_copied: 0,
+            rect_count: 0,
+            skipped: true,
+        });
+    }
+    let active_damage: Option<&[NativeRegionRect]> = damage.map(|_| rect_buf.as_slice());
+
     let native_window = window.addr() as *mut OHNativeWindow;
     let mut buffer: *mut OHNativeWindowBuffer = ptr::null_mut();
     let mut fence_fd: i32 = -1;
@@ -108,25 +126,34 @@ pub(crate) fn flush_frame(
         return Err(err);
     }
 
-    if let Err(err) = write_buffer(buffer, frame) {
-        let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort_cb);
-        return Err(err);
-    }
-
     // fence_fd 已等待并关闭,必须向 FlushBuffer 传入 -1。
-    flush_or_abort_buffer(
+    flush_with_damage_region(
         window_addr,
         buffer_addr,
-        |win, buf| {
-            let region = Region {
-                rectangles: ptr::null_mut(),
-                rect_number: 0,
+        active_damage,
+        |rects| write_buffer(buffer, frame, rects),
+        |win, buf, rects| {
+            let mut local = rects.to_vec();
+            let region = if local.is_empty() {
+                Region {
+                    rectangles: ptr::null_mut(),
+                    rect_number: 0,
+                }
+            } else {
+                let Ok(rect_number) = i32::try_from(local.len()) else {
+                    return -1;
+                };
+                Region {
+                    rectangles: local.as_mut_ptr(),
+                    rect_number,
+                }
             };
             // SAFETY: `flush_or_abort_buffer` checked `win != 0 && buf != 0` and forwards the
             // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
             // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
-            // `native_window` (valid while open) and the checked-out `buffer`; `region`
-            // (`null`, `0`) requests a full-frame present.
+            // `native_window` (valid while open) and the checked-out `buffer`; `local` lives
+            // on the stack across the synchronous `OH_NativeWindow_NativeWindowFlushBuffer`
+            // call per `external_window.h`.
             unsafe {
                 OH_NativeWindow_NativeWindowFlushBuffer(
                     win as *mut OHNativeWindow,
@@ -140,7 +167,11 @@ pub(crate) fn flush_frame(
     )
 }
 
-fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Result<(), FormaError> {
+fn write_buffer(
+    buffer: *mut OHNativeWindowBuffer,
+    frame: &PixelBuffer,
+    damage: Option<&[NativeRegionRect]>,
+) -> Result<usize, FormaError> {
     // SAFETY: `buffer` 由 `RequestBuffer` 返回且未 Abort/Flush。
     let handle_ptr = unsafe { OH_NativeWindow_GetBufferHandleFromNative(buffer) };
     if handle_ptr.is_null() {
@@ -175,7 +206,25 @@ fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Resul
     }
     // SAFETY: `mmap` succeeded for `map_len` writable bytes and `dst` is dropped before `munmap`.
     let dst = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), map_len) };
-    let copy_res = copy_rgba_rows_by_stride(&frame.rgba, frame.width, frame.height, dst, stride);
+    let copy_res = match damage {
+        None => copy_rgba_rows_by_stride(&frame.rgba, frame.width, frame.height, dst, stride)
+            .and_then(|()| {
+                (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "OHOS 整帧字节数计算溢出".to_owned(),
+                    })
+            }),
+        Some(rects) => copy_rgba_damage_regions_by_stride(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            rects,
+            dst,
+            stride,
+        ),
+    };
     // SAFETY: `mapped` and `map_len` match the live `mmap` call above; `dst` is no longer used.
     unsafe { munmap(mapped, map_len) };
     copy_res
@@ -211,18 +260,8 @@ pub struct Region {
     pub rect_number: i32,
 }
 
-/// OHOS 原生矩形。
-#[repr(C)]
-pub struct Rect {
-    /// X 坐标。
-    pub x: i32,
-    /// Y 坐标。
-    pub y: i32,
-    /// 宽。
-    pub w: u32,
-    /// 高。
-    pub h: u32,
-}
+/// OHOS 原生矩形(与 [`NativeRegionRect`] 共享唯一 `#[repr(C)]` 定义)。
+pub use crate::harmonyos::framebuffer::NativeRegionRect as Rect;
 
 #[link(name = "native_window")]
 unsafe extern "C" {
@@ -290,21 +329,141 @@ unsafe extern "C" {
     ) -> *mut OHNativeWindow;
 }
 
-/// 探测给定 `OHNativeWindow` 是否满足 `VK_OHOS_SURFACE` 建面条件。
+const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
+const VK_SUCCESS: i32 = 0;
+const VK_INCOMPLETE: i32 = 5;
+const MAX_VULKAN_INSTANCE_EXTS: u32 = 4096;
+const VK_OHOS_SURFACE_EXT_NAME: &std::ffi::CStr = c"VK_OHOS_surface";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    // `u8` matches C `char` size/align (1/1) without platform signedness casts.
+    extension_name: [u8; VK_MAX_EXTENSION_NAME_SIZE],
+    #[allow(dead_code)]
+    spec_version: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VkExtensionProperties>() == 260);
+    assert!(std::mem::offset_of!(VkExtensionProperties, extension_name) == 0);
+    assert!(std::mem::offset_of!(VkExtensionProperties, spec_version) == 256);
+};
+
+type PfnVkCreateSurfaceOhos =
+    unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut u64) -> i32;
+type PfnVkEnumerateInstanceExtensionProperties =
+    unsafe extern "C" fn(*const c_char, *mut u32, *mut VkExtensionProperties) -> i32;
+
+struct DlHandleGuard(*mut c_void);
+
+impl Drop for DlHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `dlopen` and no loaded function pointer
+            // escapes `run_vulkan_ohos_probe`.
+            unsafe {
+                let _ = dlclose(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+static VULKAN_OHOS_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
+fn run_vulkan_ohos_probe() -> Result<(), String> {
+    // SAFETY: static NUL-terminated library name and verified `RTLD_LAZY` (1).
+    let raw = unsafe { dlopen(c"libvulkan.so".as_ptr(), RTLD_LAZY) };
+    if raw.is_null() {
+        return Err("libvulkan.so unavailable via dlopen".to_owned());
+    }
+    let guard = DlHandleGuard(raw);
+
+    // SAFETY: `guard.0` is non-null from `dlopen`; symbol names are static NUL-terminated C strings.
+    let create_surface: Option<PfnVkCreateSurfaceOhos> =
+        unsafe { load_sym(guard.0, c"vkCreateSurfaceOHOS") };
+    if create_surface.is_none() {
+        let reason = "libvulkan.so missing required surface creation symbol".to_owned();
+        return Err(reason);
+    }
+    // SAFETY: `guard.0` is non-null from `dlopen`; symbol name is a static NUL-terminated C string.
+    let enumerate: Option<PfnVkEnumerateInstanceExtensionProperties> =
+        unsafe { load_sym(guard.0, c"vkEnumerateInstanceExtensionProperties") };
+    let Some(enumerate) = enumerate else {
+        return Err("libvulkan.so missing vkEnumerateInstanceExtensionProperties".to_owned());
+    };
+
+    for _attempt in 0..2 {
+        let mut count: u32 = 0;
+        // SAFETY: `pLayerName` is NULL (allowed by Vulkan §4.2), `count` is a valid stack
+        // out-param, and `pProperties` is NULL to query extension count.
+        let count_rc = unsafe { enumerate(ptr::null(), &mut count, ptr::null_mut()) };
+        if count_rc != VK_SUCCESS {
+            return Err(format!(
+                "vkEnumerateInstanceExtensionProperties(count) failed rc={count_rc}"
+            ));
+        }
+        if count == 0 {
+            return Err(
+                "vkEnumerateInstanceExtensionProperties reported zero extensions".to_owned(),
+            );
+        }
+        if count > MAX_VULKAN_INSTANCE_EXTS {
+            return Err(format!(
+                "vkEnumerateInstanceExtensionProperties count {count} exceeds cap {MAX_VULKAN_INSTANCE_EXTS}"
+            ));
+        }
+        let mut props = vec![
+            VkExtensionProperties {
+                extension_name: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                spec_version: 0,
+            };
+            count as usize
+        ];
+        // SAFETY: `props` holds `count` (> 0) writable `VkExtensionProperties` matching the ABI
+        // statically asserted above.
+        let fill_rc = unsafe { enumerate(ptr::null(), &mut count, props.as_mut_ptr()) };
+        match fill_rc {
+            VK_SUCCESS => {
+                let written = props.len().min(count as usize);
+                let found = props[..written].iter().any(|p| {
+                    std::ffi::CStr::from_bytes_until_nul(&p.extension_name).ok()
+                        == Some(VK_OHOS_SURFACE_EXT_NAME)
+                });
+                return if found {
+                    Ok(())
+                } else {
+                    Err("VK_OHOS_surface instance extension not advertised".to_owned())
+                };
+            }
+            VK_INCOMPLETE => continue,
+            other => {
+                return Err(format!(
+                    "vkEnumerateInstanceExtensionProperties(list) failed rc={other}"
+                ));
+            }
+        }
+    }
+    Err("vkEnumerateInstanceExtensionProperties kept returning VK_INCOMPLETE".to_owned())
+}
+
+/// 经 `dlopen("libvulkan.so")` 与 `dlsym` 动态探测运行时是否具备 `VK_OHOS_surface` 能力。
 ///
-/// 当前未在 `forma-platform` 直接链接 Vulkan ICD;在真机管线接入前显式返回
-/// 错误以触发 [`crate::harmonyos::stage::HarmonySurfaceAdapter`] 自动回退
-/// `OH_NativeWindow` CPU 拷贝路径,严禁假成功黑屏。
+/// 严禁对 `libvulkan.so` 使用 `#[link]`,以免无 Vulkan 驱动的设备因 `DT_NEEDED` 加载失败。
+/// 探测结果通过进程级 [`OnceLock`] 缓存,并在返回前由 [`DlHandleGuard`] 释放句柄。
 pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), FormaError> {
     if native_window_ptr == 0 {
         return Err(FormaError::InvalidOperation {
-            reason: "VK_OHOS_SURFACE 探测收到空 native_window 句柄".to_owned(),
+            reason: "VK_OHOS_surface probe received null native_window handle".to_owned(),
         });
     }
-    Err(FormaError::InvalidOperation {
-        reason: "VK_OHOS_SURFACE 交换链尚待设备 Vulkan 驱动接线,自动回退 OH_NativeWindow CPU"
-            .to_owned(),
-    })
+    match VULKAN_OHOS_PROBE.get_or_init(run_vulkan_ohos_probe) {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(FormaError::InvalidOperation {
+            reason: msg.clone(),
+        }),
+    }
 }
 
 /// 从 `OH_ArkUI_SurfaceHolder` 查询底层 `OHNativeWindow` 并转为安全不透明句柄。
@@ -856,14 +1015,16 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
     {
         return Err("null IME/a11y guard did not return InvalidOperation");
     }
+    let null_probe = probe_vulkan_ohos_surface(0);
+    if !matches!(null_probe, Err(FormaError::InvalidOperation { .. })) {
+        return Err("null native_window probe did not return InvalidOperation");
+    }
+    let live_probe = probe_vulkan_ohos_surface(0x1000);
     if !matches!(
-        probe_vulkan_ohos_surface(0),
-        Err(FormaError::InvalidOperation { .. })
-    ) || !matches!(
-        probe_vulkan_ohos_surface(0x1000),
-        Err(FormaError::InvalidOperation { .. })
+        live_probe,
+        Ok(()) | Err(FormaError::InvalidOperation { .. })
     ) {
-        return Err("probe_vulkan_ohos_surface did not return InvalidOperation");
+        return Err("live native_window probe returned unexpected error kind");
     }
     Ok(())
 }
