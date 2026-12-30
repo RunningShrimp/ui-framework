@@ -13,9 +13,10 @@
 // 全模块仅 `create_surface_checked` 的 `create_surface_unsafe` 单点受控 unsafe。
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::cache::{ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES};
 
 use forma_kernel::FormaError;
 
@@ -405,7 +406,7 @@ pub struct GpuWindowBackend {
     recovery: DeviceRecoveryController,
     scene: vello::Scene,
     config: wgpu::SurfaceConfiguration,
-    fonts: HashMap<u64, crate::gpu::CachedFont>,
+    fonts: ByteBudgetLru<u64, crate::gpu::CachedFont>,
     image_cache: crate::gpu::ImageBlobCache,
     missing_font_count: u64,
     skipped_present_count: u64,
@@ -1081,7 +1082,7 @@ impl GpuWindowBackend {
             recovery: DeviceRecoveryController::new(stack.signals),
             scene: vello::Scene::new(),
             config: stack.config,
-            fonts: HashMap::new(),
+            fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: crate::gpu::ImageBlobCache::default(),
             missing_font_count: 0,
             skipped_present_count: 0,
@@ -1429,7 +1430,7 @@ impl GpuWindowBackend {
             &texture,
             w,
             h,
-            &self.fonts,
+            &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
@@ -1556,7 +1557,7 @@ impl GpuWindowBackend {
             &mut self.scene,
             &frame.items,
             (f64::from(bw), f64::from(bh)),
-            &self.fonts,
+            &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
         );
@@ -2152,7 +2153,6 @@ mod tests {
 
     #[test]
     fn gpu_window_cached_font_preserves_blob_id_across_reregistration() {
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let make_font = || -> Arc<[u8]> {
@@ -2167,7 +2167,8 @@ mod tests {
 
         let font_a = make_font();
         let font_b = make_font();
-        let mut fonts = HashMap::new();
+        let mut fonts =
+            crate::cache::ByteBudgetLru::new(crate::cache::DEFAULT_FONT_CACHE_BUDGET_BYTES);
         crate::gpu::insert_cached_font(&mut fonts, 11, Arc::clone(&font_a));
         let first_id = fonts.get(&11).unwrap().blob_id();
 
@@ -2184,7 +2185,7 @@ mod tests {
             &mut scene,
             &[],
             (64.0, 64.0),
-            &fonts,
+            &mut fonts,
             &mut image_cache,
             &mut missing,
         );

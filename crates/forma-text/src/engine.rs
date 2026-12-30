@@ -402,7 +402,7 @@ impl TextEngine {
         spec: &TextSpec,
         spans: &[TextSpanSpec],
         available_width: Option<f32>,
-    ) -> (TextMeasurement, Option<parley::Layout<[u8; 4]>>) {
+    ) -> (TextMeasurement, Option<Arc<parley::Layout<[u8; 4]>>>) {
         let out = self.layout_with_overflow_and_widths(text, spec, spans, available_width, true);
         let (nat_min, nat_max) = out.content_widths.unwrap_or((0.0, 0.0));
         let mono_adjusted = if spec.font_family == FontFamily::Monospace && !spec.embedded_noto {
@@ -431,7 +431,7 @@ impl TextEngine {
             max_content_width: max_w,
             first_baseline,
         };
-        let layout_to_cache = (!out.truncated).then_some(out.layout);
+        let layout_to_cache = (!out.truncated).then(|| Arc::new(out.layout));
         (m, layout_to_cache)
     }
 
@@ -508,15 +508,17 @@ impl TextEngine {
         spec: &TextSpec,
         spans: &[TextSpanSpec],
         available_width: Option<f32>,
-    ) -> (String, parley::Layout<[u8; 4]>) {
+    ) -> (String, Arc<parley::Layout<[u8; 4]>>) {
         let width_opt = sanitize_width(available_width.or(spec.available_width));
         let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
         if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
             (text.to_owned(), cached)
         } else {
             let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
+            let lay = Arc::new(lay);
             if !truncated {
-                self.cache.store_layout(cache_key, width_opt, lay.clone());
+                self.cache
+                    .store_layout(cache_key, width_opt, Arc::clone(&lay));
             }
             (eff, lay)
         }
@@ -1524,5 +1526,22 @@ mod tests {
             );
             assert!(idx <= utf8.len());
         }
+    }
+
+    #[test]
+    fn shape_cache_hit_shares_arc_without_clone() {
+        let mut e = engine();
+        let spec = TextSpec::body();
+        let key = TextCacheKey::from_spec_with_spans("Arc zero clone", &spec, &[]);
+
+        let (t1, l1) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
+        let (t2, l2) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
+        assert_eq!(t1, t2);
+        assert!(Arc::ptr_eq(&l1, &l2));
+        assert_eq!(Arc::strong_count(&l1), 3);
+
+        assert!(e.cache.layout(&key, Some(100.0)).is_none());
+        let hit = e.cache.layout(&key, Some(200.0)).expect("cached layout");
+        assert!(Arc::ptr_eq(&hit, &l1));
     }
 }

@@ -7,9 +7,11 @@
 //! 红线对齐:无 `unsafe`(wgpu 安全封装);错误统一 `FormaError`;依赖仅在
 //! `gpu` 特性下编译,默认特性零感知。
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::cache::{
+    ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES, DEFAULT_IMAGE_CACHE_BUDGET_BYTES, ImageCacheKey,
+};
 use crate::dual_kawase::DualKawasePipelines;
 use forma_kernel::FormaError;
 
@@ -64,7 +66,7 @@ impl CachedFont {
 }
 
 fn resolve_cached_font(
-    fonts: &HashMap<u64, CachedFont>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
     font_id: u64,
     font_index: u32,
 ) -> Option<vello::peniko::FontData> {
@@ -79,7 +81,7 @@ fn resolve_cached_font(
 }
 
 pub(crate) fn insert_cached_font(
-    fonts: &mut HashMap<u64, CachedFont>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
     font_id: u64,
     bytes: Arc<[u8]>,
 ) {
@@ -90,27 +92,30 @@ pub(crate) fn insert_cached_font(
         return;
     }
     let blob = crate::common::shared_blob(&bytes);
-    fonts.insert(font_id, CachedFont { bytes, blob });
+    let len = bytes.len();
+    let _ = fonts.insert_with_bytes(font_id, CachedFont { bytes, blob }, len);
 }
-
-/// Bounded LRU cache of `peniko::Blob<u8>` handles keyed by `ImageBuffer::content_id`
-/// (with full-byte hash fallback when `content_id == 0`) so GPU frames reuse stable `Blob::id()`.
-const GPU_IMAGE_CACHE_CAP: usize = 64;
 
 #[derive(Debug)]
 struct CachedImageBlob {
     width: u32,
     height: u32,
-    content_id: u64,
-    hash: u64,
     blob: vello::peniko::Blob<u8>,
-    last_used: u64,
 }
 
-#[derive(Debug, Default)]
+/// Byte-budgeted LRU cache of `peniko::Blob<u8>` handles keyed by `ImageBuffer::content_id`
+/// (with full-byte hash fallback when `content_id == 0`) so GPU frames reuse stable `Blob::id()`.
+#[derive(Debug)]
 pub(crate) struct ImageBlobCache {
-    entries: Vec<CachedImageBlob>,
-    tick: u64,
+    cache: ByteBudgetLru<ImageCacheKey, CachedImageBlob>,
+}
+
+impl Default for ImageBlobCache {
+    fn default() -> Self {
+        Self {
+            cache: ByteBudgetLru::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES),
+        }
+    }
 }
 
 impl ImageBlobCache {
@@ -118,52 +123,30 @@ impl ImageBlobCache {
         &mut self,
         image: &forma_kernel::ImageBuffer,
     ) -> vello::peniko::Blob<u8> {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if image.content_id != 0
-            && let Some(entry) = self.entries.iter_mut().find(|e| {
-                e.content_id == image.content_id
-                    && e.width == image.width
-                    && e.height == image.height
-            })
-        {
-            entry.last_used = now;
-            return entry.blob.clone();
-        }
         let hash = if image.content_id == 0 {
             crate::common::hash_rgba_bytes(image.width, image.height, &image.rgba)
         } else {
             0
         };
-        if image.content_id == 0
-            && let Some(entry) = self.entries.iter_mut().find(|e| {
-                e.content_id == 0
-                    && e.width == image.width
-                    && e.height == image.height
-                    && e.hash == hash
-            })
-        {
-            entry.last_used = now;
-            return entry.blob.clone();
-        }
-        let blob = crate::common::shared_blob(&image.rgba);
-        if self.entries.len() >= GPU_IMAGE_CACHE_CAP
-            && let Some((lru_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-        {
-            self.entries.swap_remove(lru_idx);
-        }
-        self.entries.push(CachedImageBlob {
+        let key = ImageCacheKey {
             width: image.width,
             height: image.height,
             content_id: image.content_id,
             hash,
-            blob: blob.clone(),
-            last_used: now,
-        });
+        };
+        if let Some(entry) = self.cache.get(&key) {
+            return entry.blob.clone();
+        }
+        let blob = crate::common::shared_blob(&image.rgba);
+        let _ = self.cache.insert_with_bytes(
+            key,
+            CachedImageBlob {
+                width: image.width,
+                height: image.height,
+                blob: blob.clone(),
+            },
+            image.rgba.len(),
+        );
         blob
     }
 
@@ -179,7 +162,7 @@ impl ImageBlobCache {
             return;
         }
         use vello::peniko::{ImageAlphaType, ImageData, ImageFormat};
-        for entry in &self.entries {
+        self.cache.for_each_value(|entry| {
             let img = ImageData {
                 data: entry.blob.clone(),
                 format: ImageFormat::Rgba8,
@@ -188,7 +171,7 @@ impl ImageBlobCache {
                 height: entry.height,
             };
             renderer.mark_override_image_dirty(&img);
-        }
+        });
     }
 }
 
@@ -206,7 +189,7 @@ pub struct GpuBackend {
     staging: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
-    fonts: HashMap<u64, CachedFont>,
+    fonts: ByteBudgetLru<u64, CachedFont>,
     image_cache: ImageBlobCache,
     missing_font_count: u64,
     blur: DualKawasePipelines,
@@ -215,14 +198,14 @@ pub struct GpuBackend {
 /// 场景项闭集 → vello 场景(§5.2 + SPEC-03-R1 / SPEC-V3-01-R2 Paint IR)。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
-    let empty = HashMap::new();
+    let mut empty = ByteBudgetLru::new(0);
     let mut image_cache = ImageBlobCache::default();
     let mut missing = 0u64;
     encode_items_with_bounds(
         scene,
         items,
         (16_384.0, 16_384.0),
-        &empty,
+        &mut empty,
         &mut image_cache,
         &mut missing,
     )
@@ -233,7 +216,7 @@ pub(crate) fn encode_items_with_fonts(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
-    fonts: &HashMap<u64, CachedFont>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
 ) -> u32 {
@@ -252,7 +235,7 @@ pub(crate) fn encode_items_with_bounds(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
-    fonts: &HashMap<u64, CachedFont>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
 ) -> u32 {
@@ -608,7 +591,7 @@ pub(crate) fn render_items_with_blur(
     target: &wgpu::Texture,
     width: u32,
     height: u32,
-    fonts: &HashMap<u64, CachedFont>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
     items: &[forma_kernel::SceneItem],
@@ -626,13 +609,13 @@ pub(crate) fn render_items_with_blur(
     let mut comp_slot = 0usize;
     let viewport = (f64::from(width), f64::from(height));
 
-    let flush_segment = |scene: &mut vello::Scene,
-                         blur: &mut DualKawasePipelines,
-                         image_cache: &mut ImageBlobCache,
-                         missing: &mut u64,
-                         seg_items: &[SceneItem],
-                         rendered_any: &mut bool,
-                         blur_slot: &mut usize|
+    let mut flush_segment = |scene: &mut vello::Scene,
+                             blur: &mut DualKawasePipelines,
+                             image_cache: &mut ImageBlobCache,
+                             missing: &mut u64,
+                             seg_items: &[SceneItem],
+                             rendered_any: &mut bool,
+                             blur_slot: &mut usize|
      -> Result<u32, FormaError> {
         scene.reset();
         let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, image_cache, missing);
@@ -687,7 +670,7 @@ pub(crate) fn render_items_with_blur(
         }
         if *rendered_any {
             blur.blit_over(device, queue, &dst_tex, target, *blur_slot);
-            *blur_slot += 1;
+            *blur_slot = blur_slot.wrapping_add(1);
         }
         *rendered_any = true;
         Ok(dc)
@@ -730,7 +713,7 @@ pub(crate) fn render_items_with_blur(
                     &mut blur_slot,
                     comp_slot,
                 );
-                comp_slot += 1;
+                comp_slot = comp_slot.wrapping_add(1);
                 seg_start = idx + 1;
                 draw_calls = draw_calls.saturating_add(1);
             }
@@ -799,7 +782,7 @@ impl GpuBackend {
                 latest: None,
             }),
             last_draw_calls: 0,
-            fonts: HashMap::new(),
+            fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: ImageBlobCache::default(),
             missing_font_count: 0,
             blur,
@@ -882,7 +865,7 @@ impl GpuBackend {
             &texture,
             width,
             height,
-            &self.fonts,
+            &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
@@ -1447,9 +1430,8 @@ mod tests {
     #[test]
     fn gpu_backend_tracks_missing_font_id() {
         use forma_kernel::{GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, SceneItem};
-        use std::collections::HashMap;
 
-        let fonts = HashMap::new();
+        let mut fonts = crate::cache::ByteBudgetLru::new(0);
         let mut image_cache = super::ImageBlobCache::default();
         let mut missing = 0u64;
         let mut scene = vello::Scene::new();
@@ -1479,7 +1461,7 @@ mod tests {
             &mut scene,
             std::slice::from_ref(&unknown),
             (64.0, 64.0),
-            &fonts,
+            &mut fonts,
             &mut image_cache,
             &mut missing,
         );
@@ -1502,11 +1484,11 @@ mod tests {
     #[test]
     fn gpu_backend_encodes_glyph_run_without_path_fallback() {
         use forma_kernel::{GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, SceneItem};
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let font_bytes: Arc<[u8]> = Arc::from(crate::cpu_backend::build_test_colr_font());
-        let mut fonts = HashMap::new();
+        let mut fonts =
+            crate::cache::ByteBudgetLru::new(crate::cache::DEFAULT_FONT_CACHE_BUDGET_BYTES);
         super::insert_cached_font(&mut fonts, 11u64, Arc::clone(&font_bytes));
         let mut image_cache = super::ImageBlobCache::default();
         let mut missing = 0u64;
@@ -1537,7 +1519,7 @@ mod tests {
             &mut scene,
             std::slice::from_ref(&valid),
             (64.0, 64.0),
-            &fonts,
+            &mut fonts,
             &mut image_cache,
             &mut missing,
         );
@@ -1692,7 +1674,6 @@ mod tests {
 
     #[test]
     fn gpu_cached_font_preserves_stable_blob_id_for_atlas_cache() {
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let make_font = || -> Arc<[u8]> {
@@ -1707,7 +1688,8 @@ mod tests {
 
         let font_a = make_font();
         let font_b = make_font();
-        let mut cache = HashMap::new();
+        let mut cache =
+            crate::cache::ByteBudgetLru::new(crate::cache::DEFAULT_FONT_CACHE_BUDGET_BYTES);
         super::insert_cached_font(&mut cache, 7, Arc::clone(&font_a));
         let first_id = cache.get(&7).unwrap().blob.id();
 

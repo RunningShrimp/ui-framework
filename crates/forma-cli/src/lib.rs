@@ -209,6 +209,10 @@ struct BenchArgs {
     gpu: bool,
     #[arg(long = "json")]
     json: bool,
+    #[arg(long = "check")]
+    check: bool,
+    #[arg(long = "max-p95-ms")]
+    max_p95_ms: Option<f64>,
 }
 
 #[derive(Args, Debug)]
@@ -364,6 +368,8 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                 frames: args.frames,
                 gpu: args.gpu,
                 json: args.json,
+                check: args.check,
+                max_p95_ms: args.max_p95_ms,
             };
             bench::validate(&cfg).map_err(CliError::usage)?;
             let report =
@@ -377,6 +383,10 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             } else {
                 bench::render_text(&report)
             };
+            if let Err(msg) = bench::check_thresholds(&cfg, &report) {
+                eprintln!("forma: {msg}");
+                return Ok((text, EXIT_GATE));
+            }
             Ok((text, EXIT_OK))
         }
         Commands::ArchLint(args) => {

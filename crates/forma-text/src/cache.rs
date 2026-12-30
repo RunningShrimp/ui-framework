@@ -24,6 +24,9 @@ pub struct TextMeasurement {
     pub first_baseline: Option<f32>,
 }
 
+/// 共享的 Parley 布局句柄(避免 `ShapeCache` 命中深克隆,消除复杂嵌套类型)。
+type SharedLayout = Arc<parley::Layout<[u8; 4]>>;
+
 /// 单键缓存槽:L1 摘要 + L2 最近 2 组定宽折行。
 #[derive(Clone, Debug)]
 struct CacheEntry {
@@ -35,8 +38,8 @@ struct CacheEntry {
     filled: u8,
     /// L2 环形下一写入位。
     cursor: usize,
-    /// 缓存的 Parley 布局及其对应宽度位模式(`None` = 不限宽)。
-    layout: Option<(Option<u32>, parley::Layout<[u8; 4]>)>,
+    /// 缓存的 Parley 布局及其对应宽度位模式(`None` = 不限宽),以 `Arc` 共享实现命中零克隆。
+    layout: Option<(Option<u32>, SharedLayout)>,
 }
 
 /// 双向链表槽位节点(索引链表,零 `unsafe`)。
@@ -149,18 +152,18 @@ impl ShapeCache {
         }
     }
 
-    /// 查询缓存的 Parley 布局(命中则 O(1) 提位并返回克隆)。
+    /// 查询缓存的 Parley 布局(命中则 O(1) 提位并返回 `Arc` 共享句柄,零深克隆)。
     pub(crate) fn layout(
         &mut self,
         key: &TextCacheKey,
         width: Option<f32>,
-    ) -> Option<parley::Layout<[u8; 4]>> {
+    ) -> Option<Arc<parley::Layout<[u8; 4]>>> {
         let width_bits = width.map(f32::to_bits);
         let idx = self.map.get(key).copied()?;
         self.move_to_tail(idx);
         let node = self.nodes.get(idx)?.as_ref()?;
         let (cached_width, layout) = node.entry.layout.as_ref()?;
-        (*cached_width == width_bits).then(|| layout.clone())
+        (*cached_width == width_bits).then(|| Arc::clone(layout))
     }
 
     /// 缓存未截断的 Parley 布局(供测量/轮廓跨阶段复用,不扰动度量统计)。
@@ -168,7 +171,7 @@ impl ShapeCache {
         &mut self,
         key: TextCacheKey,
         width: Option<f32>,
-        layout: parley::Layout<[u8; 4]>,
+        layout: Arc<parley::Layout<[u8; 4]>>,
     ) {
         let idx = self.slot_for(key);
         if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
@@ -181,7 +184,7 @@ impl ShapeCache {
         &mut self,
         key: TextCacheKey,
         m: TextMeasurement,
-        layout: Option<parley::Layout<[u8; 4]>>,
+        layout: Option<Arc<parley::Layout<[u8; 4]>>>,
     ) {
         let idx = self.slot_for(key);
         if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
@@ -198,7 +201,7 @@ impl ShapeCache {
         key: TextCacheKey,
         width: f32,
         m: TextMeasurement,
-        layout: Option<parley::Layout<[u8; 4]>>,
+        layout: Option<Arc<parley::Layout<[u8; 4]>>>,
     ) {
         let idx = self.slot_for(key);
         let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {

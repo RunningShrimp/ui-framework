@@ -4,10 +4,13 @@
 //! 复用同一套 WGSL 着色器、管线与有界 `(width, height, level)` 中间纹理池，
 //! 避免每帧重建 `wgpu::Texture` 并消除 `BackdropBlur` 纯色占位。
 
-use std::collections::HashMap;
+use crate::cache::{ByteBudgetLru, DEFAULT_BLUR_POOL_BUDGET_BYTES, rgba8_texture_bytes};
 
-/// 中间 mip 纹理池上限（防止动态窗口缩放抖动造成显存无限增长）。
-const MAX_BLUR_POOL_TEXTURES: usize = 32;
+/// Ring cap for blur uniform buffers (`>= 2 * MAX_ITERATIONS (5)` passes per encoder).
+const MAX_BLUR_UNIFORM_BUFFERS: usize = 16;
+
+/// Ring cap for composite uniform buffers (`>= 1` pass per encoder).
+const MAX_COMP_UNIFORM_BUFFERS: usize = 8;
 
 /// 将 `blur_sigma` 映射为 Dual-Kawase 降/升采样迭代级数（夹取 `1..=5`；SPEC-V3-01-R4）。
 #[must_use]
@@ -137,8 +140,8 @@ pub(crate) struct DualKawasePipelines {
     upsample: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
-    /// 按 `(width, height, level)` 复用的有界中间降/升采样纹理池。
-    pool: HashMap<(u32, u32, u32), wgpu::Texture>,
+    /// 按 `(width, height, level)` 复用的字节预算 LRU 中间降/升采样纹理池。
+    pool: ByteBudgetLru<(u32, u32, u32), wgpu::Texture>,
     /// 叠加分段用透明临时纹理。
     pub(crate) overlay_tex: Option<wgpu::Texture>,
     /// 模糊前目标快照纹理（用于按圆角覆盖率精确 lerp，避免半透明玻璃二次混合锐利背景）。
@@ -289,7 +292,7 @@ impl DualKawasePipelines {
             upsample,
             blit,
             composite,
-            pool: HashMap::new(),
+            pool: ByteBudgetLru::new(DEFAULT_BLUR_POOL_BUDGET_BYTES),
             overlay_tex: None,
             orig_tex: None,
             blur_uniforms: Vec::new(),
@@ -306,31 +309,30 @@ impl DualKawasePipelines {
 
     fn pool_texture(&mut self, device: &wgpu::Device, w: u32, h: u32, level: u32) -> wgpu::Texture {
         let key = (w.max(1), h.max(1), level);
-        if !self.pool.contains_key(&key) && self.pool.len() >= MAX_BLUR_POOL_TEXTURES {
-            self.pool.clear();
+        if let Some(tex) = self.pool.get(&key) {
+            return tex.clone();
         }
-        self.pool
-            .entry(key)
-            .or_insert_with(|| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("forma-dk-mip"),
-                    size: wgpu::Extent3d {
-                        width: key.0,
-                        height: key.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                })
-            })
-            .clone()
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-dk-mip"),
+            size: wgpu::Extent3d {
+                width: key.0,
+                height: key.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let _ = self
+            .pool
+            .insert_with_bytes(key, tex.clone(), rgba8_texture_bytes(key.0, key.1));
+        tex
     }
 
     fn ensure_blur_uniform(
@@ -340,7 +342,8 @@ impl DualKawasePipelines {
         slot: usize,
         vals: [f32; 4],
     ) -> wgpu::Buffer {
-        while self.blur_uniforms.len() <= slot {
+        let idx = slot % MAX_BLUR_UNIFORM_BUFFERS;
+        while self.blur_uniforms.len() <= idx {
             self.blur_uniforms
                 .push(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("forma-dk-blur-ubo"),
@@ -353,8 +356,8 @@ impl DualKawasePipelines {
         for (i, v) in vals.iter().enumerate() {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
-        queue.write_buffer(&self.blur_uniforms[slot], 0, &bytes);
-        self.blur_uniforms[slot].clone()
+        queue.write_buffer(&self.blur_uniforms[idx], 0, &bytes);
+        self.blur_uniforms[idx].clone()
     }
 
     fn ensure_comp_uniform(
@@ -364,7 +367,8 @@ impl DualKawasePipelines {
         slot: usize,
         vals: [f32; 16],
     ) -> wgpu::Buffer {
-        while self.comp_uniforms.len() <= slot {
+        let idx = slot % MAX_COMP_UNIFORM_BUFFERS;
+        while self.comp_uniforms.len() <= idx {
             self.comp_uniforms
                 .push(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("forma-dk-comp-ubo"),
@@ -377,8 +381,8 @@ impl DualKawasePipelines {
         for (i, v) in vals.iter().enumerate() {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
-        queue.write_buffer(&self.comp_uniforms[slot], 0, &bytes);
-        self.comp_uniforms[slot].clone()
+        queue.write_buffer(&self.comp_uniforms[idx], 0, &bytes);
+        self.comp_uniforms[idx].clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -521,7 +525,7 @@ impl DualKawasePipelines {
                 *blur_slot_cursor,
                 [0.5 / sw as f32, 0.5 / sh as f32, offset, 0.0],
             );
-            *blur_slot_cursor += 1;
+            *blur_slot_cursor = blur_slot_cursor.wrapping_add(1);
             run_blur_pass(
                 &self.blur_bgl,
                 &self.sampler,
@@ -542,7 +546,7 @@ impl DualKawasePipelines {
                 *blur_slot_cursor,
                 [0.5 / sw as f32, 0.5 / sh as f32, offset, 0.0],
             );
-            *blur_slot_cursor += 1;
+            *blur_slot_cursor = blur_slot_cursor.wrapping_add(1);
             run_blur_pass(
                 &self.blur_bgl,
                 &self.sampler,

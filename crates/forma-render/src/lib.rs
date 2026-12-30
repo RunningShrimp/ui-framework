@@ -8,6 +8,11 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod cache;
+#[cfg(feature = "std")]
+pub use cache::ByteBudgetLru;
+
 #[cfg(feature = "vello-cpu")]
 pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
@@ -31,9 +36,12 @@ pub use gpu_window::{
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    use crate::cache::{
+        ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES, DEFAULT_IMAGE_CACHE_BUDGET_BYTES,
+        ImageCacheKey,
+    };
     use crate::common;
     use forma_kernel::{
         BackendKind, FormaError, FrameStats, ImageFit, LuminanceStats, Paint, PixelBuffer,
@@ -49,53 +57,49 @@ mod cpu_backend {
         },
     };
 
-    /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
-    const IMAGE_CACHE_CAP: usize = 16;
-
     #[derive(Debug)]
     struct CachedImage {
-        width: u32,
-        height: u32,
+        #[cfg(test)]
         content_id: u64,
+        #[cfg(test)]
         hash: u64,
         source: ImageSource,
-        last_used: u64,
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct ImageSourceCache {
-        entries: Vec<CachedImage>,
-        tick: u64,
+        cache: ByteBudgetLru<ImageCacheKey, CachedImage>,
+    }
+
+    impl Default for ImageSourceCache {
+        fn default() -> Self {
+            Self {
+                cache: ByteBudgetLru::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES),
+            }
+        }
     }
 
     impl ImageSourceCache {
-        fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
-            self.tick = self.tick.wrapping_add(1);
-            let now = self.tick;
-            if image.content_id != 0
-                && let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.content_id == image.content_id
-                        && e.width == image.width
-                        && e.height == image.height
-                })
-            {
-                entry.last_used = now;
-                return entry.source.clone();
+        #[cfg(test)]
+        fn with_budget(budget_bytes: usize) -> Self {
+            Self {
+                cache: ByteBudgetLru::new(budget_bytes),
             }
+        }
+
+        fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
             let hash = if image.content_id == 0 {
                 common::hash_rgba_bytes(image.width, image.height, &image.rgba)
             } else {
                 0
             };
-            if image.content_id == 0
-                && let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.content_id == 0
-                        && e.width == image.width
-                        && e.height == image.height
-                        && e.hash == hash
-                })
-            {
-                entry.last_used = now;
+            let key = ImageCacheKey {
+                width: image.width,
+                height: image.height,
+                content_id: image.content_id,
+                hash,
+            };
+            if let Some(entry) = self.cache.get(&key) {
                 return entry.source.clone();
             }
             let img_data = ImageData {
@@ -106,23 +110,17 @@ mod cpu_backend {
                 height: image.height,
             };
             let source = ImageSource::from_peniko_image_data(&img_data);
-            if self.entries.len() >= IMAGE_CACHE_CAP
-                && let Some((lru_idx, _)) = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-            {
-                self.entries.swap_remove(lru_idx);
-            }
-            self.entries.push(CachedImage {
-                width: image.width,
-                height: image.height,
-                content_id: image.content_id,
-                hash,
-                source: source.clone(),
-                last_used: now,
-            });
+            let _ = self.cache.insert_with_bytes(
+                key,
+                CachedImage {
+                    #[cfg(test)]
+                    content_id: image.content_id,
+                    #[cfg(test)]
+                    hash,
+                    source: source.clone(),
+                },
+                image.rgba.len(),
+            );
             source
         }
     }
@@ -151,7 +149,7 @@ mod cpu_backend {
         damage_ctx: Option<RenderContext>,
         damage_pixmap: Option<Pixmap>,
         image_cache: ImageSourceCache,
-        fonts: HashMap<u64, CachedFont>,
+        fonts: ByteBudgetLru<u64, CachedFont>,
         missing_font_count: u64,
     }
 
@@ -168,6 +166,15 @@ mod cpu_backend {
     impl CpuBackend {
         /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
         pub fn new(width: u16, height: u16) -> Self {
+            Self::with_font_budget_inner(width, height, DEFAULT_FONT_CACHE_BUDGET_BYTES)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_font_budget(width: u16, height: u16, font_budget_bytes: usize) -> Self {
+            Self::with_font_budget_inner(width, height, font_budget_bytes)
+        }
+
+        fn with_font_budget_inner(width: u16, height: u16, font_budget_bytes: usize) -> Self {
             Self {
                 width,
                 height,
@@ -178,7 +185,7 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
-                    fonts: HashMap::new(),
+                    fonts: ByteBudgetLru::new(font_budget_bytes),
                     missing_font_count: 0,
                 }),
                 frames: 0,
@@ -211,7 +218,10 @@ mod cpu_backend {
                 return Ok(());
             }
             let blob = common::shared_blob(&bytes);
-            scratch.fonts.insert(font_id, CachedFont { bytes, blob });
+            let len = bytes.len();
+            let _ = scratch
+                .fonts
+                .insert_with_bytes(font_id, CachedFont { bytes, blob }, len);
             Ok(())
         }
 
@@ -278,7 +288,7 @@ mod cpu_backend {
             ctx: &mut RenderContext,
             resources: &mut Resources,
             image_cache: &mut ImageSourceCache,
-            fonts: &HashMap<u64, CachedFont>,
+            fonts: &mut ByteBudgetLru<u64, CachedFont>,
             missing_font_count: &mut u64,
             item: &SceneItem,
         ) -> bool {
@@ -596,7 +606,7 @@ mod cpu_backend {
                             &mut scratch.ctx,
                             &mut scratch.resources,
                             &mut scratch.image_cache,
-                            &scratch.fonts,
+                            &mut scratch.fonts,
                             &mut scratch.missing_font_count,
                             other,
                         ) {
@@ -704,7 +714,7 @@ mod cpu_backend {
                         ctx,
                         &mut scratch.resources,
                         &mut scratch.image_cache,
-                        &scratch.fonts,
+                        &mut scratch.fonts,
                         &mut scratch.missing_font_count,
                         item,
                     ) {
@@ -1847,7 +1857,7 @@ mod cpu_backend {
             let first = backend.readback_rgba(None).unwrap();
             assert_eq!(pixel_at(&first, 7, 7), [20, 40, 200, 255]);
             assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                backend.scratch.get_mut().unwrap().image_cache.cache.len(),
                 1
             );
 
@@ -1863,36 +1873,22 @@ mod cpu_backend {
                 "单像素变更必须使图片缓存失效"
             );
             assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                backend.scratch.get_mut().unwrap().image_cache.cache.len(),
                 2
             );
 
-            // 验证 LRU 容量有界(<= IMAGE_CACHE_CAP)。
-            for i in 0..(IMAGE_CACHE_CAP + 8) {
-                let mut img = vec![0u8; 4 * 4 * 4];
+            // 验证字节预算 LRU 容量有界。
+            let image_bytes = 4 * 4 * 4;
+            let cap_images = 16usize;
+            let mut bounded = ImageSourceCache::with_budget(cap_images * image_bytes);
+            for i in 0..(cap_images + 8) {
+                let mut img = vec![0u8; image_bytes];
                 img[0] = (i & 0xFF) as u8;
                 img[3] = 255;
-                let frame = RecordedSceneFrame {
-                    frame_index: i as u64,
-                    items: vec![SceneItem::Image {
-                        rect: Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 4.0,
-                            height: 4.0,
-                        },
-                        image: ImageBuffer::with_id(4, 4, img, 0),
-                        fit: ImageFit::Fill,
-                        radii: [0.0; 4],
-                        clip: None,
-                    }],
-                };
-                backend.submit_frame(&frame).unwrap();
+                let _ = bounded.get_or_insert(&ImageBuffer::with_id(4, 4, img, 0));
             }
-            assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
-                IMAGE_CACHE_CAP
-            );
+            assert_eq!(bounded.cache.len(), cap_images);
+            assert_eq!(bounded.cache.bytes_used(), cap_images * image_bytes);
         }
 
         #[test]
@@ -1903,23 +1899,33 @@ mod cpu_backend {
             let clone = buf.clone();
             let mut cache = ImageSourceCache::default();
             let _first = cache.get_or_insert(&buf);
-            assert_eq!(cache.entries.len(), 1);
-            assert_eq!(cache.entries[0].content_id, buf.content_id);
-            assert_eq!(
-                cache.entries[0].hash, 0,
-                "content_id path skips byte hashing"
-            );
+            assert_eq!(cache.cache.len(), 1);
+            let id_key = ImageCacheKey {
+                width: 2,
+                height: 2,
+                content_id: buf.content_id,
+                hash: 0,
+            };
+            let id_entry = cache.cache.peek(&id_key).expect("content_id entry cached");
+            assert_eq!(id_entry.content_id, buf.content_id);
+            assert_eq!(id_entry.hash, 0, "content_id path skips byte hashing");
             let _second = cache.get_or_insert(&clone);
-            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.cache.len(), 1);
 
-            let zero_id = ImageBuffer::with_id(2, 2, [10u8, 20, 30, 255].repeat(4), 0);
+            let zero_pixels = [10u8, 20, 30, 255].repeat(4);
+            let zero_hash = common::hash_rgba_bytes(2, 2, &zero_pixels);
+            let zero_id = ImageBuffer::with_id(2, 2, zero_pixels, 0);
             let _third = cache.get_or_insert(&zero_id);
-            assert_eq!(cache.entries.len(), 2);
-            assert_eq!(cache.entries[1].content_id, 0);
-            assert_ne!(
-                cache.entries[1].hash, 0,
-                "content_id==0 falls back to byte hash"
-            );
+            assert_eq!(cache.cache.len(), 2);
+            let zero_key = ImageCacheKey {
+                width: 2,
+                height: 2,
+                content_id: 0,
+                hash: zero_hash,
+            };
+            let zero_entry = cache.cache.peek(&zero_key).expect("hash fallback cached");
+            assert_eq!(zero_entry.content_id, 0);
+            assert_ne!(zero_entry.hash, 0, "content_id==0 falls back to byte hash");
         }
 
         #[test]
@@ -2133,7 +2139,7 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
-                    fonts: HashMap::new(),
+                    fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
                     missing_font_count: 0,
                 }),
                 frames: 0,
@@ -2635,6 +2641,98 @@ mod cpu_backend {
                 .blob
                 .id();
             assert_ne!(first_id, replaced_id);
+        }
+
+        #[test]
+        fn blur_and_font_caches_stay_bounded_over_1000_frames() {
+            use crate::cache::{
+                ByteBudgetLru, DEFAULT_BLUR_POOL_BUDGET_BYTES, rgba8_texture_bytes,
+            };
+
+            let mut blur_pool: ByteBudgetLru<(u32, u32, u32), ()> =
+                ByteBudgetLru::new(DEFAULT_BLUR_POOL_BUDGET_BYTES);
+            let font_budget = 128 * 1024;
+            let mut backend = CpuBackend::with_font_budget(64, 64, font_budget);
+
+            let base_font = build_test_colr_font();
+            let mut padded_16k = base_font.clone();
+            padded_16k.resize(16 * 1024, 0);
+            let font_16k: Arc<[u8]> = Arc::from(padded_16k);
+            let mut padded_160k = base_font;
+            padded_160k.resize(160 * 1024, 0);
+            let font_160k: Arc<[u8]> = Arc::from(padded_160k);
+
+            let mip_sizes = [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)];
+            let mut blur_samples = Vec::with_capacity(1000);
+            let mut font_samples = Vec::with_capacity(1000);
+
+            for frame in 0u32..1000 {
+                // Keep one hot mip key touched every frame to verify LRU retention (no full-pool wipe).
+                let hot_key = (640u32, 360u32, 0u32);
+                if blur_pool.get(&hot_key).is_none() {
+                    let _ = blur_pool.insert_with_bytes(
+                        hot_key,
+                        (),
+                        rgba8_texture_bytes(hot_key.0, hot_key.1),
+                    );
+                }
+
+                let (w, h) = mip_sizes[(frame as usize) % mip_sizes.len()];
+                let level = frame % 3;
+                let key = (w + (frame / 3) % 64, h, level);
+                assert!(blur_pool.insert_with_bytes(key, (), rgba8_texture_bytes(key.0, key.1)));
+
+                if frame % 125 == 0 {
+                    // Oversized 8K texture (> 64 MiB) must be rejected cleanly without clearing pool.
+                    assert!(!blur_pool.insert_with_bytes(
+                        (7680, 4320, 0),
+                        (),
+                        rgba8_texture_bytes(7680, 4320),
+                    ));
+                }
+
+                let font_id = u64::from(frame) + 1;
+                backend
+                    .register_font_bytes(font_id, Arc::clone(&font_16k))
+                    .unwrap();
+                if frame % 100 == 0 {
+                    // Oversized 160 KiB font (> 128 KiB) must skip caching cleanly.
+                    backend
+                        .register_font_bytes(10_000 + u64::from(frame), Arc::clone(&font_160k))
+                        .unwrap();
+                }
+
+                let blur_used = blur_pool.bytes_used();
+                let font_used = backend.scratch.get_mut().unwrap().fonts.bytes_used();
+                assert!(blur_used <= DEFAULT_BLUR_POOL_BUDGET_BYTES);
+                assert!(font_used <= font_budget);
+                blur_samples.push(blur_used);
+                font_samples.push(font_used);
+            }
+
+            let blur_mid_peak = blur_samples[250..500].iter().copied().max().unwrap_or(0);
+            let blur_tail_peak = blur_samples[500..1000].iter().copied().max().unwrap_or(0);
+            assert!(blur_mid_peak >= DEFAULT_BLUR_POOL_BUDGET_BYTES / 2);
+            assert!(
+                (blur_tail_peak as u64) * 100 <= (blur_mid_peak as u64) * 101,
+                "blur tail growth > 1%: mid_peak={blur_mid_peak} tail_peak={blur_tail_peak}"
+            );
+            assert!(
+                blur_pool.peek(&(640, 360, 0)).is_some(),
+                "hot mip must remain cached across LRU evictions (no full-pool wipe)"
+            );
+
+            let font_mid_peak = font_samples[250..500].iter().copied().max().unwrap_or(0);
+            let font_tail_peak = font_samples[500..1000].iter().copied().max().unwrap_or(0);
+            assert!(font_mid_peak >= font_budget / 2);
+            assert!(
+                (font_tail_peak as u64) * 100 <= (font_mid_peak as u64) * 101,
+                "font tail growth > 1%: mid_peak={font_mid_peak} tail_peak={font_tail_peak}"
+            );
+            assert!(
+                backend.scratch.get_mut().unwrap().fonts.len() > 1,
+                "font cache must retain active entries instead of wiping pool"
+            );
         }
     }
 }

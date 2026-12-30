@@ -449,3 +449,51 @@ jobs:
           fi
           wasm-opt --version | grep -q '134'
           bash scripts/check-web-e2e.sh
+
+  miri:
+    name: miri (forma-kernel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: miri (forma-kernel)
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo miri test -p forma-kernel
+
+  asan-lsan:
+    name: asan/lsan (forma-render & forma-platform CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      # Intentionally omits `--features gpu` to avoid false-positive LSan reports inside Mesa/Lavapipe C drivers.
+      - name: asan/lsan (forma-render & forma-platform CPU)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          LSAN_OPTIONS: "print_suppressions=0"
+        run: |
+          set -euo pipefail
+          TARGET=$(rustc -vV | awk '/^host:/ {print $2}')
+          cargo test --target "$TARGET" -p forma-render --lib
+          cargo test --target "$TARGET" -p forma-platform --lib
+
+  bench-gate:
+    name: forma bench --check (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - name: forma bench --check (release)
+        run: cargo run --release -p forma-cli -- bench --runs 3 --items 1000 --frames 24 --check --max-p95-ms 50.0 --json

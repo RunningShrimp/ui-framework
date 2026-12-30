@@ -18,8 +18,11 @@ const SCROLL_STEP_PX: f32 = 40.0;
 /// Minimum full iterations enforced by `SPEC-01-AC8`.
 pub const MIN_RUNS: usize = 3;
 
+/// Conservative default p95 regression ceiling for `forma bench --check` (ms).
+pub const DEFAULT_MAX_P95_MS: f64 = 250.0;
+
 /// `forma bench` configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BenchConfig {
     /// Number of full iterations (`>= 3`).
     pub runs: usize,
@@ -31,6 +34,10 @@ pub struct BenchConfig {
     pub gpu: bool,
     /// Emit structured JSON output.
     pub json: bool,
+    /// Fail with `EXIT_GATE` if latency or virtualization window regresses.
+    pub check: bool,
+    /// Optional p95 latency ceiling in ms used when `check` is enabled.
+    pub max_p95_ms: Option<f64>,
 }
 
 impl Default for BenchConfig {
@@ -41,6 +48,8 @@ impl Default for BenchConfig {
             frames: 24,
             gpu: false,
             json: false,
+            check: false,
+            max_p95_ms: None,
         }
     }
 }
@@ -99,6 +108,36 @@ pub fn validate(config: &BenchConfig) -> Result<(), String> {
     }
     if config.frames == 0 {
         return Err("--frames must be >= 1".into());
+    }
+    if let Some(ms) = config.max_p95_ms
+        && !(ms.is_finite() && ms > 0.0)
+    {
+        return Err("--max-p95-ms must be finite and > 0".into());
+    }
+    Ok(())
+}
+
+/// Enforce regression ceilings when `config.check` is enabled (`SPEC-V4-03-R5`).
+pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<(), String> {
+    if !config.check {
+        return Ok(());
+    }
+    let ceiling = config.max_p95_ms.unwrap_or(DEFAULT_MAX_P95_MS);
+    if !report.p95_ms.is_finite() || report.p95_ms > ceiling {
+        return Err(format!(
+            "bench gate failed: p95_ms={:.3} exceeds max_p95_ms={ceiling:.3}",
+            report.p95_ms
+        ));
+    }
+    if report
+        .runs
+        .iter()
+        .any(|run| run.window_rows == 0 || run.window_rows > report.items)
+    {
+        return Err(format!(
+            "bench gate failed: virtualization window_rows out of range (items={})",
+            report.items
+        ));
     }
     Ok(())
 }
@@ -275,6 +314,8 @@ mod tests {
             frames: 4,
             gpu: false,
             json: true,
+            check: false,
+            max_p95_ms: None,
         };
         let report = run_bench(&config).unwrap();
         assert_eq!(report.runs.len(), 3);
@@ -301,6 +342,58 @@ mod tests {
         assert!(
             validate(&BenchConfig {
                 runs: 2,
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bench_check_enforces_p95_threshold() {
+        let report = BenchReport {
+            workload: "collection-view",
+            backend: "cpu",
+            items: 100,
+            frames_per_run: 4,
+            runs: vec![BenchRun {
+                run_index: 0,
+                ttff_ms: 1.0,
+                p50_ms: 2.0,
+                p95_ms: 5.0,
+                p99_ms: 6.0,
+                duration_ms: 10.0,
+                window_rows: 16,
+            }],
+            p50_ms: 2.0,
+            p95_ms: 5.0,
+            p99_ms: 6.0,
+            rss_bytes: None,
+            artifact_bytes: Some(1),
+        };
+        let ok_cfg = BenchConfig {
+            check: true,
+            max_p95_ms: Some(10.0),
+            ..BenchConfig::default()
+        };
+        assert!(check_thresholds(&ok_cfg, &report).is_ok());
+
+        let fail_cfg = BenchConfig {
+            check: true,
+            max_p95_ms: Some(1.0),
+            ..BenchConfig::default()
+        };
+        assert!(check_thresholds(&fail_cfg, &report).is_err());
+
+        assert!(
+            validate(&BenchConfig {
+                max_p95_ms: Some(f64::NAN),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_p95_ms: Some(0.0),
                 ..BenchConfig::default()
             })
             .is_err()
