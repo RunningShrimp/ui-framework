@@ -30,6 +30,9 @@ constexpr size_t kMaxAvoidAreaJsonLen = 4096;
 constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
 constexpr int kFenceTimeoutMs = 1000;
+// Disjoint from Rust C-ABI error codes (-1..-7) so callers can distinguish JS glue failures.
+constexpr int32_t kErrJsInvalidArg = -101;
+constexpr int32_t kErrJsUnavailable = -102;
 
 #define FORMA_LOGW(...) ((void)OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, __VA_ARGS__))
 #define FORMA_LOGE(...) ((void)OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, __VA_ARGS__))
@@ -42,6 +45,8 @@ struct RustOhosApi {
     int64_t (*tick)(uint32_t session_id) = nullptr;
     int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
     int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
+    int32_t (*on_key)(uint32_t session_id, int32_t keycode, uint32_t modifiers, uint8_t pressed) = nullptr;
+    int32_t (*on_composition)(uint32_t session_id, uint8_t phase, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*mount_demo)(uint32_t session_id, uint8_t dark) = nullptr;
     int64_t (*render_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
@@ -169,6 +174,8 @@ static void InitRustApiOnce() {
         LoadSym(handle, "forma_ohos_session_tick", &api.tick) &&
         LoadSym(handle, "forma_ohos_session_set_dark_mode", &api.set_dark_mode) &&
         LoadSym(handle, "forma_ohos_session_on_avoid_area", &api.on_avoid_area) &&
+        LoadSym(handle, "forma_ohos_session_on_key", &api.on_key) &&
+        LoadSym(handle, "forma_ohos_session_on_composition", &api.on_composition) &&
         LoadSym(handle, "forma_ohos_session_on_text_input", &api.on_text_input) &&
         LoadSym(handle, "forma_ohos_session_mount_demo", &api.mount_demo) &&
         LoadSym(handle, "forma_ohos_session_render_rgba", &api.render_rgba) &&
@@ -797,29 +804,151 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsOnKey(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 3) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    napi_valuetype t0 = napi_undefined;
+    napi_valuetype t1 = napi_undefined;
+    napi_valuetype t2 = napi_undefined;
+    if (napi_typeof(env, args[0], &t0) != napi_ok || t0 != napi_number ||
+        napi_typeof(env, args[1], &t1) != napi_ok || t1 != napi_number ||
+        napi_typeof(env, args[2], &t2) != napi_ok || t2 != napi_boolean) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    double key_raw = 0.0;
+    double mod_raw = 0.0;
+    bool pressed = false;
+    if (napi_get_value_double(env, args[0], &key_raw) != napi_ok ||
+        napi_get_value_double(env, args[1], &mod_raw) != napi_ok ||
+        napi_get_value_bool(env, args[2], &pressed) != napi_ok) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    if (!isfinite(key_raw) || key_raw < static_cast<double>(INT32_MIN) ||
+        key_raw > static_cast<double>(INT32_MAX) ||
+        static_cast<double>(static_cast<int32_t>(key_raw)) != key_raw ||
+        !isfinite(mod_raw) || mod_raw < 0.0 ||
+        mod_raw > static_cast<double>(UINT32_MAX) ||
+        static_cast<double>(static_cast<uint32_t>(mod_raw)) != mod_raw) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    const int32_t keycode = static_cast<int32_t>(key_raw);
+    const uint32_t modifiers = static_cast<uint32_t>(mod_raw);
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || sid == 0) {
+        return MakeInt32(env, kErrJsUnavailable);
+    }
+    const int32_t rc = api->on_key(sid, keycode, modifiers, pressed ? 1 : 0);
+    if (rc == 0) {
+        // Settle focus transitions immediately so subsequent IME/text calls target the new focus.
+        const int64_t tick_rc = api->tick(sid);
+        if (tick_rc < 0) {
+            return MakeInt32(
+                env, tick_rc < INT32_MIN ? kErrJsUnavailable : static_cast<int32_t>(tick_rc));
+        }
+    }
+    return MakeInt32(env, rc);
+}
+
+napi_value JsOnComposition(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    napi_valuetype phase_type = napi_undefined;
+    if (napi_typeof(env, args[0], &phase_type) != napi_ok || phase_type != napi_number) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    double phase_raw = -1.0;
+    if (napi_get_value_double(env, args[0], &phase_raw) != napi_ok ||
+        !isfinite(phase_raw) || phase_raw < 0.0 || phase_raw > 3.0 ||
+        static_cast<double>(static_cast<uint8_t>(phase_raw)) != phase_raw) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    const uint8_t phase = static_cast<uint8_t>(phase_raw);
+
+    OwnedArray<char> buf;
+    const uint8_t* text_ptr = nullptr;
+    size_t text_len = 0;
+    if (argc >= 2) {
+        napi_valuetype text_type = napi_undefined;
+        if (napi_typeof(env, args[1], &text_type) != napi_ok) {
+            return MakeInt32(env, kErrJsInvalidArg);
+        }
+        if (text_type == napi_string) {
+            size_t len = 0;
+            if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &len) != napi_ok ||
+                len > kMaxTextInputLen) {
+                return MakeInt32(env, kErrJsInvalidArg);
+            }
+            if (len > 0) {
+                if (!buf.alloc(len + 1)) {
+                    return MakeInt32(env, kErrJsUnavailable);
+                }
+                size_t written = 0;
+                if (napi_get_value_string_utf8(env, args[1], buf.data(), buf.size(), &written) != napi_ok ||
+                    written == 0 || written > kMaxTextInputLen) {
+                    return MakeInt32(env, kErrJsInvalidArg);
+                }
+                buf.data()[written] = '\0';
+                text_ptr = reinterpret_cast<const uint8_t*>(buf.data());
+                text_len = written;
+            }
+        } else if (text_type != napi_undefined && text_type != napi_null) {
+            return MakeInt32(env, kErrJsInvalidArg);
+        }
+    }
+    if (phase == 2 && text_len == 0) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || sid == 0) {
+        return MakeInt32(env, kErrJsUnavailable);
+    }
+    const int32_t rc = api->on_composition(sid, phase, text_ptr, text_len);
+    return MakeInt32(env, rc);
+}
+
 napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
-        return MakeInt32(env, -2);
+        return MakeInt32(env, kErrJsInvalidArg);
     }
     napi_valuetype value_type = napi_undefined;
     if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_string) {
-        return MakeInt32(env, -2);
+        return MakeInt32(env, kErrJsInvalidArg);
     }
     size_t len = 0;
     if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
         len == 0 || len > kMaxTextInputLen) {
-        return MakeInt32(env, -2);
+        return MakeInt32(env, kErrJsInvalidArg);
     }
     OwnedArray<char> buf;
     if (!buf.alloc(len + 1)) {
-        return MakeInt32(env, -3);
+        return MakeInt32(env, kErrJsUnavailable);
     }
     size_t written = 0;
     if (napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &written) != napi_ok ||
         written == 0 || written > kMaxTextInputLen) {
-        return MakeInt32(env, -2);
+        return MakeInt32(env, kErrJsInvalidArg);
     }
     buf.data()[written] = '\0';
 
@@ -831,7 +960,7 @@ napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
         sid = g_state.session_id;
     }
     if (api == nullptr || sid == 0) {
-        return MakeInt32(env, -3);
+        return MakeInt32(env, kErrJsUnavailable);
     }
     // Preserve the exact C-ABI contract: 1 = handled, 0 = ignored, < 0 = error.
     const int32_t rc =
@@ -1041,6 +1170,8 @@ napi_value JsGetStatus(napi_env env, napi_callback_info info) {
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"onAvoidArea", nullptr, JsOnAvoidArea, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onKey", nullptr, JsOnKey, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onComposition", nullptr, JsOnComposition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onWindowResize", nullptr, JsOnWindowResize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDarkMode", nullptr, JsSetDarkMode, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -195,6 +195,89 @@ pub unsafe extern "C" fn forma_ohos_session_on_avoid_area(
     })
 }
 
+/// Forward an OHOS key event to a live session (`0` on success, `< 0` on error).
+///
+/// `pressed`: `0` = release, `1` = press.
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_key(
+    session_id: u32,
+    keycode: i32,
+    modifiers: u32,
+    pressed: u8,
+) -> i32 {
+    catch_i32(|| {
+        let Some(is_pressed) = decode_bool_flag(pressed) else {
+            return ERR_INVALID_ARG;
+        };
+        let Ok(mods) = u8::try_from(modifiers) else {
+            return ERR_INVALID_ARG;
+        };
+        match crate::dispatch_key(session_id, keycode, mods, is_pressed) {
+            Ok(()) => 0,
+            Err(_) => ERR_RUNTIME,
+        }
+    })
+}
+
+/// Forward a 4-phase IME composition event to the focused node in a live session.
+///
+/// `phase`: `0` = began, `1` = updated (empty allowed), `2` = ended (non-empty UTF-8 required),
+/// `3` = cancelled. Returns `1` when handled, `0` when ignored (no focused text target), or
+/// `< 0` on error.
+///
+/// # Safety
+/// When `phase` is `1` (with `text_len > 0`) or `2`, `text_ptr` must point to at least
+/// `text_len` readable bytes for the duration of this call.
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_composition(
+    session_id: u32,
+    phase: u8,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> i32 {
+    catch_i32(|| {
+        let result = match phase {
+            0 => crate::dispatch_composition_began(session_id),
+            1 => {
+                let preedit = if text_len == 0 {
+                    ""
+                } else {
+                    let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+                        Ok(slice) => slice,
+                        Err(code) => return code,
+                    };
+                    match std::str::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(_) => return ERR_INVALID_UTF8,
+                    }
+                };
+                crate::dispatch_composition_updated(session_id, preedit)
+            }
+            2 => {
+                let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+                    Ok(slice) => slice,
+                    Err(code) => return code,
+                };
+                let Ok(committed) = std::str::from_utf8(bytes) else {
+                    return ERR_INVALID_UTF8;
+                };
+                crate::dispatch_composition_ended(session_id, committed)
+            }
+            3 => crate::dispatch_composition_cancelled(session_id),
+            _ => return ERR_INVALID_ARG,
+        };
+        match result {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(_) => ERR_RUNTIME,
+        }
+    })
+}
+
 /// Forward committed UTF-8 text input to the focused node in a live session.
 /// Returns `1` when handled, `0` when ignored (no focused text target), or `< 0` on error.
 ///
@@ -532,9 +615,9 @@ mod tests {
                 ERR_INVALID_ARG
             );
 
-            // Accessibility nodes must be populated (Heading, Text, Button).
+            // Accessibility nodes must be populated (Heading, Text, TextInput, Button).
             let ax_count = forma_ohos_session_ax_count(sid);
-            assert!(ax_count > 0, "expected ax_count > 0, got {ax_count}");
+            assert_eq!(ax_count, 4, "expected ax_count == 4, got {ax_count}");
 
             // Close and verify subsequent calls return negative error codes.
             assert_eq!(forma_ohos_session_close(sid), 0);
@@ -572,7 +655,10 @@ mod tests {
 
     #[test]
     fn capi_on_text_input_validates_inputs_and_dispatches_utf8_cjk() {
+        const KEYCODE_TAB: i32 = 2049;
         let cjk = "Forma鸿蒙";
+        let preedit = "ni";
+        let committed = "你";
         let oversized = vec![b'a'; MAX_TEXT_INPUT_LEN + 1];
         let bad_utf8 = [0xFFu8, 0xFEu8];
 
@@ -580,6 +666,14 @@ mod tests {
         unsafe {
             assert_eq!(
                 forma_ohos_session_on_text_input(u32::MAX, cjk.as_ptr(), cjk.len()),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_on_key(u32::MAX, KEYCODE_TAB, 0, 1),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(u32::MAX, 0, ptr::null(), 0),
                 ERR_RUNTIME
             );
 
@@ -608,16 +702,89 @@ mod tests {
                 forma_ohos_session_on_text_input(sid, oversized.as_ptr(), oversized.len()),
                 ERR_INVALID_ARG
             );
-            // The demo scene has no editable text node, so `0` proves error-free dispatch
-            // without falsely claiming a text mutation occurred.
+            // Before Tab focuses Quick Note, text input returns `0` (no focused text target).
             assert_eq!(
                 forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()),
                 0
             );
 
+            // Key / composition argument validation.
+            assert_eq!(
+                forma_ohos_session_on_key(sid, KEYCODE_TAB, 0, 2),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_key(sid, KEYCODE_TAB, 256, 1),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 9, ptr::null(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 1, ptr::null(), 4),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 1, bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 1, oversized.as_ptr(), oversized.len()),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 2, ptr::null(), 4),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 2, committed.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 2, bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 2, oversized.as_ptr(), oversized.len()),
+                ERR_INVALID_ARG
+            );
+
+            // First Tab press focuses Quick Note before cta_btn.
+            assert_eq!(forma_ohos_session_on_key(sid, KEYCODE_TAB, 0, 1), 0);
+            assert!(forma_ohos_session_tick(sid) >= 0);
+
+            // 4-phase IME composition lifecycle succeeds once Quick Note holds focus.
+            assert_eq!(forma_ohos_session_on_composition(sid, 0, ptr::null(), 0), 1);
+            assert_eq!(forma_ohos_session_on_composition(sid, 1, ptr::null(), 0), 1);
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 1, preedit.as_ptr(), preedit.len()),
+                1
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 2, committed.as_ptr(), committed.len()),
+                1
+            );
+            assert_eq!(forma_ohos_session_on_composition(sid, 0, ptr::null(), 0), 1);
+            assert_eq!(forma_ohos_session_on_composition(sid, 3, ptr::null(), 0), 1);
+
+            // Direct UTF-8 CJK text input mutates the focused Quick Note node.
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()),
+                1
+            );
+
             assert_eq!(forma_ohos_session_close(sid), 0);
             assert_eq!(
                 forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_on_key(sid, KEYCODE_TAB, 0, 1),
+                ERR_RUNTIME
+            );
+            assert_eq!(
+                forma_ohos_session_on_composition(sid, 0, ptr::null(), 0),
                 ERR_RUNTIME
             );
         }

@@ -1246,3 +1246,206 @@ fn wayland_clipboard_state_enforces_bounds_and_tracks_serial() {
     surface.set_clipboard_authorized(true);
     assert_eq!(surface.sync_clipboard().as_deref(), Some("cached"));
 }
+
+#[test]
+fn key_repeat_disabled_when_rate_is_zero_and_disarms_active_key() {
+    let win = WindowId(1);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+
+    // Rate 0 never arms repeat.
+    seat.on_keyboard_repeat_info(0, 400);
+    let _ = seat.on_keyboard_key_at(30, true, 100);
+    assert_eq!(seat.tick_key_repeat(5_000), (Vec::new(), Vec::new()));
+
+    // Switching rate to 0 disarms an already armed key immediately.
+    seat.on_keyboard_repeat_info(20, 400);
+    let _ = seat.on_keyboard_key_at(30, true, 100);
+    seat.on_keyboard_repeat_info(0, 400);
+    assert_eq!(seat.tick_key_repeat(600), (Vec::new(), Vec::new()));
+    // Re-enabling rate does not resurrect the previously disarmed key.
+    seat.on_keyboard_repeat_info(20, 400);
+    assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_respects_initial_delay_boundary() {
+    let win = WindowId(2);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let _ = seat.on_keyboard_key_at(30, true, 1_000);
+    assert_eq!(seat.tick_key_repeat(1_000), (Vec::new(), Vec::new()));
+    assert_eq!(seat.tick_key_repeat(1_399), (Vec::new(), Vec::new()));
+    assert_eq!(
+        seat.tick_key_repeat(1_400),
+        (
+            Vec::new(),
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "a".to_owned(),
+            }],
+        )
+    );
+    assert_eq!(seat.tick_key_repeat(1_499), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_steady_interval_and_ctrl_shortcut_suppresses_text_input() {
+    let win = WindowId(3);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    // Steady interval emits 3 repeats across 3 intervals (400, 500, 600 ms).
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    assert_eq!(seat.tick_key_repeat(399), (Vec::new(), Vec::new()));
+    let (native, shell) = seat.tick_key_repeat(600);
+    assert!(native.is_empty());
+    assert_eq!(shell.len(), 3);
+    assert!(shell.iter().all(|ev| {
+        ev == &ShellEvent::TextInput {
+            id: win,
+            text: "a".to_owned(),
+        }
+    }));
+
+    // Ctrl + Backspace repeats NativeEvent::KeyPressed while suppressing TextInput.
+    seat.on_keyboard_modifiers(XKB_MOD_CTRL, 0, 0);
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_BACKSPACE, true, 1_000);
+    assert_eq!(
+        seat.tick_key_repeat(1_500),
+        (
+            vec![
+                NativeEvent::KeyPressed {
+                    id: win,
+                    key: NativeKey::Backspace,
+                    shift: false,
+                },
+                NativeEvent::KeyPressed {
+                    id: win,
+                    key: NativeKey::Backspace,
+                    shift: false,
+                },
+            ],
+            Vec::new(),
+        )
+    );
+
+    // Ctrl + 'a' suppresses TextInput on repeat as well.
+    let _ = seat.on_keyboard_key_at(30, true, 2_000);
+    assert_eq!(seat.tick_key_repeat(2_600), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_caps_stall_burst_and_fast_forwards_without_backlog() {
+    let win = WindowId(4);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    // Long stall: 20+ intervals elapsed, must cap at MAX_KEY_REPEATS_PER_TICK (8).
+    let (native, shell) = seat.tick_key_repeat(5_000);
+    assert!(native.is_empty());
+    assert_eq!(MAX_KEY_REPEATS_PER_TICK, 8);
+    assert_eq!(shell.len(), MAX_KEY_REPEATS_PER_TICK);
+
+    // Fast-forward means no backlog fires before now_ms + interval_ms (5_100).
+    assert_eq!(seat.tick_key_repeat(5_001), (Vec::new(), Vec::new()));
+    assert_eq!(seat.tick_key_repeat(5_099), (Vec::new(), Vec::new()));
+    let (_, next_shell) = seat.tick_key_repeat(5_100);
+    assert_eq!(next_shell.len(), 1);
+}
+
+#[test]
+fn key_repeat_modifier_keys_never_arm_or_disturb_active_repeat() {
+    let win = WindowId(5);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let all_modifiers = [
+        EVDEV_KEY_LEFTSHIFT,
+        EVDEV_KEY_RIGHTSHIFT,
+        EVDEV_KEY_LEFTCTRL,
+        EVDEV_KEY_RIGHTCTRL,
+        EVDEV_KEY_LEFTALT,
+        EVDEV_KEY_RIGHTALT,
+        EVDEV_KEY_LEFTMETA,
+        EVDEV_KEY_RIGHTMETA,
+    ];
+    for modifier in all_modifiers {
+        let _ = seat.on_keyboard_key_at(modifier, true, 0);
+        assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+        let _ = seat.on_keyboard_key_at(modifier, false, 2_001);
+    }
+
+    // Holding Shift while 'a' is armed keeps 'a' repeating (with Shift applied).
+    let _ = seat.on_keyboard_key_at(30, true, 3_000);
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_LEFTSHIFT, true, 3_100);
+    let (native, shell) = seat.tick_key_repeat(3_400);
+    assert!(native.is_empty());
+    assert_eq!(
+        shell,
+        vec![ShellEvent::TextInput {
+            id: win,
+            text: "A".to_owned(),
+        }]
+    );
+    // Releasing Shift does not stop 'a'.
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_LEFTSHIFT, false, 3_450);
+    let (_, next_shell) = seat.tick_key_repeat(3_500);
+    assert_eq!(
+        next_shell,
+        vec![ShellEvent::TextInput {
+            id: win,
+            text: "a".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn key_repeat_release_leave_and_replacement_key_update_accurately() {
+    let win = WindowId(6);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    // Pressing 'b' (48) replaces armed 'a' (30); releasing 'a' must not stop 'b'.
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    let _ = seat.on_keyboard_key_at(48, true, 100);
+    let _ = seat.on_keyboard_key_at(30, false, 150);
+    assert_eq!(seat.tick_key_repeat(499), (Vec::new(), Vec::new()));
+    assert_eq!(
+        seat.tick_key_repeat(500),
+        (
+            Vec::new(),
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "b".to_owned(),
+            }],
+        )
+    );
+
+    // Releasing active key 'b' stops repeats.
+    let _ = seat.on_keyboard_key_at(48, false, 520);
+    assert_eq!(seat.tick_key_repeat(1_000), (Vec::new(), Vec::new()));
+
+    // Leaving a different window keeps repeat armed; leaving focused window stops it.
+    let _ = seat.on_keyboard_key_at(30, true, 1_000);
+    assert_eq!(seat.on_keyboard_leave(WindowId(999)), None);
+    assert_eq!(
+        seat.on_keyboard_leave(win),
+        Some(ShellEvent::FocusChanged {
+            id: win,
+            focused: false,
+        })
+    );
+    assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+
+    // Re-entering focus does not resume the cleared repeat.
+    let _ = seat.on_keyboard_enter(win);
+    assert_eq!(seat.tick_key_repeat(3_000), (Vec::new(), Vec::new()));
+}

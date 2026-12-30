@@ -26,16 +26,16 @@ mod seat_consts {
     pub(super) const BTN_EXTRA: u32 = 0x114;
 
     pub(super) const EVDEV_KEY_ESC: u32 = 1;
-    pub(super) const EVDEV_KEY_BACKSPACE: u32 = 14;
+    pub(in crate::linux::wayland) const EVDEV_KEY_BACKSPACE: u32 = 14;
     pub(in crate::linux::wayland) const EVDEV_KEY_TAB: u32 = 15;
     pub(super) const EVDEV_KEY_ENTER: u32 = 28;
-    pub(super) const EVDEV_KEY_LEFTCTRL: u32 = 29;
-    pub(super) const EVDEV_KEY_LEFTSHIFT: u32 = 42;
-    pub(super) const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
-    pub(super) const EVDEV_KEY_LEFTALT: u32 = 56;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTCTRL: u32 = 29;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTALT: u32 = 56;
     pub(super) const EVDEV_KEY_SPACE: u32 = 57;
-    pub(super) const EVDEV_KEY_RIGHTCTRL: u32 = 97;
-    pub(super) const EVDEV_KEY_RIGHTALT: u32 = 100;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTALT: u32 = 100;
     pub(super) const EVDEV_KEY_HOME: u32 = 102;
     pub(super) const EVDEV_KEY_UP: u32 = 103;
     pub(super) const EVDEV_KEY_LEFT: u32 = 105;
@@ -44,7 +44,7 @@ mod seat_consts {
     pub(super) const EVDEV_KEY_DOWN: u32 = 108;
     pub(super) const EVDEV_KEY_DELETE: u32 = 111;
     pub(in crate::linux::wayland) const EVDEV_KEY_LEFTMETA: u32 = 125;
-    pub(super) const EVDEV_KEY_RIGHTMETA: u32 = 126;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTMETA: u32 = 126;
 
     // Standard XKB modifier indices emitted in wl_keyboard.modifiers on desktop layouts.
     pub(in crate::linux::wayland) const XKB_MOD_SHIFT: u32 = 1 << 0;
@@ -59,11 +59,47 @@ mod seat_consts {
 use seat_consts::*;
 #[cfg(test)]
 pub(super) use seat_consts::{
-    BTN_RIGHT, EVDEV_KEY_LEFTMETA, EVDEV_KEY_TAB, XKB_MOD_CTRL, XKB_MOD_SHIFT,
+    BTN_RIGHT, EVDEV_KEY_BACKSPACE, EVDEV_KEY_LEFTALT, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTMETA,
+    EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_RIGHTALT, EVDEV_KEY_RIGHTCTRL, EVDEV_KEY_RIGHTMETA,
+    EVDEV_KEY_RIGHTSHIFT, EVDEV_KEY_TAB, XKB_MOD_CTRL, XKB_MOD_SHIFT,
 };
 
 const DEFAULT_REPEAT_RATE: i32 = 25;
 const DEFAULT_REPEAT_DELAY_MS: i32 = 600;
+/// Single-tick cap on synthesized Wayland key-repeat events to bound stall bursts.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+pub(super) const MAX_KEY_REPEATS_PER_TICK: usize = 8;
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveKeyRepeat {
+    keycode: u32,
+    next_repeat_ms: u64,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+const fn is_modifier_evdev_key(keycode: u32) -> bool {
+    matches!(
+        keycode,
+        EVDEV_KEY_LEFTSHIFT
+            | EVDEV_KEY_RIGHTSHIFT
+            | EVDEV_KEY_LEFTCTRL
+            | EVDEV_KEY_RIGHTCTRL
+            | EVDEV_KEY_LEFTALT
+            | EVDEV_KEY_RIGHTALT
+            | EVDEV_KEY_LEFTMETA
+            | EVDEV_KEY_RIGHTMETA
+    )
+}
 
 /// 校验并返回可用的 `XDG_RUNTIME_DIR` 绝对路径（拒绝空串、相对路径与 `..` 遍历）。
 ///
@@ -566,6 +602,7 @@ pub(super) struct WaylandSeatState {
     repeat_rate: i32,
     repeat_delay_ms: i32,
     pressed_keys: Vec<u32>,
+    active_repeat: Option<ActiveKeyRepeat>,
 }
 
 impl Default for WaylandSeatState {
@@ -590,6 +627,7 @@ impl WaylandSeatState {
             repeat_rate: DEFAULT_REPEAT_RATE,
             repeat_delay_ms: DEFAULT_REPEAT_DELAY_MS,
             pressed_keys: Vec::new(),
+            active_repeat: None,
         }
     }
 
@@ -659,6 +697,7 @@ impl WaylandSeatState {
         if self.keyboard_focus == Some(window) {
             self.keyboard_focus = None;
             self.pressed_keys.clear();
+            self.active_repeat = None;
             Some(ShellEvent::FocusChanged {
                 id: window,
                 focused: false,
@@ -689,6 +728,48 @@ impl WaylandSeatState {
     pub(super) fn on_keyboard_repeat_info(&mut self, rate: i32, delay_ms: i32) {
         self.repeat_rate = rate.max(0);
         self.repeat_delay_ms = delay_ms.max(0);
+        if self.repeat_rate == 0 {
+            self.active_repeat = None;
+        }
+    }
+
+    /// 处理带单调毫秒时间戳的 `wl_keyboard.key`，并按需布防/取消客户端按键重复状态机。
+    pub(super) fn on_keyboard_key_at(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+        now_ms: u64,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        self.update_modifier_from_key(keycode, pressed);
+        if pressed {
+            if !self.pressed_keys.contains(&keycode) {
+                self.pressed_keys.push(keycode);
+            }
+            if !is_modifier_evdev_key(keycode) {
+                if self.keyboard_focus.is_some() && self.repeat_rate > 0 {
+                    let delay_ms = u64::try_from(self.repeat_delay_ms.max(0)).unwrap_or(0);
+                    self.active_repeat = Some(ActiveKeyRepeat {
+                        keycode,
+                        next_repeat_ms: now_ms.saturating_add(delay_ms),
+                    });
+                } else {
+                    self.active_repeat = None;
+                }
+            }
+        } else {
+            self.pressed_keys.retain(|&k| k != keycode);
+            if self
+                .active_repeat
+                .as_ref()
+                .is_some_and(|r| r.keycode == keycode)
+            {
+                self.active_repeat = None;
+            }
+        }
+        let Some(id) = self.keyboard_focus else {
+            return (None, None);
+        };
+        self.translate_key_event(id, keycode, pressed)
     }
 
     /// 处理 `wl_keyboard.key` 并返回可选的 `(Option<NativeEvent>, Option<ShellEvent>)`。
@@ -697,17 +778,47 @@ impl WaylandSeatState {
         keycode: u32,
         pressed: bool,
     ) -> (Option<NativeEvent>, Option<ShellEvent>) {
-        self.update_modifier_from_key(keycode, pressed);
-        if pressed {
-            if !self.pressed_keys.contains(&keycode) {
-                self.pressed_keys.push(keycode);
-            }
-        } else {
-            self.pressed_keys.retain(|&k| k != keycode);
-        }
-        let Some(id) = self.keyboard_focus else {
-            return (None, None);
+        self.on_keyboard_key_at(keycode, pressed, 0)
+    }
+
+    /// 推进按键重复定时器，单次最多合成 [`MAX_KEY_REPEATS_PER_TICK`] 个重复事件并快进积压。
+    pub(super) fn tick_key_repeat(&mut self, now_ms: u64) -> (Vec<NativeEvent>, Vec<ShellEvent>) {
+        let mut native_events = Vec::new();
+        let mut shell_events = Vec::new();
+        let (Some(id), true) = (self.keyboard_focus, self.repeat_rate > 0) else {
+            self.active_repeat = None;
+            return (native_events, shell_events);
         };
+        let Some(mut repeat) = self.active_repeat.take() else {
+            return (native_events, shell_events);
+        };
+        let interval_ms = (1000u64 / self.repeat_rate as u64).max(1);
+        let mut emitted = 0;
+        while repeat.next_repeat_ms <= now_ms && emitted < MAX_KEY_REPEATS_PER_TICK {
+            let (native, shell) = self.translate_key_event(id, repeat.keycode, true);
+            if let Some(ev) = native {
+                native_events.push(ev);
+            }
+            if let Some(ev) = shell {
+                shell_events.push(ev);
+            }
+            repeat.next_repeat_ms = repeat.next_repeat_ms.saturating_add(interval_ms);
+            emitted += 1;
+        }
+        // Fast-forward past stalled time so resuming never floods downstream with old repeats.
+        if repeat.next_repeat_ms <= now_ms {
+            repeat.next_repeat_ms = now_ms.saturating_add(interval_ms);
+        }
+        self.active_repeat = Some(repeat);
+        (native_events, shell_events)
+    }
+
+    fn translate_key_event(
+        &self,
+        id: WindowId,
+        keycode: u32,
+        pressed: bool,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
         let shift = self.modifiers.contains(KeyModifiers::SHIFT);
         let shortcut = self.modifiers.contains(KeyModifiers::CTRL)
             || self.modifiers.contains(KeyModifiers::ALT)

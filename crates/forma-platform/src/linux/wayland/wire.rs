@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use forma_kernel::{FormaError, Rect};
 use forma_runtime::native::NativeEvent;
@@ -451,6 +451,7 @@ pub(super) struct DispatchState {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    clock_origin: Instant,
 }
 
 impl DispatchState {
@@ -477,7 +478,12 @@ impl DispatchState {
             pointer: None,
             keyboard: None,
             text_input: None,
+            clock_origin: Instant::now(),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn apply_window_scale(&mut self, window_id: WindowId, new_scale: u32) {
@@ -860,7 +866,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
             } => {
                 state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(key_state, wl_keyboard::KeyState::Pressed);
-                let (native, shell) = state.seat_state.on_keyboard_key(key, pressed);
+                let now_ms = state.now_ms();
+                let (native, shell) = state.seat_state.on_keyboard_key_at(key, pressed, now_ms);
                 if let Some(ev) = native {
                     state.native_events.push(ev);
                 }
@@ -1670,6 +1677,9 @@ impl WaylandClient {
         let (shell, ime) = self.state.text_input_state.on_leave(window_id);
         self.state.shell_events.extend(shell);
         self.state.ime_events.extend(ime);
+        if let Some(ev) = self.state.seat_state.on_keyboard_leave(window_id) {
+            self.state.shell_events.push(ev);
+        }
         if let Some(mut win) = self.state.windows.remove(&window_id.0) {
             self.state.unregister_surface(&win.wl_surface);
             win.destroy();
@@ -1711,6 +1721,10 @@ impl WaylandClient {
                 reason: format!("Wayland event dispatch failed: {err}"),
             });
         }
+        let now_ms = self.state.now_ms();
+        let (repeat_native, repeat_shell) = self.state.seat_state.tick_key_repeat(now_ms);
+        self.state.native_events.extend(repeat_native);
+        self.state.shell_events.extend(repeat_shell);
         Ok(())
     }
 }

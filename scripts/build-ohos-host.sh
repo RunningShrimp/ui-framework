@@ -31,7 +31,7 @@ Options:
   --out <dir>            Output directory for entry-unsigned.hap (and entry-signed.hap in --sign-and-test)
                          (default: /tmp/forma-ohos-host-build)
   --sign-and-test        Generate ephemeral external dev certs, sign HAP, boot emulator, install, launch,
-                         verify rust_so=1 + SURFACE_CREATED + dark=0 ax=3 + dark=1 ax=3 + AVOID_AREA ok=true + TEXT_INPUT rc=(0|1) ok=true + FHMC_ROUNDTRIP ok=true,
+                         verify rust_so=1 + SURFACE_CREATED + dark=0 ax=4 + dark=1 ax=4 + AVOID_AREA ok=true + IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true + TEXT_INPUT rc=1 ok=true + FHMC_ROUNDTRIP ok=true,
                          uninstall, and stop emulator
   --emulator <name>      DevEco emulator name (default: "Mate 90 Pro")
   --hdc-port <port>      Local hdc TCP port (default: 10002)
@@ -476,13 +476,46 @@ function runE2eProbe(attempt) {
       'FORMA_OHOS_AVOID_AREA ok=%{public}s',
       avoidOk ? 'true' : 'false'
     );
-    let textRc = -1;
+    let tabRc = -102;
+    if (typeof host.onKey === 'function') {
+      const rawTabRc = host.onKey(2049, 0, true);
+      if (typeof rawTabRc === 'number' && Number.isInteger(rawTabRc)) {
+        tabRc = rawTabRc;
+      }
+    }
+    let imeBegan = -102;
+    let imeUpdated = -102;
+    let imeEnded = -102;
+    let imeCancelled = -102;
+    if (tabRc === 0 && typeof host.onComposition === 'function') {
+      const r0 = host.onComposition(0, '');
+      const r1 = host.onComposition(1, 'ni');
+      const r2 = host.onComposition(2, '你');
+      const r3b = host.onComposition(0, '');
+      const r3 = r3b === 1 ? host.onComposition(3, '') : r3b;
+      if (typeof r0 === 'number' && Number.isInteger(r0)) imeBegan = r0;
+      if (typeof r1 === 'number' && Number.isInteger(r1)) imeUpdated = r1;
+      if (typeof r2 === 'number' && Number.isInteger(r2)) imeEnded = r2;
+      if (typeof r3 === 'number' && Number.isInteger(r3)) imeCancelled = r3;
+    }
+    const imeOk = imeBegan === 1 && imeUpdated === 1 && imeEnded === 1 && imeCancelled === 1;
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_IME_COMPOSITION began=%{public}d updated=%{public}d ended=%{public}d cancelled=%{public}d ok=%{public}s',
+      imeBegan,
+      imeUpdated,
+      imeEnded,
+      imeCancelled,
+      imeOk ? 'true' : 'false'
+    );
+    let textRc = -102;
     let textOk = false;
     if (typeof host.onTextInput === 'function') {
       const rawTextRc = host.onTextInput('Forma鸿蒙');
       if (typeof rawTextRc === 'number' && Number.isInteger(rawTextRc)) {
         textRc = rawTextRc;
-        textOk = textRc === 0 || textRc === 1;
+        textOk = textRc === 1;
       }
     }
     hilog.warn(
@@ -490,7 +523,7 @@ function runE2eProbe(attempt) {
       LOG_TAG,
       'FORMA_OHOS_TEXT_INPUT rc=%{public}d ok=%{public}s',
       textRc,
-      String(textOk)
+      textOk ? 'true' : 'false'
     );
     let fhmcBytes = 0;
     let fhmcRestored = false;
@@ -865,10 +898,11 @@ for _ in $(seq 1 "$RUN_WAIT_SECS"); do
   HILOG_OUT="$("$HDC" -t "$TARGET" shell "hilog -x | grep 'FORMA_OHOS'; echo RC=\$?" || true)"
   if echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY rust_so=1' \
     && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' \
-    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' \
-    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' \
+    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=4([^0-9]|$)' \
+    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=4([^0-9]|$)' \
     && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_AVOID_AREA ok=true' \
-    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_TEXT_INPUT rc=(0|1) ok=true' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_TEXT_INPUT rc=1 ok=true' \
     && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true'; then
     ALL_OK=1
     break
@@ -884,10 +918,11 @@ if [[ "$ALL_OK" -ne 1 ]]; then
   MISSING=""
   echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY rust_so=1' || MISSING="${MISSING} rust_so=1"
   echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' || MISSING="${MISSING} SURFACE_CREATED"
-  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=0_ax=3"
-  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=1_ax=3"
+  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=4([^0-9]|$)' || MISSING="${MISSING} dark=0_ax=4"
+  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=4([^0-9]|$)' || MISSING="${MISSING} dark=1_ax=4"
   echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_AVOID_AREA ok=true' || MISSING="${MISSING} AVOID_AREA_ok=true"
-  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_TEXT_INPUT rc=(0|1) ok=true' || MISSING="${MISSING} TEXT_INPUT_rc=(0|1)_ok=true"
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true' || MISSING="${MISSING} IME_COMPOSITION_ok=true"
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_TEXT_INPUT rc=1 ok=true' || MISSING="${MISSING} TEXT_INPUT_rc=1_ok=true"
   echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true' || MISSING="${MISSING} FHMC_ROUNDTRIP_ok=true"
   echo "=== diagnostic hilog ===" >&2
   "$HDC" -t "$TARGET" shell "hilog -x | grep -E 'NativeModuleManager|dlopen|forma_ohos_host|Error|JSERROR|FORMA_OHOS' | tail -n 200; echo RC=\$?" >&2 || true
@@ -895,4 +930,4 @@ if [[ "$ALL_OK" -ne 1 ]]; then
   exit 1
 fi
 
-echo "PASS: rust_so=1, SURFACE_CREATED, dark=0 ax=3, dark=1 ax=3, AVOID_AREA ok=true, TEXT_INPUT rc=(0|1) ok=true, and FHMC_ROUNDTRIP ok=true observed on $EMU_NAME"
+echo "PASS: rust_so=1, SURFACE_CREATED, dark=0 ax=4, dark=1 ax=4, AVOID_AREA ok=true, IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true, TEXT_INPUT rc=1 ok=true, and FHMC_ROUNDTRIP ok=true observed on $EMU_NAME"

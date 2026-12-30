@@ -109,7 +109,21 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         boolean shift = event != null && event.isShiftPressed();
-        return nativeOnKey(keyCode, shift, true) || super.onKeyDown(keyCode, event);
+        if (nativeOnKey(keyCode, shift, true)) {
+            return true;
+        }
+        if (event != null
+                && keyCode != KeyEvent.KEYCODE_BACK
+                && !event.isCtrlPressed()
+                && !event.isAltPressed()
+                && !event.isMetaPressed()) {
+            int ch = event.getUnicodeChar();
+            if (ch != 0 && Character.isValidCodePoint(ch) && !Character.isISOControl(ch)) {
+                nativeOnTextInput(new String(Character.toChars(ch)));
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override

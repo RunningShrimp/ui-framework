@@ -1046,7 +1046,7 @@ fn parse_inset_number(val: &str, label: &str) -> Result<f32, FormaError> {
     Ok(parsed)
 }
 
-const DEMO_NODE_COUNT: u32 = 13;
+const DEMO_NODE_COUNT: u32 = 14;
 
 fn role_color(role: ColorRole) -> ColorSpec {
     ColorSpec::Role {
@@ -1088,8 +1088,9 @@ fn build_demo_fuic_commands(
     let inner_w = (content_w - c_pad * 2.0).max(20.0);
     let inner_h = (card_h - c_pad * 2.0).max(16.0);
     let bar_h = (inner_h * 0.08).clamp(6.0, 18.0);
+    let input_h = (inner_h * 0.16).clamp(20.0, 44.0);
     let cta_h = (inner_h * 0.24).clamp(24.0, 52.0);
-    let tile_h = (inner_h - bar_h - cta_h - gap * 2.0).max(18.0);
+    let tile_h = (inner_h - bar_h - input_h - cta_h - gap * 3.0).max(18.0);
     let tile_w = ((inner_w - gap) * 0.5).max(12.0);
     let t_pad = (tile_h * 0.12).clamp(4.0, 16.0);
     let tile_bar_w = (tile_w - t_pad * 2.0).max(8.0) * 0.65;
@@ -1112,8 +1113,9 @@ fn build_demo_fuic_commands(
     let tile_b = CommandNodeId(base_id + 10);
     let tile_b_bar = CommandNodeId(base_id + 11);
     let cta_btn = CommandNodeId(base_id + 12);
+    let quick_note = CommandNodeId(base_id + 13);
 
-    let mut cmds = Vec::with_capacity(42);
+    let mut cmds = Vec::with_capacity(46);
     if let Some(old_root) = prev_root {
         cmds.push(UiCommand::RemoveSubtree { id: old_root });
     }
@@ -1346,6 +1348,37 @@ fn build_demo_fuic_commands(
             ],
         },
         UiCommand::CreateNode {
+            id: quick_note,
+            kind: NodeKind::Input,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: quick_note,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(inner_w)),
+                ModifierOp::Height(SizeSpec::Fixed(input_h)),
+                ModifierOp::Padding(Insets {
+                    top: 0.0,
+                    right: t_pad,
+                    bottom: 0.0,
+                    left: t_pad,
+                }),
+                ModifierOp::Background(role_color(ColorRole::Elevated)),
+                ModifierOp::Foreground(role_color(ColorRole::Text)),
+                ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border)),
+                ModifierOp::CornerRadius(uniform_radius(10.0)),
+                ModifierOp::AxRole(Role::TextInput),
+                ModifierOp::AxName(String::from("Quick Note")),
+            ],
+        },
+        UiCommand::SetText {
+            id: quick_note,
+            text: String::new(),
+            role_discriminant: 4,
+            multiline: false,
+        },
+        UiCommand::CreateNode {
             id: cta_btn,
             kind: NodeKind::Button,
             key: None,
@@ -1423,6 +1456,11 @@ fn build_demo_fuic_commands(
         UiCommand::InsertChild {
             parent: card,
             child: tiles_row,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: card,
+            child: quick_note,
             index: None,
         },
         UiCommand::InsertChild {
@@ -2059,7 +2097,7 @@ mod tests {
             light_colors >= 4,
             "expected >= 4 distinct colors in light frame, got {light_colors}"
         );
-        assert_eq!(accessibility_node_count(sid).unwrap(), 3);
+        assert_eq!(accessibility_node_count(sid).unwrap(), 4);
 
         mount_demo(sid, true).unwrap();
         let dark_frame = tick_session(sid).unwrap();
@@ -2077,7 +2115,7 @@ mod tests {
             dark_colors >= 4,
             "expected >= 4 distinct colors in dark frame, got {dark_colors}"
         );
-        assert_eq!(accessibility_node_count(sid).unwrap(), 3);
+        assert_eq!(accessibility_node_count(sid).unwrap(), 4);
         assert_ne!(
             light.rgba, dark.rgba,
             "expected light and dark frames to differ"

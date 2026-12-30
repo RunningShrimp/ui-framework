@@ -734,6 +734,23 @@ impl MacSurface {
             .count()
     }
 
+    /// 返回指定窗口 GPU 交换链因瞬态 `Occluded` / `Timeout` 跳过的呈现帧累计次数。
+    #[must_use]
+    pub fn gpu_skipped_present_count(&self, window: WindowId) -> u64 {
+        #[cfg(feature = "gpu")]
+        {
+            self.windows
+                .get(&window.0)
+                .and_then(|w| w.gpu_backend.as_ref())
+                .map_or(0, forma_render::GpuWindowBackend::skipped_present_count)
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = window;
+            0
+        }
+    }
+
     /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。
     fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
         let window = self
@@ -1049,29 +1066,32 @@ impl PresentTarget for MacSurface {
                         }
                         target.gpu_backend = Some(backend);
                     }
-                    let result = if let Some(backend) = target.gpu_backend.as_mut() {
-                        if damage.is_empty() {
+                    // `GpuWindowBackend::present_frame*` returns `Result<FrameStats, FormaError>`
+                    // and increments `skipped_present_count` on transient `Occluded`/`Timeout`.
+                    let outcome = if let Some(backend) = target.gpu_backend.as_mut() {
+                        let skipped_before = backend.skipped_present_count();
+                        let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
+                        };
+                        res.map(|()| {
+                            scene_direct_present_outcome(
+                                skipped_before,
+                                backend.skipped_present_count(),
+                                damage.len(),
+                            )
+                        })
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: String::from("render-gpu-window"),
                             reason: String::from("GPU backend unavailable"),
                         });
                     };
-                    if result.is_err() {
+                    if outcome.is_err() {
                         target.gpu_backend = None;
                     }
-                    result?;
-                    return Ok(if damage.is_empty() {
-                        PresentOutcome::PresentedFull
-                    } else {
-                        PresentOutcome::PresentedPartial {
-                            rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
-                        }
-                    });
+                    return outcome;
                 }
                 #[cfg(not(feature = "gpu"))]
                 {
@@ -1105,6 +1125,24 @@ impl PresentTarget for MacSurface {
 /// 判断窗口是否应视为已关闭（最小化到程序坞或应用被隐藏不算关闭）。
 pub(crate) fn should_treat_as_closed(visible: bool, miniaturized: bool, app_hidden: bool) -> bool {
     !visible && !miniaturized && !app_hidden
+}
+
+/// 将 `SceneDirect` 呈现前后的跳帧计数差与脏区数量映射为 [`PresentOutcome`]。
+#[cfg(feature = "gpu")]
+fn scene_direct_present_outcome(
+    skipped_before: u64,
+    skipped_after: u64,
+    damage_len: usize,
+) -> PresentOutcome {
+    if skipped_after > skipped_before {
+        PresentOutcome::SkippedStatic
+    } else if damage_len == 0 {
+        PresentOutcome::PresentedFull
+    } else {
+        PresentOutcome::PresentedPartial {
+            rects: u32::try_from(damage_len).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// 判断给定修饰键下的按键是否应发出 `TextInput`（`Cmd`/`Ctrl` 快捷键禁止注入文本）。
@@ -1661,6 +1699,57 @@ mod tests {
                 .container
                 .accessibilityChildren()
                 .is_none_or(|c| c.is_empty())
+        );
+    }
+
+    #[test]
+    fn gpu_skipped_present_count_returns_zero_for_unknown_and_cpu_windows() {
+        use forma_runtime::{Surface, WindowId, WindowSpec};
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let mut surface = super::MacSurface::new(mtm);
+        assert_eq!(surface.gpu_skipped_present_count(WindowId(999_999)), 0);
+
+        let id = surface
+            .open(&WindowSpec {
+                title: String::from("gpu-skip-cpu"),
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            })
+            .unwrap();
+        let window = surface.windows.get_mut(&id.0).unwrap();
+        window.gpu_layer = None;
+        #[cfg(feature = "gpu")]
+        {
+            window.gpu_backend = None;
+        }
+        assert_eq!(surface.gpu_skipped_present_count(id), 0);
+        surface.close(id).unwrap();
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn scene_direct_outcome_maps_transient_skip_to_skipped_static() {
+        use forma_runtime::PresentOutcome;
+
+        assert_eq!(
+            super::scene_direct_present_outcome(2, 3, 0),
+            PresentOutcome::SkippedStatic
+        );
+        assert_eq!(
+            super::scene_direct_present_outcome(2, 3, 4),
+            PresentOutcome::SkippedStatic
+        );
+        assert_eq!(
+            super::scene_direct_present_outcome(2, 2, 0),
+            PresentOutcome::PresentedFull
+        );
+        assert_eq!(
+            super::scene_direct_present_outcome(2, 2, 3),
+            PresentOutcome::PresentedPartial { rects: 3 }
         );
     }
 }

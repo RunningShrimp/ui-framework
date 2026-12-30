@@ -808,6 +808,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
                     if !filtered.is_empty() {
                         host.search_query.push_str(&filtered);
                         search_changed = true;
+                        e2e_log(&format!(
+                            "e2e_ime len={} query={}",
+                            filtered.len(),
+                            host.search_query
+                        ));
                     }
                 }
             }
