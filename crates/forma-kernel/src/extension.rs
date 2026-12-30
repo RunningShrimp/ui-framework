@@ -603,6 +603,19 @@ pub const MAX_TOUCH_POINTS: usize = 10;
 
 /// 剪贴板文本字节上限（4 MiB，SPEC-V3-02-R3）。
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+/// 剪贴板/拖放 RGBA8 图片解码后像素字节上限（16 MiB，SPEC-V4-04-R2）。
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// 剪贴板/拖放图片单边像素上限（防图片炸弹 OOM）。
+pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 4096;
+/// 单次剪贴板/拖放最大文件 URI 条目数（对齐 X11 `Xdnd` 上限）。
+pub const MAX_CLIPBOARD_FILE_URIS: usize = 512;
+/// 单条文件 URI 最大 UTF-8 字节数。
+pub const MAX_CLIPBOARD_URI_BYTES: usize = 4096;
+/// 编码容器头开销上限（`CF_HTML` 头部 `4 KiB`、`BMP`/`CF_DIBV5` 头及行对齐 `64 KiB`）。
+/// 线协议读取端放宽至此上限，解码后载荷仍严格执行 `MAX_CLIPBOARD_BYTES` / `MAX_CLIPBOARD_IMAGE_BYTES`。
+pub const MAX_CLIPBOARD_HTML_WIRE_BYTES: usize = MAX_CLIPBOARD_BYTES + 4096;
+/// 图片编码容器头与行对齐开销上限（解码后仍严格执行 [`MAX_CLIPBOARD_IMAGE_BYTES`]）。
+pub const MAX_CLIPBOARD_IMAGE_WIRE_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES + 64 * 1024;
 
 /// 校验剪贴板文本长度不超过 [`MAX_CLIPBOARD_BYTES`]。
 ///
@@ -619,6 +632,173 @@ pub fn validate_clipboard_text(text: &str) -> Result<(), FormaError> {
         });
     }
     Ok(())
+}
+
+fn validate_clipboard_entries(entries: &[String], label: &str) -> Result<(), FormaError> {
+    if entries.len() > MAX_CLIPBOARD_FILE_URIS {
+        return Err(FormaError::InvalidOperation {
+            reason: alloc::format!(
+                "clipboard {label} count exceeds MAX_CLIPBOARD_FILE_URIS ({} > {})",
+                entries.len(),
+                MAX_CLIPBOARD_FILE_URIS
+            ),
+        });
+    }
+    for entry in entries {
+        if entry.is_empty()
+            || entry.len() > MAX_CLIPBOARD_URI_BYTES
+            || entry.chars().any(char::is_control)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!("invalid clipboard {label} entry"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 跨应用富剪贴板与拖放载荷（`no_std + alloc`，零借用生命周期；SPEC-V4-04-R2）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardPayload {
+    /// 可选纯文本内容（UTF-8，`<= MAX_CLIPBOARD_BYTES`）。
+    pub plain_text: Option<String>,
+    /// 可选 HTML 片段（UTF-8，`<= MAX_CLIPBOARD_BYTES`）。
+    pub html: Option<String>,
+    /// 可选非预乘 RGBA8 图片缓冲（`<= MAX_CLIPBOARD_IMAGE_BYTES`，单边 `1..=MAX_CLIPBOARD_IMAGE_DIM`）。
+    pub image_rgba: Option<ImageBuffer>,
+    /// 可选文件 URI 列表（`<= MAX_CLIPBOARD_FILE_URIS`，每条 `1..=MAX_CLIPBOARD_URI_BYTES`）。
+    pub file_uris: Vec<String>,
+}
+
+impl ClipboardPayload {
+    /// 载荷是否不含任何表示。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plain_text.is_none()
+            && self.html.is_none()
+            && self.image_rgba.is_none()
+            && self.file_uris.is_empty()
+    }
+
+    /// 构造仅包含纯文本的剪贴板载荷。
+    #[must_use]
+    pub fn from_plain_text(text: impl Into<String>) -> Self {
+        Self {
+            plain_text: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 校验字节上限、图片非零宽高/溢出/`rgba.len()`、URI 数量/长度/无控制字符与 NUL。
+    ///
+    /// # Errors
+    /// 任一字段越界或非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        validate_clipboard_payload(self)
+    }
+}
+
+/// 校验富剪贴板载荷全部字段边界与格式约束（`SPEC-V4-04-R2`）。
+///
+/// # Errors
+/// 任一字段越界或非法时返回 [`FormaError::InvalidOperation`]。
+pub fn validate_clipboard_payload(payload: &ClipboardPayload) -> Result<(), FormaError> {
+    if let Some(text) = payload.plain_text.as_deref() {
+        validate_clipboard_text(text)?;
+    }
+    if let Some(html) = payload.html.as_deref()
+        && html.len() > MAX_CLIPBOARD_BYTES
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: alloc::format!(
+                "clipboard HTML exceeds MAX_CLIPBOARD_BYTES ({} > {})",
+                html.len(),
+                MAX_CLIPBOARD_BYTES
+            ),
+        });
+    }
+    if let Some(img) = payload.image_rgba.as_ref() {
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_CLIPBOARD_IMAGE_DIM
+            || img.height > MAX_CLIPBOARD_IMAGE_DIM
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!(
+                    "clipboard image dimensions out of bounds: {}x{} (max {MAX_CLIPBOARD_IMAGE_DIM})",
+                    img.width,
+                    img.height
+                ),
+            });
+        }
+        let expected = (img.width as usize)
+            .checked_mul(img.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("clipboard image byte length overflow"),
+            })?;
+        if expected > MAX_CLIPBOARD_IMAGE_BYTES || img.rgba.len() != expected {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!(
+                    "clipboard image byte length invalid: got {}, expected {expected} (max {MAX_CLIPBOARD_IMAGE_BYTES})",
+                    img.rgba.len()
+                ),
+            });
+        }
+    }
+    validate_clipboard_entries(&payload.file_uris, "URI")
+}
+
+/// 跨应用拖放事件（统一 8 端序列：`Enter -> Over* -> (Drop | Leave)`；SPEC-V4-04-R2）。
+///
+/// `Enter(items, x, y)` 中 `items` 在原生 API 可即时读取路径时为 URI 列表（Win32/macOS/模拟器），
+/// 在仅通告类型的协议中为 MIME 列表（X11 `XdndEnter` / Wayland `wl_data_device.enter` / Web `dragenter`）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragDropEvent {
+    /// 拖拽进入窗口客户区。
+    Enter(Vec<String>, f32, f32),
+    /// 拖拽在窗口客户区内移动。
+    Over(f32, f32),
+    /// 载荷投递完成。
+    Drop(ClipboardPayload, f32, f32),
+    /// 拖拽离开窗口客户区或被取消。
+    Leave,
+}
+
+impl DragDropEvent {
+    /// 校验坐标有限性、条目上限/长度/无控制字符及 `Drop` 载荷合法性。
+    ///
+    /// # Errors
+    /// 非有限坐标或载荷非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        match self {
+            Self::Enter(items, x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Enter coordinates must be finite"),
+                    });
+                }
+                validate_clipboard_entries(items, "drag-enter item")
+            }
+            Self::Over(x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Over coordinates must be finite"),
+                    });
+                }
+                Ok(())
+            }
+            Self::Drop(payload, x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Drop coordinates must be finite"),
+                    });
+                }
+                payload.validate()
+            }
+            Self::Leave => Ok(()),
+        }
+    }
 }
 
 /// 多指触控单点快照（最多 [`MAX_TOUCH_POINTS`] 点有界数组，无堆分配）。
@@ -828,6 +1008,17 @@ pub trait OsShellBridge: Send + Sync {
         Err(FormaError::CapabilityDenied {
             extension: String::from("clipboard"),
             reason: String::from("clipboard not supported on this platform"),
+        })
+    }
+    /// 读取系统富剪贴板载荷(`SPEC-V4-04-R2`);默认回退纯文本 [`Self::read_clipboard`]。
+    fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        self.read_clipboard().map(ClipboardPayload::from_plain_text)
+    }
+    /// 写入系统富剪贴板载荷(`SPEC-V4-04-R2`);不支持的平台默认返回 [`FormaError::CapabilityDenied`]。
+    fn write_clipboard_payload(&mut self, _payload: &ClipboardPayload) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("clipboard"),
+            reason: String::from("rich clipboard payload not supported on this platform"),
         })
     }
     /// 打开原生文件对话框并返回选中的规范路径列表（SPEC-V3-02-R3）；
@@ -1538,5 +1729,115 @@ mod tests {
             bridge.open_file_dialog(&req),
             Err(FormaError::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn clipboard_payload_validation_checks_text_html_image_and_uris() {
+        let ok_text = "a".repeat(MAX_CLIPBOARD_BYTES);
+        let ok_img = ImageBuffer::new(2, 2, alloc::vec![255u8; 16]);
+        let ok_uris: Vec<String> = (0..MAX_CLIPBOARD_FILE_URIS)
+            .map(|i| alloc::format!("file:///tmp/f{i}.txt"))
+            .collect();
+        let valid = ClipboardPayload {
+            plain_text: Some(ok_text.clone()),
+            html: Some(ok_text),
+            image_rgba: Some(ok_img.clone()),
+            file_uris: ok_uris.clone(),
+        };
+        assert!(!valid.is_empty());
+        assert!(validate_clipboard_payload(&valid).is_ok());
+
+        let too_big_text = ClipboardPayload {
+            plain_text: Some("x".repeat(MAX_CLIPBOARD_BYTES + 1)),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            too_big_text.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let too_big_html = ClipboardPayload {
+            html: Some("h".repeat(MAX_CLIPBOARD_BYTES + 1)),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            too_big_html.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let zero_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(0, 4, alloc::vec![])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            zero_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let dim_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(
+                MAX_CLIPBOARD_IMAGE_DIM + 1,
+                1,
+                alloc::vec![0u8; 4],
+            )),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            dim_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let mismatch_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(2, 2, alloc::vec![0u8; 12])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            mismatch_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let mut too_many_uris = ok_uris;
+        too_many_uris.push(String::from("file:///tmp/overflow.txt"));
+        assert!(matches!(
+            (ClipboardPayload {
+                file_uris: too_many_uris,
+                ..ClipboardPayload::default()
+            })
+            .validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let bad_uri_ctrl = ClipboardPayload {
+            file_uris: alloc::vec![String::from("file:///tmp/a\0b.txt")],
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            bad_uri_ctrl.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let bad_enter = DragDropEvent::Enter(
+            alloc::vec![String::from("file:///tmp/a.txt")],
+            f32::NAN,
+            10.0,
+        );
+        assert!(matches!(
+            bad_enter.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let bad_over = DragDropEvent::Over(1.0, f32::INFINITY);
+        assert!(matches!(
+            bad_over.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let good_drop = DragDropEvent::Drop(ClipboardPayload::from_plain_text("ok"), 10.0, 20.0);
+        assert!(good_drop.validate().is_ok());
+        assert!(DragDropEvent::Leave.validate().is_ok());
+        assert!(ClipboardPayload::default().is_empty());
+        assert_eq!(MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_BYTES + 4096);
+        assert_eq!(
+            MAX_CLIPBOARD_IMAGE_WIRE_BYTES,
+            MAX_CLIPBOARD_IMAGE_BYTES + 64 * 1024
+        );
     }
 }

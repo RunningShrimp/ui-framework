@@ -478,8 +478,11 @@ pub(super) struct DispatchState {
     pub(super) output_tracker: WaylandOutputTracker,
     pub(super) text_input_state: WaylandTextInputState,
     pub(super) clipboard_state: WaylandClipboardState,
+    pub(super) dnd_state: super::state::WaylandDndState,
     pending_offers: VecDeque<(wl_data_offer::WlDataOffer, Vec<String>)>,
-    current_selection_offer: Option<(wl_data_offer::WlDataOffer, &'static str)>,
+    current_selection_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    active_dnd_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    pending_dnd_drop: Option<(wl_data_offer::WlDataOffer, WindowId, Vec<String>, f32, f32)>,
     active_data_source: Option<wl_data_source::WlDataSource>,
     inflight_clip_reads: Arc<AtomicUsize>,
     inflight_clip_writes: Arc<AtomicUsize>,
@@ -511,8 +514,11 @@ impl DispatchState {
             output_tracker: WaylandOutputTracker::new(),
             text_input_state: WaylandTextInputState::new(),
             clipboard_state: WaylandClipboardState::new(),
+            dnd_state: super::state::WaylandDndState::new(),
             pending_offers: VecDeque::new(),
             current_selection_offer: None,
+            active_dnd_offer: None,
+            pending_dnd_drop: None,
             active_data_source: None,
             inflight_clip_reads: Arc::new(AtomicUsize::new(0)),
             inflight_clip_writes: Arc::new(AtomicUsize::new(0)),
@@ -1122,8 +1128,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for DispatchState {
                         |o| o.id() == sel_id,
                         |evicted| evicted.destroy(),
                     );
-                    if let Some(mime) = select_preferred_text_mime(&mimes) {
-                        state.current_selection_offer = Some((selected_offer, mime));
+                    let supported = super::state::collect_supported_mimes(&mimes);
+                    if !supported.is_empty() {
+                        state.current_selection_offer = Some((selected_offer, supported));
                     } else {
                         selected_offer.destroy();
                     }
@@ -1131,6 +1138,61 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for DispatchState {
                     for (evicted, _) in state.pending_offers.drain(..) {
                         evicted.destroy();
                     }
+                }
+            }
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => {
+                if let Some((prev, _)) = state.active_dnd_offer.take() {
+                    prev.destroy();
+                }
+                let Some(offer) = id else {
+                    return;
+                };
+                let offer_id = offer.id();
+                let mimes = take_and_evict_others(
+                    &mut state.pending_offers,
+                    |o| o.id() == offer_id,
+                    |evicted| evicted.destroy(),
+                );
+                let Some(&win_id) = state.surface_to_window.get(&surface.id()) else {
+                    offer.destroy();
+                    return;
+                };
+                let supported = super::state::collect_supported_mimes(&mimes);
+                let preferred = supported.first().cloned();
+                offer.accept(serial, preferred);
+                state
+                    .dnd_state
+                    .on_enter(win_id, supported.clone(), x as f32, y as f32);
+                state.active_dnd_offer = Some((offer, supported));
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.dnd_state.on_motion(x as f32, y as f32);
+            }
+            wl_data_device::Event::Leave => {
+                if let Some((prev, _)) = state.active_dnd_offer.take() {
+                    prev.destroy();
+                }
+                state.dnd_state.on_leave();
+            }
+            wl_data_device::Event::Drop => {
+                // Defer pipe reads + offer.finish() + offer.destroy() until pump_wire_events()
+                // to avoid re-entrant Dispatch deadlocks.
+                if let Some((offer, mimes)) = state.active_dnd_offer.take()
+                    && let Some((win_id, x, y)) = state.dnd_state.on_drop_begin()
+                {
+                    if let Some((prev, _, _, _, _)) =
+                        state.pending_dnd_drop.replace((offer, win_id, mimes, x, y))
+                    {
+                        prev.destroy();
+                    }
+                } else {
+                    state.dnd_state.on_leave();
                 }
             }
             _ => {}
@@ -1153,12 +1215,11 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DispatchState {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if select_preferred_text_mime(&[mime_type]).is_some()
-                    && let Some(text) = state.clipboard_state.outgoing_text()
+                if let Some(encoded) = state.clipboard_state.outgoing_encoded()
+                    && let Some(bytes) = encoded.bytes_for_mime(&mime_type)
                     && let Some(guard) =
                         try_acquire_slot(&state.inflight_clip_writes, MAX_INFLIGHT_CLIPBOARD_WRITES)
                 {
-                    let bytes = text.as_bytes().to_vec();
                     let _ = std::thread::Builder::new()
                         .name("forma-wl-clip-wr".to_owned())
                         .spawn(move || {
@@ -1987,6 +2048,69 @@ impl WaylandClient {
         }
     }
 
+    fn receive_offer_mime(
+        conn: &Connection,
+        inflight_reads: &Arc<AtomicUsize>,
+        offer: &wl_data_offer::WlDataOffer,
+        mime: &str,
+        max_wire_bytes: usize,
+        deadline: Instant,
+    ) -> Option<Vec<u8>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let guard = try_acquire_slot(inflight_reads, MAX_INFLIGHT_CLIPBOARD_READS)?;
+        let (reader, writer) = std::io::pipe().ok()?;
+        offer.receive(mime.to_owned(), writer.as_fd());
+        drop(writer);
+        let _ = conn.flush();
+        let limit = max_wire_bytes.saturating_add(1) as u64;
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("forma-wl-clip".to_owned())
+            .spawn(move || {
+                let _guard = guard;
+                let mut buf = Vec::new();
+                let res = reader.take(limit).read_to_end(&mut buf);
+                let _ = tx.send(res.ok().map(|_| buf));
+            })
+            .is_ok()
+        {
+            rx.recv_timeout(remaining).ok().flatten()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn complete_pending_dnd_drop(&mut self) {
+        let Some((offer, win_id, mimes, x, y)) = self.state.pending_dnd_drop.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(600);
+        let mut payload = forma_kernel::ClipboardPayload::default();
+        for mime in mimes.iter().take(4) {
+            let cap = super::state::max_wire_for_mime(mime);
+            if let Some(bytes) = Self::receive_offer_mime(
+                &self.conn,
+                &self.state.inflight_clip_reads,
+                &offer,
+                mime,
+                cap,
+                deadline,
+            ) {
+                let _ = super::state::apply_mime_bytes_to_payload(&mut payload, mime, &bytes);
+            }
+        }
+        if offer.version() >= 3 {
+            offer.finish();
+        }
+        offer.destroy();
+        let _ = self.conn.flush();
+        let opt = (!payload.is_empty()).then_some(payload);
+        self.state.dnd_state.finish_drop(win_id, opt, x, y);
+    }
+
     pub(super) fn read_clipboard(&mut self) -> Option<String> {
         let _ = self.dispatch_nonblocking();
         if self.disconnected {
@@ -2000,39 +2124,23 @@ impl WaylandClient {
                 .outgoing_text()
                 .map(str::to_owned);
         }
-        let Some((offer, mime)) = self.state.current_selection_offer.as_ref() else {
+        let Some((offer, mimes)) = self.state.current_selection_offer.as_ref() else {
             let _ = self.state.clipboard_state.set_cached_selection(None);
             return None;
         };
-        let Some(guard) = try_acquire_slot(
-            &self.state.inflight_clip_reads,
-            MAX_INFLIGHT_CLIPBOARD_READS,
-        ) else {
+        let Some(mime) = select_preferred_text_mime(mimes) else {
             return None;
         };
-        let (reader, writer) = std::io::pipe().ok()?;
-        offer.receive((*mime).to_owned(), writer.as_fd());
-        drop(writer);
-        let _ = self.conn.flush();
-        let limit = forma_kernel::MAX_CLIPBOARD_BYTES.saturating_add(1) as u64;
-        let (tx, rx) = mpsc::channel();
-        let decoded = if std::thread::Builder::new()
-            .name("forma-wl-clip".to_owned())
-            .spawn(move || {
-                let _guard = guard;
-                let mut buf = Vec::new();
-                let res = reader.take(limit).read_to_end(&mut buf);
-                let _ = tx.send(res.ok().map(|_| buf));
-            })
-            .is_ok()
-        {
-            rx.recv_timeout(Duration::from_millis(250))
-                .ok()
-                .flatten()
-                .and_then(|buf| decode_clipboard_bytes(&buf))
-        } else {
-            None
-        };
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let decoded = Self::receive_offer_mime(
+            &self.conn,
+            &self.state.inflight_clip_reads,
+            offer,
+            mime,
+            forma_kernel::MAX_CLIPBOARD_BYTES,
+            deadline,
+        )
+        .and_then(|buf| decode_clipboard_bytes(&buf));
         let _ = self
             .state
             .clipboard_state
@@ -2040,20 +2148,66 @@ impl WaylandClient {
         decoded
     }
 
-    pub(super) fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
-        crate::guard_clipboard_write(true, text)?;
+    pub(super) fn read_clipboard_payload(
+        &mut self,
+    ) -> Result<Option<forma_kernel::ClipboardPayload>, FormaError> {
+        let _ = self.dispatch_nonblocking();
         if self.disconnected {
             return Err(forma_runtime::capability_denied(
                 "clipboard",
                 "Wayland connection disconnected",
             ));
         }
+        if self.state.active_data_source.is_some() {
+            return Ok(self
+                .state
+                .clipboard_state
+                .outgoing_encoded()
+                .map(|o| o.payload.clone()));
+        }
+        let Some((offer, mimes)) = self.state.current_selection_offer.as_ref() else {
+            self.state.clipboard_state.set_cached_payload(None);
+            return Ok(None);
+        };
+        let deadline = Instant::now() + Duration::from_millis(600);
+        let mut payload = forma_kernel::ClipboardPayload::default();
+        for mime in mimes.iter().take(4) {
+            let cap = super::state::max_wire_for_mime(mime);
+            if let Some(bytes) = Self::receive_offer_mime(
+                &self.conn,
+                &self.state.inflight_clip_reads,
+                offer,
+                mime,
+                cap,
+                deadline,
+            ) {
+                let _ = super::state::apply_mime_bytes_to_payload(&mut payload, mime, &bytes);
+            }
+        }
+        let out = (!payload.is_empty()).then_some(payload);
+        self.state.clipboard_state.set_cached_payload(out.clone());
+        Ok(out)
+    }
+
+    pub(super) fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::guard_clipboard_payload_write(true, payload)?;
+        if self.disconnected {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Wayland connection disconnected",
+            ));
+        }
+        let encoded = super::state::EncodedClipboard::encode(payload)?;
         if let (Some(mgr), Some(data_device)) =
             (self.data_device_manager.as_ref(), self.data_device.as_ref())
         {
             let source = mgr.create_data_source(&self.qh, ());
-            source.offer("text/plain;charset=utf-8".to_owned());
-            source.offer("text/plain".to_owned());
+            for mime in encoded.offered_mimes() {
+                source.offer(mime.to_owned());
+            }
             data_device.set_selection(
                 Some(&source),
                 self.state.clipboard_state.last_input_serial(),
@@ -2061,10 +2215,9 @@ impl WaylandClient {
             if let Some(prev) = self.state.active_data_source.replace(source) {
                 prev.destroy();
             }
-            let _ = self
-                .state
+            self.state
                 .clipboard_state
-                .set_outgoing_text(Some(text.to_owned()));
+                .set_outgoing_encoded(Some(encoded));
             let _ = self.conn.flush();
             Ok(())
         } else {
@@ -2073,6 +2226,11 @@ impl WaylandClient {
                 "wl_data_device unavailable (missing manager or wl_seat)",
             ))
         }
+    }
+
+    pub(super) fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
+        crate::guard_clipboard_write(true, text)?;
+        self.write_clipboard_payload(&forma_kernel::ClipboardPayload::from_plain_text(text))
     }
 
     pub(super) const fn is_disconnected(&self) -> bool {
@@ -2384,6 +2542,12 @@ impl Drop for WaylandClient {
             offer.destroy();
         }
         if let Some((offer, _)) = self.state.current_selection_offer.take() {
+            offer.destroy();
+        }
+        if let Some((offer, _)) = self.state.active_dnd_offer.take() {
+            offer.destroy();
+        }
+        if let Some((offer, _, _, _, _)) = self.state.pending_dnd_drop.take() {
             offer.destroy();
         }
         if let Some(source) = self.state.active_data_source.take() {

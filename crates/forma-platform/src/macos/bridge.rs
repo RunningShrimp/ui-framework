@@ -365,6 +365,34 @@ impl OsShellBridge for MacShellBridge {
         crate::macos::ffi::write_pasteboard_text(mtm, text)
     }
 
+    fn read_clipboard_payload(&self) -> Option<forma_kernel::ClipboardPayload> {
+        if !self
+            .clipboard_authorized
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let mtm = objc2::MainThreadMarker::new()?;
+        crate::macos::ffi::read_pasteboard_payload(mtm)
+    }
+
+    fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let authorized = self
+            .clipboard_authorized
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::guard_clipboard_payload_write(authorized, payload)?;
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "NSPasteboard requires the main thread",
+            ));
+        };
+        crate::macos::ffi::write_pasteboard_payload(mtm, payload)
+    }
+
     fn open_file_dialog(&mut self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
         let authorized = self
             .file_dialog_authorized

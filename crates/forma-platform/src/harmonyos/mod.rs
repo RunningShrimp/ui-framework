@@ -110,6 +110,33 @@ mod stub {
             pub fn attach_window(&mut self, _window: OpaqueWindowHandle) -> Result<(), FormaError> {
                 Err(capability_denied(EXT, REASON))
             }
+
+            /// 读取 HarmonyOS 剪贴板富载荷(非 ohos 目标恒返回 `CapabilityDenied`)。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn read_clipboard_payload(
+                &self,
+            ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+                crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+            }
+
+            /// 写入 HarmonyOS 剪贴板富载荷(非 ohos 目标恒返回 `CapabilityDenied`)。
+            ///
+            /// # Errors
+            /// 载荷非法返回 [`FormaError::InvalidOperation`]；否则返回 [`FormaError::CapabilityDenied`]。
+            pub fn write_clipboard_payload(
+                &mut self,
+                payload: &forma_kernel::ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+            }
+
+            /// 排空跨窗口拖放事件(非 ohos 目标恒空)。
+            #[must_use]
+            pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+                Vec::new()
+            }
         }
     }
 }
@@ -163,6 +190,51 @@ mod tests {
                 },
             ),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+        let payload = forma_kernel::ClipboardPayload::from_plain_text("ohos");
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.drain_drag_drop_events().is_empty());
+        assert!(matches!(
+            crate::harmonyos::pc_ffi::validate_udmf_drag_allowed(
+                crate::harmonyos::HarmonyFormFactor::Mobile
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(
+            crate::harmonyos::pc_ffi::validate_udmf_drag_allowed(
+                crate::harmonyos::HarmonyFormFactor::Pc2In1
+            )
+            .is_ok()
+        );
+        let drop_ev = crate::harmonyos::UdmfDropPayload {
+            mime_types: vec!["text/uri-list".to_owned()],
+            text: Some("hi".to_owned()),
+            uri_list: vec!["file:///tmp/ohos.txt".to_owned()],
+            point: (10.0, 20.0),
+        }
+        .into_unified_drop()
+        .unwrap();
+        assert!(matches!(
+            drop_ev,
+            forma_kernel::DragDropEvent::Drop(p, 10.0, 20.0)
+                if p.plain_text.as_deref() == Some("hi") && p.file_uris == vec!["file:///tmp/ohos.txt".to_owned()]
+        ));
+        let bad_drop = crate::harmonyos::UdmfDropPayload {
+            mime_types: vec!["text/uri-list".to_owned()],
+            text: None,
+            uri_list: vec!["file:///tmp/bad\0.txt".to_owned()],
+            point: (1.0, 2.0),
+        };
+        assert!(matches!(
+            bad_drop.into_unified_drop(),
+            Err(FormaError::InvalidOperation { .. })
         ));
     }
 }

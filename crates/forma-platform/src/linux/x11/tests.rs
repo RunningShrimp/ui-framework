@@ -19,7 +19,6 @@ use forma_runtime::{
     WindowSpec,
 };
 
-use super::dnd::parse_uri_list;
 use super::input::{
     X11_CONTROL_MASK, X11_MOD1_MASK, X11_MOD4_MASK, X11_SHIFT_MASK, decode_x11_button,
     decode_x11_key,
@@ -28,6 +27,7 @@ use super::wire::{
     allocate_xid, parse_display_target, parse_xauthority_entries, select_xauth_cookie,
 };
 use super::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11Surface};
+use crate::common::clipboard_codec::parse_uri_list_paths as parse_uri_list;
 
 const TEST_COOKIE: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01,
@@ -48,6 +48,7 @@ struct MockState {
     created_windows: Vec<(u32, u16, u16)>,
     mapped_windows: Vec<u32>,
     changed_properties: Vec<(u32, String, Vec<u8>)>,
+    change_property_modes: Vec<(String, u8, usize)>,
     configured_sizes: Vec<(u32, u16, u16)>,
     put_images: Vec<PutImageRecord>,
     selection_owner: Option<(u32, String)>,
@@ -55,6 +56,7 @@ struct MockState {
     selection_notify_sent: bool,
     xdnd_status_accepted: Option<bool>,
     xdnd_finished_sent: bool,
+    xdnd_finished_count: usize,
     destroyed_windows: Vec<u32>,
     freed_gcs: Vec<u32>,
 }
@@ -70,6 +72,8 @@ struct MockConfig {
     get_property_mode: GetPropertyMode,
     queued_events: Arc<Mutex<Vec<[u8; 32]>>>,
     keyboard_map: BTreeMap<u8, u32>,
+    forward_selection_request: bool,
+    drop_incr_target: Option<String>,
 }
 
 #[derive(Clone)]
@@ -417,8 +421,15 @@ impl MockX11Server {
                         let prop_name = atom_names.get(&prop).cloned().unwrap_or_default();
                         let mut guard = st.lock().unwrap();
                         if prop_name == "FORMA_CLIPBOARD" || prop_name == "CLIP_REPLY" {
-                            guard.clipboard_bytes = data.clone();
+                            if data0 == 2 {
+                                guard.clipboard_bytes.extend_from_slice(&data);
+                            } else {
+                                guard.clipboard_bytes = data.clone();
+                            }
                         }
+                        guard
+                            .change_property_modes
+                            .push((prop_name.clone(), data0, data.len()));
                         guard.changed_properties.push((wid, prop_name, data));
                     }
                     20 => {
@@ -433,32 +444,36 @@ impl MockX11Server {
                                 *guard.get("INCR").unwrap_or(&200),
                             )
                         };
-                        let (val_type, bytes_after, data) = match &cfg.get_property_mode {
-                            GetPropertyMode::Normal => {
-                                let bytes = if prop_name == "FORMA_XDND" {
-                                    b"file:///tmp/a%20b.txt\r\n# comment\r\n".to_vec()
-                                } else {
-                                    st.lock().unwrap().clipboard_bytes.clone()
-                                };
-                                (utf8_atom, 0u32, bytes)
-                            }
-                            GetPropertyMode::TwoChunks { part1, part2 } => {
-                                get_prop_calls += 1;
-                                if long_offset == 0 && get_prop_calls == 1 {
-                                    (utf8_atom, part2.len() as u32, part1.clone())
-                                } else {
-                                    (utf8_atom, 0u32, part2.clone())
+                        let (val_type, bytes_after, data) = if prop_name == "INCR" {
+                            (incr_atom, 0u32, vec![0u8; 4])
+                        } else {
+                            match &cfg.get_property_mode {
+                                GetPropertyMode::Normal => {
+                                    let bytes = if prop_name == "FORMA_XDND" {
+                                        b"file:///tmp/a%20b.txt\r\n# comment\r\n".to_vec()
+                                    } else {
+                                        st.lock().unwrap().clipboard_bytes.clone()
+                                    };
+                                    (utf8_atom, 0u32, bytes)
                                 }
+                                GetPropertyMode::TwoChunks { part1, part2 } => {
+                                    get_prop_calls += 1;
+                                    if long_offset == 0 && get_prop_calls == 1 {
+                                        (utf8_atom, part2.len() as u32, part1.clone())
+                                    } else {
+                                        (utf8_atom, 0u32, part2.clone())
+                                    }
+                                }
+                                GetPropertyMode::UnalignedChunk { chunk, bytes_after } => {
+                                    (utf8_atom, *bytes_after, chunk.clone())
+                                }
+                                GetPropertyMode::OversizedBytesAfter => (
+                                    utf8_atom,
+                                    (MAX_CLIPBOARD_BYTES + 64) as u32,
+                                    b"abc".to_vec(),
+                                ),
+                                GetPropertyMode::Incr => (incr_atom, 0u32, vec![0u8; 4]),
                             }
-                            GetPropertyMode::UnalignedChunk { chunk, bytes_after } => {
-                                (utf8_atom, *bytes_after, chunk.clone())
-                            }
-                            GetPropertyMode::OversizedBytesAfter => (
-                                utf8_atom,
-                                (MAX_CLIPBOARD_BYTES + 64) as u32,
-                                b"abc".to_vec(),
-                            ),
-                            GetPropertyMode::Incr => (incr_atom, 0u32, vec![0u8; 4]),
                         };
                         let padded_len = data.len() + pad4(data.len());
                         let mut rep = vec![0u8; 32 + padded_len];
@@ -490,13 +505,37 @@ impl MockX11Server {
                         let sel = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                         let target = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                         let prop = u32::from_le_bytes(payload[12..16].try_into().unwrap());
-                        let mut ev = [0u8; 32];
-                        ev[0] = 31; // SelectionNotify
-                        ev[8..12].copy_from_slice(&req_win.to_le_bytes());
-                        ev[12..16].copy_from_slice(&sel.to_le_bytes());
-                        ev[16..20].copy_from_slice(&target.to_le_bytes());
-                        ev[20..24].copy_from_slice(&prop.to_le_bytes());
-                        let _ = stream.write_all(&ev);
+                        let sel_name = atom_names.get(&sel).cloned().unwrap_or_default();
+                        let target_name = atom_names.get(&target).cloned().unwrap_or_default();
+                        if cfg.drop_incr_target.as_deref() == Some(target_name.as_str())
+                            && sel_name == "XdndSelection"
+                        {
+                            let incr_prop = *atoms_map.lock().unwrap().get("INCR").unwrap_or(&200);
+                            let mut ev = [0u8; 32];
+                            ev[0] = 31;
+                            ev[8..12].copy_from_slice(&req_win.to_le_bytes());
+                            ev[12..16].copy_from_slice(&sel.to_le_bytes());
+                            ev[16..20].copy_from_slice(&target.to_le_bytes());
+                            ev[20..24].copy_from_slice(&incr_prop.to_le_bytes());
+                            let _ = stream.write_all(&ev);
+                        } else if cfg.forward_selection_request && sel_name == "CLIPBOARD" {
+                            let mut ev = [0u8; 32];
+                            ev[0] = 30; // SelectionRequest
+                            ev[8..12].copy_from_slice(&req_win.to_le_bytes());
+                            ev[12..16].copy_from_slice(&req_win.to_le_bytes());
+                            ev[16..20].copy_from_slice(&sel.to_le_bytes());
+                            ev[20..24].copy_from_slice(&target.to_le_bytes());
+                            ev[24..28].copy_from_slice(&prop.to_le_bytes());
+                            let _ = stream.write_all(&ev);
+                        } else {
+                            let mut ev = [0u8; 32];
+                            ev[0] = 31; // SelectionNotify
+                            ev[8..12].copy_from_slice(&req_win.to_le_bytes());
+                            ev[12..16].copy_from_slice(&sel.to_le_bytes());
+                            ev[16..20].copy_from_slice(&target.to_le_bytes());
+                            ev[20..24].copy_from_slice(&prop.to_le_bytes());
+                            let _ = stream.write_all(&ev);
+                        }
                     }
                     25 => {
                         // SendEvent
@@ -504,6 +543,9 @@ impl MockX11Server {
                         let code = ev[0] & 0x7F;
                         if code == 31 {
                             st.lock().unwrap().selection_notify_sent = true;
+                            if cfg.forward_selection_request {
+                                let _ = stream.write_all(ev);
+                            }
                         } else if code == 33 {
                             let msg_type = u32::from_le_bytes(ev[8..12].try_into().unwrap());
                             let name = atom_names.get(&msg_type).cloned().unwrap_or_default();
@@ -511,7 +553,9 @@ impl MockX11Server {
                                 let flags = u32::from_le_bytes(ev[16..20].try_into().unwrap());
                                 st.lock().unwrap().xdnd_status_accepted = Some((flags & 1) != 0);
                             } else if name == "XdndFinished" {
-                                st.lock().unwrap().xdnd_finished_sent = true;
+                                let mut guard = st.lock().unwrap();
+                                guard.xdnd_finished_sent = true;
+                                guard.xdnd_finished_count += 1;
                             }
                         }
                     }
@@ -698,6 +742,8 @@ fn default_mock_config() -> MockConfig {
         get_property_mode: GetPropertyMode::Normal,
         queued_events: Arc::new(Mutex::new(Vec::new())),
         keyboard_map,
+        forward_selection_request: false,
+        drop_incr_target: None,
     }
 }
 
@@ -1528,4 +1574,194 @@ fn x11_horizontal_wheel_buttons_6_and_7_preserve_scroll_dx() {
     assert_eq!(right.scroll_delta_x, Some(32.0));
     assert_eq!(right.scroll_delta_y, None);
     assert!(right.ignore_release);
+}
+
+#[test]
+fn x11_clipboard_payload_text_html_image_roundtrip() {
+    use forma_kernel::{ClipboardPayload, ImageBuffer};
+
+    // 1. Chunked ChangeProperty with 16 KiB max_request_bytes -> Replace (mode 0) + Append (mode 2).
+    let mut cfg = default_mock_config();
+    cfg.max_request_words = 4096; // 16 KiB max request
+    cfg.forward_selection_request = true;
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("RichClip", 64, 64)).unwrap();
+    let wid = x11.window_xid(id).unwrap();
+    let bmp_img = ImageBuffer::new(300, 260, vec![0x7Au8; 300 * 260 * 4]); // 312 KiB RGBA -> > 16 KiB BMP
+    let payload = ClipboardPayload {
+        plain_text: Some("hello X11 世界".to_owned()),
+        html: Some("<b>X11</b>".to_owned()),
+        image_rgba: Some(bmp_img.clone()),
+        file_uris: vec!["file:///tmp/x11%20file.txt".to_owned()],
+    };
+    x11.set_clipboard_payload(true, &payload).unwrap();
+
+    // Verify self-owned round-trip via TARGETS + chunked ChangeProperty + GetProperty.
+    let got = x11.request_clipboard_payload().unwrap().unwrap();
+    assert_eq!(got.plain_text, payload.plain_text);
+    assert_eq!(got.html, payload.html);
+    assert_eq!(
+        got.image_rgba
+            .as_ref()
+            .map(|i| (i.width, i.height, i.rgba.len())),
+        Some((bmp_img.width, bmp_img.height, bmp_img.rgba.len()))
+    );
+    assert_eq!(got.image_rgba.as_ref().unwrap().rgba, bmp_img.rgba);
+    assert_eq!(got.file_uris, payload.file_uris);
+
+    // Explicitly exercise chunked BMP transfer via ChangeProperty(mode=0 then mode=2) and empty Replace.
+    let bmp_bytes = crate::common::clipboard_codec::encode_bmp_rgba32(&bmp_img).unwrap();
+    let prop = x11.conn_mut().intern_atom("CLIP_REPLY").unwrap();
+    let bmp_atom = x11.conn_mut().intern_atom("image/bmp").unwrap();
+    server.state.lock().unwrap().change_property_modes.clear();
+    x11.conn_mut()
+        .change_property_chunked(
+            wid,
+            prop,
+            bmp_atom,
+            8,
+            &bmp_bytes,
+            forma_kernel::MAX_CLIPBOARD_IMAGE_WIRE_BYTES,
+        )
+        .unwrap();
+    // Empty payload still emits exactly one Replace (mode 0) packet.
+    x11.conn_mut()
+        .change_property_chunked(wid, prop, bmp_atom, 8, &[], MAX_CLIPBOARD_BYTES)
+        .unwrap();
+    x11.resize_window(id, 64, 64).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        let st = server.state.lock().unwrap();
+        let clip_modes: Vec<(u8, usize)> = st
+            .change_property_modes
+            .iter()
+            .filter(|(name, _, _)| name == "CLIP_REPLY")
+            .map(|(_, mode, len)| (*mode, *len))
+            .collect();
+        assert!(
+            clip_modes.len() >= 3,
+            "expected Replace + Append(s) + empty Replace, got {clip_modes:?}"
+        );
+        assert_eq!(clip_modes[0].0, 0);
+        assert_eq!(clip_modes[1].0, 2);
+        assert_eq!(clip_modes.last().copied(), Some((0, 0)));
+    }
+
+    // Oversized write rejected without clobbering existing selection.
+    let oversized = ClipboardPayload::from_plain_text("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+    assert!(matches!(
+        x11.set_clipboard_payload(true, &oversized),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    let still = x11.request_clipboard_payload().unwrap().unwrap();
+    assert_eq!(still.plain_text, payload.plain_text);
+
+    // max_request_bytes < 28 rejected cleanly.
+    let orig_max = x11.conn_mut().setup.max_request_bytes;
+    x11.conn_mut().setup.max_request_bytes = 24;
+    assert!(matches!(
+        x11.conn_mut()
+            .change_property_chunked(wid, prop, bmp_atom, 8, b"abcd", 1024),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    x11.conn_mut().setup.max_request_bytes = orig_max;
+}
+
+#[test]
+fn x11_drag_drop_event_sequence_delivers_uris() {
+    use forma_kernel::DragDropEvent;
+
+    let mut cfg = default_mock_config();
+    cfg.drop_incr_target = Some("image/png".to_owned());
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("XdndRich", 200, 150)).unwrap();
+    let wid = x11.window_xid(id).unwrap();
+    let src_win = 0x5555u32;
+
+    // Synthetic ICCCM ConfigureNotify (send_event bit 0x80) sets window origin to (100, 50).
+    let mut ev_cfg = [0u8; 32];
+    ev_cfg[0] = 22 | 0x80; // EV_CONFIGURE_NOTIFY | send_event
+    ev_cfg[8..12].copy_from_slice(&wid.to_le_bytes());
+    ev_cfg[16..18].copy_from_slice(&100i16.to_le_bytes());
+    ev_cfg[18..20].copy_from_slice(&50i16.to_le_bytes());
+    ev_cfg[20..22].copy_from_slice(&200u16.to_le_bytes());
+    ev_cfg[22..24].copy_from_slice(&150u16.to_le_bytes());
+
+    let uri_atom = server.atom("text/uri-list");
+    let html_atom = server.atom("text/html");
+    let png_atom = server.atom("image/png");
+    let mut ev_enter = [0u8; 32];
+    ev_enter[0] = 33;
+    ev_enter[1] = 32;
+    ev_enter[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_enter[8..12].copy_from_slice(&server.atom("XdndEnter").to_le_bytes());
+    ev_enter[12..16].copy_from_slice(&src_win.to_le_bytes());
+    ev_enter[20..24].copy_from_slice(&uri_atom.to_le_bytes());
+    ev_enter[24..28].copy_from_slice(&html_atom.to_le_bytes());
+    ev_enter[28..32].copy_from_slice(&png_atom.to_le_bytes());
+
+    let mut ev_pos = [0u8; 32];
+    ev_pos[0] = 33;
+    ev_pos[1] = 32;
+    ev_pos[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_pos[8..12].copy_from_slice(&server.atom("XdndPosition").to_le_bytes());
+    ev_pos[12..16].copy_from_slice(&src_win.to_le_bytes());
+    let packed_xy = ((130u32) << 16) | 85u32; // root (130, 85) -> local (30, 35)
+    ev_pos[20..24].copy_from_slice(&packed_xy.to_le_bytes());
+
+    let mut ev_drop = [0u8; 32];
+    ev_drop[0] = 33;
+    ev_drop[1] = 32;
+    ev_drop[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_drop[8..12].copy_from_slice(&server.atom("XdndDrop").to_le_bytes());
+    ev_drop[12..16].copy_from_slice(&src_win.to_le_bytes());
+
+    for ev in [ev_cfg, ev_enter, ev_pos] {
+        server.queued_events.lock().unwrap().push(ev);
+    }
+    server.push_event_and_sync(ev_drop);
+    let _ = x11.poll();
+    // Wait for uri-list SelectionNotify then html SelectionNotify (mock replies to both).
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = x11.poll();
+    }
+    let events = x11.drain_drag_drop_events(id);
+    assert_eq!(
+        events.len(),
+        3,
+        "expected Enter->Over->Drop, got {events:?}"
+    );
+    assert!(matches!(
+        &events[0],
+        DragDropEvent::Enter(mimes, _, _) if mimes.contains(&"text/uri-list".to_owned()) && mimes.contains(&"text/html".to_owned())
+    ));
+    assert!(matches!(
+        &events[1],
+        DragDropEvent::Over(x, y) if (*x - 30.0).abs() < 1e-3 && (*y - 35.0).abs() < 1e-3
+    ));
+    assert!(matches!(
+        &events[2],
+        DragDropEvent::Drop(p, x, y)
+            if p.file_uris == vec!["file:///tmp/a%20b.txt".to_owned()] && (*x - 30.0).abs() < 1e-3 && (*y - 35.0).abs() < 1e-3
+    ));
+    x11.resize_window(id, 200, 150).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(server.state.lock().unwrap().xdnd_finished_count, 1);
+
+    // XdndLeave after Enter emits Leave cleanly.
+    let mut ev_leave = [0u8; 32];
+    ev_leave[0] = 33;
+    ev_leave[1] = 32;
+    ev_leave[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_leave[8..12].copy_from_slice(&server.atom("XdndLeave").to_le_bytes());
+    ev_leave[12..16].copy_from_slice(&src_win.to_le_bytes());
+    server.queued_events.lock().unwrap().push(ev_enter);
+    server.push_event_and_sync(ev_leave);
+    let _ = x11.poll();
+    let leave_events = x11.drain_drag_drop_events(id);
+    assert_eq!(leave_events.len(), 2);
+    assert!(matches!(leave_events[1], DragDropEvent::Leave));
 }

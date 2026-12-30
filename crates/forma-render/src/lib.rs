@@ -1238,6 +1238,160 @@ mod cpu_backend {
         Ok(out)
     }
 
+    /// 解码有界 8-bit 非隔行 `RGBA`/`RGB`/`Grayscale` PNG 为 [`PixelBuffer`]（`SPEC-V4-04-R2`）。
+    ///
+    /// 防解压炸弹与畸形载荷（全部校验在分配像素缓冲前完成）。
+    ///
+    /// # Errors
+    /// 超出线长度/像素上限/尺寸上限、隔行、非 8-bit、索引色/`GrayscaleAlpha` 或解码失败时
+    /// 返回 [`FormaError::InvalidOperation`]。
+    #[cfg(feature = "png")]
+    pub fn decode_png(
+        bytes: &[u8],
+        max_wire_bytes: usize,
+        max_dim: u32,
+        max_bytes: usize,
+    ) -> Result<PixelBuffer, FormaError> {
+        if bytes.len() > max_wire_bytes {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "png wire bytes exceed limit ({} > {max_wire_bytes})",
+                    bytes.len()
+                ),
+            });
+        }
+        let limits = png::Limits { bytes: max_bytes };
+        let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
+        // Ignore ancillary text/ICC chunks so clipboard PNG bombs cannot inflate metadata buffers.
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| FormaError::InvalidOperation {
+                reason: format!("png header: {e}"),
+            })?;
+        let info = reader.info();
+        let (width, height) = (info.width, info.height);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("png dimensions out of bounds: {width}x{height} (max {max_dim})"),
+            });
+        }
+        if info.bit_depth != png::BitDepth::Eight {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unsupported png bit depth: {:?}", info.bit_depth),
+            });
+        }
+        if info.interlaced {
+            return Err(FormaError::InvalidOperation {
+                reason: "interlaced png is not supported".to_owned(),
+            });
+        }
+        let color_type = info.color_type;
+        if !matches!(
+            color_type,
+            png::ColorType::Rgba | png::ColorType::Rgb | png::ColorType::Grayscale
+        ) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unsupported png color type: {color_type:?}"),
+            });
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png pixel count overflow".to_owned(),
+            })?;
+        if pixel_count > max_bytes / 4 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("png decoded RGBA exceeds limit ({pixel_count} px)"),
+            });
+        }
+        let rgba_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png RGBA byte length overflow".to_owned(),
+            })?;
+        let scratch_len = reader
+            .output_buffer_size()
+            .filter(|&sz| sz <= max_bytes)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png output buffer size missing or exceeds limit".to_owned(),
+            })?;
+        let mut scratch = vec![0u8; scratch_len];
+        let out_info =
+            reader
+                .next_frame(&mut scratch)
+                .map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("png data: {e}"),
+                })?;
+        let frame_bytes = out_info.buffer_size();
+        if frame_bytes > scratch.len() {
+            return Err(FormaError::InvalidOperation {
+                reason: "png decoded frame exceeds pre-allocated buffer".to_owned(),
+            });
+        }
+        let src = &scratch[..frame_bytes];
+        let rgba = match color_type {
+            png::ColorType::Rgba => {
+                if src.len() != rgba_len {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png RGBA length mismatch: got {}, expected {rgba_len}",
+                            src.len()
+                        ),
+                    });
+                }
+                src.to_vec()
+            }
+            png::ColorType::Rgb => {
+                let expected =
+                    pixel_count
+                        .checked_mul(3)
+                        .ok_or_else(|| FormaError::InvalidOperation {
+                            reason: "png RGB length overflow".to_owned(),
+                        })?;
+                if src.len() != expected {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png RGB length mismatch: got {}, expected {expected}",
+                            src.len()
+                        ),
+                    });
+                }
+                let mut out = Vec::with_capacity(rgba_len);
+                for px in src.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                if src.len() != pixel_count {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png grayscale length mismatch: got {}, expected {pixel_count}",
+                            src.len()
+                        ),
+                    });
+                }
+                let mut out = Vec::with_capacity(rgba_len);
+                for &g in src {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            _ => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("unsupported png color type: {color_type:?}"),
+                });
+            }
+        };
+        Ok(PixelBuffer {
+            width,
+            height,
+            rgba,
+        })
+    }
+
     /// 环境变量 opt-in 通道:`FORMA_GPU=1`(或 `true`,大小写不敏感)请求 GPU 后端。
     /// 其余值与未设置均返回 `false`(ADR-011 M4:默认恒 CPU,保产物逐字节确定性)。
     #[must_use]
@@ -2734,10 +2888,158 @@ mod cpu_backend {
                 "font cache must retain active entries instead of wiping pool"
             );
         }
+
+        #[cfg(feature = "png")]
+        #[test]
+        fn decode_png_rejects_bombs_interlaced_indexed_and_non_8bit() {
+            // Valid RGBA8 round-trip.
+            let src = PixelBuffer {
+                width: 2,
+                height: 2,
+                rgba: vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 10, 20, 30, 0],
+            };
+            let encoded = encode_png(&src).unwrap();
+            let decoded = decode_png(&encoded, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded, src);
+
+            // Valid RGB8 expands alpha to 255.
+            let mut rgb_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut rgb_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[12, 34, 56]).unwrap();
+            }
+            let decoded_rgb = decode_png(&rgb_bytes, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded_rgb.rgba, vec![12, 34, 56, 255]);
+
+            // Valid Grayscale8 expands RGB=g, alpha=255.
+            let mut gray_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut gray_bytes, 1, 1);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[99]).unwrap();
+            }
+            let decoded_gray = decode_png(&gray_bytes, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded_gray.rgba, vec![99, 99, 99, 255]);
+
+            // Reject wire size exceeded.
+            assert!(matches!(
+                decode_png(&encoded, encoded.len() - 1, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            // Reject dim > max_dim (IHDR bomb).
+            assert!(matches!(
+                decode_png(&encoded, 4096, 1, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            // Reject decoded bytes > max_bytes.
+            assert!(matches!(
+                decode_png(&encoded, 4096, 64, 12),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject Indexed color type.
+            let mut idx_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut idx_bytes, 1, 1);
+                enc.set_color(png::ColorType::Indexed);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_palette(vec![255, 0, 0]);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&idx_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject GrayscaleAlpha.
+            let mut ga_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut ga_bytes, 1, 1);
+                enc.set_color(png::ColorType::GrayscaleAlpha);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[128, 255]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&ga_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject 16-bit depth.
+            let mut b16_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut b16_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Sixteen);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0; 8]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&b16_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject interlaced PNG (Adam7).
+            let mut interlace_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut interlace_bytes, 2, 2);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_source_gamma(png::ScaledFloat::new(1.0 / 2.2));
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0; 16]).unwrap();
+            }
+            // Flip IHDR interlace byte (offset 8 sig + 4 len + 4 type + 12 = 28) and recompute CRC.
+            interlace_bytes[28] = 1;
+            let ihdr_crc = {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in &interlace_bytes[12..29] {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if (crc & 1) != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            };
+            interlace_bytes[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
+            assert!(matches!(
+                decode_png(&interlace_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Ancillary zTXt chunk is ignored safely (never decompressed) within max_wire_bytes,
+            // while still rejected if it pushes the encoded PNG over max_wire_bytes.
+            let mut ztxt_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut ztxt_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.add_ztxt_chunk("bomb".to_owned(), "A".repeat(4096))
+                    .unwrap();
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[1, 2, 3, 255]).unwrap();
+            }
+            let ztxt_decoded = decode_png(&ztxt_bytes, 16 * 1024, 64, 256).unwrap();
+            assert_eq!(ztxt_decoded.rgba, vec![1, 2, 3, 255]);
+            assert!(matches!(
+                decode_png(&ztxt_bytes, ztxt_bytes.len() - 1, 64, 256),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+        }
     }
 }
 
-#[cfg(all(feature = "vello-cpu", feature = "png"))]
-pub use cpu_backend::encode_png;
 #[cfg(feature = "vello-cpu")]
 pub use cpu_backend::{CpuBackend, gpu_env_requested, make_backend, make_backend_named};
+#[cfg(all(feature = "vello-cpu", feature = "png"))]
+pub use cpu_backend::{decode_png, encode_png};

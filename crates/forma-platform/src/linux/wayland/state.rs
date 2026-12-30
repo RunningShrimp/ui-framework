@@ -1640,6 +1640,226 @@ pub(super) fn decode_clipboard_bytes(bytes: &[u8]) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
+/// Selects `"text/html"` when advertised by a `wl_data_offer`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn select_html_mime(mimes: &[String]) -> Option<&'static str> {
+    mimes
+        .iter()
+        .any(|m| m == "text/html")
+        .then_some("text/html")
+}
+
+/// Selects the preferred image MIME type (`image/png` when `clipboard-png` is enabled, else `image/bmp`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn select_preferred_image_mime(mimes: &[String]) -> Option<&'static str> {
+    let order: [&'static str; 3] = if cfg!(feature = "clipboard-png") {
+        ["image/png", "image/bmp", "image/x-bmp"]
+    } else {
+        ["image/bmp", "image/x-bmp", "image/png"]
+    };
+    order
+        .into_iter()
+        .find(|&candidate| mimes.iter().any(|m| m == candidate))
+}
+
+/// Selects `"text/uri-list"` when advertised by a `wl_data_offer`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn select_uri_list_mime(mimes: &[String]) -> Option<&'static str> {
+    mimes
+        .iter()
+        .any(|m| m == "text/uri-list")
+        .then_some("text/uri-list")
+}
+
+/// Deduplicates and selects at most 4 preferred MIME types across text/html/image/uri-list.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn collect_supported_mimes(mimes: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    for sel in [
+        select_preferred_text_mime(mimes),
+        select_html_mime(mimes),
+        select_preferred_image_mime(mimes),
+        select_uri_list_mime(mimes),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.iter().any(|m| m == sel) {
+            out.push(sel.to_owned());
+        }
+    }
+    out
+}
+
+/// Pre-encoded outgoing Wayland clipboard representations (zero `unsafe`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EncodedClipboard {
+    pub(super) payload: forma_kernel::ClipboardPayload,
+    pub(super) png_bytes: Option<Vec<u8>>,
+    pub(super) bmp_bytes: Option<Vec<u8>>,
+    pub(super) uri_list_bytes: Option<Vec<u8>>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl EncodedClipboard {
+    pub(super) fn encode(
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<Self, forma_kernel::FormaError> {
+        payload.validate()?;
+        let (png_bytes, bmp_bytes) = match payload.image_rgba.as_ref() {
+            Some(img) => {
+                let png = match crate::common::clipboard_codec::encode_png_rgba(img) {
+                    Ok(bytes) => Some(bytes),
+                    Err(forma_kernel::FormaError::CapabilityDenied { .. }) => None,
+                    Err(err) => return Err(err),
+                };
+                let bmp = Some(crate::common::clipboard_codec::encode_bmp_rgba32(img)?);
+                (png, bmp)
+            }
+            None => (None, None),
+        };
+        let uri_list_bytes = if payload.file_uris.is_empty() {
+            None
+        } else {
+            Some(crate::common::clipboard_codec::encode_uri_list(
+                &payload.file_uris,
+            )?)
+        };
+        Ok(Self {
+            payload: payload.clone(),
+            png_bytes,
+            bmp_bytes,
+            uri_list_bytes,
+        })
+    }
+
+    pub(super) fn offered_mimes(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.payload.plain_text.is_some() {
+            out.push("text/plain;charset=utf-8");
+            out.push("text/plain");
+        }
+        if self.payload.html.is_some() {
+            out.push("text/html");
+        }
+        if self.png_bytes.is_some() {
+            out.push("image/png");
+        }
+        if self.bmp_bytes.is_some() {
+            out.push("image/bmp");
+        }
+        if self.uri_list_bytes.is_some() {
+            out.push("text/uri-list");
+        }
+        out
+    }
+
+    pub(super) fn bytes_for_mime(&self, mime: &str) -> Option<Vec<u8>> {
+        match mime {
+            "text/plain;charset=utf-8" | "UTF8_STRING" | "text/plain" => self
+                .payload
+                .plain_text
+                .as_ref()
+                .map(|s| s.as_bytes().to_vec()),
+            "text/html" => self.payload.html.as_ref().map(|s| s.as_bytes().to_vec()),
+            "image/png" => self.png_bytes.clone(),
+            "image/bmp" | "image/x-bmp" => self.bmp_bytes.clone(),
+            "text/uri-list" => self.uri_list_bytes.clone(),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes one received Wayland MIME chunk into `payload` using bounded wire limits.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+pub(super) fn max_wire_for_mime(mime: &str) -> usize {
+    if mime == "text/html" {
+        forma_kernel::MAX_CLIPBOARD_HTML_WIRE_BYTES
+    } else if matches!(mime, "image/png" | "image/bmp" | "image/x-bmp") {
+        forma_kernel::MAX_CLIPBOARD_IMAGE_WIRE_BYTES
+    } else {
+        forma_kernel::MAX_CLIPBOARD_BYTES
+    }
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+pub(super) fn apply_mime_bytes_to_payload(
+    payload: &mut forma_kernel::ClipboardPayload,
+    mime: &str,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty() || bytes.len() > max_wire_for_mime(mime) {
+        return false;
+    }
+    match mime {
+        "text/plain;charset=utf-8" | "UTF8_STRING" | "text/plain" => {
+            if let Some(text) = decode_clipboard_bytes(bytes) {
+                payload.plain_text = Some(text);
+                return true;
+            }
+        }
+        "text/html" => {
+            if let Ok(html) = std::str::from_utf8(bytes)
+                && html.len() <= forma_kernel::MAX_CLIPBOARD_BYTES
+            {
+                payload.html = Some(html.to_owned());
+                return true;
+            }
+        }
+        "image/png" => {
+            if let Ok(img) = crate::common::clipboard_codec::decode_png_rgba(bytes) {
+                payload.image_rgba = Some(img);
+                return true;
+            }
+        }
+        "image/bmp" | "image/x-bmp" => {
+            if payload.image_rgba.is_none()
+                && let Ok(img) = crate::common::clipboard_codec::decode_bmp_rgba32(bytes)
+            {
+                payload.image_rgba = Some(img);
+                return true;
+            }
+        }
+        "text/uri-list" => {
+            if let Ok(uris) = crate::common::clipboard_codec::parse_uri_list_uris(bytes) {
+                payload.file_uris = uris;
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 /// Bounded Wayland `wl_data_device` clipboard state (zero `unsafe`).
 #[cfg_attr(
     not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
@@ -1648,8 +1868,8 @@ pub(super) fn decode_clipboard_bytes(bytes: &[u8]) -> Option<String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WaylandClipboardState {
     last_input_serial: u32,
-    outgoing_text: Option<String>,
-    cached_selection: Option<String>,
+    outgoing: Option<EncodedClipboard>,
+    cached_payload: Option<forma_kernel::ClipboardPayload>,
 }
 
 #[cfg_attr(
@@ -1661,8 +1881,8 @@ impl WaylandClipboardState {
     pub(super) const fn new() -> Self {
         Self {
             last_input_serial: 0,
-            outgoing_text: None,
-            cached_selection: None,
+            outgoing: None,
+            cached_payload: None,
         }
     }
 
@@ -1677,18 +1897,42 @@ impl WaylandClipboardState {
 
     #[must_use]
     pub(super) fn outgoing_text(&self) -> Option<&str> {
-        self.outgoing_text.as_deref()
+        self.outgoing
+            .as_ref()
+            .and_then(|o| o.payload.plain_text.as_deref())
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    #[must_use]
+    pub(super) fn outgoing_encoded(&self) -> Option<&EncodedClipboard> {
+        self.outgoing.as_ref()
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn set_outgoing_encoded(&mut self, encoded: Option<EncodedClipboard>) {
+        self.outgoing = encoded;
     }
 
     pub(super) fn set_outgoing_text(&mut self, text: Option<String>) -> bool {
         match text {
             Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
-                self.outgoing_text = Some(s);
+                self.outgoing = Some(EncodedClipboard {
+                    payload: forma_kernel::ClipboardPayload::from_plain_text(s),
+                    png_bytes: None,
+                    bmp_bytes: None,
+                    uri_list_bytes: None,
+                });
                 true
             }
             Some(_) => false,
             None => {
-                self.outgoing_text = None;
+                self.outgoing = None;
                 true
             }
         }
@@ -1697,21 +1941,133 @@ impl WaylandClipboardState {
     #[cfg(test)]
     #[must_use]
     pub(super) fn cached_selection(&self) -> Option<&str> {
-        self.cached_selection.as_deref()
+        self.cached_payload
+            .as_ref()
+            .and_then(|p| p.plain_text.as_deref())
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn set_cached_payload(&mut self, payload: Option<forma_kernel::ClipboardPayload>) {
+        self.cached_payload = payload;
     }
 
     pub(super) fn set_cached_selection(&mut self, text: Option<String>) -> bool {
         match text {
             Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
-                self.cached_selection = Some(s);
+                self.cached_payload = Some(forma_kernel::ClipboardPayload::from_plain_text(s));
                 true
             }
             Some(_) => false,
             None => {
-                self.cached_selection = None;
+                self.cached_payload = None;
                 true
             }
         }
+    }
+}
+
+/// Per-window pure-Rust Wayland `wl_data_device` drag-and-drop state (zero `unsafe`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct WaylandDndState {
+    active_window: Option<WindowId>,
+    last_pos: (f32, f32),
+    trackers: std::collections::BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandDndState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            active_window: None,
+            last_pos: (0.0, 0.0),
+            trackers: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn on_enter(&mut self, win: WindowId, mimes: Vec<String>, x: f32, y: f32) {
+        if let Some(prev) = self.active_window.take()
+            && prev != win
+        {
+            let _ = self
+                .trackers
+                .entry(prev)
+                .or_default()
+                .push(forma_kernel::DragDropEvent::Leave);
+        }
+        self.active_window = Some(win);
+        self.last_pos = (x, y);
+        let _ = self
+            .trackers
+            .entry(win)
+            .or_default()
+            .push(forma_kernel::DragDropEvent::Enter(mimes, x, y));
+    }
+
+    pub(super) fn on_motion(&mut self, x: f32, y: f32) {
+        if let Some(win) = self.active_window {
+            self.last_pos = (x, y);
+            let _ = self
+                .trackers
+                .entry(win)
+                .or_default()
+                .push(forma_kernel::DragDropEvent::Over(x, y));
+        }
+    }
+
+    pub(super) fn on_leave(&mut self) {
+        if let Some(win) = self.active_window.take() {
+            let _ = self
+                .trackers
+                .entry(win)
+                .or_default()
+                .push(forma_kernel::DragDropEvent::Leave);
+        }
+    }
+
+    pub(super) fn on_drop_begin(&mut self) -> Option<(WindowId, f32, f32)> {
+        let win = self.active_window.take()?;
+        Some((win, self.last_pos.0, self.last_pos.1))
+    }
+
+    pub(super) fn finish_drop(
+        &mut self,
+        win: WindowId,
+        payload: Option<forma_kernel::ClipboardPayload>,
+        x: f32,
+        y: f32,
+    ) {
+        let ev = match payload {
+            Some(p) if !p.is_empty() && p.validate().is_ok() => {
+                forma_kernel::DragDropEvent::Drop(p, x, y)
+            }
+            _ => forma_kernel::DragDropEvent::Leave,
+        };
+        let _ = self.trackers.entry(win).or_default().push(ev);
+    }
+
+    pub(super) fn remove_window(&mut self, win: WindowId) {
+        if self.active_window == Some(win) {
+            self.active_window = None;
+        }
+        self.trackers.remove(&win);
+    }
+
+    pub(super) fn drain_for_window(&mut self, win: WindowId) -> Vec<forma_kernel::DragDropEvent> {
+        self.trackers
+            .get_mut(&win)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
     }
 }
 

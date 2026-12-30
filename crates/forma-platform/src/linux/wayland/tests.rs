@@ -1810,3 +1810,128 @@ fn wayland_csd_move_and_resize_reject_invalid_state() {
         Err(FormaError::InvalidOperation { .. })
     ));
 }
+
+#[test]
+fn wayland_clipboard_payload_mimes_and_disconnected_honesty() {
+    use forma_kernel::{ClipboardPayload, ImageBuffer, MAX_CLIPBOARD_IMAGE_WIRE_BYTES};
+
+    let mimes = vec![
+        "text/plain".to_owned(),
+        "text/plain;charset=utf-8".to_owned(),
+        "text/html".to_owned(),
+        "image/bmp".to_owned(),
+        "image/png".to_owned(),
+        "text/uri-list".to_owned(),
+        "application/x-custom".to_owned(),
+    ];
+    let selected = super::state::collect_supported_mimes(&mimes);
+    assert_eq!(selected.len(), 4);
+    assert_eq!(selected[0], "text/plain;charset=utf-8");
+    assert_eq!(selected[1], "text/html");
+    assert_eq!(
+        selected[2],
+        if cfg!(feature = "clipboard-png") {
+            "image/png"
+        } else {
+            "image/bmp"
+        }
+    );
+    assert_eq!(selected[3], "text/uri-list");
+    assert_eq!(
+        super::state::max_wire_for_mime("image/bmp"),
+        MAX_CLIPBOARD_IMAGE_WIRE_BYTES
+    );
+
+    let img = ImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]);
+    let payload = ClipboardPayload {
+        plain_text: Some("wl text".to_owned()),
+        html: Some("<i>wl</i>".to_owned()),
+        image_rgba: Some(img.clone()),
+        file_uris: vec!["file:///tmp/wl.txt".to_owned()],
+    };
+    let encoded = super::state::EncodedClipboard::encode(&payload).unwrap();
+    let mut decoded = ClipboardPayload::default();
+    for mime in encoded.offered_mimes() {
+        if mime == "text/plain" || (mime == "image/bmp" && decoded.image_rgba.is_some()) {
+            continue;
+        }
+        let bytes = encoded.bytes_for_mime(mime).unwrap();
+        assert!(super::state::apply_mime_bytes_to_payload(
+            &mut decoded,
+            mime,
+            &bytes
+        ));
+    }
+    // Also verify BMP decoding independently.
+    let mut bmp_only = ClipboardPayload::default();
+    let bmp_bytes = encoded.bmp_bytes.as_ref().unwrap();
+    assert!(super::state::apply_mime_bytes_to_payload(
+        &mut bmp_only,
+        "image/bmp",
+        bmp_bytes
+    ));
+    assert_eq!(
+        bmp_only.image_rgba.as_ref().map(|i| &i.rgba),
+        Some(&img.rgba)
+    );
+    assert_eq!(decoded.plain_text, payload.plain_text);
+    assert_eq!(decoded.html, payload.html);
+    assert_eq!(
+        decoded.image_rgba.as_ref().map(|i| &i.rgba),
+        Some(&img.rgba)
+    );
+    assert_eq!(decoded.file_uris, payload.file_uris);
+
+    // Disconnected WaylandWindowSurface MUST return honest CapabilityDenied (never fake Ok(())).
+    let mut surface = WaylandWindowSurface::new();
+    surface.set_clipboard_authorized(true);
+    assert!(matches!(
+        surface.write_clipboard_payload(&payload),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.read_clipboard_payload(),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+}
+
+#[test]
+fn wayland_drag_drop_event_sequence_delivers_uris() {
+    use forma_kernel::{ClipboardPayload, DragDropEvent};
+
+    let mut dnd = super::state::WaylandDndState::new();
+    let w1 = WindowId(1);
+    let w2 = WindowId(2);
+    dnd.on_enter(w1, vec!["text/uri-list".to_owned()], 12.0, 24.0);
+    dnd.on_motion(36.0, 48.0);
+    let (drop_w, x, y) = dnd.on_drop_begin().unwrap();
+    assert_eq!((drop_w, x, y), (w1, 36.0, 48.0));
+    let uris = vec!["file:///tmp/wl-drop.txt".to_owned()];
+    dnd.finish_drop(
+        drop_w,
+        Some(ClipboardPayload {
+            file_uris: uris.clone(),
+            ..ClipboardPayload::default()
+        }),
+        x,
+        y,
+    );
+    let events = dnd.drain_for_window(w1);
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[0], DragDropEvent::Enter(m, 12.0, 24.0) if m == &vec!["text/uri-list".to_owned()])
+    );
+    assert!(matches!(&events[1], DragDropEvent::Over(36.0, 48.0)));
+    assert!(matches!(&events[2], DragDropEvent::Drop(p, 36.0, 48.0) if p.file_uris == uris));
+    assert!(dnd.drain_for_window(w2).is_empty());
+
+    // Leave transition + window close cleanup.
+    dnd.on_enter(w2, vec!["text/plain".to_owned()], 1.0, 2.0);
+    dnd.on_leave();
+    let leave = dnd.drain_for_window(w2);
+    assert_eq!(leave.len(), 2);
+    assert!(matches!(leave[1], DragDropEvent::Leave));
+    dnd.on_enter(w2, vec!["text/plain".to_owned()], 1.0, 2.0);
+    dnd.remove_window(w2);
+    assert!(dnd.drain_for_window(w2).is_empty());
+}

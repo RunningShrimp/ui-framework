@@ -80,7 +80,7 @@ pub const X11_SUPPORTED: bool = cfg!(all(unix, feature = "linux-x11"));
 
 #[cfg(not(all(unix, feature = "linux-x11")))]
 mod stub {
-    use forma_kernel::FormaError;
+    use forma_kernel::{ClipboardPayload, DragDropEvent, FormaError};
     use forma_runtime::native::NativeEvent;
     use forma_runtime::{ImeCursorRect, WindowId, capability_denied};
 
@@ -179,6 +179,34 @@ mod stub {
             /// Always returns [`FormaError::CapabilityDenied`] on disabled builds.
             pub fn request_clipboard_text(&mut self) -> Result<Option<String>, FormaError> {
                 Err(capability_denied(EXT, REASON))
+            }
+
+            /// Claims `CLIPBOARD` ownership for a rich [`ClipboardPayload`].
+            ///
+            /// # Errors
+            /// Always returns [`FormaError::CapabilityDenied`] on disabled builds.
+            pub fn set_clipboard_payload(
+                &mut self,
+                _authorized: bool,
+                _payload: &ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// Requests current rich `CLIPBOARD` contents.
+            ///
+            /// # Errors
+            /// Always returns [`FormaError::CapabilityDenied`] on disabled builds.
+            pub fn request_clipboard_payload(
+                &mut self,
+            ) -> Result<Option<ClipboardPayload>, FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// Drains unified [`DragDropEvent`]s for the specified window.
+            #[must_use]
+            pub fn drain_drag_drop_events(&mut self, _id: WindowId) -> Vec<DragDropEvent> {
+                Vec::new()
             }
 
             /// Updates IME preedit cursor rectangle for XIM candidate positioning.

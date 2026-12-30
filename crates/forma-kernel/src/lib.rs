@@ -54,14 +54,17 @@ pub use events::{
 };
 pub use extension::{
     AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackendKind, COARSE_MIN_HIT_DP,
-    COLOR_ROLE_COUNT, ColorRole, ColorScheme, CommandItem, CommandTree, ContrastMode,
-    EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST, FileDialogRequest,
-    FilePickerRequest, FrameStats, GlyphRunData, ImageBuffer, ImageFit, KeyModifiers,
-    LuminanceStats, MAX_CLIPBOARD_BYTES, MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES,
-    MAX_TOUCH_POINTS, NativeBackdrop, OsShellBridge, Paint, PickerFuture, PixelBuffer,
-    PointerButton, PointerPrecision, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend,
-    RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA,
-    SceneItem, Size, Stroke, SurfaceRole, TouchBatch, TouchPoint, WindowChromeSpec, contrast_ratio,
+    COLOR_ROLE_COUNT, ClipboardPayload, ColorRole, ColorScheme, CommandItem, CommandTree,
+    ContrastMode, DragDropEvent, EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP,
+    FOCUS_RING_MIN_CONTRAST, FileDialogRequest, FilePickerRequest, FrameStats, GlyphRunData,
+    ImageBuffer, ImageFit, KeyModifiers, LuminanceStats, MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_FILE_URIS, MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES,
+    MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES, MAX_TOUCH_POINTS, NativeBackdrop, OsShellBridge,
+    Paint, PickerFuture, PixelBuffer, PointerButton, PointerPrecision, PositionedGlyph,
+    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, ResolvedMaterial,
+    ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA, SceneItem, Size, Stroke, SurfaceRole,
+    TouchBatch, TouchPoint, WindowChromeSpec, contrast_ratio, validate_clipboard_payload,
     validate_clipboard_text,
 };
 

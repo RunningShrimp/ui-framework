@@ -342,6 +342,55 @@ mod stub {
             pub fn pixel_buffer(&self) -> Option<OpaqueBufferHandle> {
                 None
             }
+
+            /// 读取 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn read_clipboard_payload(
+                &self,
+            ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+                Err(capability_denied("clipboard", REASON))
+            }
+
+            /// 写入 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn write_clipboard_payload(
+                &mut self,
+                _payload: &forma_kernel::ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied("clipboard", REASON))
+            }
+
+            /// 发起 iOS 拖放（缺乏 `UIDragInteraction` / `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn start_drag_drop(
+                &mut self,
+                _payload: &forma_kernel::ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied("drag_drop", REASON))
+            }
+
+            /// 空壳接收拖放事件（非 iOS 目标恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn push_drag_drop_event(
+                &mut self,
+                _event: forma_kernel::DragDropEvent,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 排空拖放事件（非 iOS 目标恒空）。
+            #[must_use]
+            pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+                Vec::new()
+            }
         }
     }
 }
@@ -396,6 +445,24 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        let payload = forma_kernel::ClipboardPayload::from_plain_text("x");
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.start_drag_drop(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.push_drag_drop_event(forma_kernel::DragDropEvent::Leave),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.drain_drag_drop_events().is_empty());
     }
 
     #[test]

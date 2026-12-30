@@ -36,7 +36,9 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 
 #[cfg(not(windows))]
 mod stub {
-    use forma_kernel::{CommandTree, FormaError, NativeBackdrop, NodeId};
+    use forma_kernel::{
+        ClipboardPayload, CommandTree, DragDropEvent, FormaError, NativeBackdrop, NodeId,
+    };
     use forma_runtime::{AxAction, ImeCursorRect, WindowId, capability_denied};
 
     use super::decode::{EnvironmentEvent, Win32AxElement};
@@ -178,6 +180,48 @@ mod stub {
             pub fn first_open_window(&self) -> Option<WindowId> {
                 None
             }
+
+            /// 空壳设置剪贴板授权开关。
+            pub fn set_clipboard_authorized(&mut self, _authorized: bool) {}
+
+            /// 空壳富剪贴板读取(恒 `None`)。
+            #[must_use]
+            pub fn read_clipboard_payload(&self, _id: WindowId) -> Option<ClipboardPayload> {
+                None
+            }
+
+            /// 空壳富剪贴板写入。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn write_clipboard_payload(
+                &self,
+                _id: WindowId,
+                _payload: &ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳拖放事件排空。
+            #[must_use]
+            pub fn drain_drag_drop_events(&mut self, _id: WindowId) -> Vec<DragDropEvent> {
+                Vec::new()
+            }
+
+            /// 空壳 `IDropTarget` 探针。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            #[doc(hidden)]
+            pub fn probe_drop_target_sequence(
+                &self,
+                _id: WindowId,
+                _uris: &[String],
+                _x: i32,
+                _y: i32,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
         }
     }
 }
@@ -251,6 +295,19 @@ mod tests {
         assert!(s.take_semantic_actions(&[1]).is_empty());
         assert_eq!(s.handle(WindowId(1)), None);
         assert_eq!(s.first_open_window(), None);
+        assert_eq!(s.read_clipboard_payload(WindowId(1)), None);
+        assert!(matches!(
+            s.write_clipboard_payload(
+                WindowId(1),
+                &forma_kernel::ClipboardPayload::from_plain_text("x")
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.drain_drag_drop_events(WindowId(1)).is_empty());
+        assert!(matches!(
+            s.probe_drop_target_sequence(WindowId(1), &[], 0, 0),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
         let buf = PixelBuffer {
             width: 1,
             height: 1,

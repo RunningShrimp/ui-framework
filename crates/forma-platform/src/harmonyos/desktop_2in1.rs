@@ -360,6 +360,27 @@ impl UdmfDropPayload {
             y: self.point.1,
         })
     }
+
+    /// 校验并转换为全平台统一的 [`forma_kernel::DragDropEvent::Drop`]（`SPEC-V4-04-R2`）。
+    ///
+    /// # Errors
+    /// 坐标非有限或 `ClipboardPayload::validate` 失败时返回 [`FormaError::InvalidOperation`]。
+    pub fn into_unified_drop(self) -> Result<forma_kernel::DragDropEvent, FormaError> {
+        if !self.point.0.is_finite() || !self.point.1.is_finite() {
+            return Err(invalid_desktop("UDMF 拖拽坐标含非有限浮点值"));
+        }
+        let payload = forma_kernel::ClipboardPayload {
+            plain_text: self.text,
+            file_uris: self.uri_list,
+            ..forma_kernel::ClipboardPayload::default()
+        };
+        payload.validate()?;
+        Ok(forma_kernel::DragDropEvent::Drop(
+            payload,
+            self.point.0,
+            self.point.1,
+        ))
+    }
 }
 
 fn invalid_desktop(reason: impl Into<String>) -> FormaError {

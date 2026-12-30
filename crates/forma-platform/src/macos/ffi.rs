@@ -5,34 +5,43 @@
 
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use forma_kernel::{
-    CommandItem, CommandTree, CursorIcon, FileDialogRequest, FilePickerRequest, FormaError,
-    KeyModifiers, PixelBuffer, PointerButton, PointerKind, ScrollPhase,
+    ClipboardPayload, CommandItem, CommandTree, CursorIcon, DragDropEvent, FileDialogRequest,
+    FilePickerRequest, FormaError, ImageBuffer, KeyModifiers, MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_FILE_URIS, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES, PixelBuffer, PointerButton,
+    PointerKind, ScrollPhase,
 };
 use forma_runtime::{AxAction, ImeCursorRect, ImeEvent};
 use objc2::AllocAnyThread;
+use objc2::ClassType;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBitmapFormat, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
+    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
     NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSPasteboardTypeString, NSTextInputClient, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSTextInputClient, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
-    NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDate, NSDefaultRunLoopMode,
+    NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
+    NSUInteger, NSURL,
 };
 use objc2_quartz_core::CAMetalLayer;
 
@@ -75,6 +84,8 @@ thread_local! {
     static MAC_IME_DISPATCHES: RefCell<Vec<(u64, MacImeDispatch)>> = const { RefCell::new(Vec::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
     static IME_CONSUMED_KEYDOWN: Cell<bool> = const { Cell::new(false) };
+    static MAC_DRAG_DROP_EVENTS: RefCell<BTreeMap<u64, VecDeque<DragDropEvent>>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
@@ -502,6 +513,53 @@ define_class!(
             0
         }
     }
+
+    unsafe impl NSObjectProtocol for FormaContentView {}
+
+    unsafe impl NSDraggingDestination for FormaContentView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let pb = sender.draggingPasteboard();
+            let items = read_pasteboard_drag_items(&pb);
+            let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+            push_mac_drag_drop_event(
+                self.ivars().window_id.get(),
+                DragDropEvent::Enter(items, x, y),
+            );
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+            push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Over(x, y));
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Leave);
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let pb = sender.draggingPasteboard();
+            if let Some(payload) = read_pasteboard_payload_from(&pb)
+                && !payload.is_empty()
+                && payload.validate().is_ok()
+            {
+                let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+                push_mac_drag_drop_event(
+                    self.ivars().window_id.get(),
+                    DragDropEvent::Drop(payload, x, y),
+                );
+                true
+            } else {
+                push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Leave);
+                false
+            }
+        }
+    }
 );
 
 impl FormaContentView {
@@ -510,8 +568,67 @@ impl FormaContentView {
             window_id: Cell::new(window_id),
         });
         // SAFETY: NSView designated initializer initWithFrame:; ivars are initialized above on main thread.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // SAFETY: AppKit global pasteboard type constants are immutable static references.
+        let drag_types = unsafe {
+            NSArray::from_slice(&[
+                NSPasteboardTypeString,
+                NSPasteboardTypeHTML,
+                NSPasteboardTypePNG,
+                NSPasteboardTypeTIFF,
+                NSPasteboardTypeFileURL,
+            ])
+        };
+        view.registerForDraggedTypes(&drag_types);
+        view
     }
+}
+
+fn drag_point_to_top_left(view: &NSView, win_pt: NSPoint) -> (f32, f32) {
+    let local = view.convertPoint_fromView(win_pt, None);
+    let h = view.bounds().size.height;
+    let x = if local.x.is_finite() {
+        local.x as f32
+    } else {
+        0.0
+    };
+    let y_raw = h - local.y;
+    let y = if y_raw.is_finite() { y_raw as f32 } else { 0.0 };
+    (x, y)
+}
+
+fn push_mac_drag_drop_event(window_id: u64, event: DragDropEvent) {
+    if event.validate().is_err() {
+        return;
+    }
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        if let Ok(mut guard) = map.try_borrow_mut() {
+            let queue = guard.entry(window_id).or_default();
+            if queue.len() >= crate::common::drag_drop::MAX_DRAG_DROP_QUEUE {
+                let _ = queue.pop_front();
+            }
+            queue.push_back(event);
+        }
+    });
+}
+
+/// 排空指定窗口的 `NSDraggingDestination` 原始拖放事件。
+pub(crate) fn take_drag_drop_events_for_window(window_id: u64) -> Vec<DragDropEvent> {
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        map.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.get_mut(&window_id).map(|q| q.drain(..).collect()))
+            .unwrap_or_default()
+    })
+}
+
+/// 清理已关闭窗口在 `MAC_DRAG_DROP_EVENTS` 中的残留队列。
+pub(crate) fn clear_drag_drop_events_for_window(window_id: u64) {
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        if let Ok(mut guard) = map.try_borrow_mut() {
+            guard.remove(&window_id);
+        }
+    });
 }
 
 /// 更新 macOS IME 全局回退候选窗光标矩形。
@@ -757,6 +874,484 @@ pub(crate) fn write_pasteboard_text(_mtm: MainThreadMarker, text: &str) -> Resul
             reason: "NSPasteboard setString failed".to_owned(),
         })
     }
+}
+
+/// 严格校验 `NSBitmapImageRep` 并解码为非预乘 RGBA8 [`ImageBuffer`]。
+fn decode_bitmap_rep(rep: &NSBitmapImageRep) -> Option<ImageBuffer> {
+    if rep.isPlanar() {
+        return None;
+    }
+    if rep.bitsPerSample() != 8 {
+        return None;
+    }
+    let fmt = rep.bitmapFormat();
+    if fmt.contains(NSBitmapFormat::FloatingPointSamples) {
+        return None;
+    }
+    let samples = usize::try_from(rep.samplesPerPixel()).ok()?;
+    if samples != 3 && samples != 4 {
+        return None;
+    }
+    let width = u32::try_from(rep.pixelsWide()).ok()?;
+    let height = u32::try_from(rep.pixelsHigh()).ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return None;
+    }
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba_len > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let bytes_per_row = usize::try_from(rep.bytesPerRow()).ok()?;
+    let min_row = (width as usize).checked_mul(samples)?;
+    if bytes_per_row < min_row {
+        return None;
+    }
+    let total_src = bytes_per_row.checked_mul(height as usize)?;
+    let ptr = rep.bitmapData();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is owned by `rep` (alive for this function) and `bytes_per_row * height`
+    // is overflow-checked against `rep`'s reported pixel dimensions and row stride.
+    let src = unsafe { core::slice::from_raw_parts(ptr, total_src) };
+    let alpha_first = fmt.contains(NSBitmapFormat::AlphaFirst);
+    let nonpremul = fmt.contains(NSBitmapFormat::AlphaNonpremultiplied);
+    let unpremul = |c: u8, a: u8| -> u8 {
+        if a == 0 {
+            0
+        } else {
+            ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+        }
+    };
+
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for y in 0..(height as usize) {
+        let row = &src[y * bytes_per_row..y * bytes_per_row + min_row];
+        if samples == 3 {
+            for px in row.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        } else {
+            for px in row.as_chunks::<4>().0 {
+                let (mut r, mut g, mut b, a) = if alpha_first {
+                    (px[1], px[2], px[3], px[0])
+                } else {
+                    (px[0], px[1], px[2], px[3])
+                };
+                if !nonpremul && a < 255 {
+                    r = unpremul(r, a);
+                    g = unpremul(g, a);
+                    b = unpremul(b, a);
+                }
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    Some(ImageBuffer::new(width, height, rgba))
+}
+
+fn read_pasteboard_file_uris(pb: &NSPasteboard) -> Vec<String> {
+    // SAFETY: `NSPasteboardURLReadingFileURLsOnlyKey` is an immutable AppKit constant.
+    let key: &NSPasteboardReadingOptionKey = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
+    let flag = NSNumber::numberWithBool(true);
+    let flag_obj: &AnyObject = flag.as_ref();
+    let options: Retained<NSDictionary<NSPasteboardReadingOptionKey, AnyObject>> =
+        NSDictionary::from_slices(&[key], &[flag_obj]);
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY: `NSURL` implements `NSPasteboardReading` and `options` maps the documented key to `NSNumber`.
+    let Some(objs) = (unsafe { pb.readObjectsForClasses_options(&classes, Some(&options)) }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for obj in objs.iter() {
+        if out.len() >= MAX_CLIPBOARD_FILE_URIS {
+            break;
+        }
+        let Some(url) = obj.downcast_ref::<NSURL>() else {
+            continue;
+        };
+        if !url.isFileURL() {
+            continue;
+        }
+        if let Some(abs) = url.absoluteString() {
+            let s = abs.to_string();
+            if !s.is_empty()
+                && s.len() <= MAX_CLIPBOARD_URI_BYTES
+                && !s.chars().any(char::is_control)
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn read_pasteboard_drag_items(pb: &NSPasteboard) -> Vec<String> {
+    let uris = read_pasteboard_file_uris(pb);
+    if !uris.is_empty() {
+        return uris;
+    }
+    let mut mimes = Vec::new();
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    unsafe {
+        if pb.dataForType(NSPasteboardTypeString).is_some() {
+            mimes.push("text/plain".to_owned());
+        }
+        if pb.dataForType(NSPasteboardTypeHTML).is_some() {
+            mimes.push("text/html".to_owned());
+        }
+        if pb.dataForType(NSPasteboardTypePNG).is_some() {
+            mimes.push("image/png".to_owned());
+        } else if pb.dataForType(NSPasteboardTypeTIFF).is_some() {
+            mimes.push("image/tiff".to_owned());
+        }
+    }
+    mimes
+}
+
+fn read_pasteboard_payload_from(pb: &NSPasteboard) -> Option<ClipboardPayload> {
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    let (string_type, html_type, png_type, tiff_type) = unsafe {
+        (
+            NSPasteboardTypeString,
+            NSPasteboardTypeHTML,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+        )
+    };
+    let plain_text = pb
+        .stringForType(string_type)
+        .map(|s| s.to_string())
+        .filter(|s| s.len() <= MAX_CLIPBOARD_BYTES);
+    let html = pb
+        .stringForType(html_type)
+        .map(|s| s.to_string())
+        .or_else(|| {
+            pb.dataForType(html_type).and_then(|d| {
+                // SAFETY: `d` is owned locally and `to_vec()` copies immediately.
+                let bytes = unsafe { d.as_bytes_unchecked() };
+                (bytes.len() <= MAX_CLIPBOARD_BYTES)
+                    .then(|| std::str::from_utf8(bytes).ok().map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .filter(|s| s.len() <= MAX_CLIPBOARD_BYTES);
+    let image_rgba = pb
+        .dataForType(png_type)
+        .or_else(|| pb.dataForType(tiff_type))
+        .and_then(|data| {
+            let len = data.len();
+            if len == 0 || len > MAX_CLIPBOARD_IMAGE_WIRE_BYTES {
+                return None;
+            }
+            let rep = NSBitmapImageRep::imageRepWithData(&data)?;
+            decode_bitmap_rep(&rep)
+        });
+    let file_uris = read_pasteboard_file_uris(pb);
+    let payload = ClipboardPayload {
+        plain_text,
+        html,
+        image_rgba,
+        file_uris,
+    };
+    (!payload.is_empty()).then_some(payload)
+}
+
+fn encode_image_to_png_data(img: &ImageBuffer) -> Result<Retained<NSData>, FormaError> {
+    let mut raw = img.rgba.to_vec();
+    let row_bytes = (img.width as usize)
+        .checked_mul(4)
+        .and_then(|v| isize::try_from(v).ok())
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "macOS pasteboard image row stride overflow".to_owned(),
+        })?;
+    let mut planes = [raw.as_mut_ptr()];
+    // SAFETY: `planes` points to `raw` (valid for the duration of `representationUsingType_properties`),
+    // dimensions match `img.rgba.len() == width * height * 4`, and `color_space_name` is an AppKit static constant.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            planes.as_mut_ptr(),
+            img.width as isize,
+            img.height as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
+            row_bytes,
+            32,
+        )
+    }
+    .ok_or_else(|| FormaError::InvalidOperation {
+        reason: "NSBitmapImageRep allocation failed".to_owned(),
+    })?;
+    let empty_props = NSDictionary::new();
+    // SAFETY: `empty_props` is a valid empty dictionary matching `representationUsingType:properties:`.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props) }
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "NSBitmapImageRep PNG encoding failed".to_owned(),
+            })?;
+    Ok(data)
+}
+
+fn write_pasteboard_payload_to(
+    pb: &NSPasteboard,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(true, payload)?;
+    let png_data = match payload.image_rgba.as_ref() {
+        Some(img) => Some(encode_image_to_png_data(img)?),
+        None => None,
+    };
+    let mut file_url_strings = Vec::with_capacity(payload.file_uris.len());
+    for uri in &payload.file_uris {
+        let local_path = crate::common::clipboard_codec::file_uri_to_local_path(uri, false)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unsupported non-file URI for macOS pasteboard: {uri}"),
+            })?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&local_path));
+        if !url.isFileURL() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("constructed NSURL is not a file URL: {uri}"),
+            });
+        }
+        let abs = url
+            .absoluteString()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("NSURL absoluteString missing for: {uri}"),
+            })?;
+        file_url_strings.push(abs);
+    }
+
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    let (string_type, html_type, png_type, file_url_type) = unsafe {
+        (
+            NSPasteboardTypeString,
+            NSPasteboardTypeHTML,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeFileURL,
+        )
+    };
+    let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+    let has_primary = payload.plain_text.is_some()
+        || payload.html.is_some()
+        || png_data.is_some()
+        || !file_url_strings.is_empty();
+    if has_primary {
+        let primary = NSPasteboardItem::new();
+        if let Some(text) = payload.plain_text.as_deref()
+            && !primary.setString_forType(&NSString::from_str(text), string_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (plain_text) failed".to_owned(),
+            });
+        }
+        if let Some(html) = payload.html.as_deref()
+            && !primary.setString_forType(&NSString::from_str(html), html_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (html) failed".to_owned(),
+            });
+        }
+        if let Some(data) = png_data.as_ref()
+            && !primary.setData_forType(data, png_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setData (png) failed".to_owned(),
+            });
+        }
+        if let Some(first_url) = file_url_strings.first()
+            && !primary.setString_forType(first_url, file_url_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (file_url) failed".to_owned(),
+            });
+        }
+        items.push(ProtocolObject::from_retained(primary));
+    }
+    for extra_url in file_url_strings.iter().skip(1) {
+        let item = NSPasteboardItem::new();
+        if !item.setString_forType(extra_url, file_url_type) {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (extra file_url) failed".to_owned(),
+            });
+        }
+        items.push(ProtocolObject::from_retained(item));
+    }
+
+    let _ = pb.clearContents();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
+        items.iter().map(|i| i.as_ref()).collect();
+    let arr = NSArray::from_slice(&refs);
+    if pb.writeObjects(&arr) {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: "NSPasteboard writeObjects failed".to_owned(),
+        })
+    }
+}
+
+/// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`，仅限主线程）。
+pub(crate) fn read_pasteboard_payload(_mtm: MainThreadMarker) -> Option<ClipboardPayload> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    read_pasteboard_payload_from(&pasteboard)
+}
+
+/// 写入系统富剪贴板载荷（先校验与编码再清空，仅限主线程）。
+pub(crate) fn write_pasteboard_payload(
+    _mtm: MainThreadMarker,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    write_pasteboard_payload_to(&pasteboard, payload)
+}
+
+struct TestDraggingInfoIvars {
+    pasteboard: Retained<NSPasteboard>,
+    location: Cell<NSPoint>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TestDraggingInfoIvars]
+    #[name = "FormaTestDraggingInfo"]
+    struct FormaTestDraggingInfo;
+
+    impl FormaTestDraggingInfo {
+        #[unsafe(method(draggingPasteboard))]
+        fn dragging_pasteboard(&self) -> *mut NSPasteboard {
+            Retained::autorelease_return(self.ivars().pasteboard.clone())
+        }
+
+        #[unsafe(method(draggingLocation))]
+        fn dragging_location(&self) -> NSPoint {
+            self.ivars().location.get()
+        }
+
+        #[unsafe(method(draggingSourceOperationMask))]
+        fn dragging_source_operation_mask(&self) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+impl FormaTestDraggingInfo {
+    fn new(
+        mtm: MainThreadMarker,
+        pasteboard: Retained<NSPasteboard>,
+        location: NSPoint,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(TestDraggingInfoIvars {
+            pasteboard,
+            location: Cell::new(location),
+        });
+        // SAFETY: NSObject designated initializer `init`; ivars initialized above on main thread.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 在独立 `NSPasteboard::pasteboardWithUniqueName()` 上验证富载荷读写。
+#[doc(hidden)]
+pub fn pasteboard_probe_roundtrip_unique(
+    _mtm: MainThreadMarker,
+    payload: &ClipboardPayload,
+    extra_non_file_url: Option<&str>,
+) -> Result<Option<ClipboardPayload>, FormaError> {
+    let pb = NSPasteboard::pasteboardWithUniqueName();
+    write_pasteboard_payload_to(&pb, payload)?;
+    if let Some(non_file) = extra_non_file_url {
+        let item = NSPasteboardItem::new();
+        // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit constant.
+        let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        let _ = item.setString_forType(&NSString::from_str(non_file), file_url_type);
+        let obj: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        let _ = pb.writeObjects(&NSArray::from_slice(&[obj.as_ref()]));
+    }
+    Ok(read_pasteboard_payload_from(&pb))
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 验证 `NSBitmapImageRep` 拒收 planar 并正确解预乘。
+#[doc(hidden)]
+pub fn pasteboard_probe_decode_bitmap_rep(
+    _mtm: MainThreadMarker,
+    planar: bool,
+) -> Option<ImageBuffer> {
+    let mut plane0 = [128u8, 0, 0, 128];
+    let mut plane1 = [0u8];
+    let mut plane2 = [0u8];
+    let mut plane3 = [128u8];
+    let mut planes = if planar {
+        vec![
+            plane0.as_mut_ptr(),
+            plane1.as_mut_ptr(),
+            plane2.as_mut_ptr(),
+            plane3.as_mut_ptr(),
+        ]
+    } else {
+        vec![plane0.as_mut_ptr()]
+    };
+    let row_bytes = if planar { 1 } else { 4 };
+    let bpp = if planar { 8 } else { 32 };
+    // SAFETY: `planes` pointers remain valid for the lifetime of `rep` inside this call.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            planes.as_mut_ptr(),
+            1,
+            1,
+            8,
+            4,
+            true,
+            planar,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat(0), // premultiplied RGBA
+            row_bytes,
+            bpp,
+        )
+    }?;
+    decode_bitmap_rep(&rep)
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 通过真实 Objective-C `NSDraggingDestination` 选择子喂入拖放序列。
+#[doc(hidden)]
+pub fn dnd_probe_feed_sequence(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    payload: &ClipboardPayload,
+    x: f64,
+    y: f64,
+    drop_it: bool,
+) -> Result<bool, FormaError> {
+    let pb = NSPasteboard::pasteboardWithUniqueName();
+    write_pasteboard_payload_to(&pb, payload)?;
+    let sender = FormaTestDraggingInfo::new(mtm, pb, NSPoint { x, y });
+    // SAFETY: dispatches real `NSDraggingDestination` selectors on `FormaContentView`.
+    let dropped = unsafe {
+        let _: NSDragOperation = msg_send![view, draggingEntered: &*sender];
+        let _: NSDragOperation = msg_send![view, draggingUpdated: &*sender];
+        if drop_it {
+            msg_send![view, performDragOperation: &*sender]
+        } else {
+            let _: () = msg_send![view, draggingExited: &*sender];
+            false
+        }
+    };
+    Ok(dropped)
 }
 
 define_class!(

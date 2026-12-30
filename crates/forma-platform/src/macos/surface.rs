@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use forma_kernel::{
-    CursorIcon, EventType, FormaError, KeyModifiers, Modifiers, NativeBackdrop, PixelBuffer,
-    PointerButton, PointerSample, Rect, ScrollDelta,
+    ClipboardPayload, CursorIcon, DragDropEvent, EventType, FormaError, KeyModifiers, Modifiers,
+    NativeBackdrop, PixelBuffer, PointerButton, PointerSample, Rect, ScrollDelta,
 };
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
@@ -94,6 +94,8 @@ pub struct MacSurface {
     pending_ax_actions: Vec<(forma_kernel::NodeId, AxAction)>,
     /// 挂起的 IME 事件队列。
     pending_ime_events: Vec<ImeEvent>,
+    /// 每窗口跨应用拖放状态机与事件队列。
+    drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
@@ -280,6 +282,7 @@ impl MacSurface {
             pending_key_modifiers: Vec::new(),
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            drag_trackers: BTreeMap::new(),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
             #[cfg(feature = "gpu")]
@@ -561,7 +564,48 @@ impl MacSurface {
             self.translate(&event);
         }
         self.drain_ime_dispatches();
+        self.drain_raw_drag_drop_events();
         self.detect_window_changes();
+    }
+
+    fn drain_raw_drag_drop_events(&mut self) {
+        let ids: Vec<u64> = self.windows.keys().copied().collect();
+        for win_id in ids {
+            let raw = ffi::take_drag_drop_events_for_window(win_id);
+            if raw.is_empty() {
+                continue;
+            }
+            let tracker = self.drag_trackers.entry(win_id).or_default();
+            for ev in raw {
+                let _ = tracker.push(ev);
+            }
+        }
+    }
+
+    /// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        ffi::read_pasteboard_payload(self.mtm)
+    }
+
+    /// 写入系统富剪贴板载荷（`NSPasteboard::generalPasteboard`）。
+    ///
+    /// # Errors
+    /// 载荷非法或 AppKit 写入失败时返回 [`FormaError`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        ffi::write_pasteboard_payload(self.mtm, payload)
+    }
+
+    /// 排空指定窗口的跨应用拖放事件（按窗口 ID 隔离）。
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.drain_raw_drag_drop_events();
+        self.drag_trackers
+            .get_mut(&id.0)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
     }
 
     /// Constructs and translates a live AppKit `NSEvent` into `pending_native` (for `tests/macos_main_thread.rs`).
@@ -990,6 +1034,7 @@ impl Drop for MacSurface {
             }
             ffi::clear_menu_for_window(window_id);
             ffi::clear_ime_state_for_window(window_id, idx + 1 == total);
+            ffi::clear_drag_drop_events_for_window(window_id);
         }
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
@@ -1080,6 +1125,8 @@ impl Surface for MacSurface {
         if closed {
             let any_open = self.windows.values().any(|w| w.open);
             ffi::clear_ime_state_for_window(id.0, !any_open);
+            ffi::clear_drag_drop_events_for_window(id.0);
+            self.drag_trackers.remove(&id.0);
         }
         if self.active == Some(id) {
             self.active = self

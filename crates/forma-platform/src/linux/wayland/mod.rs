@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use forma_kernel::{
-    FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
+    ClipboardPayload, DragDropEvent, FileDialogRequest, FormaError, KeyModifiers, NodeId,
+    PointerButton, Rect, TouchBatch,
 };
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
@@ -727,6 +728,7 @@ impl WaylandWindowSurface {
         }
         self.pending_ime_events
             .extend(wire.state.ime_events.drain(..));
+        wire.complete_pending_dnd_drop();
         if dispatch_res.is_err() {
             self.disconnect_wire();
         }
@@ -837,6 +839,65 @@ impl WaylandWindowSurface {
         }
         self.clipboard = Some(text.to_owned());
         Ok(())
+    }
+
+    /// 读取 Wayland `wl_data_device` 富剪贴板载荷（断连或无 `wire` 时诚实返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 未授权或无活跃 Wayland 连接时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&mut self) -> Result<Option<ClipboardPayload>, FormaError> {
+        if !self.clipboard_authorized {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "clipboard read denied for unauthorized context",
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            let res = wire.read_clipboard_payload();
+            if wire.is_disconnected() {
+                self.disconnect_wire();
+            }
+            return res;
+        }
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Wayland wl_data_device unavailable (disconnected)",
+        ))
+    }
+
+    /// 写入 Wayland `wl_data_device` 富剪贴板载荷（断连或无 `wire` 时诚实返回 `CapabilityDenied`，绝不伪造 `Ok`）。
+    ///
+    /// # Errors
+    /// 未授权或无活跃 Wayland 连接时返回 [`FormaError::CapabilityDenied`]；
+    /// 载荷非法或超限时返回 [`FormaError::InvalidOperation`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::guard_clipboard_payload_write(self.clipboard_authorized, payload)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            let res = wire.write_clipboard_payload(payload);
+            if wire.is_disconnected() {
+                self.disconnect_wire();
+            }
+            return res;
+        }
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Wayland wl_data_device unavailable (disconnected)",
+        ))
+    }
+
+    /// 排空指定窗口的 Wayland `wl_data_device` 跨应用拖放事件（按进入的 `wl_surface` 窗口 ID 隔离）。
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            return wire.state.dnd_state.drain_for_window(id);
+        }
+        let _ = id;
+        Vec::new()
     }
 
     /// 设置剪贴板授权状态。
@@ -1115,6 +1176,7 @@ impl Surface for WaylandWindowSurface {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         if let Some(wire) = self.wire.as_mut() {
             for &sub_id in &teardown {
+                wire.state.dnd_state.remove_window(sub_id);
                 wire.destroy_window(sub_id);
             }
         }

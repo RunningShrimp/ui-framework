@@ -12,6 +12,7 @@
 #![deny(unsafe_code)]
 
 pub mod aria_mirror;
+pub mod clipboard_dnd;
 pub mod fuic_host;
 pub mod mapping;
 pub mod navigation;
@@ -38,6 +39,7 @@ pub use fuic_host::{
 pub use web_surface::WebSurface;
 
 pub use aria_mirror::{AriaMirrorNode, build_aria_mirror, role_to_aria};
+pub use clipboard_dnd::{WebClipboardDndState, normalize_web_drop_uris};
 pub use fuic_host::FuicWebHost;
 pub use navigation::{WebNavigationHost, normalize_route};
 

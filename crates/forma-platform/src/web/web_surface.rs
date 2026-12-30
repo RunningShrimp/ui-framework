@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use forma_kernel::{
-    AccessibilityTree, EventType, FormaError, Key, KeyModifiers, NodeId, PointerButton, TouchBatch,
-    TouchPoint,
+    AccessibilityTree, ClipboardPayload, DragDropEvent, EventType, FormaError, Key, KeyModifiers,
+    NodeId, PointerButton, TouchBatch, TouchPoint,
 };
 use forma_runtime::{
     EngineInput, PlatformCapabilities, ShellEvent, Size, Surface, WindowId, WindowSpec,
@@ -21,11 +21,13 @@ use forma_runtime::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    CompositionEvent, EventTarget, HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent,
-    MediaQueryListEvent, PointerEvent, TouchEvent, WheelEvent,
+    Blob, BlobPropertyBag, ClipboardItem, CompositionEvent, DragEvent, EventTarget,
+    HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent, MediaQueryListEvent,
+    PointerEvent, TouchEvent, WheelEvent,
 };
 
 use crate::web::aria_mirror::{build_aria_mirror, sync_aria_dom};
+use crate::web::clipboard_dnd::WebClipboardDndState;
 use crate::web::{
     MEDIA_QUERY_DARK, MEDIA_QUERY_FORCED_COLORS, MEDIA_QUERY_HIGH_CONTRAST,
     MEDIA_QUERY_REDUCED_MOTION, MediaQuerySnapshot, MediaQueryWatcher, WebEnvironmentEvent,
@@ -92,6 +94,12 @@ pub struct WebSurface {
     last_pointer_button: Rc<Cell<Option<PointerButton>>>,
     /// 已注册监听器列表(`Drop` 时精确移除,零泄漏)。
     listeners: Vec<ListenerEntry>,
+    /// 富剪贴板缓存与跨应用拖放状态机。
+    clip_dnd: Rc<RefCell<WebClipboardDndState>>,
+    /// 最近一次异步 `navigator.clipboard.write` 拒绝原因。
+    last_clipboard_error: Rc<RefCell<Option<String>>>,
+    /// 异步 Promise `.catch` 回调（持有避免泄漏）。
+    clipboard_catch: RefCell<Option<Closure<dyn FnMut(wasm_bindgen::JsValue)>>>,
 }
 
 impl Drop for WebSurface {
@@ -159,6 +167,8 @@ impl WebSurface {
         let composing = Rc::new(Cell::new(false));
         let queues = Rc::new(RefCell::new(Queues::default()));
         let media_watcher = Rc::new(RefCell::new(MediaQueryWatcher::new()));
+        let clip_dnd = Rc::new(RefCell::new(WebClipboardDndState::new(false)));
+        let last_clipboard_error = Rc::new(RefCell::new(None));
         let last_modifiers = Rc::new(Cell::new(KeyModifiers::default()));
         let last_pointer_button = Rc::new(Cell::new(None));
 
@@ -643,6 +653,76 @@ impl WebSurface {
                     push_bounded(&mut q.env_events, item);
                 }
             }
+            let canvas_target: &EventTarget = canvas.as_ref();
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragenter", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let items = ev
+                            .data_transfer()
+                            .map(|dt| {
+                                let arr = dt.types();
+                                (0..arr.length())
+                                    .filter_map(|i| arr.get(i).as_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let _ = st.borrow_mut().on_drag_enter(
+                            items,
+                            ev.offset_x() as f32,
+                            ev.offset_y() as f32,
+                        );
+                    }
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragover", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let _ = st
+                            .borrow_mut()
+                            .on_drag_over(ev.offset_x() as f32, ev.offset_y() as f32);
+                    }
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragleave", move |_event| {
+                    st.borrow_mut().on_drag_leave();
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "drop", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let (mut text, mut html, mut uri_list) = (None, None, None);
+                        let mut file_names = Vec::new();
+                        if let Some(dt) = ev.data_transfer() {
+                            text = dt.get_data("text/plain").ok();
+                            html = dt.get_data("text/html").ok();
+                            uri_list = dt.get_data("text/uri-list").ok();
+                            if let Some(files) = dt.files() {
+                                for i in 0..files.length() {
+                                    if let Some(f) = files.item(i) {
+                                        file_names.push(f.name());
+                                    }
+                                }
+                            }
+                        }
+                        let _ = st.borrow_mut().on_drag_drop(
+                            text,
+                            html,
+                            uri_list.as_deref(),
+                            &file_names,
+                            ev.offset_x() as f32,
+                            ev.offset_y() as f32,
+                        );
+                    }
+                })?;
+            }
             Ok(())
         })();
         if let Err(err) = attach_res {
@@ -668,7 +748,93 @@ impl WebSurface {
             last_modifiers,
             last_pointer_button,
             listeners,
+            clip_dnd,
+            last_clipboard_error,
+            clipboard_catch: RefCell::new(None),
         })
+    }
+
+    /// 设置 Web 剪贴板授权开关。
+    pub fn set_clipboard_authorized(&mut self, authorized: bool) {
+        self.clip_dnd.borrow_mut().set_authorized(authorized);
+    }
+
+    /// 排空自上次调用以来的跨应用拖放事件。
+    pub fn take_drag_drop_events(&mut self) -> Vec<DragDropEvent> {
+        self.clip_dnd.borrow_mut().drain_drag_drop_events()
+    }
+
+    /// 读取最近缓存的剪贴板载荷（未授权恒返回 `None`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        self.clip_dnd.borrow().read_cached_payload()
+    }
+
+    /// 同步写入在 Web 端恒诚实返回 `CapabilityDenied`（须使用异步 [`Self::write_clipboard_payload_async`]）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(&self, _payload: &ClipboardPayload) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "navigator.clipboard.write is async",
+        ))
+    }
+
+    /// 异步写入 `navigator.clipboard.write` 并挂接 `.catch` 处理拒绝，避免未捕获 Promise 拒绝。
+    ///
+    /// # Errors
+    /// 未授权、安全上下文缺失 `navigator.clipboard` 或载荷非法时返回 [`FormaError`]。
+    pub fn write_clipboard_payload_async(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        self.clip_dnd.borrow().prepare_write_payload(payload)?;
+        let window = web_sys::window().ok_or_else(|| invalid("window"))?;
+        let clip = window.navigator().clipboard();
+        if clip.is_undefined() || clip.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "navigator.clipboard unavailable",
+            ));
+        }
+        let rec = js_sys::Object::new();
+        let add_text = |mime: &str, data: &str| -> Result<(), FormaError> {
+            let bag = BlobPropertyBag::new();
+            bag.set_type(mime);
+            let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(data));
+            let blob = Blob::new_with_str_sequence_and_options(&parts, &bag)
+                .map_err(|_| invalid("blob"))?;
+            let _ = js_sys::Reflect::set(&rec, &mime.into(), &blob);
+            Ok(())
+        };
+        if let Some(t) = payload.plain_text.as_deref() {
+            add_text("text/plain", t)?;
+        }
+        if let Some(h) = payload.html.as_deref() {
+            add_text("text/html", h)?;
+        }
+        if let Some(img) = payload.image_rgba.as_ref() {
+            let png = crate::common::clipboard_codec::encode_png_rgba(img)?;
+            let bag = BlobPropertyBag::new();
+            bag.set_type("image/png");
+            let u8a = js_sys::Uint8Array::from(png.as_slice());
+            let parts = js_sys::Array::of1(&u8a);
+            let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
+                .map_err(|_| invalid("blob"))?;
+            let _ = js_sys::Reflect::set(&rec, &"image/png".into(), &blob);
+        }
+        let item = ClipboardItem::new_with_record_from_str_to_blob_promise(&rec)
+            .map_err(|_| invalid("ClipboardItem"))?;
+        let items = js_sys::Array::of1(&item);
+        let promise = clip.write(&items);
+        let err_slot = Rc::clone(&self.last_clipboard_error);
+        let cb = Closure::wrap(Box::new(move |err: wasm_bindgen::JsValue| {
+            *err_slot.borrow_mut() = Some(err.as_string().unwrap_or_else(|| "rejected".to_owned()));
+        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+        let _ = promise.catch(&cb);
+        *self.clipboard_catch.borrow_mut() = Some(cb);
+        Ok(())
     }
 
     /// 排空由浏览器 `matchMedia` 实时 `change` 事件推送的环境偏好变更。

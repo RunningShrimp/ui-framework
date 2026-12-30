@@ -5,7 +5,10 @@ use std::time::Duration;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::time::Instant;
 
-use forma_kernel::{CursorIcon, FormaError, Modifiers, Rect, ScrollDelta, ScrollPhase};
+use forma_kernel::{
+    ClipboardPayload, CursorIcon, DragDropEvent, FormaError, Modifiers, Rect, ScrollDelta,
+    ScrollPhase,
+};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
     ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
@@ -103,6 +106,7 @@ pub struct X11Surface {
     xdnd: XdndState,
     xim: XimState,
     drop_events: Vec<X11DropEvent>,
+    drag_trackers: BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
     present_mode: X11PresentMode,
     // Populated during `connect()` so `PresentTarget::supports_scene_direct(&self)` stays pure `&self`.
     #[cfg_attr(
@@ -170,6 +174,7 @@ impl X11Surface {
             xdnd: XdndState::new(),
             xim: XimState::new(),
             drop_events: Vec::new(),
+            drag_trackers: BTreeMap::new(),
             present_mode: X11PresentMode::PutImage,
             vulkan_xcb_probe,
             #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
@@ -318,6 +323,53 @@ impl X11Surface {
         )
     }
 
+    /// Claims `CLIPBOARD` ownership for a rich [`ClipboardPayload`] (atomic: validates/encodes before `SetSelectionOwner`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unauthorized;
+    /// [`FormaError::InvalidOperation`] if payload is invalid or no window is open.
+    pub fn set_clipboard_payload(
+        &mut self,
+        authorized: bool,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::guard_clipboard_payload_write(authorized, payload)?;
+        let owner_wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot claim X11 CLIPBOARD without an open window"))?;
+        self.clipboard.set_owner_payload(
+            &mut self.conn,
+            self.clip_atoms,
+            owner_wid,
+            authorized,
+            payload,
+        )
+    }
+
+    /// Requests current rich `CLIPBOARD` contents via `TARGETS` + per-target bounded `ConvertSelection`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] on `INCR`; [`FormaError::InvalidOperation`] on invalid UTF-8/image/bounds.
+    pub fn request_clipboard_payload(&mut self) -> Result<Option<ClipboardPayload>, FormaError> {
+        let wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot read X11 CLIPBOARD without an open window"))?;
+        self.clipboard.request_payload(
+            &mut self.conn,
+            self.clip_atoms,
+            wid,
+            CLIPBOARD_REPLY_TIMEOUT,
+        )
+    }
+
+    /// Drains unified [`DragDropEvent`]s for the specified window.
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.drag_trackers
+            .get_mut(&id)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
+    }
+
     /// Updates IME preedit cursor rectangle for XIM candidate positioning.
     pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
         self.xim.update_caret_rect(rect);
@@ -336,6 +388,11 @@ impl X11Surface {
     #[cfg(test)]
     pub(super) fn conn_mut(&mut self) -> &mut X11Connection {
         &mut self.conn
+    }
+
+    #[cfg(test)]
+    pub(super) fn window_xid(&self, id: WindowId) -> Option<u32> {
+        self.windows.get(&id).map(|e| e.window_id)
     }
 
     fn live_window_xid(&self, id: WindowId) -> Result<u32, FormaError> {
@@ -494,6 +551,7 @@ impl X11Surface {
                 }
             }
             EV_CONFIGURE_NOTIFY => {
+                self.xdnd.on_configure_notify(&pkt);
                 let wid = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                 let w = u32::from(u16::from_le_bytes([pkt[20], pkt[21]])).max(1);
                 let h = u32::from(u16::from_le_bytes([pkt[22], pkt[23]])).max(1);
@@ -516,7 +574,7 @@ impl X11Surface {
                     .iter()
                     .map(|(id, e)| (e.window_id, *id))
                     .collect();
-                if let Some(drop_ev) = self.xdnd.handle_selection_notify(
+                let (legacy, unified) = self.xdnd.handle_selection_notify(
                     &mut self.conn,
                     self.xdnd_atoms,
                     &pkt,
@@ -526,8 +584,14 @@ impl X11Surface {
                             .find(|(x, _)| *x == wid)
                             .map(|(_, id)| *id)
                     },
-                ) {
+                );
+                if let Some(drop_ev) = legacy {
                     self.drop_events.push(drop_ev);
+                }
+                if let Some((wid, ev)) = unified
+                    && let Some(id) = self.find_window_by_xid(wid)
+                {
+                    let _ = self.drag_trackers.entry(id).or_default().push(ev);
                 }
             }
             EV_CLIENT_MESSAGE => {
@@ -538,9 +602,12 @@ impl X11Surface {
                     if let Some(id) = self.find_window_by_xid(wid) {
                         self.core.push_event(ShellEvent::CloseRequested { id });
                     }
-                } else {
+                } else if let Some((target_wid, ev)) =
                     self.xdnd
-                        .handle_client_message(&mut self.conn, self.xdnd_atoms, &pkt);
+                        .handle_client_message(&mut self.conn, self.xdnd_atoms, &pkt)
+                    && let Some(id) = self.find_window_by_xid(target_wid)
+                {
+                    let _ = self.drag_trackers.entry(id).or_default().push(ev);
                 }
             }
             _ => {
@@ -827,6 +894,27 @@ impl Surface for X11Surface {
         while let Some(pkt) = self.conn.pop_event() {
             self.process_event_packet(pkt);
         }
+        let lookup_map: Vec<(u32, WindowId)> = self
+            .windows
+            .iter()
+            .map(|(id, e)| (e.window_id, *id))
+            .collect();
+        let (legacy, unified) = self
+            .xdnd
+            .poll_timeout(&mut self.conn, self.xdnd_atoms, |wid| {
+                lookup_map
+                    .iter()
+                    .find(|(x, _)| *x == wid)
+                    .map(|(_, id)| *id)
+            });
+        if let Some(drop_ev) = legacy {
+            self.drop_events.push(drop_ev);
+        }
+        if let Some((wid, ev)) = unified
+            && let Some(id) = self.find_window_by_xid(wid)
+        {
+            let _ = self.drag_trackers.entry(id).or_default().push(ev);
+        }
         self.core.drain_events()
     }
 
@@ -846,6 +934,8 @@ impl Surface for X11Surface {
                 self.release_shm_graceful(shm);
             }
             // 3. Free GC and DestroyWindow.
+            self.xdnd.remove_window(entry.window_id);
+            self.drag_trackers.remove(&id);
             let _ = self.conn.free_gc(entry.gc_id);
             let _ = self.conn.destroy_window(entry.window_id);
         }
@@ -1148,6 +1238,7 @@ impl Drop for X11Surface {
     fn drop(&mut self) {
         let entries: Vec<X11WindowEntry> =
             std::mem::take(&mut self.windows).into_values().collect();
+        self.drag_trackers.clear();
         for entry in entries {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let mut entry = entry;
@@ -1157,6 +1248,7 @@ impl Drop for X11Surface {
             if let Some(shm) = entry.shm.take() {
                 self.release_shm_graceful(shm);
             }
+            self.xdnd.remove_window(entry.window_id);
             let _ = self.conn.free_gc(entry.gc_id);
             let _ = self.conn.destroy_window(entry.window_id);
         }

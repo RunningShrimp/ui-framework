@@ -20,6 +20,67 @@ pub const OHOS_WINDOW_MANAGER_EXT: &str = "harmonyos.pc.window_manager";
 pub const OHOS_WINDOW_DECOR_EXT: &str = "harmonyos.pc.window_decor";
 /// `OH_UdmfData_*` / `OH_Uds*` 扩展标识（懒加载 `libudmf.so`，核心 API 12+ / FileUri API 13+）。
 pub const OHOS_UDMF_EXT: &str = "harmonyos.pc.udmf";
+/// `OH_Pasteboard_*` 扩展标识（懒加载 `libpasteboard.so`，`PENDING-HARDWARE-OHOS`）。
+pub const OHOS_PASTEBOARD_EXT: &str = "harmonyos.pasteboard";
+
+/// 校验当前设备形态是否允许 UDMF 跨窗口拖放（仅 `Pc2In1` 支持，`Mobile` 诚实拒绝）。
+///
+/// # Errors
+/// 非 `Pc2In1` 形态返回 [`FormaError::CapabilityDenied`]。
+pub fn validate_udmf_drag_allowed(
+    form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+) -> Result<(), FormaError> {
+    if form_factor != crate::harmonyos::framebuffer::HarmonyFormFactor::Pc2In1 {
+        return Err(capability_denied(
+            OHOS_UDMF_EXT,
+            "UDMF drag-drop is only supported on HarmonyOS PC 2in1",
+        ));
+    }
+    Ok(())
+}
+
+/// 读取 HarmonyOS 剪贴板富载荷（非 OHOS 或缺乏 `libpasteboard.so` 时诚实返回 `CapabilityDenied`）。
+///
+/// # Errors
+/// 目标/符号不可用时返回 [`FormaError::CapabilityDenied`]。
+pub fn read_pasteboard_payload(
+    _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    {
+        crate::harmonyos::ffi::ohos_read_pasteboard_payload()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    {
+        Err(capability_denied(OHOS_PASTEBOARD_EXT, NON_OHOS_REASON))
+    }
+}
+
+/// 写入 HarmonyOS 剪贴板富载荷（拒绝不支持的 `html`/`image_rgba` 或缺失 `libpasteboard.so`）。
+///
+/// # Errors
+/// 载荷非法返回 [`FormaError::InvalidOperation`]；
+/// 目标/符号/表示不可用返回 [`FormaError::CapabilityDenied`]。
+pub fn write_pasteboard_payload(
+    _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    payload.validate()?;
+    if payload.html.is_some() || payload.image_rgba.is_some() {
+        return Err(capability_denied(
+            OHOS_PASTEBOARD_EXT,
+            "OH_UdsHtml/OH_UdsPixelMap symbols pending DevEco API 13+ verification",
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    {
+        crate::harmonyos::ffi::ohos_write_pasteboard_payload(payload)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    {
+        Err(capability_denied(OHOS_PASTEBOARD_EXT, NON_OHOS_REASON))
+    }
+}
 
 #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
 const NON_OHOS_REASON: &str = "HarmonyOS PC 原生窗口/UDMF FFI 仅在 aarch64-unknown-linux-ohos 可用";

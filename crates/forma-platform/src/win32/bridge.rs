@@ -481,6 +481,39 @@ impl OsShellBridge for Win32ShellBridge {
         }
     }
 
+    fn read_clipboard_payload(&self) -> Option<forma_kernel::ClipboardPayload> {
+        if !self.clipboard_authorized.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            crate::win32::ffi::read_clipboard_payload(self.live_active_hwnd())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let authorized = self.clipboard_authorized.load(Ordering::Relaxed);
+        crate::guard_clipboard_payload_write(authorized, payload)?;
+        #[cfg(windows)]
+        {
+            crate::win32::ffi::write_clipboard_payload(self.live_active_hwnd(), payload, authorized)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Win32 clipboard requires Windows",
+            ))
+        }
+    }
+
     fn open_file_dialog(&mut self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
         let authorized = self.file_dialog_authorized.load(Ordering::Relaxed);
         crate::guard_file_dialog(authorized, req)?;

@@ -171,6 +171,31 @@ impl HarmonyosSurface {
         Ok(())
     }
 
+    /// 读取 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::read_pasteboard_payload`，未就绪诚实拒绝）。
+    ///
+    /// # Errors
+    /// 目标或符号不可用时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+    }
+
+    /// 写入 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::write_pasteboard_payload`，未就绪诚实拒绝）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+    }
+
+    /// 排空待消费跨窗口拖放事件（非 `Pc2In1` 形态恒空；`PENDING-HARDWARE-OHOS`）。
+    pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+        let _ = crate::harmonyos::pc_ffi::validate_udmf_drag_allowed(self.form_factor);
+        Vec::new()
+    }
+
     /// 宿主投递 KeyCode:未知键返回 `None` 并安全忽略(严禁误发 `Escape`)。
     pub fn push_key_code(&mut self, id: WindowId, key_code: i32, shift: bool) {
         if let Some(key) = map_harmonyos_key(key_code) {

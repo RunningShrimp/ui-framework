@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-MAX_GZ_BYTES=1258291 # 1.2 MiB (SPEC-V4-03-R4: wasm-opt -Oz wasm + JS glue gzip-9)
+MAX_GZ_BYTES=1258291 # 1.2 MiB (SPEC-V4-03-R4: wasm-opt -O1 wasm + JS glue gzip-9)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-e2e.XXXXXX")
 SERVER_PID=""
@@ -138,7 +138,7 @@ cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm3
 RAW_WASM_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
 [[ -f "$RAW_WASM_IN" ]] || die "built wasm missing: $RAW_WASM_IN"
 
-step "2/5 wasm-bindgen + wasm-opt -Oz + gzip -9 budget (<= $MAX_GZ_BYTES bytes / 1.2 MiB)"
+step "2/5 wasm-bindgen + wasm-opt -O1 + gzip -9 budget (<= $MAX_GZ_BYTES bytes / 1.2 MiB)"
 mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
 
@@ -148,8 +148,7 @@ OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
 [[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
 [[ -f "$BG_JS" ]] || die "wasm-bindgen JS glue missing: $BG_JS"
 
-"$WASM_OPT" -Oz \
-  --converge \
+"$WASM_OPT" -O1 \
   --low-memory-unused \
   --strip-debug \
   --strip-producers \

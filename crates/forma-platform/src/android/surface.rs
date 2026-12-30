@@ -55,6 +55,7 @@ pub struct AndroidSurface {
     pending_window: Option<OpaqueWindowHandle>,
     rgba: Vec<u8>,
     bridge: AndroidBridgeState,
+    drag_tracker: crate::common::drag_drop::DragDropTracker,
 }
 
 impl std::fmt::Debug for AndroidSurface {
@@ -84,7 +85,63 @@ impl AndroidSurface {
             pending_window: None,
             rgba: Vec::new(),
             bridge: AndroidBridgeState::new(),
+            drag_tracker: crate::common::drag_drop::DragDropTracker::new(),
         }
+    }
+
+    /// 读取 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 写入 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 发起 Android 拖放（NDK 无 `startDragAndDrop`，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn start_drag_drop(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "drag_drop",
+            "Android NDK lacks startDragAndDrop (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 供未来 Kotlin/JNI 宿主桥投递校验后的跨应用拖放事件。
+    ///
+    /// # Errors
+    /// 事件坐标非有限或载荷非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn push_drag_drop_event(
+        &mut self,
+        event: forma_kernel::DragDropEvent,
+    ) -> Result<(), FormaError> {
+        self.drag_tracker.push(event)
+    }
+
+    /// 排空待消费跨应用拖放事件。
+    pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+        self.drag_tracker.drain()
     }
 
     /// 挂接宿主提供的安全不透明 `ANativeWindow` 句柄(获取引用计数的独占持有权)。

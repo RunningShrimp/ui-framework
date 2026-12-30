@@ -8,12 +8,14 @@ mod imp {
     use std::sync::Mutex;
 
     use forma_kernel::{
-        AccessKitTreeUpdate, AccessibilityTree, AxStates, CommandItem, CommandTree, FormaError,
-        NativeBackdrop, NodeId, OsShellBridge, Rect, Role, WindowChromeSpec,
+        AccessKitTreeUpdate, AccessibilityTree, AxStates, ClipboardPayload, CommandItem,
+        CommandTree, DragDropEvent, FormaError, ImageBuffer, NativeBackdrop, NodeId, OsShellBridge,
+        Rect, Role, WindowChromeSpec,
     };
     use forma_platform::macos::{
         MacShellBridge, MacSurface, attach_layer, ax_probe_voiceover_and_parent_cycle,
-        make_metal_layer,
+        dnd_probe_feed_sequence, make_metal_layer, pasteboard_probe_decode_bitmap_rep,
+        pasteboard_probe_roundtrip_unique,
     };
     use forma_runtime::{Surface, WindowId, WindowSpec};
     use objc2::MainThreadMarker;
@@ -23,8 +25,11 @@ mod imp {
 
     static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Saves/restores standard `ClipboardPayload` representations (`plain_text`, `html`,
+    /// `image_rgba`, `file_uris`). Note: arbitrary third-party custom UTI pasteboard types
+    /// or file promises outside `ClipboardPayload` are not captured by this guard.
     struct PasteboardRestoreGuard {
-        previous: Option<String>,
+        previous: Option<ClipboardPayload>,
     }
 
     impl Drop for PasteboardRestoreGuard {
@@ -32,7 +37,7 @@ mod imp {
             if let Some(ref prev) = self.previous {
                 let mut bridge = MacShellBridge::default();
                 bridge.set_clipboard_authorized(true);
-                let _ = bridge.write_clipboard(prev);
+                let _ = bridge.write_clipboard_payload(prev);
             }
         }
     }
@@ -353,7 +358,7 @@ mod imp {
         let mut bridge = MacShellBridge::default();
         bridge.set_clipboard_authorized(true);
         let _restore = PasteboardRestoreGuard {
-            previous: bridge.read_clipboard(),
+            previous: bridge.read_clipboard_payload(),
         };
 
         let sample = "中文剪贴板 UTF-8 ✓";
@@ -420,6 +425,137 @@ mod imp {
         surface.close(id).expect("close window");
     }
 
+    fn nspasteboard_payload_text_html_image_uris_roundtrip(mtm: MainThreadMarker) {
+        let _lock = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = ClipboardPayload {
+            plain_text: Some(String::from("macOS rich ✓")),
+            html: Some(String::from("<b>macOS</b>")),
+            image_rgba: Some(ImageBuffer::new(
+                2,
+                2,
+                vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255,
+                ],
+            )),
+            file_uris: vec![String::from("file:///tmp/forma%20test.txt")],
+        };
+        let got = pasteboard_probe_roundtrip_unique(mtm, &payload, Some("https://example.com/x"))
+            .expect("unique pasteboard roundtrip")
+            .expect("payload present");
+        assert_eq!(got.plain_text, payload.plain_text);
+        assert_eq!(got.html, payload.html);
+        assert_eq!(
+            got.image_rgba
+                .as_ref()
+                .map(|i| (i.width, i.height, &*i.rgba)),
+            payload
+                .image_rgba
+                .as_ref()
+                .map(|i| (i.width, i.height, &*i.rgba))
+        );
+        assert_eq!(got.file_uris, payload.file_uris);
+
+        // Planar NSBitmapImageRep rejected; premultiplied RGBA un-premultiplied cleanly.
+        assert!(pasteboard_probe_decode_bitmap_rep(mtm, true).is_none());
+        let unpremul = pasteboard_probe_decode_bitmap_rep(mtm, false).expect("non-planar rep");
+        assert_eq!(unpremul.rgba[0], 255);
+        assert_eq!(unpremul.rgba[3], 128);
+
+        // General pasteboard smoke + auth/off-main-thread/oversized preservation.
+        let mut bridge = MacShellBridge::default();
+        bridge.set_clipboard_authorized(true);
+        let _restore = PasteboardRestoreGuard {
+            previous: bridge.read_clipboard_payload(),
+        };
+        bridge
+            .write_clipboard_payload(&payload)
+            .expect("write generalPasteboard payload");
+        let general_got = bridge
+            .read_clipboard_payload()
+            .expect("read generalPasteboard payload");
+        assert_eq!(general_got.plain_text, payload.plain_text);
+
+        let oversized =
+            ClipboardPayload::from_plain_text("x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1));
+        assert!(matches!(
+            bridge.write_clipboard_payload(&oversized),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            bridge.read_clipboard_payload().and_then(|p| p.plain_text),
+            payload.plain_text
+        );
+
+        let bad_uri = ClipboardPayload {
+            file_uris: vec![String::from("https://example.com/not-a-file")],
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            bridge.write_clipboard_payload(&bad_uri),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        bridge.set_clipboard_authorized(false);
+        assert!(bridge.read_clipboard_payload().is_none());
+        assert!(matches!(
+            bridge.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let off_main = std::thread::spawn(move || {
+            let mut b = MacShellBridge::default();
+            b.set_clipboard_authorized(true);
+            b.write_clipboard_payload(&ClipboardPayload::from_plain_text("off-main"))
+        })
+        .join()
+        .expect("join off-main thread");
+        assert!(matches!(off_main, Err(FormaError::CapabilityDenied { .. })));
+    }
+
+    fn macos_dragging_destination_event_sequence(mtm: MainThreadMarker) {
+        let mut surface = MacSurface::new(mtm);
+        let id1 = surface
+            .open(&WindowSpec::new("dnd-w1", 200, 120))
+            .expect("open window 1");
+        let id2 = surface
+            .open(&WindowSpec::new("dnd-w2", 200, 120))
+            .expect("open window 2");
+        let view1 = surface
+            .window_state(id1)
+            .expect("window 1")
+            .container
+            .clone();
+        let payload = ClipboardPayload {
+            plain_text: Some(String::from("dropped")),
+            file_uris: vec![String::from("file:///tmp/drop%20me.txt")],
+            ..ClipboardPayload::default()
+        };
+        let dropped = dnd_probe_feed_sequence(mtm, &view1, &payload, 30.0, 20.0, true)
+            .expect("feed NSDraggingDestination sequence");
+        assert!(dropped);
+        let events1 = surface.drain_drag_drop_events(id1);
+        assert_eq!(events1.len(), 3);
+        assert!(matches!(
+            &events1[0],
+            DragDropEvent::Enter(items, x, y)
+                if items == &payload.file_uris && (*x - 30.0).abs() < 1e-3 && (*y - 100.0).abs() < 1e-3
+        ));
+        assert!(matches!(&events1[1], DragDropEvent::Over(_, _)));
+        assert!(matches!(
+            &events1[2],
+            DragDropEvent::Drop(p, _, _) if p.file_uris == payload.file_uris && p.plain_text == payload.plain_text
+        ));
+        assert!(
+            surface.drain_drag_drop_events(id2).is_empty(),
+            "drag-drop events must be isolated per window"
+        );
+        // Feed then close without draining: close must clean up pending per-window state.
+        let _ = dnd_probe_feed_sequence(mtm, &view1, &payload, 10.0, 10.0, false).unwrap();
+        surface.close(id1).expect("close window 1");
+        assert!(surface.drain_drag_drop_events(id1).is_empty());
+        surface.close(id2).expect("close window 2");
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -452,6 +588,12 @@ mod imp {
         passed += 1;
 
         nsevent_mouse_move_and_down_translate_without_tablet_exception(mtm);
+        passed += 1;
+
+        nspasteboard_payload_text_html_image_uris_roundtrip(mtm);
+        passed += 1;
+
+        macos_dragging_destination_event_sequence(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

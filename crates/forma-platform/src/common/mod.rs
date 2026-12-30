@@ -8,6 +8,8 @@
 
 pub(crate) mod accesskit_decode;
 pub(crate) mod blit;
+pub(crate) mod clipboard_codec;
+pub(crate) mod drag_drop;
 pub(crate) mod stub;
 pub(crate) mod surface_core;
 
@@ -278,5 +280,153 @@ mod tests {
         assert_eq!(consecutive_exhausted, 1);
         assert!(fallback_exhausted);
         assert_eq!(super::GPU_PROBE_CACHE.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_dnd_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use forma_kernel::{
+        ClipboardPayload, DragDropEvent, FormaError, ImageBuffer, MAX_CLIPBOARD_BYTES,
+    };
+
+    #[test]
+    fn clipboard_payload_text_html_image_roundtrip() {
+        let html = "<p>hello <b>世界</b></p>";
+        let cf_html = super::clipboard_codec::encode_cf_html(html).unwrap();
+        assert_eq!(
+            super::clipboard_codec::decode_cf_html(&cf_html).unwrap(),
+            html
+        );
+
+        let img = ImageBuffer::new(
+            2,
+            2,
+            vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 10, 20, 30, 0],
+        );
+        let bmp = super::clipboard_codec::encode_bmp_rgba32(&img).unwrap();
+        let decoded_bmp = super::clipboard_codec::decode_bmp_rgba32(&bmp).unwrap();
+        assert_eq!(decoded_bmp.width, 2);
+        assert_eq!(decoded_bmp.height, 2);
+        assert_eq!(decoded_bmp.rgba, img.rgba);
+
+        let dib = super::clipboard_codec::encode_dib_v5(&img).unwrap();
+        let decoded_dib = super::clipboard_codec::decode_dib(&dib).unwrap();
+        assert_eq!(decoded_dib.rgba, img.rgba);
+
+        #[cfg(feature = "clipboard-png")]
+        {
+            let png = super::clipboard_codec::encode_png_rgba(&img).unwrap();
+            let decoded_png = super::clipboard_codec::decode_png_rgba(&png).unwrap();
+            assert_eq!(decoded_png.rgba, img.rgba);
+        }
+        #[cfg(not(feature = "clipboard-png"))]
+        {
+            assert!(matches!(
+                super::clipboard_codec::encode_png_rgba(&img),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+            assert!(matches!(
+                super::clipboard_codec::decode_png_rgba(&[]),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
+
+        // Container overhead (> 4 MiB total wire, <= 4 MiB decoded HTML) allowed.
+        let max_html = "h".repeat(MAX_CLIPBOARD_BYTES);
+        let max_cf_html = super::clipboard_codec::encode_cf_html(&max_html).unwrap();
+        assert!(max_cf_html.len() > MAX_CLIPBOARD_BYTES);
+        assert_eq!(
+            super::clipboard_codec::decode_cf_html(&max_cf_html)
+                .unwrap()
+                .len(),
+            MAX_CLIPBOARD_BYTES
+        );
+
+        // URI round-trip & remote/double-scheme rejection.
+        let unix_uri = super::clipboard_codec::path_to_file_uri("/tmp/a b/中文.txt");
+        assert_eq!(unix_uri, "file:///tmp/a%20b/%E4%B8%AD%E6%96%87.txt");
+        assert_eq!(
+            super::clipboard_codec::file_uri_to_local_path(&unix_uri, false).as_deref(),
+            Some("/tmp/a b/中文.txt")
+        );
+        let win_uri = super::clipboard_codec::path_to_file_uri(r"C:\a b\file.txt");
+        assert_eq!(win_uri, "file:///C:/a%20b/file.txt");
+        assert_eq!(
+            super::clipboard_codec::file_uri_to_local_path(&win_uri, true).as_deref(),
+            Some(r"C:\a b\file.txt")
+        );
+        assert_eq!(
+            super::clipboard_codec::file_uri_to_local_path("file://evil/share/a.txt", false),
+            None
+        );
+        assert_eq!(
+            super::clipboard_codec::file_uri_to_local_path("file://file:///tmp/a.txt", false),
+            None
+        );
+        let uri_list =
+            super::clipboard_codec::encode_uri_list(std::slice::from_ref(&unix_uri)).unwrap();
+        assert_eq!(
+            super::clipboard_codec::parse_uri_list_uris(&uri_list).unwrap(),
+            vec![unix_uri]
+        );
+    }
+
+    #[test]
+    fn drag_drop_event_sequence_delivers_uris() {
+        let mut tracker = super::drag_drop::DragDropTracker::new();
+        // Orphan events before Enter are ignored.
+        tracker.push(DragDropEvent::Over(1.0, 2.0)).unwrap();
+        tracker.push(DragDropEvent::Leave).unwrap();
+        assert!(tracker.drain().is_empty());
+
+        let uris = vec![
+            "file:///tmp/a.txt".to_owned(),
+            "file:///tmp/b.png".to_owned(),
+        ];
+        tracker
+            .push(DragDropEvent::Enter(uris.clone(), 10.0, 20.0))
+            .unwrap();
+        tracker.push(DragDropEvent::Over(30.0, 40.0)).unwrap();
+        tracker
+            .push(DragDropEvent::Drop(
+                ClipboardPayload {
+                    file_uris: uris.clone(),
+                    ..ClipboardPayload::default()
+                },
+                30.0,
+                40.0,
+            ))
+            .unwrap();
+        assert!(!tracker.is_active());
+        let events = tracker.drain();
+        assert_eq!(events.len(), 3);
+        assert!(matches!(&events[0], DragDropEvent::Enter(u, 10.0, 20.0) if u == &uris));
+        assert!(matches!(&events[1], DragDropEvent::Over(30.0, 40.0)));
+        assert!(matches!(&events[2], DragDropEvent::Drop(p, 30.0, 40.0) if p.file_uris == uris));
+
+        // Re-entrant Enter auto-emits Leave before the new Enter.
+        tracker
+            .push(DragDropEvent::Enter(vec!["file:///1".to_owned()], 0.0, 0.0))
+            .unwrap();
+        tracker
+            .push(DragDropEvent::Enter(vec!["file:///2".to_owned()], 5.0, 5.0))
+            .unwrap();
+        let reent = tracker.drain();
+        assert_eq!(reent.len(), 3);
+        assert!(matches!(reent[1], DragDropEvent::Leave));
+
+        // NaN coordinate rejected cleanly.
+        assert!(matches!(
+            tracker.push(DragDropEvent::Over(f32::NAN, 0.0)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Bounded FIFO at 256.
+        for i in 0..300usize {
+            tracker.push(DragDropEvent::Over(i as f32, 0.0)).unwrap();
+        }
+        let capped = tracker.drain();
+        assert_eq!(capped.len(), super::drag_drop::MAX_DRAG_DROP_QUEUE);
     }
 }

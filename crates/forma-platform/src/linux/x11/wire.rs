@@ -939,6 +939,78 @@ impl X11Connection {
         Ok(())
     }
 
+    /// Sends `ChangeProperty` using `Replace` (mode 0) followed by `Append` (mode 2) chunks
+    /// bounded by `self.setup.max_request_bytes` and aligned to `format` units.
+    /// Always emits at least one `Replace` request even when `data` is empty.
+    pub(crate) fn change_property_chunked(
+        &mut self,
+        window: u32,
+        property: u32,
+        prop_type: u32,
+        format: u8,
+        data: &[u8],
+        max_wire_bytes: usize,
+    ) -> Result<(), FormaError> {
+        let unit_bytes = match format {
+            8 => 1usize,
+            16 => 2usize,
+            32 => 4usize,
+            _ => return Err(invalid_op(format!("unsupported property format {format}"))),
+        };
+        if data.len() > max_wire_bytes {
+            return Err(invalid_op(format!(
+                "property payload exceeds limit ({} > {max_wire_bytes})",
+                data.len()
+            )));
+        }
+        if !data.len().is_multiple_of(unit_bytes) {
+            return Err(invalid_op("property data length not aligned to format"));
+        }
+        if self.setup.max_request_bytes < 28 {
+            return Err(invalid_op(format!(
+                "X11 max_request_bytes < 28 ({})",
+                self.setup.max_request_bytes
+            )));
+        }
+        let usable = self.setup.max_request_bytes.min(65_535 * 4) - 24;
+        let max_chunk = (usable / unit_bytes) * unit_bytes;
+        if max_chunk == 0 {
+            return Err(invalid_op("X11 max_request_bytes too small for unit size"));
+        }
+        let send_chunk = |conn: &mut Self, mode: u8, chunk: &[u8]| -> Result<(), FormaError> {
+            let units = u32::try_from(chunk.len() / unit_bytes)
+                .map_err(|_| invalid_op("property length exceeds u32"))?;
+            let pad = pad4(chunk.len());
+            let total = 24 + chunk.len() + pad;
+            let len_words =
+                u16::try_from(total / 4).map_err(|_| invalid_op("property request exceeds u16"))?;
+            let mut req = Vec::with_capacity(total);
+            req.extend_from_slice(&[18, mode]);
+            req.extend_from_slice(&len_words.to_le_bytes());
+            req.extend_from_slice(&window.to_le_bytes());
+            req.extend_from_slice(&property.to_le_bytes());
+            req.extend_from_slice(&prop_type.to_le_bytes());
+            req.push(format);
+            req.extend_from_slice(&[0u8; 3]);
+            req.extend_from_slice(&units.to_le_bytes());
+            req.extend_from_slice(chunk);
+            req.resize(total, 0);
+            let _ = conn.send_request(&req)?;
+            Ok(())
+        };
+        if data.is_empty() {
+            return send_chunk(self, 0, &[]);
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + max_chunk).min(data.len());
+            let mode = if offset == 0 { 0 } else { 2 }; // Replace then Append
+            send_chunk(self, mode, &data[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_property(
         &mut self,
         delete: bool,

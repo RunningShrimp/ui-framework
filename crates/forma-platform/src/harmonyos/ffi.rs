@@ -1760,3 +1760,41 @@ pub(crate) fn pc_udmf_roundtrip_probe(
         point: payload.point,
     })
 }
+
+static PASTEBOARD_LIB_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+fn pasteboard_lib_available() -> bool {
+    *PASTEBOARD_LIB_AVAILABLE.get_or_init(|| {
+        // SAFETY: static NUL-terminated library name with valid `RTLD_LAZY` flag (`PENDING-HARDWARE-OHOS`).
+        let handle = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
+        !handle.is_null()
+    })
+}
+
+/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
+pub(crate) fn ohos_read_pasteboard_payload() -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    let reason = if pasteboard_lib_available() {
+        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
+    } else {
+        "libpasteboard.so unavailable"
+    };
+    Err(forma_runtime::capability_denied(
+        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+        reason,
+    ))
+}
+
+/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
+pub(crate) fn ohos_write_pasteboard_payload(
+    _payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    let reason = if pasteboard_lib_available() {
+        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
+    } else {
+        "libpasteboard.so unavailable"
+    };
+    Err(forma_runtime::capability_denied(
+        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+        reason,
+    ))
+}

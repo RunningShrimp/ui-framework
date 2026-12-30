@@ -8,8 +8,8 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use forma_kernel::{
-    CommandTree, CursorIcon, FileDialogRequest, FormaError, KeyModifiers, Modifiers,
-    NativeBackdrop, PointerButton, ScrollDelta, ScrollPhase,
+    ClipboardPayload, CommandTree, CursorIcon, DragDropEvent, FileDialogRequest, FormaError,
+    KeyModifiers, Modifiers, NativeBackdrop, PointerButton, ScrollDelta, ScrollPhase,
 };
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
@@ -63,6 +63,7 @@ pub struct Win32Surface {
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     clipboard_authorized: bool,
     file_dialog_authorized: bool,
+    drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -96,6 +97,7 @@ impl Default for Win32Surface {
             // Match pre-Wave-25 behavior and Win32ShellBridge::default().
             clipboard_authorized: true,
             file_dialog_authorized: false,
+            drag_trackers: BTreeMap::new(),
             _not_send_sync: PhantomData,
         }
     }
@@ -348,6 +350,48 @@ impl Win32Surface {
         ffi::write_clipboard_text(hwnd, text, self.clipboard_authorized)
     }
 
+    /// 读取系统富剪贴板载荷（`CF_UNICODETEXT` / `HTML Format` / `CF_DIBV5|CF_DIB` / `CF_HDROP`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self, id: WindowId) -> Option<ClipboardPayload> {
+        if !self.clipboard_authorized {
+            return None;
+        }
+        let hwnd = self.core.open_handle(id, "Win32").ok()?;
+        ffi::read_clipboard_payload(hwnd)
+    }
+
+    /// 原子写入系统富剪贴板载荷。
+    pub fn write_clipboard_payload(
+        &self,
+        id: WindowId,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::write_clipboard_payload(hwnd, payload, self.clipboard_authorized)
+    }
+
+    /// 排空指定窗口的 OLE `IDropTarget` 跨应用拖放事件。
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.pump_os();
+        self.drag_trackers
+            .get_mut(&id.0)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
+    }
+
+    /// 仅供 `tests/win32_clipboard.rs` 验证 `IDropTarget` 虚表序列。
+    #[doc(hidden)]
+    pub fn probe_drop_target_sequence(
+        &self,
+        id: WindowId,
+        uris: &[String],
+        x: i32,
+        y: i32,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::probe_drop_target_sequence(hwnd, id.0, uris, x, y)
+    }
+
     /// 打开 Win32 原生文件对话框（默认拒绝未授权上下文）。
     pub fn open_file_dialog(
         &self,
@@ -586,6 +630,9 @@ impl Win32Surface {
             ffi::RawKind::SemanticAction { node_id, action } => {
                 self.ax_state.push_semantic_action(node_id, action);
             }
+            ffi::RawKind::DragDrop { event } => {
+                let _ = self.drag_trackers.entry(id.0).or_default().push(event);
+            }
         }
         if let Some(ev) = shell_event {
             self.core.push_event(ev);
@@ -652,6 +699,7 @@ impl Surface for Win32Surface {
             }
             self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
+            self.drag_trackers.remove(&id.0);
             if self.open_windows.is_empty() {
                 self.ax_state.clear();
             }

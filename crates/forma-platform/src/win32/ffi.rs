@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use forma_kernel::{
-    AxStates, CommandItem, CommandTree, FileDialogRequest, FormaError, KeyModifiers,
+    AxStates, ClipboardPayload, CommandItem, CommandTree, DragDropEvent, FileDialogRequest,
+    FormaError, KeyModifiers, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILE_URIS,
+    MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES,
     MAX_MENU_DEPTH, NativeBackdrop, PointerButton, Role,
 };
 use forma_runtime::{AxAction, ImeCursorRect};
@@ -23,7 +25,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
     GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree,
-    POINT, RECT, S_OK, SysAllocString, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+    POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocString, VARIANT_FALSE,
+    VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -44,12 +47,20 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
     WriteFile,
 };
+use windows_sys::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::System::Ole::{
+    CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT_COPY, OleInitialize, OleUninitialize, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
@@ -92,6 +103,7 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
+use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
@@ -1443,6 +1455,11 @@ pub enum RawKind {
         /// 动作。
         action: AxAction,
     },
+    /// OLE `IDropTarget` 跨应用拖放事件。
+    DragDrop {
+        /// 规范化拖放事件。
+        event: DragDropEvent,
+    },
 }
 
 /// Owning RAII wrapper around an unattached Win32 `HMENU`.
@@ -1525,6 +1542,8 @@ struct UiState {
     ime_cursor_rects: BTreeMap<isize, ImeCursorRect>,
     window_cursors: BTreeMap<isize, forma_kernel::CursorIcon>,
     default_ime_cursor_rect: Option<ImeCursorRect>,
+    drop_registered: BTreeMap<isize, bool>,
+    ole_guard: Option<OleInitGuard>,
 }
 
 thread_local! {
@@ -1540,8 +1559,494 @@ thread_local! {
             ime_cursor_rects: BTreeMap::new(),
             window_cursors: BTreeMap::new(),
             default_ime_cursor_rect: None,
+            drop_registered: BTreeMap::new(),
+            ole_guard: None,
         })
     };
+}
+
+struct OleInitGuard {
+    should_uninit: bool,
+}
+
+impl OleInitGuard {
+    fn ensure_on_thread() -> bool {
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            if let Some(ref g) = state.ole_guard {
+                return g.should_uninit;
+            }
+            // SAFETY: initializes STA OLE apartment on the UI thread; skipped on RPC_E_CHANGED_MODE.
+            let hr = unsafe { OleInitialize(null()) };
+            if hr == S_OK || hr == S_FALSE {
+                state.ole_guard = Some(Self {
+                    should_uninit: true,
+                });
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                state.ole_guard = Some(Self {
+                    should_uninit: false,
+                });
+                false
+            } else {
+                false
+            }
+        })
+    }
+}
+
+impl Drop for OleInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matched with a prior `OleInitialize` returning `S_OK` or `S_FALSE`.
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
+struct StgMediumGuard(STGMEDIUM);
+
+impl Drop for StgMediumGuard {
+    fn drop(&mut self) {
+        // SAFETY: constructed immediately after a successful `IDataObject::GetData` call.
+        unsafe { ReleaseStgMedium(&mut self.0) };
+    }
+}
+
+const IID_IDROPTARGET: GUID = GUID::from_u128(0x0000_0122_0000_0000_C000_0000_0000_0046);
+
+#[repr(C)]
+struct IDataObjectVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut IDataObjectRaw,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut IDataObjectRaw) -> u32,
+    release: unsafe extern "system" fn(*mut IDataObjectRaw) -> u32,
+    get_data:
+        unsafe extern "system" fn(*mut IDataObjectRaw, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+}
+
+#[repr(C)]
+struct IDataObjectRaw {
+    vtbl: *const IDataObjectVtbl,
+}
+
+#[repr(C)]
+struct IDropTargetVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut DropTargetObj) -> u32,
+    release: unsafe extern "system" fn(*mut DropTargetObj) -> u32,
+    drag_enter: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *mut IDataObjectRaw,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut DropTargetObj, u32, POINTL, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut DropTargetObj) -> HRESULT,
+    drop: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *mut IDataObjectRaw,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct DropTargetObj {
+    vtbl: *const IDropTargetVtbl,
+    refs: AtomicU32,
+    hwnd: isize,
+    window_id: u64,
+}
+
+static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: dt_query_interface,
+    add_ref: dt_add_ref,
+    release: dt_release,
+    drag_enter: dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+unsafe extern "system" fn dt_query_interface(
+    this: *mut DropTargetObj,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable per COM contract.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is verified non-null; `GUID` is `#[repr(C)] Copy`.
+    let iid = unsafe { *riid };
+    if iid == IID_IUNKNOWN || iid == IID_IDROPTARGET {
+        unsafe {
+            *ppv = this.cast();
+            let _ = dt_add_ref(this);
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn dt_add_ref(this: *mut DropTargetObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a valid heap-allocated `DropTargetObj` while refcount > 0.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn dt_release(this: *mut DropTargetObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` was allocated via `Box::into_raw`; free exactly once when count hits 0.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe {
+            drop(Box::from_raw(this));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+
+fn screen_point_to_logical(hwnd: isize, pt: POINTL) -> (f32, f32) {
+    let mut client = POINT { x: pt.x, y: pt.y };
+    // SAFETY: `client` is a valid stack `POINT`; `hwnd` is a live window handle.
+    unsafe {
+        let _ = ScreenToClient(hwnd as HWND, &mut client);
+        let raw_dpi = GetDpiForWindow(hwnd as HWND);
+        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+        let scale = f32::from(dpi as u16) / f32::from(DEFAULT_DPI as u16);
+        let eff = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        (client.x as f32 / eff, client.y as f32 / eff)
+    }
+}
+
+fn read_hglobal_bytes(handle: *mut core::ffi::c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `GlobalSize` and `GlobalLock` operate on the caller's live HGLOBAL; RAII unlocks.
+    unsafe {
+        let size = GlobalSize(handle);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock = GlobalLockGuard { handle };
+        let mut out = vec![0u8; size];
+        core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), size);
+        Some(out)
+    }
+}
+
+fn read_hdrop_uris(handle: *mut core::ffi::c_void) -> Vec<String> {
+    if handle.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `handle` is a live `CF_HDROP` `HGLOBAL`; `DragQueryFileW` copies into bounded stack/vec buffers.
+    unsafe {
+        let count = DragQueryFileW(handle as HDROP, u32::MAX, null_mut(), 0);
+        let capped = (count as usize).min(MAX_CLIPBOARD_FILE_URIS);
+        let mut out = Vec::with_capacity(capped);
+        for idx in 0..capped {
+            let needed = DragQueryFileW(handle as HDROP, idx as u32, null_mut(), 0);
+            if needed == 0 || needed as usize > MAX_CLIPBOARD_URI_BYTES {
+                continue;
+            }
+            let mut buf = vec![0u16; needed as usize + 1];
+            let written = DragQueryFileW(
+                handle as HDROP,
+                idx as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            );
+            if written > 0 {
+                let path = String::from_utf16_lossy(&buf[..written as usize]);
+                let uri = crate::common::clipboard_codec::path_to_file_uri(&path);
+                if uri.len() <= MAX_CLIPBOARD_URI_BYTES && !uri.chars().any(char::is_control) {
+                    out.push(uri);
+                }
+            }
+        }
+        out
+    }
+}
+
+unsafe fn query_data_object_hglobal(
+    data_obj: *mut IDataObjectRaw,
+    cf: u16,
+) -> Option<StgMediumGuard> {
+    if data_obj.is_null() {
+        return None;
+    }
+    // SAFETY: caller verified `data_obj` is non-null COM `IDataObject*` with standard vtable slot 3.
+    unsafe {
+        let vtbl = (*data_obj).vtbl;
+        if vtbl.is_null() {
+            return None;
+        }
+        let fmt = FORMATETC {
+            cfFormat: cf,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        let mut medium: STGMEDIUM = core::mem::zeroed();
+        let hr = ((*vtbl).get_data)(data_obj, &fmt, &mut medium);
+        if hr < 0 || medium.tymed != TYMED_HGLOBAL as u32 {
+            return None;
+        }
+        Some(StgMediumGuard(medium))
+    }
+}
+
+fn read_data_object_payload(data_obj: *mut IDataObjectRaw) -> ClipboardPayload {
+    let mut payload = ClipboardPayload::default();
+    if data_obj.is_null() {
+        return payload;
+    }
+    // SAFETY: each `StgMediumGuard` releases its medium before returning.
+    unsafe {
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_UNICODETEXT as u16)
+            && let Some(bytes) =
+                read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_BYTES.saturating_mul(2) + 2)
+        {
+            let mut units = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            payload.plain_text = crate::win32::decode::decode_clipboard_utf16_units(&units);
+        }
+        let cf_html = register_html_format();
+        if cf_html != 0
+            && let Some(med) = query_data_object_hglobal(data_obj, cf_html as u16)
+            && let Some(bytes) = read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_HTML_WIRE_BYTES)
+            && let Ok(html) = crate::common::clipboard_codec::decode_cf_html(&bytes)
+        {
+            payload.html = Some(html);
+        }
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_DIBV5)
+            .or_else(|| query_data_object_hglobal(data_obj, CF_DIB))
+            && let Some(bytes) = read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_IMAGE_WIRE_BYTES)
+            && let Ok(img) = crate::common::clipboard_codec::decode_dib(&bytes)
+        {
+            payload.image_rgba = Some(img);
+        }
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_HDROP) {
+            payload.file_uris = read_hdrop_uris(med.0.u.hGlobal);
+        }
+    }
+    payload
+}
+
+unsafe extern "system" fn dt_drag_enter(
+    this: *mut DropTargetObj,
+    data_obj: *mut IDataObjectRaw,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let payload = read_data_object_payload(data_obj);
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        let items = if !payload.file_uris.is_empty() {
+            payload.file_uris
+        } else {
+            let mut m = Vec::new();
+            if payload.plain_text.is_some() {
+                m.push("text/plain".to_owned());
+            }
+            if payload.html.is_some() {
+                m.push("text/html".to_owned());
+            }
+            if payload.image_rgba.is_some() {
+                m.push("image/bmp".to_owned());
+            }
+            m
+        };
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Enter(items, x, y),
+            },
+        );
+        // SAFETY: `pdw_effect` checked non-null above.
+        unsafe { *pdw_effect = DROPEFFECT_COPY };
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drag_over(
+    this: *mut DropTargetObj,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Over(x, y),
+            },
+        );
+        // SAFETY: `pdw_effect` checked non-null above.
+        unsafe { *pdw_effect = DROPEFFECT_COPY };
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drag_leave(this: *mut DropTargetObj) -> HRESULT {
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let win_id = unsafe { (*this).window_id };
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Leave,
+            },
+        );
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drop(
+    this: *mut DropTargetObj,
+    data_obj: *mut IDataObjectRaw,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let payload = read_data_object_payload(data_obj);
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        if !payload.is_empty() && payload.validate().is_ok() {
+            push(
+                win_id,
+                RawKind::DragDrop {
+                    event: DragDropEvent::Drop(payload, x, y),
+                },
+            );
+            // SAFETY: `pdw_effect` checked non-null above.
+            unsafe { *pdw_effect = DROPEFFECT_COPY };
+        } else {
+            push(
+                win_id,
+                RawKind::DragDrop {
+                    event: DragDropEvent::Leave,
+                },
+            );
+            unsafe { *pdw_effect = 0 };
+        }
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+fn register_html_format() -> u32 {
+    static CF_HTML: OnceLock<u32> = OnceLock::new();
+    *CF_HTML.get_or_init(|| {
+        let name = wide("HTML Format");
+        // SAFETY: `name` is NUL-terminated UTF-16.
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    })
+}
+
+fn register_drop_target(hwnd: isize, window_id: u64) {
+    if !OleInitGuard::ensure_on_thread() {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(DropTargetObj {
+        vtbl: &DROP_TARGET_VTBL,
+        refs: AtomicU32::new(1),
+        hwnd,
+        window_id,
+    }));
+    // SAFETY: `OleInitialize` succeeded on this thread; `raw` implements COM `IDropTarget`.
+    let hr = unsafe { RegisterDragDrop(hwnd as HWND, raw.cast()) };
+    // Balance our initial refcount (Windows retains its own ref on S_OK).
+    unsafe {
+        let _ = dt_release(raw);
+    }
+    if hr == S_OK {
+        UI.with(|ui| {
+            ui.borrow_mut().drop_registered.insert(hwnd, true);
+        });
+    }
+}
+
+fn revoke_drop_target_idempotent(hwnd: isize) {
+    let was_registered = UI.with(|ui| {
+        ui.borrow_mut()
+            .drop_registered
+            .remove(&hwnd)
+            .unwrap_or(false)
+    });
+    if was_registered {
+        // SAFETY: paired with a successful `RegisterDragDrop(hwnd, _)` before `DestroyWindow`.
+        unsafe {
+            let _ = RevokeDragDrop(hwnd as HWND);
+        }
+    }
 }
 
 fn apply_cursor_icon(cursor: forma_kernel::CursorIcon) {
@@ -1660,6 +2165,7 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_DESTROY => {
+                    revoke_drop_target_idempotent(hwnd as isize);
                     clear_uia_snapshot(hwnd as isize);
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
@@ -2356,6 +2862,345 @@ pub(crate) fn write_clipboard_text(
     Ok(())
 }
 
+fn alloc_hglobal(bytes: &[u8]) -> Result<*mut core::ffi::c_void, FormaError> {
+    if bytes.is_empty() {
+        return Err(FormaError::InvalidOperation {
+            reason: "cannot allocate empty HGLOBAL".to_owned(),
+        });
+    }
+    // SAFETY: allocates moveable global memory and copies `bytes` under RAII GlobalLockGuard.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if mem.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalAlloc failed".to_owned(),
+            });
+        }
+        let dst = GlobalLock(mem).cast::<u8>();
+        if dst.is_null() {
+            let _ = GlobalFree(mem);
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalLock failed".to_owned(),
+            });
+        }
+        let _lock = GlobalLockGuard { handle: mem };
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        Ok(mem)
+    }
+}
+
+/// 读取 Win32 富剪贴板载荷（单次 `OpenClipboard` 读取 `CF_UNICODETEXT` / `HTML Format` / `CF_DIBV5|CF_DIB` / `CF_HDROP`）。
+pub(crate) fn read_clipboard_payload(hwnd: isize) -> Option<ClipboardPayload> {
+    // SAFETY: clipboard and every GlobalLock are guarded by RAII Drop guards; GlobalSize bounds all reads.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            return None;
+        }
+        let _clipboard_guard = ClipboardGuard;
+        let mut payload = ClipboardPayload::default();
+
+        let txt_h = GetClipboardData(CF_UNICODETEXT);
+        if !txt_h.is_null()
+            && let Some(bytes) =
+                read_hglobal_bytes(txt_h, MAX_CLIPBOARD_BYTES.saturating_mul(2) + 2)
+        {
+            let mut units = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            payload.plain_text = crate::win32::decode::decode_clipboard_utf16_units(&units);
+        }
+
+        let cf_html = register_html_format();
+        if cf_html != 0 {
+            let html_h = GetClipboardData(cf_html);
+            if !html_h.is_null()
+                && let Some(bytes) = read_hglobal_bytes(html_h, MAX_CLIPBOARD_HTML_WIRE_BYTES)
+                && let Ok(html) = crate::common::clipboard_codec::decode_cf_html(&bytes)
+            {
+                payload.html = Some(html);
+            }
+        }
+
+        let mut img_h = GetClipboardData(u32::from(CF_DIBV5));
+        if img_h.is_null() {
+            img_h = GetClipboardData(u32::from(CF_DIB));
+        }
+        if !img_h.is_null()
+            && let Some(bytes) = read_hglobal_bytes(img_h, MAX_CLIPBOARD_IMAGE_WIRE_BYTES)
+            && let Ok(img) = crate::common::clipboard_codec::decode_dib(&bytes)
+        {
+            payload.image_rgba = Some(img);
+        }
+
+        let hdrop_h = GetClipboardData(u32::from(CF_HDROP));
+        if !hdrop_h.is_null() {
+            payload.file_uris = read_hdrop_uris(hdrop_h);
+        }
+
+        (!payload.is_empty()).then_some(payload)
+    }
+}
+
+/// 原子写入 Win32 富剪贴板载荷（所有 `HGLOBAL` 预分配成功后才调用 `OpenClipboard`/`EmptyClipboard`）。
+pub(crate) fn write_clipboard_payload(
+    hwnd: isize,
+    payload: &ClipboardPayload,
+    authorized: bool,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(authorized, payload)?;
+    let mut staged: Vec<(u32, *mut core::ffi::c_void)> = Vec::new();
+    let free_staged = |items: &mut Vec<(u32, *mut core::ffi::c_void)>| {
+        for (_, h) in items.drain(..) {
+            // SAFETY: only frees untransferred handles still owned by this function.
+            unsafe {
+                let _ = GlobalFree(h);
+            }
+        }
+    };
+
+    if let Some(text) = payload.plain_text.as_deref() {
+        let units = wide(text);
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for u in units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((CF_UNICODETEXT, h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(html) = payload.html.as_deref() {
+        let cf_html = register_html_format();
+        if cf_html == 0 {
+            free_staged(&mut staged);
+            return Err(FormaError::InvalidOperation {
+                reason: "RegisterClipboardFormatW(HTML Format) failed".to_owned(),
+            });
+        }
+        let mut bytes = match crate::common::clipboard_codec::encode_cf_html(html) {
+            Ok(b) => b,
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        };
+        bytes.push(0);
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((cf_html, h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(img) = payload.image_rgba.as_ref() {
+        let bytes = match crate::common::clipboard_codec::encode_dib_v5(img) {
+            Ok(b) => b,
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        };
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((u32::from(CF_DIBV5), h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if !payload.file_uris.is_empty() {
+        let hdr_len = core::mem::size_of::<DROPFILES>();
+        let mut bytes = vec![0u8; hdr_len];
+        let hdr = DROPFILES {
+            pFiles: hdr_len as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        // SAFETY: `DROPFILES` is `#[repr(C)]` POD; copying into `bytes[..hdr_len]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&raw const hdr).cast::<u8>(),
+                bytes.as_mut_ptr(),
+                hdr_len,
+            );
+        }
+        for uri in &payload.file_uris {
+            let Some(path) = crate::common::clipboard_codec::file_uri_to_local_path(uri, true)
+            else {
+                free_staged(&mut staged);
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("unsupported non-local URI for CF_HDROP: {uri}"),
+                });
+            };
+            for u in wide(&path) {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // double-NUL terminator
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((u32::from(CF_HDROP), h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+
+    // SAFETY: all handles are staged prior to OpenClipboard/EmptyClipboard.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            free_staged(&mut staged);
+            return Err(FormaError::InvalidOperation {
+                reason: "OpenClipboard failed".to_owned(),
+            });
+        }
+        let _clipboard_guard = ClipboardGuard;
+        let _ = EmptyClipboard();
+        let mut iter = staged.into_iter();
+        while let Some((fmt, h)) = iter.next() {
+            if SetClipboardData(fmt, h).is_null() {
+                let _ = GlobalFree(h);
+                for (_, rem) in iter {
+                    let _ = GlobalFree(rem);
+                }
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("SetClipboardData({fmt}) failed"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 仅供 `tests/win32_clipboard.rs` 验证 `IDropTarget` 虚表序列与 `pdwEffect` 空指针守卫。
+pub(crate) fn probe_drop_target_sequence(
+    hwnd: isize,
+    window_id: u64,
+    uris: &[String],
+    x: i32,
+    y: i32,
+) -> Result<(), FormaError> {
+    let hdr_len = core::mem::size_of::<DROPFILES>();
+    let mut hdrop_bytes = vec![0u8; hdr_len];
+    let hdr = DROPFILES {
+        pFiles: hdr_len as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: 0,
+        fWide: 1,
+    };
+    // SAFETY: `DROPFILES` is POD copied into a correctly sized buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&raw const hdr).cast::<u8>(),
+            hdrop_bytes.as_mut_ptr(),
+            hdr_len,
+        );
+    }
+    for uri in uris {
+        let local =
+            crate::common::clipboard_codec::file_uri_to_local_path(uri, true).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: format!("invalid URI for Win32 mock CF_HDROP: {uri}"),
+                }
+            })?;
+        for u in wide(&local) {
+            hdrop_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    hdrop_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    #[repr(C)]
+    struct MockDataObject {
+        vtbl: *const IDataObjectVtbl,
+        bytes: Vec<u8>,
+    }
+    unsafe extern "system" fn m_qi(
+        _this: *mut IDataObjectRaw,
+        _riid: *const GUID,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> HRESULT {
+        if !ppv.is_null() {
+            unsafe { *ppv = null_mut() };
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn m_addref(_this: *mut IDataObjectRaw) -> u32 {
+        1
+    }
+    unsafe extern "system" fn m_release(_this: *mut IDataObjectRaw) -> u32 {
+        1
+    }
+    unsafe extern "system" fn m_get_data(
+        this: *mut IDataObjectRaw,
+        fmt: *const FORMATETC,
+        med: *mut STGMEDIUM,
+    ) -> HRESULT {
+        if this.is_null() || fmt.is_null() || med.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` is a valid `MockDataObject` pointer passed inside this function.
+        let mock = unsafe { &*this.cast::<MockDataObject>() };
+        let cf = unsafe { (*fmt).cfFormat };
+        if cf != CF_HDROP {
+            return E_FAIL;
+        }
+        let Ok(h) = alloc_hglobal(&mock.bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        unsafe {
+            *med = STGMEDIUM {
+                tymed: TYMED_HGLOBAL as u32,
+                u: STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: null_mut(),
+            };
+        }
+        S_OK
+    }
+    static MOCK_VTBL: IDataObjectVtbl = IDataObjectVtbl {
+        query_interface: m_qi,
+        add_ref: m_addref,
+        release: m_release,
+        get_data: m_get_data,
+    };
+    let mut mock = MockDataObject {
+        vtbl: &MOCK_VTBL,
+        bytes: hdrop_bytes,
+    };
+    let target = Box::into_raw(Box::new(DropTargetObj {
+        vtbl: &DROP_TARGET_VTBL,
+        refs: AtomicU32::new(1),
+        hwnd,
+        window_id,
+    }));
+    let pt = POINTL { x, y };
+    let mut effect = 0u32;
+    // SAFETY: calls our own COM vtable directly with verified pointers.
+    unsafe {
+        let null_hr = dt_drag_enter(target, (&raw mut mock).cast(), 0, pt, null_mut());
+        if null_hr != E_POINTER {
+            let _ = dt_release(target);
+            return Err(FormaError::InvalidOperation {
+                reason: "IDropTarget::DragEnter must return E_POINTER on null pdwEffect".to_owned(),
+            });
+        }
+        let _ = dt_drag_enter(target, (&raw mut mock).cast(), 0, pt, &mut effect);
+        let _ = dt_drag_over(target, 0, pt, &mut effect);
+        let _ = dt_drop(target, (&raw mut mock).cast(), 0, pt, &mut effect);
+        let _ = dt_release(target);
+    }
+    Ok(())
+}
+
 /// 打开 Win32 原生文件对话框（`GetOpenFileNameW`，支持扩展名筛选与多选路径规范拼接）。
 pub(crate) fn open_file_dialog(
     hwnd: isize,
@@ -2508,6 +3353,7 @@ pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<is
         ui.borrow_mut().windows.insert(hwnd as isize, id);
     });
     register_uia_snapshot(hwnd as isize, id, title);
+    register_drop_target(hwnd as isize, id);
     Ok(hwnd as isize)
 }
 
@@ -2581,6 +3427,7 @@ pub fn destroy(id: u64, hwnd: isize) {
             let _guard = MenuHandle(old_menu);
         }
     }
+    revoke_drop_target_idempotent(hwnd);
     // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
     clear_uia_snapshot(hwnd);

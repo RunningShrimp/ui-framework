@@ -246,6 +246,24 @@ pub fn guard_clipboard_write(authorized: bool, text: &str) -> Result<(), forma_k
     forma_kernel::validate_clipboard_text(text)
 }
 
+/// 跨端富剪贴板写入守卫：校验授权上下文与 [`forma_kernel::ClipboardPayload`] 全部字段边界（`SPEC-V4-04-R2`）。
+///
+/// # Errors
+/// 未授权返回 [`forma_kernel::FormaError::CapabilityDenied`]；
+/// 载荷非法或超限返回 [`forma_kernel::FormaError::InvalidOperation`]。
+pub fn guard_clipboard_payload_write(
+    authorized: bool,
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), forma_kernel::FormaError> {
+    if !authorized {
+        return Err(forma_runtime::capability_denied(
+            "clipboard",
+            "clipboard write denied for unauthorized context",
+        ));
+    }
+    payload.validate()
+}
+
 /// 跨端文件对话框授权守卫（SPEC-V3-02-R3）。
 ///
 /// # Errors
