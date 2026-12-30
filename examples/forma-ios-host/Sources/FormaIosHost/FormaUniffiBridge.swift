@@ -118,7 +118,7 @@ public final class FormaUniffiBridge: Sendable {
                 value: nil,
                 frame: rect,
                 enabled: !(states?.disabled ?? false),
-                focused: states?.focused ?? false,
+                focused: (states?.focused ?? false) || (doc.focus == node.id),
                 selected: states?.selected ?? false,
                 parentId: nil
             )

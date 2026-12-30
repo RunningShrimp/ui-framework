@@ -1,6 +1,65 @@
+import FormaUniFFI
 import Foundation
 import Testing
 @testable import FormaIosHost
+
+private func appendU16(_ out: inout [UInt8], _ value: UInt16) {
+    withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
+}
+
+private func appendU32(_ out: inout [UInt8], _ value: UInt32) {
+    withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
+}
+
+private func appendF32(_ out: inout [UInt8], _ value: Float) {
+    appendU32(&out, value.bitPattern)
+}
+
+private func appendStr(_ out: inout [UInt8], _ text: String) {
+    let utf8 = Array(text.utf8)
+    appendU32(&out, UInt32(utf8.count))
+    out.append(contentsOf: utf8)
+}
+
+private func makeMinimalFuicTextInputBatch(text: String = "Hi", label: String = "Name") -> Data {
+    var body: [UInt8] = []
+    let commandCount: UInt32 = 7
+
+    // 1. CreateNode(id=1, View, key="root")
+    body.append(0x01); appendU32(&body, 1); body.append(0); body.append(1); appendStr(&body, "root")
+    // 2. SetModifiers(id=1, Replace, 5 ops: Width, Height, Padding, Direction=Column, AxRole=Generic)
+    body.append(0x02); appendU32(&body, 1); body.append(0); appendU32(&body, 5)
+    body.append(0x01); body.append(0); appendF32(&body, 320)
+    body.append(0x02); body.append(0); appendF32(&body, 160)
+    body.append(0x06); appendF32(&body, 16); appendF32(&body, 16); appendF32(&body, 16); appendF32(&body, 16)
+    body.append(0x09); body.append(1)
+    body.append(contentsOf: [0x50, 0])
+
+    // 3. CreateNode(id=2, Input, key="name-input")
+    body.append(0x01); appendU32(&body, 2); body.append(3); body.append(1); appendStr(&body, "name-input")
+    // 4. SetModifiers(id=2, Replace, 7 ops: Width, Height, Bg, Fg, AxRole=TextInput, AxName, Focusable)
+    body.append(0x02); appendU32(&body, 2); body.append(0); appendU32(&body, 7)
+    body.append(0x01); body.append(0); appendF32(&body, 240)
+    body.append(0x02); body.append(0); appendF32(&body, 40)
+    body.append(contentsOf: [0x10, 0, 255, 255, 255, 255])
+    body.append(contentsOf: [0x11, 0, 17, 24, 39, 255])
+    body.append(contentsOf: [0x50, 2])
+    body.append(0x51); appendStr(&body, label)
+    body.append(contentsOf: [0x55, 1])
+
+    // 5. SetText(id=2, text, Body=3, multiline=false)
+    body.append(0x03); appendU32(&body, 2); appendStr(&body, text); appendU16(&body, 3); body.append(0)
+    // 6. InsertChild(parent=1, child=2, index=nil)
+    body.append(0x04); appendU32(&body, 1); appendU32(&body, 2); body.append(0)
+    // 7. Commit(root=1)
+    body.append(0x0A); appendU32(&body, 1)
+
+    var out: [UInt8] = Array("FUIC".utf8)
+    out.append(contentsOf: [2, 0])
+    appendU32(&out, commandCount)
+    out.append(contentsOf: body)
+    return Data(out)
+}
 
 @Suite("FormaIosHost core behavior")
 struct FormaIosHostTests {
@@ -431,7 +490,59 @@ struct FormaIosHostTests {
         #expect(decoded[5].role == .other)
 
         try bridge.syncInto(registry: registry, sceneId: "bridge-scene")
-        let session = try #require(registry.scene(id: "bridge-scene"))
-        #expect(session.textGeometry == nil)
+        let preMountSession = try #require(registry.scene(id: "bridge-scene"))
+        #expect(preMountSession.textGeometry == nil)
+
+        // Mount a real FUIC v2 TextInput batch, focus via Tab, tick, and sync live Rust output.
+        let batch = makeMinimalFuicTextInputBatch(text: "Hi", label: "Name")
+        _ = try bridge.applyFuic(batch)
+        try bridge.tick()
+        try bridge.session.dispatchKey(
+            key: .tab,
+            pressed: true,
+            modifiers: FfiModifiers(shift: false, ctrl: false, alt: false, meta: false)
+        )
+        try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: "bridge-scene")
+
+        let liveSession = try #require(registry.scene(id: "bridge-scene"))
+        let inputAx = try #require(liveSession.axNodes.first(where: { $0.role == .textField }))
+        #expect(inputAx.label == "Name")
+        #expect(inputAx.focused)
+        #expect(inputAx.frame.isNonEmptyValid)
+
+        let liveGeom = try #require(liveSession.textGeometry)
+        #expect(liveGeom.text == "Hi")
+        let liveCaret = try #require(liveGeom.caretRect)
+        #expect(liveCaret.isNonEmptyValid)
+
+        let resolvedCaret = registry.resolvedCaretRect(sceneId: "bridge-scene", utf16Offset: 0)
+        let resolvedFirst = registry.resolvedFirstRect(
+            sceneId: "bridge-scene",
+            utf16Range: NSRange(location: 0, length: 2)
+        )
+        #expect(resolvedCaret == liveCaret)
+        #expect(resolvedCaret != .zero)
+        #expect(resolvedFirst != .zero)
+        #expect(resolvedFirst.isNonEmptyValid)
+
+        // Live Rust closest_text_byte_offset roundtrip via FormaUniffiBridge.
+        #expect(
+            try bridge.closestUtf16Offset(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: .nan,
+                y: Float(liveCaret.y)
+            ) == nil
+        )
+        let hitOffset = try #require(
+            try bridge.closestUtf16Offset(
+                nodeId: liveGeom.nodeId,
+                text: liveGeom.text,
+                x: Float(liveCaret.x),
+                y: Float(liveCaret.y + 4.0)
+            )
+        )
+        #expect(hitOffset >= 0 && hitOffset <= liveGeom.text.utf16.count)
     }
 }
