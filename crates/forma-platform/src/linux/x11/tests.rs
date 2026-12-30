@@ -1482,3 +1482,38 @@ fn x11_wait_loops_filter_selection_notify_and_bound_deferred_events() {
     assert_eq!(count, MAX_PENDING_EVENTS);
     assert_eq!(oldest_seen, Some(50));
 }
+
+#[test]
+fn x11_drain_shm_completions_drops_only_matching_segment() {
+    let mut cfg = default_mock_config();
+    cfg.shm_first_event = Some(65);
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let _ = x11.open(&WindowSpec::new("DrainShm", 16, 16)).unwrap();
+
+    let make_ev = |code: u8, tag: u32| {
+        let mut ev = [0u8; 32];
+        ev[0] = code;
+        ev[12..16].copy_from_slice(&tag.to_le_bytes());
+        ev
+    };
+
+    // Push a mixed stream: unrelated events, stale matching ShmCompletions (plain and
+    // SendEvent-flagged), and a ShmCompletion belonging to a different shmseg.
+    let mut q = server.queued_events.lock().unwrap();
+    q.push(make_ev(12, 0x101)); // Expose (keep)
+    q.push(make_ev(65, 0x42)); // ShmCompletion matching 0x42 (drop)
+    q.push(make_ev(65, 0x99)); // ShmCompletion for other segment (keep)
+    q.push(make_ev(65 | 0x80, 0x42)); // SendEvent ShmCompletion matching 0x42 (drop)
+    drop(q);
+    server.push_event_and_sync(make_ev(2, 0x202)); // KeyPress (keep)
+
+    x11.conn_mut().drain_shm_completions(0x42);
+
+    let mut remaining = Vec::new();
+    while let Some(ev) = x11.conn_mut().pop_event() {
+        let tag = u32::from_le_bytes(ev[12..16].try_into().unwrap());
+        remaining.push((ev[0], tag));
+    }
+    assert_eq!(remaining, vec![(12, 0x101), (65, 0x99), (2, 0x202)]);
+}

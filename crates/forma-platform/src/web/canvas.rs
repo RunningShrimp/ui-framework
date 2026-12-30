@@ -628,8 +628,8 @@ impl WebGpuPresenter {
         )])?;
         let pipeline_layout = js_call1(device, "createPipelineLayout", &pipeline_layout_desc)?;
 
-        // Reviewer nit #1: `fragment.targets[0]` accepts `{ format }` only;
-        // `alphaMode: "premultiplied"` belongs solely on `ctx.configure(...)`.
+        // Per the WebGPU spec, `fragment.targets[0]` accepts `{ format }` here;
+        // `alphaMode: "premultiplied"` belongs on `ctx.configure(...)`, not `fragment.targets[0]`.
         let target0 = js_obj(&[("format", JsValue::from_str(format))])?;
         let vertex = js_obj(&[
             ("module", shader.clone()),

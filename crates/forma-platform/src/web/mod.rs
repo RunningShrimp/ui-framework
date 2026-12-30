@@ -43,7 +43,7 @@ pub use navigation::{WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；`wasm-opt -Oz` / binaryen 134 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 为 `5,863,273 B` gzip）。
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
 /// 集成契约常量：Web 宿主/渲染器应通过 `forma_design::icons::IconRegistry` 矢量路径渲染 UI 图标，

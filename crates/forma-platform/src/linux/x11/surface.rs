@@ -637,8 +637,13 @@ impl X11Surface {
             );
             let cleared = if remaining == 0 {
                 true
+            } else if self.conn.sync_input_focus().is_ok() {
+                // Strip any late prior-frame completions before resetting in_flight_events
+                // so they cannot prematurely satisfy the next frame's wait counter.
+                self.conn.drain_shm_completions(shmseg);
+                true
             } else {
-                self.conn.sync_input_focus().is_ok()
+                false
             };
             if let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut()) {
                 // Only clear to 0 once all completions arrived or the sync barrier succeeded.

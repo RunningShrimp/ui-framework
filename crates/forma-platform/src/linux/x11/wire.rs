@@ -963,7 +963,7 @@ impl X11Connection {
         if last < first {
             return Ok(BTreeMap::new());
         }
-        let count = last - first + 1;
+        let count = last.saturating_sub(first).min(254) + 1;
         let mut req = [0u8; 8];
         req[0] = 101;
         req[2..4].copy_from_slice(&2u16.to_le_bytes());
@@ -1318,13 +1318,9 @@ impl X11Connection {
             while remaining > 0
                 && let Some(pkt) = self.pending_events.pop_front()
             {
-                let code = pkt[0] & 0x7F;
-                if code == shm.first_event {
-                    let pkt_seg = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
-                    if pkt_seg == shmseg {
-                        remaining = remaining.saturating_sub(1);
-                        continue;
-                    }
+                if is_shm_completion(&pkt, shm.first_event, shmseg) {
+                    remaining = remaining.saturating_sub(1);
+                    continue;
                 }
                 push_bounded_deferred(&mut deferred, pkt);
             }
@@ -1337,6 +1333,24 @@ impl X11Connection {
         }
         remaining
     }
+
+    /// Drains any queued `ShmCompletion` events matching `shmseg` without blocking,
+    /// preserving all unrelated events in original order.
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+    pub(crate) fn drain_shm_completions(&mut self, shmseg: u32) {
+        let Some(shm) = self.shm_ext else {
+            return;
+        };
+        self.drain_available_nonblocking();
+        self.pending_events
+            .retain(|pkt| !is_shm_completion(pkt, shm.first_event, shmseg));
+    }
+}
+
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+fn is_shm_completion(pkt: &[u8; 32], first_event: u8, shmseg: u32) -> bool {
+    (pkt[0] & 0x7F) == first_event
+        && u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]) == shmseg
 }
 
 #[allow(clippy::too_many_arguments)]

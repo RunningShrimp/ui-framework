@@ -3,7 +3,7 @@
 //! Isolated in its own module so `src/lib.rs` remains strictly `#![deny(unsafe_code)]`.
 //! Every exported function wraps execution in [`std::panic::catch_unwind`] so panics map to
 //! `ERR_PANIC` (`-6`) in unwinding builds (`debug` / `cargo test`); `release` and `release-small`
-//! profiles enable `panic = "abort"` (matching the workspace root) and therefore abort on panic.
+//! profiles enable `panic = "abort"` (matching the workspace root's release-small profile) and therefore abort on panic.
 //! All functions check pointers, lengths, and integer conversions strictly, returning negative
 //! status codes on error.
 
