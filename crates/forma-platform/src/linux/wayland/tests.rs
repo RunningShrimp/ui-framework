@@ -647,7 +647,7 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     if surface.protocol_state().text_input_v3 {
         expected_caps |= PlatformCapabilities::IME;
     }
-    if surface.protocol_state().data_device_manager {
+    if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
         expected_caps |= PlatformCapabilities::CLIPBOARD;
     }
     assert_eq!(surface.capabilities(), expected_caps);

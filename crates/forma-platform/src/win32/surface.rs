@@ -379,6 +379,7 @@ impl Win32Surface {
                 });
             }
             ffi::RawKind::Focus { focused } => {
+                let focus_changed_win = window.focused != focused;
                 window.focused = focused;
                 let hwnd = window.handle;
                 ffi::sync_uia_snapshot(
@@ -386,7 +387,9 @@ impl Win32Surface {
                     &self.ax_state,
                     AxUpdateDelta {
                         layout_changed: false,
-                        focus_changed: focused && self.ax_state.focus().is_some(),
+                        focus_changed: focus_changed_win
+                            && focused
+                            && self.ax_state.focus().is_some(),
                     },
                     focused,
                 );

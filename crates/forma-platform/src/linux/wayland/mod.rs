@@ -790,7 +790,7 @@ impl Surface for WaylandWindowSurface {
             if self.protocol.text_input_v3 {
                 caps |= PlatformCapabilities::IME;
             }
-            if self.protocol.data_device_manager {
+            if self.protocol.data_device_manager && self.protocol.seat {
                 caps |= PlatformCapabilities::CLIPBOARD;
             }
             caps

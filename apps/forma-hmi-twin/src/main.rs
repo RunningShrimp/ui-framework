@@ -388,7 +388,7 @@ mod console_gui {
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty {
-                    let _ = loop_state.render_and_present(&mut surface, win, &mut session);
+                    loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
                 if loop_state.is_smoke_expired() {
@@ -426,7 +426,7 @@ mod console_gui {
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty {
-                    let _ = loop_state.render_and_present(&mut surface, win, &mut session);
+                    loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
                 if loop_state.is_smoke_expired() {
@@ -467,6 +467,9 @@ mod console_gui {
                     break;
                 }
                 let native = surface.take_native_events();
+                if !surface.is_compositor_connected() {
+                    break;
+                }
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty && surface.is_frame_pacing_ready() {
                     if let Err(err) = loop_state.render_and_present(&mut surface, win, &mut session)

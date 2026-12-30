@@ -7,8 +7,8 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use forma_kernel::{FormaError, Rect};
@@ -42,6 +42,34 @@ use super::state::{
 use super::{WaylandDecorationMode, WaylandProtocolState};
 
 static SHM_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_INFLIGHT_CLIPBOARD_READS: usize = 1;
+const MAX_INFLIGHT_CLIPBOARD_WRITES: usize = 2;
+
+/// RAII guard releasing an in-flight clipboard worker slot on drop.
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn try_acquire_slot(counter: &Arc<AtomicUsize>, max: usize) -> Option<InflightGuard> {
+    // Use compare_exchange_weak instead of fetch_update (deprecated in 1.99) or try_update (post-1.96 MSRV).
+    let mut current = counter.load(Ordering::Acquire);
+    while current < max {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(InflightGuard(Arc::clone(counter))),
+            Err(next) => current = next,
+        }
+    }
+    None
+}
 
 pub(super) fn is_fatal_wayland_error(err: &WaylandError) -> bool {
     match err {
@@ -373,6 +401,8 @@ pub(super) struct DispatchState {
     offer_mimes: HashMap<ObjectId, Vec<String>>,
     current_selection_offer: Option<(wl_data_offer::WlDataOffer, &'static str)>,
     active_data_source: Option<wl_data_source::WlDataSource>,
+    inflight_clip_reads: Arc<AtomicUsize>,
+    inflight_clip_writes: Arc<AtomicUsize>,
     outputs: BTreeMap<u32, wl_output::WlOutput>,
     output_object_to_name: HashMap<ObjectId, u32>,
     pub(super) decoration_mode: WaylandDecorationMode,
@@ -397,6 +427,8 @@ impl DispatchState {
             offer_mimes: HashMap::new(),
             current_selection_offer: None,
             active_data_source: None,
+            inflight_clip_reads: Arc::new(AtomicUsize::new(0)),
+            inflight_clip_writes: Arc::new(AtomicUsize::new(0)),
             outputs: BTreeMap::new(),
             output_object_to_name: HashMap::new(),
             decoration_mode: WaylandDecorationMode::Unknown,
@@ -892,9 +924,17 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DispatchState {
             wl_data_source::Event::Send { mime_type, fd } => {
                 if select_preferred_text_mime(&[mime_type]).is_some()
                     && let Some(text) = state.clipboard_state.outgoing_text()
+                    && let Some(guard) =
+                        try_acquire_slot(&state.inflight_clip_writes, MAX_INFLIGHT_CLIPBOARD_WRITES)
                 {
-                    let mut file = File::from(fd);
-                    let _ = file.write_all(text.as_bytes());
+                    let bytes = text.as_bytes().to_vec();
+                    let _ = std::thread::Builder::new()
+                        .name("forma-wl-clip-wr".to_owned())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let mut file = File::from(fd);
+                            let _ = file.write_all(&bytes);
+                        });
                 }
             }
             wl_data_source::Event::Cancelled => {
@@ -1302,6 +1342,12 @@ impl WaylandClient {
             let _ = self.state.clipboard_state.set_cached_selection(None);
             return None;
         };
+        let Some(guard) = try_acquire_slot(
+            &self.state.inflight_clip_reads,
+            MAX_INFLIGHT_CLIPBOARD_READS,
+        ) else {
+            return None;
+        };
         let (reader, writer) = std::io::pipe().ok()?;
         offer.receive((*mime).to_owned(), writer.as_fd());
         drop(writer);
@@ -1311,6 +1357,7 @@ impl WaylandClient {
         let decoded = if std::thread::Builder::new()
             .name("forma-wl-clip".to_owned())
             .spawn(move || {
+                let _guard = guard;
                 let mut buf = Vec::new();
                 let res = reader.take(limit).read_to_end(&mut buf);
                 let _ = tx.send(res.ok().map(|_| buf));
@@ -1333,6 +1380,12 @@ impl WaylandClient {
 
     pub(super) fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
         crate::guard_clipboard_write(true, text)?;
+        if self.disconnected {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Wayland connection disconnected",
+            ));
+        }
         if let (Some(mgr), Some(data_device)) =
             (self.data_device_manager.as_ref(), self.data_device.as_ref())
         {
@@ -1355,7 +1408,7 @@ impl WaylandClient {
         } else {
             Err(forma_runtime::capability_denied(
                 "clipboard",
-                "wl_data_device_manager unavailable",
+                "wl_data_device unavailable (missing manager or wl_seat)",
             ))
         }
     }
@@ -1680,5 +1733,29 @@ fn send_damage(
         let lx1 = x.saturating_add(w).saturating_add(s - 1).div_euclid(s);
         let ly1 = y.saturating_add(h).saturating_add(s - 1).div_euclid(s);
         surface.damage(lx, ly, lx1.saturating_sub(lx), ly1.saturating_sub(ly));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn try_acquire_slot_enforces_max_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = try_acquire_slot(&counter, 1);
+        assert!(first.is_some());
+        assert!(try_acquire_slot(&counter, 1).is_none());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+
+        drop(first);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        let second = try_acquire_slot(&counter, 1);
+        assert!(second.is_some());
+        drop(second);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }
