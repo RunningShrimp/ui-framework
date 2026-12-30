@@ -380,7 +380,8 @@ run_check_3_packaging() {
 
   for crate in "${CORE_CRATES[@]}"; do
     ver=$(lookup_crate_version "$crate")
-    cargo package --offline --no-verify --allow-dirty -p "$crate"
+    # --exclude-lockfile avoids offline resolution of unpublished sibling crates against the registry index.
+    cargo package --offline --no-verify --allow-dirty --exclude-lockfile -p "$crate"
     crate_file="${TARGET_DIR}/package/${crate}-${ver}.crate"
     if [[ ! -s "$crate_file" ]]; then
       echo "[check-release] FAIL: expected packaged tarball missing or empty: $crate_file" >&2
