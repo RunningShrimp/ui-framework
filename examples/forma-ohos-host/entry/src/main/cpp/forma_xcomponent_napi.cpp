@@ -120,6 +120,7 @@ struct HostState {
     int64_t last_ax_count = 0;
     char pending_avoid_area[kMaxAvoidAreaJsonLen + 1] = {};
     size_t pending_avoid_len = 0;
+    uint64_t pending_avoid_seq = 0;
 };
 
 pthread_once_t g_rust_init_once = PTHREAD_ONCE_INIT;
@@ -443,6 +444,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     OwnedArray<char> pending_avoid;
     const bool pending_buf_ok = pending_avoid.alloc(kMaxAvoidAreaJsonLen + 1);
     size_t pending_avoid_len = 0;
+    uint64_t copied_avoid_seq = 0;
     {
         MutexGuard lock(g_mutex);
         old_sid = g_state.session_id;
@@ -462,6 +464,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             memcpy(pending_avoid.data(), g_state.pending_avoid_area, copy_len);
             pending_avoid.data()[copy_len] = '\0';
             pending_avoid_len = copy_len;
+            copied_avoid_seq = g_state.pending_avoid_seq;
         }
     }
     if (!pending_buf_ok) {
@@ -503,7 +506,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         g_state.session_id = sid;
         g_state.render_w = rw;
         g_state.render_h = rh;
-        if (pending_buf_ok) {
+        if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
             g_state.pending_avoid_area[0] = '\0';
             g_state.pending_avoid_len = 0;
         }
@@ -757,7 +760,7 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     }
     size_t written = 0;
     if (napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &written) != napi_ok ||
-        written > kMaxAvoidAreaJsonLen) {
+        written == 0 || written > kMaxAvoidAreaJsonLen) {
         return MakeBool(env, false);
     }
     buf.data()[written] = '\0';
@@ -772,6 +775,7 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
             memcpy(g_state.pending_avoid_area, buf.data(), written);
             g_state.pending_avoid_area[written] = '\0';
             g_state.pending_avoid_len = written;
+            g_state.pending_avoid_seq += 1;
             return MakeBool(env, true);
         }
     }

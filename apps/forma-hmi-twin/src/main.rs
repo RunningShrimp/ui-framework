@@ -214,7 +214,7 @@ mod console_gui {
 
         const DEFAULT_SMOKE_SECS: u64 = 30;
         const MIN_WINDOW_DIM: u32 = 320;
-        const MAX_WINDOW_DIM: u32 = 16_384;
+        pub(crate) const MAX_WINDOW_DIM: u32 = 16_384;
         const WINDOW_TITLE: &str = "Forma-HMI-Twin Console";
 
         // Clamp env-supplied window dimensions so extreme values cannot OOM the CPU buffer.
@@ -222,9 +222,20 @@ mod console_gui {
             raw.clamp(MIN_WINDOW_DIM, MAX_WINDOW_DIM)
         }
 
+        // Ignore zero-sized resizes and cap oversized ones without raising small non-zero windows.
+        pub(crate) fn clamp_resize_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            Some((width.min(MAX_WINDOW_DIM), height.min(MAX_WINDOW_DIM)))
+        }
+
         impl ConsoleGuiSession {
-            fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
-                if width == 0 || height == 0 || (width == self.width && height == self.height) {
+            pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
+                let Some((width, height)) = clamp_resize_dims(width, height) else {
+                    return Ok(());
+                };
+                if width == self.width && height == self.height {
                     return Ok(());
                 }
                 self.width = width;
@@ -528,7 +539,7 @@ mod console_gui {
             )
         )
     ))]
-    pub(super) use native::clamp_window_dim;
+    pub(super) use native::{MAX_WINDOW_DIM, clamp_resize_dims, clamp_window_dim};
 }
 
 #[cfg(all(
@@ -709,5 +720,69 @@ mod tests {
         assert_eq!(console_gui::clamp_window_dim(16_384), 16_384);
         assert_eq!(console_gui::clamp_window_dim(100_000), 16_384);
         assert_eq!(console_gui::clamp_window_dim(u32::MAX), 16_384);
+    }
+
+    #[cfg(all(
+        feature = "console",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-wayland"
+            )
+        )
+    ))]
+    #[test]
+    fn clamp_resize_dims_ignores_zero_preserves_small_and_caps_oversized() {
+        let max = console_gui::MAX_WINDOW_DIM;
+        assert_eq!(console_gui::clamp_resize_dims(0, 800), None);
+        assert_eq!(console_gui::clamp_resize_dims(1280, 0), None);
+        assert_eq!(console_gui::clamp_resize_dims(0, 0), None);
+        assert_eq!(console_gui::clamp_resize_dims(1, 1), Some((1, 1)));
+        assert_eq!(console_gui::clamp_resize_dims(160, 120), Some((160, 120)));
+        assert_eq!(console_gui::clamp_resize_dims(1280, 800), Some((1280, 800)));
+        assert_eq!(
+            console_gui::clamp_resize_dims(u32::MAX, 20_000),
+            Some((max, max))
+        );
+        assert_eq!(
+            console_gui::clamp_resize_dims(20_000, 800),
+            Some((max, 800))
+        );
+    }
+
+    #[cfg(all(
+        feature = "console",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-wayland"
+            )
+        )
+    ))]
+    #[test]
+    fn console_gui_session_resize_ignores_zero_and_allows_small_dims() {
+        use forma_hmi_twin::ui_console::ConsoleShellState;
+
+        let twin = TwinState::seeded("edge-01", "Zone-A");
+        let coordinator = CalibrationCoordinator::default();
+        let state = ConsoleShellState::default();
+        let mut session =
+            console_gui::ConsoleGuiSession::mount(&twin, &coordinator, &state, 160, 120).unwrap();
+
+        session.resize(0, 0).unwrap();
+        session.resize(0, 800).unwrap();
+        session.resize(1280, 0).unwrap();
+        let frame = session.render_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (160, 120));
+
+        session.resize(200, 100).unwrap();
+        let resized = session.render_frame().unwrap();
+        assert_eq!((resized.width, resized.height), (200, 100));
     }
 }

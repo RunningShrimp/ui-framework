@@ -31,7 +31,7 @@ Options:
   --out <dir>            Output directory for entry-unsigned.hap (and entry-signed.hap in --sign-and-test)
                          (default: /tmp/forma-ohos-host-build)
   --sign-and-test        Generate ephemeral external dev certs, sign HAP, boot emulator, install, launch,
-                         verify FORMA_OHOS_HOST_READY + FORMA_OHOS_SURFACE_CREATED + FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend,
+                         verify rust_so=1 + SURFACE_CREATED + dark=0 ax=3 + dark=1 ax=3 + FHMC_ROUNDTRIP ok=true,
                          uninstall, and stop emulator
   --emulator <name>      DevEco emulator name (default: "Mate 90 Pro")
   --hdc-port <port>      Local hdc TCP port (default: 10002)
@@ -377,11 +377,119 @@ export default class EntryAbility extends UIAbility {
 }
 EOF
 
-cat > "$WORK_DIR/Index.js" <<'EOF'
+cat > "$WORK_DIR/Index.js" <<EOF
 import hilog from '@ohos:hilog';
 
 const LOG_DOMAIN = 0xF026;
 const LOG_TAG = 'FORMA_OHOS';
+const RUN_E2E_PROBE = ${SIGN_AND_TEST};
+const BUNDLE_NAME = '${BUNDLE_NAME}';
+EOF
+cat >> "$WORK_DIR/Index.js" <<'EOF'
+
+let e2eProbeStarted = false;
+let e2eProbeDone = false;
+let e2eProbeTimer = undefined;
+
+function loadFormaHost() {
+  try {
+    let mod = globalThis.requireNapi('forma_ohos_host', true, BUNDLE_NAME + '/entry');
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      mod = globalThis.requireNapi('forma_ohos_host', true);
+    }
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      mod = globalThis.requireNapi('forma_ohos_host');
+    }
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'requireNapi(forma_ohos_host) returned %{public}s', String(mod));
+    }
+    return mod;
+  } catch (err) {
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'requireNapi(forma_ohos_host) failed: %{public}s', String(err));
+    return undefined;
+  }
+}
+
+function readHostStatus(host) {
+  if (!host || typeof host.getStatus !== 'function') {
+    return { raw: '', parsed: undefined };
+  }
+  try {
+    const raw = host.getStatus();
+    let parsed = undefined;
+    if (typeof raw === 'string' && raw.length > 0) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {}
+    }
+    return { raw: String(raw), parsed };
+  } catch (err) {
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_E2E_PROBE getStatus failed: %{public}s', String(err));
+    return { raw: '', parsed: undefined };
+  }
+}
+
+function runE2eProbe(attempt) {
+  e2eProbeTimer = undefined;
+  if (e2eProbeDone) {
+    return;
+  }
+  const host = loadFormaHost();
+  if (!host) {
+    if (attempt < 40) {
+      e2eProbeTimer = setTimeout(() => runE2eProbe(attempt + 1), 250);
+      return;
+    }
+    e2eProbeDone = true;
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_E2E_PROBE host unavailable');
+    return;
+  }
+
+  // Wait for OnSurfaceCreatedCB to present the initial light frame (dark=0) before toggling dark mode.
+  const preStatus = readHostStatus(host);
+  const preFrames = preStatus.parsed && typeof preStatus.parsed.frames === 'number'
+    ? preStatus.parsed.frames
+    : 0;
+  if (preFrames < 1 && attempt < 40) {
+    e2eProbeTimer = setTimeout(() => runE2eProbe(attempt + 1), 250);
+    return;
+  }
+
+  e2eProbeDone = true;
+  try {
+    let darkOk = false;
+    if (typeof host.setDarkMode === 'function') {
+      darkOk = host.setDarkMode(true) === true;
+    }
+    let fhmcBytes = 0;
+    let fhmcRestored = false;
+    if (typeof host.exportContinuity === 'function' && typeof host.restoreContinuity === 'function') {
+      const pkt = host.exportContinuity();
+      if (pkt && typeof pkt.byteLength === 'number' && pkt.byteLength > 0) {
+        fhmcBytes = pkt.byteLength;
+        fhmcRestored = host.restoreContinuity(pkt) === true;
+      }
+    }
+    const fhmcOk = fhmcBytes > 0 && fhmcRestored;
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_FHMC_ROUNDTRIP bytes=%{public}d ok=%{public}s',
+      fhmcBytes,
+      fhmcOk ? 'true' : 'false'
+    );
+    const postStatus = readHostStatus(host);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_E2E_STATS darkOk=%{public}s status=%{public}s',
+      darkOk ? 'true' : 'false',
+      postStatus.raw
+    );
+  } catch (err) {
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_E2E_PROBE threw: %{public}s', String(err));
+  }
+}
 
 if (!('finalizeConstruction' in ViewPU.prototype)) {
   Reflect.set(ViewPU.prototype, 'finalizeConstruction', () => {});
@@ -420,8 +528,16 @@ class Index extends ViewPU {
       XComponent.height('100%');
       XComponent.onLoad(() => {
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_XCOMPONENT_ONLOAD');
+        if (RUN_E2E_PROBE === 1 && !e2eProbeStarted) {
+          e2eProbeStarted = true;
+          runE2eProbe(0);
+        }
       });
       XComponent.onDestroy(() => {
+        if (e2eProbeTimer !== undefined) {
+          clearTimeout(e2eProbeTimer);
+          e2eProbeTimer = undefined;
+        }
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_XCOMPONENT_ONDESTROY');
       });
     }, XComponent);
@@ -661,20 +777,32 @@ ALL_OK=0
 for _ in $(seq 1 "$RUN_WAIT_SECS"); do
   sleep 1
   HILOG_OUT="$("$HDC" -t "$TARGET" shell "hilog -x | grep 'FORMA_OHOS'; echo RC=\$?" || true)"
-  if echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY' \
+  if echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY rust_so=1' \
     && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' \
-    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend'; then
+    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' \
+    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' \
+    && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true'; then
     ALL_OK=1
     break
   fi
 done
 
 echo "$HILOG_OUT"
+STATS_LINE="$(echo "$HILOG_OUT" | grep 'FORMA_OHOS_E2E_STATS' | tail -n 1 || true)"
+if [[ -n "$STATS_LINE" ]]; then
+  echo "$STATS_LINE"
+fi
 if [[ "$ALL_OK" -ne 1 ]]; then
+  MISSING=""
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY rust_so=1' || MISSING="${MISSING} rust_so=1"
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' || MISSING="${MISSING} SURFACE_CREATED"
+  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=0_ax=3"
+  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=1_ax=3"
+  echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true' || MISSING="${MISSING} FHMC_ROUNDTRIP_ok=true"
   echo "=== diagnostic hilog ===" >&2
   "$HDC" -t "$TARGET" shell "hilog -x | grep -E 'NativeModuleManager|dlopen|forma_ohos_host|Error|JSERROR|FORMA_OHOS' | tail -n 200; echo RC=\$?" >&2 || true
-  echo "ERROR: missing required FORMA_OHOS lifecycle markers in hilog" >&2
+  echo "ERROR: missing required FORMA_OHOS E2E markers in hilog:${MISSING}" >&2
   exit 1
 fi
 
-echo "PASS: FORMA_OHOS_HOST_READY, FORMA_OHOS_SURFACE_CREATED, and FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend observed on $EMU_NAME"
+echo "PASS: rust_so=1, SURFACE_CREATED, dark=0 ax=3, dark=1 ax=3, and FHMC_ROUNDTRIP ok=true observed on $EMU_NAME"

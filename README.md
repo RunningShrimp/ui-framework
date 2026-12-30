@@ -23,8 +23,8 @@ Supporting directories outside `crates/`:
 
 - `bindings/`: Standalone multi-language binding workspaces (`forma-uniffi`, `forma-ohos-napi`) isolated outside the root `Cargo.toml` workspace.
 - `packages/`: Extracted optional packages (`forma-syntax`, `forma-render-embedded`, `forma-ts`).
-- `examples/`: Demo and verification apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-demo-ts`, `forma-window-demo`, plus standalone `forma-embedded-mcu` and `forma-embedded-rpi`).
-- `apps/`: Standalone flagship applications (`forma-inspect`, `forma-hmi-twin`).
+- `examples/`: Demo, verification, and native host apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-ios-host`, `forma-ohos-host`, `forma-demo-ts`, `forma-window-demo`, plus standalone `forma-embedded-mcu` and `forma-embedded-rpi`).
+- `apps/`: Standalone flagship desktop/device applications (`forma-inspect` with `--gui` / `--self-mcp`, `forma-hmi-twin` with `--gui`).
 - `tests/`: E2E and dual-frontend parity suites (`tests/e2e`, `tests/parity`).
 - `recipes/`: 8 reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `charts`, `crud-table`, `dashboard-kpi`, `markdown`, `master-detail`, `settings-shell`).
 
@@ -32,12 +32,20 @@ See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for spec
 
 ## Platform Maturity
 
-FormaUI is **not** 8/8 GA. Current backend status:
+FormaUI is **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**. Unit tests, emulators, simulators, and translation layers do not replace physical silicon sign-off or commercial store signing (see [8-platform audit (2026-12-29)](docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md) and [architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)).
 
-- **Most advanced**: macOS (`NSPasteboard` clipboard implemented; macOS IME / `NSTextInputClient` pending; optional `gpu` surface) and Web (`wasm32-unknown-unknown`).
-- **Early / preview** (not yet hardware-signed GA; unit tests, emulators, and VMs do not replace physical silicon sign-off; see [2026-12-29 architecture review](docs/research/FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md)): Win32, Linux (GTK4 / zero-`unsafe` Wayland split into `wayland/{mod,state,wire,tests}.rs` using `wayland-client 0.31` + `wayland-protocols 0.32` replacing hand-rolled `wayland_ffi` / DRM-KMS & `fbdev` ioctls), Android (`scripts/check-android.sh` green with `rquickjs/bindgen` + dynamic `LIBCLANG_PATH`/`BINDGEN_EXTRA_CLANG_ARGS`), iOS, and HarmonyOS (Mobile & PC `2in1`; `Mate 90 Pro` AppSpawn `.hap` in-process `dlopen` verified `22/22` `harmonyos::*` tests, `pending-physical-board` / `pending-commercial-agc` unchanged).
+- **Most mature**:
+  - **macOS**: `NSPasteboard` clipboard, `NSTextInputClient` IME (11 required methods, `Option+Space` routing, per-window caret isolation, `macos_ime` `3/3`), VoiceOver hierarchy, and optional `gpu` surface with transient `Occluded`/`Timeout` frame skip (`supports_scene_direct()`).
+  - **Web (`wasm32-unknown-unknown`)**: `FuicWebHost` + Chrome CDP E2E (`scripts/check-web-e2e.sh` PASS, `raw_gz9 = 1,313,699 B` / `opt_gz9 = 1,364,810 B` under `1.5 MiB`, bare `/` zero 404s, `packages/forma-ts` `6/0`).
+- **Emulator / VM / preview verified** (not GA):
+  - **Windows Win32**: `Windows 11` ARM64 Prism `x86_64` emulation — live COM `IRawElementProviderSimple` + `WM_GETOBJECT` multi-window UIA sync & per-window focus isolation (`win32::*` `38/38`, `forma-platform --lib` `148/0`); `forma-inspect --offline` native MSVC `43/0`.
+  - **Linux (Wayland / GTK4)**: `Ubuntu 26.04 ARM64` `wayland-0` — zero-`unsafe` `wayland-client 0.31` + `wayland-protocols 0.32` with `wl_data_device_manager` clipboard (`pending_offers: VecDeque`, strict Mutter roundtrip), `zwp_text_input_v3` IME gated by `seat`, and dynamic `wl_output` hot-plug (`forma-platform --features linux-wayland,fbdev` `138/0`).
+  - **HarmonyOS NEXT (Mobile & PC `2in1`, API `26`)**: `examples/forma-ohos-host` zero-`libc++` C++17 shim (`libforma_ohos_host.so` `21,376 B`) + `release-small` `libforma_ohos_napi.so` (`2,853,248 B`, `DT_NEEDED: [libc.so]`): `entry-unsigned.hap` **`2,886,747 B` (`2.75 MiB`)**, signed `.hap` **`2,962,908 B`** (`Mate 90 Pro`) / **`2,962,892 B`** (`MateBook Pro`), both `< 3.00 MB` with live `rust_cpu_backend` frame presentation (`ax=3`).
+  - **Android 15 (`pixel7_api35` AVD)**: `FormaActivity` + `FormaSurfaceView` with Predictive Back (`e2e_back count=1`), TalkBack (`AccessibilityNodeProvider`, `27` shell nodes), `rquickjs/bindgen`, and `forma-e2e.apk` `4,010,512 B` (16 KiB `PT_LOAD` aligned).
+  - **iOS (`27.2` Simulator `iPhone 18 Pro`)**: `examples/forma-ios-host` (`UIWindowScene` + `CAMetalLayer` + `CADisplayLink` + `UITextInput` + VoiceOver; `swift test` **`8/8`**) and `forma-platform` `ios::*` **`22/22`**.
+- **Flagship GUIs (Wave 29–30)**: `apps/forma-inspect` (`--gui` / `--gui --self-mcp`, `1280×800` `145,183 B`, `0 B` delta macOS vs Wayland) and `apps/forma-hmi-twin` (`--gui`, `1280×800` `81,851 B`, `clamp_window_dim` + close guard).
 
-Remaining cross-platform gaps include native display-link VSync (currently paced via a software-timer `VsyncScheduler`), partial IME and accessibility (A11Y) reverse-action bridges across backends, and pending real-device sign-off for HarmonyOS, Win32, iOS, and Android.
+Remaining cross-platform gaps include native display-link VSync on desktop (currently paced via a software-timer `VsyncScheduler`), Wayland GPU `SceneDirect` (blocked under zero-`unsafe`), direct JS→Rust `napi-ohos`/`napi-derive-ohos` registration, and physical silicon / commercial AGC sign-off (`pending-physical-board / pending-commercial-agc`).
 
 ## Quickstart
 
@@ -61,7 +69,24 @@ cargo run -q -p forma-cli -- arch-lint
 cargo run -q -p forma-cli -- codegen-ir --check
 ```
 
-For the full local CI gate, run `bash scripts/gate.sh` (supports `--with-wasm` and `--with-linux`).
+For full local CI and platform verification:
+
+```bash
+# Local CI gate (supports --with-wasm and --with-linux)
+bash scripts/gate.sh
+
+# Web (wasm32) release-small size budget + Chrome CDP E2E
+bash scripts/check-web-e2e.sh
+
+# Android 15 AVD interactive E2E (Predictive Back + TalkBack)
+bash scripts/check-android-run.sh
+
+# HarmonyOS NEXT zero-libc++ host build & emulator verification
+bash scripts/build-ohos-host.sh --sign-and-test
+
+# iOS Simulator host & platform check (added in Wave 31)
+# bash scripts/check-ios-sim.sh [--run-sim]
+```
 
 ## License
 

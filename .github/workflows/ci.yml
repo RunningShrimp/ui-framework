@@ -92,6 +92,10 @@ jobs:
           cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
           cargo test -p forma-platform --features "linux-wayland,fbdev"
 
+      - name: workbench linux-wayland check
+        if: runner.os == 'Linux'
+        run: cargo check -p forma-workbench --features linux-wayland
+
       # JS/E2E syntax smoke (no browser required).
       - name: js syntax check
         if: runner.os == 'Linux'
@@ -102,10 +106,23 @@ jobs:
             node --check "$f"
           done
 
+      # Zero-dependency Node built-in test runner (`node --test`).
+      - name: forma-ts tests
+        if: runner.os == 'Linux'
+        run: npm --prefix packages/forma-ts test
+
       # Linux/macOS 额外跑 no_std、GPU 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'
         run: cargo build -p forma-kernel --no-default-features
+
+      - name: forma-design no-default-features lib tests
+        if: runner.os == 'Linux'
+        run: cargo test -p forma-design --no-default-features --lib
+
+      - name: forma-text no-default-features lib tests
+        if: runner.os == 'Linux'
+        run: cargo test -p forma-text --no-default-features --lib
 
       # wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.
       - name: gpu check (forma-render)
@@ -122,6 +139,10 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-platform --target wasm32-unknown-unknown
+
+      - name: ios host swift tests
+        if: runner.os == 'macOS'
+        run: swift test --package-path examples/forma-ios-host
 
   android-ndk-smoke:
     name: android NDK smoke (runtime-ts C deps)
@@ -173,6 +194,15 @@ jobs:
             echo "=== ${manifest} ==="
             cargo test --manifest-path "${manifest}"
           done
+
+      - name: forma-hmi-twin device tests
+        run: cargo test --manifest-path apps/forma-hmi-twin/Cargo.toml --no-default-features --features device
+
+      - name: forma-hmi-twin linux-wayland check
+        run: cargo check --manifest-path apps/forma-hmi-twin/Cargo.toml --features linux-wayland
+
+      - name: forma-inspect linux-wayland check
+        run: cargo check --manifest-path apps/forma-inspect/Cargo.toml --features linux-wayland
 
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
