@@ -305,4 +305,133 @@ struct FormaIosHostTests {
         #expect(try !registry.activateAxNode(sceneId: "main", nodeId: 4))
         #expect(registry.scene(id: "main")?.activatedAxIds == [2])
     }
+
+    @Test("Text geometry pre-sync returns safe non-zero caret/firstRect defaults")
+    func textGeometryPreSyncReturnsSafeNonZeroDefaults() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "text-pre")
+
+        let caret = registry.resolvedCaretRect(sceneId: "text-pre", utf16Offset: 0)
+        let first = registry.resolvedFirstRect(sceneId: "text-pre", utf16Range: NSRange(location: 0, length: 4))
+        let emptySel = registry.resolvedSelectionRects(sceneId: "text-pre", utf16Range: NSRange(location: 0, length: 0))
+        let nonEmptySel = registry.resolvedSelectionRects(sceneId: "text-pre", utf16Range: NSRange(location: 0, length: 4))
+
+        #expect(caret != .zero)
+        #expect(caret.isNonEmptyValid)
+        #expect(first != .zero)
+        #expect(first.isNonEmptyValid)
+        #expect(emptySel.isEmpty)
+        #expect(nonEmptySel.count == 1)
+        #expect(nonEmptySel[0].rect == FormaTextGeometrySnapshot.defaultCaretRect)
+        #expect(registry.resolvedClosestUtf16Offset(sceneId: "text-pre", x: 10, y: 10) == nil)
+        #expect(registry.resolvedClosestUtf16Offset(sceneId: "text-pre", x: .nan, y: 10) == nil)
+    }
+
+    @Test("Text geometry post-sync returns exact synced rects and closest UTF-16 offset")
+    func textGeometryPostSyncReturnsExactSyncedRectsAndClosestOffset() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "text-post")
+
+        let line1 = FormaTextRectEntry(
+            rect: FormaRect(x: 16, y: 40, width: 120, height: 22),
+            utf16Start: 0,
+            utf16End: 5,
+            containsStart: true,
+            containsEnd: false,
+            isRightToLeft: false
+        )
+        let line2 = FormaTextRectEntry(
+            rect: FormaRect(x: 16, y: 62, width: 80, height: 22),
+            utf16Start: 5,
+            utf16End: 11,
+            containsStart: false,
+            containsEnd: true,
+            isRightToLeft: false
+        )
+        let snapshot = FormaTextGeometrySnapshot(
+            nodeId: 42,
+            text: "Hello\nworld",
+            caretUtf16Offset: 3,
+            caretRect: FormaRect(x: 48, y: 40, width: 2, height: 22),
+            selectionUtf16Range: NSRange(location: 2, length: 7),
+            selectionRects: [line1, line2],
+            glyphRects: [
+                FormaTextGlyphBounds(utf16Start: 0, utf16End: 1, rect: FormaRect(x: 16, y: 40, width: 10, height: 22)),
+                FormaTextGlyphBounds(utf16Start: 1, utf16End: 2, rect: FormaRect(x: 26, y: 40, width: 10, height: 22)),
+            ]
+        )
+        try registry.updateTextGeometry(sceneId: "text-post", snapshot: snapshot)
+
+        #expect(registry.resolvedCaretRect(sceneId: "text-post", utf16Offset: 3) == FormaRect(x: 48, y: 40, width: 2, height: 22))
+        #expect(registry.resolvedFirstRect(sceneId: "text-post", utf16Range: NSRange(location: 2, length: 7)) == line1.rect)
+        let rects = registry.resolvedSelectionRects(sceneId: "text-post", utf16Range: NSRange(location: 2, length: 7))
+        #expect(rects.count == 2)
+        #expect(rects[0].containsStart)
+        #expect(rects[1].containsEnd)
+        #expect(registry.resolvedClosestUtf16Offset(sceneId: "text-post", x: 30, y: 50) == 1)
+        #expect(registry.resolvedClosestUtf16Offset(sceneId: "text-post", x: .infinity, y: 50) == nil)
+        #expect(snapshot.characterUtf16Range(x: 20, y: 50) == NSRange(location: 0, length: 1))
+    }
+
+    @Test("UTF-8 to UTF-16 byte offset mapping clamps mid-surrogate and CJK sequences")
+    func textGeometryUtf8ToUtf16ClampsSurrogatePairs() {
+        let sample = "a😀你b"
+        // UTF-8 byte offsets: 'a'=0..1, '😀'=1..5, '你'=5..8, 'b'=8..9
+        // UTF-16 offsets:     'a'=0..1, '😀'=1..3, '你'=3..4, 'b'=4..5
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 0, in: sample) == 0)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 1, in: sample) == 1)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 3, in: sample) == 1)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 5, in: sample) == 3)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 7, in: sample) == 3)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 8, in: sample) == 4)
+        #expect(FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: 99, in: sample) == 5)
+    }
+
+    @Test("Display link requests ProMotion 120Hz preferred frame rate range")
+    func displayLinkRequestsProMotion120HzFrameRateRange() {
+        let range = FormaDisplayLinkPacer.preferredFrameRateRange
+        #expect(range.minimum == 60)
+        #expect(range.maximum == 120)
+        #expect(range.preferred == 120)
+    }
+
+    @Test("UniFFI bridge syncs AX tree roles, live text geometry, and honest IosSurface capabilities")
+    func uniffiBridgeSyncsAxTreeAndTextGeometry() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "bridge-scene")
+
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        #expect(try bridge.iosSurface.platformSupported() == false)
+        #expect(try bridge.iosSurface.capabilitiesBits() == 0)
+        #expect(try bridge.iosSurface.isOpen(windowId: 1) == false)
+
+        let axJson = """
+        {
+          "focus": 2,
+          "nodes": [
+            {"id": 1, "role": "heading", "name": "Title", "states": {"disabled": false, "focused": false, "selected": false}, "rect": {"x": 8, "y": 8, "width": 200, "height": 28}},
+            {"id": 2, "role": "text_input", "name": "Email", "states": {"disabled": false, "focused": true, "selected": false}, "rect": {"x": 8, "y": 44, "width": 240, "height": 40}},
+            {"id": 3, "role": "text", "name": "Hint", "states": {"disabled": true, "focused": false, "selected": false}, "rect": null},
+            {"id": 4, "role": "switch", "name": "Sync", "states": {"disabled": false, "focused": false, "selected": true}, "rect": null},
+            {"id": 5, "role": "generic", "name": "Box", "states": {"disabled": false, "focused": false, "selected": false}, "rect": null},
+            {"id": 6, "role": "tooltip", "name": "Tip", "states": {"disabled": false, "focused": false, "selected": false}, "rect": null}
+          ]
+        }
+        """
+        let decoded = try FormaUniffiBridge.decodeAxTreeJson(axJson)
+        #expect(decoded.count == 6)
+        #expect(decoded[0].role == .header)
+        #expect(decoded[1].role == .textField)
+        #expect(decoded[1].focused == true)
+        #expect(decoded[2].role == .staticText)
+        #expect(decoded[2].enabled == false)
+        #expect(decoded[3].role == .switchControl)
+        #expect(decoded[3].selected == true)
+        #expect(decoded[4].role == .container)
+        #expect(decoded[5].role == .other)
+
+        try bridge.syncInto(registry: registry, sceneId: "bridge-scene")
+        let session = try #require(registry.scene(id: "bridge-scene"))
+        #expect(session.textGeometry == nil)
+    }
 }

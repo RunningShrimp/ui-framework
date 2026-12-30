@@ -46,8 +46,9 @@ pub use compute::{
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
 pub use engine::{
-    AxAction, EngineInput, ExtendedEngineInput, FrameEngine, ImeCursorRect, MemoryWatermark,
-    OverlayEntry, OverlayKind, TableCounts, TelemetryClock, TickReport, parse_key_name,
+    AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, ImeCursorRect,
+    MemoryWatermark, OverlayEntry, OverlayKind, TableCounts, TelemetryClock, TickReport,
+    parse_key_name,
 };
 pub use forma_design::{
     BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SpringSpec,

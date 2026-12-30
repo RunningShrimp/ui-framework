@@ -6436,3 +6436,121 @@ fn unmount_subtree_cleans_pointer_buttons_and_overlay_anchors() {
     engine.unmount_subtree(overlay).unwrap();
     assert!(engine.overlays().is_empty());
 }
+
+#[test]
+fn focused_text_geometry_and_closest_byte_index_use_world_offset() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let container = engine.create_node();
+    let label = engine.create_node();
+    engine
+        .insert_child(root, container, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(container, label, InsertPos::Append)
+        .unwrap();
+
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(200.0),
+                },
+                padding: forma_layout::Rect {
+                    left: forma_layout::LengthPercentage::length(20.0),
+                    top: forma_layout::LengthPercentage::length(30.0),
+                    right: forma_layout::LengthPercentage::length(0.0),
+                    bottom: forma_layout::LengthPercentage::length(0.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            container,
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(40.0),
+                },
+                padding: forma_layout::Rect {
+                    left: forma_layout::LengthPercentage::length(6.0),
+                    top: forma_layout::LengthPercentage::length(4.0),
+                    right: forma_layout::LengthPercentage::length(0.0),
+                    bottom: forma_layout::LengthPercentage::length(0.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(container, Role::TextInput, "Name")
+        .unwrap();
+    engine.set_leaf_text(label, "Hello world", 16.0, 400, None);
+    engine
+        .set_adaptive_environment(AdaptiveEnvironment {
+            text_scale: 1.25,
+            ..AdaptiveEnvironment::default()
+        })
+        .unwrap();
+
+    // Without focus, focused_text_geometry returns None.
+    engine.tick(&graph, root).unwrap();
+    assert_eq!(engine.focused_text_geometry(), None);
+
+    // Focus the Role::TextInput container (text lives on descendant leaf `label`).
+    engine.set_focus(Some(container)).unwrap();
+    engine.set_text_caret(label, 5);
+    engine.set_text_selection(label, 0, 5);
+    engine.tick(&graph, root).unwrap();
+
+    let geom = engine
+        .focused_text_geometry()
+        .expect("focused text geometry snapshot");
+    assert_eq!(geom.node, label);
+    assert_eq!(geom.text, "Hello world");
+    assert_eq!(geom.caret_byte, Some(5));
+    let caret_rect = geom.caret_rect.expect("caret rect");
+    assert!(caret_rect.width > 0.0 && caret_rect.height > 0.0);
+    assert!(
+        caret_rect.x > 26.0,
+        "expected world-offset caret x > 26, got {}",
+        caret_rect.x
+    );
+    assert!(
+        caret_rect.y >= 34.0,
+        "expected world-offset caret y >= 34, got {}",
+        caret_rect.y
+    );
+    assert_eq!(geom.selection, Some((0, 5)));
+    assert!(!geom.selection_rects.is_empty());
+    assert_eq!(engine.selection_rects(label), geom.selection_rects);
+
+    // Container resolution via text_edit_target matches direct leaf hit-testing.
+    let by_leaf = engine.closest_text_byte_index(label, caret_rect.x + 0.5, caret_rect.y + 4.0);
+    let by_container =
+        engine.closest_text_byte_index(container, caret_rect.x + 0.5, caret_rect.y + 4.0);
+    assert_eq!(by_leaf, Some(5));
+    assert_eq!(by_container, Some(5));
+    assert_eq!(engine.closest_text_byte_index(label, f32::NAN, 34.0), None);
+
+    // Empty text falls back to non-zero caret rect at world origin + inset.
+    engine.set_leaf_text(label, "", 16.0, 400, None);
+    engine.clear_text_caret(label);
+    engine.clear_text_selection(label);
+    engine.tick(&graph, root).unwrap();
+
+    let empty_geom = engine
+        .focused_text_geometry()
+        .expect("empty focused text geometry");
+    assert_eq!(empty_geom.text, "");
+    let empty_caret = empty_geom.caret_rect.expect("empty caret fallback rect");
+    assert!(empty_caret.width > 0.0 && empty_caret.height > 0.0);
+    assert!((empty_caret.x - 26.0).abs() < 0.5, "got {}", empty_caret.x);
+    assert!((empty_caret.y - 34.0).abs() < 0.5, "got {}", empty_caret.y);
+    assert_eq!(engine.closest_text_byte_index(label, 26.0, 34.0), None);
+}

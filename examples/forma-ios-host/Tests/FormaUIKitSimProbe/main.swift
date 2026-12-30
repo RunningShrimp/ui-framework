@@ -248,6 +248,102 @@ private func runProbe() {
         expect(callbackNodeId == 101, "custom onAccessibilityActivate receives node 101")
     }
 
+    // 5b. UITextInput geometry pre-sync, post-sync, multi-line selection, NaN closestPosition, ProMotion 120Hz, IosSurface bridge
+    let preCaret = view.caretRect(for: view.beginningOfDocument)
+    let preFirst = view.firstRect(for: FormaTextRange(startOffset: 0, endOffset: 2))
+    expect(preCaret != .zero && preCaret.width > 0 && preCaret.height > 0, "pre-sync caretRect is non-zero")
+    expect(preFirst != .zero && preFirst.width > 0 && preFirst.height > 0, "pre-sync firstRect is non-zero")
+    expect(
+        view.selectionRects(for: FormaTextRange(startOffset: 0, endOffset: 0)).isEmpty,
+        "pre-sync empty selectionRects returns []"
+    )
+    expect(
+        view.selectionRects(for: FormaTextRange(startOffset: 0, endOffset: 2)).count == 1,
+        "pre-sync non-empty selectionRects returns safe default rect"
+    )
+
+    let line1 = FormaTextRectEntry(
+        rect: FormaRect(x: 12, y: 24, width: 100, height: 22),
+        utf16Start: 0,
+        utf16End: 5,
+        containsStart: true,
+        containsEnd: false,
+        isRightToLeft: false
+    )
+    let line2 = FormaTextRectEntry(
+        rect: FormaRect(x: 12, y: 46, width: 64, height: 22),
+        utf16Start: 5,
+        utf16End: 10,
+        containsStart: false,
+        containsEnd: true,
+        isRightToLeft: false
+    )
+    let syncedSnap = FormaTextGeometrySnapshot(
+        nodeId: 77,
+        text: "Hello\ntest",
+        caretUtf16Offset: 2,
+        caretRect: FormaRect(x: 34, y: 24, width: 2, height: 22),
+        selectionUtf16Range: NSRange(location: 1, length: 7),
+        selectionRects: [line1, line2],
+        glyphRects: [
+            FormaTextGlyphBounds(utf16Start: 0, utf16End: 1, rect: FormaRect(x: 12, y: 24, width: 10, height: 22)),
+            FormaTextGlyphBounds(utf16Start: 1, utf16End: 2, rect: FormaRect(x: 22, y: 24, width: 10, height: 22)),
+        ]
+    )
+    do {
+        try registry.updateTextGeometry(sceneId: sceneId, snapshot: syncedSnap)
+        passedChecks += 1
+    } catch {
+        expect(false, "updateTextGeometry failed: \(error)")
+        return
+    }
+    let postCaret = view.caretRect(for: FormaTextPosition(offset: 2))
+    expect(postCaret == CGRect(x: 34, y: 24, width: 2, height: 22), "post-sync caretRect matches synced geometry")
+    let postRange = FormaTextRange(startOffset: 1, endOffset: 8)
+    let postFirst = view.firstRect(for: postRange)
+    expect(postFirst == CGRect(x: 12, y: 24, width: 100, height: 22), "post-sync firstRect matches line 1")
+    let postSel = view.selectionRects(for: postRange)
+    expect(postSel.count == 2, "multi-line selectionRects returns both lines")
+    expect(
+        postSel.first?.containsStart == true && postSel.last?.containsEnd == true,
+        "multi-line selectionRects preserves start/end markers"
+    )
+    expect(view.closestPosition(to: CGPoint(x: CGFloat.nan, y: 24)) == nil, "closestPosition returns nil for NaN")
+    if let hitPos = view.closestPosition(to: CGPoint(x: 25, y: 30)) as? FormaTextPosition {
+        expect(hitPos.offset == 1, "closestPosition resolves finite glyph hit offset")
+    } else {
+        expect(false, "closestPosition returned nil for finite glyph hit")
+    }
+    if let clampedPos = view.closestPosition(
+        to: CGPoint(x: 25, y: 30),
+        within: FormaTextRange(startOffset: 3, endOffset: 6)
+    ) as? FormaTextPosition {
+        expect(clampedPos.offset == 3, "closestPosition(to:within:) clamps offset into range")
+    } else {
+        expect(false, "closestPosition(to:within:) returned nil")
+    }
+
+    let range = FormaDisplayLinkPacer.preferredFrameRateRange
+    expect(range.minimum == 60 && range.maximum == 120 && range.preferred == 120, "ProMotion range is 60..=120/120")
+    let dummyLink = CADisplayLink(target: view, selector: #selector(UIView.setNeedsDisplay as (UIView) -> () -> Void))
+    FormaMetalView.applyPreferredFrameRateRange(to: dummyLink)
+    expect(
+        dummyLink.preferredFrameRateRange.maximum == 120 && dummyLink.preferredFrameRateRange.preferred == 120,
+        "CADisplayLink applies 120Hz preferredFrameRateRange"
+    )
+    dummyLink.invalidate()
+
+    do {
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        expect(try bridge.iosSurface.platformSupported(), "FormaIosSurfaceBridge reports platformSupported == true on iOS Simulator")
+        expect(try bridge.iosSurface.capabilitiesBits() != 0, "FormaIosSurfaceBridge reports non-zero capabilities on iOS Simulator")
+        try bridge.syncInto(registry: registry, sceneId: sceneId)
+        passedChecks += 1
+    } catch {
+        expect(false, "FormaUniffiBridge simulator check failed: \(error)")
+        return
+    }
+
     // 6. Teardown
     view.teardown()
     registry.destroyScene(id: sceneId)

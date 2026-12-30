@@ -532,3 +532,59 @@ fn rejected_fuic_batch_preserves_previous_root_and_buffered_events() {
         vec![UiEvent::Command(CommandId(42))]
     );
 }
+
+#[test]
+fn session_focused_text_geometry_and_ios_surface_bridge_roundtrip() {
+    use forma_uniffi::{FormaFfiError, FormaIosSurfaceBridge};
+
+    let session = FormaSession::new(400, 300, FfiPlatform::Ios).unwrap();
+    let _ = session.apply_fuic(sample_fuic_batch("Submit")).unwrap();
+    let _ = session.tick().unwrap();
+
+    // No TextInput focused yet.
+    assert_eq!(session.focused_text_geometry().unwrap(), None);
+
+    // Tab to Button, then Tab to TextInput ("Hi").
+    session
+        .dispatch_key(FfiKey::Tab, true, FfiModifiers::default())
+        .unwrap();
+    let _ = session.tick().unwrap();
+    session
+        .dispatch_key(FfiKey::Tab, true, FfiModifiers::default())
+        .unwrap();
+    let _ = session.tick().unwrap();
+
+    let geom = session
+        .focused_text_geometry()
+        .unwrap()
+        .expect("focused text geometry after tabbing into TextInput");
+    assert_eq!(geom.text, "Hi");
+    let caret = geom.caret_rect.expect("non-zero caret rect");
+    assert!(caret.width > 0.0 && caret.height > 0.0);
+
+    // Non-finite coords return InvalidInput.
+    assert!(matches!(
+        session.closest_text_byte_offset(geom.node_id, f32::NAN, caret.y),
+        Err(FormaFfiError::InvalidInput { .. })
+    ));
+    let hit = session
+        .closest_text_byte_offset(geom.node_id, caret.x, caret.y + 4.0)
+        .unwrap();
+    assert!(hit.is_some());
+
+    // FormaIosSurfaceBridge works on non-iOS host with honest capability reporting.
+    let bridge = FormaIosSurfaceBridge::new().unwrap();
+    assert_eq!(
+        bridge.platform_supported().unwrap(),
+        cfg!(target_os = "ios")
+    );
+    if !cfg!(target_os = "ios") {
+        assert_eq!(bridge.capabilities_bits().unwrap(), 0);
+        assert!(!bridge.is_open(1).unwrap());
+    }
+    assert!(matches!(
+        bridge.push_touch_began(1, f32::NAN, 10.0),
+        Err(FormaFfiError::InvalidInput { .. })
+    ));
+    drop(bridge);
+}

@@ -1328,6 +1328,108 @@ impl FrameEngine {
         let rect = self.editor.caret_rects.get(node).copied()?;
         Some((node, rect))
     }
+
+    /// Owned selection rectangles (world coordinates) for `node`; empty if none.
+    #[must_use]
+    pub fn selection_rects(&self, node: NodeId) -> Vec<Rect> {
+        self.editor
+            .selection_rects
+            .get(node)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Focused `TextInput` geometry snapshot, or `None` when no text input is focused.
+    ///
+    /// When `editor.caret_rects.get(node)` is `None` (empty `""` text or unset caret),
+    /// computes a fallback caret via `TextEngine::caret_rect` or `caret_rect_for_empty`,
+    /// translated into world coordinates.
+    #[must_use]
+    pub fn focused_text_geometry(&mut self) -> Option<super::FocusedTextGeometry> {
+        let node = self.focused_text_target()?;
+        let leaf = self.scene.leaf_texts.get(node)?.clone();
+        let caret_byte = self.editor.caret.get(node).copied();
+        let selection = self.editor.selection.get(node).copied();
+        let selection_rects = self
+            .editor
+            .selection_rects
+            .get(node)
+            .cloned()
+            .unwrap_or_default();
+        let caret_rect = self.editor.caret_rects.get(node).copied().or_else(|| {
+            let geom = self.geometry.get(node)?;
+            let x = geom.world_rect.x + geom.content_inset.0;
+            let y = geom.world_rect.y + geom.content_inset.1;
+            let available = geom.content_width;
+            let text_scale = self.visual.adaptive_env.text_scale;
+            let spec = text_style_at_scale(&leaf, text_scale);
+            let span_specs = text_spans_at_scale(&leaf, text_scale);
+            let local = self
+                .text
+                .caret_rect(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    caret_byte.unwrap_or(0),
+                )
+                .unwrap_or_else(|| {
+                    self.text
+                        .caret_rect_for_empty(&forma_text::TextSpec::from(&spec))
+                });
+            Some(Rect {
+                x: x + local.x,
+                y: y + local.y,
+                width: local.width,
+                height: local.height,
+            })
+        });
+        Some(super::FocusedTextGeometry {
+            node,
+            text: leaf.content,
+            caret_byte,
+            caret_rect,
+            selection,
+            selection_rects,
+        })
+    }
+
+    /// Hit-test a world-space point `(world_x, world_y)` inside `node`'s text layout.
+    ///
+    /// Resolves `Role::TextInput` containers via `text_edit_target` when `node` does not
+    /// directly hold a leaf text payload.
+    pub fn closest_text_byte_index(
+        &mut self,
+        node: NodeId,
+        world_x: f32,
+        world_y: f32,
+    ) -> Option<usize> {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return None;
+        }
+        let target = if self.scene.leaf_texts.get(node).is_some() {
+            node
+        } else {
+            self.editor
+                .text_edit_target(&self.scene.tree, &self.ax, &self.scene, node)?
+        };
+        let leaf = self.scene.leaf_texts.get(target)?.clone();
+        let geom = self.geometry.get(target)?;
+        let origin_x = geom.world_rect.x + geom.content_inset.0;
+        let origin_y = geom.world_rect.y + geom.content_inset.1;
+        let available = geom.content_width;
+        let text_scale = self.visual.adaptive_env.text_scale;
+        let spec = text_style_at_scale(&leaf, text_scale);
+        let span_specs = text_spans_at_scale(&leaf, text_scale);
+        self.text.closest_byte_index(
+            &leaf.content,
+            &spec,
+            &span_specs,
+            Some(available),
+            world_x - origin_x,
+            world_y - origin_y,
+        )
+    }
 }
 
 #[cfg(test)]

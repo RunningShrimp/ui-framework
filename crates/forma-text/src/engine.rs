@@ -1010,6 +1010,27 @@ impl TextEngine {
             height: (line_height * scale).max(1.0),
         }
     }
+
+    /// Hit-test a layout-local point `(x, y)` and return the nearest UTF-8 byte boundary in `text`.
+    /// Returns `None` for empty text or non-finite coordinates.
+    pub fn closest_byte_index(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        x: f32,
+        y: f32,
+    ) -> Option<usize> {
+        if text.is_empty() || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let text_spec = TextSpec::from(spec);
+        let (_effective_text, layout) =
+            self.cached_layout(text, &text_spec, spans, available_width);
+        let raw = parley::Cursor::from_point(&layout, x, y).index();
+        Some(clamp_char_boundary(text, raw))
+    }
 }
 
 #[cfg(test)]
@@ -1456,5 +1477,52 @@ mod tests {
             shaped.runs.iter().any(|r| !r.run.glyphs.is_empty()),
             "generic SansSerif must shape non-empty glyphs after register_font_data"
         );
+    }
+
+    #[test]
+    fn closest_byte_index_tracks_point_and_rejects_empty_or_non_finite() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+
+        // Empty text and non-finite coordinates return None.
+        assert_eq!(e.closest_byte_index("", &spec, &[], None, 10.0, 4.0), None);
+        assert_eq!(
+            e.closest_byte_index("Hello", &spec, &[], None, f32::NAN, 4.0),
+            None
+        );
+        assert_eq!(
+            e.closest_byte_index("Hello", &spec, &[], None, 4.0, f32::INFINITY),
+            None
+        );
+        assert_eq!(
+            e.closest_byte_index("Hello", &spec, &[], None, f32::NEG_INFINITY, 0.0),
+            None
+        );
+
+        let text = "Hello world";
+        let start = e.closest_byte_index(text, &spec, &[], None, 0.0, 4.0);
+        let end = e.closest_byte_index(text, &spec, &[], None, 1000.0, 4.0);
+        let caret_mid = e
+            .caret_rect(text, &spec, &[], None, 5)
+            .expect("mid caret rect");
+        let mid =
+            e.closest_byte_index(text, &spec, &[], None, caret_mid.x + 0.5, caret_mid.y + 4.0);
+
+        assert_eq!(start, Some(0));
+        assert_eq!(end, Some(text.len()));
+        assert_eq!(mid, Some(5));
+
+        // CJK / emoji UTF-8 boundary safety.
+        let utf8 = "a😀b你好";
+        for x in [0.0_f32, 8.0, 24.0, 40.0, 64.0, 500.0] {
+            let idx = e
+                .closest_byte_index(utf8, &spec, &[], None, x, 4.0)
+                .expect("finite hit");
+            assert!(
+                utf8.is_char_boundary(idx),
+                "index {idx} not on char boundary"
+            );
+            assert!(idx <= utf8.len());
+        }
     }
 }

@@ -103,6 +103,205 @@ public struct FormaRect: Equatable, Sendable {
         self.width = width
         self.height = height
     }
+
+    /// Returns `true` when all components are finite and width/height are strictly positive.
+    public var isNonEmptyValid: Bool {
+        x.isFinite && y.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
+    }
+}
+
+/// Platform-neutral display frame-rate range matching `CAFrameRateRange`.
+public struct FormaFrameRateRange: Equatable, Sendable {
+    public let minimum: Float
+    public let maximum: Float
+    public let preferred: Float
+
+    public init(minimum: Float, maximum: Float, preferred: Float) {
+        self.minimum = minimum
+        self.maximum = maximum
+        self.preferred = preferred
+    }
+}
+
+/// Single line/selection rectangle entry in world/container logical points.
+public struct FormaTextRectEntry: Equatable, Sendable {
+    public var rect: FormaRect
+    public var utf16Start: Int
+    public var utf16End: Int
+    public var containsStart: Bool
+    public var containsEnd: Bool
+    public var isRightToLeft: Bool
+
+    public init(
+        rect: FormaRect,
+        utf16Start: Int,
+        utf16End: Int,
+        containsStart: Bool,
+        containsEnd: Bool,
+        isRightToLeft: Bool
+    ) {
+        self.rect = rect
+        self.utf16Start = max(utf16Start, 0)
+        self.utf16End = max(utf16End, self.utf16Start)
+        self.containsStart = containsStart
+        self.containsEnd = containsEnd
+        self.isRightToLeft = isRightToLeft
+    }
+}
+
+/// Optional per-glyph bounds used for `UITextInput.characterRange(at:)` and local hit-testing.
+public struct FormaTextGlyphBounds: Equatable, Sendable {
+    public var utf16Start: Int
+    public var utf16End: Int
+    public var rect: FormaRect
+
+    public init(utf16Start: Int, utf16End: Int, rect: FormaRect) {
+        self.utf16Start = max(utf16Start, 0)
+        self.utf16End = max(utf16End, self.utf16Start)
+        self.rect = rect
+    }
+}
+
+/// Synced text geometry snapshot for the currently focused editable node.
+///
+/// Live UniFFI snapshots populate caret and selection rects from `FormaSession` and leave
+/// `glyphRects` empty; accordingly, `characterRange(at:)` returns `nil` on live snapshots
+/// until per-glyph bounds are exported over UniFFI.
+public struct FormaTextGeometrySnapshot: Equatable, Sendable {
+    public static let defaultCaretRect = FormaRect(x: 0, y: 0, width: 2, height: 20)
+
+    public var nodeId: UInt64
+    public var text: String
+    public var caretUtf16Offset: Int?
+    public var caretRect: FormaRect?
+    public var selectionUtf16Range: NSRange?
+    public var selectionRects: [FormaTextRectEntry]
+    public var glyphRects: [FormaTextGlyphBounds]
+
+    public init(
+        nodeId: UInt64,
+        text: String,
+        caretUtf16Offset: Int? = nil,
+        caretRect: FormaRect? = nil,
+        selectionUtf16Range: NSRange? = nil,
+        selectionRects: [FormaTextRectEntry] = [],
+        glyphRects: [FormaTextGlyphBounds] = []
+    ) {
+        self.nodeId = nodeId
+        self.text = text
+        self.caretUtf16Offset = caretUtf16Offset
+        self.caretRect = caretRect
+        self.selectionUtf16Range = selectionUtf16Range
+        self.selectionRects = selectionRects
+        self.glyphRects = glyphRects
+    }
+
+    /// Converts a UTF-8 byte offset in `text` to a UTF-16 offset, walking backward to the
+    /// nearest valid scalar boundary when the byte offset lands mid-codepoint.
+    public static func utf16Offset(fromUtf8Byte byteOffset: Int, in text: String) -> Int {
+        let utf8 = text.utf8
+        let total = utf8.count
+        if byteOffset <= 0 { return 0 }
+        if byteOffset >= total { return text.utf16.count }
+        var clamped = byteOffset
+        while clamped > 0 {
+            let candidate = utf8.index(utf8.startIndex, offsetBy: clamped)
+            if let scalarIndex = String.Index(candidate, within: text) {
+                return text.utf16.distance(from: text.utf16.startIndex, to: scalarIndex)
+            }
+            clamped -= 1
+        }
+        return 0
+    }
+
+    public func resolvedCaretRect() -> FormaRect {
+        if let caretRect, caretRect.isNonEmptyValid {
+            return caretRect
+        }
+        return Self.defaultCaretRect
+    }
+
+    public func resolvedFirstRect(forUtf16Range range: NSRange) -> FormaRect {
+        let overlapping = matchingSelectionRects(forUtf16Range: range)
+        if let first = overlapping.first {
+            return first.rect
+        }
+        return resolvedCaretRect()
+    }
+
+    public func resolvedSelectionRects(forUtf16Range range: NSRange) -> [FormaTextRectEntry] {
+        guard range.location != NSNotFound, range.location >= 0, range.length > 0 else {
+            return []
+        }
+        let overlapping = matchingSelectionRects(forUtf16Range: range)
+        if !overlapping.isEmpty {
+            return overlapping
+        }
+        let (end, overflow) = range.location.addingReportingOverflow(range.length)
+        let safeEnd = overflow ? range.location : end
+        return [
+            FormaTextRectEntry(
+                rect: resolvedCaretRect(),
+                utf16Start: range.location,
+                utf16End: safeEnd,
+                containsStart: true,
+                containsEnd: true,
+                isRightToLeft: false
+            ),
+        ]
+    }
+
+    public func closestUtf16Offset(x: Double, y: Double) -> Int? {
+        guard x.isFinite, y.isFinite else { return nil }
+        let validGlyphs = glyphRects.filter { $0.rect.isNonEmptyValid }
+        if !validGlyphs.isEmpty {
+            var best: (dist: Double, offset: Int)?
+            for glyph in validGlyphs {
+                let r = glyph.rect
+                let dx = x < r.x ? (r.x - x) : (x > r.x + r.width ? (x - (r.x + r.width)) : 0)
+                let dy = y < r.y ? (r.y - y) : (y > r.y + r.height ? (y - (r.y + r.height)) : 0)
+                let dist = dx * dx + dy * dy
+                let midpoint = r.x + r.width * 0.5
+                let offset = x <= midpoint ? glyph.utf16Start : glyph.utf16End
+                if let current = best {
+                    if dist < current.dist {
+                        best = (dist, offset)
+                    }
+                } else {
+                    best = (dist, offset)
+                }
+            }
+            return best?.offset
+        }
+        return nil
+    }
+
+    public func characterUtf16Range(x: Double, y: Double) -> NSRange? {
+        guard x.isFinite, y.isFinite else { return nil }
+        for glyph in glyphRects where glyph.rect.isNonEmptyValid {
+            let r = glyph.rect
+            if x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height {
+                return NSRange(location: glyph.utf16Start, length: glyph.utf16End - glyph.utf16Start)
+            }
+        }
+        return nil
+    }
+
+    private func matchingSelectionRects(forUtf16Range range: NSRange) -> [FormaTextRectEntry] {
+        guard range.location != NSNotFound, range.location >= 0, range.length >= 0 else {
+            return []
+        }
+        let (end, overflow) = range.location.addingReportingOverflow(range.length)
+        let queryStart = range.location
+        let queryEnd = overflow ? Int.max : end
+        return selectionRects.filter { entry in
+            guard entry.rect.isNonEmptyValid else { return false }
+            if range.length == 0 {
+                return queryStart >= entry.utf16Start && queryStart <= entry.utf16End
+            }
+            return entry.utf16Start < queryEnd && entry.utf16End > queryStart
+        }
+    }
 }
 
 /// Accessibility node snapshot supplied by the FormaUI runtime.
@@ -404,6 +603,13 @@ public struct FormaImeState: Equatable, Sendable {
 
 /// Dirty-driven `CADisplayLink` frame pacer that skips idle vsync callbacks.
 public struct FormaDisplayLinkPacer: Equatable, Sendable {
+    /// Preferred ProMotion range requested on 120Hz-capable iOS devices.
+    public static let preferredFrameRateRange = FormaFrameRateRange(
+        minimum: 60,
+        maximum: 120,
+        preferred: 120
+    )
+
     public private(set) var isDirty: Bool
     public private(set) var renderedFrames: UInt64 = 0
     public private(set) var skippedFrames: UInt64 = 0
@@ -461,6 +667,7 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     public private(set) var safeInsets: FormaSafeInsets
     public private(set) var environment: FormaEnvironmentState
     public private(set) var axNodes: [FormaAxNode] = []
+    public private(set) var textGeometry: FormaTextGeometrySnapshot?
     public var ime: FormaImeState = FormaImeState()
     public var pacer: FormaDisplayLinkPacer = FormaDisplayLinkPacer()
     public private(set) var recentTouches: [FormaTouchEvent] = []
@@ -530,6 +737,13 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     fileprivate mutating func setAxNodes(_ nodes: [FormaAxNode]) {
         if axNodes != nodes {
             axNodes = nodes
+            bumpDirty()
+        }
+    }
+
+    fileprivate mutating func setTextGeometry(_ snapshot: FormaTextGeometrySnapshot?) {
+        if textGeometry != snapshot {
+            textGeometry = snapshot
             bumpDirty()
         }
     }
@@ -642,6 +856,59 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         try mutate(sceneId: sceneId) { session in
             session.setAxNodes(nodes)
         }
+    }
+
+    /// Replaces the synced focused-input text geometry snapshot for a scene.
+    public func updateTextGeometry(sceneId: String, snapshot: FormaTextGeometrySnapshot?) throws {
+        try mutate(sceneId: sceneId) { session in
+            session.setTextGeometry(snapshot)
+        }
+    }
+
+    /// Returns the synced caret rect or a safe non-zero pre-sync default rect.
+    public func resolvedCaretRect(sceneId: String, utf16Offset: Int) -> FormaRect {
+        guard let snap = scene(id: sceneId)?.textGeometry else {
+            return FormaTextGeometrySnapshot.defaultCaretRect
+        }
+        let _ = utf16Offset
+        return snap.resolvedCaretRect()
+    }
+
+    /// Returns the first synced selection rect overlapping `utf16Range`, falling back safely.
+    public func resolvedFirstRect(sceneId: String, utf16Range: NSRange) -> FormaRect {
+        guard let snap = scene(id: sceneId)?.textGeometry else {
+            return FormaTextGeometrySnapshot.defaultCaretRect
+        }
+        return snap.resolvedFirstRect(forUtf16Range: utf16Range)
+    }
+
+    /// Returns synced selection rects overlapping `utf16Range` (empty for empty ranges).
+    public func resolvedSelectionRects(sceneId: String, utf16Range: NSRange) -> [FormaTextRectEntry] {
+        guard utf16Range.location != NSNotFound, utf16Range.location >= 0, utf16Range.length > 0 else {
+            return []
+        }
+        guard let snap = scene(id: sceneId)?.textGeometry else {
+            let (end, overflow) = utf16Range.location.addingReportingOverflow(utf16Range.length)
+            return [
+                FormaTextRectEntry(
+                    rect: FormaTextGeometrySnapshot.defaultCaretRect,
+                    utf16Start: utf16Range.location,
+                    utf16End: overflow ? utf16Range.location : end,
+                    containsStart: true,
+                    containsEnd: true,
+                    isRightToLeft: false
+                ),
+            ]
+        }
+        return snap.resolvedSelectionRects(forUtf16Range: utf16Range)
+    }
+
+    /// Returns the closest UTF-16 offset for a finite point using synced glyph bounds, or `nil`.
+    public func resolvedClosestUtf16Offset(sceneId: String, x: Double, y: Double) -> Int? {
+        guard x.isFinite, y.isFinite, let snap = scene(id: sceneId)?.textGeometry else {
+            return nil
+        }
+        return snap.closestUtf16Offset(x: x, y: y)
     }
 
     /// Records a forwarded touch event for a scene and marks it dirty.

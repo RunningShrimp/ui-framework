@@ -1,0 +1,169 @@
+import FormaUniFFI
+import Foundation
+
+/// Host-side bridge wrapping live `FormaSession` and `FormaIosSurfaceBridge` UniFFI objects.
+///
+/// All conversions stay owned, total, and free of force-unwraps or raw pointers. Live text
+/// geometry snapshots populate caret and selection rectangles from Rust and leave `glyphRects`
+/// empty; accordingly, `UITextInput.characterRange(at:)` returns `nil` on live snapshots until
+/// per-glyph bounds are exported over UniFFI.
+public final class FormaUniffiBridge: Sendable {
+    public let session: FormaSession
+    public let iosSurface: FormaIosSurfaceBridge
+
+    public init(width: UInt32, height: UInt32, platform: FfiPlatform = .ios) throws {
+        self.session = try FormaSession(width: width, height: height, platform: platform)
+        self.iosSurface = try FormaIosSurfaceBridge()
+    }
+
+    /// Applies a `FUIC` binary batch and returns the packed root node ID.
+    @discardableResult
+    public func applyFuic(_ data: Data) throws -> UInt64 {
+        try session.applyFuic(bytes: data)
+    }
+
+    /// Advances the deterministic P0-P7 frame loop.
+    @discardableResult
+    public func tick() throws -> FfiFrameReport {
+        try session.tick()
+    }
+
+    /// Queries the nearest UTF-16 offset in `text` for a world-space point `(x, y)`.
+    public func closestUtf16Offset(
+        nodeId: UInt64,
+        text: String,
+        x: Float,
+        y: Float
+    ) throws -> Int? {
+        guard x.isFinite, y.isFinite else { return nil }
+        guard let rawByte = try session.closestTextByteOffset(nodeId: nodeId, x: x, y: y),
+              let byteOffset = Int(exactly: rawByte) else {
+            return nil
+        }
+        return FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: byteOffset, in: text)
+    }
+
+    /// Pulls the latest AX tree and focused text geometry snapshot into `registry`.
+    public func syncInto(registry: FormaSceneRegistry, sceneId: String) throws {
+        let axJson = try session.exportAxTreeJson()
+        let nodes = try Self.decodeAxTreeJson(axJson)
+        try registry.updateAxTree(sceneId: sceneId, nodes: nodes)
+
+        let rawGeom = try session.focusedTextGeometry()
+        let mappedGeom = rawGeom.map(Self.mapTextGeometry)
+        try registry.updateTextGeometry(sceneId: sceneId, snapshot: mappedGeom)
+    }
+
+    /// Converts an `FfiTextGeometrySnapshot` into the host-neutral snapshot type.
+    public static func mapTextGeometry(_ snap: FfiTextGeometrySnapshot) -> FormaTextGeometrySnapshot {
+        let caretUtf16 = snap.caretByteOffset.flatMap { raw in
+            Int(exactly: raw).map {
+                FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: $0, in: snap.text)
+            }
+        }
+        let caretRect = snap.caretRect.map { r in
+            FormaRect(x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height))
+        }
+        let selectionUtf16Range: NSRange?
+        if let rawStart = snap.selectionStartByte,
+           let rawEnd = snap.selectionEndByte,
+           let startByte = Int(exactly: rawStart),
+           let endByte = Int(exactly: rawEnd) {
+            let startUtf16 = FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: startByte, in: snap.text)
+            let endUtf16 = FormaTextGeometrySnapshot.utf16Offset(fromUtf8Byte: endByte, in: snap.text)
+            let low = min(startUtf16, endUtf16)
+            let high = max(startUtf16, endUtf16)
+            selectionUtf16Range = NSRange(location: low, length: high - low)
+        } else {
+            selectionUtf16Range = nil
+        }
+
+        let range = selectionUtf16Range ?? NSRange(location: 0, length: 0)
+        let total = snap.selectionRects.count
+        let selectionEntries: [FormaTextRectEntry] = snap.selectionRects.enumerated().map { idx, r in
+            FormaTextRectEntry(
+                rect: FormaRect(x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height)),
+                utf16Start: range.location,
+                utf16End: range.location + range.length,
+                containsStart: idx == 0,
+                containsEnd: idx == total - 1,
+                isRightToLeft: false
+            )
+        }
+
+        return FormaTextGeometrySnapshot(
+            nodeId: snap.nodeId,
+            text: snap.text,
+            caretUtf16Offset: caretUtf16,
+            caretRect: caretRect,
+            selectionUtf16Range: selectionUtf16Range,
+            selectionRects: selectionEntries,
+            glyphRects: []
+        )
+    }
+
+    /// Decodes the JSON document emitted by `FormaSession.export_ax_tree_json()`.
+    public static func decodeAxTreeJson(_ json: String) throws -> [FormaAxNode] {
+        let data = Data(json.utf8)
+        let doc = try JSONDecoder().decode(WireAxDocument.self, from: data)
+        return doc.nodes.map { node in
+            let states = node.states
+            let rect = node.rect.map { r in
+                FormaRect(x: r.x, y: r.y, width: r.width, height: r.height)
+            } ?? .zero
+            return FormaAxNode(
+                id: node.id,
+                role: mapRole(node.role),
+                label: node.name,
+                value: nil,
+                frame: rect,
+                enabled: !(states?.disabled ?? false),
+                focused: states?.focused ?? false,
+                selected: states?.selected ?? false,
+                parentId: nil
+            )
+        }
+    }
+
+    private static func mapRole(_ role: String) -> FormaAxRole {
+        switch role {
+        case "text_input": return .textField
+        case "heading": return .header
+        case "text": return .staticText
+        case "switch": return .switchControl
+        case "generic": return .container
+        case "button": return .button
+        case "link": return .link
+        case "image": return .image
+        case "checkbox": return .checkbox
+        case "slider": return .slider
+        default: return .other
+        }
+    }
+}
+
+private struct WireAxDocument: Decodable {
+    let focus: UInt64?
+    let nodes: [WireAxNode]
+}
+
+private struct WireAxNode: Decodable {
+    let id: UInt64
+    let role: String
+    let name: String
+    let states: WireAxStates?
+    let rect: WireAxRect?
+}
+
+private struct WireAxStates: Decodable {
+    let disabled: Bool?
+    let focused: Bool?
+    let selected: Bool?
+}
+
+private struct WireAxRect: Decodable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}

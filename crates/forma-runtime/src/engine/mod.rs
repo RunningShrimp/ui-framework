@@ -98,6 +98,23 @@ pub struct OverlayEntry {
     pub modal_scrim: bool,
 }
 
+/// Owned snapshot of the focused editable node's text geometry (world coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusedTextGeometry {
+    /// Focused editable leaf text node ID.
+    pub node: NodeId,
+    /// Current UTF-8 text content.
+    pub text: String,
+    /// Caret UTF-8 byte offset, if explicitly set.
+    pub caret_byte: Option<usize>,
+    /// Caret rectangle in world coordinates (falls back to non-zero empty-text caret when absent).
+    pub caret_rect: Option<Rect>,
+    /// Active selection UTF-8 byte interval `[start, end)`.
+    pub selection: Option<(usize, usize)>,
+    /// Selection rectangles in world coordinates.
+    pub selection_rects: Vec<Rect>,
+}
+
 /// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限。
 #[must_use]
 pub const fn composite_layout_cap() -> u32 {

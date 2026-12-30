@@ -21,7 +21,8 @@ use serde_json::json;
 use crate::error::FormaFfiError;
 use crate::types::{
     FfiDragPhase, FfiFrameReport, FfiKey, FfiModifiers, FfiPixelBuffer, FfiPlatform,
-    FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiThemeMode, pack_node_id, unpack_node_id,
+    FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiTextGeometrySnapshot, FfiThemeMode,
+    pack_node_id, unpack_node_id,
 };
 
 /// Host-implemented push handler invoked for `FUIC` / `FUEV` events during `FormaSession::tick`.
@@ -202,6 +203,15 @@ enum SessionCmd {
     NodeWorldRect {
         node_id: u64,
         reply: Reply<Option<FfiRect>>,
+    },
+    FocusedTextGeometry {
+        reply: Reply<Option<FfiTextGeometrySnapshot>>,
+    },
+    ClosestTextByteOffset {
+        node_id: u64,
+        x: f32,
+        y: f32,
+        reply: Reply<Option<u32>>,
     },
     SetActionHandler {
         handler: Option<Arc<dyn FfiActionHandler>>,
@@ -485,6 +495,43 @@ impl ActorState {
                 let id = unpack_node_id(node_id);
                 let rect = self.engine.world_rect(id).map(FfiRect::from);
                 let _ = reply.send(Ok(rect));
+            }
+            SessionCmd::FocusedTextGeometry { reply } => {
+                let snap = self.engine.focused_text_geometry().map(|g| {
+                    let (selection_start_byte, selection_end_byte) = match g.selection {
+                        Some((start, end)) => (u32::try_from(start).ok(), u32::try_from(end).ok()),
+                        None => (None, None),
+                    };
+                    FfiTextGeometrySnapshot {
+                        node_id: pack_node_id(g.node),
+                        text: g.text,
+                        caret_byte_offset: g.caret_byte.and_then(|b| u32::try_from(b).ok()),
+                        caret_rect: g.caret_rect.map(FfiRect::from),
+                        selection_start_byte,
+                        selection_end_byte,
+                        selection_rects: g.selection_rects.into_iter().map(FfiRect::from).collect(),
+                    }
+                });
+                let _ = reply.send(Ok(snap));
+            }
+            SessionCmd::ClosestTextByteOffset {
+                node_id,
+                x,
+                y,
+                reply,
+            } => {
+                let res = if !x.is_finite() || !y.is_finite() {
+                    Err(FormaFfiError::InvalidInput {
+                        message: format!("non-finite text hit-test coordinate: ({x}, {y})"),
+                    })
+                } else {
+                    let id = unpack_node_id(node_id);
+                    Ok(self
+                        .engine
+                        .closest_text_byte_index(id, x, y)
+                        .and_then(|b| u32::try_from(b).ok()))
+                };
+                let _ = reply.send(res);
             }
             SessionCmd::SetActionHandler { handler, reply } => {
                 self.action_handler = handler;
@@ -1004,6 +1051,32 @@ impl FormaSession {
     /// Query the world-space rectangle for a packed `node_id`.
     pub fn node_world_rect(&self, node_id: u64) -> Result<Option<FfiRect>, FormaFfiError> {
         self.call(|reply| SessionCmd::NodeWorldRect { node_id, reply })
+    }
+
+    /// Return the focused editable node's text geometry snapshot in world coordinates.
+    pub fn focused_text_geometry(&self) -> Result<Option<FfiTextGeometrySnapshot>, FormaFfiError> {
+        self.call(|reply| SessionCmd::FocusedTextGeometry { reply })
+    }
+
+    /// Hit-test a world-space point `(x, y)` inside `node_id`'s text layout and return the nearest
+    /// UTF-8 byte offset (`Err(InvalidInput)` for non-finite coordinates).
+    pub fn closest_text_byte_offset(
+        &self,
+        node_id: u64,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<u32>, FormaFfiError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(FormaFfiError::InvalidInput {
+                message: format!("non-finite text hit-test coordinate: ({x}, {y})"),
+            });
+        }
+        self.call(|reply| SessionCmd::ClosestTextByteOffset {
+            node_id,
+            x,
+            y,
+            reply,
+        })
     }
 
     /// Register or clear a foreign push callback handler for `FUIC` / `FUEV` events.

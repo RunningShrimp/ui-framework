@@ -11,10 +11,32 @@ let package = Package(
         .library(name: "FormaIosHost", targets: ["FormaIosHost"]),
     ],
     targets: [
-        .target(name: "FormaIosHost"),
+        .binaryTarget(
+            name: "FormaUniffi",
+            path: ".uniffi/FormaUniffi.xcframework"
+        ),
+        .target(
+            name: "FormaUniFFI",
+            dependencies: ["FormaUniffi"],
+            path: ".uniffi/FormaUniFFI"
+        ),
+        .target(
+            name: "FormaIosHost",
+            dependencies: ["FormaUniFFI"],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
+            ]
+        ),
         .testTarget(
             name: "FormaIosHostTests",
-            dependencies: ["FormaIosHost"]
+            dependencies: ["FormaIosHost", "FormaUniFFI"]
         ),
     ]
 )

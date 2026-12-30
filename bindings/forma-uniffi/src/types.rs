@@ -1030,3 +1030,69 @@ impl From<forma_runtime::CallbackEvent> for FfiCallbackEvent {
         }
     }
 }
+
+/// Owned snapshot of the focused editable node's text geometry in world coordinates.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct FfiTextGeometrySnapshot {
+    /// Packed generational `NodeId` (`(generation << 32) | index`).
+    pub node_id: u64,
+    /// Current UTF-8 text content.
+    pub text: String,
+    /// Caret UTF-8 byte offset, if explicitly set.
+    pub caret_byte_offset: Option<u32>,
+    /// Caret rectangle in world coordinates (with empty-text fallback when absent).
+    pub caret_rect: Option<FfiRect>,
+    /// Selection start UTF-8 byte offset, if active.
+    pub selection_start_byte: Option<u32>,
+    /// Selection end UTF-8 byte offset, if active.
+    pub selection_end_byte: Option<u32>,
+    /// Selection rectangles in world coordinates.
+    pub selection_rects: Vec<FfiRect>,
+}
+
+/// iOS VoiceOver / `UIAccessibility` element snapshot exported from `IosSurface`.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct FfiIosAxElement {
+    /// Packed node ID normalized to UniFFI `(generation << 32) | index` order.
+    pub id: u64,
+    /// Raw `forma_kernel::Role as u8` discriminant.
+    pub role: u8,
+    /// `UIAccessibility` semantic trait name.
+    pub trait_name: String,
+    /// Accessible label (UTF-8).
+    pub label: String,
+    /// Raw `AxStates` bitset.
+    pub states: u16,
+    /// Whether the element holds accessibility focus.
+    pub focused: bool,
+    /// Whether the element is enabled.
+    pub enabled: bool,
+    /// Whether the element is checked/selected.
+    pub checked: bool,
+    /// Raw `ActionIntent as u8` discriminant.
+    pub intent: u8,
+    /// Optional logical bounding rectangle.
+    pub rect: Option<FfiRect>,
+}
+
+impl From<FfiEdgeInsets> for forma_platform::ios::IosSafeInsets {
+    fn from(insets: FfiEdgeInsets) -> Self {
+        Self {
+            top: insets.top,
+            right: insets.right,
+            bottom: insets.bottom,
+            left: insets.left,
+        }
+    }
+}
+
+impl From<forma_platform::ios::IosSafeInsets> for FfiEdgeInsets {
+    fn from(insets: forma_platform::ios::IosSafeInsets) -> Self {
+        Self {
+            top: insets.top,
+            right: insets.right,
+            bottom: insets.bottom,
+            left: insets.left,
+        }
+    }
+}

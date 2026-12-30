@@ -184,6 +184,10 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-platform --target wasm32-unknown-unknown
 
+      - name: stage ios host FormaUniffi XCFramework (macOS debug)
+        if: runner.os == 'macOS'
+        run: bash scripts/build-ios-xcframework.sh --macos-only --debug --stage-ios-host
+
       - name: ios host swift tests
         if: runner.os == 'macOS'
         run: swift test --package-path examples/forma-ios-host
