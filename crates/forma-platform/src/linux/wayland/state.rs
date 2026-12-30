@@ -773,6 +773,7 @@ impl WaylandSeatState {
     }
 
     /// 处理 `wl_keyboard.key` 并返回可选的 `(Option<NativeEvent>, Option<ShellEvent>)`。
+    #[cfg(test)]
     pub(super) fn on_keyboard_key(
         &mut self,
         keycode: u32,

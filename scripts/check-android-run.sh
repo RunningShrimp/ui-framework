@@ -253,16 +253,16 @@ step "capture after.png (Preview tab 0 Dark DTCG)"
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
 cp "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/android-e2e.png"
 
-# Step 6: IME / text input commit on Catalog tab (SearchInput visible, case preserved)
+# Step 6: Android 15 Predictive Back (OnBackInvokedCallback) before soft keyboard opens
+step "inject system Back keyevent (4)"
+"$ADB" shell input keyevent 4
+wait_for_log 'e2e_back count=' 'predictive back callback' 5
+
+# Step 7: IME / text input commit on Catalog tab (SearchInput visible, case preserved)
 tap_action "mobile:1" 'e2e_state .* tab=1 case=ergonomic-form-card '
 step "inject IME text: FormaIME"
 "$ADB" shell input text FormaIME
 wait_for_log 'e2e_ime len=[1-9][0-9]* query=.*FormaIME' 'IME text commit (FormaIME)' 15
-
-# Step 7: Android 15 Predictive Back (OnBackInvokedCallback)
-step "inject system Back keyevent (4)"
-"$ADB" shell input keyevent 4
-wait_for_log 'e2e_back count=' 'predictive back callback' 5
 
 # Capture full FORMA_E2E logcat before exit/stop.
 "$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/logcat.txt"
