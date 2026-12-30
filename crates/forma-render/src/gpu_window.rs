@@ -1705,6 +1705,7 @@ impl GpuWindowBackend {
             let y1 = ((r.y + r.height).ceil().max(0.0) as u32).min(h);
             (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
         });
+        let mut counters = crate::gpu::GpuFrameCounters::default();
         let plan = crate::gpu::prepare_composite_plan(
             &mut self.scene,
             &self.renderer,
@@ -1718,18 +1719,19 @@ impl GpuWindowBackend {
             &mut self.missing_font_count,
             &frame.items,
             dirty_scissor,
+            &mut counters,
             "render-gpu-window",
         )?;
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forma-gpu-window-frame-enc"),
-            });
+        let mut encoder = crate::gpu::create_counted_encoder(
+            &self.device,
+            "forma-gpu-window-frame-enc",
+            &mut counters,
+        );
         let overlay_snapshot = self.blur.overlay_pool.clone();
         let mut blur_slot = 0usize;
         let mut comp_slot = 0usize;
-        let encoded_blurs = self.blur.encode_all(
+        counters.encoded_blurs_per_frame = self.blur.encode_all(
             &self.device,
             &self.queue,
             &mut encoder,
@@ -1749,13 +1751,8 @@ impl GpuWindowBackend {
             &frame_tex.texture,
             None,
         )?;
-        self.queue.submit([encoder.finish()]);
-        self.last_frame_counters = crate::gpu::GpuFrameCounters {
-            command_encoders_per_frame: 1,
-            queue_submits_per_frame: 1,
-            vello_internal_submits_per_frame: plan.vello_submits,
-            encoded_blurs_per_frame: encoded_blurs,
-        };
+        crate::gpu::submit_counted_encoder(&self.queue, encoder, &mut counters);
+        self.last_frame_counters = counters;
         frame_tex.present();
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1866,6 +1863,9 @@ impl GpuWindowBackend {
         };
         let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
         let mut child = vello::Scene::new();
+        // Keep `skip_blurs = false`: every promoted blur has `eff ⊂ halo` disjoint from `bbox`
+        // (so it is clipped out by `(0, 0, bw, bh)`), while non-promoted fallback blurs
+        // (translucent/rotated/distinct rounded-in-rounded) must still paint their tinted rect.
         let draw_calls = super::gpu::encode_items_with_bounds_inner(
             &mut child,
             &frame.items,
@@ -1874,7 +1874,7 @@ impl GpuWindowBackend {
             &mut self.image_cache,
             &mut self.missing_font_count,
             0,
-            true,
+            false,
         );
         self.scene.reset();
         {
@@ -1895,6 +1895,7 @@ impl GpuWindowBackend {
             );
             self.scene.pop_layer();
         }
+        let mut counters = crate::gpu::GpuFrameCounters::default();
         {
             use vello::peniko::Color;
             let mut renderer = self
@@ -1906,23 +1907,21 @@ impl GpuWindowBackend {
                 })?;
             self.image_cache
                 .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
-            renderer
-                .render_to_texture(
-                    &self.device,
-                    &self.queue,
-                    &self.scene,
-                    &view,
-                    &vello::RenderParams {
-                        base_color: Color::from_rgb8(0, 0, 0),
-                        width: bw,
-                        height: bh,
-                        antialiasing_method: vello::AaConfig::Area,
-                    },
-                )
-                .map_err(|e| FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("render failed: {e}"),
-                })?;
+            crate::gpu::render_to_texture_counted(
+                &mut renderer,
+                &self.device,
+                &self.queue,
+                &self.scene,
+                &view,
+                &vello::RenderParams {
+                    base_color: Color::from_rgb8(0, 0, 0),
+                    width: bw,
+                    height: bh,
+                    antialiasing_method: vello::AaConfig::Area,
+                },
+                &mut counters,
+                "render-gpu-window",
+            )?;
         }
         // 离屏此刻必在(开头已兜底),取回安全。
         let offscreen = self
@@ -1932,11 +1931,11 @@ impl GpuWindowBackend {
                 extension: String::from("render-gpu-window"),
                 reason: String::from("离屏纹理缺失"),
             })?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forma-gpu-window-frame-damaged"),
-            });
+        let mut encoder = crate::gpu::create_counted_encoder(
+            &self.device,
+            "forma-gpu-window-frame-damaged",
+            &mut counters,
+        );
         copy_region_at(&mut encoder, &temp, (0, 0), offscreen, (bx, by), (bw, bh));
         encode_present_to_surface(
             &mut encoder,
@@ -1947,13 +1946,8 @@ impl GpuWindowBackend {
             &surface_tex.texture,
             None,
         )?;
-        self.queue.submit(Some(encoder.finish()));
-        self.last_frame_counters = crate::gpu::GpuFrameCounters {
-            command_encoders_per_frame: 1,
-            queue_submits_per_frame: 1,
-            vello_internal_submits_per_frame: 1,
-            encoded_blurs_per_frame: 0,
-        };
+        crate::gpu::submit_counted_encoder(&self.queue, encoder, &mut counters);
+        self.last_frame_counters = counters;
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),

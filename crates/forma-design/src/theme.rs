@@ -1828,5 +1828,15 @@ mod tests {
         let manual = patched.with_wide_color("color.hdr", override_wc);
         assert_eq!(manual.wide_color("color.hdr"), Some(override_wc));
         assert_eq!(manual.wide_color("color.accent"), Some(expected));
+
+        // Partial overlay redefining a wide-color token to plain hex without repeating `$type`
+        // must evict the stale wide_colors entry so Theme stays consistent with RGBA8 tokens.
+        let hex_override_json = r##"{ "color": { "accent": { "$value": "#112233" } } }"##;
+        let cleared = manual
+            .with_dtcg_json(hex_override_json)
+            .expect("hex override without $type");
+        assert_eq!(cleared.wide_color("color.accent"), None);
+        assert_eq!(cleared.tokens.colors.accent, [0x11, 0x22, 0x33, 0xff]);
+        assert_eq!(cleared.wide_color("color.hdr"), Some(override_wc));
     }
 }

@@ -969,10 +969,51 @@ fn push_layer_frame(
     }
 }
 
+/// Creates a `wgpu::CommandEncoder` and increments `counters.command_encoders_per_frame`.
+pub(crate) fn create_counted_encoder(
+    device: &wgpu::Device,
+    label: &str,
+    counters: &mut GpuFrameCounters,
+) -> wgpu::CommandEncoder {
+    counters.command_encoders_per_frame = counters.command_encoders_per_frame.saturating_add(1);
+    device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+}
+
+/// Submits `encoder` on `queue` and increments `counters.queue_submits_per_frame`.
+pub(crate) fn submit_counted_encoder(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    counters: &mut GpuFrameCounters,
+) {
+    queue.submit([encoder.finish()]);
+    counters.queue_submits_per_frame = counters.queue_submits_per_frame.saturating_add(1);
+}
+
+/// Invokes `vello::Renderer::render_to_texture` and increments `counters.vello_internal_submits_per_frame`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_to_texture_counted(
+    renderer: &mut vello::Renderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &vello::Scene,
+    view: &wgpu::TextureView,
+    params: &vello::RenderParams,
+    counters: &mut GpuFrameCounters,
+    extension: &str,
+) -> Result<(), FormaError> {
+    counters.vello_internal_submits_per_frame =
+        counters.vello_internal_submits_per_frame.saturating_add(1);
+    renderer
+        .render_to_texture(device, queue, scene, view, params)
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from(extension),
+            reason: format!("render failed: {e}"),
+        })
+}
+
 pub(crate) struct PreparedCompositePlan {
     pub(crate) ops: Vec<FrameCompositeOp>,
     pub(crate) draw_calls: u32,
-    pub(crate) vello_submits: u32,
 }
 
 /// Phase 1: split vector segments at promoted top-level/nested `BackdropBlur`s, rasterize each
@@ -992,6 +1033,7 @@ pub(crate) fn prepare_composite_plan(
     missing_font_count: &mut u64,
     items: &[forma_kernel::SceneItem],
     dirty_scissor: Option<(u32, u32, u32, u32)>,
+    counters: &mut GpuFrameCounters,
     extension: &str,
 ) -> Result<PreparedCompositePlan, FormaError> {
     use forma_kernel::SceneItem;
@@ -1009,7 +1051,6 @@ pub(crate) fn prepare_composite_plan(
     let mut seg_count = 0usize;
     let mut ops: Vec<FrameCompositeOp> = Vec::new();
     let mut draw_calls = 0u32;
-    let mut vello_submits = 0u32;
 
     let mut flush_segment = |scene: &mut vello::Scene,
                              blur: &mut DualKawasePipelines,
@@ -1019,7 +1060,7 @@ pub(crate) fn prepare_composite_plan(
                              open_layers: &[LayerFrame],
                              seg_count: &mut usize,
                              ops: &mut Vec<FrameCompositeOp>,
-                             vello_submits: &mut u32|
+                             counters: &mut GpuFrameCounters|
      -> Result<u32, FormaError> {
         let is_base = *seg_count == 0;
         if !is_base && !slice_has_drawable(seg_items) {
@@ -1055,25 +1096,22 @@ pub(crate) fn prepare_composite_plan(
                     reason: "renderer mutex poisoned".to_string(),
                 })?;
             image_cache.mark_all_dirty_if_patchless(scene, &mut renderer);
-            renderer
-                .render_to_texture(
-                    device,
-                    queue,
-                    scene,
-                    &view,
-                    &RenderParams {
-                        base_color,
-                        width,
-                        height,
-                        antialiasing_method: AaConfig::Area,
-                    },
-                )
-                .map_err(|e| FormaError::CapabilityDenied {
-                    extension: String::from(extension),
-                    reason: format!("render failed: {e}"),
-                })?;
+            render_to_texture_counted(
+                &mut renderer,
+                device,
+                queue,
+                scene,
+                &view,
+                &RenderParams {
+                    base_color,
+                    width,
+                    height,
+                    antialiasing_method: AaConfig::Area,
+                },
+                counters,
+                extension,
+            )?;
         }
-        *vello_submits = vello_submits.saturating_add(1);
         *seg_count = seg_count.saturating_add(1);
         if is_base {
             ops.push(FrameCompositeOp::BlitOpaque {
@@ -1128,7 +1166,7 @@ pub(crate) fn prepare_composite_plan(
                         &seg_open_layers,
                         &mut seg_count,
                         &mut ops,
-                        &mut vello_submits,
+                        counters,
                     )?);
                 }
                 ops.push(FrameCompositeOp::Blur(blur_op));
@@ -1150,15 +1188,11 @@ pub(crate) fn prepare_composite_plan(
             &seg_open_layers,
             &mut seg_count,
             &mut ops,
-            &mut vello_submits,
+            counters,
         )?);
     }
 
-    Ok(PreparedCompositePlan {
-        ops,
-        draw_calls,
-        vello_submits,
-    })
+    Ok(PreparedCompositePlan { ops, draw_calls })
 }
 
 /// Phase 1 + Phase 2 batched renderer: executes all Forma-owned blits and Dual-Kawase blurs
@@ -1187,6 +1221,7 @@ pub(crate) fn render_items_with_blur_batched(
         let y1 = ((r.y + r.height).ceil().max(0.0) as u32).min(height);
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
     });
+    let mut counters = GpuFrameCounters::default();
     let plan = prepare_composite_plan(
         scene,
         renderer_mtx,
@@ -1200,18 +1235,10 @@ pub(crate) fn render_items_with_blur_batched(
         missing_font_count,
         items,
         dirty_scissor,
+        &mut counters,
         extension,
     )?;
-    let mut counters = GpuFrameCounters {
-        command_encoders_per_frame: 0,
-        queue_submits_per_frame: 0,
-        vello_internal_submits_per_frame: plan.vello_submits,
-        encoded_blurs_per_frame: 0,
-    };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("forma-gpu-frame-enc"),
-    });
-    counters.command_encoders_per_frame = 1;
+    let mut encoder = create_counted_encoder(device, "forma-gpu-frame-enc", &mut counters);
     let overlay_snapshot = blur.overlay_pool.clone();
     let mut blur_slot = 0usize;
     let mut comp_slot = 0usize;
@@ -1226,8 +1253,7 @@ pub(crate) fn render_items_with_blur_batched(
         &mut blur_slot,
         &mut comp_slot,
     );
-    queue.submit([encoder.finish()]);
-    counters.queue_submits_per_frame = 1;
+    submit_counted_encoder(queue, encoder, &mut counters);
     Ok((plan.draw_calls, counters))
 }
 
@@ -1489,6 +1515,9 @@ impl GpuBackend {
             };
             let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
             let mut child = vello::Scene::new();
+            // Keep `skip_blurs = false`: every promoted blur has `eff ⊂ halo` disjoint from `bbox`
+            // (so it is clipped out by `(0, 0, bw, bh)`), while non-promoted fallback blurs
+            // (translucent/rotated/distinct rounded-in-rounded) must still paint their tinted rect.
             let draw_calls = encode_items_with_bounds_inner(
                 &mut child,
                 &frame.items,
@@ -1497,7 +1526,7 @@ impl GpuBackend {
                 &mut self.image_cache,
                 &mut self.missing_font_count,
                 0,
-                true,
+                false,
             );
             self.scene.reset();
             {
@@ -1518,6 +1547,7 @@ impl GpuBackend {
                 );
                 self.scene.pop_layer();
             }
+            let mut counters = GpuFrameCounters::default();
             {
                 use vello::peniko::Color;
                 let mut renderer =
@@ -1529,29 +1559,24 @@ impl GpuBackend {
                         })?;
                 self.image_cache
                     .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
-                renderer
-                    .render_to_texture(
-                        &self.device,
-                        &self.queue,
-                        &self.scene,
-                        &view,
-                        &vello::RenderParams {
-                            base_color: Color::from_rgb8(0, 0, 0),
-                            width: bw,
-                            height: bh,
-                            antialiasing_method: vello::AaConfig::Area,
-                        },
-                    )
-                    .map_err(|e| FormaError::CapabilityDenied {
-                        extension: String::from("render-gpu"),
-                        reason: format!("render failed: {e}"),
-                    })?;
+                render_to_texture_counted(
+                    &mut renderer,
+                    &self.device,
+                    &self.queue,
+                    &self.scene,
+                    &view,
+                    &vello::RenderParams {
+                        base_color: Color::from_rgb8(0, 0, 0),
+                        width: bw,
+                        height: bh,
+                        antialiasing_method: vello::AaConfig::Area,
+                    },
+                    &mut counters,
+                    "render-gpu",
+                )?;
             }
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("forma-gpu-frame-damaged"),
-                });
+            let mut encoder =
+                create_counted_encoder(&self.device, "forma-gpu-frame-damaged", &mut counters);
             crate::gpu_window::copy_region_at(
                 &mut encoder,
                 &temp,
@@ -1560,14 +1585,9 @@ impl GpuBackend {
                 (bx, by),
                 (bw, bh),
             );
-            self.queue.submit([encoder.finish()]);
+            submit_counted_encoder(&self.queue, encoder, &mut counters);
             self.last_draw_calls = draw_calls;
-            self.last_frame_counters = GpuFrameCounters {
-                command_encoders_per_frame: 1,
-                queue_submits_per_frame: 1,
-                vello_internal_submits_per_frame: 1,
-                encoded_blurs_per_frame: 0,
-            };
+            self.last_frame_counters = counters;
         }
         let cache = self
             .readback
@@ -3054,6 +3074,99 @@ mod tests {
             &after_halo.rgba[hit_idx..hit_idx + 4],
             &after_far.rgba[hit_idx..hit_idx + 4],
             "seg0 must respect expanded_bbox scissor and preserve untouched far pixels"
+        );
+    }
+
+    #[test]
+    fn damaged_frame_preserves_fallback_backdrop_blur() {
+        use forma_kernel::{
+            Affine2D, RecordedSceneFrame, Rect, RenderBackend, RoundedClip, SceneItem,
+        };
+
+        if !super::gpu_available() {
+            eprintln!(
+                "PENDING-HARDWARE-GPU: skipping damaged_frame_preserves_fallback_backdrop_blur"
+            );
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(128, 128).expect("device");
+        let fallback_items = vec![
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 128.0,
+                    height: 128.0,
+                },
+                rgba: [20, 40, 80, 255],
+                clip: None,
+            },
+            // Translucent PushLayer forces `classify_blur_op` to return `None` (tinted rounded-rect fallback).
+            SceneItem::PushLayer {
+                clip: Some(RoundedClip {
+                    rect: Rect {
+                        x: 16.0,
+                        y: 16.0,
+                        width: 64.0,
+                        height: 64.0,
+                    },
+                    radii: [8.0; 4],
+                }),
+                opacity: 0.5,
+                transform: Affine2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            },
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 24.0,
+                    y: 24.0,
+                    width: 48.0,
+                    height: 48.0,
+                },
+                radii: [4.0; 4],
+                sigma: 8.0,
+                tint: [220, 120, 40, 180],
+                clip: None,
+            },
+            SceneItem::PopLayer,
+        ];
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 0,
+            items: fallback_items.clone(),
+        })
+        .expect("full frame");
+        let full_px = gpu.readback_rgba(None).expect("full rb");
+
+        let damage = [Rect {
+            x: 24.0,
+            y: 24.0,
+            width: 48.0,
+            height: 48.0,
+        }];
+        gpu.submit_frame_damaged(
+            &RecordedSceneFrame {
+                frame_index: 1,
+                items: fallback_items,
+            },
+            &damage,
+        )
+        .expect("damaged fallback blur frame");
+        let counters = gpu.last_frame_counters();
+        assert_eq!(counters.encoded_blurs_per_frame, 0);
+        assert_eq!(counters.command_encoders_per_frame, 1);
+        assert_eq!(counters.queue_submits_per_frame, 1);
+        assert_eq!(counters.vello_internal_submits_per_frame, 1);
+
+        let damaged_px = gpu.readback_rgba(None).expect("damaged rb");
+        let idx = ((48 * 128 + 48) * 4) as usize;
+        assert_ne!(
+            &damaged_px.rgba[idx..idx + 4],
+            &[20, 40, 80, 255],
+            "fallback BackdropBlur must not be erased to raw background on damaged frames"
+        );
+        assert_eq!(
+            &damaged_px.rgba[idx..idx + 4],
+            &full_px.rgba[idx..idx + 4],
+            "damaged fallback BackdropBlur pixel must match full-frame fallback render"
         );
     }
 }

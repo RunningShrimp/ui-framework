@@ -1024,7 +1024,7 @@ pub(crate) fn apply_dtcg_json(
     for (key, tok) in &flat {
         if let Some(wide) = parse_wide_color_val(&flat, tok, key)? {
             base.wide_colors.insert(key.clone(), wide);
-        } else if tok.ty.as_deref() == Some("color") {
+        } else if tok.ty.as_deref() == Some("color") || base.wide_colors.contains_key(key) {
             base.wide_colors.remove(key);
         }
     }
