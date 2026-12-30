@@ -10,7 +10,7 @@
 
 ## Task Completion Baseline
 
-- Tasks 1–6 (`2a7fbbd`, `57ab167`, `f40a188`, `315e763`, `36c8a6a`, `c4709ab`, `51e5ae2`) are committed on this branch and verified below.
+- Tasks 1–6 (`f790f06`, `2a7fbbd`, `57ab167`, `f40a188`, `315e763`, `36c8a6a`, `c4709ab`, `51e5ae2`) are committed on this branch and verified below.
 - Task 7 adds `VsyncDriver` / `VsyncSource` / `VsyncFallbackReason` / `VsyncPacer`, `Win32VsyncDriver` (`DwmFlush` / `DwmGetCompositionTimingInfo`), `MacVsyncDriver` (`CVDisplayLink`), `OhosVsyncDriver` (`OH_NativeVSync_RequestFrame`), and this gate log.
 
 ## `SPEC-V4-01` AC1–AC10 Results
@@ -33,7 +33,7 @@
 ### 1. Formatting, Clippy, Workspace Tests, `no_std`, GPU, `wasm32`, `arch-lint`, `codegen-ir`
 
 ```text
-cargo fmt --all --check                                         -> exit 0 (FMT EXIT=0, after formatting Task 7 files)
+cargo fmt --all --check                                         -> exit 0 (FMT EXIT=0, after formatting Task 7 files; note: macOS `cargo test --workspace` ran just before formatting-only `cargo fmt --all`, while post-`fmt` `forma-platform` VSync/abort tests and Podman Linux `cargo test --workspace` ran after `cargo fmt --all`)
 cargo clippy --workspace --all-targets --all-features -- -D warnings
   Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.51s -> exit 0
 cargo test --workspace -- --quiet
