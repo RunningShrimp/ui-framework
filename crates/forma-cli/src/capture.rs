@@ -1722,6 +1722,23 @@ fn newest_mtime(path: &Path) -> SystemTime {
     newest
 }
 
+fn resolve_wasm_target_dir(
+    repo_root: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    match cargo_target_dir.filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            }
+        }
+        None => repo_root.join("target"),
+    }
+}
+
 fn prepare_web_pkg(
     repo_root: &Path,
     pkg_dst: &Path,
@@ -1749,8 +1766,10 @@ fn prepare_web_pkg(
         return Ok(());
     }
 
+    let target_dir =
+        resolve_wasm_target_dir(repo_root, std::env::var_os("CARGO_TARGET_DIR").as_deref());
     let wasm_target =
-        repo_root.join("target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm");
+        target_dir.join("wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm");
     let source_roots = [
         repo_root.join("Cargo.lock"),
         repo_root.join("examples/forma-shell-web-demo/Cargo.toml"),
@@ -1876,11 +1895,20 @@ let nextId = 1;
 const pending = new Map();
 const errors = [];
 
+const rejectAllPending = (err) => {
+  for (const [, p] of pending) {
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+  pending.clear();
+};
+
 ws.addEventListener("message", (ev) => {
   const msg = JSON.parse(String(ev.data));
   if (msg.id && pending.has(msg.id)) {
     const p = pending.get(msg.id);
     pending.delete(msg.id);
+    clearTimeout(p.timer);
     if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
     else p.resolve(msg.result);
     return;
@@ -1895,6 +1923,13 @@ ws.addEventListener("message", (ev) => {
   }
 });
 
+ws.addEventListener("close", () => {
+  rejectAllPending(new Error("CDP WebSocket closed"));
+});
+ws.addEventListener("error", (e) => {
+  rejectAllPending(new Error(`CDP WebSocket error: ${e.message || e}`));
+});
+
 await new Promise((resolve, reject) => {
   ws.addEventListener("open", resolve, { once: true });
   ws.addEventListener("error", (e) => reject(new Error(`WebSocket error: ${e.message || e}`)), { once: true });
@@ -1902,14 +1937,14 @@ await new Promise((resolve, reject) => {
 
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = nextId++;
-  pending.set(id, { resolve, reject });
-  ws.send(JSON.stringify({ id, method, params }));
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     if (pending.has(id)) {
       pending.delete(id);
       reject(new Error(`CDP ${method} timed out`));
     }
   }, timeoutMs);
+  pending.set(id, { resolve, reject, timer });
+  ws.send(JSON.stringify({ id, method, params }));
 });
 
 const evalJson = async (expression) => {
@@ -2564,5 +2599,26 @@ mod tests {
             Value::String("runner-pending".into())
         );
         assert_eq!(parsed["results"][0]["pass"], Value::Bool(false));
+    }
+
+    #[test]
+    fn resolve_wasm_target_dir_respects_cargo_target_dir() {
+        let repo = Path::new("/tmp/forma-repo");
+        assert_eq!(
+            resolve_wasm_target_dir(repo, None),
+            PathBuf::from("/tmp/forma-repo/target")
+        );
+        assert_eq!(
+            resolve_wasm_target_dir(repo, Some(std::ffi::OsStr::new(""))),
+            PathBuf::from("/tmp/forma-repo/target")
+        );
+        assert_eq!(
+            resolve_wasm_target_dir(repo, Some(std::ffi::OsStr::new("/custom/target"))),
+            PathBuf::from("/custom/target")
+        );
+        assert_eq!(
+            resolve_wasm_target_dir(repo, Some(std::ffi::OsStr::new("out/wasm-target"))),
+            PathBuf::from("/tmp/forma-repo/out/wasm-target")
+        );
     }
 }

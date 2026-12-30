@@ -2386,8 +2386,11 @@ mod cpu_backend {
                     image_cache: ImageSourceCache::default(),
                     fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
                     missing_font_count: 0,
+                    deterministic_atlas: false,
+                    active_atlas_map: std::collections::BTreeMap::new(),
                 }),
                 frames: 0,
+                texture_counters: forma_kernel::ExternalTextureCounters::new(),
             };
             parallel.submit_frame(&frame).unwrap();
             let got = parallel.readback_rgba(None).unwrap();

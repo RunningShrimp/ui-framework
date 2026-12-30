@@ -51,7 +51,7 @@
       "platform": "macos-aarch64",
       "renderer": "vello_gpu",
       "scene": "primitives",
-      "sha256": "c8d9c215e6d48fa58d44b28f65cf731664e7fb434fef03c5afd0828a4667734b",
+      "sha256": "3f8275c9cd1aeb03d960badfb2da23b108ff44e92ec3bce1c307b53d3cdb476a",
       "width": 320
     },
     "web/workbench-default": {

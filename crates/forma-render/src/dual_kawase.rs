@@ -394,11 +394,14 @@ impl DualKawasePipelines {
         let downsample = make_pipe("forma-dk-down", &blur_bgl, "fs_downsample", None);
         let upsample = make_pipe("forma-dk-up", &blur_bgl, "fs_upsample", None);
         let blit_opaque = make_pipe("forma-dk-blit-opaque", &blur_bgl, "fs_blit", None);
+        // `vello 0.9.0` unpremultiplies before storing to `Rgba8Unorm`
+        // (`vello_shaders-0.9.0/shader/fine.wgsl:1393-1395`), so overlay segments hold
+        // straight RGBA over an opaque base (`dst.a == 1.0`).
         let blit_over = make_pipe(
             "forma-dk-blit-over",
             &blur_bgl,
             "fs_blit",
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
         );
         let composite = make_pipe("forma-dk-comp", &comp_bgl, "fs_composite", None);
         let blit_ubo = device.create_buffer(&wgpu::BufferDescriptor {
