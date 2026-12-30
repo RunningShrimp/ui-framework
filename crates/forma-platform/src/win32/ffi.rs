@@ -1822,10 +1822,15 @@ unsafe fn query_data_object_hglobal(
         };
         let mut medium: STGMEDIUM = core::mem::zeroed();
         let hr = ((*vtbl).get_data)(data_obj, &fmt, &mut medium);
-        if hr < 0 || medium.tymed != TYMED_HGLOBAL as u32 {
+        if hr < 0 {
             return None;
         }
-        Some(StgMediumGuard(medium))
+        // Wrap immediately on S_OK/hr >= 0 so non-TYMED_HGLOBAL mediums are still released.
+        let guard = StgMediumGuard(medium);
+        if guard.0.tymed != TYMED_HGLOBAL as u32 {
+            return None;
+        }
+        Some(guard)
     }
 }
 

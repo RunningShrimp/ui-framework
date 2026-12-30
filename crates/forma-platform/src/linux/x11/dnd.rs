@@ -72,7 +72,7 @@ impl XdndAtoms {
             Some("text/plain;charset=utf-8")
         } else if atom == self.text_html {
             Some("text/html")
-        } else if atom == self.image_png {
+        } else if cfg!(feature = "clipboard-png") && atom == self.image_png {
             Some("image/png")
         } else if atom == self.image_bmp {
             Some("image/bmp")

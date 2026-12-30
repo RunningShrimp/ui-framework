@@ -1660,13 +1660,14 @@ pub(super) fn select_html_mime(mimes: &[String]) -> Option<&'static str> {
 )]
 #[must_use]
 pub(super) fn select_preferred_image_mime(mimes: &[String]) -> Option<&'static str> {
-    let order: [&'static str; 3] = if cfg!(feature = "clipboard-png") {
-        ["image/png", "image/bmp", "image/x-bmp"]
+    let order: &[&'static str] = if cfg!(feature = "clipboard-png") {
+        &["image/png", "image/bmp", "image/x-bmp"]
     } else {
-        ["image/bmp", "image/x-bmp", "image/png"]
+        &["image/bmp", "image/x-bmp"]
     };
     order
-        .into_iter()
+        .iter()
+        .copied()
         .find(|&candidate| mimes.iter().any(|m| m == candidate))
 }
 

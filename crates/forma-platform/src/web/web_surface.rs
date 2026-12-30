@@ -47,6 +47,7 @@ fn push_bounded<T>(queue: &mut Vec<T>, item: T) {
 }
 
 type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
+type JsValueClosure = Closure<dyn FnMut(wasm_bindgen::JsValue)>;
 type ListenerEntry = (EventTarget, &'static str, EventClosure);
 
 /// 共享事件队列(闭包写入,宿主经 `take_*` 排空)。
@@ -98,8 +99,8 @@ pub struct WebSurface {
     clip_dnd: Rc<RefCell<WebClipboardDndState>>,
     /// 最近一次异步 `navigator.clipboard.write` 拒绝原因。
     last_clipboard_error: Rc<RefCell<Option<String>>>,
-    /// 异步 Promise `.catch` 回调（持有避免泄漏）。
-    clipboard_catch: RefCell<Option<Closure<dyn FnMut(wasm_bindgen::JsValue)>>>,
+    /// 异步 Promise `.catch` 回调（单实例持久化复用，避免在途 Promise 被提前释放）。
+    clipboard_catch: RefCell<Option<JsValueClosure>>,
 }
 
 impl Drop for WebSurface {
@@ -828,12 +829,15 @@ impl WebSurface {
             .map_err(|_| invalid("ClipboardItem"))?;
         let items = js_sys::Array::of1(&item);
         let promise = clip.write(&items);
-        let err_slot = Rc::clone(&self.last_clipboard_error);
-        let cb = Closure::wrap(Box::new(move |err: wasm_bindgen::JsValue| {
-            *err_slot.borrow_mut() = Some(err.as_string().unwrap_or_else(|| "rejected".to_owned()));
-        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
-        let _ = promise.catch(&cb);
-        *self.clipboard_catch.borrow_mut() = Some(cb);
+        let mut catch_slot = self.clipboard_catch.borrow_mut();
+        let cb = catch_slot.get_or_insert_with(|| {
+            let err_slot = Rc::clone(&self.last_clipboard_error);
+            Closure::wrap(Box::new(move |err: wasm_bindgen::JsValue| {
+                *err_slot.borrow_mut() =
+                    Some(err.as_string().unwrap_or_else(|| "rejected".to_owned()));
+            }) as Box<dyn FnMut(wasm_bindgen::JsValue)>)
+        });
+        let _ = promise.catch(cb);
         Ok(())
     }
 

@@ -1765,3 +1765,65 @@ fn x11_drag_drop_event_sequence_delivers_uris() {
     assert_eq!(leave_events.len(), 2);
     assert!(matches!(leave_events[1], DragDropEvent::Leave));
 }
+
+#[test]
+fn x11_xdnd_png_only_offer_respects_clipboard_png_feature() {
+    use forma_kernel::DragDropEvent;
+
+    let server = MockX11Server::start(default_mock_config());
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("XdndPngOnly", 120, 80)).unwrap();
+    let wid = x11.window_xid(id).unwrap();
+    let src_win = 0x6666u32;
+
+    let png_atom = server.atom("image/png");
+    let mut ev_enter = [0u8; 32];
+    ev_enter[0] = 33;
+    ev_enter[1] = 32;
+    ev_enter[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_enter[8..12].copy_from_slice(&server.atom("XdndEnter").to_le_bytes());
+    ev_enter[12..16].copy_from_slice(&src_win.to_le_bytes());
+    ev_enter[20..24].copy_from_slice(&png_atom.to_le_bytes());
+
+    let mut ev_pos = [0u8; 32];
+    ev_pos[0] = 33;
+    ev_pos[1] = 32;
+    ev_pos[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_pos[8..12].copy_from_slice(&server.atom("XdndPosition").to_le_bytes());
+    ev_pos[12..16].copy_from_slice(&src_win.to_le_bytes());
+
+    let mut ev_drop = [0u8; 32];
+    ev_drop[0] = 33;
+    ev_drop[1] = 32;
+    ev_drop[4..8].copy_from_slice(&wid.to_le_bytes());
+    ev_drop[8..12].copy_from_slice(&server.atom("XdndDrop").to_le_bytes());
+    ev_drop[12..16].copy_from_slice(&src_win.to_le_bytes());
+
+    server.queued_events.lock().unwrap().push(ev_enter);
+    server.queued_events.lock().unwrap().push(ev_pos);
+    server.push_event_and_sync(ev_drop);
+    let _ = x11.poll();
+    x11.resize_window(id, 120, 80).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    let events = x11.drain_drag_drop_events(id);
+    if cfg!(feature = "clipboard-png") {
+        assert!(matches!(
+            &events[0],
+            DragDropEvent::Enter(mimes, _, _) if mimes == &vec!["image/png".to_owned()]
+        ));
+        assert_eq!(
+            server.state.lock().unwrap().xdnd_status_accepted,
+            Some(true)
+        );
+    } else {
+        assert!(matches!(
+            &events[0],
+            DragDropEvent::Enter(mimes, _, _) if mimes.is_empty()
+        ));
+        assert!(matches!(events.last(), Some(DragDropEvent::Leave)));
+        let st = server.state.lock().unwrap();
+        assert_eq!(st.xdnd_status_accepted, Some(false));
+        assert!(st.xdnd_finished_sent);
+    }
+}

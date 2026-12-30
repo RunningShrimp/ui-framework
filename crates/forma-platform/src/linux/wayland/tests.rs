@@ -1935,3 +1935,26 @@ fn wayland_drag_drop_event_sequence_delivers_uris() {
     dnd.remove_window(w2);
     assert!(dnd.drain_for_window(w2).is_empty());
 }
+
+#[test]
+fn wayland_png_only_offer_respects_clipboard_png_feature() {
+    let png_only = vec!["image/png".to_owned()];
+    let bmp_only = vec!["image/bmp".to_owned()];
+    if cfg!(feature = "clipboard-png") {
+        assert_eq!(
+            super::state::select_preferred_image_mime(&png_only),
+            Some("image/png")
+        );
+        assert_eq!(
+            super::state::collect_supported_mimes(&png_only),
+            vec!["image/png".to_owned()]
+        );
+    } else {
+        assert_eq!(super::state::select_preferred_image_mime(&png_only), None);
+        assert!(super::state::collect_supported_mimes(&png_only).is_empty());
+    }
+    assert_eq!(
+        super::state::select_preferred_image_mime(&bmp_only),
+        Some("image/bmp")
+    );
+}
