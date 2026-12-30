@@ -88,11 +88,13 @@ cleanup() {
 }
 
 on_int() {
+  trap - EXIT
   cleanup
   exit 130
 }
 
 on_term() {
+  trap - EXIT
   cleanup
   exit 143
 }
@@ -177,11 +179,18 @@ PY
 
 run_check_2_licenses() {
   echo "[check-release] === 2/6 Dependency License & Isolation Audit ==="
-  cargo metadata --format-version 1 --locked > "$METADATA_JSON"
+  cargo metadata --format-version 1 --locked --offline > "$METADATA_JSON"
 
-  local uniffi_count
-  uniffi_count=$(grep -c 'name = "uniffi' Cargo.lock || true)
-  if [[ "$uniffi_count" -ne 0 ]]; then
+  local uniffi_count grep_rc=0
+  uniffi_count=$(grep -c 'name = "uniffi' Cargo.lock) || grep_rc=$?
+  if [[ "$grep_rc" -gt 1 ]]; then
+    echo "[check-release] FAIL: grep Cargo.lock failed (exit $grep_rc)" >&2
+    return 1
+  fi
+  if [[ -z "$uniffi_count" ]]; then
+    uniffi_count=0
+  fi
+  if ! test "$uniffi_count" -eq 0; then
     echo "[check-release] FAIL: found $uniffi_count uniffi entries in root Cargo.lock" >&2
     return 1
   fi
@@ -192,8 +201,9 @@ import re
 import sys
 
 # Minimal permissive allowlist covering only licenses present in the root workspace graph.
-# Copyleft licenses (GPL/AGPL/LGPL/MPL) are intentionally excluded; dual-licensed crates
-# such as self_cell (`Apache-2.0 OR GPL-2.0-only`) pass via their permissive OR branch.
+# Copyleft licenses (GPL/AGPL/LGPL/MPL) are intentionally excluded; any `MPL` substring in
+# root metadata is unconditionally rejected regardless of `OR`, while non-MPL dual-licensed
+# crates such as self_cell (`Apache-2.0 OR GPL-2.0-only`) pass via their permissive OR branch.
 # MPL-2.0 (uniffi) is physically isolated in bindings/forma-uniffi.
 ALLOWED_LICENSES = {
     "0BSD",
@@ -403,12 +413,13 @@ run_check_4_inspect_and_hil() {
 
   local inspect_copy="$TMP_DIR/forma-inspect"
   cp "$inspect_bin" "$inspect_copy"
-  local raw_bytes
-  raw_bytes=$(wc -c < "$inspect_copy" | tr -d '[:space:]')
+  # apps/forma-inspect/Cargo.toml already sets strip = "symbols" in [profile.release].
+  local pre_strip_bytes
+  pre_strip_bytes=$(wc -c < "$inspect_copy" | tr -d '[:space:]')
   strip "$inspect_copy"
   local stripped_bytes
   stripped_bytes=$(wc -c < "$inspect_copy" | tr -d '[:space:]')
-  echo "  [ok] forma-inspect raw=${raw_bytes} bytes, stripped=${stripped_bytes} bytes (budget < ${MAX_INSPECT_STRIPPED_BYTES})"
+  echo "  [ok] forma-inspect pre_strip_bytes=${pre_strip_bytes} bytes, stripped=${stripped_bytes} bytes (budget < ${MAX_INSPECT_STRIPPED_BYTES})"
   if [[ "$stripped_bytes" -ge "$MAX_INSPECT_STRIPPED_BYTES" ]]; then
     echo "[check-release] FAIL: stripped forma-inspect exceeds ${MAX_INSPECT_STRIPPED_BYTES} bytes (${stripped_bytes})" >&2
     return 1
