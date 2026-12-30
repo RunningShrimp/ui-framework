@@ -765,7 +765,13 @@ unsafe extern "system" fn value_pattern_set_value(
             let Ok(mut guard) = obj.snapshot.lock() else {
                 return E_FAIL;
             };
-            guard.value = text;
+            if focused_node_id.is_some()
+                && guard.focused_node_id == focused_node_id
+                && guard.is_enabled
+                && !uia_is_read_only_from_ax_states(guard.states)
+            {
+                guard.value = text;
+            }
         }
         hr
     })
@@ -863,14 +869,17 @@ unsafe extern "system" fn toggle_pattern_toggle(this: *mut core::ffi::c_void) ->
             let Ok(mut guard) = obj.snapshot.lock() else {
                 return E_FAIL;
             };
-            let checked_bit = AxStates::CHECKED.bits();
-            let indet_bit = AxStates::INDETERMINATE.bits();
-            let next_checked = (guard.states & indet_bit) != 0 || (guard.states & checked_bit) == 0;
-            guard.states &= !indet_bit;
-            if next_checked {
-                guard.states |= checked_bit;
-            } else {
-                guard.states &= !checked_bit;
+            if focused_node_id.is_some() && guard.focused_node_id == focused_node_id {
+                let checked_bit = AxStates::CHECKED.bits();
+                let indet_bit = AxStates::INDETERMINATE.bits();
+                let next_checked =
+                    (guard.states & indet_bit) != 0 || (guard.states & checked_bit) == 0;
+                guard.states &= !indet_bit;
+                if next_checked {
+                    guard.states |= checked_bit;
+                } else {
+                    guard.states &= !checked_bit;
+                }
             }
         }
         hr
@@ -934,13 +943,16 @@ fn update_selection_item_state(
         let Ok(mut guard) = obj.snapshot.lock() else {
             return E_FAIL;
         };
-        if set_selected {
-            guard.states |= AxStates::SELECTED.bits();
-        } else {
-            guard.states &= !AxStates::SELECTED.bits();
+        let same_focus = focused_node_id.is_some() && guard.focused_node_id == focused_node_id;
+        if same_focus {
+            if set_selected {
+                guard.states |= AxStates::SELECTED.bits();
+            } else {
+                guard.states &= !AxStates::SELECTED.bits();
+            }
         }
         drop(guard);
-        if raise_selected_event && hwnd != 0 {
+        if same_focus && raise_selected_event && hwnd != 0 {
             let provider =
                 UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&obj.snapshot)));
             // SAFETY: provider is a live IRawElementProviderSimple held by UiaProviderGuard.
@@ -2866,11 +2878,25 @@ impl NamedPipeListener {
         if connected == 0 {
             // SAFETY: GetLastError reads this thread's last Win32 error.
             let err = unsafe { GetLastError() };
-            if err == ERROR_PIPE_LISTENING {
-                return Ok(None);
-            }
-            if err != ERROR_PIPE_CONNECTED {
-                return Err(std::io::Error::from_raw_os_error(err as i32));
+            match err {
+                ERROR_PIPE_LISTENING => return Ok(None),
+                ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
+                    // Client connected and closed before ConnectNamedPipe polled; reset this
+                    // instance to listening (or replace it if reset fails) so accept never wedges.
+                    // SAFETY: `handle` is exclusively owned by `self.pending_handle`.
+                    let reset_ok = unsafe { DisconnectNamedPipe(handle.get() as HANDLE) };
+                    if reset_ok == 0 {
+                        let reset_err = unsafe { GetLastError() };
+                        if reset_err != ERROR_PIPE_NOT_CONNECTED
+                            && let Some(stale) = self.pending_handle.take()
+                        {
+                            let _guard = HandleGuard(stale.get() as HANDLE);
+                        }
+                    }
+                    return Ok(None);
+                }
+                ERROR_PIPE_CONNECTED => {}
+                _ => return Err(std::io::Error::from_raw_os_error(err as i32)),
             }
         }
         // Pre-create replacement instance before removing the accepted handle so there is no gap.
@@ -2883,7 +2909,6 @@ impl NamedPipeListener {
                 self.pending_handle = Some(next);
                 Ok(Some(NamedPipeStream {
                     handle: accepted.get(),
-                    is_server: true,
                     nonblocking: true,
                     read_timeout: None,
                     write_timeout: None,
@@ -2914,7 +2939,6 @@ impl Drop for NamedPipeListener {
 /// non-blocking mode (`SPEC-V4-02-R3`).
 pub struct NamedPipeStream {
     handle: isize,
-    is_server: bool,
     nonblocking: bool,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
@@ -2949,24 +2973,16 @@ impl NamedPipeStream {
         Ok(())
     }
 
-    /// Disconnects server-side pipe instances without calling `FlushFileBuffers` (which can
-    /// block indefinitely on stalled or dead clients). Client instances are closed on `Drop`.
+    /// Non-blocking no-op preserving the socket-like shutdown interface.
+    ///
+    /// Neither `FlushFileBuffers` (can block indefinitely on stalled clients) nor
+    /// `DisconnectNamedPipe` (discards unread buffered bytes before clients drain HTTP replies)
+    /// is called here; dropping the handle invokes `CloseHandle`, letting Windows `npfs.sys`
+    /// deliver buffered bytes until the peer drains them and observes `ERROR_BROKEN_PIPE`.
     ///
     /// # Errors
-    /// Returns an [`std::io::Error`] if `DisconnectNamedPipe` fails with an error other than
-    /// `ERROR_PIPE_NOT_CONNECTED`.
+    /// Infallible in the current implementation; returns `std::io::Result<()>` to mirror sockets.
     pub fn shutdown(&self) -> std::io::Result<()> {
-        if !self.is_server || self.handle == 0 || self.handle == INVALID_HANDLE_VALUE as isize {
-            return Ok(());
-        }
-        // SAFETY: `self.handle` is a live server named-pipe handle owned by `self`.
-        let ok = unsafe { DisconnectNamedPipe(self.handle as HANDLE) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_NOT_CONNECTED {
-                return Err(std::io::Error::from_raw_os_error(err as i32));
-            }
-        }
         Ok(())
     }
 }
@@ -3171,7 +3187,6 @@ pub fn connect_named_pipe(
         if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
             return Ok(NamedPipeStream {
                 handle: handle as isize,
-                is_server: false,
                 nonblocking: false,
                 read_timeout: Some(timeout),
                 write_timeout: Some(timeout),

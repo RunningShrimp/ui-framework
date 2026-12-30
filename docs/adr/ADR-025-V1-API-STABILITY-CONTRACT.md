@@ -78,3 +78,10 @@ FormaUI freezes four `v1.0` stability boundaries under SemVer. Any breaking chan
 - **Minor (`1.x.0`)**: Strictly additive changes (new functions, optional JSON properties, new append-only discriminants or opcodes, new opt-in icons/packs).
 - **Deprecation**: Deprecated items remain supported for at least one minor release cycle with migration guidance in `CHANGELOG.md`.
 - **Breaking (`2.0.0`)**: Removing/renaming public items, changing `FormaError` variant payloads, renaming/retyping MCP tool required params, renumbering wire tags/discriminants, or relaxing `EI-07`/HITL or `"ui-state-not-instructions"` guarantees. Requires a new ADR superseding `ADR-025`.
+
+## Amendment — 2026-12-30 (Wave 37 Task 4, `SPEC-V4-02-R3`)
+
+- **SemVer-major note (`FormaError` exhaustive enum)**: Wave 37 Task 4 (`ede3e63`, `SPEC-V4-02-R3`) added an 18th variant to `forma_kernel::FormaError`:
+  - `FormaError::Platform { code: u32, message: alloc::string::String }` (`no_std + alloc`, carrying native OS API error codes such as Win32 `CommDlgExtendedError()` `FNERR_BUFFERTOOSMALL = 0x3003`).
+- Because `FormaError` is intentionally exhaustive (not `#[non_exhaustive]`), adding a variant is a breaking change for downstream exhaustive `match` arms and requires a SemVer-major (`2.0.0`) release bump alongside a superseding freeze revision when cut.
+- `tests/parity/tests/v1_contract_freeze.rs` (`v1_contract_freeze_forma_kernel_forma_error_variants`) was updated from 17 to 18 variants to lock the extended contract.

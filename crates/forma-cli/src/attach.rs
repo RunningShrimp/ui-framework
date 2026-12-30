@@ -1525,7 +1525,7 @@ done
         let bad_tok = validate_bearer_token("secret\r\nX-Injected: 1").unwrap_err();
         assert_eq!(bad_tok.code, EXIT_AUTH);
 
-        let http_reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 45\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"n\":\"Save\"}}";
+        let http_reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 46\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"n\":\"Save\"}}";
         let mut duplex = DuplexBuf {
             read: std::io::Cursor::new(http_reply.to_vec()),
             written: Vec::new(),
@@ -1534,7 +1534,9 @@ done
         let (status, body) =
             write_and_read_http_mcp(&mut duplex, None, Some("secret"), req_body, "pipe").unwrap();
         assert_eq!(status, 200);
-        assert!(body.contains("Save"), "{body}");
+        assert_eq!(body.len(), 46, "{body}");
+        let decoded = decode_jsonrpc_response(&body, 1).unwrap();
+        assert_eq!(decoded["n"], "Save", "{decoded}");
         let req_text = String::from_utf8(duplex.written).unwrap();
         assert!(
             req_text.contains("Authorization: Bearer secret\r\n"),
