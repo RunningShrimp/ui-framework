@@ -84,8 +84,8 @@ bash scripts/check-android-run.sh
 # HarmonyOS NEXT zero-libc++ host build & emulator verification
 bash scripts/build-ohos-host.sh --sign-and-test
 
-# iOS Simulator host & platform check (added in Wave 31)
-# bash scripts/check-ios-sim.sh [--run-sim]
+# iOS Simulator host & platform check
+bash scripts/check-ios-sim.sh [--run-sim]
 ```
 
 ## License

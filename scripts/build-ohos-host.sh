@@ -454,6 +454,11 @@ function runE2eProbe(attempt) {
     e2eProbeTimer = setTimeout(() => runE2eProbe(attempt + 1), 250);
     return;
   }
+  if (preFrames < 1) {
+    e2eProbeDone = true;
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_E2E_PROBE timed out waiting for initial frame');
+    return;
+  }
 
   e2eProbeDone = true;
   try {

@@ -3,7 +3,7 @@
 > **基线**: `24e6fec`（自 `feat/wave29-ohos-under-3mb-wayland-clipboard-flagship-gui-and-nits` 切出分支 `feat/wave30-ohos-under-3mib-hap-inspect-gui-and-wayland-offers`）
 > **状态**: Wave 30A–30C 实施与顺序 Live 验证完成（收口于 `71a8e56`；独立复审 **`APPROVE`**，`0 Critical / 0 Important`；Final Dual Gate 随 `71a8e56` 记录为 pending，待后续独立复核）。
 > **前置波次**: [Wave 29 计划](2026-12-30-wave-29-ohos-under-3mb-wayland-clipboard-flagship-gui-and-nits.md)
-> **关联规范**: [SPEC-V3-03](../../sdd/v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) · [SPEC-V3-05](../../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1.md) · [ADR-008](../../adr/ADR-008-native-window-backend-and-unsafe-boundary.md) · [ADR-011](../../adr/ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](../../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](../../adr/ADR-025-V1-API-STABILITY-CONTRACT.md)
+> **关联规范**: [SPEC-V3-03](../../sdd/v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) · [SPEC-V3-05](../../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md) · [ADR-008](../../adr/ADR-008-native-window-backend-and-unsafe-boundary.md) · [ADR-011](../../adr/ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](../../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](../../adr/ADR-025-V1-API-STABILITY-CONTRACT.md)
 
 ---
 

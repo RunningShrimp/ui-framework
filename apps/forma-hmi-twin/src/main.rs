@@ -231,12 +231,12 @@ mod console_gui {
         }
 
         impl ConsoleGuiSession {
-            pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
+            pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<bool, FormaError> {
                 let Some((width, height)) = clamp_resize_dims(width, height) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if width == self.width && height == self.height {
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.width = width;
                 self.height = height;
@@ -245,7 +245,8 @@ mod console_gui {
                 self.engine.set_viewport(Size {
                     width: width as f32,
                     height: height as f32,
-                })
+                })?;
+                Ok(true)
             }
 
             fn dispatch_inputs(&mut self, inputs: &[EngineInput]) -> Result<(), FormaError> {
@@ -306,8 +307,9 @@ mod console_gui {
                     match ev {
                         ShellEvent::CloseRequested { .. } => should_close = true,
                         ShellEvent::Resized { width, height, .. } => {
-                            session.resize(width, height)?;
-                            self.dirty = true;
+                            if session.resize(width, height)? {
+                                self.dirty = true;
+                            }
                         }
                         ShellEvent::RedrawRequested { .. } => self.dirty = true,
                         _ => {}
@@ -775,13 +777,14 @@ mod tests {
         let mut session =
             console_gui::ConsoleGuiSession::mount(&twin, &coordinator, &state, 160, 120).unwrap();
 
-        session.resize(0, 0).unwrap();
-        session.resize(0, 800).unwrap();
-        session.resize(1280, 0).unwrap();
+        assert!(!session.resize(0, 0).unwrap());
+        assert!(!session.resize(0, 800).unwrap());
+        assert!(!session.resize(1280, 0).unwrap());
+        assert!(!session.resize(160, 120).unwrap());
         let frame = session.render_frame().unwrap();
         assert_eq!((frame.width, frame.height), (160, 120));
 
-        session.resize(200, 100).unwrap();
+        assert!(session.resize(200, 100).unwrap());
         let resized = session.render_frame().unwrap();
         assert_eq!((resized.width, resized.height), (200, 100));
     }

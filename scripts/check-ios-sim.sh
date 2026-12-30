@@ -77,6 +77,9 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 || -z "$2" ]]; then
         die "--device requires a non-empty simulator name or UDID"
       fi
+      if [[ "$2" == -* ]]; then
+        die "--device value must not start with '-': $2"
+      fi
       DEVICE_SELECTOR="$2"
       shift 2
       ;;
@@ -168,6 +171,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
             msg.get("reason") == "compiler-artifact"
             and msg.get("profile", {}).get("test") is True
             and msg.get("target", {}).get("name") == "forma_platform"
+            and "lib" in msg.get("target", {}).get("kind", [])
             and msg.get("executable") is not None
         ):
             found.append(msg["executable"])
@@ -185,6 +189,7 @@ PY
 step "6/${TOTAL_STEPS} resolve simulator and run forma-platform --lib tests"
 SIM_INFO=$(python3 - "$DEVICE_SELECTOR" "$DEFAULT_DEVICE_NAME" <<'PY'
 import json
+import re
 import subprocess
 import sys
 
@@ -195,8 +200,19 @@ raw = subprocess.check_output(
 )
 data = json.loads(raw)
 
+def runtime_sort_key(runtime):
+    m = re.search(r"iOS[- ](\d+(?:[-.]\d+)*)", runtime)
+    if m:
+        nums = tuple(int(p) for p in re.split(r"[-.]", m.group(1)))
+        return (1, nums, runtime)
+    return (0, (), runtime)
+
 devices = []
-for runtime, entries in sorted(data.get("devices", {}).items()):
+for runtime, entries in sorted(
+    data.get("devices", {}).items(),
+    key=lambda item: runtime_sort_key(item[0]),
+    reverse=True,
+):
     if "iOS" not in runtime:
         continue
     for dev in entries:
@@ -240,9 +256,9 @@ if [[ "$SIM_STATE" == "Booted" ]]; then
 else
   SIM_SHUTDOWN_POLICY="trap"
   step "booting simulator: $SIM_NAME ($SIM_UDID)"
-  xcrun simctl boot "$SIM_UDID"
   BOOTED_UDID="$SIM_UDID"
   BOOTED_BY_SCRIPT=1
+  xcrun simctl boot "$SIM_UDID"
   xcrun simctl bootstatus "$SIM_UDID" -b
 fi
 
