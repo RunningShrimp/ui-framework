@@ -1,6 +1,6 @@
 //! 纯安全 `wayland-client` + `xdg_shell` 协议客户端与双缓冲 `wl_shm` 池实现。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
@@ -392,13 +392,49 @@ impl WireWindow {
     }
 }
 
+fn push_bounded_offer<T>(
+    queue: &mut VecDeque<(T, Vec<String>)>,
+    cap: usize,
+    offer: T,
+    mut on_evict: impl FnMut(T),
+) {
+    if cap == 0 {
+        on_evict(offer);
+        return;
+    }
+    while queue.len() >= cap {
+        if let Some((evicted, _)) = queue.pop_front() {
+            on_evict(evicted);
+        }
+    }
+    queue.push_back((offer, Vec::new()));
+}
+
+fn take_and_evict_others<T>(
+    queue: &mut VecDeque<(T, Vec<String>)>,
+    mut matches: impl FnMut(&T) -> bool,
+    mut on_evict: impl FnMut(T),
+) -> Vec<String> {
+    let mut selected_mimes = Vec::new();
+    let mut found = false;
+    for (offer, mimes) in queue.drain(..) {
+        if !found && matches(&offer) {
+            selected_mimes = mimes;
+            found = true;
+        } else {
+            on_evict(offer);
+        }
+    }
+    selected_mimes
+}
+
 /// Internal `wayland-client` event dispatch state.
 pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
     pub(super) output_tracker: WaylandOutputTracker,
     pub(super) text_input_state: WaylandTextInputState,
     pub(super) clipboard_state: WaylandClipboardState,
-    offer_mimes: HashMap<ObjectId, Vec<String>>,
+    pending_offers: VecDeque<(wl_data_offer::WlDataOffer, Vec<String>)>,
     current_selection_offer: Option<(wl_data_offer::WlDataOffer, &'static str)>,
     active_data_source: Option<wl_data_source::WlDataSource>,
     inflight_clip_reads: Arc<AtomicUsize>,
@@ -424,7 +460,7 @@ impl DispatchState {
             output_tracker: WaylandOutputTracker::new(),
             text_input_state: WaylandTextInputState::new(),
             clipboard_state: WaylandClipboardState::new(),
-            offer_mimes: HashMap::new(),
+            pending_offers: VecDeque::new(),
             current_selection_offer: None,
             active_data_source: None,
             inflight_clip_reads: Arc::new(AtomicUsize::new(0)),
@@ -859,7 +895,10 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for DispatchState {
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_data_offer::Event::Offer { mime_type } = event
-            && let Some(mimes) = state.offer_mimes.get_mut(&proxy.id())
+            && let Some((_, mimes)) = state
+                .pending_offers
+                .iter_mut()
+                .find(|(offer, _)| offer.id() == proxy.id())
             && mimes.len() < MAX_CLIPBOARD_MIMES
             && !mimes.contains(&mime_type)
         {
@@ -879,27 +918,35 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for DispatchState {
     ) {
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                // Keep offer_mimes bounded if a peer introduces offers without Selection.
-                if state.offer_mimes.len() >= MAX_CLIPBOARD_MIMES {
-                    state.offer_mimes.clear();
-                }
-                state.offer_mimes.insert(id.id(), Vec::new());
+                // Keep pending_offers bounded and destroy evicted proxies if no Selection arrives.
+                push_bounded_offer(
+                    &mut state.pending_offers,
+                    MAX_CLIPBOARD_MIMES,
+                    id,
+                    |evicted| evicted.destroy(),
+                );
             }
             wl_data_device::Event::Selection { id } => {
                 if let Some((prev, _)) = state.current_selection_offer.take() {
                     prev.destroy();
                 }
                 let _ = state.clipboard_state.set_cached_selection(None);
-                if let Some(offer) = id {
-                    let mimes = state.offer_mimes.remove(&offer.id()).unwrap_or_default();
-                    state.offer_mimes.clear();
+                if let Some(selected_offer) = id {
+                    let sel_id = selected_offer.id();
+                    let mimes = take_and_evict_others(
+                        &mut state.pending_offers,
+                        |o| o.id() == sel_id,
+                        |evicted| evicted.destroy(),
+                    );
                     if let Some(mime) = select_preferred_text_mime(&mimes) {
-                        state.current_selection_offer = Some((offer, mime));
+                        state.current_selection_offer = Some((selected_offer, mime));
                     } else {
-                        offer.destroy();
+                        selected_offer.destroy();
                     }
                 } else {
-                    state.offer_mimes.clear();
+                    for (evicted, _) in state.pending_offers.drain(..) {
+                        evicted.destroy();
+                    }
                 }
             }
             _ => {}
@@ -1677,6 +1724,9 @@ impl Drop for WaylandClient {
             }
         }
         // Destroy clipboard and text-input proxies before seat input objects, outputs, and globals.
+        for (offer, _) in self.state.pending_offers.drain(..) {
+            offer.destroy();
+        }
         if let Some((offer, _)) = self.state.current_selection_offer.take() {
             offer.destroy();
         }
@@ -1757,5 +1807,91 @@ mod tests {
         assert!(second.is_some());
         drop(second);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn push_bounded_offer_evicts_oldest_fifo_without_dropping_newer_offers() {
+        let mut queue = VecDeque::new();
+        let mut evicted = Vec::new();
+
+        push_bounded_offer(&mut queue, 2, 1u32, |id| evicted.push(id));
+        queue.back_mut().unwrap().1.push("text/plain".to_owned());
+        push_bounded_offer(&mut queue, 2, 2u32, |id| evicted.push(id));
+        queue
+            .back_mut()
+            .unwrap()
+            .1
+            .push("text/plain;charset=utf-8".to_owned());
+        assert!(evicted.is_empty());
+
+        push_bounded_offer(&mut queue, 2, 3u32, |id| evicted.push(id));
+        assert_eq!(evicted, vec![1]);
+        assert_eq!(
+            queue,
+            VecDeque::from([
+                (2u32, vec!["text/plain;charset=utf-8".to_owned()]),
+                (3u32, Vec::new()),
+            ])
+        );
+
+        push_bounded_offer(&mut queue, 2, 4u32, |id| evicted.push(id));
+        assert_eq!(evicted, vec![1, 2]);
+        assert_eq!(
+            queue,
+            VecDeque::from([(3u32, Vec::new()), (4u32, Vec::new())])
+        );
+
+        let mut zero_queue = VecDeque::new();
+        let mut zero_evicted = Vec::new();
+        push_bounded_offer(&mut zero_queue, 0, 99u32, |id| zero_evicted.push(id));
+        assert!(zero_queue.is_empty());
+        assert_eq!(zero_evicted, vec![99]);
+    }
+
+    #[test]
+    fn take_and_evict_others_preserves_matched_mimes_and_evicts_rest() {
+        let mut queue = VecDeque::from([
+            (1u32, vec!["text/html".to_owned()]),
+            (
+                2u32,
+                vec![
+                    "text/plain;charset=utf-8".to_owned(),
+                    "text/plain".to_owned(),
+                ],
+            ),
+            (3u32, vec!["image/png".to_owned()]),
+        ]);
+        let mut evicted = Vec::new();
+
+        let selected = take_and_evict_others(&mut queue, |&id| id == 2, |id| evicted.push(id));
+        assert_eq!(
+            selected,
+            vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/plain".to_owned()
+            ]
+        );
+        assert_eq!(evicted, vec![1, 3]);
+        assert!(queue.is_empty());
+
+        let mut dup_queue = VecDeque::from([
+            (4u32, vec!["first".to_owned()]),
+            (4u32, vec!["second".to_owned()]),
+            (5u32, vec!["other".to_owned()]),
+        ]);
+        let mut dup_evicted = Vec::new();
+        let dup_selected =
+            take_and_evict_others(&mut dup_queue, |&id| id == 4, |id| dup_evicted.push(id));
+        assert_eq!(dup_selected, vec!["first".to_owned()]);
+        assert_eq!(dup_evicted, vec![4, 5]);
+        assert!(dup_queue.is_empty());
+
+        let mut miss_queue = VecDeque::from([(6u32, vec!["text/plain".to_owned()])]);
+        let mut miss_evicted = Vec::new();
+        let miss_selected =
+            take_and_evict_others(&mut miss_queue, |&id| id == 99, |id| miss_evicted.push(id));
+        assert!(miss_selected.is_empty());
+        assert_eq!(miss_evicted, vec![6]);
+        assert!(miss_queue.is_empty());
     }
 }

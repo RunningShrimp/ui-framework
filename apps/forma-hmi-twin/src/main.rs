@@ -214,7 +214,13 @@ mod console_gui {
 
         const DEFAULT_SMOKE_SECS: u64 = 30;
         const MIN_WINDOW_DIM: u32 = 320;
+        const MAX_WINDOW_DIM: u32 = 16_384;
         const WINDOW_TITLE: &str = "Forma-HMI-Twin Console";
+
+        // Clamp env-supplied window dimensions so extreme values cannot OOM the CPU buffer.
+        pub(crate) fn clamp_window_dim(raw: u32) -> u32 {
+            raw.clamp(MIN_WINDOW_DIM, MAX_WINDOW_DIM)
+        }
 
         impl ConsoleGuiSession {
             fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
@@ -246,12 +252,12 @@ mod console_gui {
             let w = std::env::var("FORMA_WIDTH")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .map(|v| v.max(MIN_WINDOW_DIM))
+                .map(clamp_window_dim)
                 .unwrap_or(CONSOLE_WIDTH_DP as u32);
             let h = std::env::var("FORMA_HEIGHT")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .map(|v| v.max(MIN_WINDOW_DIM))
+                .map(clamp_window_dim)
                 .unwrap_or(CONSOLE_HEIGHT_DP as u32);
             (w, h)
         }
@@ -388,6 +394,9 @@ mod console_gui {
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty {
+                    if !surface.is_open(win) {
+                        break;
+                    }
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
@@ -426,6 +435,9 @@ mod console_gui {
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty {
+                    if !surface.is_open(win) {
+                        break;
+                    }
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
@@ -472,6 +484,9 @@ mod console_gui {
                 }
                 loop_state.process_native_inputs(&mut session, &native)?;
                 if loop_state.dirty && surface.is_frame_pacing_ready() {
+                    if !surface.is_open(win) {
+                        break;
+                    }
                     if let Err(err) = loop_state.render_and_present(&mut surface, win, &mut session)
                     {
                         if !surface.is_compositor_connected() {
@@ -500,6 +515,20 @@ mod console_gui {
         )
     ))]
     pub(super) use native::run_native;
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-wayland"
+            )
+        )
+    ))]
+    pub(super) use native::clamp_window_dim;
 }
 
 #[cfg(all(
@@ -657,5 +686,28 @@ mod tests {
             png.starts_with(b"\x89PNG\r\n\x1a\n"),
             "encoded PNG must start with PNG magic header"
         );
+    }
+
+    #[cfg(all(
+        feature = "console",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-wayland"
+            )
+        )
+    ))]
+    #[test]
+    fn clamp_window_dim_enforces_lower_and_upper_bounds() {
+        assert_eq!(console_gui::clamp_window_dim(0), 320);
+        assert_eq!(console_gui::clamp_window_dim(100), 320);
+        assert_eq!(console_gui::clamp_window_dim(320), 320);
+        assert_eq!(console_gui::clamp_window_dim(1280), 1280);
+        assert_eq!(console_gui::clamp_window_dim(16_384), 16_384);
+        assert_eq!(console_gui::clamp_window_dim(100_000), 16_384);
+        assert_eq!(console_gui::clamp_window_dim(u32::MAX), 16_384);
     }
 }

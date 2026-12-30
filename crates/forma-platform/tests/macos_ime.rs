@@ -207,10 +207,63 @@ mod imp {
         assert!((closed_h - 0.0).abs() < 0.5);
     }
 
+    fn pre_open_fallback_caret_rect_survives_first_window_close() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+
+        let fallback = ImeCursorRect {
+            x: 16.0,
+            y: 28.0,
+            width: 4.0,
+            height: 18.0,
+        };
+        // Set before opening any window so `surface.active` is `None` and MAC_IME_DEFAULT_RECT is used.
+        surface.update_ime_caret_rect(fallback);
+
+        let id_a = open_window(&mut surface, "mac-ime-fallback-a");
+        let id_b = open_window(&mut surface, "mac-ime-fallback-b");
+        let (container_a, window_a) = {
+            let w = surface.window_state(id_a).expect("window a state");
+            (w.container.clone(), w.window.clone())
+        };
+        let (container_b, window_b) = {
+            let w = surface.window_state(id_b).expect("window b state");
+            (w.container.clone(), w.window.clone())
+        };
+
+        let assert_rect =
+            |container: &NSView, window: &objc2_app_kit::NSWindow, expected: ImeCursorRect| {
+                let screen = window.convertRectToScreen(container.bounds());
+                let ([cx, cy, cw, ch], _) = ime_probe_first_rect(container, 0, 0);
+                let expected_x = screen.origin.x + f64::from(expected.x);
+                let expected_y = screen.origin.y
+                    + (screen.size.height - f64::from(expected.y) - f64::from(expected.height));
+                assert!((cx - expected_x).abs() < 0.5);
+                assert!((cy - expected_y).abs() < 0.5);
+                assert!((cw - f64::from(expected.width)).abs() < 0.5);
+                assert!((ch - f64::from(expected.height)).abs() < 0.5);
+            };
+
+        // Both windows inherit the pre-open fallback rect without any per-window IME state.
+        assert_rect(&container_a, &window_a, fallback);
+        assert_rect(&container_b, &window_b, fallback);
+
+        // Closing Window A while Window B stays open must preserve the fallback rect.
+        surface.close(id_a).expect("close window a");
+        assert_rect(&container_b, &window_b, fallback);
+
+        // Closing Window B (the last open window) clears the fallback rect.
+        surface.close(id_b).expect("close window b");
+        let ([_, _, closed_w, closed_h], _) = ime_probe_first_rect(&container_b, 0, 0);
+        assert!((closed_w - 0.0).abs() < 0.5);
+        assert!((closed_h - 0.0).abs() < 0.5);
+    }
+
     pub fn run() {
         ime_nstextinputclient_roundtrip();
         multi_window_ids_and_caret_rect_are_isolated();
-        println!("macos_ime tests: 2/2 passed");
+        pre_open_fallback_caret_rect_survives_first_window_close();
+        println!("macos_ime tests: 3/3 passed");
     }
 }
 

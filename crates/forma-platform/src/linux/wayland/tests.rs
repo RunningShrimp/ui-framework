@@ -644,7 +644,7 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     assert!(surface.protocol_state().is_ready());
     let mut expected_caps =
         PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
-    if surface.protocol_state().text_input_v3 {
+    if surface.protocol_state().text_input_v3 && surface.protocol_state().seat {
         expected_caps |= PlatformCapabilities::IME;
     }
     if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
@@ -723,10 +723,7 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
         surface.set_clipboard_authorized(true);
         surface.write_clipboard("forma-wl-clip").unwrap();
-        let synced = surface.sync_clipboard();
-        if let Some(text) = synced {
-            assert_eq!(text, "forma-wl-clip");
-        }
+        assert_eq!(surface.sync_clipboard().as_deref(), Some("forma-wl-clip"));
     }
     let _ = surface.poll();
     let _ = surface.take_native_events();

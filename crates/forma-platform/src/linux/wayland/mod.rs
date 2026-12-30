@@ -787,7 +787,7 @@ impl Surface for WaylandWindowSurface {
         if self.is_compositor_connected() {
             let mut caps =
                 PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
-            if self.protocol.text_input_v3 {
+            if self.protocol.text_input_v3 && self.protocol.seat {
                 caps |= PlatformCapabilities::IME;
             }
             if self.protocol.data_device_manager && self.protocol.seat {

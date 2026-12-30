@@ -9,6 +9,11 @@ add_library(forma_ohos_host SHARED
 )
 
 target_compile_options(forma_ohos_host PRIVATE
+    -Os
+    -fno-exceptions
+    -fno-rtti
+    -ffunction-sections
+    -fdata-sections
     -Wall
     -Wextra
     -Werror
@@ -16,7 +21,8 @@ target_compile_options(forma_ohos_host PRIVATE
 )
 
 target_link_options(forma_ohos_host PRIVATE
-    -static-libstdc++
+    -nostdlib++
+    -Wl,--gc-sections
 )
 
 target_link_libraries(forma_ohos_host PUBLIC

@@ -232,8 +232,8 @@ cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/releas
 
 echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue) ==="
 "$CLANGXX" --target=aarch64-linux-ohos --sysroot="$SYSROOT" \
-  -std=c++17 -shared -fPIC -Os -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
-  -static-libstdc++ \
+  -std=c++17 -shared -fPIC -Os -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
+  -nostdlib++ \
   -o "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so" \
   "$HOST_DIR/entry/src/main/cpp/forma_xcomponent_napi.cpp" \
   -lace_ndk.z -lace_napi.z -lnative_window -lhilog_ndk.z -ldl
@@ -562,7 +562,8 @@ echo "Built unsigned HAP: $UNSIGNED_HAP"
 SO_BYTES="$(wc -c < "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so" | tr -d '[:space:]')"
 HOST_SO_BYTES="$(wc -c < "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so" | tr -d '[:space:]')"
 HAP_BYTES="$(wc -c < "$UNSIGNED_HAP" | tr -d '[:space:]')"
-echo "OHOS_SLIM_SIZE so_bytes=${SO_BYTES} host_so_bytes=${HOST_SO_BYTES} hap_bytes=${HAP_BYTES}"
+HAP_HEADROOM_3MIB=$((3145728 - HAP_BYTES))
+echo "OHOS_SLIM_SIZE so_bytes=${SO_BYTES} host_so_bytes=${HOST_SO_BYTES} hap_bytes=${HAP_BYTES} hap_headroom_3mib=${HAP_HEADROOM_3MIB}"
 if [[ "$SIGN_AND_TEST" -eq 0 ]]; then
   exit 0
 fi

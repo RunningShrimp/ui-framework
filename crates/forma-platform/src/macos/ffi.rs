@@ -527,9 +527,9 @@ pub(crate) fn set_ime_cursor_rect_for_window(window_id: u64, rect: ImeCursorRect
 }
 
 /// 清理已关闭窗口在 `MAC_IME_STATES` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
-/// 当所有窗口状态均已清空时，同时清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
-pub(crate) fn clear_ime_state_for_window(window_id: u64) {
-    let became_empty = MAC_IME_STATES.with(|states| {
+/// 仅当 `clear_default_rect` 为 `true` 且所有窗口状态均已清空时，才清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
+pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: bool) {
+    let is_empty = MAC_IME_STATES.with(|states| {
         let Ok(mut map) = states.try_borrow_mut() else {
             return false;
         };
@@ -541,7 +541,7 @@ pub(crate) fn clear_ime_state_for_window(window_id: u64) {
             v.retain(|(wid, _)| *wid != window_id);
         }
     });
-    if became_empty {
+    if clear_default_rect && is_empty {
         MAC_IME_DEFAULT_RECT.with(|slot| slot.set(None));
     }
 }
@@ -1815,8 +1815,8 @@ mod tests {
         let _ = take_ime_events();
         let win_a = 9_001;
         let win_b = 9_002;
-        clear_ime_state_for_window(win_a);
-        clear_ime_state_for_window(win_b);
+        clear_ime_state_for_window(win_a, false);
+        clear_ime_state_for_window(win_b, true);
 
         handle_set_marked_text(win_a, "你好", 1);
         assert!(ime_has_marked_text(win_a));
@@ -1886,8 +1886,8 @@ mod tests {
             ]
         );
 
-        clear_ime_state_for_window(win_a);
-        clear_ime_state_for_window(win_b);
+        clear_ime_state_for_window(win_a, false);
+        clear_ime_state_for_window(win_b, true);
     }
 
     #[test]
@@ -1920,7 +1920,7 @@ mod tests {
         set_ime_cursor_rect_for_window(id_b, rect_b);
 
         // Closing window A purges only window A's dispatches while window B keeps its rect and dispatches.
-        clear_ime_state_for_window(id_a);
+        clear_ime_state_for_window(id_a, true);
         assert!(!ime_has_marked_text(id_a));
         assert!(ime_has_marked_text(id_b));
         assert_eq!(ime_cursor_rect_for_window(id_b), rect_b);
@@ -1929,8 +1929,13 @@ mod tests {
         assert!(!remaining.is_empty());
         assert!(remaining.iter().all(|(wid, _)| *wid == id_b));
 
-        // Closing the last remaining window clears MAC_IME_DEFAULT_RECT.
-        clear_ime_state_for_window(id_b);
+        // Clearing with clear_default_rect = false preserves MAC_IME_DEFAULT_RECT even when MAC_IME_STATES is empty.
+        clear_ime_state_for_window(id_b, false);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), Some(fallback));
+        assert_eq!(ime_cursor_rect_for_window(id_b), fallback);
+
+        // Clearing with clear_default_rect = true once MAC_IME_STATES is empty clears MAC_IME_DEFAULT_RECT.
+        clear_ime_state_for_window(id_b, true);
         assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), None);
         assert_eq!(
             ime_cursor_rect_for_window(id_b),

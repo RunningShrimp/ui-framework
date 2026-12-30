@@ -630,6 +630,7 @@ impl MacSurface {
     /// 检测窗口可见性、焦点(`isKeyWindow`)与尺寸变化,同步 `self.active`。
     fn detect_window_changes(&mut self) {
         let mut new_key_window = None;
+        let mut closed_ids = Vec::new();
         for (raw, window) in &mut self.windows {
             if !window.open {
                 continue;
@@ -649,9 +650,9 @@ impl MacSurface {
                 }
                 ffi::set_accessibility_children(&window.container, &[]);
                 ffi::clear_menu_for_window(*raw);
-                ffi::clear_ime_state_for_window(*raw);
                 window.open = false;
                 window.focused = false;
+                closed_ids.push(*raw);
                 if self.active == Some(id) {
                     self.active = None;
                 }
@@ -711,6 +712,12 @@ impl MacSurface {
                         scale_factor: window.scale,
                     });
                 }
+            }
+        }
+        if !closed_ids.is_empty() {
+            let any_open = self.windows.values().any(|w| w.open);
+            for raw in closed_ids {
+                ffi::clear_ime_state_for_window(raw, !any_open);
             }
         }
         if let Some(key_id) = new_key_window {
@@ -801,12 +808,13 @@ impl Drop for MacSurface {
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
         let on_main = MainThreadMarker::new().is_some();
-        for (&window_id, window) in &self.windows {
+        let total = self.windows.len();
+        for (idx, (&window_id, window)) in self.windows.iter().enumerate() {
             if on_main {
                 ffi::set_accessibility_children(&window.container, &[]);
             }
             ffi::clear_menu_for_window(window_id);
-            ffi::clear_ime_state_for_window(window_id);
+            ffi::clear_ime_state_for_window(window_id, idx + 1 == total);
         }
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
@@ -877,6 +885,7 @@ impl Surface for MacSurface {
                 reason: "窗口未打开".to_owned(),
             });
         };
+        let mut closed = false;
         if window.open {
             // 先释放 GPU surface 与效果视图,再关闭持有 CAMetalLayer 的原生窗口。
             #[cfg(feature = "gpu")]
@@ -889,9 +898,13 @@ impl Surface for MacSurface {
             ffi::set_accessibility_children(&window.container, &[]);
             ffi::window_close(&window.window);
             ffi::clear_menu_for_window(id.0);
-            ffi::clear_ime_state_for_window(id.0);
             window.open = false;
             window.focused = false;
+            closed = true;
+        }
+        if closed {
+            let any_open = self.windows.values().any(|w| w.open);
+            ffi::clear_ime_state_for_window(id.0, !any_open);
         }
         if self.active == Some(id) {
             self.active = self
