@@ -1,7 +1,7 @@
 # Wave 31 实施计划：CI 覆盖补齐、iOS 模拟器脚本、HarmonyOS E2E 探针、`forma-hmi-twin` 缩放封顶与 README/CHANGELOG 对账
 
 > **基线**: `71a8e56`（自 `feat/wave30-ohos-under-3mib-hap-inspect-gui-and-wayland-offers` 切出分支 `feat/wave31-ci-ios-sim-ohos-e2e-and-readme-truth`）
-> **状态**: Wave 31A 进行中（计划编写与 Wave 30 计划头部 Nit 收口）。
+> **状态**: Wave 31A–31C 实现、独立复审（**`APPROVE`**）、4 个顺序 Live 验证站（`06c7da0`）与文档对账已完成（`d3fb59e` / `d4225cd` / `92a70fd` / `06c7da0` + 本 docs 提交）；**Final Dual Gate 待本 docs 提交后执行（pending）**，维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**。
 > **前置波次**: [Wave 30 计划](2026-12-30-wave-30-ohos-under-3mib-hap-inspect-gui-and-wayland-offers.md) · [Wave 29 计划](2026-12-30-wave-29-ohos-under-3mb-wayland-clipboard-flagship-gui-and-nits.md)
 > **关联规范**: [SPEC-V3-03](../../sdd/v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) · [SPEC-V3-05](../../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md) · [ADR-008](../../adr/ADR-008-native-window-backend-and-unsafe-boundary.md) · [ADR-011](../../adr/ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](../../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](../../adr/ADR-025-V1-API-STABILITY-CONTRACT.md)
 
@@ -76,3 +76,19 @@ flowchart LR
    - macOS：`scripts/gate.sh` + 额外检查项 + 6 个独立子工作区验证（确认无残留临时 `Cargo.lock`）。
    - Podman Linux：6 项交叉/核心门禁。
    - 全仓卫生审计：`AGENTS.md <= 3000` 字符、零个人绝对路径、`git diff 71a8e56 -- Cargo.lock` 为空、`v1_contract_freeze` `8/8`、清洁 `git status -sb`。
+
+---
+
+## 执行收口记录（`71a8e56..06c7da0` + 文档对账提交）
+
+- **提交链**：
+  - `d3fb59e` — `docs(wave31a): plan wave 31 and close wave 30 plan header nits`（`2 files, +80/-2`）
+  - `d4225cd` — `feat(wave31b): add ios-sim script, ohos interactive e2e, ci parity, resize cap, and docs truth`（`7 files, +558/-19`；集成检查：`fmt` OK、`clippy -D warnings` `0` warnings、`cargo test --workspace` **`1,464/0`**、`arch-lint` `11 crates / 0 violations`、`forma-design --no-default-features --lib` **`107/0`**、`forma-text --no-default-features --lib` **`33/0`**、`forma-workbench --features linux-wayland` OK、`forma-hmi-twin` `console` **`17/0`** / `device` **`15/0`**、`forma-inspect` **`44/0`**、`forma-ohos-napi` **`7/0`**、`forma-ts` **`6/0`**、`swift test` **`8/8`**）
+  - `92a70fd` — `fix(wave31b): guard ios boot trap, ohos probe timeout, resize dirty flag, and doc nits`（`6 files, +41/-17`；关闭复审 `d2498b71` 的 `2 Important + 4 Minor`，复审结论 **`APPROVE`**，`0 Critical / 0 Important / 0` 新缺陷）
+  - `06c7da0` — `fix(wave31c): accept rlib target kind in check-ios-sim.sh`（`1 file, +1/-1`；Live Station 1 捕获 `forma-platform` `[lib] crate-type = ["rlib"]` 输出 `"kind": ["rlib"]`）
+- **4 个顺序 Live 验证站（`06c7da0`）**：
+  1. **iOS Simulator（`iPhone 18 Pro`，`2E61F00D-DDCA-47EF-8D9E-764046021530`）**：`bash scripts/check-ios-sim.sh --run-sim` exit `0`（`14s`，`sim_shutdown=trap`）：`swift test` **`8/8`**、Swift 6 `-typecheck` `0` diagnostics、`aarch64-apple-ios-sim --features gpu`（`-D warnings`）`0` warnings、`check-ios-rquickjs.sh` OK（`iPhoneSimulator27.3.sdk`）、simulator `forma-platform --lib` **`145/145`**（`ios::*` **`22/22`**）。
+  2. **Android 15 AVD（`pixel7_api35`）**：`bash scripts/check-android-run.sh` exit `0`（`77s`）：`forma-e2e.apk` **`4,010,512 B`**（`< 7 MiB`）、stripped `.so` `3,985,352 B`、4 `PT_LOAD` `0x4000` 对齐、`zipalign -c -P 16 4` & `apksigner verify` PASS、冷启动 `947 ms`、`stories=31`、`e2e_input=10`、`e2e_ax count=27`、`e2e_back count=1`、干净关机。
+  3. **HarmonyOS 交互式 E2E（`Mate 90 Pro` Mobile & `MateBook Pro` PC `2in1`）**：`scripts/build-ohos-host.sh --sign-and-test` 双端 exit `0`（`49s` / `67s`）；`OHOS_SLIM_SIZE so_bytes=2853248 host_so_bytes=21440 hap_bytes=2889671 hap_headroom_3mib=256057`（unsigned `2,889,671 B` = `2.76 MiB`，低于 `3.00 MB` `110,329 B`；signed `Mate 90 Pro` **`2,959,984 B`** / `MateBook Pro` **`2,959,989 B`**，均 `< 3.00 MB` & `< 3 MiB`；`DT_NEEDED`：`libace_ndk.z.so`、`libace_napi.z.so`、`libnative_window.so`、`libhilog_ndk.z.so`、`libc.so` — 零 `libc++_shared.so`/`libstdc++`）；双端 Hilog（`1280×2598` & `2090×1324`）：`rust_so=1`、`SURFACE_CREATED`、`dark=0 ax=3`、`dark=1 ax=3`、`FHMC_ROUNDTRIP bytes=23 ok=true`、`E2E_STATS darkOk=true frames=2 touches=0 ax=3 rustSo=true`。**诚实跟进项**：双端 attempt #1 在 `isHotBoot=true` `Emulator booted` 之后、签名前静默退出 `rc=1`（probe loop 吞掉 `hdc file send` stdout/stderr），重跑后均干净通过；全部 5 台模拟器已关闭。
+  4. **Web E2E + macOS `forma-hmi-twin --gui`**：`bash scripts/check-web-e2e.sh` exit `0`（`27.68s`，`raw_gz9=1,313,699 B`，`opt_gz9=1,364,810 B`，裸 `/` 0 console/page/HTTP>=400 errors，`E2E PASS`，`formaLoadFont` 加固 OK，`forma-ts` **`6/6`**）；macOS `apps/forma-hmi-twin --gui`（`FORMA_SMOKE_SECS=1`）exit `0`，`1280×800` RGBA PNG `81,851 B`（已删除）。
+- **门禁与口径**：详见审计报告 §12（[`FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md`](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md)）与 [`CHANGELOG.md`](../../../CHANGELOG.md)。**Final Dual Gate（`gate.sh` + Podman）于本 docs 提交时尚待执行（pending）**；模拟器 / 仿真器 / Prism 不等同于物理真机或商业 AGC，维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**。
