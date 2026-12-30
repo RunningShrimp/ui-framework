@@ -564,6 +564,27 @@ impl MacSurface {
         self.detect_window_changes();
     }
 
+    /// Constructs and translates a live AppKit `NSEvent` into `pending_native` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    pub fn translate_mouse_event_for_test(
+        &mut self,
+        is_down: bool,
+        x: f64,
+        y: f64,
+        pressure: f32,
+    ) -> bool {
+        let ev_type = if is_down {
+            NSEventType::LeftMouseDown
+        } else {
+            NSEventType::MouseMoved
+        };
+        let Some(event) = ffi::make_mouse_event_for_test(ev_type, x, y, pressure) else {
+            return false;
+        };
+        self.translate(&event);
+        true
+    }
+
     fn translate(&mut self, event: &objc2_app_kit::NSEvent) {
         let target_id = ffi::event_window(event, self.mtm)
             .and_then(|ev_win| {

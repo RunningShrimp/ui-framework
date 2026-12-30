@@ -6653,3 +6653,326 @@ fn extended_touch_batch_tracks_real_pointer_ids_and_preserves_drag_on_second_lif
     assert!(engine.is_dragging(target));
     assert_eq!(*clicks.borrow(), 0);
 }
+
+#[test]
+fn non_primary_pointer_event_records_button_and_skips_click() {
+    use forma_kernel::{EventPhase, Modifiers, PointerKind, PointerSample};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(btn, Role::Button, "ctx-target").unwrap();
+    for node in [root, btn] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(120.0),
+                        height: Dimension::length(120.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.tick(&graph, root).unwrap();
+
+    let clicks = Rc::new(RefCell::new(0u32));
+    let clicks_cb = Rc::clone(&clicks);
+    engine
+        .add_listener(btn, EventType::Click, EventPhase::Target, move |_| {
+            *clicks_cb.borrow_mut() += 1;
+        })
+        .unwrap();
+
+    let down = PointerSample {
+        pointer_id: 1,
+        kind: PointerKind::Mouse,
+        button: Some(PointerButton::Secondary),
+        buttons_mask: 0x02,
+        x: 20.0,
+        y: 20.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+    let up = PointerSample {
+        buttons_mask: 0,
+        pressure: 0.0,
+        ..down
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: down,
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerUp,
+                    sample: up,
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(
+        *clicks.borrow(),
+        0,
+        "Secondary PointerUp must not synthesize primary Click"
+    );
+    let recorded = engine.drain_pointer_button_events();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, Some(btn));
+    assert_eq!(recorded[0].1, PointerButton::Secondary);
+    assert_eq!(recorded[0].2, EventType::PointerDown);
+    assert_eq!(recorded[1].1, PointerButton::Secondary);
+    assert_eq!(recorded[1].2, EventType::PointerUp);
+}
+
+#[test]
+fn pointer_move_keeps_locked_cursor_and_hides_cursor_behind_scrim() {
+    use forma_kernel::{CursorIcon, Modifiers, PointerKind, PointerSample};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 120.0,
+    });
+    let root = engine.create_node();
+    let grab_box = engine.create_node();
+    let text_box = engine.create_node();
+    let modal = engine.create_node();
+    engine
+        .insert_child(root, grab_box, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(root, text_box, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, modal, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::length(120.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    for node in [grab_box, text_box] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(80.0),
+                        height: Dimension::length(80.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine
+        .set_style(
+            modal,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(60.0),
+                    height: Dimension::length(60.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(grab_box, Role::Button, "grab").unwrap();
+    engine
+        .register_ax(text_box, Role::TextInput, "text")
+        .unwrap();
+    engine.register_ax(modal, Role::Dialog, "modal").unwrap();
+    engine.set_cursor(grab_box, Some(CursorIcon::Grab));
+    engine.set_cursor(text_box, Some(CursorIcon::Text));
+    engine.tick(&graph, root).unwrap();
+
+    let pt = |id: u32, x: f32, y: f32| PointerSample {
+        pointer_id: id,
+        kind: PointerKind::Mouse,
+        button: Some(PointerButton::Primary),
+        buttons_mask: 0x01,
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+
+    // Capture grab_box, drag over text_box: active_cursor must stay Grab.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: pt(1, 20.0, 20.0),
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: pt(1, 100.0, 20.0),
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(engine.active_cursor(), CursorIcon::Grab);
+
+    // Release and open a modal scrim; hovering text_box behind the scrim must show Default cursor.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerUp,
+                sample: pt(1, 100.0, 20.0),
+                modifiers: Modifiers::NONE,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: modal,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: true,
+        })
+        .unwrap();
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerMove,
+                sample: pt(1, 100.0, 20.0),
+                modifiers: Modifiers::NONE,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    assert_eq!(engine.active_cursor(), CursorIcon::Default);
+}
+
+#[test]
+fn touch_batch_dismisses_outside_overlay_and_keeps_active_touches_on_stale_root() {
+    use forma_kernel::TouchPoint;
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 120.0,
+    });
+    let root = engine.create_node();
+    let overlay = engine.create_node();
+    engine
+        .insert_child(root, overlay, InsertPos::Append)
+        .unwrap();
+    for (node, w, h) in [(root, 240.0, 120.0), (overlay, 80.0, 60.0)] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(overlay, Role::Dialog, "menu").unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    // Tapping outside overlay via TouchBatch must dismiss it without capturing pointer 1.
+    let outside = TouchPoint {
+        id: 1,
+        x: 200.0,
+        y: 100.0,
+        pressure: 0.8,
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Touch(TouchBatch::from_slice(&[
+                outside,
+            ]))],
+        )
+        .unwrap();
+    assert!(
+        engine.overlays().is_empty(),
+        "outside touch must dismiss overlay"
+    );
+    assert!(engine.input.captured(1).is_none());
+
+    // Error during hit_test_scrolled for a newly added touch must leave prior active_touches intact.
+    let stale_root = NodeId {
+        index: 9999,
+        generation: 99,
+    };
+    let next = TouchPoint {
+        id: 2,
+        x: 10.0,
+        y: 10.0,
+        pressure: 0.5,
+    };
+    let err = engine.tick_with_extended_inputs(
+        &graph,
+        stale_root,
+        &[],
+        &[ExtendedEngineInput::Touch(TouchBatch::from_slice(&[next]))],
+    );
+    assert!(err.is_err());
+    assert_eq!(
+        engine.active_touches(),
+        TouchBatch::from_slice(&[outside]),
+        "failed TouchBatch must not mutate active_touches"
+    );
+}

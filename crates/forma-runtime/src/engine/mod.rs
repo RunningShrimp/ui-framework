@@ -1063,13 +1063,15 @@ impl FrameEngine {
                 )))
             }
             EventType::PointerMove => {
-                self.last_pointer_hit = hit;
-                self.active_cursor = hit.map_or(CursorIcon::Default, |n| self.effective_cursor(n));
                 if let Some(locked) = self.input.arena.captured_pointer_target(pointer_id) {
                     if self.blocked_by_modal_scrim(Some(locked)) {
                         let _ = self.cancel_pointer(pointer_id);
+                        self.last_pointer_hit = None;
+                        self.active_cursor = CursorIcon::Default;
                         return Ok(None);
                     }
+                    self.last_pointer_hit = Some(locked);
+                    self.active_cursor = self.effective_cursor(locked);
                     self.feed_gesture(
                         pointer_id,
                         EventType::PointerMove,
@@ -1079,8 +1081,13 @@ impl FrameEngine {
                     );
                     Ok(Some((Some(locked), locked, false)))
                 } else if self.blocked_by_modal_scrim(hit) {
+                    self.last_pointer_hit = None;
+                    self.active_cursor = CursorIcon::Default;
                     Ok(None)
                 } else {
+                    self.last_pointer_hit = hit;
+                    self.active_cursor =
+                        hit.map_or(CursorIcon::Default, |n| self.effective_cursor(n));
                     Ok(Some((
                         hit,
                         hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
@@ -1230,6 +1237,19 @@ impl FrameEngine {
         drag_threshold: f32,
     ) -> Result<(), FormaError> {
         let prev = self.active_touches;
+        // Pre-resolve hit tests for all new touches before mutating state so Err leaves active_touches intact.
+        let mut added_hits: Vec<(forma_kernel::TouchPoint, Option<NodeId>)> =
+            Vec::with_capacity(batch.len());
+        for idx in 0..batch.len() {
+            let Some(pt) = batch.get(idx) else {
+                continue;
+            };
+            let existed = (0..prev.len()).any(|j| prev.get(j).is_some_and(|p| p.id == pt.id));
+            if !existed {
+                let hit = self.hit_test_scrolled(root, Point { x: pt.x, y: pt.y })?;
+                added_hits.push((pt, hit));
+            }
+        }
         // 1. Lifted touches (present in prev, absent in batch): lift only that pointer_id.
         for idx in 0..prev.len() {
             let Some(pt) = prev.get(idx) else {
@@ -1248,33 +1268,50 @@ impl FrameEngine {
                 let _ = self.input.take_captured(pt.id);
             }
         }
-        // 2. Added & continuing touches.
+        // 2. Continuing touches reuse captured target without re-hit-testing.
         for idx in 0..batch.len() {
             let Some(pt) = batch.get(idx) else {
                 continue;
             };
-            let at = Point { x: pt.x, y: pt.y };
             let existed = (0..prev.len()).any(|j| prev.get(j).is_some_and(|p| p.id == pt.id));
             if existed {
                 let target = self.input.arena.captured_pointer_target(pt.id);
-                let _ =
-                    self.feed_gesture(pt.id, EventType::PointerMove, target, at, drag_threshold);
-            } else {
-                let hit = self.hit_test_scrolled(root, at)?;
-                if !self.blocked_by_modal_scrim(hit) {
-                    if let Some(h) = hit {
-                        self.input.set_captured(pt.id, h);
-                    }
-                    let gesture_target = self.resolve_gesture_target(hit);
-                    let _ = self.feed_gesture(
-                        pt.id,
-                        EventType::PointerDown,
-                        gesture_target,
-                        at,
-                        drag_threshold,
-                    );
-                }
+                let _ = self.feed_gesture(
+                    pt.id,
+                    EventType::PointerMove,
+                    target,
+                    Point { x: pt.x, y: pt.y },
+                    drag_threshold,
+                );
             }
+        }
+        // 3. Added touches enforce overlay outside-dismiss and modal scrim matching route_p0_pointer.
+        for (pt, hit) in added_hits {
+            if let Some(top) = self.overlay_stack.last().copied()
+                && (top.dismiss_on_outside || top.modal_scrim)
+                && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
+            {
+                if top.dismiss_on_outside {
+                    let _ = self.pop_overlay();
+                }
+                let _ = self.cancel_pointer(pt.id);
+                continue;
+            }
+            if self.blocked_by_modal_scrim(hit) {
+                let _ = self.cancel_pointer(pt.id);
+                continue;
+            }
+            if let Some(h) = hit {
+                self.input.set_captured(pt.id, h);
+            }
+            let gesture_target = self.resolve_gesture_target(hit);
+            let _ = self.feed_gesture(
+                pt.id,
+                EventType::PointerDown,
+                gesture_target,
+                Point { x: pt.x, y: pt.y },
+                drag_threshold,
+            );
         }
         self.active_touches = batch;
         Ok(())
@@ -1380,6 +1417,12 @@ impl FrameEngine {
                     else {
                         continue;
                     };
+                    if let Some(button) = clean.button
+                        && button != PointerButton::Primary
+                    {
+                        self.pending_pointer_buttons
+                            .push((hit_target, button, *event_type, at));
+                    }
                     let ui_event = UiEvent::new(*event_type, *source)
                         .with_pointer_sample(clean)
                         .with_modifiers(*modifiers);
@@ -1387,7 +1430,9 @@ impl FrameEngine {
                         .dispatch_event(&self.scene.tree, ui_event, dispatch_target)?;
                     if *event_type == EventType::PointerUp {
                         let captured = self.input.take_captured(clean.pointer_id);
-                        if let Some(hit) = hit_target
+                        let is_primary = clean.button.is_none_or(|b| b == PointerButton::Primary);
+                        if is_primary
+                            && let Some(hit) = hit_target
                             && captured == Some(hit)
                             && !suppress_click
                         {

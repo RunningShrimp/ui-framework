@@ -1351,28 +1351,122 @@ pub(crate) fn event_scroll_phase(event: &NSEvent) -> ScrollPhase {
     }
 }
 
+fn is_mouse_event_type(ty: NSEventType) -> bool {
+    matches!(
+        ty,
+        NSEventType::LeftMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDown
+            | NSEventType::RightMouseUp
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDown
+            | NSEventType::OtherMouseUp
+            | NSEventType::OtherMouseDragged
+            | NSEventType::MouseMoved
+    )
+}
+
+fn is_tablet_point_event(event: &NSEvent) -> bool {
+    let ty = event.r#type();
+    ty == NSEventType::TabletPoint
+        || (is_mouse_event_type(ty) && event.subtype() == NSEventSubtype::TabletPoint)
+}
+
 pub(crate) fn event_pressure(event: &NSEvent) -> f32 {
-    event.pressure()
+    // AppKit forbids querying `pressure()` on `MouseMoved` and non-button/non-tablet events.
+    if matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDown
+            | NSEventType::RightMouseUp
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDown
+            | NSEventType::OtherMouseUp
+            | NSEventType::OtherMouseDragged
+            | NSEventType::TabletPoint
+            | NSEventType::Pressure
+    ) {
+        event.pressure()
+    } else {
+        0.0
+    }
 }
 
 pub(crate) fn event_tilt(event: &NSEvent) -> (f32, f32) {
-    let t = event.tilt();
-    ((t.x as f32) * 90.0, (t.y as f32) * 90.0)
+    // AppKit raises NSInternalInconsistencyException if `tilt()` is called off a TabletPoint event.
+    if is_tablet_point_event(event) {
+        let t = event.tilt();
+        ((t.x as f32) * 90.0, (t.y as f32) * 90.0)
+    } else {
+        (0.0, 0.0)
+    }
 }
 
 pub(crate) fn event_rotation(event: &NSEvent) -> f32 {
-    event.rotation()
+    // AppKit raises NSInternalInconsistencyException if `rotation()` is called off a TabletPoint event.
+    if is_tablet_point_event(event) {
+        event.rotation()
+    } else {
+        0.0
+    }
 }
 
 pub(crate) fn event_pointer_kind(event: &NSEvent) -> PointerKind {
-    match event.subtype() {
-        NSEventSubtype::TabletPoint | NSEventSubtype::TabletProximity => PointerKind::Pen,
-        _ => PointerKind::Mouse,
+    let ty = event.r#type();
+    if is_tablet_point_event(event)
+        || ty == NSEventType::TabletProximity
+        || (is_mouse_event_type(ty) && event.subtype() == NSEventSubtype::TabletProximity)
+    {
+        PointerKind::Pen
+    } else {
+        PointerKind::Mouse
     }
 }
 
 pub(crate) fn event_buttons_mask() -> u16 {
     NSEvent::pressedMouseButtons() as u16
+}
+
+/// Builds a real AppKit mouse `NSEvent` without pulling in `NSGraphicsContext` feature (test-only).
+pub(crate) fn make_mouse_event_for_test(
+    event_type: NSEventType,
+    x: f64,
+    y: f64,
+    pressure: f32,
+) -> Option<Retained<NSEvent>> {
+    let cls = objc2::class!(NSEvent);
+    let loc = NSPoint::new(x, y);
+    let flags = NSEventModifierFlags::empty();
+    let null_ctx: Option<&AnyObject> = None;
+    let event_num: isize = if event_type == NSEventType::MouseMoved {
+        0
+    } else {
+        1
+    };
+    let click_count: isize = if event_type == NSEventType::MouseMoved {
+        0
+    } else {
+        1
+    };
+    // SAFETY: `+[NSEvent mouseEventWithType:...]` accepts a nil `NSGraphicsContext*` and returns
+    // an autoreleased `NSEvent*` or nil.
+    unsafe {
+        msg_send![
+            cls,
+            mouseEventWithType: event_type,
+            location: loc,
+            modifierFlags: flags,
+            timestamp: 0.0f64,
+            windowNumber: 0isize,
+            context: null_ctx,
+            eventNumber: event_num,
+            clickCount: click_count,
+            pressure: pressure
+        ]
+    }
 }
 
 /// Applies the platform `NSCursor` on the main thread (`SPEC-V4-04-R1`).

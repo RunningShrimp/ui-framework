@@ -385,6 +385,41 @@ mod imp {
         assert_eq!(bridge.read_clipboard().as_deref(), Some(""));
     }
 
+    fn nsevent_mouse_move_and_down_translate_without_tablet_exception(mtm: MainThreadMarker) {
+        use forma_kernel::EventType;
+        use forma_runtime::native::NativeEvent;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("nsevent-test", 200, 120))
+            .expect("open window");
+
+        assert!(surface.translate_mouse_event_for_test(false, 24.0, 30.0, 0.0));
+        assert!(surface.translate_mouse_event_for_test(true, 24.0, 30.0, 0.5));
+
+        let events = surface.take_native();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            NativeEvent::Pointer {
+                id: ev_id,
+                event_type: EventType::PointerMove,
+                sample,
+                ..
+            } if *ev_id == id && sample.pressure == 0.0 && sample.tilt_x == 0.0 && sample.tilt_y == 0.0 && sample.twist == 0.0
+        ));
+        assert!(matches!(
+            &events[1],
+            NativeEvent::Pointer {
+                id: ev_id,
+                event_type: EventType::PointerDown,
+                sample,
+                ..
+            } if *ev_id == id && (sample.pressure - 0.5).abs() < 1e-5 && sample.tilt_x == 0.0 && sample.tilt_y == 0.0 && sample.twist == 0.0
+        ));
+        surface.close(id).expect("close window");
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -414,6 +449,9 @@ mod imp {
         passed += 1;
 
         nspasteboard_roundtrips_utf8_empty_and_preserves_on_oversized();
+        passed += 1;
+
+        nsevent_mouse_move_and_down_translate_without_tablet_exception(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

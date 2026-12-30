@@ -423,11 +423,13 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                             PointerKind::Down => Some(EventType::PointerDown),
                             PointerKind::Up => Some(EventType::PointerUp),
                             PointerKind::Move => Some(EventType::PointerMove),
-                            // Clear capture without synthesizing PointerUp so no spurious Click fires.
+                            // Enqueue CancelPointer in arrival order so same-tick [Down, Cancel] cannot reorder.
                             PointerKind::Cancel => {
-                                if win.engine.cancel_pointer(pid) {
-                                    win.dirty = true;
-                                }
+                                pending_extended
+                                    .entry(*wid)
+                                    .or_default()
+                                    .push(ExtendedEngineInput::CancelPointer { pointer_id: pid });
+                                win.dirty = true;
                                 None
                             }
                         };
@@ -1753,5 +1755,106 @@ mod tests {
                 CursorIcon::Default
             ]
         );
+    }
+
+    #[test]
+    fn host_loop_preserves_same_tick_down_cancel_order() {
+        use forma_layout::Dimension;
+
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
+        let win = host
+            .open_window(&WindowSpec::new("cancel-order", 200, 120))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        let root = engine.create_node();
+        let btn = engine.create_node();
+        engine.insert_child(root, btn, InsertPos::Append).unwrap();
+        for (node, w, h) in [(root, 200.0, 120.0), (btn, 80.0, 40.0)] {
+            engine
+                .set_style(
+                    node,
+                    forma_layout::Style {
+                        size: Size {
+                            width: Dimension::length(w),
+                            height: Dimension::length(h),
+                        },
+                        ..forma_layout::Style::default()
+                    },
+                )
+                .unwrap();
+        }
+        engine.register_ax(btn, Role::Button, "Submit").unwrap();
+        let clicks = Rc::new(Cell::new(0u32));
+        let clicks_cb = Rc::clone(&clicks);
+        engine
+            .add_listener(btn, EventType::Click, EventPhase::Target, move |_| {
+                clicks_cb.set(clicks_cb.get() + 1);
+            })
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let presented = Rc::new(Cell::new(0usize));
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(SceneDirectTarget {
+                window: win,
+                size: Size {
+                    width: 200.0,
+                    height: 120.0,
+                },
+                presented,
+            }),
+        )
+        .unwrap();
+        host.step_once().unwrap();
+
+        // Down and Cancel in the SAME tick must execute in arrival order so pointer 1 is not left captured.
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Cancel,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        host.step_once().unwrap();
+        assert!(
+            !host.windows.get_mut(&win).unwrap().engine.cancel_pointer(1),
+            "same-tick Cancel after Down must release capture for pointer 1"
+        );
+
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Up,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        host.step_once().unwrap();
+        assert_eq!(clicks.get(), 0, "canceled pointer must not emit Click");
     }
 }
