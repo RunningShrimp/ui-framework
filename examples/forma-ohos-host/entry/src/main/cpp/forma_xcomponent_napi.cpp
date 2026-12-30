@@ -26,7 +26,6 @@ namespace {
 constexpr unsigned int kLogDomain = 0xF026;
 constexpr const char* kLogTag = "FORMA_OHOS";
 constexpr uint64_t kMaxSurfaceDim = 8192;
-constexpr uint64_t kHalfScaleThreshold = 1024;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
 constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
@@ -56,11 +55,6 @@ struct RustOhosApi {
     int32_t (*restore_fhmc)(uint32_t session_id, const uint8_t* data_ptr, size_t data_len) = nullptr;
     int64_t (*ax_count)(uint32_t session_id) = nullptr;
 };
-
-template <typename T>
-constexpr T MaxValue(T a, T b) {
-    return (a >= b) ? a : b;
-}
 
 class MutexGuard {
 public:
@@ -132,6 +126,10 @@ struct HostState {
     uint64_t mouse_events = 0;
     uint64_t axis_events = 0;
     int64_t last_ax_count = 0;
+    bool surface_attached = false;
+    uint8_t* saved_fhmc = nullptr;
+    size_t saved_fhmc_len = 0;
+    uint64_t saved_fhmc_seq = 0;
     char pending_avoid_area[kMaxAvoidAreaJsonLen + 1] = {};
     size_t pending_avoid_len = 0;
     uint64_t pending_avoid_seq = 0;
@@ -218,14 +216,49 @@ const RustOhosApi* EnsureRustApiLoaded() {
 }
 
 void ComputeRenderSize(uint64_t surface_w, uint64_t surface_h, uint32_t* out_w, uint32_t* out_h) {
-    uint64_t rw = surface_w;
-    uint64_t rh = surface_h;
-    if (MaxValue(surface_w, surface_h) > kHalfScaleThreshold) {
-        rw = MaxValue<uint64_t>(1, surface_w / 2);
-        rh = MaxValue<uint64_t>(1, surface_h / 2);
-    }
+    const uint64_t rw = (surface_w == 0) ? 1 : ((surface_w > kMaxSurfaceDim) ? kMaxSurfaceDim : surface_w);
+    const uint64_t rh = (surface_h == 0) ? 1 : ((surface_h > kMaxSurfaceDim) ? kMaxSurfaceDim : surface_h);
     *out_w = static_cast<uint32_t>(rw);
     *out_h = static_cast<uint32_t>(rh);
+}
+
+void SaveFhmcSnapshotLocked(const RustOhosApi* api, uint32_t sid) {
+    // Caller must hold g_draw_mutex (and NOT g_mutex).
+    if (api == nullptr || sid == 0) {
+        return;
+    }
+    OwnedArray<uint8_t> packet;
+    if (!packet.alloc(kMaxContinuityBytes)) {
+        FORMA_LOGW("SaveFhmcSnapshotLocked packet buffer OOM");
+        return;
+    }
+    const int64_t n = api->export_fhmc(sid, packet.data(), packet.size());
+    if (n <= 0 || static_cast<size_t>(n) > packet.size()) {
+        FORMA_LOGW("forma_ohos_session_export_fhmc skipped rc=%{public}lld",
+                   static_cast<long long>(n));
+        return;
+    }
+    const size_t len = static_cast<size_t>(n);
+    auto* raw = static_cast<uint8_t*>(malloc(len));
+    if (raw == nullptr) {
+        FORMA_LOGW("SaveFhmcSnapshotLocked snapshot copy OOM len=%{public}zu", len);
+        return;
+    }
+    memcpy(raw, packet.data(), len);
+    uint8_t* old_buf = nullptr;
+    uint64_t seq = 0;
+    {
+        MutexGuard lock(g_mutex);
+        old_buf = g_state.saved_fhmc;
+        g_state.saved_fhmc = raw;
+        g_state.saved_fhmc_len = len;
+        g_state.saved_fhmc_seq += 1;
+        seq = g_state.saved_fhmc_seq;
+    }
+    free(old_buf);
+    FORMA_LOGW("FORMA_OHOS_SNAPSHOT_SAVED len=%{public}zu seq=%{public}llu",
+               len,
+               static_cast<unsigned long long>(seq));
 }
 
 bool ComputeRgbaBytes(uint32_t width, uint32_t height, size_t* out_bytes) {
@@ -473,6 +506,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
                                     uint32_t* out_rh) {
     // Caller must hold g_draw_mutex (and NOT g_mutex).
     uint32_t old_sid = 0;
+    bool was_attached = false;
     OwnedArray<char> pending_avoid;
     const bool pending_buf_ok = pending_avoid.alloc(kMaxAvoidAreaJsonLen + 1);
     size_t pending_avoid_len = 0;
@@ -480,6 +514,8 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     {
         MutexGuard lock(g_mutex);
         old_sid = g_state.session_id;
+        was_attached = g_state.surface_attached;
+        g_state.surface_attached = false;
         g_state.session_id = 0;
         if (old_sid != 0) {
             g_state.window = nullptr;
@@ -503,7 +539,35 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         FORMA_LOGW("EnsureSessionCreatedLocked pending AvoidArea buffer OOM");
     }
     if (old_sid != 0) {
+        if (was_attached) {
+            SaveFhmcSnapshotLocked(api, old_sid);
+        }
         (void)api->close(old_sid);
+    }
+
+    size_t fhmc_len = 0;
+    uint64_t copied_fhmc_seq = 0;
+    {
+        MutexGuard lock(g_mutex);
+        if (g_state.saved_fhmc != nullptr && g_state.saved_fhmc_len > 0) {
+            fhmc_len = g_state.saved_fhmc_len;
+            copied_fhmc_seq = g_state.saved_fhmc_seq;
+        }
+    }
+    OwnedArray<uint8_t> pending_fhmc;
+    size_t pending_fhmc_len = 0;
+    if (fhmc_len > 0) {
+        if (!pending_fhmc.alloc(fhmc_len)) {
+            // Preserve g_state.saved_fhmc untouched so a later recreate can retry restore.
+            FORMA_LOGW("EnsureSessionCreatedLocked pending FHMC buffer OOM");
+        } else {
+            MutexGuard lock(g_mutex);
+            if (g_state.saved_fhmc != nullptr && g_state.saved_fhmc_len == fhmc_len &&
+                g_state.saved_fhmc_seq == copied_fhmc_seq) {
+                memcpy(pending_fhmc.data(), g_state.saved_fhmc, fhmc_len);
+                pending_fhmc_len = fhmc_len;
+            }
+        }
     }
 
     uint32_t rw = 0;
@@ -522,6 +586,23 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         (void)api->close(sid);
         return 0;
     }
+    if (pending_fhmc_len > 0) {
+        const int32_t restore_rc = api->restore_fhmc(sid, pending_fhmc.data(), pending_fhmc_len);
+        if (restore_rc == 0) {
+            uint8_t* old_buf = nullptr;
+            {
+                MutexGuard lock(g_mutex);
+                if (g_state.saved_fhmc_seq == copied_fhmc_seq) {
+                    old_buf = g_state.saved_fhmc;
+                    g_state.saved_fhmc = nullptr;
+                    g_state.saved_fhmc_len = 0;
+                }
+            }
+            free(old_buf);
+        } else {
+            FORMA_LOGE("forma_ohos_session_restore_fhmc failed rc=%{public}d", restore_rc);
+        }
+    }
     if (pending_avoid_len > 0) {
         const int32_t avoid_rc =
             api->on_avoid_area(sid, reinterpret_cast<const uint8_t*>(pending_avoid.data()), pending_avoid_len);
@@ -536,6 +617,7 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         g_state.width = width;
         g_state.height = height;
         g_state.session_id = sid;
+        g_state.surface_attached = true;
         g_state.render_w = rw;
         g_state.render_h = rh;
         if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
@@ -576,6 +658,7 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
             g_state.window = native_window;
             g_state.width = width;
             g_state.height = height;
+            g_state.surface_attached = true;
         }
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED w=%{public}llu h=%{public}llu",
@@ -662,10 +745,16 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
     uint32_t sid = 0;
+    bool already_detached = false;
+    bool matched = false;
     {
         MutexGuard lock(g_mutex);
-        if (g_state.window == window || window == nullptr) {
+        if (!g_state.surface_attached) {
+            already_detached = true;
+        } else if (g_state.window == window || window == nullptr) {
+            matched = true;
             sid = g_state.session_id;
+            g_state.surface_attached = false;
             g_state.session_id = 0;
             g_state.window = nullptr;
             g_state.width = 0;
@@ -675,7 +764,15 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
             g_state.last_ax_count = 0;
         }
     }
+    if (already_detached) {
+        FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED_IGNORED detached=1");
+        return;
+    }
+    if (!matched) {
+        return;
+    }
     if (api != nullptr && sid != 0) {
+        SaveFhmcSnapshotLocked(api, sid);
         (void)api->close(sid);
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED");

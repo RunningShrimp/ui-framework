@@ -18,8 +18,9 @@ use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
-    AccessibilityTree, ColorRole, FormaError, ImageBuffer, ImageFit, Key, ListenerId, NodeId,
-    Paint, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, Role, SceneItem, Stroke,
+    AccessibilityTree, Affine2D, BackendKind, ColorRole, FormaError, FrameStats, ImageBuffer,
+    ImageFit, Key, ListenerId, LuminanceStats, NodeId, Paint, PixelBuffer, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem, Stroke,
     contrast_ratio,
 };
 use forma_layout::{Point, Size};
@@ -143,6 +144,157 @@ impl ShellPalette {
     }
 }
 
+fn physical_dims(logical_w: u32, logical_h: u32, scale: f32) -> (u16, u16) {
+    let eff = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let pw = (f64::from(logical_w.max(1)) * eff)
+        .round()
+        .clamp(1.0, f64::from(u16::MAX)) as u16;
+    let ph = (f64::from(logical_h.max(1)) * eff)
+        .round()
+        .clamp(1.0, f64::from(u16::MAX)) as u16;
+    (pw, ph)
+}
+
+/// Private DPR-scaling wrapper around [`CpuBackend`] keeping shell layout in logical dp
+/// while rasterizing directly into a native physical pixel buffer.
+struct ScaledCpuBackend {
+    inner: CpuBackend,
+    dpr: f32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+impl ScaledCpuBackend {
+    fn new(logical_w: u32, logical_h: u32, scale: f32) -> Self {
+        let eff = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (pw, ph) = physical_dims(logical_w, logical_h, eff);
+        Self {
+            inner: CpuBackend::new(pw, ph),
+            dpr: eff,
+            scale_x: eff,
+            scale_y: eff,
+        }
+    }
+
+    fn with_physical_dims(
+        physical_w: u16,
+        physical_h: u16,
+        scale_x: f32,
+        scale_y: f32,
+        dpr: f32,
+    ) -> Self {
+        Self {
+            inner: CpuBackend::new(physical_w.max(1), physical_h.max(1)),
+            dpr,
+            scale_x,
+            scale_y,
+        }
+    }
+
+    fn is_identity(&self) -> bool {
+        (self.scale_x - 1.0).abs() <= f32::EPSILON && (self.scale_y - 1.0).abs() <= f32::EPSILON
+    }
+
+    fn wrap_frame(&self, frame: &RecordedSceneFrame) -> RecordedSceneFrame {
+        let mut items = Vec::with_capacity(frame.items.len() + 2);
+        items.push(SceneItem::PushLayer {
+            clip: None,
+            opacity: 1.0,
+            transform: Affine2D([
+                f64::from(self.scale_x),
+                0.0,
+                0.0,
+                f64::from(self.scale_y),
+                0.0,
+                0.0,
+            ]),
+        });
+        items.extend(frame.items.iter().cloned());
+        items.push(SceneItem::PopLayer);
+        RecordedSceneFrame {
+            frame_index: frame.frame_index,
+            items,
+        }
+    }
+
+    fn scale_rect(&self, r: Rect) -> Rect {
+        Rect {
+            x: r.x * self.scale_x,
+            y: r.y * self.scale_y,
+            width: r.width * self.scale_x,
+            height: r.height * self.scale_y,
+        }
+    }
+}
+
+impl RenderBackend for ScaledCpuBackend {
+    fn backend_kind(&self) -> BackendKind {
+        self.inner.backend_kind()
+    }
+
+    fn capabilities(&self) -> RenderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+        if self.is_identity() {
+            self.inner.submit_frame(frame)
+        } else {
+            self.inner.submit_frame(&self.wrap_frame(frame))
+        }
+    }
+
+    fn submit_frame_damaged(
+        &mut self,
+        frame: &RecordedSceneFrame,
+        damage: &[Rect],
+    ) -> Result<FrameStats, FormaError> {
+        if self.is_identity() {
+            self.inner.submit_frame_damaged(frame, damage)
+        } else {
+            // Avoid partial-damage coordinate mismatch against logical-dp damage rects.
+            self.inner.submit_frame(&self.wrap_frame(frame))
+        }
+    }
+
+    fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+        let scaled = if self.is_identity() {
+            region
+        } else {
+            region.map(|r| self.scale_rect(r))
+        };
+        self.inner.readback_rgba(scaled)
+    }
+
+    fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
+        let scaled = if self.is_identity() {
+            region
+        } else {
+            self.scale_rect(region)
+        };
+        self.inner.sample_luminance_stats(scaled)
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16) {
+        let (pw, ph) = physical_dims(u32::from(width), u32::from(height), self.dpr);
+        self.inner.resize(pw, ph);
+        self.scale_x = self.dpr;
+        self.scale_y = self.dpr;
+    }
+
+    fn register_font_bytes(&mut self, font_id: u64, bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        self.inner.register_font_bytes(font_id, bytes)
+    }
+}
+
 /// Complete self-hosted FormaUI Workbench application owning both the shell `FrameEngine`
 /// and the persistent isolated `PreviewViewport`.
 pub struct WorkbenchApp {
@@ -168,6 +320,7 @@ pub struct WorkbenchApp {
     attach_last_snapshot: String,
     width: u32,
     height: u32,
+    physical_size: (u16, u16),
     scale_factor: f32,
 }
 
@@ -249,7 +402,8 @@ impl WorkbenchApp {
             width: w as f32,
             height: h as f32,
         });
-        shell_engine.set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+        let physical_size = physical_dims(w, h, 1.0);
+        shell_engine.set_backend(Box::new(ScaledCpuBackend::new(w, h, 1.0)));
 
         let mut expanded_groups = BTreeSet::new();
         expanded_groups.insert(String::from("group-rust"));
@@ -304,6 +458,7 @@ impl WorkbenchApp {
             attach_last_snapshot: String::from("(none)"),
             width: w,
             height: h,
+            physical_size,
             scale_factor: 1.0,
         };
         app.rebind_shell_actions();
@@ -369,11 +524,72 @@ impl WorkbenchApp {
         if (self.scale_factor - scale).abs() <= f32::EPSILON {
             return Ok(());
         }
-        self.scale_factor = scale;
+        let physical_size = physical_dims(self.width, self.height, scale);
         self.shell_engine.set_viewport(Size {
             width: self.width as f32,
             height: self.height as f32,
         })?;
+        self.scale_factor = scale;
+        self.physical_size = physical_size;
+        self.shell_engine
+            .set_backend(Box::new(ScaledCpuBackend::new(
+                self.width,
+                self.height,
+                scale,
+            )));
+        self.sync_shell()
+    }
+
+    /// Configure native physical framebuffer dimensions together with display scale factor,
+    /// keeping logical layout in dp (so phone displays remain in `Mobile` layout while
+    /// rasterizing crisp native pixels).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `scale` is non-finite/`<= 0.0` or either
+    /// physical dimension is `0`, or propagates viewport/shell sync errors.
+    pub fn set_surface_scale(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        scale: f32,
+    ) -> Result<(), FormaError> {
+        if !scale.is_finite() || scale <= 0.0 || physical_w == 0 || physical_h == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "surface scale requires finite scale > 0 and non-zero dims, got {physical_w}x{physical_h} @ {scale}"
+                ),
+            });
+        }
+        let pw = physical_w.clamp(1, u32::from(u16::MAX)) as u16;
+        let ph = physical_h.clamp(1, u32::from(u16::MAX)) as u16;
+        let logical_w = (f64::from(pw) / f64::from(scale))
+            .round()
+            .clamp(320.0, f64::from(u16::MAX)) as u32;
+        let logical_h = (f64::from(ph) / f64::from(scale))
+            .round()
+            .clamp(320.0, f64::from(u16::MAX)) as u32;
+        if self.width == logical_w
+            && self.height == logical_h
+            && self.physical_size == (pw, ph)
+            && (self.scale_factor - scale).abs() <= f32::EPSILON
+        {
+            return Ok(());
+        }
+        self.shell_engine.set_viewport(Size {
+            width: logical_w as f32,
+            height: logical_h as f32,
+        })?;
+        // Derive per-axis scale from rounded logical dp so pixels fill the buffer edge-to-edge.
+        let scale_x = (f64::from(pw) / f64::from(logical_w)) as f32;
+        let scale_y = (f64::from(ph) / f64::from(logical_h)) as f32;
+        self.width = logical_w;
+        self.height = logical_h;
+        self.physical_size = (pw, ph);
+        self.scale_factor = scale;
+        self.shell_engine
+            .set_backend(Box::new(ScaledCpuBackend::with_physical_dims(
+                pw, ph, scale_x, scale_y, scale,
+            )));
         self.sync_shell()
     }
 
@@ -492,12 +708,13 @@ impl WorkbenchApp {
         }
         self.width = w;
         self.height = h;
+        self.physical_size = physical_dims(w, h, self.scale_factor);
         self.shell_engine.set_viewport(Size {
             width: w as f32,
             height: h as f32,
         })?;
         self.shell_engine
-            .set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+            .set_backend(Box::new(ScaledCpuBackend::new(w, h, self.scale_factor)));
         self.sync_shell()
     }
 
@@ -2697,5 +2914,41 @@ mod tests {
 
         app.set_scale_factor(2.0).unwrap();
         assert!((app.scale_factor() - 2.0).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn set_surface_scale_preserves_mobile_layout_at_native_dpr() {
+        let mut app =
+            WorkbenchApp::new_for_platform(Platform::Android, 411, 914, SafeAreaInsets::zero())
+                .unwrap();
+        app.set_surface_scale(1080, 2400, 2.625).unwrap();
+        assert_eq!(app.dimensions(), (411, 914));
+        assert!(app.action_center("mobile:0").is_some());
+        assert!(app.action_center("mobile:3").is_some());
+
+        let frame = app.render_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (1080, 2400));
+
+        // Repeated identical call is idempotent.
+        app.set_surface_scale(1080, 2400, 2.625).unwrap();
+        assert_eq!(app.dimensions(), (411, 914));
+        assert!((app.scale_factor() - 2.625).abs() <= f32::EPSILON);
+
+        for (pw, ph, scale) in [
+            (1080, 2400, 0.0),
+            (1080, 2400, f32::NAN),
+            (1080, 2400, f32::INFINITY),
+            (1080, 2400, -1.0),
+            (0, 2400, 2.625),
+            (1080, 0, 2.625),
+        ] {
+            let err = app.set_surface_scale(pw, ph, scale).unwrap_err();
+            assert!(
+                matches!(err, FormaError::InvalidOperation { .. }),
+                "expected InvalidOperation for ({pw}, {ph}, {scale}), got {err:?}"
+            );
+            assert_eq!(app.dimensions(), (411, 914));
+            assert!((app.scale_factor() - 2.625).abs() <= f32::EPSILON);
+        }
     }
 }

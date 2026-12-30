@@ -490,6 +490,93 @@ pub(crate) const fn monotonic_now_ns() -> u64 {
     0
 }
 
+/// 跨端表面销毁/重建时保留的应用会话快照（SPEC-V4-02-R2）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStateSnapshot {
+    /// 单调会话标识（跨表面重建保持不变）。
+    pub session_id: u64,
+    /// 当前活动路由路径或 router hash。
+    pub route_path: String,
+    /// 当前聚焦节点句柄（`index << 32 | generation`），无焦点时为 `None`。
+    pub focus_node_raw: Option<u64>,
+    /// 滚动容器偏移表 `(node_raw_id, offset_px)`。
+    pub scroll_offsets: Vec<(u64, i32)>,
+    /// 序列化应用状态 JSON 载荷。
+    pub payload_json: String,
+}
+
+/// 跨端宿主投递给应用会话的系统级导航事件（SPEC-V4-02-R2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// 系统返回（如 Android `OnBackInvokedCallback`），请求弹出当前路由栈。
+    NavigateBack,
+}
+
+/// 跨端表面附着/分离期间幂等保全 [`SessionStateSnapshot`] 的状态槽位（SPEC-V4-02-R2）。
+///
+/// 不变量：仅当 `attached == true` 时 `detach_and_save` 才采集并更新快照；
+/// 已处于分离态时重复调用严格为 no-op，防止第二次销毁用空快照覆盖有效快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionSnapshotSlot {
+    attached: bool,
+    snapshot: Option<SessionStateSnapshot>,
+}
+
+impl SessionSnapshotSlot {
+    /// 构造处于分离态且无待恢复快照的初始槽位。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            attached: false,
+            snapshot: None,
+        }
+    }
+
+    /// 当前是否处于已附着有效表面态。
+    #[must_use]
+    pub const fn is_attached(&self) -> bool {
+        self.attached
+    }
+
+    /// 标记表面附着并返回待恢复快照的 owned 副本（无 `<'a>` 借用返回）。
+    ///
+    /// 不在此处清空快照，避免重建/首帧失败时丢失状态；挂载成功后调用 [`Self::clear_snapshot`]。
+    #[must_use]
+    pub fn attach_and_snapshot(&mut self) -> Option<SessionStateSnapshot> {
+        self.attached = true;
+        self.snapshot.clone()
+    }
+
+    /// 在表面销毁时幂等保存快照。
+    ///
+    /// 若当前已分离（重复 `onSurfaceDestroyed`），直接返回 `false` 且不调用 `capture`。
+    /// 若 `capture()` 返回 `None`，保留先前已保存的快照不被清空。
+    pub fn detach_and_save(
+        &mut self,
+        capture: impl FnOnce() -> Option<SessionStateSnapshot>,
+    ) -> bool {
+        if !self.attached {
+            return false;
+        }
+        self.attached = false;
+        if let Some(snap) = capture() {
+            self.snapshot = Some(snap);
+        }
+        true
+    }
+
+    /// 返回当前已保存快照的 owned 副本（无借用生命周期）。
+    #[must_use]
+    pub fn snapshot(&self) -> Option<SessionStateSnapshot> {
+        self.snapshot.clone()
+    }
+
+    /// 清空已成功恢复或因永久销毁作废的快照。
+    pub fn clear_snapshot(&mut self) {
+        self.snapshot = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -568,5 +655,68 @@ mod tests {
         let next = sched.mark_presented(1_000_000);
         assert!(!sched.should_present(1_000_000 + 1_000_000));
         assert!(sched.should_present(next));
+    }
+
+    #[test]
+    fn surface_double_destroy_preserves_session_snapshot_idempotently() {
+        fn classify_event(event: SessionEvent) -> &'static str {
+            match event {
+                SessionEvent::NavigateBack => "navigate_back",
+            }
+        }
+
+        assert_eq!(classify_event(SessionEvent::NavigateBack), "navigate_back");
+
+        let mut slot = SessionSnapshotSlot::new();
+        assert!(!slot.is_attached());
+        assert_eq!(slot.snapshot(), None);
+
+        // Spurious destroy before first attach must be a no-op.
+        let mut called_before_attach = false;
+        assert!(!slot.detach_and_save(|| {
+            called_before_attach = true;
+            None
+        }));
+        assert!(!called_before_attach);
+        assert_eq!(slot.snapshot(), None);
+
+        // First attach + destroy captures the active snapshot.
+        assert_eq!(slot.attach_and_snapshot(), None);
+        assert!(slot.is_attached());
+        let expected = SessionStateSnapshot {
+            session_id: 42,
+            route_path: String::from("/detail"),
+            focus_node_raw: Some((7u64 << 32) | 3),
+            scroll_offsets: vec![(11, 240), (19, 80)],
+            payload_json: String::from(r#"{"mobile_tab":2}"#),
+        };
+        let captured = expected.clone();
+        assert!(slot.detach_and_save(move || Some(captured)));
+        assert!(!slot.is_attached());
+        assert_eq!(slot.snapshot(), Some(expected.clone()));
+
+        // Duplicate destroy while detached must not invoke capture or overwrite snapshot.
+        let mut called_on_duplicate = false;
+        assert!(!slot.detach_and_save(|| {
+            called_on_duplicate = true;
+            Some(SessionStateSnapshot {
+                session_id: 0,
+                route_path: String::new(),
+                focus_node_raw: None,
+                scroll_offsets: Vec::new(),
+                payload_json: String::new(),
+            })
+        }));
+        assert!(!called_on_duplicate);
+        assert_eq!(slot.snapshot(), Some(expected.clone()));
+
+        // Re-attach returns exact snapshot without clearing it until restore succeeds.
+        assert_eq!(slot.attach_and_snapshot(), Some(expected.clone()));
+        assert!(slot.is_attached());
+        assert!(slot.detach_and_save(|| None));
+        assert_eq!(slot.snapshot(), Some(expected));
+
+        slot.clear_snapshot();
+        assert_eq!(slot.snapshot(), None);
     }
 }

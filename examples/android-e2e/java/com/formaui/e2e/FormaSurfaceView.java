@@ -323,6 +323,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native void nativeOnTextInput(String text);
     private static native void nativeOnComposition(int phase, String text);
     static native void nativeOnSafeArea(float top, float right, float bottom, float left);
+    static native void nativeOnDisplayDensity(float density);
     static native void nativeOnBackInvoked();
     static native void nativeOnEnvironment(
             boolean isDark,

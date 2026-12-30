@@ -24,16 +24,20 @@ use forma_platform::android::{
     AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface, LifecycleAction,
     WindowLifecycleState, window_handle_from_raw,
 };
+use forma_platform::{SessionEvent, SessionSnapshotSlot, SessionStateSnapshot};
 use forma_runtime::native::{NativeEvent, input_event};
 use forma_runtime::{
     AxAction, EngineInput, ImeEvent, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
 };
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
+use crate::{
+    HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
+    pack_node_id, safe_area_from_android, sanitize_dpr,
+};
+
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
 const E2E_DURATION: Duration = Duration::from_secs(90);
-/// Target logical render width (height is derived from physical display aspect ratio).
-const TARGET_RENDER_WIDTH: u32 = 540;
 /// Periodic re-present interval so the compositor stays fresh without spinning CPU.
 const HEARTBEAT_PRESENT_INTERVAL: Duration = Duration::from_millis(500);
 /// Chunk size for single-line logcat JSON dumps (well under Android's ~4 KiB limit).
@@ -329,44 +333,6 @@ thread_local! {
     static RUNTIME: RefCell<Option<HostRuntime>> = const { RefCell::new(None) };
 }
 
-/// Physical display and logical framebuffer dimensions.
-#[derive(Clone, Copy, Debug)]
-struct ViewportMetrics {
-    display_width: u32,
-    display_height: u32,
-    render_width: u32,
-    render_height: u32,
-}
-
-impl ViewportMetrics {
-    fn from_display(display_width: u32, display_height: u32) -> Self {
-        let dw = display_width.max(1);
-        let dh = display_height.max(1);
-        let rw = TARGET_RENDER_WIDTH.min(dw).max(1);
-        let rh = ((u64::from(rw) * u64::from(dh)) / u64::from(dw)).max(1) as u32;
-        Self {
-            display_width: dw,
-            display_height: dh,
-            render_width: rw,
-            render_height: rh,
-        }
-    }
-
-    fn logical_to_screen(self, lx: f32, ly: f32) -> (i32, i32) {
-        let sx = (lx * (self.display_width as f32 / self.render_width as f32)).round() as i32;
-        let sy = (ly * (self.display_height as f32 / self.render_height as f32)).round() as i32;
-        (sx, sy)
-    }
-
-    fn screen_to_logical(self, sx: f32, sy: f32) -> (f32, f32) {
-        let dw = self.display_width.max(1) as f32;
-        let dh = self.display_height.max(1) as f32;
-        let rw = self.render_width.max(1) as f32;
-        let rh = self.render_height.max(1) as f32;
-        (sx * (rw / dw), sy * (rh / dh))
-    }
-}
-
 /// Snapshot key used to detect state/screen transitions for dynamic log emission.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StateSignature {
@@ -391,8 +357,11 @@ impl StateSignature {
 struct HostState {
     surface: AndroidSurface,
     window_id: WindowId,
+    session_id: u64,
     app: WorkbenchApp,
     metrics: ViewportMetrics,
+    route_stack: RouteStack,
+    scroll_offsets: Vec<(u64, i32)>,
     last_signature: StateSignature,
     prev_ax_nodes: BTreeSet<NodeId>,
     search_query: String,
@@ -404,10 +373,13 @@ struct HostState {
 struct HostRuntime {
     lifecycle: WindowLifecycleState,
     host: Option<HostState>,
+    next_session_id: u64,
+    snapshot_slot: SessionSnapshotSlot,
+    display_dpr: f32,
     pending_events: Vec<NativeEvent>,
     pending_safe_area: Option<AndroidSafeInsets>,
     pending_env: Vec<AndroidEnvironmentEvent>,
-    pending_back: u32,
+    pending_session_events: Vec<SessionEvent>,
     dirty: bool,
     failed: bool,
 }
@@ -417,14 +389,72 @@ impl HostRuntime {
         Self {
             lifecycle: WindowLifecycleState::new(),
             host: None,
+            next_session_id: 1,
+            snapshot_slot: SessionSnapshotSlot::new(),
+            display_dpr: 1.0,
             pending_events: Vec::new(),
             pending_safe_area: None,
             pending_env: Vec::new(),
-            pending_back: 0,
+            pending_session_events: Vec::new(),
             dirty: false,
             failed: false,
         }
     }
+}
+
+fn capture_snapshot(host: &HostState) -> Option<SessionStateSnapshot> {
+    let payload = HostPayload {
+        mobile_tab: host.app.mobile_tab(),
+        command_palette_open: host.app.command_palette_open(),
+        search_query: host.search_query.clone(),
+        route_stack: host.route_stack.to_entries(),
+    };
+    let payload_json = match payload.encode_json() {
+        Ok(json) => json,
+        Err(err) => {
+            e2e_log(&format!("e2e_snapshot_err {err:?}"));
+            return None;
+        }
+    };
+    Some(SessionStateSnapshot {
+        session_id: host.session_id,
+        route_path: host.app.router_hash(),
+        focus_node_raw: host.app.shell_focus().map(pack_node_id),
+        scroll_offsets: host.scroll_offsets.clone(),
+        payload_json,
+    })
+}
+
+fn apply_route_hash(
+    host: &mut HostState,
+    hash: &str,
+    live_safe_area: SafeAreaInsets,
+) -> Result<(), FormaError> {
+    let prev_tab = host.app.mobile_tab();
+    let prev_palette = host.app.command_palette_open();
+    let prev_search = host.search_query.clone();
+    let mut next_app = WorkbenchApp::from_router_hash(
+        hash,
+        host.metrics.logical_width,
+        host.metrics.logical_height,
+    )?;
+    next_app.set_surface_scale(
+        host.metrics.render_width,
+        host.metrics.render_height,
+        host.metrics.dpr,
+    )?;
+    next_app.set_safe_area(live_safe_area)?;
+    next_app.set_mobile_tab(prev_tab)?;
+    if next_app.command_palette_open() != prev_palette {
+        next_app.toggle_command_palette()?;
+    }
+    if !prev_search.is_empty() {
+        next_app.set_search_query(&prev_search)?;
+    }
+    let (app_w, app_h) = next_app.dimensions();
+    host.app = next_app;
+    host.metrics = host.metrics.with_app_logical_size(app_w, app_h);
+    Ok(())
 }
 
 fn with_runtime<R>(f: impl FnOnce(&mut HostRuntime) -> R) -> Option<R> {
@@ -462,10 +492,15 @@ unsafe fn bind_acquired_window(
     let handle = unsafe { window_handle_from_raw(raw_window.cast()) };
     match rt.lifecycle.on_init_window(handle) {
         LifecycleAction::BindWindow(_) => {
-            // Drop any prior surface before rebinding to avoid stale ANativeWindow reuse.
+            // Preserve the active session snapshot before replacing any prior surface.
+            let _ = rt
+                .snapshot_slot
+                .detach_and_save(|| rt.host.as_ref().and_then(capture_snapshot));
             drop(rt.host.take());
             match boot(rt, raw_window, hint_width, hint_height) {
                 Ok(booted) => {
+                    let _ = rt.snapshot_slot.attach_and_snapshot();
+                    rt.snapshot_slot.clear_snapshot();
                     rt.host = Some(booted);
                     rt.failed = false;
                     e2e_log("e2e_boot ready");
@@ -477,6 +512,9 @@ unsafe fn bind_acquired_window(
             }
         }
         LifecycleAction::DropWindow => {
+            let _ = rt
+                .snapshot_slot
+                .detach_and_save(|| rt.host.as_ref().and_then(capture_snapshot));
             drop(rt.host.take());
         }
         LifecycleAction::None => {}
@@ -502,10 +540,16 @@ fn boot(
         // SAFETY: `window` is a live `ANativeWindow*` acquired by caller.
         unsafe { ndk::ANativeWindow_getHeight(window) }.max(1) as u32
     };
-    let metrics = ViewportMetrics::from_display(raw_w, raw_h);
+    let mut metrics = ViewportMetrics::from_display_and_dpr(raw_w, raw_h, rt.display_dpr);
     e2e_log(&format!(
-        "e2e_display {}x{} render {}x{}",
-        metrics.display_width, metrics.display_height, metrics.render_width, metrics.render_height
+        "e2e_display {}x{} logical {}x{} render {}x{} dpr={:.3}",
+        metrics.display_width,
+        metrics.display_height,
+        metrics.logical_width,
+        metrics.logical_height,
+        metrics.render_width,
+        metrics.render_height,
+        metrics.dpr
     ));
 
     let mut surface = AndroidSurface::new();
@@ -522,46 +566,101 @@ fn boot(
     for env_event in rt.pending_env.drain(..) {
         surface.push_environment_event(env_event);
     }
-    for _ in 0..rt.pending_back {
-        surface.push_back_invoked();
-    }
-    rt.pending_back = 0;
 
-    let window_id = surface.open(&WindowSpec::new(
-        "FormaUI Workbench v2",
-        metrics.render_width,
-        metrics.render_height,
-    ))?;
-
-    let safe_area = SafeAreaInsets::for_platform(Platform::Android);
-    let mut app = WorkbenchApp::new_for_platform(
-        Platform::Android,
-        metrics.render_width,
-        metrics.render_height,
-        safe_area,
+    let window_id = surface.open(
+        &WindowSpec::new(
+            "FormaUI Workbench v2",
+            metrics.render_width,
+            metrics.render_height,
+        )
+        .with_scale(metrics.dpr),
     )?;
-    let frame = app.render_frame()?;
-    surface.present_frame(
+
+    let safe_area = safe_area_from_android(rt.pending_safe_area);
+    let restore = rt.snapshot_slot.snapshot();
+    let (app, session_id, search_query, route_stack, scroll_offsets) = if let Some(snap) = restore {
+        let mut app = match WorkbenchApp::from_router_hash(
+            &snap.route_path,
+            metrics.logical_width,
+            metrics.logical_height,
+        ) {
+            Ok(restored) => restored,
+            Err(err) => {
+                e2e_log(&format!("e2e_restore_fallback {err:?}"));
+                WorkbenchApp::new_for_platform(
+                    Platform::Android,
+                    metrics.logical_width,
+                    metrics.logical_height,
+                    safe_area,
+                )?
+            }
+        };
+        app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
+        app.set_safe_area(safe_area)?;
+        let (query, stack) = match HostPayload::decode_json(&snap.payload_json) {
+            Some(payload) => {
+                app.set_mobile_tab(payload.mobile_tab)?;
+                if app.command_palette_open() != payload.command_palette_open {
+                    app.toggle_command_palette()?;
+                }
+                if !payload.search_query.is_empty() {
+                    app.set_search_query(&payload.search_query)?;
+                }
+                let stack = RouteStack::from_entries(payload.route_stack, app.router_hash());
+                (payload.search_query, stack)
+            }
+            None => (String::new(), RouteStack::new(app.router_hash())),
+        };
+        (app, snap.session_id, query, stack, snap.scroll_offsets)
+    } else {
+        let mut app = WorkbenchApp::new_for_platform(
+            Platform::Android,
+            metrics.logical_width,
+            metrics.logical_height,
+            safe_area,
+        )?;
+        app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
+        let sid = rt.next_session_id;
+        rt.next_session_id = rt.next_session_id.saturating_add(1).max(1);
+        let stack = RouteStack::new(app.router_hash());
+        (app, sid, String::new(), stack, Vec::new())
+    };
+    let (app_w, app_h) = app.dimensions();
+    metrics = metrics.with_app_logical_size(app_w, app_h);
+
+    let now = Instant::now();
+    let placeholder_sig = StateSignature::from_app(&app);
+    let mut host = HostState {
+        surface,
         window_id,
+        session_id,
+        app,
+        metrics,
+        route_stack,
+        scroll_offsets,
+        last_signature: placeholder_sig,
+        prev_ax_nodes: BTreeSet::new(),
+        search_query,
+        started: now,
+        last_present: now,
+    };
+
+    for event in std::mem::take(&mut rt.pending_session_events) {
+        if let Some(prev_hash) = apply_session_event(&mut host.route_stack, event) {
+            apply_route_hash(&mut host, &prev_hash, safe_area)?;
+        }
+    }
+
+    let frame = host.app.render_frame()?;
+    host.surface.present_frame(
+        host.window_id,
         PresentFrame::CpuPixels {
             pixels: Arc::new(frame),
             damage: Vec::new(),
         },
     )?;
 
-    let last_signature = StateSignature::from_app(&app);
-    let now = Instant::now();
-    let mut host = HostState {
-        surface,
-        window_id,
-        app,
-        metrics,
-        last_signature,
-        prev_ax_nodes: BTreeSet::new(),
-        search_query: String::new(),
-        started: now,
-        last_present: now,
-    };
+    host.last_signature = StateSignature::from_app(&host.app);
     sync_accesskit(&mut host);
     log_state_actions_and_ax(&host, true);
     Ok(host)
@@ -752,17 +851,74 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceC
             if let Some(host) = rt.host.as_mut()
                 && (host.metrics.display_width != dw || host.metrics.display_height != dh)
             {
-                host.metrics = ViewportMetrics::from_display(dw, dh);
+                let mut metrics = ViewportMetrics::from_display_and_dpr(dw, dh, rt.display_dpr);
                 host.surface
-                    .resize(host.metrics.render_width, host.metrics.render_height);
+                    .resize(metrics.render_width, metrics.render_height);
+                if let Err(err) = host.app.set_surface_scale(
+                    metrics.render_width,
+                    metrics.render_height,
+                    metrics.dpr,
+                ) {
+                    e2e_log(&format!("e2e_scale_err {err:?}"));
+                }
+                let (app_w, app_h) = host.app.dimensions();
+                metrics = metrics.with_app_logical_size(app_w, app_h);
+                host.metrics = metrics;
                 rt.dirty = true;
                 e2e_log(&format!(
-                    "e2e_display {}x{} render {}x{}",
+                    "e2e_display {}x{} logical {}x{} render {}x{} dpr={:.3}",
                     host.metrics.display_width,
                     host.metrics.display_height,
+                    host.metrics.logical_width,
+                    host.metrics.logical_height,
                     host.metrics.render_width,
-                    host.metrics.render_height
+                    host.metrics.render_height,
+                    host.metrics.dpr
                 ));
+            }
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnDisplayDensity(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    density: f32,
+) {
+    catch_jni(c"e2e_panic nativeOnDisplayDensity", (), || {
+        if !density.is_finite() || density <= 0.0 {
+            return;
+        }
+        let eff = sanitize_dpr(density);
+        let _ = with_runtime(|rt| {
+            if (rt.display_dpr - eff).abs() <= f32::EPSILON {
+                return;
+            }
+            rt.display_dpr = eff;
+            if let Some(host) = rt.host.as_mut()
+                && (host.metrics.dpr - eff).abs() > f32::EPSILON
+            {
+                let metrics = ViewportMetrics::from_display_and_dpr(
+                    host.metrics.display_width,
+                    host.metrics.display_height,
+                    eff,
+                );
+                // Physical px are unchanged; skip `surface.resize` to avoid spurious Resized events.
+                match host
+                    .app
+                    .set_surface_scale(metrics.render_width, metrics.render_height, eff)
+                {
+                    Ok(()) => {
+                        let (app_w, app_h) = host.app.dimensions();
+                        host.metrics = metrics.with_app_logical_size(app_w, app_h);
+                        rt.dirty = true;
+                        e2e_log(&format!("e2e_dpr value={eff:.3}"));
+                    }
+                    Err(err) => {
+                        e2e_log(&format!("e2e_dpr_err {err:?}"));
+                    }
+                }
             }
         });
     });
@@ -776,8 +932,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceD
     catch_jni(c"e2e_panic nativeOnSurfaceDestroyed", (), || {
         let _ = with_runtime(|rt| {
             let _ = rt.lifecycle.on_term_window();
+            let saved = rt
+                .snapshot_slot
+                .detach_and_save(|| rt.host.as_ref().and_then(capture_snapshot));
             drop(rt.host.take());
-            e2e_log("e2e_term_window dropped");
+            e2e_log(&format!("e2e_term_window dropped saved={saved}"));
         });
     });
 }
@@ -845,6 +1004,9 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
                     )?;
                     host.last_present = Instant::now();
                     if changed {
+                        if sig.router_hash != host.last_signature.router_hash {
+                            host.route_stack.push_if_changed(sig.router_hash.clone());
+                        }
                         host.last_signature = sig;
                         sync_accesskit(host);
                         log_state_actions_and_ax(host, true);
@@ -994,6 +1156,14 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSafeArea
             rt.pending_safe_area = Some(insets);
             if let Some(host) = rt.host.as_mut() {
                 host.surface.set_safe_area(insets);
+                match host.app.set_safe_area(safe_area_from_android(Some(insets))) {
+                    Ok(()) => {
+                        rt.dirty = true;
+                    }
+                    Err(err) => {
+                        e2e_log(&format!("e2e_safe_area_err {err:?}"));
+                    }
+                }
             }
             e2e_log(&format!(
                 "e2e_safe_area top={top:.1} right={right:.1} bottom={bottom:.1} left={left:.1}"
@@ -1012,10 +1182,31 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnBackInvo
             if let Some(host) = rt.host.as_mut() {
                 host.surface.push_back_invoked();
                 let count = host.surface.take_back_invoked_count();
-                e2e_log(&format!("e2e_back count={count}"));
+                let popped = apply_session_event(&mut host.route_stack, SessionEvent::NavigateBack);
+                let did_pop = popped.is_some();
+                if let Some(prev_hash) = popped {
+                    if let Err(err) = apply_route_hash(
+                        host,
+                        &prev_hash,
+                        safe_area_from_android(rt.pending_safe_area),
+                    ) {
+                        e2e_log(&format!("e2e_back_err {err:?}"));
+                    } else {
+                        rt.dirty = true;
+                    }
+                }
+                e2e_log(&format!(
+                    "e2e_back count={count} depth={} popped={did_pop}",
+                    host.route_stack.depth()
+                ));
             } else {
-                rt.pending_back = rt.pending_back.saturating_add(1);
-                e2e_log(&format!("e2e_back count={}", rt.pending_back));
+                if rt.pending_session_events.len() < MAX_PENDING_SESSION_EVENTS {
+                    rt.pending_session_events.push(SessionEvent::NavigateBack);
+                }
+                e2e_log(&format!(
+                    "e2e_back count={}",
+                    rt.pending_session_events.len()
+                ));
             }
         });
     });
