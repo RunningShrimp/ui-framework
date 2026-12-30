@@ -14,7 +14,9 @@ use forma_kernel::{FormaError, PixelBuffer};
 
 use crate::OpaqueWindowHandle;
 
-use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
+use crate::harmonyos::framebuffer::{
+    abort_buffer_if_non_null, copy_rgba_rows_by_stride, flush_or_abort_buffer,
+};
 use crate::harmonyos::ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
     scale_a11y_rect_to_px,
@@ -25,8 +27,7 @@ pub type OHNativeWindow = c_void;
 /// OHOS 原生窗口缓冲句柄(不透明)。
 pub type OHNativeWindowBuffer = c_void;
 
-/// `OH_NativeWindow_*` 成功码。
-pub const OH_NATIVE_WINDOW_SUCCESS: i32 = 0;
+pub(crate) use crate::harmonyos::framebuffer::OH_NATIVE_WINDOW_SUCCESS;
 /// `PROT_READ | PROT_WRITE`。
 pub const PROT_READ_WRITE: c_int = 0x3;
 /// `MAP_SHARED`。
@@ -81,37 +82,58 @@ pub(crate) fn flush_frame(
         });
     }
 
+    let window_addr = native_window as usize;
+    let buffer_addr = buffer as usize;
+    let abort_cb = |win: usize, buf: usize| {
+        // SAFETY: `abort_buffer_if_non_null` checked `win != 0 && buf != 0` and forwards the
+        // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
+        // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
+        // `native_window` (valid while open) and the checked-out `buffer` from `RequestBuffer`
+        // above (neither flushed nor aborted yet).
+        unsafe {
+            OH_NativeWindow_NativeWindowAbortBuffer(
+                win as *mut OHNativeWindow,
+                buf as *mut OHNativeWindowBuffer,
+            )
+        }
+    };
+
     // 写入映射缓冲前必须先等待并关闭 fence_fd,确保上一个消费者已释放该缓冲。
     if let Err(err) = wait_and_close_fence(fence_fd, fence_timeout_ms) {
-        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
-        unsafe {
-            let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
-        }
+        let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort_cb);
         return Err(err);
     }
 
     if let Err(err) = write_buffer(buffer, frame) {
-        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
-        unsafe {
-            let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
-        }
+        let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort_cb);
         return Err(err);
     }
 
-    let region = Region {
-        rectangles: ptr::null_mut(),
-        rect_number: 0,
-    };
     // fence_fd 已等待并关闭,必须向 FlushBuffer 传入 -1。
-    // SAFETY: `native_window` is valid while open, `buffer` is still checked out, and `region` signals full-frame present.
-    let status =
-        unsafe { OH_NativeWindow_NativeWindowFlushBuffer(native_window, buffer, -1, region) };
-    if status != OH_NATIVE_WINDOW_SUCCESS {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("FlushBuffer 失败({status})"),
-        });
-    }
-    Ok(())
+    flush_or_abort_buffer(
+        window_addr,
+        buffer_addr,
+        |win, buf| {
+            let region = Region {
+                rectangles: ptr::null_mut(),
+                rect_number: 0,
+            };
+            // SAFETY: `flush_or_abort_buffer` checked `win != 0 && buf != 0` and forwards the
+            // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
+            // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
+            // `native_window` (valid while open) and the checked-out `buffer`; `region`
+            // (`null`, `0`) requests a full-frame present.
+            unsafe {
+                OH_NativeWindow_NativeWindowFlushBuffer(
+                    win as *mut OHNativeWindow,
+                    buf as *mut OHNativeWindowBuffer,
+                    -1,
+                    region,
+                )
+            }
+        },
+        abort_cb,
+    )
 }
 
 fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Result<(), FormaError> {

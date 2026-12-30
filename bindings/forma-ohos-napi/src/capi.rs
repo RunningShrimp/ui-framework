@@ -20,6 +20,8 @@ const ERR_OVERFLOW: i32 = -5;
 const ERR_PANIC: i32 = -6;
 const ERR_INVALID_UTF8: i32 = -7;
 
+const FORMA_OHOS_ABI_VERSION: u32 = 1;
+
 const MAX_AVOID_AREA_JSON_LEN: usize = 4096;
 const MAX_TEXT_INPUT_LEN: usize = 4096;
 const ALLOWED_ROUTES: &[&str] = &["/", "/home", "/detail"];
@@ -71,6 +73,12 @@ fn copy_to_out_buf(src: &[u8], out_buf: *mut u8, out_cap: usize) -> Result<i64, 
         }
     }
     Ok(written)
+}
+
+/// Return the stable `forma-ohos-napi` C-ABI version for `dlopen`/`dlsym` handshake (`SPEC-V4-01-R2`).
+#[unsafe(no_mangle)]
+pub extern "C" fn forma_ohos_abi_version() -> u32 {
+    FORMA_OHOS_ABI_VERSION
 }
 
 /// Create a new FormaUI HarmonyOS session and return its positive session ID (`< 0` on error).
@@ -788,5 +796,11 @@ mod tests {
                 ERR_RUNTIME
             );
         }
+    }
+
+    #[test]
+    fn capi_exports_abi_version_one() {
+        assert_eq!(forma_ohos_abi_version(), 1);
+        assert_eq!(forma_ohos_abi_version(), FORMA_OHOS_ABI_VERSION);
     }
 }

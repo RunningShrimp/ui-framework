@@ -21,14 +21,9 @@ forma-platform = { path = "../../crates/forma-platform", default-features = fals
 
 [features]
 default = []
-# pending-hardware: ArkTS NAPI exports require registering `napi-ohos` and
-# `napi-derive-ohos` in `docs/design/DEPENDENCY-REGISTRY.md` and adding them
-# under `[target.'cfg(all(target_os = "linux", target_env = "ohos"))'.dependencies]`:
-#   napi-ohos = "1"
-#   napi-derive-ohos = "1"
-# Kept out of active dependencies here so host checks run offline with zero network fetches:
-#   cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml --offline
-ohos-napi = []
+# ArkTS proc-macro NAPI exports are intentionally absent until `napi-ohos` and
+# `napi-derive-ohos` are registered in `docs/design/DEPENDENCY-REGISTRY.md`.
+# HarmonyOS hosts load the C-ABI surface in `src/capi.rs` via `dlopen`/`dlsym`.
 embedded-latin-font = ["forma-runtime/embedded-latin-font"]
 embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
