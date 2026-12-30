@@ -86,3 +86,23 @@ flowchart LR
    - macOS 全量门禁：`fmt`、`clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace`（含 `v1_contract_freeze` `8/8`）、`arch-lint`、`codegen-ir --check`、`AGENTS.md` 预算与根 `Cargo.lock` 校验。
    - 独立子工作区验证（确认无残留临时 `Cargo.lock`）。
    - Podman Linux 统一 `/target` 交叉门禁。
+
+---
+
+## 执行与实测验证汇总（Execution & Verification Summary）
+
+- **提交链路**：`6aa473e`（Wave 30A：`3 files, +504/-55`）、`ca1a2c3`（Wave 30B：`11 files, +1197/-168`）、`6b5d76f`（Wave 30B-Fix：`3 files, +54/-21`；独立复审闭环：**`REQUEST_CHANGES` → `6b5d76f` → `APPROVE`**，`0 Critical / 0 Important`）。
+- **HarmonyOS `< 3.00 MB` / `< 3 MiB` 判决（`Mate 90 Pro` Mobile & `MateBook Pro` PC `2in1` 模拟器）**：**达成全包（unsigned 与 signed `.hap`）双口径 `< 3.00 MB` 与 `< 3 MiB`**。零 `libc++` C++17 宿主（`-Os -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -Wl,--gc-sections -nostdlib++`，POSIX `pthread_mutex_t`/`pthread_once_t`，`OwnedArray<T>`，定长 `pending_avoid_area[kMaxAvoidAreaJsonLen + 1]` 及 `pending_buf_ok` OOM 保留守卫；同步 `CMakeLists.txt` 与 `scripts/build-ohos-host.sh`）。实测 `OHOS_SLIM_SIZE so_bytes=2853248 host_so_bytes=21376 hap_bytes=2886747 hap_headroom_3mib=258981`：
+  - stripped `libforma_ohos_napi.so`：**`2,853,248 B`（`2.72 MiB`）**——较 Wave 27 `10,044,256 B` **`-7,191,008 B`（`-71.59%`）**、较 Wave 28 `4,479,488 B` **`-1,626,240 B`（`-36.30%`）**，`DT_NEEDED: [libc.so]`；
+  - stripped `libforma_ohos_host.so`：**`21,376 B`（`20.88 KiB`）**——较 Wave 29 `385,632 B` **`-364,256 B`（`-94.46%`）**、较 Wave 28 `423,072 B` **`-401,696 B`**，零 `std::`、零 `libc++_shared.so`、零 `libstdc++`；
+  - `entry-unsigned.hap`：**`2,886,747 B`（`2.75 MiB`）**——较 Wave 29 `3,251,003 B` **`-364,256 B`**、较 Wave 28 `4,914,683 B` **`-2,027,936 B`**，**低于 `3 MiB`（`3,145,728 B`）`258,981 B` 且低于 `3.00 MB`（`3,000,000 B`）`113,253 B`**；
+  - `entry-signed.hap`：`Mate 90 Pro` **`2,962,908 B`**（低于 `3 MiB` `182,820 B` / 低于 `3.00 MB` `37,092 B`，较 Wave 27 `10,626,858 B` **`-72.12%`**），`MateBook Pro` **`2,962,892 B`**（低于 `3 MiB` `182,836 B` / 低于 `3.00 MB` `37,108 B`）；
+  - 双端首次运行（零重试）即输出 live Hilog `FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend ... ax=3`：**`Mate 90 Pro`（`1280×2598`）**、**`MateBook Pro`（`2090×1324`）**。
+- **`apps/forma-inspect` 旗舰桌面 `--gui`（+ `--gui --self-mcp`）**：`#![forbid(unsafe_code)]`，`Cargo.lock` 离线对齐根 `Cargo.lock`（`166` 个 `[[package]]` 条目 = `155` 外部 + `11` 本地路径包，`0` 外部版本/校验和差异）；`InspectGuiSession::mount` 在首次 MCP poll #1 前先执行 frame 0 tick（回归测试 `inspect_gui_mount_populates_ax_hit_rects_before_render`）。Live `--gui --self-mcp 127.0.0.1:58834 --max-polls 1` 渲染并输出 `1280×800` RGBA PNG **`145,183 B`**；Live macOS `Forma-Inspect --gui` **`1280×800` RGBA PNG `145,183 B`** 与 Live Ubuntu Wayland `Forma-Inspect --features linux-wayland -- --gui` **`1280×800` RGBA PNG `145,183 B`** 实现 **`0 B` 差值完全一致**（SHA-256 `2bd4b1d4022ff0349d9697649f0e5267963673ed2e829ba2268bcf2f494fc377`）；Live Windows 11 Prism 原生 MSVC `forma-inspect --offline` **`43/0`**（零警告，`29 lib + 4 bin + 10 e2e`）。
+- **Linux Wayland（`Ubuntu 26.04 ARM64` `wayland-0` / `gnome-shell`）**：`pending_offers: VecDeque` 零泄漏 FIFO 驱逐（`push_bounded_offer` / `take_and_evict_others` + `Drop` 清理），`IME` 门控于 `text_input_v3 && seat`，live Mutter 严格执行 `assert_eq!(surface.sync_clipboard().as_deref(), Some("forma-wl-clip"))`（`forma-platform --features linux-wayland,fbdev` **`138/0`**）。说明：live 测试未单独打印 `data_device_manager && seat` 布尔行（Wave 29 已确认 Mutter 公布 `wl_data_device_manager v3` 与 `wl_seat v10`）。
+- **macOS（`AppKit`）**：`clear_ime_state_for_window(window_id, clear_default_rect)` 在首个未触发 IME 的窗口关闭后保留 pre-open fallback caret（`macos_ime` **`3/3`**、`backdrop` **`2/2`**，live `Forma-HMI-Twin --gui` **`1280×800` RGBA PNG `81,851 B`**）。
+- **`apps/forma-hmi-twin`**：`clamp_window_dim`（`320..=16_384`）+ 置于 `if loop_state.dirty` 外的外部关窗守卫 `if !surface.is_open(win) { break; }`（`console` **`15/0`**、`device` **`15/0`**）。
+- **Web（`wasm32`）**：`scripts/check-web-e2e.sh` **PASS**（`30s`，`raw_gz9=1,313,699 B`，`opt_gz9=1,364,810 B`，裸 `/` 0 errors，`E2E PASS`，`packages/forma-ts` **`6/0`**）。
+- **Windows 11 Prism**：`forma-platform --lib` **`148/0`**、**`win32::*` `38/38`**（`1.03s`，零警告）。
+- **遗留非阻塞审查 Nit**：`JsOnAvoidArea` `written == 0`；`ConsoleGuiSession::resize` 上限封顶；`EnsureSessionCreatedLocked` pending AvoidArea 序列计数器；Wayland `is_frame_pacing_ready() == false` 首轮迭代 MCP poll 顺序。
+- **门禁与真实口径**：Final Dual Gate（`gate.sh` + Podman Linux）待本次 docs 提交后立即执行（pending）。模拟器、虚拟机与 Prism 转译结果**不构成**物理真机硅片或商业 AGC 签收（保持 `pending-physical-board` / `pending-commercial-agc`）。
