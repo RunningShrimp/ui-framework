@@ -106,7 +106,7 @@ enum Commands {
     Add(recipe::AddArgs),
     /// Run headless semantic + EI-01..08 audit (--matrix-dlp, --scale, --attach, --json)
     Test(TestArgs),
-    /// Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)
+    /// Generate & drift-check Forma-TS FUIC v2 artifacts and widget catalog (--check, --check-widget-catalog, --repo)
     #[command(name = "codegen-ir")]
     CodegenIr(CodegenIrArgs),
     /// Bake a TTF/OTF subset into a standalone no_std BakedBitmapFont Rust file
@@ -259,6 +259,8 @@ struct TestArgs {
 struct CodegenIrArgs {
     #[arg(long = "check")]
     check: bool,
+    #[arg(long = "check-widget-catalog")]
+    check_widget_catalog: bool,
     #[arg(long = "repo", default_value = ".")]
     repo: PathBuf,
 }
@@ -468,7 +470,15 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             let code = if outcome.passed { EXIT_OK } else { EXIT_GATE };
             Ok((format!("{}\n", outcome.text), code))
         }
-        Commands::CodegenIr(args) => codegen_ir::run_codegen_ir(&args.repo, args.check),
+        Commands::CodegenIr(args) => match (args.check, args.check_widget_catalog) {
+            (false, true) => codegen_ir::run_check_widget_catalog(&args.repo),
+            (true, true) => {
+                let (ir_out, ir_code) = codegen_ir::run_codegen_ir(&args.repo, true)?;
+                let (cat_out, cat_code) = codegen_ir::run_check_widget_catalog(&args.repo)?;
+                Ok((format!("{ir_out}{cat_out}"), ir_code.max(cat_code)))
+            }
+            (check, false) => codegen_ir::run_codegen_ir(&args.repo, check),
+        },
         Commands::BakeFont(args) => bake_font::run_bake_font(&args),
         Commands::ExportOhosIntents(args) => ohos_intents::run_export_ohos_intents(&args),
     }
@@ -623,6 +633,50 @@ mod tests {
                 addr: "127.0.0.1:9345".into(),
                 token_env: "UPSTREAM_APP_TOKEN".into(),
             }
+        );
+    }
+
+    #[test]
+    fn codegen_ir_supports_check_widget_catalog_flag_and_combined_mode() {
+        let help = help_text();
+        assert!(help.contains("codegen-ir"), "{help}");
+
+        let (ir_help, ir_help_code) =
+            run_with_status(&["codegen-ir".into(), "--help".into()]).unwrap();
+        assert_eq!(ir_help_code, EXIT_OK);
+        assert!(ir_help.contains("--check-widget-catalog"), "{ir_help}");
+
+        // Combined mode propagates EXIT_GATE (max) on an empty temp repo without writing files.
+        let dir =
+            std::env::temp_dir().join(format!("forma-cli-catalog-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = run_with_status(&[
+            "codegen-ir".into(),
+            "--check".into(),
+            "--check-widget-catalog".into(),
+            "--repo".into(),
+            dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_IO, "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Combined mode succeeds with EXIT_OK (max(0, 0)) on the aligned workspace root.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (ok_out, ok_code) = run_with_status(&[
+            "codegen-ir".into(),
+            "--check".into(),
+            "--check-widget-catalog".into(),
+            "--repo".into(),
+            repo_root.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(ok_code, EXIT_OK, "{ok_out}");
+        assert!(ok_out.contains("codegen-ir --check OK"), "{ok_out}");
+        assert!(
+            ok_out.contains("codegen-ir --check-widget-catalog OK"),
+            "{ok_out}"
         );
     }
 }

@@ -57,6 +57,10 @@ jobs:
       - name: codegen-ir --check
         run: cargo run -q -p forma-cli -- codegen-ir --check
 
+      # Single-source-of-truth Forma-TS vs forma-rust-dsl widget catalog zero-diff gate (SPEC-V4-05-R2).
+      - name: codegen-ir --check-widget-catalog
+        run: cargo run -q -p forma-cli -- codegen-ir --check-widget-catalog
+
       # Cross-DLP headless semantic + EI-01..08 + APCA sweep (7 DLPs × 2 schemes × 3 scales × 2 viewports).
       - name: matrix-dlp
         run: cargo run -q -p forma-cli -- test --matrix-dlp
