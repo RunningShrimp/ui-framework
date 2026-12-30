@@ -31,7 +31,7 @@ Options:
   --out <dir>            Output directory for entry-unsigned.hap (and entry-signed.hap in --sign-and-test)
                          (default: /tmp/forma-ohos-host-build)
   --sign-and-test        Generate ephemeral external dev certs, sign HAP, boot emulator, install, launch,
-                         verify rust_so=1 + SURFACE_CREATED + dark=0 ax=3 + dark=1 ax=3 + FHMC_ROUNDTRIP ok=true,
+                         verify rust_so=1 + SURFACE_CREATED + dark=0 ax=3 + dark=1 ax=3 + AVOID_AREA ok=true + TEXT_INPUT ok=true + FHMC_ROUNDTRIP ok=true,
                          uninstall, and stop emulator
   --emulator <name>      DevEco emulator name (default: "Mate 90 Pro")
   --hdc-port <port>      Local hdc TCP port (default: 10002)
@@ -466,6 +466,26 @@ function runE2eProbe(attempt) {
     if (typeof host.setDarkMode === 'function') {
       darkOk = host.setDarkMode(true) === true;
     }
+    let avoidOk = false;
+    if (typeof host.onAvoidArea === 'function') {
+      avoidOk = Boolean(host.onAvoidArea('{"type":"system","top":88,"right":0,"bottom":88,"left":0}'));
+    }
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_AVOID_AREA ok=%{public}s',
+      avoidOk ? 'true' : 'false'
+    );
+    let textOk = false;
+    if (typeof host.onTextInput === 'function') {
+      textOk = Boolean(host.onTextInput('Forma鸿蒙'));
+    }
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_TEXT_INPUT ok=%{public}s',
+      textOk ? 'true' : 'false'
+    );
     let fhmcBytes = 0;
     let fhmcRestored = false;
     if (typeof host.exportContinuity === 'function' && typeof host.restoreContinuity === 'function') {
@@ -716,17 +736,50 @@ printf 'probe\n' > "$WORK_DIR/probe.txt"
 python3 - "$HDC" "$TARGET" "$WORK_DIR/probe.txt" <<'PY'
 import subprocess, sys, time
 hdc, target, src = sys.argv[1], sys.argv[2], sys.argv[3]
-for attempt in range(1, 7):
+max_attempts = 15
+last_rc = "unknown"
+last_stdout = ""
+last_stderr = ""
+for attempt in range(1, max_attempts + 1):
     try:
-        r = subprocess.run([hdc, "-t", target, "file", "send", src, "/data/local/tmp/forma_ohos_probe.txt"],
-                           capture_output=True, text=True, timeout=10)
+        r = subprocess.run(
+            [hdc, "-t", target, "file", "send", src, "/data/local/tmp/forma_ohos_probe.txt"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        last_rc = r.returncode
+        last_stdout = r.stdout.strip()
+        last_stderr = r.stderr.strip()
         if r.returncode == 0 and "finish" in r.stdout.lower():
             sys.exit(0)
-    except subprocess.TimeoutExpired:
-        pass
-    subprocess.run([hdc, "tconn", target, "-remove"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2)
-    subprocess.run([hdc, "tconn", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        last_rc = "timeout"
+        last_stdout = (
+            exc.stdout.decode("utf-8", "replace").strip()
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "").strip()
+        )
+        last_stderr = (
+            exc.stderr.decode("utf-8", "replace").strip()
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "").strip()
+        )
+    print(
+        f"WARN: hdc probe attempt {attempt}/{max_attempts} failed "
+        f"rc={last_rc} stdout={last_stdout!r} stderr={last_stderr!r}",
+        file=sys.stderr,
+    )
+    if attempt < max_attempts:
+        backoff = min(2 + attempt // 3, 5)
+        subprocess.run([hdc, "tconn", target, "-remove"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(backoff)
+        subprocess.run([hdc, "tconn", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(
+    f"ERROR: hdc probe exhausted {max_attempts} attempts "
+    f"rc={last_rc} stdout={last_stdout!r} stderr={last_stderr!r}",
+    file=sys.stderr,
+)
 sys.exit(1)
 PY
 
@@ -786,6 +839,8 @@ for _ in $(seq 1 "$RUN_WAIT_SECS"); do
     && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' \
     && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' \
     && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_AVOID_AREA ok=true' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_TEXT_INPUT ok=true' \
     && echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true'; then
     ALL_OK=1
     break
@@ -803,6 +858,8 @@ if [[ "$ALL_OK" -ne 1 ]]; then
   echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' || MISSING="${MISSING} SURFACE_CREATED"
   echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=0 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=0_ax=3"
   echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend.*dark=1 ax=3([^0-9]|$)' || MISSING="${MISSING} dark=1_ax=3"
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_AVOID_AREA ok=true' || MISSING="${MISSING} AVOID_AREA_ok=true"
+  echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_TEXT_INPUT ok=true' || MISSING="${MISSING} TEXT_INPUT_ok=true"
   echo "$HILOG_OUT" | grep -Eq 'FORMA_OHOS_FHMC_ROUNDTRIP bytes=[1-9][0-9]* ok=true' || MISSING="${MISSING} FHMC_ROUNDTRIP_ok=true"
   echo "=== diagnostic hilog ===" >&2
   "$HDC" -t "$TARGET" shell "hilog -x | grep -E 'NativeModuleManager|dlopen|forma_ohos_host|Error|JSERROR|FORMA_OHOS' | tail -n 200; echo RC=\$?" >&2 || true
@@ -810,4 +867,4 @@ if [[ "$ALL_OK" -ne 1 ]]; then
   exit 1
 fi
 
-echo "PASS: rust_so=1, SURFACE_CREATED, dark=0 ax=3, dark=1 ax=3, and FHMC_ROUNDTRIP ok=true observed on $EMU_NAME"
+echo "PASS: rust_so=1, SURFACE_CREATED, dark=0 ax=3, dark=1 ax=3, AVOID_AREA ok=true, TEXT_INPUT ok=true, and FHMC_ROUNDTRIP ok=true observed on $EMU_NAME"

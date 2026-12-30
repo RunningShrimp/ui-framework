@@ -4,13 +4,15 @@
 # Default mode (no simulator boot):
 #   1. swift test --package-path examples/forma-ios-host
 #   2. xcrun --sdk iphonesimulator swiftc -typecheck (arm64-apple-ios17.0-simulator, Swift 6)
+#      on FormaIosHost sources and Tests/FormaUIKitSimProbe/main.swift
 #   3. RUSTFLAGS='-D warnings' cargo check --target aarch64-apple-ios-sim -p forma-platform --features gpu
 #
 # Live simulator mode (--run-sim):
 #   Runs all default checks, optionally runs scripts/check-ios-rquickjs.sh,
 #   builds forma-platform --lib unit tests for aarch64-apple-ios-sim, boots an
 #   available iPhone simulator if not already Booted (with EXIT-trap shutdown),
-#   and executes the test binary via `xcrun simctl spawn`.
+#   executes the Rust test binary via `xcrun simctl spawn`, and compiles + runs
+#   Tests/FormaUIKitSimProbe/main.swift inside the booted simulator.
 
 set -euo pipefail
 
@@ -21,6 +23,7 @@ TARGET="aarch64-apple-ios-sim"
 IOS_SIM_TRIPLE="arm64-apple-ios17.0-simulator"
 HOST_PKG="$REPO_ROOT/examples/forma-ios-host"
 HOST_SRC_DIR="$HOST_PKG/Sources/FormaIosHost"
+PROBE_MAIN="$HOST_PKG/Tests/FormaUIKitSimProbe/main.swift"
 DEFAULT_DEVICE_NAME="iPhone 18 Pro"
 
 RUN_SIM=0
@@ -29,6 +32,7 @@ SKIP_RQUICKJS=0
 BOOTED_UDID=""
 BOOTED_BY_SCRIPT=0
 TMP_JSON=""
+TMP_UIKIT_BIN=""
 
 step() { echo "[check-ios-sim] $*"; }
 die() { echo "[check-ios-sim] ERROR: $*" >&2; exit 1; }
@@ -40,12 +44,12 @@ Usage: scripts/check-ios-sim.sh [OPTIONS]
 Default mode (does NOT boot any iOS Simulator):
   1. swift test --package-path examples/forma-ios-host
   2. xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios17.0-simulator -swift-version 6
-     on examples/forma-ios-host/Sources/FormaIosHost/*.swift
+     on examples/forma-ios-host/Sources/FormaIosHost/*.swift and Tests/FormaUIKitSimProbe/main.swift
   3. RUSTFLAGS='-D warnings' cargo check --target aarch64-apple-ios-sim -p forma-platform --features gpu
 
 Options:
-  --run-sim                 Run checks above plus rquickjs check and forma-platform --lib
-                            tests inside an iOS Simulator
+  --run-sim                 Run checks above plus rquickjs check, forma-platform --lib
+                            tests, and FormaUIKitSimProbe inside an iOS Simulator
   --device <name-or-udid>   Select simulator by exact UDID or exact device name
                             (requires --run-sim; defaults to "iPhone 18 Pro" or first
                             available iPhone simulator)
@@ -57,6 +61,9 @@ EOF
 cleanup() {
   if [[ -n "$TMP_JSON" ]]; then
     rm -f "$TMP_JSON"
+  fi
+  if [[ -n "$TMP_UIKIT_BIN" ]]; then
+    rm -f "$TMP_UIKIT_BIN"
   fi
   if [[ "$BOOTED_BY_SCRIPT" -eq 1 && -n "$BOOTED_UDID" ]]; then
     step "shutting down simulator $BOOTED_UDID (trap)"
@@ -118,7 +125,7 @@ cd "$REPO_ROOT"
 
 TOTAL_STEPS=3
 if [[ "$RUN_SIM" -eq 1 ]]; then
-  TOTAL_STEPS=6
+  TOTAL_STEPS=7
 fi
 
 # ── 1. Host SwiftPM unit tests ──
@@ -132,7 +139,9 @@ while IFS= read -r swift_file; do
   SWIFT_SRCS+=("$swift_file")
 done < <(find "$HOST_SRC_DIR" -maxdepth 1 -name '*.swift' | sort)
 [[ "${#SWIFT_SRCS[@]}" -gt 0 ]] || die "no Swift sources found under $HOST_SRC_DIR"
+[[ -f "$PROBE_MAIN" ]] || die "UIKit simulator probe missing: $PROBE_MAIN"
 xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 "${SWIFT_SRCS[@]}"
+xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 "${SWIFT_SRCS[@]}" "$PROBE_MAIN"
 
 # ── 3. Rust forma-platform check for aarch64-apple-ios-sim ──
 step "3/${TOTAL_STEPS} cargo check --target $TARGET -p forma-platform --features gpu"
@@ -264,5 +273,23 @@ fi
 
 step "spawn: xcrun simctl spawn $SIM_UDID $TEST_BIN --color never"
 xcrun simctl spawn "$SIM_UDID" "$TEST_BIN" --color never
+
+# ── 7. Compile and run FormaUIKitSimProbe inside simulator ──
+step "7/${TOTAL_STEPS} compile and run FormaUIKitSimProbe ($IOS_SIM_TRIPLE, Swift 6)"
+TMP_UIKIT_BIN=$(mktemp "${TMPDIR:-/tmp}/forma-ios-uikit-probe.XXXXXX")
+xcrun --sdk iphonesimulator swiftc \
+  -target "$IOS_SIM_TRIPLE" \
+  -swift-version 6 \
+  -framework UIKit \
+  -framework QuartzCore \
+  "${SWIFT_SRCS[@]}" \
+  "$PROBE_MAIN" \
+  -o "$TMP_UIKIT_BIN"
+step "spawn: xcrun simctl spawn $SIM_UDID $TMP_UIKIT_BIN"
+PROBE_OUT=$(xcrun simctl spawn "$SIM_UDID" "$TMP_UIKIT_BIN")
+echo "$PROBE_OUT"
+if ! printf '%s\n' "$PROBE_OUT" | grep -qF 'FORMA_IOS_UIKIT_SIM_PROBE PASS'; then
+  die "FormaUIKitSimProbe output missing expected 'FORMA_IOS_UIKIT_SIM_PROBE PASS' marker"
+fi
 
 step "PASS: device='$SIM_NAME' udid=$SIM_UDID test_bin=$TEST_BIN sim_shutdown=$SIM_SHUTDOWN_POLICY"

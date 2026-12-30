@@ -1,5 +1,7 @@
 //! Win32 坐标解包、修饰键/按键/触控/UIA 映射与 UTF-16 代理对解码(纯逻辑,全平台可测)。
 
+#[cfg(any(windows, test))]
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use forma_kernel::{
@@ -7,6 +9,8 @@ use forma_kernel::{
     NativeBackdrop, NodeId, PointerButton, Role, TouchBatch, TouchPoint,
 };
 use forma_runtime::AxAction;
+#[cfg(any(windows, test))]
+use forma_runtime::ImeCursorRect;
 
 use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
@@ -497,6 +501,35 @@ impl Utf16CharDecoder {
     }
 }
 
+/// 按窗口句柄解析 IME 光标矩形:优先返回窗口专属值,缺失时回退默认值。
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn resolve_ime_cursor_rect(
+    rects: &BTreeMap<isize, ImeCursorRect>,
+    default_rect: Option<ImeCursorRect>,
+    hwnd: isize,
+) -> Option<ImeCursorRect> {
+    rects.get(&hwnd).copied().or(default_rect)
+}
+
+/// 将 IME 光标矩形解析为候选窗左上角锚点 `(x, y + height)`;任一分量非有限时返回 `None`。
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn ime_caret_point(rect: ImeCursorRect) -> Option<(i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.height.is_finite()
+        || !(rect.y + rect.height).is_finite()
+    {
+        return None;
+    }
+    // Use f64 so i32::MAX stays exact (i32::MAX as f32 rounds up to 2^31).
+    let clamp_i32 = |v: f64| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let x = clamp_i32(f64::from(rect.x));
+    let y = clamp_i32(f64::from(rect.y) + f64::from(rect.height));
+    Some((x, y))
+}
+
 /// 判断消息泵产出的事件是否应保留(`Close` 在窗口句柄移出表后仍须投递)。
 #[cfg(any(windows, test))]
 #[must_use]
@@ -833,5 +866,87 @@ mod tests {
         state.clear();
         assert!(state.elements().is_empty());
         assert_eq!(state.focus(), None);
+    }
+
+    #[test]
+    fn resolve_ime_cursor_rect_prefers_window_entry_and_falls_back_to_default() {
+        let default_rect = ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        let win_a_rect = ImeCursorRect {
+            x: 120.0,
+            y: 240.0,
+            width: 3.0,
+            height: 18.0,
+        };
+        let mut rects = BTreeMap::new();
+        assert_eq!(resolve_ime_cursor_rect(&rects, None, 0x1001), None);
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1001),
+            Some(default_rect)
+        );
+        rects.insert(0x1001, win_a_rect);
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1001),
+            Some(win_a_rect)
+        );
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1002),
+            Some(default_rect)
+        );
+        assert_eq!(resolve_ime_cursor_rect(&rects, None, 0x1002), None);
+    }
+
+    #[test]
+    fn ime_caret_point_rejects_non_finite_and_rounds_clamped_coordinates() {
+        assert_eq!(
+            ime_caret_point(ImeCursorRect {
+                x: 12.6,
+                y: 20.2,
+                width: 2.0,
+                height: 18.4,
+            }),
+            Some((13, 39))
+        );
+        assert_eq!(
+            ime_caret_point(ImeCursorRect {
+                x: -1e20,
+                y: 1e20,
+                width: 1.0,
+                height: 0.0,
+            }),
+            Some((i32::MIN, i32::MAX))
+        );
+        for bad in [
+            ImeCursorRect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 1.0,
+                height: 10.0,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: f32::INFINITY,
+                width: 1.0,
+                height: 10.0,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: f32::NEG_INFINITY,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: f32::MAX,
+                width: 1.0,
+                height: f32::MAX,
+            },
+        ] {
+            assert_eq!(ime_caret_point(bad), None);
+        }
     }
 }

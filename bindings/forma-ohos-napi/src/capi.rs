@@ -21,6 +21,7 @@ const ERR_PANIC: i32 = -6;
 const ERR_INVALID_UTF8: i32 = -7;
 
 const MAX_AVOID_AREA_JSON_LEN: usize = 4096;
+const MAX_TEXT_INPUT_LEN: usize = 4096;
 const ALLOWED_ROUTES: &[&str] = &["/", "/home", "/detail"];
 
 fn catch_i32<F: FnOnce() -> i32>(f: F) -> i32 {
@@ -189,6 +190,34 @@ pub unsafe extern "C" fn forma_ohos_session_on_avoid_area(
         };
         match crate::on_avoid_area(session_id, json_str) {
             Ok(()) => 0,
+            Err(_) => ERR_RUNTIME,
+        }
+    })
+}
+
+/// Forward committed UTF-8 text input to the focused node in a live session.
+/// Returns `1` when handled, `0` when ignored (no focused text target), or `< 0` on error.
+///
+/// # Safety
+/// `text_ptr` must point to at least `text_len` readable bytes for the duration of this call.
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_text_input(
+    session_id: u32,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> i32 {
+    catch_i32(|| {
+        let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+            Ok(slice) => slice,
+            Err(code) => return code,
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return ERR_INVALID_UTF8;
+        };
+        match crate::dispatch_text_input(session_id, text) {
+            Ok(true) => 1,
+            Ok(false) => 0,
             Err(_) => ERR_RUNTIME,
         }
     })
@@ -536,6 +565,57 @@ mod tests {
             );
             assert_eq!(
                 forma_ohos_session_on_avoid_area(sid, avoid_json.as_ptr(), avoid_json.len()),
+                ERR_RUNTIME
+            );
+        }
+    }
+
+    #[test]
+    fn capi_on_text_input_validates_inputs_and_dispatches_utf8_cjk() {
+        let cjk = "Forma鸿蒙";
+        let oversized = vec![b'a'; MAX_TEXT_INPUT_LEN + 1];
+        let bad_utf8 = [0xFFu8, 0xFEu8];
+
+        // SAFETY: All pointers in this test reference valid local stack/heap storage or null guards.
+        unsafe {
+            assert_eq!(
+                forma_ohos_session_on_text_input(u32::MAX, cjk.as_ptr(), cjk.len()),
+                ERR_RUNTIME
+            );
+
+            let sid_raw = forma_ohos_session_create(320, 240, 0xBEEF);
+            assert!(sid_raw > 0, "expected positive session id, got {sid_raw}");
+            let sid = u32::try_from(sid_raw).unwrap();
+            assert_eq!(forma_ohos_session_mount_demo(sid, 0), 0);
+
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, ptr::null(), 4),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, ptr::null(), 0),
+                ERR_NULL_PTR
+            );
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), 0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, bad_utf8.as_ptr(), bad_utf8.len()),
+                ERR_INVALID_UTF8
+            );
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, oversized.as_ptr(), oversized.len()),
+                ERR_INVALID_ARG
+            );
+            assert!(
+                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()) >= 0,
+                "expected valid UTF-8 CJK input on live session to succeed"
+            );
+
+            assert_eq!(forma_ohos_session_close(sid), 0);
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()),
                 ERR_RUNTIME
             );
         }

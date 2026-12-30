@@ -27,6 +27,7 @@ constexpr const char* kLogTag = "FORMA_OHOS";
 constexpr uint64_t kMaxSurfaceDim = 8192;
 constexpr uint64_t kHalfScaleThreshold = 1024;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
+constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
 constexpr int kFenceTimeoutMs = 1000;
 
@@ -41,6 +42,7 @@ struct RustOhosApi {
     int64_t (*tick)(uint32_t session_id) = nullptr;
     int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
     int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
+    int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*mount_demo)(uint32_t session_id, uint8_t dark) = nullptr;
     int64_t (*render_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
     int64_t (*export_fhmc)(uint32_t session_id, uint8_t* out_buf, size_t out_cap) = nullptr;
@@ -167,6 +169,7 @@ static void InitRustApiOnce() {
         LoadSym(handle, "forma_ohos_session_tick", &api.tick) &&
         LoadSym(handle, "forma_ohos_session_set_dark_mode", &api.set_dark_mode) &&
         LoadSym(handle, "forma_ohos_session_on_avoid_area", &api.on_avoid_area) &&
+        LoadSym(handle, "forma_ohos_session_on_text_input", &api.on_text_input) &&
         LoadSym(handle, "forma_ohos_session_mount_demo", &api.mount_demo) &&
         LoadSym(handle, "forma_ohos_session_render_rgba", &api.render_rgba) &&
         LoadSym(handle, "forma_ohos_session_export_fhmc", &api.export_fhmc) &&
@@ -786,6 +789,47 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeBool(env, false);
+    }
+    napi_valuetype value_type = napi_undefined;
+    if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_string) {
+        return MakeBool(env, false);
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
+        len == 0 || len > kMaxTextInputLen) {
+        return MakeBool(env, false);
+    }
+    OwnedArray<char> buf;
+    if (!buf.alloc(len + 1)) {
+        return MakeBool(env, false);
+    }
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &written) != napi_ok ||
+        written == 0 || written > kMaxTextInputLen) {
+        return MakeBool(env, false);
+    }
+    buf.data()[written] = '\0';
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || sid == 0) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc =
+        api->on_text_input(sid, reinterpret_cast<const uint8_t*>(buf.data()), written);
+    return MakeBool(env, rc >= 0);
+}
+
 napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2] = {};
@@ -988,6 +1032,7 @@ napi_value JsGetStatus(napi_env env, napi_callback_info info) {
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"onAvoidArea", nullptr, JsOnAvoidArea, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onWindowResize", nullptr, JsOnWindowResize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDarkMode", nullptr, JsSetDarkMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportContinuity", nullptr, JsExportContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -121,6 +121,18 @@ mod stub {
             /// 空壳 IME 候选窗光标矩形更新。
             pub fn update_ime_caret_rect(&mut self, _rect: ImeCursorRect) {}
 
+            /// 空壳按窗口 IME 候选窗光标矩形更新。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn update_window_ime_caret_rect(
+                &mut self,
+                _window: WindowId,
+                _rect: ImeCursorRect,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
             /// 空壳 AccessKit v3 语义更新应用。
             ///
             /// # Errors
@@ -223,6 +235,10 @@ mod tests {
             Err(FormaError::CapabilityDenied { .. })
         ));
         assert!(s.take_menu_commands().is_empty());
+        assert!(matches!(
+            s.update_window_ime_caret_rect(WindowId(1), forma_runtime::ImeCursorRect::default()),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
         assert!(matches!(
             s.apply_accesskit(&[]),
             Err(FormaError::CapabilityDenied { .. })

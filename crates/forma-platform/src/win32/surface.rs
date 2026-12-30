@@ -195,10 +195,32 @@ impl Win32Surface {
         ffi::set_dark_titlebar(hwnd, dark)
     }
 
-    /// 更新 Win32 IME 候选窗光标矩形。
+    /// 更新 Win32 IME 候选窗光标矩形(优先路由到当前聚焦窗口,避免多窗口相互覆盖)。
     pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
         self.ime.set_cursor_rect(rect);
-        ffi::set_ime_cursor_rect(rect);
+        if let Some((_, &hwnd)) = self
+            .open_windows
+            .iter()
+            .find(|(win_id, _)| self.core.get(WindowId(**win_id)).is_some_and(|w| w.focused))
+        {
+            ffi::set_window_ime_cursor_rect(hwnd, rect);
+        } else {
+            ffi::set_ime_cursor_rect(rect);
+        }
+    }
+
+    /// 更新指定 Win32 窗口的 IME 候选窗光标矩形，避免多窗口相互覆盖。
+    ///
+    /// # Errors
+    /// 窗口未知或已关闭时返回 [`FormaError::InvalidOperation`]。
+    pub fn update_window_ime_caret_rect(
+        &mut self,
+        window: WindowId,
+        rect: ImeCursorRect,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::set_window_ime_cursor_rect(hwnd, rect);
+        Ok(())
     }
 
     /// 排空 IME 事件队列。
@@ -578,9 +600,11 @@ impl Surface for Win32Surface {
             }
             self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
-            if self.open_windows.is_empty() {
+            let all_closed = self.open_windows.is_empty();
+            if all_closed {
                 self.ax_state.clear();
             }
+            ffi::clear_ime_state_for_window(hwnd, all_closed);
             ffi::destroy(id.0, hwnd);
         }
         Ok(())
@@ -847,6 +871,10 @@ mod tests {
         ));
         assert!(matches!(
             surface.set_dark_titlebar(unknown, true),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.update_window_ime_caret_rect(unknown, ImeCursorRect::default()),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert_eq!(surface.read_clipboard(unknown), None);
@@ -1386,5 +1414,93 @@ mod tests {
         assert!(surface.close(id).is_ok());
         assert!(surface.accessibility_elements().is_empty());
         assert_eq!(surface.accessibility_focus(), None);
+    }
+
+    #[test]
+    fn win32_surface_per_window_ime_caret_rect_is_isolated_across_lifecycle() {
+        let mut surface = Win32Surface::new().expect("Win32Surface::new");
+        let w1 = surface
+            .open(&WindowSpec::new("IME Window 1", 320, 240))
+            .expect("open w1");
+        let w2 = surface
+            .open(&WindowSpec::new("IME Window 2", 320, 240))
+            .expect("open w2");
+        let hwnd1 = surface.handle(w1).expect("hwnd1");
+        let hwnd2 = surface.handle(w2).expect("hwnd2");
+        surface.pump_os();
+        // Reset focus deterministically so the fallback path exercises default_ime_cursor_rect.
+        surface.translate(ffi::RawEvent {
+            id: w1.0,
+            kind: ffi::RawKind::Focus { focused: false },
+        });
+        surface.translate(ffi::RawEvent {
+            id: w2.0,
+            kind: ffi::RawKind::Focus { focused: false },
+        });
+
+        let default_rect = ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 2.0,
+            height: 14.0,
+        };
+        let rect1 = ImeCursorRect {
+            x: 110.0,
+            y: 120.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        let rect2 = ImeCursorRect {
+            x: 210.0,
+            y: 220.0,
+            width: 2.0,
+            height: 18.0,
+        };
+        let rect2_focused = ImeCursorRect {
+            x: 310.0,
+            y: 320.0,
+            width: 2.0,
+            height: 20.0,
+        };
+
+        surface.update_ime_caret_rect(default_rect);
+        assert_eq!(ffi::default_ime_cursor_rect_for_test(), Some(default_rect));
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd1), None);
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), None);
+
+        surface
+            .update_window_ime_caret_rect(w1, rect1)
+            .expect("set w1 rect");
+        surface
+            .update_window_ime_caret_rect(w2, rect2)
+            .expect("set w2 rect");
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd1), Some(rect1));
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), Some(rect2));
+        assert_eq!(ffi::default_ime_cursor_rect_for_test(), Some(default_rect));
+
+        // Focused update routes to the focused HWND without touching the other HWND or default.
+        surface.translate(ffi::RawEvent {
+            id: w2.0,
+            kind: ffi::RawKind::Focus { focused: true },
+        });
+        surface.update_ime_caret_rect(rect2_focused);
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd1), Some(rect1));
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), Some(rect2_focused));
+        assert_eq!(ffi::default_ime_cursor_rect_for_test(), Some(default_rect));
+
+        // Closing w1 clears only w1; w2 and default remain intact.
+        surface.close(w1).expect("close w1");
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd1), None);
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), Some(rect2_focused));
+        assert_eq!(ffi::default_ime_cursor_rect_for_test(), Some(default_rect));
+        assert!(matches!(
+            surface.update_window_ime_caret_rect(w1, rect1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // Closing the final window clears both its entry and the default fallback rect.
+        surface.close(w2).expect("close w2");
+        assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), None);
+        assert_eq!(ffi::default_ime_cursor_rect_for_test(), None);
     }
 }

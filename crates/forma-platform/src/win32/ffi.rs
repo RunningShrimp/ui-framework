@@ -87,9 +87,9 @@ use crate::win32::decode::{
     SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, UIA_WINDOW_CONTROL_TYPE_ID,
     Utf16CharDecoder, Win32HostAxState, classify_imm_buffer_bytes, classify_setting_change,
     decode_apps_use_light_theme, decode_win32_modifiers, decode_win32_pointer_button,
-    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, logical_to_physical,
-    push_bounded_fifo, setting_change_events, signed_hiword, signed_loword,
-    take_ime_end_should_cancel, uia_control_type_id,
+    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, ime_caret_point,
+    logical_to_physical, push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events,
+    signed_hiword, signed_loword, take_ime_end_should_cancel, uia_control_type_id,
 };
 
 const _: () = {
@@ -748,7 +748,8 @@ struct UiState {
     menu_commands: BTreeMap<isize, BTreeMap<u16, String>>,
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
     ime_committed: BTreeMap<isize, bool>,
-    ime_cursor_rect: Option<ImeCursorRect>,
+    ime_cursor_rects: BTreeMap<isize, ImeCursorRect>,
+    default_ime_cursor_rect: Option<ImeCursorRect>,
 }
 
 thread_local! {
@@ -761,7 +762,8 @@ thread_local! {
             menu_commands: BTreeMap::new(),
             utf16_decoders: BTreeMap::new(),
             ime_committed: BTreeMap::new(),
-            ime_cursor_rect: None,
+            ime_cursor_rects: BTreeMap::new(),
+            default_ime_cursor_rect: None,
         })
     };
 }
@@ -864,6 +866,10 @@ unsafe extern "system" fn wnd_proc(
                         state.menu_commands.remove(&key);
                         state.utf16_decoders.remove(&key);
                         state.ime_committed.remove(&key);
+                        state.ime_cursor_rects.remove(&key);
+                        if state.windows.is_empty() {
+                            state.default_ime_cursor_rect = None;
+                        }
                         state.windows.len()
                     });
                     if remaining == 0 {
@@ -1120,7 +1126,17 @@ unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
 }
 
 unsafe fn apply_ime_window_position(hwnd: HWND) {
-    let Some(rect) = UI.with(|ui| ui.borrow().ime_cursor_rect) else {
+    let Some((x, y)) = UI
+        .with(|ui| {
+            let state = ui.borrow();
+            resolve_ime_cursor_rect(
+                &state.ime_cursor_rects,
+                state.default_ime_cursor_rect,
+                hwnd as isize,
+            )
+        })
+        .and_then(ime_caret_point)
+    else {
         return;
     };
     // SAFETY: caller provides a live HWND on the window thread.
@@ -1130,10 +1146,7 @@ unsafe fn apply_ime_window_position(hwnd: HWND) {
     }
     let form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
-        ptCurrentPos: POINT {
-            x: rect.x.round() as i32,
-            y: (rect.y + rect.height).round() as i32,
-        },
+        ptCurrentPos: POINT { x, y },
         rcArea: RECT {
             left: 0,
             top: 0,
@@ -1381,9 +1394,43 @@ pub(crate) fn attach_gpu_window(
     unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
 }
 
-/// 更新 Win32 IME 候选窗光标矩形。
+/// 更新默认 Win32 IME 候选窗光标矩形(无窗口专属值时作为回退)。
 pub fn set_ime_cursor_rect(rect: ImeCursorRect) {
-    UI.with(|ui| ui.borrow_mut().ime_cursor_rect = Some(rect));
+    UI.with(|ui| ui.borrow_mut().default_ime_cursor_rect = Some(rect));
+}
+
+/// 更新指定 Win32 窗口的 IME 候选窗光标矩形,避免多窗口相互覆盖。
+pub fn set_window_ime_cursor_rect(hwnd: isize, rect: ImeCursorRect) {
+    if hwnd == 0 {
+        return;
+    }
+    UI.with(|ui| {
+        ui.borrow_mut().ime_cursor_rects.insert(hwnd, rect);
+    });
+}
+
+/// 清理指定 Win32 窗口的 IME 光标与提交状态;当 `clear_default` 为 `true` 时同步清空默认光标矩形。
+pub fn clear_ime_state_for_window(hwnd: isize, clear_default: bool) {
+    UI.with(|ui| {
+        let mut state = ui.borrow_mut();
+        if hwnd != 0 {
+            state.ime_cursor_rects.remove(&hwnd);
+            state.ime_committed.remove(&hwnd);
+        }
+        if clear_default {
+            state.default_ime_cursor_rect = None;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
+    UI.with(|ui| ui.borrow().ime_cursor_rects.get(&hwnd).copied())
+}
+
+#[cfg(test)]
+pub(crate) fn default_ime_cursor_rect_for_test() -> Option<ImeCursorRect> {
+    UI.with(|ui| ui.borrow().default_ime_cursor_rect)
 }
 
 /// 读取 Win32 剪贴板 `CF_UNICODETEXT`（按 `GlobalSize` 有界读取，防越界与 2 MiB ASCII 截断）。
@@ -1711,6 +1758,10 @@ pub fn destroy(id: u64, hwnd: isize) {
             state.menu_commands.remove(&hwnd);
             state.utf16_decoders.remove(&hwnd);
             state.ime_committed.remove(&hwnd);
+            state.ime_cursor_rects.remove(&hwnd);
+            if state.windows.is_empty() {
+                state.default_ime_cursor_rect = None;
+            }
         }
     });
 }
@@ -2254,5 +2305,49 @@ mod tests {
             assert!(uia_snapshot_for(hwnd).is_none());
             assert_eq!(snap.lock().unwrap().hwnd, 0);
         }
+    }
+
+    #[test]
+    fn set_and_clear_window_ime_cursor_rect_isolate_state_and_ignore_null_hwnd() {
+        let h1: isize = 0x5101;
+        let h2: isize = 0x5102;
+        let default_rect = ImeCursorRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        };
+        let r1 = ImeCursorRect {
+            x: 11.0,
+            y: 22.0,
+            width: 3.0,
+            height: 14.0,
+        };
+        let r2 = ImeCursorRect {
+            x: 33.0,
+            y: 44.0,
+            width: 3.0,
+            height: 16.0,
+        };
+
+        clear_ime_state_for_window(0, true);
+        set_window_ime_cursor_rect(0, r1);
+        assert_eq!(ime_cursor_rect_for_window(0), None);
+
+        set_ime_cursor_rect(default_rect);
+        set_window_ime_cursor_rect(h1, r1);
+        set_window_ime_cursor_rect(h2, r2);
+        assert_eq!(ime_cursor_rect_for_window(h1), Some(r1));
+        assert_eq!(ime_cursor_rect_for_window(h2), Some(r2));
+        assert_eq!(default_ime_cursor_rect_for_test(), Some(default_rect));
+
+        clear_ime_state_for_window(h1, false);
+        assert_eq!(ime_cursor_rect_for_window(h1), None);
+        assert_eq!(ime_cursor_rect_for_window(h2), Some(r2));
+        assert_eq!(default_ime_cursor_rect_for_test(), Some(default_rect));
+
+        clear_ime_state_for_window(h2, true);
+        assert_eq!(ime_cursor_rect_for_window(h2), None);
+        assert_eq!(default_ime_cursor_rect_for_test(), None);
     }
 }
