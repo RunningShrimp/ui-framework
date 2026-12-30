@@ -89,13 +89,13 @@ jobs:
           echo "uniffi entries in root Cargo.lock: $count"
           [ "$count" -eq 0 ]
 
-      # Lavapipe Vulkan software rasterizer (GPU tests) + GTK4 headers/libs (gtk feature link check).
-      - name: linux install vulkan lavapipe & gtk4 dev
+      # Lavapipe Vulkan software rasterizer (GPU tests) + weston (headless Wayland SceneDirect) + GTK4 headers/libs (gtk feature link check).
+      - name: linux install vulkan lavapipe, weston & gtk4 dev
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libgtk-4-dev
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers weston libgtk-4-dev
           if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
             echo "ERROR: Lavapipe Vulkan ICD not found under /usr/share/vulkan/icd.d/" >&2
             exit 1
@@ -107,6 +107,32 @@ jobs:
         run: |
           cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
           cargo test -p forma-platform --features "linux-wayland,fbdev"
+
+      # Wave 38: PR-blocking headless weston + Lavapipe zero-copy SceneDirect smoke test.
+      - name: linux wayland headless SceneDirect smoke
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          WESTON_PID=""
+          cleanup() {
+            if [ -n "$WESTON_PID" ]; then
+              kill "$WESTON_PID" 2>/dev/null || true
+              wait "$WESTON_PID" 2>/dev/null || true
+            fi
+            rm -rf "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          weston --backend=headless-backend.so --socket=forma-test --width=640 --height=480 &
+          WESTON_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/forma-test" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/forma-test"
+          WAYLAND_DISPLAY=forma-test cargo test -p forma-platform --features "linux-wayland,gpu" -- --ignored wayland_scene_direct_accepts_surface_with_zero_shm_writes --nocapture
 
       # Wave 36: gtk-ffi omits #[link(name = "gtk-4")], so also link-build --features gtk against libgtk-4-dev.
       - name: linux gtk-ffi test & gtk link check

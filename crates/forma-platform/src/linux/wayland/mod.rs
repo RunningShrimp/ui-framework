@@ -1,22 +1,29 @@
 //! 轻量 Linux Wayland 桌面后端（基于 `wayland-client 0.31` + `wayland-protocols 0.32`）。
 //!
 //! 职责边界：
-//! - 零 `unsafe`：全部 Wayland 协议通信经由 `wayland-client` 与 `wayland-protocols` (`xdg_shell`)，
-//!   `wl_shm` 双缓冲通过 `XDG_RUNTIME_DIR` 下创建后立即 `unlink` 的匿名临时文件 + `std::io::{Seek, Write}` 实现；
-//! - 协议状态机（`WaylandConfigureState` / `WaylandSeatState` / `DoubleBufferTracker` /
-//!   `resolve_wayland_socket_path` / `validate_xdg_runtime_dir`）、`wl_shm` 缓冲生命周期、
+//! - `unsafe` 严格隔离于 `wayland/ffi.rs`（ADR-018）：仅用于从 `client_system` `wayland-client`
+//!   提取原始 `(wl_display, wl_surface)` 指针并挂接 `GpuWindowBackend`；其余协议通信与状态机保持零 `unsafe`；
+//! - `wl_shm` 双缓冲通过 `XDG_RUNTIME_DIR` 下创建后立即 `unlink` 的匿名临时文件 + `std::io::{Seek, Write}` 实现；
+//! - 协议状态机（`WaylandConfigureState` / `WaylandSeatState` / `WaylandScaleState` / `WaylandPopupStack` /
+//!   `DoubleBufferTracker` / `resolve_wayland_socket_path` / `validate_xdg_runtime_dir`）、`wl_shm` 缓冲生命周期、
 //!   `zwp_text_input_v3` IME 桥接、有界剪贴板与 AT-SPI2 反向动作分派在所有宿主平台均可编译与单测；
 //! - 未配置 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或未启用
 //!   `target_os = "linux" + linux-wayland` 时，[`WaylandWindowSurface::connect_display`]
 //!   显式返回 [`FormaError::CapabilityDenied`]，绝不伪造成功。
 
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+mod ffi;
 mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 mod wire;
 
+pub use state::{WaylandPopupAnchor, WaylandPopupGravity, WaylandPopupSpec, WaylandResizeEdge};
+
 use std::collections::BTreeMap;
+#[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+use std::sync::Arc;
 use std::time::Instant;
 
 use forma_kernel::{
@@ -35,9 +42,9 @@ use crate::common::surface_core::SurfaceCore;
 
 use state::{WaylandFramePacer, WaylandSeatState, resolve_wayland_socket_path};
 
-/// 仅在 wire 提交成功后更新本地 CPU 备份与 `commit_count`，并清空脏区防无界增长。
+/// 仅在 wire 提交成功后更新本地 SHM 元数据与 `commit_count`，并清空脏区防无界增长（零像素副本）。
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-fn commit_cpu_backup_after_wire(
+fn record_shm_commit_after_wire(
     shm: &mut WaylandShmBuffer,
     rgba: &[u8],
     width: u32,
@@ -47,6 +54,23 @@ fn commit_cpu_backup_after_wire(
 ) -> Result<(), FormaError> {
     wire_result?;
     shm.commit_rgba_with_damage(rgba, width, height, damage, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+fn scene_direct_present_outcome(
+    skipped_before: u64,
+    skipped_after: u64,
+    damage_len: usize,
+) -> PresentOutcome {
+    if skipped_after > skipped_before {
+        PresentOutcome::SkippedStatic
+    } else if damage_len == 0 {
+        PresentOutcome::PresentedFull
+    } else {
+        PresentOutcome::PresentedPartial {
+            rects: u32::try_from(damage_len).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// Wayland 窗口装饰协商模式（`zxdg_decoration_manager_v1`）。
@@ -76,6 +100,10 @@ pub struct WaylandProtocolState {
     pub data_device_manager: bool,
     /// `zxdg_decoration_manager_v1` 已绑定。
     pub decoration_manager: bool,
+    /// `wp_fractional_scale_manager_v1` 已绑定。
+    pub fractional_scale: bool,
+    /// `wp_viewporter` 已绑定。
+    pub viewporter: bool,
     /// 协商后的窗口装饰模式。
     pub decoration_mode: WaylandDecorationMode,
     /// 逻辑宽度（dp）。
@@ -97,6 +125,8 @@ impl WaylandProtocolState {
             text_input_v3: true,
             data_device_manager: true,
             decoration_manager: true,
+            fractional_scale: false,
+            viewporter: false,
             decoration_mode: WaylandDecorationMode::ServerSide,
             logical_width: if width == 0 { 1 } else { width },
             logical_height: if height == 0 { 1 } else { height },
@@ -125,13 +155,13 @@ impl WaylandProtocolState {
     }
 }
 
-/// 轻量 `wl_shm` 像素缓冲生命周期与脏区队列（无 GTK4/GLib/Pango 依赖）。
+/// 轻量 `wl_shm` 像素缓冲元数据与脏区队列（无 GTK4/GLib/Pango 依赖，零像素副本）。
 #[derive(Debug, Default)]
 pub struct WaylandShmBuffer {
     width: u32,
     height: u32,
     stride: usize,
-    pixels: Vec<u8>,
+    byte_len: usize,
     damage: Vec<Rect>,
     commit_count: u64,
 }
@@ -172,7 +202,7 @@ impl WaylandShmBuffer {
         self.width = width;
         self.height = height;
         self.stride = stride;
-        self.pixels.resize(total, 0);
+        self.byte_len = total;
         self.damage.clear();
         Ok(())
     }
@@ -200,10 +230,13 @@ impl WaylandShmBuffer {
         queue_damage: bool,
     ) -> Result<(), FormaError> {
         let (stride, expected) = checked_packed_rgba_frame("Wayland", width, height, rgba.len())?;
-        if self.width != width || self.height != height || self.stride != stride {
+        if self.width != width
+            || self.height != height
+            || self.stride != stride
+            || self.byte_len != expected
+        {
             self.resize(width, height)?;
         }
-        self.pixels[..expected].copy_from_slice(&rgba[..expected]);
         if queue_damage {
             if damage.is_empty() {
                 self.damage.push(Rect {
@@ -228,11 +261,6 @@ impl WaylandShmBuffer {
         self.damage.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn pixels(&self) -> &[u8] {
-        &self.pixels
-    }
-
     /// 取走待提交给 `wl_surface.damage_buffer` 的脏矩形。
     pub fn take_damage(&mut self) -> Vec<Rect> {
         core::mem::take(&mut self.damage)
@@ -252,8 +280,8 @@ impl WaylandShmBuffer {
 
     /// 缓冲字节总数。
     #[must_use]
-    pub fn byte_len(&self) -> usize {
-        self.pixels.len()
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
     }
 
     /// 累计提交帧数。
@@ -263,13 +291,23 @@ impl WaylandShmBuffer {
     }
 }
 
-/// 轻量 Wayland 窗口表面（纯安全 `wayland-client` + `xdg_shell`，双缓冲 `wl_shm` 呈现）。
+/// 轻量 Wayland 窗口表面（`wayland-client` + `xdg_shell`，支持零拷贝 `SceneDirect` 与双缓冲 `wl_shm` 回退）。
 pub struct WaylandWindowSurface {
     core: SurfaceCore<WaylandShmBuffer>,
     protocol: WaylandProtocolState,
+    // Drop-order invariant: `gpu_backends` MUST precede `wire` so wgpu surfaces drop before `wl_surface`/`Connection`.
+    #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+    gpu_backends: BTreeMap<u64, (forma_render::GpuWindowBackend, (u16, u16))>,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+    gpu_fallback_cpu: bool,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+    consecutive_gpu_failures: u8,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+    registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     wire: Option<wire::WaylandClient>,
     wire_frames_committed: u64,
+    shm_bytes_written: u64,
     ime: ImeBridgeState,
     vsync: VsyncScheduler,
     clock_origin: Instant,
@@ -304,9 +342,18 @@ impl WaylandWindowSurface {
         Self {
             core: SurfaceCore::new(),
             protocol: WaylandProtocolState::default(),
+            #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+            gpu_backends: BTreeMap::new(),
+            #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+            gpu_fallback_cpu: false,
+            #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+            consecutive_gpu_failures: 0,
+            #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+            registered_fonts: BTreeMap::new(),
             #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
             wire: None,
             wire_frames_committed: 0,
+            shm_bytes_written: 0,
             ime: ImeBridgeState::new(),
             vsync: VsyncScheduler::new(60),
             clock_origin: Instant::now(),
@@ -389,6 +436,141 @@ impl WaylandWindowSurface {
         self.wire_frames_committed
     }
 
+    /// 累计向 `wl_shm` 写入的像素字节数（`SceneDirect` 直通路径保持为 `0`）。
+    #[must_use]
+    pub const fn shm_bytes_written(&self) -> u64 {
+        self.shm_bytes_written
+    }
+
+    /// 在已配置的父窗口上打开 `xdg_popup`（菜单、下拉框或嵌套弹窗）。
+    ///
+    /// # Errors
+    /// 未连接合成器返回 [`FormaError::CapabilityDenied`]；父窗口未打开/未配置或参数非法返回
+    /// [`FormaError::InvalidOperation`]。
+    pub fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &WaylandPopupSpec,
+    ) -> Result<WindowId, FormaError> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            if self.wire.is_none() {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            }
+            let parent_scale = self
+                .core
+                .get(parent)
+                .filter(|w| w.open)
+                .map(|w| w.scale_factor)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland popup parent window {parent:?} not open"),
+                })?;
+            let (phys_w, phys_h) =
+                state::physical_dims_from_scale(spec.width, spec.height, parent_scale);
+            let mut win_spec = WindowSpec::new("", spec.width, spec.height);
+            win_spec.scale_factor = parent_scale;
+            let placeholder = WaylandShmBuffer::default();
+            let wire = self.wire.as_mut();
+            let id = self
+                .core
+                .insert_window_with(placeholder, &win_spec, false, |win_id| {
+                    let Some(wire) = wire else {
+                        return Err(forma_runtime::capability_denied(
+                            "shell.linux.wayland",
+                            "WaylandWindowSurface is not connected to a compositor",
+                        ));
+                    };
+                    let shm = WaylandShmBuffer::new(phys_w, phys_h)?;
+                    wire.create_popup(win_id, parent, spec, parent_scale)?;
+                    Ok(shm)
+                })?;
+            self.frame_pacers.insert(id.0, WaylandFramePacer::default());
+            Ok(id)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = (parent, spec);
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+    }
+
+    /// 触发客户端自绘装饰（CSD）顶层窗口的交互式拖拽移动。
+    ///
+    /// # Errors
+    /// 未连接合成器或缺少 `wl_seat` 返回 [`FormaError::CapabilityDenied`]；窗口非打开顶层或缺少有效按压 serial 返回
+    /// [`FormaError::InvalidOperation`]。
+    pub fn begin_interactive_move(&mut self, id: WindowId) -> Result<(), FormaError> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let Some(wire) = self.wire.as_mut() else {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
+            if !self.core.is_open(id) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland window {id:?} not open"),
+                });
+            }
+            wire.begin_interactive_move(id)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = id;
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+    }
+
+    /// 触发客户端自绘装饰（CSD）顶层窗口的交互式边缘拖拽缩放。
+    ///
+    /// # Errors
+    /// `edge == WaylandResizeEdge::None`、窗口非打开顶层或缺少有效按压 serial 返回 [`FormaError::InvalidOperation`]；
+    /// 未连接合成器或缺少 `wl_seat` 返回 [`FormaError::CapabilityDenied`]。
+    pub fn begin_interactive_resize(
+        &mut self,
+        id: WindowId,
+        edge: WaylandResizeEdge,
+    ) -> Result<(), FormaError> {
+        if edge == WaylandResizeEdge::None {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland interactive resize edge must not be None".to_owned(),
+            });
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let Some(wire) = self.wire.as_mut() else {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
+            if !self.core.is_open(id) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland window {id:?} not open"),
+                });
+            }
+            wire.begin_interactive_resize(id, edge)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = id;
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+    }
+
     /// 当前协议绑定状态快照。
     #[must_use]
     pub const fn protocol_state(&self) -> WaylandProtocolState {
@@ -417,6 +599,9 @@ impl WaylandWindowSurface {
 
     #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     fn disconnect_wire(&mut self) {
+        // Clear GPU backends strictly before dropping `wire` (`wl_surface` / `Connection`).
+        #[cfg(feature = "gpu")]
+        self.gpu_backends.clear();
         self.wire = None;
         self.protocol = WaylandProtocolState::default();
         self.frame_pacers.clear();
@@ -456,23 +641,24 @@ impl WaylandWindowSurface {
                         entry.width = width;
                         entry.height = height;
                         entry.scale_factor = scale_factor;
-                        let scale = scale_factor.round().max(1.0) as u32;
                         let (phys_w, phys_h) =
-                            state::apply_scale_to_buffer_dims(width, height, scale);
+                            state::physical_dims_from_scale(width, height, scale_factor);
                         let _ = entry.handle.resize(phys_w, phys_h);
                         self.protocol.logical_width = width;
                         self.protocol.logical_height = height;
-                        self.protocol.scale_factor = scale;
+                        self.protocol.scale_factor = scale_factor.round().max(1.0) as u32;
                     }
                 }
                 ShellEvent::ScaleChanged { id, scale_factor } => {
                     if let Some(entry) = self.core.get_mut(id) {
                         entry.scale_factor = scale_factor;
-                        let scale = scale_factor.round().max(1.0) as u32;
-                        let (phys_w, phys_h) =
-                            state::apply_scale_to_buffer_dims(entry.width, entry.height, scale);
+                        let (phys_w, phys_h) = state::physical_dims_from_scale(
+                            entry.width,
+                            entry.height,
+                            scale_factor,
+                        );
                         let _ = entry.handle.resize(phys_w, phys_h);
-                        self.protocol.scale_factor = scale;
+                        self.protocol.scale_factor = scale_factor.round().max(1.0) as u32;
                     }
                 }
                 _ => {}
@@ -798,9 +984,9 @@ impl Surface for WaylandWindowSurface {
                     "WaylandWindowSurface is not connected to a compositor",
                 ));
             }
+            let (phys_w, phys_h) =
+                state::physical_dims_from_scale(spec.width, spec.height, spec.scale_factor);
             let scale = spec.scale_factor.round().max(1.0) as u32;
-            let phys_w = spec.width.max(1).saturating_mul(scale);
-            let phys_h = spec.height.max(1).saturating_mul(scale);
             let placeholder = WaylandShmBuffer::default();
             let mut decoration_mode = self.protocol.decoration_mode;
             let wire = self.wire.as_mut();
@@ -847,16 +1033,34 @@ impl Surface for WaylandWindowSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let was_open = self.core.close_window_checked(id, "Wayland")?.is_some();
-        if was_open {
-            self.frame_pacers.remove(&id.0);
+        match self.core.get(id) {
+            None => {
+                return Err(FormaError::InvalidOperation {
+                    reason: "Wayland 窗口句柄未知".to_owned(),
+                });
+            }
+            Some(w) if !w.open => return Ok(()),
+            Some(_) => {}
         }
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if was_open && let Some(wire) = self.wire.as_mut() {
-            wire.destroy_window(id);
-        }
+        let teardown = self
+            .wire
+            .as_ref()
+            .map_or_else(|| vec![id], |w| w.popup_teardown_order(id));
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
-        let _ = was_open;
+        let teardown = vec![id];
+        for &sub_id in &teardown {
+            #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+            self.gpu_backends.remove(&sub_id.0);
+            self.frame_pacers.remove(&sub_id.0);
+            let _ = self.core.close_window_checked(sub_id, "Wayland");
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            for &sub_id in &teardown {
+                wire.destroy_window(sub_id);
+            }
+        }
         Ok(())
     }
 
@@ -910,6 +1114,43 @@ impl PresentTarget for WaylandWindowSurface {
         self.core.size(window)
     }
 
+    fn supports_scene_direct(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+        {
+            self.is_compositor_connected()
+                && crate::common::scene_direct_supported(true, self.gpu_fallback_cpu)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland", feature = "gpu")))]
+        {
+            false
+        }
+    }
+
+    fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: std::sync::Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+        {
+            if font_id == 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: "font_id must be non-zero".to_owned(),
+                });
+            }
+            for (backend, _) in self.gpu_backends.values_mut() {
+                backend.register_font_bytes(font_id, Arc::clone(&bytes))?;
+            }
+            self.registered_fonts.insert(font_id, bytes);
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland", feature = "gpu")))]
+        {
+            let _ = (font_id, bytes);
+            Ok(())
+        }
+    }
+
     fn present_frame(
         &mut self,
         window: WindowId,
@@ -923,14 +1164,146 @@ impl PresentTarget for WaylandWindowSurface {
         }
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
-            PresentFrame::SceneDirect { .. } => {
-                // Zero-unsafe blocker: `GpuWindowBackend::attach` is `unsafe fn`, and
-                // pure-Rust `wayland-client 0.31` (without `client_system`) does not expose
-                // `display_ptr`/`ObjectId::as_ptr` needed by `GpuSurfaceSource::WaylandSurface`.
-                return Err(forma_runtime::capability_denied(
-                    "platform.linux.wayland",
-                    "WaylandWindowSurface falls back to wl_shm when GPU compositor is unavailable",
-                ));
+            PresentFrame::SceneDirect {
+                scene,
+                damage,
+                viewport,
+                scale_factor,
+            } => {
+                #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+                {
+                    if self.gpu_fallback_cpu {
+                        return Err(forma_runtime::capability_denied(
+                            "platform.linux.wayland",
+                            "WaylandWindowSurface fell back to wl_shm after GPU failures",
+                        ));
+                    }
+                    let entry = self.core.get(window).filter(|w| w.open).ok_or_else(|| {
+                        FormaError::InvalidOperation {
+                            reason: format!("Wayland window {window:?} not open"),
+                        }
+                    })?;
+                    let lw = if viewport.width.is_finite() && viewport.width > 0.0 {
+                        viewport.width.round().clamp(1.0, u32::MAX as f32) as u32
+                    } else {
+                        entry.width.max(1)
+                    };
+                    let lh = if viewport.height.is_finite() && viewport.height > 0.0 {
+                        viewport.height.round().clamp(1.0, u32::MAX as f32) as u32
+                    } else {
+                        entry.height.max(1)
+                    };
+                    let eff_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+                        scale_factor
+                    } else {
+                        entry.scale_factor
+                    };
+                    let (phys_w_u32, phys_h_u32) =
+                        state::physical_dims_from_scale(lw, lh, eff_scale);
+                    let pw = phys_w_u32.min(u32::from(u16::MAX)) as u16;
+                    let ph = phys_h_u32.min(u32::from(u16::MAX)) as u16;
+                    if pw == 0 || ph == 0 {
+                        return Err(forma_runtime::capability_denied(
+                            "platform.linux.wayland",
+                            "Wayland SceneDirect surface dimensions must be non-zero",
+                        ));
+                    }
+                    let (prep_res, prep_disconnected) = if let Some(wire) = self.wire.as_mut() {
+                        let res = wire.prepare_scene_direct_commit(
+                            window,
+                            lw,
+                            lh,
+                            u32::from(pw),
+                            u32::from(ph),
+                        );
+                        (res, wire.is_disconnected())
+                    } else {
+                        return Err(forma_runtime::capability_denied(
+                            "shell.linux.wayland",
+                            "WaylandWindowSurface is not connected to a compositor",
+                        ));
+                    };
+                    if prep_disconnected {
+                        self.disconnect_wire();
+                    }
+                    prep_res?;
+                    if !self.gpu_backends.contains_key(&window.0) {
+                        let attach_res = if let Some(wire) = self.wire.as_ref() {
+                            wire.attach_gpu_window(window, pw, ph)
+                        } else {
+                            return Err(forma_runtime::capability_denied(
+                                "shell.linux.wayland",
+                                "WaylandWindowSurface is not connected to a compositor",
+                            ));
+                        };
+                        let mut backend = match attach_res {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        // Do not penalize `consecutive_gpu_failures` on font registration failure.
+                        for (&font_id, bytes) in &self.registered_fonts {
+                            backend.register_font_bytes(font_id, Arc::clone(bytes))?;
+                        }
+                        self.gpu_backends.insert(window.0, (backend, (pw, ph)));
+                    }
+                    let (outcome, exhausted) = if let Some((backend, stored_dims)) =
+                        self.gpu_backends.get_mut(&window.0)
+                    {
+                        if *stored_dims != (pw, ph) {
+                            backend.resize(pw, ph);
+                            *stored_dims = (pw, ph);
+                        }
+                        let skipped_before = backend.skipped_present_count();
+                        let res = if damage.is_empty() {
+                            backend.present_frame(&scene).map(|_| ())
+                        } else {
+                            backend.present_frame_damaged(&scene, &damage).map(|_| ())
+                        };
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (
+                            res.map(|()| {
+                                scene_direct_present_outcome(
+                                    skipped_before,
+                                    backend.skipped_present_count(),
+                                    damage.len(),
+                                )
+                            }),
+                            exhausted,
+                        )
+                    } else {
+                        return Err(forma_runtime::capability_denied(
+                            "render-gpu-window",
+                            "GPU backend unavailable",
+                        ));
+                    };
+                    if outcome.is_err() {
+                        self.gpu_backends.remove(&window.0);
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
+                    }
+                    return outcome;
+                }
+                #[cfg(not(all(target_os = "linux", feature = "linux-wayland", feature = "gpu")))]
+                {
+                    let _ = (scene, damage, viewport, scale_factor);
+                    return Err(forma_runtime::capability_denied(
+                        "platform.linux.wayland",
+                        "WaylandWindowSurface falls back to wl_shm when GPU compositor is unavailable",
+                    ));
+                }
             }
         };
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
@@ -973,7 +1346,8 @@ impl PresentTarget for WaylandWindowSurface {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("Wayland window {window:?} not open"),
                 })?;
-            commit_cpu_backup_after_wire(
+            let wire_ok = wire_result.is_ok();
+            record_shm_commit_after_wire(
                 &mut entry.handle,
                 &pixels.rgba,
                 pixels.width,
@@ -981,6 +1355,9 @@ impl PresentTarget for WaylandWindowSurface {
                 &damage,
                 wire_result.map(|_| ()),
             )?;
+            if wire_ok {
+                self.shm_bytes_written = self.shm_bytes_written.saturating_add(expected as u64);
+            }
             if armed_frame_cb {
                 let now_ns = self.now_ns();
                 self.frame_pacers

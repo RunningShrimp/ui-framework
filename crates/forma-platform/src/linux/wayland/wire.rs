@@ -24,19 +24,26 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 use super::state::{
-    DoubleBufferTracker, MAX_CLIPBOARD_MIMES, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue,
+    DoubleBufferTracker, MAX_CLIPBOARD_MIMES, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue, ScaleUpdate,
     WaylandClipboardState, WaylandConfigureState, WaylandDecorationState, WaylandOutputTracker,
-    WaylandSeatState, WaylandTextInputState, clip_damage_rect, decode_clipboard_bytes,
-    is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
+    WaylandPopupAnchor, WaylandPopupGravity, WaylandPopupSpec, WaylandPopupStack,
+    WaylandResizeEdge, WaylandScaleState, WaylandSeatState, WaylandTextInputState,
+    clip_damage_rect, decode_clipboard_bytes, is_fatal_wayland_io_kind, rgba_to_argb8888_into,
     select_preferred_text_mime, validate_xdg_runtime_dir,
 };
 use super::{WaylandDecorationMode, WaylandProtocolState};
@@ -354,12 +361,28 @@ fn create_unlinked_shm_file(len: u64) -> Result<File, FormaError> {
     })
 }
 
+enum WireWindowRole {
+    Toplevel {
+        xdg_toplevel: xdg_toplevel::XdgToplevel,
+        decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+        decoration_state: WaylandDecorationState,
+    },
+    Popup {
+        xdg_popup: xdg_popup::XdgPopup,
+        #[allow(dead_code)]
+        parent: WindowId,
+        dismissed: bool,
+    },
+}
+
 pub(super) struct WireWindow {
     wl_surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
-    xdg_toplevel: xdg_toplevel::XdgToplevel,
-    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
-    decoration_state: WaylandDecorationState,
+    role: WireWindowRole,
+    viewport: Option<wp_viewport::WpViewport>,
+    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    scale_state: WaylandScaleState,
+    applied_viewport_dst: Option<(i32, i32)>,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     frame_callback_pending: bool,
     applied_buffer_scale: u32,
@@ -374,12 +397,30 @@ pub(super) struct WireWindow {
 
 impl WireWindow {
     fn destroy(&mut self) {
-        // Per xdg-decoration spec, destroy decoration before xdg_toplevel.
-        if let Some(decoration) = self.decoration.take() {
-            decoration.destroy();
+        // Destroy fractional scale and viewport extensions before the wl_surface role objects.
+        if let Some(fractional) = self.fractional_scale.take() {
+            fractional.destroy();
+        }
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        match &mut self.role {
+            WireWindowRole::Toplevel {
+                xdg_toplevel,
+                decoration,
+                ..
+            } => {
+                // Per xdg-decoration spec, destroy decoration before xdg_toplevel.
+                if let Some(deco) = decoration.take() {
+                    deco.destroy();
+                }
+                xdg_toplevel.destroy();
+            }
+            WireWindowRole::Popup { xdg_popup, .. } => {
+                xdg_popup.destroy();
+            }
         }
         // Destroy surface roles before backing buffers/pools so no attached buffer is freed early.
-        self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
         self.wl_surface.destroy();
         self.pending_frame_callback = None;
@@ -442,6 +483,8 @@ pub(super) struct DispatchState {
     outputs: BTreeMap<u32, wl_output::WlOutput>,
     output_object_to_name: HashMap<ObjectId, u32>,
     pub(super) decoration_mode: WaylandDecorationMode,
+    pub(super) popup_stack: WaylandPopupStack,
+    last_grab_serial: u32,
     pub(super) surface_to_window: HashMap<ObjectId, WindowId>,
     pub(super) windows: BTreeMap<u64, WireWindow>,
     pub(super) shell_events: Vec<ShellEvent>,
@@ -469,6 +512,8 @@ impl DispatchState {
             outputs: BTreeMap::new(),
             output_object_to_name: HashMap::new(),
             decoration_mode: WaylandDecorationMode::Unknown,
+            popup_stack: WaylandPopupStack::new(),
+            last_grab_serial: 0,
             surface_to_window: HashMap::new(),
             windows: BTreeMap::new(),
             shell_events: Vec::new(),
@@ -488,6 +533,9 @@ impl DispatchState {
 
     fn apply_window_scale(&mut self, window_id: WindowId, new_scale: u32) {
         if let Some(win) = self.windows.get_mut(&window_id.0) {
+            if win.scale_state.is_fractional_active() {
+                return;
+            }
             // Reconcile wl_surface.set_buffer_scale inside commit_frame against the
             // actual committed buffer dimensions to avoid invalid_size protocol errors.
             win.scale_factor = new_scale as f32;
@@ -714,8 +762,12 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, WindowId> f
                 }
                 _ => WaylandDecorationMode::Unknown,
             };
-            if let Some(win) = state.windows.get_mut(&window_id.0) {
-                state.decoration_mode = win.decoration_state.on_configure(mapped);
+            if let Some(win) = state.windows.get_mut(&window_id.0)
+                && let WireWindowRole::Toplevel {
+                    decoration_state, ..
+                } = &mut win.role
+            {
+                state.decoration_mode = decoration_state.on_configure(mapped);
             }
         }
     }
@@ -800,6 +852,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
             } => {
                 state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
+                if pressed {
+                    state.last_grab_serial = serial;
+                }
                 if let Some(ev) = state.seat_state.on_pointer_button(button, pressed) {
                     state.native_events.push(ev);
                 }
@@ -866,6 +921,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
             } => {
                 state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(key_state, wl_keyboard::KeyState::Pressed);
+                if pressed {
+                    state.last_grab_serial = serial;
+                }
                 let now_ms = state.now_ms();
                 let (native, shell) = state.seat_state.on_keyboard_key_at(key, pressed, now_ms);
                 if let Some(ev) = native {
@@ -1149,6 +1207,128 @@ impl Dispatch<xdg_toplevel::XdgToplevel, WindowId> for DispatchState {
     }
 }
 
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: xdg_positioner::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, WindowId> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _popup: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        &window_id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure {
+                x: _,
+                y: _,
+                width,
+                height,
+            } => {
+                if let Some(win) = state.windows.get_mut(&window_id.0) {
+                    win.configure.on_toplevel_configure(width, height);
+                }
+            }
+            xdg_popup::Event::PopupDone => {
+                if let Some(win) = state.windows.get_mut(&window_id.0)
+                    && let WireWindowRole::Popup { dismissed, .. } = &mut win.role
+                {
+                    *dismissed = true;
+                }
+                state
+                    .shell_events
+                    .push(ShellEvent::CloseRequested { id: window_id });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_viewporter::WpViewporter, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_viewporter::WpViewporter,
+        _event: wp_viewporter::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_viewport::WpViewport, WindowId> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_viewport::WpViewport,
+        _event: wp_viewport::Event,
+        _data: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        _event: wp_fractional_scale_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, WindowId> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        &window_id: &WindowId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let Some(win) = state.windows.get_mut(&window_id.0) else {
+                return;
+            };
+            match win.scale_state.set_preferred_scale(scale) {
+                ScaleUpdate::Fractional(f) => {
+                    win.scale_factor = f;
+                    state.shell_events.push(ShellEvent::ScaleChanged {
+                        id: window_id,
+                        scale_factor: f,
+                    });
+                }
+                ScaleUpdate::ResetToIntegerFallback => {
+                    if let Some(viewport) = win.viewport.as_ref() {
+                        viewport.set_destination(-1, -1);
+                    }
+                    win.applied_viewport_dst = None;
+                    let fallback = state.output_tracker.effective_scale(window_id);
+                    win.scale_factor = fallback as f32;
+                    state.shell_events.push(ShellEvent::ScaleChanged {
+                        id: window_id,
+                        scale_factor: fallback as f32,
+                    });
+                }
+                ScaleUpdate::Unchanged => {}
+            }
+        }
+    }
+}
+
 /// Safe `wayland-client` + `xdg_shell` connection wrapper.
 pub(super) struct WaylandClient {
     conn: Connection,
@@ -1158,10 +1338,12 @@ pub(super) struct WaylandClient {
     shm: wl_shm::WlShm,
     wm_base: xdg_wm_base::XdgWmBase,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
-    _seat: Option<wl_seat::WlSeat>,
+    seat: Option<wl_seat::WlSeat>,
     disconnected: bool,
     pub(super) state: DispatchState,
 }
@@ -1225,6 +1407,10 @@ impl WaylandClient {
         let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
         let decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
             globals.bind(&qh, 1..=2, ()).ok();
+        let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+        let fractional_scale_manager: Option<
+            wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        > = globals.bind(&qh, 1..=1, ()).ok();
         let text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3> =
             globals.bind(&qh, 1..=1, ()).ok();
         if let (Some(seat_proxy), Some(mgr)) = (seat.as_ref(), text_input_manager.as_ref()) {
@@ -1271,6 +1457,8 @@ impl WaylandClient {
             text_input_v3: has_text_input,
             data_device_manager: has_data_device,
             decoration_manager: decoration_manager.is_some(),
+            fractional_scale: fractional_scale_manager.is_some(),
+            viewporter: viewporter.is_some(),
             decoration_mode: state.decoration_mode,
             logical_width: 0,
             logical_height: 0,
@@ -1285,10 +1473,12 @@ impl WaylandClient {
                 shm,
                 wm_base,
                 decoration_manager,
+                viewporter,
+                fractional_scale_manager,
                 text_input_manager,
                 data_device_manager,
                 data_device,
-                _seat: seat,
+                seat,
                 disconnected: false,
                 state,
             },
@@ -1319,12 +1509,18 @@ impl WaylandClient {
             deco
         });
         self.state.decoration_mode = decoration_state.effective_mode();
+        let (viewport, fractional_scale) =
+            self.attach_fractional_extensions(&wl_surface, window_id);
+        let scale_state = WaylandScaleState::new(
+            self.fractional_scale_manager.is_some(),
+            self.viewporter.is_some(),
+        );
         let initial_scale = scale_factor.round().max(1.0) as u32;
         self.state
             .output_tracker
             .register_window(window_id, initial_scale);
 
-        // Initial empty commit triggers decoration.configure and xdg_surface.configure per spec.
+        // Initial empty commit triggers decoration.configure, preferred_scale, and xdg_surface.configure per spec.
         wl_surface.commit();
 
         self.state.register_surface(&wl_surface, window_id);
@@ -1333,9 +1529,15 @@ impl WaylandClient {
             WireWindow {
                 wl_surface,
                 xdg_surface,
-                xdg_toplevel,
-                decoration,
-                decoration_state,
+                role: WireWindowRole::Toplevel {
+                    xdg_toplevel,
+                    decoration,
+                    decoration_state,
+                },
+                viewport,
+                fractional_scale,
+                scale_state,
+                applied_viewport_dst: None,
                 pending_frame_callback: None,
                 frame_callback_pending: false,
                 applied_buffer_scale: 1,
@@ -1358,9 +1560,283 @@ impl WaylandClient {
         Ok(())
     }
 
+    fn attach_fractional_extensions(
+        &self,
+        wl_surface: &wl_surface::WlSurface,
+        window_id: WindowId,
+    ) -> (
+        Option<wp_viewport::WpViewport>,
+        Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    ) {
+        if let (Some(vp_mgr), Some(fs_mgr)) = (
+            self.viewporter.as_ref(),
+            self.fractional_scale_manager.as_ref(),
+        ) {
+            let vp = vp_mgr.get_viewport(wl_surface, &self.qh, window_id);
+            let fs = fs_mgr.get_fractional_scale(wl_surface, &self.qh, window_id);
+            (Some(vp), Some(fs))
+        } else {
+            (None, None)
+        }
+    }
+
+    pub(super) fn create_popup(
+        &mut self,
+        window_id: WindowId,
+        parent: WindowId,
+        spec: &WaylandPopupSpec,
+        parent_scale: f32,
+    ) -> Result<(), FormaError> {
+        let params = spec.validated_positioner_params()?;
+        let parent_xdg_surface =
+            {
+                let parent_win = self.state.windows.get(&parent.0).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: format!("Wayland popup parent {parent:?} not found"),
+                    }
+                })?;
+                if !parent_win.configure.is_configured() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!("Wayland popup parent {parent:?} is not yet configured"),
+                    });
+                }
+                parent_win.xdg_surface.clone()
+            };
+
+        let wl_surface = self.compositor.create_surface(&self.qh, window_id);
+        let xdg_surface = self
+            .wm_base
+            .get_xdg_surface(&wl_surface, &self.qh, window_id);
+        let positioner = self.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(params.width, params.height);
+        positioner.set_anchor_rect(
+            params.anchor_x,
+            params.anchor_y,
+            params.anchor_w,
+            params.anchor_h,
+        );
+        positioner.set_anchor(map_popup_anchor(spec.anchor));
+        positioner.set_gravity(map_popup_gravity(spec.gravity));
+        positioner.set_offset(spec.offset_x, spec.offset_y);
+        positioner.set_constraint_adjustment(
+            xdg_positioner::ConstraintAdjustment::from_bits_truncate(spec.constraint_adjustment),
+        );
+        let xdg_popup =
+            xdg_surface.get_popup(Some(&parent_xdg_surface), &positioner, &self.qh, window_id);
+        // Positioner state is copied by get_popup per xdg-shell spec.
+        positioner.destroy();
+
+        let (viewport, fractional_scale) =
+            self.attach_fractional_extensions(&wl_surface, window_id);
+        let scale_state = WaylandScaleState::new(
+            self.fractional_scale_manager.is_some(),
+            self.viewporter.is_some(),
+        );
+        // Explicit grab must precede the initial commit to avoid xdg_popup.invalid_grab.
+        if spec.grab
+            && let Some(seat) = self.seat.as_ref()
+            && self.state.last_grab_serial != 0
+        {
+            xdg_popup.grab(seat, self.state.last_grab_serial);
+        }
+        wl_surface.commit();
+
+        let initial_scale = parent_scale.round().max(1.0) as u32;
+        self.state.register_surface(&wl_surface, window_id);
+        self.state
+            .output_tracker
+            .register_window(window_id, initial_scale);
+        self.state.popup_stack.push(window_id, parent);
+        self.state.windows.insert(
+            window_id.0,
+            WireWindow {
+                wl_surface,
+                xdg_surface,
+                role: WireWindowRole::Popup {
+                    xdg_popup,
+                    parent,
+                    dismissed: false,
+                },
+                viewport,
+                fractional_scale,
+                scale_state,
+                applied_viewport_dst: None,
+                pending_frame_callback: None,
+                frame_callback_pending: false,
+                applied_buffer_scale: 1,
+                pool: None,
+                retired_pools: RetiredPoolQueue::new(MAX_RETIRED_SHM_POOLS),
+                pool_gen: 0,
+                configure: WaylandConfigureState::default(),
+                width: spec.width.max(1),
+                height: spec.height.max(1),
+                scale_factor: parent_scale,
+            },
+        );
+
+        if let Err(err) = self.queue.roundtrip(&mut self.state) {
+            self.destroy_window(window_id);
+            return Err(FormaError::InvalidOperation {
+                reason: format!("Wayland xdg_popup initial roundtrip failed: {err}"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn popup_teardown_order(&self, id: WindowId) -> Vec<WindowId> {
+        self.state.popup_stack.teardown_order_for(id)
+    }
+
+    pub(super) fn begin_interactive_move(&mut self, window_id: WindowId) -> Result<(), FormaError> {
+        let Some(seat) = self.seat.as_ref() else {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "wl_seat unavailable for interactive move",
+            ));
+        };
+        if self.state.last_grab_serial == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "No input press serial available for interactive move".to_owned(),
+            });
+        }
+        let win =
+            self.state
+                .windows
+                .get(&window_id.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                })?;
+        let WireWindowRole::Toplevel { xdg_toplevel, .. } = &win.role else {
+            return Err(FormaError::InvalidOperation {
+                reason: "Interactive move is only supported on xdg_toplevel windows".to_owned(),
+            });
+        };
+        xdg_toplevel._move(seat, self.state.last_grab_serial);
+        self.conn.flush().map_err(|err| {
+            if is_fatal_wayland_error(&err) {
+                self.disconnected = true;
+            }
+            FormaError::InvalidOperation {
+                reason: format!("Wayland connection flush failed: {err}"),
+            }
+        })
+    }
+
+    pub(super) fn begin_interactive_resize(
+        &mut self,
+        window_id: WindowId,
+        edge: WaylandResizeEdge,
+    ) -> Result<(), FormaError> {
+        if edge == WaylandResizeEdge::None {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland interactive resize edge must not be None".to_owned(),
+            });
+        }
+        let Some(seat) = self.seat.as_ref() else {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "wl_seat unavailable for interactive resize",
+            ));
+        };
+        if self.state.last_grab_serial == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "No input press serial available for interactive resize".to_owned(),
+            });
+        }
+        let win =
+            self.state
+                .windows
+                .get(&window_id.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                })?;
+        let WireWindowRole::Toplevel { xdg_toplevel, .. } = &win.role else {
+            return Err(FormaError::InvalidOperation {
+                reason: "Interactive resize is only supported on xdg_toplevel windows".to_owned(),
+            });
+        };
+        xdg_toplevel.resize(seat, self.state.last_grab_serial, map_resize_edge(edge));
+        self.conn.flush().map_err(|err| {
+            if is_fatal_wayland_error(&err) {
+                self.disconnected = true;
+            }
+            FormaError::InvalidOperation {
+                reason: format!("Wayland connection flush failed: {err}"),
+            }
+        })
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn attach_gpu_window(
+        &self,
+        window_id: WindowId,
+        width: u16,
+        height: u16,
+    ) -> Result<forma_render::GpuWindowBackend, FormaError> {
+        let win =
+            self.state
+                .windows
+                .get(&window_id.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland wire window {window_id:?} not found"),
+                })?;
+        super::ffi::attach_gpu_window(&self.conn, &win.wl_surface, width, height)
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn prepare_scene_direct_commit(
+        &mut self,
+        window_id: WindowId,
+        logical_w: u32,
+        logical_h: u32,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Result<(), FormaError> {
+        let compositor_version = self.compositor.version();
+        let win = self.state.windows.get_mut(&window_id.0).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("Wayland wire window {window_id:?} not found"),
+            }
+        })?;
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let desired_scale = win.scale_factor.round().max(1.0) as u32;
+        let commit_scale =
+            win.scale_state
+                .commit_buffer_scale(lw, lh, phys_w, phys_h, desired_scale);
+        if compositor_version >= 3 && win.applied_buffer_scale != commit_scale {
+            win.wl_surface.set_buffer_scale(commit_scale as i32);
+            win.applied_buffer_scale = commit_scale;
+        }
+        if win.scale_state.is_fractional_active()
+            && let Some(viewport) = win.viewport.as_ref()
+        {
+            let lw_i32 = i32::try_from(lw).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("Wayland logical width {lw} exceeds i32::MAX"),
+            })?;
+            let lh_i32 = i32::try_from(lh).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("Wayland logical height {lh} exceeds i32::MAX"),
+            })?;
+            if win.applied_viewport_dst != Some((lw_i32, lh_i32)) {
+                viewport.set_destination(lw_i32, lh_i32);
+                win.applied_viewport_dst = Some((lw_i32, lh_i32));
+            }
+        }
+        self.conn.flush().map_err(|err| {
+            if is_fatal_wayland_error(&err) {
+                self.disconnected = true;
+            }
+            FormaError::InvalidOperation {
+                reason: format!("Wayland connection flush failed: {err}"),
+            }
+        })
+    }
+
     pub(super) fn set_title(&self, window_id: WindowId, title: &str) {
-        if let Some(win) = self.state.windows.get(&window_id.0) {
-            win.xdg_toplevel.set_title(title.to_owned());
+        if let Some(win) = self.state.windows.get(&window_id.0)
+            && let WireWindowRole::Toplevel { xdg_toplevel, .. } = &win.role
+        {
+            xdg_toplevel.set_title(title.to_owned());
             let _ = self.conn.flush();
         }
     }
@@ -1620,12 +2096,25 @@ impl WaylandClient {
             }
         })?;
 
+        let logical_w = win.width.max(1);
+        let logical_h = win.height.max(1);
         let desired_scale = win.scale_factor.round().max(1.0) as u32;
         let commit_scale =
-            resolve_commit_buffer_scale(win.width, win.height, width, height, desired_scale);
+            win.scale_state
+                .commit_buffer_scale(logical_w, logical_h, width, height, desired_scale);
         if compositor_version >= 3 && win.applied_buffer_scale != commit_scale {
             win.wl_surface.set_buffer_scale(commit_scale as i32);
             win.applied_buffer_scale = commit_scale;
+        }
+        if win.scale_state.is_fractional_active()
+            && let Some(viewport) = win.viewport.as_ref()
+        {
+            let lw_i32 = i32::try_from(logical_w).unwrap_or(i32::MAX);
+            let lh_i32 = i32::try_from(logical_h).unwrap_or(i32::MAX);
+            if win.applied_viewport_dst != Some((lw_i32, lh_i32)) {
+                viewport.set_destination(lw_i32, lh_i32);
+                win.applied_viewport_dst = Some((lw_i32, lh_i32));
+            }
         }
         win.wl_surface.attach(Some(&buffer), 0, 0);
         if damage.is_empty() {
@@ -1673,6 +2162,7 @@ impl WaylandClient {
     }
 
     pub(super) fn destroy_window(&mut self, window_id: WindowId) {
+        self.state.popup_stack.remove(window_id);
         self.state.output_tracker.unregister_window(window_id);
         let (shell, ime) = self.state.text_input_state.on_leave(window_id);
         self.state.shell_events.extend(shell);
@@ -1731,6 +2221,13 @@ impl WaylandClient {
 
 impl Drop for WaylandClient {
     fn drop(&mut self) {
+        // Destroy nested popups strictly in LIFO order before toplevel windows.
+        for popup_id in self.state.popup_stack.all_popups_lifo() {
+            self.state.popup_stack.remove(popup_id);
+            if let Some(mut win) = self.state.windows.remove(&popup_id.0) {
+                win.destroy();
+            }
+        }
         let ids: Vec<u64> = self.state.windows.keys().copied().collect();
         for id in ids {
             if let Some(mut win) = self.state.windows.remove(&id) {
@@ -1765,6 +2262,12 @@ impl Drop for WaylandClient {
         if let Some(keyboard) = self.state.keyboard.take() {
             keyboard.release();
         }
+        if let Some(fs_mgr) = self.fractional_scale_manager.take() {
+            fs_mgr.destroy();
+        }
+        if let Some(vp) = self.viewporter.take() {
+            vp.destroy();
+        }
         if let Some(deco_mgr) = self.decoration_manager.take() {
             deco_mgr.destroy();
         }
@@ -1776,6 +2279,48 @@ impl Drop for WaylandClient {
         self.state.output_object_to_name.clear();
         self.wm_base.destroy();
         let _ = self.conn.flush();
+    }
+}
+
+const fn map_popup_anchor(anchor: WaylandPopupAnchor) -> xdg_positioner::Anchor {
+    match anchor {
+        WaylandPopupAnchor::None => xdg_positioner::Anchor::None,
+        WaylandPopupAnchor::Top => xdg_positioner::Anchor::Top,
+        WaylandPopupAnchor::Bottom => xdg_positioner::Anchor::Bottom,
+        WaylandPopupAnchor::Left => xdg_positioner::Anchor::Left,
+        WaylandPopupAnchor::Right => xdg_positioner::Anchor::Right,
+        WaylandPopupAnchor::TopLeft => xdg_positioner::Anchor::TopLeft,
+        WaylandPopupAnchor::BottomLeft => xdg_positioner::Anchor::BottomLeft,
+        WaylandPopupAnchor::TopRight => xdg_positioner::Anchor::TopRight,
+        WaylandPopupAnchor::BottomRight => xdg_positioner::Anchor::BottomRight,
+    }
+}
+
+const fn map_popup_gravity(gravity: WaylandPopupGravity) -> xdg_positioner::Gravity {
+    match gravity {
+        WaylandPopupGravity::None => xdg_positioner::Gravity::None,
+        WaylandPopupGravity::Top => xdg_positioner::Gravity::Top,
+        WaylandPopupGravity::Bottom => xdg_positioner::Gravity::Bottom,
+        WaylandPopupGravity::Left => xdg_positioner::Gravity::Left,
+        WaylandPopupGravity::Right => xdg_positioner::Gravity::Right,
+        WaylandPopupGravity::TopLeft => xdg_positioner::Gravity::TopLeft,
+        WaylandPopupGravity::BottomLeft => xdg_positioner::Gravity::BottomLeft,
+        WaylandPopupGravity::TopRight => xdg_positioner::Gravity::TopRight,
+        WaylandPopupGravity::BottomRight => xdg_positioner::Gravity::BottomRight,
+    }
+}
+
+const fn map_resize_edge(edge: WaylandResizeEdge) -> xdg_toplevel::ResizeEdge {
+    match edge {
+        WaylandResizeEdge::None => xdg_toplevel::ResizeEdge::None,
+        WaylandResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
+        WaylandResizeEdge::Bottom => xdg_toplevel::ResizeEdge::Bottom,
+        WaylandResizeEdge::Left => xdg_toplevel::ResizeEdge::Left,
+        WaylandResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
+        WaylandResizeEdge::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
+        WaylandResizeEdge::Right => xdg_toplevel::ResizeEdge::Right,
+        WaylandResizeEdge::TopRight => xdg_toplevel::ResizeEdge::TopRight,
+        WaylandResizeEdge::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
     }
 }
 

@@ -45,8 +45,8 @@ forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features
 forma-render = { version = "0.1.0", path = "../forma-render", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"], optional = true }
+wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

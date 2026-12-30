@@ -3,7 +3,7 @@
 //! 分层:
 //! - [`ffi`]:GTK4 与嵌入式 Linux fbdev/evdev 绑定的全部 `unsafe`(ADR-008 受控破例),
 //!   仅 `target_os = "linux"` 且启用 `gtk` / `gtk-ffi` / `fbdev` feature 时编译;
-//! - [`wayland`]:基于 `wayland-client` + `wayland-protocols` (`xdg_shell`) 的纯安全 Wayland 后端(零 `unsafe`);
+//! - [`wayland`]:基于 `wayland-client` + `wayland-protocols` (`xdg_shell`) 的 Wayland 后端(`unsafe` 严格隔离于 `wayland/ffi.rs`,ADR-018);
 //! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`GdkMemoryTexture` + `GtkPicture` 呈现;
 //! - [`fbdev`]:零 `unsafe` 嵌入式 Linux `/dev/fb0` 像素转换与 `evdev` 输入解码(全平台可测);
 //! - [`keymap`]:GDK 键值 → `Option<NativeKey>` 纯映射(未知键返回 `None`)。

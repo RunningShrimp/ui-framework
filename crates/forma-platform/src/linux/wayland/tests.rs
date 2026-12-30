@@ -365,18 +365,19 @@ fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
     };
     let frame_ok = vec![0x33; 4 * 4 * 4];
     for _ in 0..500 {
-        commit_cpu_backup_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
+        record_shm_commit_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
         assert_eq!(shm.pending_damage_len(), 0);
     }
     assert_eq!(shm.commit_count(), 500);
-    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+    assert_eq!(shm.size(), (4, 4));
+    assert_eq!(shm.byte_len(), 4 * 4 * 4);
 
-    let frame_fail = vec![0xEE; 4 * 4 * 4];
-    let err = commit_cpu_backup_after_wire(
+    let frame_fail = vec![0xEE; 8 * 8 * 4];
+    let err = record_shm_commit_after_wire(
         &mut shm,
         &frame_fail,
-        4,
-        4,
+        8,
+        8,
         &[rect],
         Err(FormaError::InvalidOperation {
             reason: "simulated wire failure".to_owned(),
@@ -385,7 +386,8 @@ fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
     assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
     assert_eq!(shm.commit_count(), 500);
     assert_eq!(shm.pending_damage_len(), 0);
-    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+    assert_eq!(shm.size(), (4, 4));
+    assert_eq!(shm.byte_len(), 4 * 4 * 4);
 }
 
 #[test]
@@ -1448,4 +1450,249 @@ fn key_repeat_release_leave_and_replacement_key_update_accurately() {
     // Re-entering focus does not resume the cleared repeat.
     let _ = seat.on_keyboard_enter(win);
     assert_eq!(seat.tick_key_repeat(3_000), (Vec::new(), Vec::new()));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+#[test]
+#[ignore = "requires live WAYLAND_DISPLAY + Vulkan ICD (run in headless weston CI step)"]
+fn wayland_scene_direct_accepts_surface_with_zero_shm_writes() {
+    use forma_kernel::RecordedSceneFrame;
+
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    assert!(
+        !display.is_empty(),
+        "WAYLAND_DISPLAY must be set when running ignored live SceneDirect test"
+    );
+
+    let mut surface = WaylandWindowSurface::connect_display().unwrap();
+    assert!(surface.is_compositor_connected());
+    assert!(
+        surface.supports_scene_direct(),
+        "expected Vulkan/Lavapipe adapter and live Wayland surface for SceneDirect"
+    );
+
+    let mut spec = WindowSpec::new("forma-scene-direct", 320, 240);
+    spec.scale_factor = 1.0;
+    let id = surface.open(&spec).unwrap();
+
+    let scene1 = Arc::new(RecordedSceneFrame {
+        frame_index: 1,
+        items: Vec::new(),
+    });
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::SceneDirect {
+                    scene: scene1,
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 320.0,
+                        height: 240.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.shm_bytes_written(), 0);
+    assert_eq!(surface.wire_frames_committed(), 0);
+
+    surface.resize_window(id, 400, 300, 1).unwrap();
+    let scene2 = Arc::new(RecordedSceneFrame {
+        frame_index: 2,
+        items: Vec::new(),
+    });
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::SceneDirect {
+                    scene: scene2,
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 400.0,
+                        height: 300.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.shm_bytes_written(), 0);
+    assert_eq!(surface.wire_frames_committed(), 0);
+
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+}
+
+#[test]
+fn wayland_scene_direct_denied_without_connection_or_gpu_with_zero_shm_writes() {
+    use forma_kernel::RecordedSceneFrame;
+
+    let mut surface = WaylandWindowSurface::new();
+    assert!(!surface.supports_scene_direct());
+    assert_eq!(surface.shm_bytes_written(), 0);
+
+    let scene = Arc::new(RecordedSceneFrame {
+        frame_index: 1,
+        items: Vec::new(),
+    });
+    assert!(matches!(
+        surface.present_frame(
+            WindowId(1),
+            PresentFrame::SceneDirect {
+                scene,
+                damage: Vec::new(),
+                viewport: Size {
+                    width: 64.0,
+                    height: 64.0,
+                },
+                scale_factor: 1.0,
+            },
+        ),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert_eq!(surface.shm_bytes_written(), 0);
+}
+
+#[test]
+fn wayland_missing_fractional_scale_falls_back_to_integer() {
+    for (has_frac, has_vp) in [(false, false), (true, false), (false, true)] {
+        let mut s = WaylandScaleState::new(has_frac, has_vp);
+        assert!(!s.is_fractional_active());
+        assert_eq!(s.set_preferred_scale(180), ScaleUpdate::Unchanged);
+        assert!(!s.is_fractional_active());
+        assert_eq!(s.physical_size(100, 50, 2), (200, 100));
+        assert_eq!(s.commit_buffer_scale(100, 50, 200, 100, 2), 2);
+    }
+
+    let mut both = WaylandScaleState::new(true, true);
+    assert!(!both.is_fractional_active());
+    assert_eq!(both.physical_size(100, 50, 2), (200, 100));
+    assert_eq!(both.set_preferred_scale(0), ScaleUpdate::Unchanged);
+    assert!(!both.is_fractional_active());
+
+    assert_eq!(both.set_preferred_scale(180), ScaleUpdate::Fractional(1.5));
+    assert!(both.is_fractional_active());
+    assert_eq!(both.set_preferred_scale(180), ScaleUpdate::Unchanged);
+    assert_eq!(both.physical_size(100, 50, 1), (150, 75));
+    assert_eq!(both.commit_buffer_scale(100, 50, 150, 75, 2), 1);
+
+    // Clearing fractional scale after active negotiation resets back to integer fallback.
+    assert_eq!(
+        both.set_preferred_scale(0),
+        ScaleUpdate::ResetToIntegerFallback
+    );
+    assert!(!both.is_fractional_active());
+    assert_eq!(both.physical_size(100, 50, 2), (200, 100));
+    assert_eq!(both.commit_buffer_scale(100, 50, 200, 100, 2), 2);
+
+    // Non-integer physical_dims_from_scale never rounds scale to integer before multiplying.
+    assert_eq!(physical_dims_from_scale(100, 50, 1.5), (150, 75));
+    assert_eq!(physical_dims_from_scale(100, 50, 1.25), (125, 63));
+    assert_eq!(physical_dims_from_scale(100, 50, f32::NAN), (100, 50));
+    assert_eq!(physical_dims_from_scale(100, 50, 0.0), (100, 50));
+    assert_eq!(physical_dims_from_scale(100, 50, -1.5), (100, 50));
+}
+
+#[test]
+fn wayland_popup_spec_validation_and_lifo_teardown_order() {
+    let valid_anchor = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 40.0,
+        height: 24.0,
+    };
+    let ok_spec = WaylandPopupSpec {
+        anchor_rect: valid_anchor,
+        width: 120,
+        height: 80,
+        anchor: WaylandPopupAnchor::BottomLeft,
+        gravity: WaylandPopupGravity::BottomRight,
+        offset_x: 0,
+        offset_y: 4,
+        constraint_adjustment: 0,
+        grab: true,
+    };
+    let params = ok_spec.validated_positioner_params().unwrap();
+    assert_eq!(params.width, 120);
+    assert_eq!(params.height, 80);
+    assert_eq!(params.anchor_x, 10);
+    assert_eq!(params.anchor_y, 20);
+    assert_eq!(params.anchor_w, 40);
+    assert_eq!(params.anchor_h, 24);
+
+    let mut zero_w = ok_spec;
+    zero_w.width = 0;
+    assert!(matches!(
+        zero_w.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut zero_h = ok_spec;
+    zero_h.height = 0;
+    assert!(matches!(
+        zero_h.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut nan_anchor = ok_spec;
+    nan_anchor.anchor_rect.x = f32::NAN;
+    assert!(matches!(
+        nan_anchor.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut small_anchor = ok_spec;
+    small_anchor.anchor_rect.width = 0.5;
+    assert!(matches!(
+        small_anchor.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut stack = WaylandPopupStack::new();
+    let parent = WindowId(1);
+    let child = WindowId(2);
+    let grandchild = WindowId(3);
+    let sibling = WindowId(4);
+    stack.push(child, parent);
+    stack.push(grandchild, child);
+    stack.push(sibling, parent);
+    assert_eq!(
+        stack.teardown_order_for(parent),
+        vec![sibling, grandchild, child, parent]
+    );
+    assert_eq!(stack.teardown_order_for(child), vec![grandchild, child]);
+    stack.remove(grandchild);
+    assert_eq!(stack.teardown_order_for(child), vec![child]);
+}
+
+#[test]
+fn wayland_csd_move_and_resize_reject_invalid_state() {
+    assert_eq!(WaylandResizeEdge::None as u32, 0);
+    assert_eq!(WaylandResizeEdge::Top as u32, 1);
+    assert_eq!(WaylandResizeEdge::Bottom as u32, 2);
+    assert_eq!(WaylandResizeEdge::Left as u32, 4);
+    assert_eq!(WaylandResizeEdge::TopLeft as u32, 5);
+    assert_eq!(WaylandResizeEdge::BottomLeft as u32, 6);
+    assert_eq!(WaylandResizeEdge::Right as u32, 8);
+    assert_eq!(WaylandResizeEdge::TopRight as u32, 9);
+    assert_eq!(WaylandResizeEdge::BottomRight as u32, 10);
+
+    let mut surface = WaylandWindowSurface::new();
+    assert!(matches!(
+        surface.begin_interactive_move(WindowId(1)),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.begin_interactive_resize(WindowId(1), WaylandResizeEdge::BottomRight),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.begin_interactive_resize(WindowId(1), WaylandResizeEdge::None),
+        Err(FormaError::InvalidOperation { .. })
+    ));
 }

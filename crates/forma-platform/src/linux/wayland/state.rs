@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
-use forma_kernel::Rect;
-use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_kernel::{FormaError, KeyModifiers, PointerButton, Rect};
 use forma_runtime::native::{NativeEvent, NativeKey};
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
 use forma_runtime::{ImeCursorRect, ImeEvent};
@@ -580,7 +578,6 @@ impl WaylandConfigureState {
         self.last_pong_serial
     }
 
-    #[cfg(test)]
     pub(super) const fn is_configured(&self) -> bool {
         self.configured
     }
@@ -887,10 +884,7 @@ impl WaylandSeatState {
 pub(super) const DEFAULT_FRAME_CALLBACK_TIMEOUT_NS: u64 = 100_000_000;
 
 /// Computes saturated physical pixel dimensions `(logical_w * scale, logical_h * scale)`.
-#[cfg_attr(
-    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
-    allow(dead_code)
-)]
+#[cfg(test)]
 #[must_use]
 pub(super) const fn apply_scale_to_buffer_dims(
     logical_w: u32,
@@ -1121,7 +1115,6 @@ impl WaylandOutputTracker {
         self.recompute_window_scale(window.0)
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(super) fn effective_scale(&self, window: WindowId) -> u32 {
         self.window_scales.get(&window.0).copied().unwrap_or(1)
@@ -1513,5 +1506,372 @@ impl WaylandClipboardState {
                 true
             }
         }
+    }
+}
+
+/// 交互式窗口拖拽缩放边缘（取值对齐 `xdg_toplevel::resize_edge` 协议规范）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WaylandResizeEdge {
+    /// 无缩放边缘。
+    #[default]
+    None = 0,
+    /// 上边缘。
+    Top = 1,
+    /// 下边缘。
+    Bottom = 2,
+    /// 左边缘。
+    Left = 4,
+    /// 左上角。
+    TopLeft = 5,
+    /// 左下角。
+    BottomLeft = 6,
+    /// 右边缘。
+    Right = 8,
+    /// 右上角。
+    TopRight = 9,
+    /// 右下角。
+    BottomRight = 10,
+}
+
+/// `xdg_popup` 锚点位置（取值对齐 `xdg_positioner::anchor`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WaylandPopupAnchor {
+    /// 锚矩形中心。
+    #[default]
+    None = 0,
+    /// 上边中点。
+    Top = 1,
+    /// 下边中点。
+    Bottom = 2,
+    /// 左边中点。
+    Left = 3,
+    /// 右边中点。
+    Right = 4,
+    /// 左上角。
+    TopLeft = 5,
+    /// 左下角。
+    BottomLeft = 6,
+    /// 右上角。
+    TopRight = 7,
+    /// 右下角。
+    BottomRight = 8,
+}
+
+/// `xdg_popup` 相对锚点的展开方向（取值对齐 `xdg_positioner::gravity`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum WaylandPopupGravity {
+    /// 居中对齐锚点。
+    #[default]
+    None = 0,
+    /// 向上展开。
+    Top = 1,
+    /// 向下展开。
+    Bottom = 2,
+    /// 向左展开。
+    Left = 3,
+    /// 向右展开。
+    Right = 4,
+    /// 向左上展开。
+    TopLeft = 5,
+    /// 向左下展开。
+    BottomLeft = 6,
+    /// 向右上展开。
+    TopRight = 7,
+    /// 向右下展开。
+    BottomRight = 8,
+}
+
+/// 经校验的 `xdg_positioner` 整型几何参数（防止非正尺寸或非有限值触发协议 `invalid_input`）。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ValidatedPopupParams {
+    pub(super) anchor_x: i32,
+    pub(super) anchor_y: i32,
+    pub(super) anchor_w: i32,
+    pub(super) anchor_h: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
+}
+
+/// `xdg_popup` 创建参数（菜单、下拉框及嵌套弹窗通用，`<'a>` 无借用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaylandPopupSpec {
+    /// 相对父表面几何的逻辑锚矩形（宽高须 `>= 1`）。
+    pub anchor_rect: Rect,
+    /// 弹窗逻辑宽度（须 `>= 1`）。
+    pub width: u32,
+    /// 弹窗逻辑高度（须 `>= 1`）。
+    pub height: u32,
+    /// 锚矩形上的锚点位置。
+    pub anchor: WaylandPopupAnchor,
+    /// 弹窗相对锚点的展开方向。
+    pub gravity: WaylandPopupGravity,
+    /// 水平偏移（逻辑像素）。
+    pub offset_x: i32,
+    /// 垂直偏移（逻辑像素）。
+    pub offset_y: i32,
+    /// `xdg_positioner::constraint_adjustment` 位掩码。
+    pub constraint_adjustment: u32,
+    /// 是否在初始提交前尝试请求显式输入抓取（`xdg_popup.grab`）。
+    pub grab: bool,
+}
+
+impl WaylandPopupSpec {
+    /// 校验弹窗尺寸与锚矩形并转换为安全的 `xdg_positioner` 整型参数。
+    ///
+    /// # Errors
+    /// 宽高为 0、锚矩形非有限/宽高小于 1 或超出 `i32` 范围时返回 [`FormaError::InvalidOperation`]。
+    #[cfg_attr(
+        not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+        allow(dead_code)
+    )]
+    pub(super) fn validated_positioner_params(&self) -> Result<ValidatedPopupParams, FormaError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland popup dimensions must be non-zero".to_owned(),
+            });
+        }
+        let width = i32::try_from(self.width).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland popup width {} exceeds i32::MAX", self.width),
+        })?;
+        let height = i32::try_from(self.height).map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Wayland popup height {} exceeds i32::MAX", self.height),
+        })?;
+        let r = self.anchor_rect;
+        if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland popup anchor_rect must be finite".to_owned(),
+            });
+        }
+        let x_f = r.x.floor();
+        let y_f = r.y.floor();
+        let w_f = r.width.floor();
+        let h_f = r.height.floor();
+        if w_f < 1.0 || h_f < 1.0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland popup anchor_rect width and height must be >= 1".to_owned(),
+            });
+        }
+        const MIN_F32_I32: f32 = i32::MIN as f32;
+        const MAX_F32_I32: f32 = 2_147_483_520.0;
+        if x_f < MIN_F32_I32
+            || x_f > MAX_F32_I32
+            || y_f < MIN_F32_I32
+            || y_f > MAX_F32_I32
+            || w_f > MAX_F32_I32
+            || h_f > MAX_F32_I32
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland popup anchor_rect exceeds i32 range".to_owned(),
+            });
+        }
+        Ok(ValidatedPopupParams {
+            anchor_x: x_f as i32,
+            anchor_y: y_f as i32,
+            anchor_w: w_f as i32,
+            anchor_h: h_f as i32,
+            width,
+            height,
+        })
+    }
+}
+
+/// 按可能为小数的 `scale_factor` 计算物理像素尺寸（避免先将倍率取整丢失精度）。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn physical_dims_from_scale(
+    logical_w: u32,
+    logical_h: u32,
+    scale_factor: f32,
+) -> (u32, u32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        f64::from(scale_factor)
+    } else {
+        1.0
+    };
+    let lw = f64::from(logical_w.max(1));
+    let lh = f64::from(logical_h.max(1));
+    let pw = (lw * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    let ph = (lh * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+    (pw, ph)
+}
+
+/// `wp_fractional_scale_v1::preferred_scale` 状态迁移结果。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ScaleUpdate {
+    /// 有效缩放未变化。
+    Unchanged,
+    /// 已切换至新的分数缩放倍率。
+    Fractional(f32),
+    /// 合成器下发 `preferred_scale(0)`，需撤销 `wp_viewport` 目标并回退整数 `wl_output` 缩放。
+    ResetToIntegerFallback,
+}
+
+/// `wp_fractional_scale_v1` + `wp_viewporter` 协商状态机，任一缺失时自动回退整数缩放。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandScaleState {
+    fractional_manager_available: bool,
+    viewporter_available: bool,
+    preferred_scale_120: Option<u32>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandScaleState {
+    pub(super) const FRACTIONAL_SCALE_DENOM: u32 = 120;
+
+    #[must_use]
+    pub(super) const fn new(
+        fractional_manager_available: bool,
+        viewporter_available: bool,
+    ) -> Self {
+        Self {
+            fractional_manager_available,
+            viewporter_available,
+            preferred_scale_120: None,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn is_fractional_active(self) -> bool {
+        self.fractional_manager_available
+            && self.viewporter_available
+            && self.preferred_scale_120.is_some()
+    }
+
+    pub(super) fn set_preferred_scale(&mut self, scale_120: u32) -> ScaleUpdate {
+        if scale_120 == 0 {
+            return if self.preferred_scale_120.take().is_some() {
+                ScaleUpdate::ResetToIntegerFallback
+            } else {
+                ScaleUpdate::Unchanged
+            };
+        }
+        if !self.fractional_manager_available || !self.viewporter_available {
+            return ScaleUpdate::Unchanged;
+        }
+        if self.preferred_scale_120 == Some(scale_120) {
+            return ScaleUpdate::Unchanged;
+        }
+        self.preferred_scale_120 = Some(scale_120);
+        ScaleUpdate::Fractional(scale_120 as f32 / Self::FRACTIONAL_SCALE_DENOM as f32)
+    }
+
+    /// 计算物理像素尺寸：分数缩放启用时按 `fractional-scale-v1.xml` 执行整数 half-away-from-zero 舍入。
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn physical_size(
+        self,
+        logical_w: u32,
+        logical_h: u32,
+        integer_fallback: u32,
+    ) -> (u32, u32) {
+        if self.is_fractional_active()
+            && let Some(n) = self.preferred_scale_120
+        {
+            let denom = u128::from(Self::FRACTIONAL_SCALE_DENOM);
+            let half = denom / 2;
+            let pw = ((u128::from(logical_w.max(1)) * u128::from(n) + half) / denom)
+                .clamp(1, u128::from(u32::MAX)) as u32;
+            let ph = ((u128::from(logical_h.max(1)) * u128::from(n) + half) / denom)
+                .clamp(1, u128::from(u32::MAX)) as u32;
+            return (pw, ph);
+        }
+        apply_scale_to_buffer_dims(logical_w, logical_h, integer_fallback)
+    }
+
+    /// 按 `fractional-scale-v1.xml` 规则决定提交的 `wl_surface.set_buffer_scale` 值。
+    #[must_use]
+    pub(super) const fn commit_buffer_scale(
+        self,
+        logical_w: u32,
+        logical_h: u32,
+        buf_w: u32,
+        buf_h: u32,
+        integer_fallback: u32,
+    ) -> u32 {
+        if self.is_fractional_active() {
+            return 1;
+        }
+        resolve_commit_buffer_scale(logical_w, logical_h, buf_w, buf_h, integer_fallback)
+    }
+}
+
+/// 维护 `xdg_popup` 父子层级并生成严格逆序（LIFO）销毁列表，避免触发 `not_the_topmost_popup`。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandPopupStack {
+    entries: Vec<(WindowId, WindowId)>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandPopupStack {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, popup: WindowId, parent: WindowId) {
+        self.entries.push((popup, parent));
+    }
+
+    pub(super) fn remove(&mut self, id: WindowId) {
+        self.entries.retain(|&(popup, _)| popup != id);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    pub(super) fn all_popups_lifo(&self) -> Vec<WindowId> {
+        self.entries.iter().rev().map(|&(popup, _)| popup).collect()
+    }
+
+    /// 返回 `target` 的所有后代弹窗及 `target` 自身，严格按创建逆序（LIFO）排列。
+    #[must_use]
+    pub(super) fn teardown_order_for(&self, target: WindowId) -> Vec<WindowId> {
+        let mut owned = vec![target];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(popup, parent) in &self.entries {
+                if owned.contains(&parent) && !owned.contains(&popup) {
+                    owned.push(popup);
+                    changed = true;
+                }
+            }
+        }
+        let mut order: Vec<WindowId> = self
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|&(popup, _)| (popup != target && owned.contains(&popup)).then_some(popup))
+            .collect();
+        order.push(target);
+        order
     }
 }
