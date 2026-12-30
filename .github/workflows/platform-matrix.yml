@@ -1,0 +1,908 @@
+# FormaUI 8-platform device/emulator verification matrix (SPEC-V4-06-R5, FG-14).
+# Triggers on nightly schedule (offset from e2e-cron.yml at 03:00 UTC), release PRs
+# targeting `main` or `release/**`, and manual workflow_dispatch.
+#
+# Canonical 8-platform split (9 execution jobs + 1 summary gate):
+#   windows, linux-wayland (weston), linux-x11 (xvfb-run), macos, web-cdp (Chrome CDP),
+#   android-emulator (API 35 arm64-v8a), ios-simulator (Xcode Simulator),
+#   harmonyos-mobile (Mate 90 Pro), harmonyos-pc (MateBook Pro / 2in1).
+#
+# Honesty contract: unprovisioned self-hosted runners NEVER pass green or silently return zero.
+# They emit a `runner-pending` annotation, upload a JSON status record, and exit with code 2.
+name: platform-matrix
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: windows (dx12 warp + gpu + goldens + governance)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+
+      - name: verify dx12 warp system dlls
+        run: |
+          set -euo pipefail
+          sysroot="${SYSTEMROOT:-${SystemRoot:-/c/Windows}}"
+          for dll in d3d12.dll d3d10warp.dll; do
+            if [ ! -f "$sysroot/System32/$dll" ]; then
+              echo "ERROR: $sysroot/System32/$dll not found; DX12 WARP unavailable" >&2
+              exit 1
+            fi
+          done
+
+      - name: gpu tests (forma-render & forma-platform)
+        run: |
+          set -euo pipefail
+          cargo test -p forma-render --features gpu -- --nocapture
+          cargo test -p forma-platform --features gpu -- --nocapture
+
+      - name: cross-backend golden check (cpu,gpu)
+        # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+
+      - name: win32 clipboard & named-pipe attach checks
+        run: |
+          set -euo pipefail
+          cargo test -p forma-platform --test win32_clipboard -- --nocapture
+          cargo test -p forma-cli --test live_ax_attach_e2e -- --nocapture
+
+      - name: governance e2e smoke
+        run: bash scripts/e2e-governance-smoke.sh
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "windows",
+              "platform": "Windows",
+              "status": status,
+              "runner": "windows-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-windows.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-windows
+          path: matrix-status-windows.json
+          if-no-files-found: error
+
+  linux-wayland:
+    name: linux-wayland (weston headless + lavapipe + goldens + governance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install lavapipe, weston, gtk4 & dbus
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 mesa-vulkan-drivers weston libgtk-4-dev dbus
+          if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
+            echo "ERROR: Lavapipe Vulkan ICD not found" >&2
+            exit 1
+          fi
+
+      - name: wayland SceneDirect headless weston smoke
+        run: |
+          set -euo pipefail
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          WESTON_PID=""
+          cleanup() {
+            if [ -n "$WESTON_PID" ]; then
+              kill "$WESTON_PID" 2>/dev/null || true
+              wait "$WESTON_PID" 2>/dev/null || true
+            fi
+            rm -rf "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          weston --backend=headless-backend.so --socket=forma-test --width=640 --height=480 &
+          WESTON_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/forma-test" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/forma-test"
+          WAYLAND_DISPLAY=forma-test cargo test -p forma-platform --features "linux-wayland,gpu" -- --ignored wayland_scene_direct_accepts_surface_with_zero_shm_writes --nocapture
+
+      - name: atspi dbus & gpu tests
+        run: |
+          set -euo pipefail
+          cargo test -p forma-platform --features linux-atspi --lib atspi_dbus
+          cargo test -p forma-render --features gpu -- --nocapture
+
+      - name: cross-backend golden check (cpu,gpu)
+        # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+
+      - name: governance e2e smoke
+        run: bash scripts/e2e-governance-smoke.sh
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "linux-wayland",
+              "platform": "Linux (Wayland/weston)",
+              "status": status,
+              "runner": "ubuntu-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-linux-wayland.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-linux-wayland
+          path: matrix-status-linux-wayland.json
+          if-no-files-found: error
+
+  linux-x11:
+    name: linux-x11 (xvfb-run + atspi)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install xvfb & dbus
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb dbus
+
+      - name: x11 unit & live xvfb smoke
+        run: |
+          set -euo pipefail
+          xvfb-run -a cargo test -p forma-platform --features linux-x11
+          xvfb-run -a cargo test -p forma-platform --features linux-x11 -- --ignored x11_live_xvfb_smoke --nocapture
+
+      - name: x11 atspi dbus tests
+        run: cargo test -p forma-platform --features linux-atspi --lib atspi_dbus
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "linux-x11",
+              "platform": "Linux (X11/Xvfb)",
+              "status": status,
+              "runner": "ubuntu-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-linux-x11.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-linux-x11
+          path: matrix-status-linux-x11.json
+          if-no-files-found: error
+
+  macos:
+    name: macos (metal + main-thread + goldens + governance)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+
+      - name: gpu & main-thread tests
+        run: |
+          set -euo pipefail
+          cargo test -p forma-render --features gpu -- --nocapture
+          cargo test -p forma-platform --features gpu -- --nocapture
+
+      - name: matrix-dlp sweep
+        run: cargo run -q -p forma-cli -- test --matrix-dlp
+
+      - name: cross-backend golden check (cpu,gpu)
+        # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+
+      - name: governance e2e smoke
+        run: bash scripts/e2e-governance-smoke.sh
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "macos",
+              "platform": "macOS",
+              "status": status,
+              "runner": "macos-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-macos.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-macos
+          path: matrix-status-macos.json
+          if-no-files-found: error
+
+  web-cdp:
+    name: web-cdp (wasm32 + chrome cdp + cpu/gpu/web goldens)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install vulkan lavapipe for cpu,gpu,web golden capture
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
+            echo "ERROR: Lavapipe Vulkan ICD not found" >&2
+            exit 1
+          fi
+
+      - name: resolve wasm-bindgen version
+        id: wb
+        run: |
+          set -euo pipefail
+          ver=$(awk '/^name = "wasm-bindgen"$/{f=1; next} /^[[:space:]]*$/{f=0} f && /^version = "/{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$ver" ]; then
+            echo "ERROR: could not resolve wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: wb-cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ steps.wb.outputs.version }}
+
+      - name: install wasm-bindgen-cli
+        if: steps.wb-cache.outputs.cache-hit != 'true'
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked
+
+      - uses: actions/cache@v4
+        id: binaryen-cache
+        with:
+          path: ~/.local/binaryen-134
+          key: ${{ runner.os }}-binaryen-version_134.a-x86_64-linux
+
+      - name: install pinned binaryen version_134.a (SHA-256 verified)
+        if: steps.binaryen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
+          SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+          TMP_TAR=$(mktemp "${TMPDIR:-/tmp}/binaryen.XXXXXX.tar.gz")
+          trap 'rm -f "$TMP_TAR"' EXIT
+          curl -fsSL "$URL" -o "$TMP_TAR"
+          echo "${SHA256}  ${TMP_TAR}" | sha256sum -c -
+          mkdir -p "$HOME/.local/binaryen-134"
+          tar -xzf "$TMP_TAR" --strip-components=1 -C "$HOME/.local/binaryen-134"
+
+      - name: add binaryen to PATH
+        run: echo "$HOME/.local/binaryen-134/bin" >> "$GITHUB_PATH"
+
+      - name: run web bundle budget & chrome cdp smoke
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: |
+          set -euo pipefail
+          installed=$(wasm-bindgen --version | awk '{print $2}')
+          if [ "$installed" != "$WB_VERSION" ]; then
+            echo "ERROR: wasm-bindgen mismatch (got '$installed', expected '$WB_VERSION')" >&2
+            exit 1
+          fi
+          wasm-opt --version | grep -q '134'
+          bash scripts/check-web-e2e.sh
+
+      - name: cross-backend golden check (cpu,gpu,web)
+        # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu,web
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "web-cdp",
+              "platform": "Web (Chrome CDP)",
+              "status": status,
+              "runner": "ubuntu-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-web-cdp.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-web-cdp
+          path: matrix-status-web-cdp.json
+          if-no-files-found: error
+
+  android-emulator:
+    name: android-emulator (API 35 arm64-v8a / pixel7_api35)
+    # scripts/check-android-run.sh builds arm64-v8a and boots AVD pixel7_api35, which
+    # cannot run on GitHub-hosted x86_64 ubuntu-latest KVM. Set HAS_ANDROID_RUNNER=true
+    # once a self-hosted ARM64 API 35 emulator/device runner is attached.
+    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
+    # executes on self-hosted hardware runners.
+    runs-on: ${{ vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","android-api35"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: android-ndk/setup-ndk@v1
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: aarch64-linux-android
+
+      - name: android ndk build check (while emulator runner pending)
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: bash scripts/check-android.sh
+
+      - name: run live android API 35 emulator verification
+        # Required self-hosted runner env vars:
+        #   ANDROID_SDK_HOME   (Android SDK root containing build-tools/35.0.0, platforms/android-35, emulator, platform-tools)
+        #   ANDROID_NDK_HOME   (Android NDK r27 root)
+        #   ANDROID_JAVA_HOME  (JDK home; scripts/check-android-run.sh:23 defaults JAVA_HOME to macOS DevEco Studio's JBR)
+        if: vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        run: bash scripts/check-android-run.sh
+
+      - name: upload android evidence (live runner only)
+        if: always() && vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-api35-evidence
+          path: /tmp/forma-android-e2e/
+          if-no-files-found: warn
+
+      - name: write status record
+        if: always()
+        env:
+          HAS_RUNNER: ${{ vars.HAS_ANDROID_RUNNER }}
+          TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          has_runner = os.environ.get("HAS_RUNNER") == "true"
+          trusted = os.environ.get("TRUSTED_EVENT") == "true"
+          use_self_hosted = has_runner and trusted
+          job_status = os.environ["JOB_STATUS"]
+          if job_status != "success":
+              status = "failed"
+              if not use_self_hosted:
+                  runner = "ubuntu-latest (ndk-build-only)"
+                  reason = f"ndk-build/setup failed while emulator runner pending (job.status={job_status})"
+              else:
+                  runner = "self-hosted,android-api35"
+                  reason = f"job.status={job_status}"
+          elif not has_runner:
+              status = "runner-pending"
+              runner = "ubuntu-latest (ndk-build-only)"
+              reason = (
+                  "android-emulator requires self-hosted ARM64 API 35 runner "
+                  "(scripts/check-android-run.sh targets arm64-v8a / pixel7_api35); "
+                  "set repository variable HAS_ANDROID_RUNNER=true once provisioned"
+              )
+          elif not trusted:
+              status = "runner-pending"
+              runner = "ubuntu-latest (fork-pr-isolated)"
+              reason = "fork PR blocked from executing on self-hosted android-api35 runner; NDK build passed"
+          else:
+              status = "pass"
+              runner = "self-hosted,android-api35"
+              reason = ""
+          doc = {
+              "job": "android-emulator",
+              "platform": "Android (API 35 Emulator)",
+              "status": status,
+              "runner": runner,
+              "reason": reason,
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-android-emulator.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write(f"### android-emulator: `{status}`\n\n{reason}\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-android-emulator
+          path: matrix-status-android-emulator.json
+          if-no-files-found: error
+
+      - name: fail loudly when android emulator runner is pending
+        if: success() && (vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        run: |
+          set -euo pipefail
+          echo "::error title=runner-pending::android-emulator requires trusted ref + self-hosted ARM64 API 35 runner (label: android-api35) and HAS_ANDROID_RUNNER=true; NDK build passed, emulator verification NOT run."
+          exit 2
+
+  ios-simulator:
+    name: ios-simulator (xcode simulator + swift test + uikit probe)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+
+      - name: run ios simulator verification
+        run: bash scripts/check-ios-sim.sh --run-sim --skip-rquickjs
+
+      - name: write status record
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
+          doc = {
+              "job": "ios-simulator",
+              "platform": "iOS (Simulator)",
+              "status": status,
+              "runner": "macos-latest",
+              "reason": "" if status == "pass" else f"job.status={os.environ['JOB_STATUS']}",
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-ios-simulator.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-ios-simulator
+          path: matrix-status-ios-simulator.json
+          if-no-files-found: error
+
+  harmonyos-mobile:
+    name: harmonyos-mobile (Mate 90 Pro / phone HAP)
+    # Distinct job from harmonyos-pc; never merged.
+    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
+    # executes on self-hosted hardware runners.
+    runs-on: ${{ vars.HAS_OHOS_MOBILE_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","ohos","mobile"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: run harmonyos-mobile signed HAP verification
+        if: vars.HAS_OHOS_MOBILE_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          OHOS_MOBILE_EMULATOR: ${{ vars.OHOS_MOBILE_EMULATOR || 'Mate 90 Pro' }}
+        run: |
+          set -euo pipefail
+          # Note: scripts/test-ohos-hap.sh:1612 asserts `FORMA_TEST_RESULT passed=26 failed=0`;
+          # update that count if future tasks add harmonyos::* unit tests.
+          bash scripts/build-ohos-host.sh --sign-and-test --out "$RUNNER_TEMP/ohos-mobile-hap" --emulator "$OHOS_MOBILE_EMULATOR" --hdc-port 10002 --bundle com.forma.ohoshost.mobile
+          bash scripts/test-ohos-hap.sh --emulator "$OHOS_MOBILE_EMULATOR" --hdc-port 10002 --bundle com.forma.ohostest.mobile
+
+      - name: write status record
+        if: always()
+        env:
+          HAS_RUNNER: ${{ vars.HAS_OHOS_MOBILE_RUNNER }}
+          TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          has_runner = os.environ.get("HAS_RUNNER") == "true"
+          trusted = os.environ.get("TRUSTED_EVENT") == "true"
+          use_self_hosted = has_runner and trusted
+          job_status = os.environ["JOB_STATUS"]
+          if job_status != "success":
+              status = "failed"
+              if not use_self_hosted:
+                  runner = "ubuntu-latest (unprovisioned)"
+                  reason = f"setup/checkout failed while harmonyos-mobile runner pending (job.status={job_status})"
+              else:
+                  runner = "self-hosted,ohos,mobile"
+                  reason = f"job.status={job_status}"
+          elif not has_runner:
+              status = "runner-pending"
+              runner = "ubuntu-latest (unprovisioned)"
+              reason = (
+                  "harmonyos-mobile requires self-hosted macOS DevEco Studio runner "
+                  "(labels: self-hosted,ohos,mobile) with Mate 90 Pro emulator or physical phone; "
+                  "set repository variable HAS_OHOS_MOBILE_RUNNER=true once provisioned"
+              )
+          elif not trusted:
+              status = "runner-pending"
+              runner = "ubuntu-latest (fork-pr-isolated)"
+              reason = "fork PR blocked from executing on self-hosted harmonyos-mobile runner"
+          else:
+              status = "pass"
+              runner = "self-hosted,ohos,mobile"
+              reason = ""
+          doc = {
+              "job": "harmonyos-mobile",
+              "platform": "HarmonyOS-Mobile",
+              "status": status,
+              "runner": runner,
+              "reason": reason,
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-harmonyos-mobile.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write(f"### harmonyos-mobile: `{status}`\n\n{reason}\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-harmonyos-mobile
+          path: matrix-status-harmonyos-mobile.json
+          if-no-files-found: error
+
+      - name: fail loudly when harmonyos-mobile runner is pending
+        if: success() && (vars.HAS_OHOS_MOBILE_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        run: |
+          set -euo pipefail
+          echo "::error title=runner-pending::harmonyos-mobile requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,mobile) and HAS_OHOS_MOBILE_RUNNER=true."
+          exit 2
+
+  harmonyos-pc:
+    name: harmonyos-pc (MateBook Pro / 2in1 HAP)
+    # Distinct job from harmonyos-mobile; never merged.
+    # Note: scripts/build-ohos-host.sh inline EntryAbility.js currently omits setFormFactor/applyPcWindowChrome
+    # (ABI v2 freeze; NEEDS-ABI-V3 tracked in wave-40-harvest-and-devex.md and wave-41-re-audit-packet.md).
+    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
+    # executes on self-hosted hardware runners.
+    runs-on: ${{ vars.HAS_OHOS_PC_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","ohos","pc-2in1"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: run harmonyos-pc signed HAP verification
+        if: vars.HAS_OHOS_PC_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          OHOS_PC_EMULATOR: ${{ vars.OHOS_PC_EMULATOR || 'MateBook Pro' }}
+        run: |
+          set -euo pipefail
+          # Note: scripts/test-ohos-hap.sh:1612 asserts `FORMA_TEST_RESULT passed=26 failed=0`;
+          # update that count if future tasks add harmonyos::* unit tests.
+          bash scripts/build-ohos-host.sh --sign-and-test --out "$RUNNER_TEMP/ohos-pc-hap" --emulator "$OHOS_PC_EMULATOR" --hdc-port 10003 --bundle com.forma.ohoshost.pc
+          bash scripts/test-ohos-hap.sh --emulator "$OHOS_PC_EMULATOR" --hdc-port 10003 --bundle com.forma.ohostest.pc
+
+      - name: write status record
+        if: always()
+        env:
+          HAS_RUNNER: ${{ vars.HAS_OHOS_PC_RUNNER }}
+          TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime, json, os
+          has_runner = os.environ.get("HAS_RUNNER") == "true"
+          trusted = os.environ.get("TRUSTED_EVENT") == "true"
+          use_self_hosted = has_runner and trusted
+          job_status = os.environ["JOB_STATUS"]
+          if job_status != "success":
+              status = "failed"
+              if not use_self_hosted:
+                  runner = "ubuntu-latest (unprovisioned)"
+                  reason = f"setup/checkout failed while harmonyos-pc runner pending (job.status={job_status})"
+              else:
+                  runner = "self-hosted,ohos,pc-2in1"
+                  reason = f"job.status={job_status}"
+          elif not has_runner:
+              status = "runner-pending"
+              runner = "ubuntu-latest (unprovisioned)"
+              reason = (
+                  "harmonyos-pc requires self-hosted macOS DevEco Studio runner "
+                  "(labels: self-hosted,ohos,pc-2in1) with MateBook Pro (2in1) emulator or device; "
+                  "set repository variable HAS_OHOS_PC_RUNNER=true once provisioned"
+              )
+          elif not trusted:
+              status = "runner-pending"
+              runner = "ubuntu-latest (fork-pr-isolated)"
+              reason = "fork PR blocked from executing on self-hosted harmonyos-pc runner"
+          else:
+              status = "pass"
+              runner = "self-hosted,ohos,pc-2in1"
+              reason = ""
+          doc = {
+              "job": "harmonyos-pc",
+              "platform": "HarmonyOS-PC",
+              "status": status,
+              "runner": runner,
+              "reason": reason,
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          }
+          with open("matrix-status-harmonyos-pc.json", "w", encoding="utf-8") as fh:
+              json.dump(doc, fh, indent=2)
+              fh.write("\n")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write(f"### harmonyos-pc: `{status}`\n\n{reason}\n")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matrix-status-harmonyos-pc
+          path: matrix-status-harmonyos-pc.json
+          if-no-files-found: error
+
+      - name: fail loudly when harmonyos-pc runner is pending
+        if: success() && (vars.HAS_OHOS_PC_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        run: |
+          set -euo pipefail
+          echo "::error title=runner-pending::harmonyos-pc requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,pc-2in1) and HAS_OHOS_PC_RUNNER=true."
+          exit 2
+
+  matrix-summary:
+    name: matrix-summary (8-platform status gate)
+    if: always()
+    needs:
+      - windows
+      - linux-wayland
+      - linux-x11
+      - macos
+      - web-cdp
+      - android-emulator
+      - ios-simulator
+      - harmonyos-mobile
+      - harmonyos-pc
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: matrix-status-*
+          path: matrix-statuses
+          merge-multiple: true
+
+      - name: aggregate 8-platform status & enforce honest gate
+        env:
+          RES_WINDOWS: ${{ needs.windows.result }}
+          RES_LINUX_WAYLAND: ${{ needs.linux-wayland.result }}
+          RES_LINUX_X11: ${{ needs.linux-x11.result }}
+          RES_MACOS: ${{ needs.macos.result }}
+          RES_WEB_CDP: ${{ needs.web-cdp.result }}
+          RES_ANDROID: ${{ needs.android-emulator.result }}
+          RES_IOS: ${{ needs.ios-simulator.result }}
+          RES_OHOS_MOBILE: ${{ needs.harmonyos-mobile.result }}
+          RES_OHOS_PC: ${{ needs.harmonyos-pc.result }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+
+          jobs = [
+              ("windows", "Windows", "RES_WINDOWS"),
+              ("linux-wayland", "Linux (Wayland/weston)", "RES_LINUX_WAYLAND"),
+              ("linux-x11", "Linux (X11/Xvfb)", "RES_LINUX_X11"),
+              ("macos", "macOS", "RES_MACOS"),
+              ("web-cdp", "Web (Chrome CDP)", "RES_WEB_CDP"),
+              ("android-emulator", "Android (API 35 Emulator)", "RES_ANDROID"),
+              ("ios-simulator", "iOS (Simulator)", "RES_IOS"),
+              ("harmonyos-mobile", "HarmonyOS-Mobile", "RES_OHOS_MOBILE"),
+              ("harmonyos-pc", "HarmonyOS-PC", "RES_OHOS_PC"),
+          ]
+
+          rows = []
+          non_pass = []
+          status_dir = pathlib.Path("matrix-statuses")
+          for job_id, platform, env_key in jobs:
+              path = status_dir / f"matrix-status-{job_id}.json"
+              result = os.environ[env_key]
+              if path.is_file():
+                  rec = json.loads(path.read_text(encoding="utf-8"))
+                  # Catch post-step/cleanup failures while preserving `runner-pending` when exit 2 fired.
+                  if rec.get("status") == "pass" and result != "success":
+                      rec["status"] = "failed"
+                      rec["reason"] = f"post-step failure (needs.result={result})"
+              else:
+                  rec = {
+                      "job": job_id,
+                      "platform": platform,
+                      "status": "failed",
+                      "runner": "unknown",
+                      "reason": f"missing status artifact (needs.result={result})",
+                  }
+              if rec["status"] != "pass":
+                  non_pass.append(f"{job_id}:{rec['status']}")
+              rows.append(rec)
+
+          summary_doc = {
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+              "jobs": rows,
+              "non_pass": non_pass,
+          }
+          pathlib.Path("platform-matrix-summary.json").write_text(
+              json.dumps(summary_doc, indent=2) + "\n", encoding="utf-8"
+          )
+
+          md_lines = [
+              "## FormaUI 8-Platform Matrix Summary",
+              "",
+              "| Job | Platform | Status | Runner | Reason |",
+              "| --- | --- | --- | --- | --- |",
+          ]
+          for rec in rows:
+              reason = (rec.get("reason") or "—").replace("|", "\\|")
+              md_lines.append(
+                  f"| `{rec['job']}` | {rec['platform']} | `{rec['status']}` | `{rec.get('runner', '')}` | {reason} |"
+              )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(md_lines) + "\n")
+
+          print("\n".join(md_lines))
+          if non_pass:
+              print(f"::error title=platform-matrix-incomplete::non-pass jobs: {', '.join(non_pass)}")
+              sys.exit(1)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-matrix-summary
+          path: platform-matrix-summary.json
+          if-no-files-found: error
