@@ -11,7 +11,9 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{AxStates, ColorScheme, ContrastMode, FormaError, NodeId, Role};
+use forma_kernel::{
+    AxRelation, AxStates, ColorScheme, ContrastMode, FormaError, LiveRegion, NodeId, RiskTier, Role,
+};
 use forma_runtime::AxAction;
 
 use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
@@ -146,6 +148,12 @@ pub struct IosAxElement {
     pub intent: u8,
     /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑点)。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 /// 将 `forma_kernel::Role as u8` 映射为 iOS VoiceOver 语义特征名。
@@ -292,7 +300,7 @@ impl IosHostState {
     pub(crate) fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
         let Some(decoded) = decode_tree_update(bytes) else {
             return Err(FormaError::InvalidOperation {
-                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+                reason: "AccessKit v4 语义更新载荷非法".to_owned(),
             });
         };
         merge_ax_update(
@@ -310,6 +318,9 @@ impl IosHostState {
                 checked: (node.states & AxStates::CHECKED.bits()) != 0,
                 intent: node.intent,
                 rect: node.rect,
+                live_region: node.live_region,
+                relations: node.relations_tuples(),
+                agent_actions: node.agent_action_tuples(),
             },
             |el| el.id,
         );
@@ -591,7 +602,9 @@ mod tests {
 
     #[test]
     fn ios_accesskit_decodes_merges_removes_focus_and_bounds_semantic_actions() {
-        use forma_kernel::{AccessibilityTree, AxStates, NodeId, Rect, Role};
+        use forma_kernel::{
+            AccessibilityTree, AxRelation, AxStates, LiveRegion, NodeId, Rect, RiskTier, Role,
+        };
         use forma_runtime::{AxAction, encode_tree_update};
 
         let n1 = NodeId {
@@ -620,6 +633,17 @@ mod tests {
         .unwrap();
         tree.register(n2, Role::Switch, "深色模式").unwrap();
         tree.update_states(n2, AxStates::CHECKED).unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Polite));
+        tree.set_relation(n1, AxRelation::Controls, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("save"),
+                description: String::from("保存草稿"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         tree.set_focus(Some(n1)).unwrap();
         let initial_bytes = encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
 
@@ -633,6 +657,9 @@ mod tests {
         assert!(els[0].focused);
         assert!(els[0].enabled);
         assert_eq!(els[0].rect, Some([8.0, 12.0, 96.0, 44.0]));
+        assert_eq!(els[0].live_region, LiveRegion::Polite);
+        assert_eq!(els[0].relations, vec![(AxRelation::Controls, packed2)]);
+        assert_eq!(els[0].agent_actions.len(), 1);
         assert_eq!(els[1].trait_name, "switch");
         assert!(els[1].checked);
 

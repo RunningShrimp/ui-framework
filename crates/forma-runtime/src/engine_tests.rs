@@ -6183,7 +6183,7 @@ fn p7_auto_syncs_accesskit_v3_bounds_on_node_move() {
         after.x
     );
     let encoded = engine.take_encoded_ax_update().unwrap();
-    assert_eq!(encoded[0], 3);
+    assert_eq!(encoded[0], 4);
 }
 
 #[test]

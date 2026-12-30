@@ -230,7 +230,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
                 if (row == null) {
                     continue;
                 }
-                String[] parts = row.split("\t", 8);
+                String[] parts = row.split("\t", 11);
                 if (parts.length < 8) {
                     continue;
                 }
@@ -282,6 +282,30 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
                 }
                 node.setClickable(true);
                 node.setVisibleToUser(true);
+                if (parts.length >= 9) {
+                    try {
+                        int live = Integer.parseInt(parts[8]);
+                        if (live >= 0 && live <= 2) {
+                            node.setLiveRegion(live);
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                if (parts.length >= 10 && !parts[9].isEmpty()) {
+                    node.getExtras().putString("forma_relations", parts[9]);
+                    for (String pair : parts[9].split(",")) {
+                        String[] kv = pair.split(":", 2);
+                        if (kv.length == 2 && "2".equals(kv[0])) {
+                            try {
+                                node.setLabeledBy(FormaSurfaceView.this, Integer.parseInt(kv[1]));
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                }
+                if (parts.length >= 11 && !parts[10].isEmpty()) {
+                    node.getExtras().putString("forma_agent_actions", parts[10]);
+                }
                 node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
                 node.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
                 return node;

@@ -63,14 +63,58 @@ public final class FormaUniffiBridge: Sendable {
     }
 
     /// Pulls the latest AX tree and focused text geometry snapshot into `registry`.
+    /// On real iOS targets, forwards incremental wire v4 bytes through `iosSurface`;
+    /// on non-iOS host tests (where `iosSurface.platformSupported() == false`), decodes
+    /// the enriched `session.exportAxTreeJson()` document without faking `Ok`.
     public func syncInto(registry: FormaSceneRegistry, sceneId: String) throws {
-        let axJson = try session.exportAxTreeJson()
-        let nodes = try Self.decodeAxTreeJson(axJson)
+        let nodes: [FormaAxNode]
+        if (try? iosSurface.platformSupported()) == true {
+            if let delta = try session.takeEncodedAxUpdate() {
+                try iosSurface.applyAccesskit(bytes: delta)
+            }
+            let focus = try iosSurface.accessibilityFocus()
+            let els = try iosSurface.accessibilityElements()
+            nodes = els.map { el in
+                let rect = el.rect.map { r in
+                    FormaRect(x: Double(r.x), y: Double(r.y), width: Double(r.width), height: Double(r.height))
+                } ?? .zero
+                return FormaAxNode(
+                    id: el.id,
+                    role: Self.mapRole(el.traitName),
+                    label: el.label,
+                    value: nil,
+                    frame: rect,
+                    enabled: el.enabled,
+                    focused: el.focused || focus == el.id,
+                    selected: el.checked,
+                    parentId: nil,
+                    liveRegion: el.liveRegion,
+                    relations: el.relations.map { FormaAxRelation(kind: $0.kind, target: $0.target) },
+                    agentActions: el.agentActions.map {
+                        FormaAxAgentAction(name: $0.name, description: $0.description, risk: $0.risk)
+                    }
+                )
+            }
+        } else {
+            let axJson = try session.exportAxTreeJson()
+            nodes = try Self.decodeAxTreeJson(axJson)
+        }
         try registry.updateAxTree(sceneId: sceneId, nodes: nodes)
 
         let rawGeom = try session.focusedTextGeometry()
         let mappedGeom = rawGeom.map(Self.mapTextGeometry)
         try registry.updateTextGeometry(sceneId: sceneId, snapshot: mappedGeom)
+    }
+
+    /// Drains validated reverse semantic actions from `iosSurface` into the live `FormaSession`.
+    @discardableResult
+    public func drainSemanticActions() throws -> Int {
+        guard (try? iosSurface.platformSupported()) == true else { return 0 }
+        let actions = try iosSurface.takeSemanticActions()
+        for item in actions {
+            _ = try session.dispatchAxAction(nodeId: item.nodeId, action: item.action)
+        }
+        return actions.count
     }
 
     /// Converts an `FfiTextGeometrySnapshot` into the host-neutral snapshot type.
@@ -139,16 +183,21 @@ public final class FormaUniffiBridge: Sendable {
                 enabled: !(states?.disabled ?? false),
                 focused: (states?.focused ?? false) || (doc.focus == node.id),
                 selected: states?.selected ?? false,
-                parentId: nil
+                parentId: nil,
+                liveRegion: node.liveRegion ?? 0,
+                relations: (node.relations ?? []).map { FormaAxRelation(kind: $0.kind, target: $0.target) },
+                agentActions: (node.agentActions ?? []).map {
+                    FormaAxAgentAction(name: $0.name, description: $0.description, risk: $0.risk)
+                }
             )
         }
     }
 
     private static func mapRole(_ role: String) -> FormaAxRole {
         switch role {
-        case "text_input": return .textField
+        case "text_input", "textField": return .textField
         case "heading": return .header
-        case "text": return .staticText
+        case "text", "staticText": return .staticText
         case "switch": return .switchControl
         case "generic": return .container
         case "button": return .button
@@ -172,6 +221,26 @@ private struct WireAxNode: Decodable {
     let name: String
     let states: WireAxStates?
     let rect: WireAxRect?
+    let liveRegion: UInt8?
+    let relations: [WireAxRelation]?
+    let agentActions: [WireAxAgentAction]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, name, states, rect, relations
+        case liveRegion = "live_region"
+        case agentActions = "agent_actions"
+    }
+}
+
+private struct WireAxRelation: Decodable {
+    let kind: UInt8
+    let target: UInt64
+}
+
+private struct WireAxAgentAction: Decodable {
+    let name: String
+    let description: String
+    let risk: UInt8
 }
 
 private struct WireAxStates: Decodable {

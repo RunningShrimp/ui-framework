@@ -1133,6 +1133,56 @@ pub struct FfiTextGeometrySnapshot {
     pub selection_rects: Vec<FfiRect>,
 }
 
+/// Semantic relation exported over UniFFI (`SPEC-V4-06-R4`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAxRelation {
+    /// Raw `forma_kernel::AxRelation as u8` discriminant (`0..=3`).
+    pub kind: u8,
+    /// Target packed node ID normalized to UniFFI `(generation << 32) | index` order.
+    pub target: u64,
+}
+
+/// Agent tool-action metadata exported over UniFFI (`SPEC-V4-06-R4`, metadata only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAxAgentAction {
+    /// Action identifier.
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Raw `forma_kernel::RiskTier as u8` discriminant (`0..=2`).
+    pub risk: u8,
+}
+
+/// Reverse semantic action dispatched from assistive technologies to the runtime.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum FfiAxAction {
+    /// Primary press / click activation.
+    Press,
+    /// Move accessibility / keyboard focus.
+    Focus,
+    /// Scroll by `(dx, dy)` logical units.
+    ScrollBy {
+        /// Horizontal scroll delta in logical units.
+        dx: f32,
+        /// Vertical scroll delta in logical units.
+        dy: f32,
+    },
+    /// Replace editable node text value.
+    SetValue {
+        /// Replacement UTF-8 text value.
+        value: String,
+    },
+}
+
+/// Queued iOS reverse semantic action normalized to UniFFI `(generation << 32) | index` order.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiIosSemanticAction {
+    /// Target packed node ID normalized to UniFFI `(generation << 32) | index` order.
+    pub node_id: u64,
+    /// Requested semantic action.
+    pub action: FfiAxAction,
+}
+
 /// iOS VoiceOver / `UIAccessibility` element snapshot exported from `IosSurface`.
 #[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
 pub struct FfiIosAxElement {
@@ -1156,6 +1206,12 @@ pub struct FfiIosAxElement {
     pub intent: u8,
     /// Optional logical bounding rectangle.
     pub rect: Option<FfiRect>,
+    /// Raw `forma_kernel::LiveRegion as u8` discriminant (`0=Off`, `1=Polite`, `2=Assertive`).
+    pub live_region: u8,
+    /// Outbound semantic relations with `target` normalized to UniFFI bit order.
+    pub relations: Vec<FfiAxRelation>,
+    /// Node agent-action metadata (never executes bypassing HITL).
+    pub agent_actions: Vec<FfiAxAgentAction>,
 }
 
 impl From<FfiEdgeInsets> for forma_platform::ios::IosSafeInsets {

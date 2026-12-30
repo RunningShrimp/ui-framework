@@ -44,7 +44,8 @@ pub use table::{NodeStateKey, NodeTable};
 pub use tree::{InsertPos, NodeArena};
 
 pub use accesskit::{
-    AccessibilityTree, AxEntry, AxRelation, AxStates, Role, TreeUpdate, is_anchor,
+    AccessibilityTree, AxAgentAction, AxEntry, AxRelation, AxStates, LiveRegion, Role, TreeUpdate,
+    is_anchor,
 };
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{

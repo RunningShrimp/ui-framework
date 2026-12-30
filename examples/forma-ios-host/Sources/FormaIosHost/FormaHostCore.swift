@@ -304,6 +304,30 @@ public struct FormaTextGeometrySnapshot: Equatable, Sendable {
     }
 }
 
+/// Semantic relation attached to a `FormaAxNode` (`SPEC-V4-06-R4`).
+public struct FormaAxRelation: Equatable, Sendable {
+    public var kind: UInt8
+    public var target: UInt64
+
+    public init(kind: UInt8, target: UInt64) {
+        self.kind = kind
+        self.target = target
+    }
+}
+
+/// Agent tool-action metadata attached to a `FormaAxNode` (never executes bypassing HITL).
+public struct FormaAxAgentAction: Equatable, Sendable {
+    public var name: String
+    public var description: String
+    public var risk: UInt8
+
+    public init(name: String, description: String, risk: UInt8) {
+        self.name = name
+        self.description = description
+        self.risk = risk
+    }
+}
+
 /// Accessibility node snapshot supplied by the FormaUI runtime.
 public struct FormaAxNode: Equatable, Identifiable, Sendable {
     public var id: UInt64
@@ -315,6 +339,9 @@ public struct FormaAxNode: Equatable, Identifiable, Sendable {
     public var focused: Bool
     public var selected: Bool
     public var parentId: UInt64?
+    public var liveRegion: UInt8
+    public var relations: [FormaAxRelation]
+    public var agentActions: [FormaAxAgentAction]
 
     public init(
         id: UInt64,
@@ -325,7 +352,10 @@ public struct FormaAxNode: Equatable, Identifiable, Sendable {
         enabled: Bool = true,
         focused: Bool = false,
         selected: Bool = false,
-        parentId: UInt64? = nil
+        parentId: UInt64? = nil,
+        liveRegion: UInt8 = 0,
+        relations: [FormaAxRelation] = [],
+        agentActions: [FormaAxAgentAction] = []
     ) {
         self.id = id
         self.role = role
@@ -336,6 +366,9 @@ public struct FormaAxNode: Equatable, Identifiable, Sendable {
         self.focused = focused
         self.selected = selected
         self.parentId = parentId
+        self.liveRegion = liveRegion
+        self.relations = relations
+        self.agentActions = agentActions
     }
 }
 
@@ -369,6 +402,9 @@ public struct FormaAccessibilityProjection: Equatable, Identifiable, Sendable {
     public var effectiveEnabled: Bool
     public var parentId: UInt64?
     public var ancestorIds: [UInt64]
+    public var liveRegion: UInt8
+    public var relations: [FormaAxRelation]
+    public var agentActions: [FormaAxAgentAction]
 
     /// Projects raw accessibility nodes into VoiceOver elements while preserving
     /// ancestor chains and propagating disabled state safely even on malformed cycles.
@@ -414,7 +450,10 @@ public struct FormaAccessibilityProjection: Equatable, Identifiable, Sendable {
                 focused: node.focused,
                 effectiveEnabled: effectiveEnabled,
                 parentId: node.parentId.flatMap { byId[$0] != nil ? $0 : nil },
-                ancestorIds: ancestors
+                ancestorIds: ancestors,
+                liveRegion: node.liveRegion,
+                relations: node.relations,
+                agentActions: node.agentActions
             )
         }
     }

@@ -802,8 +802,24 @@ fn format_ax_row(
         ),
     };
     let clean_name = el.name.replace(['\t', '\n', '\r'], " ");
+    let live = el.live_region.as_u8();
+    let relations = el
+        .relations
+        .iter()
+        .map(|(k, target)| format!("{}:{}", k.as_u8(), target >> 32))
+        .collect::<Vec<_>>()
+        .join(",");
+    let agent_actions = el
+        .agent_actions
+        .iter()
+        .map(|(n, _, risk)| {
+            let safe_n = n.replace(['\t', '\n', '\r', ',', ':'], "_");
+            format!("{safe_n}:{}", risk.as_u8())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     Some(format!(
-        "{index}\t{}\t{left}\t{top}\t{right}\t{bottom}\t{}\t{clean_name}",
+        "{index}\t{}\t{left}\t{top}\t{right}\t{bottom}\t{}\t{clean_name}\t{live}\t{relations}\t{agent_actions}",
         el.role, el.states
     ))
 }

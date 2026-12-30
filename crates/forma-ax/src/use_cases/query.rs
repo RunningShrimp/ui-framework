@@ -262,6 +262,45 @@ pub(crate) fn inspect_node(
         PayloadValue::Str(format!("{:?}", entry.states)),
     );
     out.insert("focusable".into(), PayloadValue::Bool(entry.focusable));
+    if entry.live_region != forma_kernel::LiveRegion::Off {
+        let label = match entry.live_region {
+            forma_kernel::LiveRegion::Off => "off",
+            forma_kernel::LiveRegion::Polite => "polite",
+            forma_kernel::LiveRegion::Assertive => "assertive",
+        };
+        out.insert("live_region".into(), PayloadValue::Str(label.into()));
+    }
+    if !entry.relations.is_empty() {
+        let mut rel_map = BTreeMap::new();
+        for &(rel, target_eid) in &entry.relations {
+            let key = match rel {
+                forma_kernel::AxRelation::DescribedBy => "described_by",
+                forma_kernel::AxRelation::ErrorMessage => "error_message",
+                forma_kernel::AxRelation::LabelledBy => "labelled_by",
+                forma_kernel::AxRelation::Controls => "controls",
+            };
+            rel_map.insert(key.into(), PayloadValue::Str(format!("@e{target_eid}")));
+        }
+        out.insert("relations".into(), PayloadValue::Map(rel_map));
+    }
+    if !entry.agent_actions.is_empty() {
+        let actions: Vec<PayloadValue> = entry
+            .agent_actions
+            .iter()
+            .map(|(name, risk)| {
+                let mut m = BTreeMap::new();
+                m.insert("name".into(), PayloadValue::Str(name.clone()));
+                let tier = match risk {
+                    forma_kernel::RiskTier::ReadOnly => "read_only",
+                    forma_kernel::RiskTier::ReversibleMutation => "reversible",
+                    forma_kernel::RiskTier::Destructive => "destructive",
+                };
+                m.insert("risk".into(), PayloadValue::Str(tier.into()));
+                PayloadValue::Map(m)
+            })
+            .collect();
+        out.insert("agent_actions".into(), PayloadValue::List(actions));
+    }
     if let Some(info) = engine.node_token_info(entry.node) {
         let source = if info.color_role.is_some() && engine.resolved_tokens().is_some() {
             "token"

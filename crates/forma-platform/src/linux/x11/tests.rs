@@ -1872,3 +1872,66 @@ fn platform_capabilities_never_fake_ok() {
     .unwrap();
     assert!(s.begin_interactive_move(id).is_err());
 }
+
+#[test]
+fn x11_surface_atspi_roundtrip_and_feature_gate() {
+    use forma_kernel::{
+        AccessibilityTree, AxAgentAction, AxRelation, LiveRegion, NodeId, RiskTier, Role,
+    };
+
+    let server = MockX11Server::start(default_mock_config());
+    let mut s = server.connect();
+    let n1 = NodeId {
+        index: 7,
+        generation: 2,
+    };
+    let n2 = NodeId {
+        index: 8,
+        generation: 2,
+    };
+    let packed1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+    let packed2 = (u64::from(n2.index) << 32) | u64::from(n2.generation);
+
+    let mut tree = AccessibilityTree::default();
+    tree.register(n1, Role::Button, "Run").unwrap();
+    tree.register(n2, Role::Text, "Help").unwrap();
+    tree.set_live_region(n1, Some(LiveRegion::Polite));
+    tree.set_relation(n1, AxRelation::DescribedBy, Some(n2))
+        .unwrap();
+    tree.set_agent_actions(
+        n1,
+        vec![AxAgentAction {
+            name: String::from("run"),
+            description: String::from("Run task"),
+            risk: RiskTier::ReversibleMutation,
+        }],
+    );
+    tree.set_focus(Some(n1)).unwrap();
+    let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+    #[cfg(feature = "linux-atspi")]
+    {
+        s.apply_accesskit(&bytes).unwrap();
+        assert_eq!(s.accessibility_focus(), Some(packed1));
+        let els = s.accessibility_elements();
+        let btn = els.iter().find(|e| e.id == packed1).unwrap();
+        assert_eq!(btn.live_region, LiveRegion::Polite);
+        assert_eq!(btn.relations, vec![(AxRelation::DescribedBy, packed2)]);
+        assert_eq!(btn.agent_actions.len(), 1);
+        let live = vec![packed1, packed2];
+        assert!(s.handle_atspi_action(packed1, 0, &live));
+        assert!(!s.handle_atspi_action((99u64 << 32) | 1, 0, &live));
+        let drained = s.take_semantic_actions();
+        assert_eq!(drained, vec![(n1, forma_runtime::AxAction::Press)]);
+    }
+    #[cfg(not(feature = "linux-atspi"))]
+    {
+        let err = s.apply_accesskit(&bytes).unwrap_err();
+        assert!(matches!(
+            err,
+            forma_kernel::FormaError::CapabilityDenied { .. }
+        ));
+        assert_eq!(s.accessibility_focus(), None);
+        let _ = (packed1, packed2);
+    }
+}

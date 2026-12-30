@@ -234,16 +234,8 @@ pub enum GestureKind {
 /// 指针光标形状（单源见 [`forma_kernel::CursorIcon`]，ADR-017）。
 pub use forma_kernel::CursorIcon as CursorKind;
 
-/// 无障碍实时播报级别。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum LiveRegion {
-    /// 关闭播报。
-    Off,
-    /// 礼貌排队播报。
-    Polite,
-    /// 立即打断播报。
-    Assertive,
-}
+/// 无障碍实时播报级别（单源见 [`forma_kernel::LiveRegion`]，ADR-017）。
+pub use forma_kernel::LiveRegion;
 
 /// 交互视觉状态选择器。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

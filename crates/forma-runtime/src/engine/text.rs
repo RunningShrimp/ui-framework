@@ -124,11 +124,11 @@ impl FrameEngine {
             self.cursors.remove(node);
             self.focusables.remove(node);
             self.focus_orders.remove(node);
-            self.ax_live_regions.remove(node);
             self.node_transitions.remove(node);
             self.when_states.remove(node);
-            self.agent_actions.remove(node);
             let _ = self.ax.unregister(node);
+            // Also drop pre-registration metadata if this node was never passed to register_ax.
+            self.ax.clear_node_metadata(node);
             self.bus.remove_node_listeners(node);
             self.input.clear_if_captured(node);
             if current_focus == Some(node) {
@@ -398,11 +398,7 @@ impl FrameEngine {
 
     /// 设置或清除节点无障碍实时播报策略(`ax_live`)。
     pub fn set_ax_live(&mut self, node: NodeId, live: Option<LiveRegion>) {
-        let changed = match live {
-            Some(region) => self.ax_live_regions.insert(node, region) != Some(region),
-            None => self.ax_live_regions.remove(node).is_some(),
-        };
-        if changed {
+        if self.ax.set_live_region(node, live) {
             let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
         }
     }
@@ -410,16 +406,13 @@ impl FrameEngine {
     /// 查询节点无障碍实时播报策略。
     #[must_use]
     pub fn ax_live(&self, node: NodeId) -> Option<LiveRegion> {
-        self.ax_live_regions.get(node).copied()
+        self.ax.live_region_opt(node)
     }
 
     /// 查询全部已配置 `ax_live` 的 `(NodeId, LiveRegion)` 列表(无借用生命周期)。
     #[must_use]
     pub fn ax_live_entries(&self) -> Vec<(NodeId, LiveRegion)> {
-        let mut out = Vec::with_capacity(self.ax_live_regions.len());
-        self.ax_live_regions
-            .for_each(|node, &region| out.push((node, region)));
-        out
+        self.ax.live_region_entries()
     }
 
     /// 设置节点声明式过渡列表(空列表自动移除稀疏项)。
@@ -539,12 +532,15 @@ impl FrameEngine {
         node: NodeId,
         actions: Vec<(String, String, forma_kernel::RiskTier)>,
     ) {
-        if actions.is_empty() {
-            if self.agent_actions.remove(node).is_some() {
-                let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
-            }
-        } else {
-            self.agent_actions.insert(node, actions);
+        let converted = actions
+            .into_iter()
+            .map(|(name, description, risk)| forma_kernel::AxAgentAction {
+                name,
+                description,
+                risk,
+            })
+            .collect();
+        if self.ax.set_agent_actions(node, converted) {
             let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
         }
     }
@@ -552,19 +548,21 @@ impl FrameEngine {
     /// 查询节点 Agent 工具动作列表(owned 副本)。
     #[must_use]
     pub fn agent_actions(&self, node: NodeId) -> Vec<(String, String, forma_kernel::RiskTier)> {
-        self.agent_actions.get(node).cloned().unwrap_or_default()
+        self.ax
+            .agent_actions(node)
+            .into_iter()
+            .map(|act| (act.name, act.description, act.risk))
+            .collect()
     }
 
     /// 查询全部已配置 Agent 工具动作的扁平列表(无借用生命周期)。
     #[must_use]
     pub fn agent_action_entries(&self) -> Vec<(NodeId, String, String, forma_kernel::RiskTier)> {
-        let mut out = Vec::new();
-        self.agent_actions.for_each(|node, list| {
-            for (name, description, risk) in list {
-                out.push((node, name.clone(), description.clone(), *risk));
-            }
-        });
-        out
+        self.ax
+            .agent_action_entries()
+            .into_iter()
+            .map(|(node, act)| (node, act.name, act.description, act.risk))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -636,12 +634,12 @@ impl FrameEngine {
         Ok(())
     }
 
-    /// 取出增量无障碍树更新(AccessKit v3)。
+    /// 取出增量无障碍树更新(AccessKit v4)。
     pub fn take_ax_tree_update(&mut self) -> Option<TreeUpdate> {
         self.ax.take_tree_update()
     }
 
-    /// 取出增量无障碍树更新并按 AccessKit v3 线格式编码。
+    /// 取出增量无障碍树更新并按 AccessKit v4 线格式编码。
     pub fn take_encoded_ax_update(&mut self) -> Option<Vec<u8>> {
         let update = self.ax.take_tree_update()?;
         Some(crate::accesskit_wire::encode_tree_update(&update, &self.ax))

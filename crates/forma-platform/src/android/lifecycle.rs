@@ -7,7 +7,8 @@
 use std::collections::VecDeque;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, ColorScheme, ContrastMode, FoldPosture, FormaError, NodeId,
+    AccessKitTreeUpdate, AxRelation, ColorScheme, ContrastMode, FoldPosture, FormaError,
+    LiveRegion, NodeId, RiskTier,
 };
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{AxAction, ImeEvent, WindowId};
@@ -113,6 +114,12 @@ pub struct AndroidAxElement {
     pub intent: u8,
     /// 可选逻辑矩形 `[x, y, width, height]`。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
@@ -245,6 +252,9 @@ impl AndroidBridgeState {
                     states: n.states,
                     intent: n.intent,
                     rect: n.rect,
+                    live_region: n.live_region,
+                    relations: n.relations_tuples(),
+                    agent_actions: n.agent_action_tuples(),
                 },
                 |el| el.id,
             );
@@ -649,6 +659,17 @@ mod tests {
             },
         )
         .unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Assertive));
+        tree.set_relation(n1, AxRelation::LabelledBy, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("tap"),
+                description: String::from("Activate"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         let _ = tree.set_focus(Some(n1));
         let update = tree.take_tree_update().unwrap();
         let packed_n1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
@@ -660,6 +681,14 @@ mod tests {
         });
         assert_eq!(bridge.accessibility_elements().len(), 2);
         assert_eq!(bridge.accessibility_focus(), Some(packed_n1));
+        let el1 = bridge
+            .accessibility_elements()
+            .into_iter()
+            .find(|e| e.id == packed_n1)
+            .unwrap();
+        assert_eq!(el1.live_region, LiveRegion::Assertive);
+        assert_eq!(el1.relations, vec![(AxRelation::LabelledBy, packed_n2)]);
+        assert_eq!(el1.agent_actions.len(), 1);
 
         // Corrupt payloads must be ignored without mutating existing snapshot.
         bridge.apply_accesskit(&AccessKitTreeUpdate {

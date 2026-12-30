@@ -2064,7 +2064,7 @@ pub struct ResolvedMaterial {
 // ---------------------------------------------------------------------------
 
 /// 工具风险分级(规范 §5.2 / §6.3)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum RiskTier {
     /// 纯观测,允许 Agent 自主高频调用(受速率与 Token 预算约束)。
     ReadOnly,
@@ -2079,6 +2079,27 @@ impl RiskTier {
     #[must_use]
     pub const fn requires_hitl(&self) -> bool {
         matches!(self, Self::Destructive)
+    }
+
+    /// 稳定线格式判别值(`ReadOnly=0`, `ReversibleMutation=1`, `Destructive=2`)。
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::ReversibleMutation => 1,
+            Self::Destructive => 2,
+        }
+    }
+
+    /// 解码线格式判别值;越界返回 `None`。
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ReadOnly),
+            1 => Some(Self::ReversibleMutation),
+            2 => Some(Self::Destructive),
+            _ => None,
+        }
     }
 }
 

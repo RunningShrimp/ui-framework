@@ -6,13 +6,13 @@ use std::time::Duration;
 use std::time::Instant;
 
 use forma_kernel::{
-    ClipboardPayload, CursorIcon, DragDropEvent, FormaError, Modifiers, Rect, ScrollDelta,
+    ClipboardPayload, CursorIcon, DragDropEvent, FormaError, Modifiers, NodeId, Rect, ScrollDelta,
     ScrollPhase,
 };
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
-    Size, Surface, WindowId, WindowSpec, capability_denied,
+    AxAction, ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
+    ShellEvent, Size, Surface, WindowId, WindowSpec, capability_denied,
 };
 
 use crate::common::blit::{checked_packed_rgba_frame, clamp_damage_rect};
@@ -111,6 +111,11 @@ pub struct X11Surface {
     drop_events: Vec<X11DropEvent>,
     drag_trackers: BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
     chrome_specs: BTreeMap<WindowId, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState,
+    pending_ax_actions: Vec<(NodeId, AxAction)>,
     present_mode: X11PresentMode,
     // Populated during `connect()` so `PresentTarget::supports_scene_direct(&self)` stays pure `&self`.
     #[cfg_attr(
@@ -180,6 +185,13 @@ impl X11Surface {
             drop_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
+            #[cfg(feature = "linux-atspi")]
+            atspi_bridge: None,
+            #[cfg(feature = "linux-atspi")]
+            atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState::new(
+                crate::linux::atspi_dbus::DEFAULT_ATSPI_APP_NAME,
+            ),
+            pending_ax_actions: Vec::new(),
             present_mode: X11PresentMode::PutImage,
             vulkan_xcb_probe,
             #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
@@ -210,6 +222,126 @@ impl X11Surface {
     #[must_use]
     pub fn display_scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// Connects the AT-SPI2 D-Bus bridge from `AT_SPI_BUS_ADDRESS` or `DBUS_SESSION_BUS_ADDRESS`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when `linux-atspi` is disabled or bus unavailable.
+    pub fn connect_atspi(&mut self) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_from_env(
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Connects the AT-SPI2 D-Bus bridge to an explicit bus address (e.g. `unix:path=...`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when `linux-atspi` is disabled or handshake fails.
+    pub fn connect_atspi_with(&mut self, address: &str) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_address(
+                address,
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = address;
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Decodes and incrementally merges an AccessKit v4 semantic tree update for AT-SPI2.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] without `linux-atspi`;
+    /// [`FormaError::InvalidOperation`] for invalid payloads.
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_tree.apply_accesskit(bytes)?;
+            if let Some(bridge) = self.atspi_bridge.as_ref() {
+                bridge.apply_accesskit(bytes)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = bytes;
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Returns owned snapshots of live AT-SPI2 accessibility elements.
+    #[cfg(feature = "linux-atspi")]
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<crate::linux::atspi_dbus::AtSpiAxElement> {
+        self.atspi_tree.elements()
+    }
+
+    /// Returns the currently focused packed node ID in AT-SPI2 state, if any.
+    #[must_use]
+    pub const fn accessibility_focus(&self) -> Option<u64> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_tree.focus()
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            None
+        }
+    }
+
+    /// Validates and queues an AT-SPI2 `Action::DoAction` callback against `live_nodes`.
+    pub fn handle_atspi_action(
+        &mut self,
+        node_id: u64,
+        action_index: i32,
+        live_nodes: &[u64],
+    ) -> bool {
+        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {
+            return false;
+        };
+        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {
+            return false;
+        };
+        self.pending_ax_actions.push(resolved);
+        true
+    }
+
+    /// Drains validated AT-SPI2 reverse semantic actions.
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        #[cfg(feature = "linux-atspi")]
+        if let Some(bridge) = self.atspi_bridge.as_ref() {
+            self.pending_ax_actions
+                .extend(bridge.take_semantic_actions());
+        }
+        core::mem::take(&mut self.pending_ax_actions)
     }
 
     /// Updates `_MOTIF_WM_HINTS` server-side/client-side decoration mode.

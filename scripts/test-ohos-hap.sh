@@ -587,7 +587,7 @@ fn t_ime_and_a11y() -> CheckResult {
     let bytes = encode_tree_update(&update, &tree);
 
     let mut ax = OhosAccessibilityBridge::new();
-    if ax.apply_v3_update(&bytes).map_err(|_| "apply update failed")? != 1 {
+    if ax.apply_accesskit_update(&bytes).map_err(|_| "apply update failed")? != 1 {
         return Err("ax element count mismatch");
     }
     let elements = ax.elements();
@@ -608,7 +608,7 @@ fn t_ime_and_a11y() -> CheckResult {
     if mapped != (OhosA11yInput { node_id: elements[0].element_id, action: OhosSemanticAction::Press })
         || map_ohos_a11y_action(elements[0].element_id, a11y_action_code::SET_TEXT, None).is_ok()
         || map_ohos_a11y_action(elements[0].element_id, 0xFFFF, None).is_ok()
-        || ax.apply_v3_update(&[0xFF]).is_ok()
+        || ax.apply_accesskit_update(&[0xFF]).is_ok()
     {
         return Err("a11y reverse guard failed");
     }

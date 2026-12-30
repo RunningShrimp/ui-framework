@@ -195,6 +195,14 @@ enum SessionCmd {
     ExportAxTreeJson {
         reply: Reply<String>,
     },
+    TakeEncodedAxUpdate {
+        reply: Reply<Option<Vec<u8>>>,
+    },
+    DispatchAxAction {
+        node_id: u64,
+        action: crate::types::FfiAxAction,
+        reply: Reply<bool>,
+    },
     HitTest {
         x: f32,
         y: f32,
@@ -493,6 +501,35 @@ impl ActorState {
             }
             SessionCmd::ExportAxTreeJson { reply } => {
                 let _ = reply.send(self.export_ax_tree_json());
+            }
+            SessionCmd::TakeEncodedAxUpdate { reply } => {
+                let _ = reply.send(Ok(self.engine.take_encoded_ax_update()));
+            }
+            SessionCmd::DispatchAxAction {
+                node_id,
+                action,
+                reply,
+            } => {
+                let res = match self.root {
+                    None => Ok(false),
+                    Some(root) => {
+                        let node = unpack_node_id(node_id);
+                        let rt_action = match action {
+                            crate::types::FfiAxAction::Press => forma_runtime::AxAction::Press,
+                            crate::types::FfiAxAction::Focus => forma_runtime::AxAction::Focus,
+                            crate::types::FfiAxAction::ScrollBy { dx, dy } => {
+                                forma_runtime::AxAction::ScrollBy { dx, dy }
+                            }
+                            crate::types::FfiAxAction::SetValue { value } => {
+                                forma_runtime::AxAction::SetValue(value)
+                            }
+                        };
+                        self.engine
+                            .apply_semantic_action(root, node, rt_action)
+                            .map_err(FormaFfiError::from)
+                    }
+                };
+                let _ = reply.send(res);
             }
             SessionCmd::HitTest { x, y, reply } => {
                 let res = match self.root {
@@ -852,6 +889,24 @@ impl ActorState {
                     "modal": st.intersects(AxStates::MODAL),
                 },
                 "rect": rect,
+                "live_region": ax.live_region(node).as_u8(),
+                "relations": ax
+                    .relations_of(node)
+                    .into_iter()
+                    .map(|(kind, target)| json!({
+                        "kind": kind.as_u8(),
+                        "target": pack_node_id(target),
+                    }))
+                    .collect::<Vec<_>>(),
+                "agent_actions": ax
+                    .agent_actions(node)
+                    .into_iter()
+                    .map(|act| json!({
+                        "name": act.name,
+                        "description": act.description,
+                        "risk": act.risk.as_u8(),
+                    }))
+                    .collect::<Vec<_>>(),
             }));
         }
         let doc = json!({
@@ -1077,6 +1132,24 @@ impl FormaSession {
     /// Export the current accessibility tree as structured JSON.
     pub fn export_ax_tree_json(&self) -> Result<String, FormaFfiError> {
         self.call(|reply| SessionCmd::ExportAxTreeJson { reply })
+    }
+
+    /// Take the latest incremental AccessKit wire v4 update bytes, if any.
+    pub fn take_encoded_ax_update(&self) -> Result<Option<Vec<u8>>, FormaFfiError> {
+        self.call(|reply| SessionCmd::TakeEncodedAxUpdate { reply })
+    }
+
+    /// Dispatch a reverse semantic action targeting a UniFFI `(generation << 32) | index` node ID.
+    pub fn dispatch_ax_action(
+        &self,
+        node_id: u64,
+        action: crate::types::FfiAxAction,
+    ) -> Result<bool, FormaFfiError> {
+        self.call(|reply| SessionCmd::DispatchAxAction {
+            node_id,
+            action,
+            reply,
+        })
     }
 
     /// Hit-test the scrolled geometry index at `(x, y)`.

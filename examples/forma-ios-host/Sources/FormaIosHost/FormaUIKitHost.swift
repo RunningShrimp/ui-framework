@@ -155,6 +155,7 @@ public final class FormaMetalView: UIView, UITextInput {
     private var reduceMotionObserver: NSObjectProtocol?
     private var pointerIds: [ObjectIdentifier: UInt64] = [:]
     private var nextPointerId: UInt64 = 1
+    private var lastLiveLabels: [UInt64: String] = [:]
 
     public var markedTextStyle: [NSAttributedString.Key: Any]?
     public weak var inputDelegate: (any UITextInputDelegate)?
@@ -386,6 +387,18 @@ public final class FormaMetalView: UIView, UITextInput {
                     if let custom = self.onAccessibilityActivate {
                         return custom(item.id)
                     }
+                    if let bridge = self.uniffiBridge {
+                        if (try? bridge.iosSurface.platformSupported()) == true {
+                            return (try? bridge.iosSurface.pushSemanticAction(
+                                nodeId: item.id,
+                                action: .press
+                            )) != nil
+                        }
+                        return (try? bridge.session.dispatchAxAction(
+                            nodeId: item.id,
+                            action: .press
+                        )) ?? false
+                    }
                     return (try? self.registry.activateAxNode(sceneId: self.sceneId, nodeId: item.id)) ?? false
                 }
             )
@@ -400,6 +413,19 @@ public final class FormaMetalView: UIView, UITextInput {
                 height: item.frame.height
             )
             element.accessibilityTraits = Self.uiTraits(from: item.traits)
+            // Advertise non-destructive agent actions as VoiceOver custom actions (metadata only).
+            let safeActions = item.agentActions.filter { $0.risk != 2 }
+            if !safeActions.isEmpty {
+                element.accessibilityCustomActions = safeActions.map { act in
+                    UIAccessibilityCustomAction(name: act.name) { _ in false }
+                }
+            }
+            if item.liveRegion != 0 && !item.label.isEmpty && lastLiveLabels[item.id] != item.label {
+                lastLiveLabels[item.id] = item.label
+                UIAccessibility.post(notification: .announcement, argument: item.label)
+            } else if item.liveRegion == 0 {
+                lastLiveLabels.removeValue(forKey: item.id)
+            }
             return element
         }
     }

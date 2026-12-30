@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{AxStates, FormaError, NodeId, Role};
+use forma_kernel::{AxRelation, AxStates, FormaError, LiveRegion, NodeId, RiskTier, Role};
 use forma_runtime::AxAction;
 
 use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
@@ -369,7 +369,43 @@ impl AtSpiBridgeConfig {
     }
 }
 
-/// Owned snapshot of one AT-SPI2 accessible node decoded from AccessKit v3.
+/// Exact GNOME `at-spi2-core` `AtspiRelationType` constants (`atspi-constants.h`).
+pub const ATSPI_RELATION_LABELLED_BY: u32 = 2;
+/// `AtspiRelationType::CONTROLLER_FOR`.
+pub const ATSPI_RELATION_CONTROLLER_FOR: u32 = 3;
+/// `AtspiRelationType::DESCRIBED_BY`.
+pub const ATSPI_RELATION_DESCRIBED_BY: u32 = 18;
+/// `AtspiRelationType::ERROR_MESSAGE`.
+pub const ATSPI_RELATION_ERROR_MESSAGE: u32 = 21;
+
+/// Maps [`AxRelation`] to GNOME `at-spi2-core` `AtspiRelationType` discriminants.
+#[must_use]
+pub const fn atspi_relation_type(rel: AxRelation) -> u32 {
+    match rel {
+        AxRelation::DescribedBy => ATSPI_RELATION_DESCRIBED_BY,
+        AxRelation::ErrorMessage => ATSPI_RELATION_ERROR_MESSAGE,
+        AxRelation::LabelledBy => ATSPI_RELATION_LABELLED_BY,
+        AxRelation::Controls => ATSPI_RELATION_CONTROLLER_FOR,
+    }
+}
+
+const fn live_region_str(live: LiveRegion) -> &'static str {
+    match live {
+        LiveRegion::Off => "off",
+        LiveRegion::Polite => "polite",
+        LiveRegion::Assertive => "assertive",
+    }
+}
+
+const fn risk_tier_str(risk: RiskTier) -> &'static str {
+    match risk {
+        RiskTier::ReadOnly => "read_only",
+        RiskTier::ReversibleMutation => "reversible",
+        RiskTier::Destructive => "destructive",
+    }
+}
+
+/// Owned snapshot of one AT-SPI2 accessible node decoded from AccessKit v4.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtSpiAxElement {
     /// Packed `NodeId` (`(index << 32) | generation`).
@@ -384,6 +420,12 @@ pub struct AtSpiAxElement {
     pub intent: u8,
     /// Optional layout rectangle `[x, y, width, height]` in logical pixels.
     pub rect: Option<[f32; 4]>,
+    /// Live-region announcement policy (`SPEC-V4-06-R4`).
+    pub live_region: LiveRegion,
+    /// Outbound semantic relations (`(AxRelation, target_packed_id)`).
+    pub relations: Vec<(AxRelation, u64)>,
+    /// Agent-action metadata (`(name, description, risk)`).
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 enum DispatchTarget {
@@ -422,15 +464,15 @@ impl AtSpiTreeState {
         }
     }
 
-    /// Decodes and incrementally merges an AccessKit v3 update into this state.
+    /// Decodes and incrementally merges an AccessKit v4 update into this state.
     ///
     /// Malformed payloads leave existing state unchanged.
     ///
     /// # Errors
-    /// Returns [`FormaError::InvalidOperation`] if `bytes` is not a valid AccessKit v3 update.
+    /// Returns [`FormaError::InvalidOperation`] if `bytes` is not a valid AccessKit v4 update.
     pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
         let Some(decoded) = decode_tree_update(bytes) else {
-            return Err(invalid_op("invalid AccessKit v3 tree update payload"));
+            return Err(invalid_op("invalid AccessKit v4 tree update payload"));
         };
         merge_ax_update(
             &mut self.elements,
@@ -443,6 +485,9 @@ impl AtSpiTreeState {
                 states: n.states,
                 intent: n.intent,
                 rect: n.rect,
+                live_region: n.live_region,
+                relations: n.relations_tuples(),
+                agent_actions: n.agent_action_tuples(),
             },
             |el| el.id,
         );
@@ -1072,13 +1117,86 @@ impl AtSpiTreeState {
                         "GetAttributes takes no arguments",
                     );
                 }
+                let mut items = Vec::new();
+                if let DispatchTarget::Node { idx } = target
+                    && let Some(el) = self.elements.get(*idx)
+                {
+                    items.push(DbusValue::DictEntry(
+                        Box::new(DbusValue::String("live".to_owned())),
+                        Box::new(DbusValue::String(
+                            live_region_str(el.live_region).to_owned(),
+                        )),
+                    ));
+                    if let Some((_, err_target)) = el
+                        .relations
+                        .iter()
+                        .find(|(kind, _)| *kind == AxRelation::ErrorMessage)
+                    {
+                        items.push(DbusValue::DictEntry(
+                            Box::new(DbusValue::String("error-message".to_owned())),
+                            Box::new(DbusValue::String(node_object_path(*err_target))),
+                        ));
+                    }
+                    if !el.agent_actions.is_empty() {
+                        let mut tokens: Vec<String> = el
+                            .agent_actions
+                            .iter()
+                            .map(|(name, _, risk)| format!("{name}:{}", risk_tier_str(*risk)))
+                            .collect();
+                        tokens.sort();
+                        items.push(DbusValue::DictEntry(
+                            Box::new(DbusValue::String("agent-actions".to_owned())),
+                            Box::new(DbusValue::String(tokens.join(","))),
+                        ));
+                    }
+                }
                 self.make_reply(
                     suppress,
                     msg,
                     "a{ss}",
                     vec![DbusValue::Array {
                         elem_sig: "{ss}".to_owned(),
-                        items: Vec::new(),
+                        items,
+                    }],
+                )
+            }
+            "GetRelationSet" => {
+                if !msg.body.is_empty() {
+                    return self.make_error(
+                        suppress,
+                        msg,
+                        ERR_INVALID_ARGS,
+                        "GetRelationSet takes no arguments",
+                    );
+                }
+                let items = match target {
+                    DispatchTarget::Root => Vec::new(),
+                    DispatchTarget::Node { idx } => {
+                        self.elements.get(*idx).map_or_else(Vec::new, |el| {
+                            el.relations
+                                .iter()
+                                .map(|&(kind, target_id)| {
+                                    DbusValue::Struct(vec![
+                                        DbusValue::Uint32(atspi_relation_type(kind)),
+                                        DbusValue::Array {
+                                            elem_sig: "o".to_owned(),
+                                            items: vec![DbusValue::ObjectPath(node_object_path(
+                                                target_id,
+                                            ))],
+                                        },
+                                    ])
+                                })
+                                .collect()
+                        })
+                    }
+                };
+                self.make_reply(
+                    suppress,
+                    msg,
+                    "a(uao)",
+                    vec![DbusValue::Array {
+                        elem_sig: "(uao)".to_owned(),
+                        items,
                     }],
                 )
             }
@@ -2125,6 +2243,132 @@ mod tests {
         };
         assert!(xml.contains(IFACE_PEER));
         assert!(xml.contains(&format!("<node name=\"{}\"/>", pack_id(btn))));
+
+        // Verify v4 GetAttributes + GetRelationSet exact AtspiRelationType constants (2,3,18,21).
+        let lbl = NodeId {
+            index: 30,
+            generation: 1,
+        };
+        let ctrl = NodeId {
+            index: 31,
+            generation: 1,
+        };
+        let desc = NodeId {
+            index: 32,
+            generation: 1,
+        };
+        let err = NodeId {
+            index: 33,
+            generation: 1,
+        };
+        for (id, role, name) in [
+            (lbl, Role::Text, "Label"),
+            (ctrl, Role::TabPanel, "Panel"),
+            (desc, Role::Text, "Desc"),
+            (err, Role::Text, "Error"),
+        ] {
+            tree.register(id, role, name).unwrap();
+        }
+        tree.set_live_region(btn, Some(LiveRegion::Assertive));
+        tree.set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::Controls, Some(ctrl))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        tree.set_agent_actions(
+            btn,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("export"),
+                description: String::from("Export CSV"),
+                risk: RiskTier::ReadOnly,
+            }],
+        );
+        let v4_meta = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        state.apply_accesskit(&v4_meta).unwrap();
+
+        let attrs_call = DbusMessage::method_call(
+            90,
+            None,
+            node_object_path(pack_id(btn)),
+            Some(IFACE_ACCESSIBLE.to_owned()),
+            "GetAttributes",
+            "",
+            Vec::new(),
+        );
+        let attrs_reply = state.dispatch(&attrs_call).unwrap();
+        assert_eq!(attrs_reply.msg_type, DbusMessageType::MethodReturn);
+        let DbusValue::Array {
+            items: attr_items, ..
+        } = &attrs_reply.body[0]
+        else {
+            panic!("expected a{{ss}}");
+        };
+        let attrs: std::collections::BTreeMap<String, String> = attr_items
+            .iter()
+            .filter_map(|e| match e {
+                DbusValue::DictEntry(k, v) => match (k.as_ref(), v.as_ref()) {
+                    (DbusValue::String(ks), DbusValue::String(vs)) => {
+                        Some((ks.clone(), vs.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attrs.get("live").map(String::as_str), Some("assertive"));
+        assert_eq!(
+            attrs.get("error-message").map(String::as_str),
+            Some(node_object_path(pack_id(err)).as_str())
+        );
+        assert_eq!(
+            attrs.get("agent-actions").map(String::as_str),
+            Some("export:read_only")
+        );
+
+        let rel_call = DbusMessage::method_call(
+            91,
+            None,
+            node_object_path(pack_id(btn)),
+            Some(IFACE_ACCESSIBLE.to_owned()),
+            "GetRelationSet",
+            "",
+            Vec::new(),
+        );
+        let rel_reply = state.dispatch(&rel_call).unwrap();
+        assert_eq!(rel_reply.msg_type, DbusMessageType::MethodReturn);
+        let DbusValue::Array {
+            items: rel_items, ..
+        } = &rel_reply.body[0]
+        else {
+            panic!("expected a(uao)");
+        };
+        let rels: Vec<(u32, String)> = rel_items
+            .iter()
+            .map(|item| match item {
+                DbusValue::Struct(fields) => match (&fields[0], &fields[1]) {
+                    (DbusValue::Uint32(ty), DbusValue::Array { items: paths, .. }) => {
+                        let DbusValue::ObjectPath(p) = &paths[0] else {
+                            panic!("expected object path");
+                        };
+                        (*ty, p.clone())
+                    }
+                    other => panic!("unexpected relation tuple: {other:?}"),
+                },
+                other => panic!("unexpected relation struct: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                (18, node_object_path(pack_id(desc))),
+                (21, node_object_path(pack_id(err))),
+                (2, node_object_path(pack_id(lbl))),
+                (3, node_object_path(pack_id(ctrl))),
+            ]
+        );
 
         let prop_get = DbusMessage::method_call(
             2,

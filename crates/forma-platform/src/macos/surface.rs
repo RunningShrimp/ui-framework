@@ -118,6 +118,8 @@ pub struct MacSurface {
     consecutive_gpu_failures: u8,
 }
 
+use forma_kernel::{AxRelation, LiveRegion, RiskTier};
+
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxElement {
@@ -134,9 +136,15 @@ pub struct AxElement {
     /// 节点布局矩形镜像(ADR-010):`[x, y, width, height]`,窗口内容
     /// 左上原点逻辑像素;`None` = 容器矩形占位。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
-/// 内核 `Role as u8` → AX 角色串(E-M12q §2;越界回退 `AXGroup`)。
+/// 内核 `Role as u8` → AX 角色串(E-M12q §2;覆盖 0..=26,越界回退 `AXGroup`)。
 #[must_use]
 pub fn ax_role_string(role: u8) -> &'static str {
     match role {
@@ -154,12 +162,24 @@ pub fn ax_role_string(role: u8) -> &'static str {
         11 => "AXStaticText",
         12 => "AXHeading",
         13 => "AXList",
+        14 => "AXRow",
+        15 => "AXGroup", // Navigation
+        16 => "AXGroup", // Generic
+        17 => "AXProgressIndicator",
+        18 => "AXGroup", // Alert
+        19 => "AXMenu",
+        20 => "AXMenuItem",
+        21 => "AXOutline",
+        22 => "AXGrid",
+        23 => "AXComboBox",
+        24 => "AXHelpTag",
+        25 => "AXTabGroup", // TabList
+        26 => "AXGroup",    // Status
         _ => "AXGroup",
     }
 }
 
-/// `AxStates` 位集 → 状态摘要(E-M12q §2):按位序拼接,空集为空串,
-/// u16 高 8 位未定义位忽略。
+/// `AxStates` 位集 → 状态摘要(E-M12q §2 / `SPEC-V4-06-R4`):按位序拼接 bits `0..=13`,空集为空串。
 #[must_use]
 pub fn ax_states_summary(states: u16) -> String {
     let names = [
@@ -171,6 +191,12 @@ pub fn ax_states_summary(states: u16) -> String {
         "required",
         "readonly",
         "multiselectable",
+        "invalid",
+        "busy",
+        "pressed",
+        "indeterminate",
+        "has_popup",
+        "modal",
     ];
     names
         .iter()
@@ -207,6 +233,29 @@ fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
 /// 判断状态摘要串中是否包含精确状态词（按 `,` 分隔，避免子串误匹配）。
 fn ax_has_state(states: &str, needle: &str) -> bool {
     states.split(',').any(|s| s == needle)
+}
+
+fn format_ax_help(el: &AxElement) -> Option<String> {
+    if el.agent_actions.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = el
+        .agent_actions
+        .iter()
+        .map(|(name, desc, risk)| {
+            let tier = match risk {
+                RiskTier::ReadOnly => "read_only",
+                RiskTier::ReversibleMutation => "reversible",
+                RiskTier::Destructive => "destructive",
+            };
+            if desc.is_empty() {
+                format!("{name} ({tier})")
+            } else {
+                format!("{name}: {desc} ({tier})")
+            }
+        })
+        .collect();
+    Some(parts.join("; "))
 }
 
 /// 推导元素的 `accessibilityValue`（仅对可勾选控件 `Switch`/`Checkbox`/`Radio` 输出 `"1"` / `"0"`；
@@ -248,6 +297,7 @@ fn build_ax_elements(
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
             let el = ffi::FormaAxElement::new(mtm, e.id);
             let identifier = format!("forma-ax-{}", e.id);
+            let help = format_ax_help(e);
             ffi::configure_ax_element(
                 &el,
                 parent,
@@ -261,6 +311,7 @@ fn build_ax_elements(
                 focus == Some(e.id),
                 ax_has_state(&e.states, "selected"),
                 ax_element_value(e, roles.get(&e.id).copied()),
+                help.as_deref(),
                 &identifier,
             );
             // FormaAxElement inherits directly from NSAccessibilityElement.
@@ -523,13 +574,40 @@ impl MacSurface {
                     states: ax_states_summary(n.states),
                     action: ax_intent_action(n.intent),
                     rect: n.rect,
+                    live_region: n.live_region,
+                    relations: n.relations_tuples(),
+                    agent_actions: n.agent_action_tuples(),
                 },
                 |el| el.id,
             );
             let layout_changed = self.ax_elements != prev_elements || self.ax_roles != prev_roles;
             let focus_changed = self.ax_focus != prev_focus;
+            let announcements: Vec<(String, LiveRegion)> = decoded
+                .changed
+                .iter()
+                .filter(|n| n.live_region != LiveRegion::Off && !n.name.is_empty())
+                .filter(|n| {
+                    prev_elements
+                        .iter()
+                        .find(|prev| prev.id == n.id)
+                        .is_none_or(|prev| prev.label != n.name)
+                })
+                .map(|n| (n.name.clone(), n.live_region))
+                .collect();
             if layout_changed || focus_changed {
                 self.attach_ax_children(layout_changed, focus_changed);
+            }
+            if let Some(id) = self.active
+                && let Some(win) = self.windows.get(&id.0).filter(|w| w.open)
+            {
+                for (text, live) in announcements {
+                    let priority = if live == LiveRegion::Assertive {
+                        90
+                    } else {
+                        50
+                    };
+                    ffi::post_ax_announcement(&win.container, &text, priority);
+                }
             }
         }
     }
@@ -1778,6 +1856,9 @@ mod tests {
             states: super::ax_states_summary(n.states),
             action: super::ax_intent_action(n.intent),
             rect: n.rect,
+            live_region: n.live_region,
+            relations: n.relations_tuples(),
+            agent_actions: n.agent_action_tuples(),
         };
 
         let first = DecodedTreeUpdate {
@@ -1789,6 +1870,9 @@ mod tests {
                     states: 0,
                     intent: 0,
                     rect: Some([0.0, 0.0, 80.0, 32.0]),
+                    live_region: forma_kernel::LiveRegion::Off,
+                    relations: Vec::new(),
+                    agent_actions: Vec::new(),
                 },
                 DecodedNode {
                     id: 20,
@@ -1797,6 +1881,9 @@ mod tests {
                     states: 0,
                     intent: 0,
                     rect: None,
+                    live_region: forma_kernel::LiveRegion::Off,
+                    relations: Vec::new(),
+                    agent_actions: Vec::new(),
                 },
             ],
             removed: Vec::new(),
@@ -1814,6 +1901,9 @@ mod tests {
                 states: 0,
                 intent: 0,
                 rect: None,
+                live_region: forma_kernel::LiveRegion::Off,
+                relations: Vec::new(),
+                agent_actions: Vec::new(),
             }],
             removed: vec![10],
             focus: None,
@@ -1829,11 +1919,60 @@ mod tests {
     }
 
     #[test]
-    fn shared_decoder_works_for_macos_v3() {
+    fn shared_decoder_works_for_macos_v4_with_extended_roles_states_and_metadata() {
+        use forma_kernel::{AxAgentAction, AxRelation, AxStates, LiveRegion, RiskTier};
+
         let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Button, "保存").unwrap();
+        let btn = node(1);
+        let lbl = node(2);
+        tree.register(btn, Role::ProgressBar, "同步中").unwrap();
+        tree.register(lbl, Role::ListItem, "条目").unwrap();
+        tree.update_states(
+            btn,
+            AxStates::INVALID
+                .union(AxStates::BUSY)
+                .union(AxStates::MODAL),
+        )
+        .unwrap();
+        tree.set_live_region(btn, Some(LiveRegion::Polite));
+        tree.set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_agent_actions(
+            btn,
+            vec![AxAgentAction {
+                name: String::from("retry"),
+                description: String::from("重试"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         let update = tree.take_tree_update().unwrap();
-        assert!(decode_tree_update(&forma_runtime::encode_tree_update(&update, &tree)).is_some());
+        let bytes = forma_runtime::encode_tree_update(&update, &tree);
+        let decoded = decode_tree_update(&bytes).unwrap();
+        let packed_btn = (u64::from(btn.index) << 32) | u64::from(btn.generation);
+        let packed_lbl = (u64::from(lbl.index) << 32) | u64::from(lbl.generation);
+        let raw = decoded.changed.iter().find(|n| n.id == packed_btn).unwrap();
+        assert_eq!(super::ax_role_string(Role::ListItem as u8), "AXRow");
+        assert_eq!(
+            super::ax_role_string(Role::ProgressBar as u8),
+            "AXProgressIndicator"
+        );
+        assert_eq!(super::ax_role_string(Role::MenuItem as u8), "AXMenuItem");
+        assert_eq!(super::ax_role_string(Role::ComboBox as u8), "AXComboBox");
+        assert_eq!(super::ax_role_string(Role::Tooltip as u8), "AXHelpTag");
+        assert_eq!(super::ax_states_summary(raw.states), "invalid,busy,modal");
+        assert_eq!(raw.live_region, LiveRegion::Polite);
+        assert_eq!(
+            raw.relations_tuples(),
+            vec![(AxRelation::LabelledBy, packed_lbl)]
+        );
+        assert_eq!(
+            raw.agent_action_tuples(),
+            vec![(
+                String::from("retry"),
+                String::from("重试"),
+                RiskTier::ReversibleMutation
+            )]
+        );
     }
 
     #[test]
@@ -1956,6 +2095,9 @@ mod tests {
             states: states.to_owned(),
             action: "AXPress",
             rect: None,
+            live_region: forma_kernel::LiveRegion::Off,
+            relations: Vec::new(),
+            agent_actions: Vec::new(),
         };
         assert_eq!(
             ax_element_value(&checkbox("checked"), Some(Role::Checkbox as u8)),

@@ -74,6 +74,12 @@ pub struct CompactEntry {
     pub hit_rect: Option<[i32; 4]>,
     /// 是否可聚焦:交互角色且未禁用。
     pub focusable: bool,
+    /// 实时播报策略(`SPEC-V4-06-R4`;非 `Off` 时渲染)。
+    pub live_region: forma_kernel::LiveRegion,
+    /// 出向语义关系(解析为本快照内的 `@eK`;未发布目标省略)。
+    pub relations: Vec<(forma_kernel::AxRelation, u32)>,
+    /// 节点 Agent 工具动作摘要(`(name, risk)`;非空时渲染)。
+    pub agent_actions: Vec<(String, forma_kernel::RiskTier)>,
 }
 
 /// 一次投影输出:全量快照 + 相对上一快照的增量(首轮 `None`)。
@@ -231,6 +237,35 @@ fn format_entry_body(entry: &CompactEntry) -> String {
             line.push_str(label);
             line.push_str(": true");
         }
+    }
+    match entry.live_region {
+        forma_kernel::LiveRegion::Off => {}
+        forma_kernel::LiveRegion::Polite => line.push_str(", live: polite"),
+        forma_kernel::LiveRegion::Assertive => line.push_str(", live: assertive"),
+    }
+    for &(rel, target_eid) in &entry.relations {
+        let key = match rel {
+            forma_kernel::AxRelation::DescribedBy => "described_by",
+            forma_kernel::AxRelation::ErrorMessage => "error_message",
+            forma_kernel::AxRelation::LabelledBy => "labelled_by",
+            forma_kernel::AxRelation::Controls => "controls",
+        };
+        line.push_str(&format!(", {key}: \"@e{target_eid}\""));
+    }
+    if !entry.agent_actions.is_empty() {
+        let tokens: Vec<String> = entry
+            .agent_actions
+            .iter()
+            .map(|(name, risk)| {
+                let tier = match risk {
+                    forma_kernel::RiskTier::ReadOnly => "read_only",
+                    forma_kernel::RiskTier::ReversibleMutation => "reversible",
+                    forma_kernel::RiskTier::Destructive => "destructive",
+                };
+                format!("{name}:{tier}")
+            })
+            .collect();
+        line.push_str(&format!(", actions: [{}]", tokens.join(", ")));
     }
     line.push_str(" }");
     line
@@ -466,6 +501,22 @@ fn project(
                 .filter(|target| valid_ref(*target))
                 .collect();
             let selected_more = kept.len().saturating_sub(MAX_SELECTED_REFS) as u32;
+            let relations: Vec<(forma_kernel::AxRelation, u32)> = tree
+                .relations_of(slot.node)
+                .into_iter()
+                .filter_map(|(kind, target_node)| {
+                    eid_of
+                        .get(&target_node)
+                        .copied()
+                        .filter(|&target_eid| valid_ref(target_eid))
+                        .map(|target_eid| (kind, target_eid))
+                })
+                .collect();
+            let agent_actions: Vec<(String, forma_kernel::RiskTier)> = tree
+                .agent_actions(slot.node)
+                .into_iter()
+                .map(|a| (a.name, a.risk))
+                .collect();
             let candidate = CompactEntry {
                 eid: slot.eid,
                 node: slot.node,
@@ -482,6 +533,9 @@ fn project(
                 hit_rect: rects[index],
                 focusable: slot.role.is_interactive()
                     && !slot.states.intersects(AxStates::DISABLED),
+                live_region: tree.live_region(slot.node),
+                relations,
+                agent_actions,
             };
             let ordinal = snapshot.selected + 1;
             let line = format_entry(&candidate);

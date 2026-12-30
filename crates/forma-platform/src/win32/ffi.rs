@@ -75,18 +75,20 @@ use windows_sys::Win32::UI::Accessibility::{
     ProviderOptions_UseComThreading, ToggleState, ToggleState_Indeterminate, ToggleState_Off,
     ToggleState_On, UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId,
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_E_ELEMENTNOTENABLED,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_ControlTypePropertyId, UIA_ControllerForPropertyId, UIA_DataGridControlTypeId,
+    UIA_DescribedByPropertyId, UIA_E_ELEMENTNOTENABLED, UIA_EditControlTypeId,
+    UIA_FullDescriptionPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_Invoke_InvokedEventId,
     UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_LayoutInvalidatedEventId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
-    UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_SelectionItem_ElementSelectedEventId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
-    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+    UIA_LabeledByPropertyId, UIA_LayoutInvalidatedEventId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
+    UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
@@ -240,6 +242,8 @@ struct Win32UiaSnapshot {
     is_enabled: bool,
     is_keyboard_focusable: bool,
     has_keyboard_focus: bool,
+    live_setting: i32,
+    full_description: String,
     on_action: Option<UiaActionHook>,
 }
 
@@ -280,6 +284,8 @@ impl Win32UiaSnapshot {
             is_enabled: true,
             is_keyboard_focusable: true,
             has_keyboard_focus: false,
+            live_setting: 0,
+            full_description: String::new(),
             on_action: None,
         }
     }
@@ -311,6 +317,8 @@ impl Win32UiaSnapshot {
             self.is_keyboard_focusable = el.enabled;
             // Only the focused HWND reports UIA keyboard focus for the shared AX focus node.
             self.has_keyboard_focus = window_focused && el.enabled;
+            self.live_setting = super::decode::uia_live_setting(el.live_region);
+            self.full_description = super::decode::format_uia_full_description(&el.agent_actions);
         } else {
             self.has_focused_name = false;
             self.focused_node_id = None;
@@ -322,6 +330,8 @@ impl Win32UiaSnapshot {
             self.is_enabled = true;
             self.is_keyboard_focusable = true;
             self.has_keyboard_focus = false;
+            self.live_setting = 0;
+            self.full_description.clear();
         }
     }
 }
@@ -1289,6 +1299,22 @@ unsafe extern "system" fn uia_get_property_value(
             S_OK
         } else if property_id == UIA_HasKeyboardFocusPropertyId {
             set_variant_bool(out, snap.has_keyboard_focus);
+            S_OK
+        } else if property_id == UIA_LiveSettingPropertyId {
+            set_variant_i4(out, snap.live_setting);
+            S_OK
+        } else if property_id == UIA_FullDescriptionPropertyId {
+            if snap.full_description.is_empty() {
+                S_OK
+            } else {
+                set_variant_bstr(out, &snap.full_description)
+            }
+        } else if property_id == UIA_LabeledByPropertyId
+            || property_id == UIA_DescribedByPropertyId
+            || property_id == UIA_ControllerForPropertyId
+        {
+            // UIA requires VT_UNKNOWN / SAFEARRAY(VT_UNKNOWN) element providers for relation
+            // properties; leave VT_EMPTY until fragment-tree element providers are wired.
             S_OK
         } else {
             S_OK

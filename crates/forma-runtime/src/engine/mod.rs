@@ -23,8 +23,8 @@ use forma_kernel::{
     EventType, FoldPosture, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key,
     KeyModifiers, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NativeViewId, NativeViewSlot,
     NodeArena, NodeId, NodeTable, PassOutcome, PointerButton, PointerSample, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, RiskTier, ScrollDelta, SurfaceRole, TouchBatch,
-    UiEvent, VirtualClock, run_layout_passes,
+    RecordedSceneFrame, Rect, RenderBackend, ScrollDelta, SurfaceRole, TouchBatch, UiEvent,
+    VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -34,9 +34,7 @@ use forma_text::{CacheStats, TextEngine};
 use crate::bridge::TextBridgeAdapter;
 use crate::geometry::GeometryIndex;
 use crate::input::{GestureOutcome, InputRouter};
-use crate::modifier::{
-    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
-};
+use crate::modifier::{CursorKind, ModifierOp, ModifierTransition, VisualStateSelector};
 use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -554,10 +552,8 @@ pub struct FrameEngine {
     cursors: NodeTable<CursorKind>,
     focusables: NodeTable<bool>,
     focus_orders: NodeTable<i16>,
-    ax_live_regions: NodeTable<LiveRegion>,
     node_transitions: NodeTable<Vec<ModifierTransition>>,
     when_states: NodeTable<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
-    agent_actions: NodeTable<Vec<(String, String, RiskTier)>>,
     shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
@@ -622,10 +618,8 @@ impl FrameEngine {
             cursors: NodeTable::new(),
             focusables: NodeTable::new(),
             focus_orders: NodeTable::new(),
-            ax_live_regions: NodeTable::new(),
             node_transitions: NodeTable::new(),
             when_states: NodeTable::new(),
-            agent_actions: NodeTable::new(),
             shortcut_bindings: Vec::new(),
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),

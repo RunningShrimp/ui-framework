@@ -3,14 +3,14 @@
 //! 通过 [`HarmonySurfaceAdapter`] 驱动 `OH_ArkUI_SurfaceHolder` 生命周期、避让区与
 //! `VK_OHOS_SURFACE` GPU 直通(不可用时自动回退 `OH_NativeWindow` CPU 拷贝,`SPEC-V3-03-R1`)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_kernel::{FormaError, KeyModifiers, NodeId, PointerButton};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
-    Size, Surface, WindowId, WindowSpec,
+    AxAction, PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget,
+    ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
 
 use crate::OpaqueWindowHandle;
@@ -19,7 +19,9 @@ use crate::common::surface_core::SurfaceCore;
 use crate::harmonyos::desktop_2in1::ImmersiveTitlebarChain;
 use crate::harmonyos::ffi;
 use crate::harmonyos::framebuffer::{HarmonyFormFactor, NativeRegionRect, sanitize_damage_region};
-use crate::harmonyos::ime_a11y::OhosA11yInput;
+use crate::harmonyos::ime_a11y::{
+    OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, ohos_semantic_to_ax_action,
+};
 use crate::harmonyos::keymap::map_harmonyos_key;
 use crate::harmonyos::stage::{
     HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosPresentPath,
@@ -57,6 +59,8 @@ pub struct HarmonyosSurface {
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
     pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
+    ax_bridge: OhosAccessibilityBridge,
+    pending_a11y_actions: VecDeque<(u64, AxAction)>,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -92,6 +96,8 @@ impl HarmonyosSurface {
             pending_pointer_buttons: Vec::new(),
             pending_key_modifiers: Vec::new(),
             pending_wheel_2d: Vec::new(),
+            ax_bridge: OhosAccessibilityBridge::new(),
+            pending_a11y_actions: VecDeque::new(),
         }
     }
 
@@ -462,6 +468,71 @@ impl HarmonyosSurface {
         text_arg: Option<String>,
     ) -> Result<OhosA11yInput, FormaError> {
         ffi::dispatch_a11y_action_from_capi(element_id, action_code, text_arg)
+    }
+
+    /// Applies an AccessKit v4 semantic update to the embedded `OhosAccessibilityBridge`
+    /// (`Pc2In1` and `Mobile` share identical bridge semantics).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `bytes` is malformed.
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        self.ax_bridge.apply_accesskit_update(bytes).map(|_| ())
+    }
+
+    /// Returns owned snapshots of live HarmonyOS accessibility elements.
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<OhosA11yElement> {
+        self.ax_bridge.elements()
+    }
+
+    /// Returns the currently focused accessibility element ID, if any.
+    #[must_use]
+    pub const fn accessibility_focus(&self) -> Option<u64> {
+        self.ax_bridge.focus()
+    }
+
+    /// Queues a bounded reverse semantic action (validated against live nodes on drain).
+    pub fn push_semantic_action(&mut self, raw_id: u64, action: AxAction) {
+        while self.pending_a11y_actions.len() >= MAX_SIDE_QUEUE_EVENTS {
+            let _ = self.pending_a11y_actions.pop_front();
+        }
+        self.pending_a11y_actions.push_back((raw_id, action));
+    }
+
+    /// Maps an ArkUI accessibility action code and queues it if supported.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown codes or missing `SET_TEXT` text.
+    pub fn push_ohos_a11y_action(
+        &mut self,
+        element_id: i64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<bool, FormaError> {
+        let mapped = self.map_a11y_action(element_id, action_code, text_arg)?;
+        if let Some(action) = ohos_semantic_to_ax_action(mapped.action) {
+            self.push_semantic_action(mapped.node_id, action);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Drains queued reverse semantic actions, filtering stale/unknown node IDs.
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        let live: Vec<u64> = self
+            .ax_bridge
+            .elements()
+            .into_iter()
+            .map(|e| e.element_id)
+            .collect();
+        self.pending_a11y_actions
+            .drain(..)
+            .filter_map(|(raw_id, action)| {
+                crate::resolve_a11y_reverse_action(raw_id, &live, action)
+            })
+            .collect()
     }
 
     /// 按窗口独立调整视口尺寸(更新该窗口状态机与尺寸并仅推送该窗口的 [`ShellEvent::Resized`])。

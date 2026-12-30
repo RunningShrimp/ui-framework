@@ -12,8 +12,8 @@ use forma_runtime::{Surface, WindowId};
 
 use crate::error::FormaFfiError;
 #[cfg(target_os = "ios")]
-use crate::types::FfiRect;
-use crate::types::{FfiEdgeInsets, FfiIosAxElement};
+use crate::types::{FfiAxAgentAction, FfiAxRelation, FfiRect};
+use crate::types::{FfiAxAction, FfiEdgeInsets, FfiIosAxElement, FfiIosSemanticAction};
 
 type Reply<T> = SyncSender<Result<T, FormaFfiError>>;
 
@@ -59,6 +59,14 @@ enum IosSurfaceCmd {
     },
     AccessibilityFocus {
         reply: Reply<Option<u64>>,
+    },
+    PushSemanticAction {
+        node_id: u64,
+        action: FfiAxAction,
+        reply: Reply<()>,
+    },
+    TakeSemanticActions {
+        reply: Reply<Vec<FfiIosSemanticAction>>,
     },
     PushTouchBegan {
         window_id: u64,
@@ -164,6 +172,24 @@ fn handle_cmd(surface: &mut IosSurface, cmd: IosSurfaceCmd) -> bool {
                         width: r[2],
                         height: r[3],
                     }),
+                    live_region: el.live_region.as_u8(),
+                    relations: el
+                        .relations
+                        .into_iter()
+                        .map(|(kind, target)| FfiAxRelation {
+                            kind: kind.as_u8(),
+                            target: normalize_ax_node_id(target),
+                        })
+                        .collect(),
+                    agent_actions: el
+                        .agent_actions
+                        .into_iter()
+                        .map(|(name, description, risk)| FfiAxAgentAction {
+                            name,
+                            description,
+                            risk: risk.as_u8(),
+                        })
+                        .collect(),
                 })
                 .collect());
             #[cfg(not(target_os = "ios"))]
@@ -176,6 +202,58 @@ fn handle_cmd(surface: &mut IosSurface, cmd: IosSurfaceCmd) -> bool {
         IosSurfaceCmd::AccessibilityFocus { reply } => {
             #[cfg(target_os = "ios")]
             let res = Ok(surface.accessibility_focus().map(normalize_ax_node_id));
+            #[cfg(not(target_os = "ios"))]
+            let res = {
+                let _ = &surface;
+                Err(ios_capability_denied())
+            };
+            let _ = reply.send(res);
+        }
+        IosSurfaceCmd::PushSemanticAction {
+            node_id,
+            action,
+            reply,
+        } => {
+            #[cfg(target_os = "ios")]
+            let res = {
+                let ak_id = normalize_ax_node_id(node_id);
+                let rt_action = match action {
+                    FfiAxAction::Press => forma_runtime::AxAction::Press,
+                    FfiAxAction::Focus => forma_runtime::AxAction::Focus,
+                    FfiAxAction::ScrollBy { dx, dy } => forma_runtime::AxAction::ScrollBy { dx, dy },
+                    FfiAxAction::SetValue { value } => forma_runtime::AxAction::SetValue(value),
+                };
+                surface.push_semantic_action(ak_id, rt_action);
+                Ok(())
+            };
+            #[cfg(not(target_os = "ios"))]
+            let res = {
+                let _ = (node_id, action, &surface);
+                Err(ios_capability_denied())
+            };
+            let _ = reply.send(res);
+        }
+        IosSurfaceCmd::TakeSemanticActions { reply } => {
+            #[cfg(target_os = "ios")]
+            let res = Ok(surface
+                .take_semantic_actions()
+                .into_iter()
+                .map(|(node, action)| {
+                    let ak_id = (u64::from(node.index) << 32) | u64::from(node.generation);
+                    let ffi_action = match action {
+                        forma_runtime::AxAction::Press => FfiAxAction::Press,
+                        forma_runtime::AxAction::Focus => FfiAxAction::Focus,
+                        forma_runtime::AxAction::ScrollBy { dx, dy } => {
+                            FfiAxAction::ScrollBy { dx, dy }
+                        }
+                        forma_runtime::AxAction::SetValue(value) => FfiAxAction::SetValue { value },
+                    };
+                    FfiIosSemanticAction {
+                        node_id: normalize_ax_node_id(ak_id),
+                        action: ffi_action,
+                    }
+                })
+                .collect());
             #[cfg(not(target_os = "ios"))]
             let res = {
                 let _ = &surface;
@@ -354,6 +432,24 @@ impl FormaIosSurfaceBridge {
         self.call(|reply| IosSurfaceCmd::AccessibilityFocus { reply })
     }
 
+    /// Queue a reverse semantic action using UniFFI `(generation << 32) | index` node ID order.
+    pub fn push_semantic_action(
+        &self,
+        node_id: u64,
+        action: FfiAxAction,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| IosSurfaceCmd::PushSemanticAction {
+            node_id,
+            action,
+            reply,
+        })
+    }
+
+    /// Drain validated reverse semantic actions normalized to UniFFI `(generation << 32) | index`.
+    pub fn take_semantic_actions(&self) -> Result<Vec<FfiIosSemanticAction>, FormaFfiError> {
+        self.call(|reply| IosSurfaceCmd::TakeSemanticActions { reply })
+    }
+
     /// Forward touch-began coordinates (`InvalidInput` for non-finite coords before OS gate).
     pub fn push_touch_began(&self, window_id: u64, x: f32, y: f32) -> Result<(), FormaFfiError> {
         validate_finite_touch(x, y)?;
@@ -454,7 +550,10 @@ mod tests {
             generation: 3,
         };
         let accesskit_packed = (u64::from(node.index) << 32) | u64::from(node.generation);
-        assert_eq!(normalize_ax_node_id(accesskit_packed), pack_node_id(node));
+        let uniffi_packed = pack_node_id(node);
+        assert_eq!(normalize_ax_node_id(accesskit_packed), uniffi_packed);
+        // Double swap is an involution (used on incoming push_semantic_action & outgoing relations/actions).
+        assert_eq!(normalize_ax_node_id(uniffi_packed), accesskit_packed);
     }
 
     #[test]

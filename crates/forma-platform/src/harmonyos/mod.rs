@@ -181,6 +181,39 @@ mod stub {
             pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
                 Vec::new()
             }
+
+            /// 空壳应用 AccessKit 更新:返回 `CapabilityDenied`。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn apply_accesskit(&mut self, _bytes: &[u8]) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳无障碍元素快照(非 ohos 目标恒空)。
+            #[must_use]
+            pub fn accessibility_elements(
+                &self,
+            ) -> Vec<crate::harmonyos::ime_a11y::OhosA11yElement> {
+                Vec::new()
+            }
+
+            /// 空壳无障碍焦点(非 ohos 目标恒 `None`)。
+            #[must_use]
+            pub const fn accessibility_focus(&self) -> Option<u64> {
+                None
+            }
+
+            /// 空壳反向语义动作入队(非 ohos 目标忽略)。
+            pub fn push_semantic_action(&mut self, _raw_id: u64, _action: forma_runtime::AxAction) {}
+
+            /// 空壳排空反向语义动作(非 ohos 目标恒空)。
+            #[must_use]
+            pub fn take_semantic_actions(
+                &mut self,
+            ) -> Vec<(forma_kernel::NodeId, forma_runtime::AxAction)> {
+                Vec::new()
+            }
         }
     }
 }
@@ -299,5 +332,22 @@ mod tests {
         super::set_system_locale_override("");
         let cleared = super::query_system_locale();
         assert!(crate::is_valid_bcp47(&cleared));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    #[test]
+    fn harmonyos_stub_a11y_never_fakes_ok_for_mobile_or_pc() {
+        use crate::harmonyos::HarmonyFormFactor;
+        for ff in [HarmonyFormFactor::Mobile, HarmonyFormFactor::Pc2In1] {
+            let mut s = super::HarmonyosSurface::with_form_factor(ff);
+            assert!(matches!(
+                s.apply_accesskit(&[]),
+                Err(forma_kernel::FormaError::CapabilityDenied { .. })
+            ));
+            assert!(s.accessibility_elements().is_empty());
+            assert_eq!(s.accessibility_focus(), None);
+            s.push_semantic_action(1, forma_runtime::AxAction::Press);
+            assert!(s.take_semantic_actions().is_empty());
+        }
     }
 }

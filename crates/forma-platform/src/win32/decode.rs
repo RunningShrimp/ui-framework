@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use forma_kernel::{
-    AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
-    NativeBackdrop, NodeId, PointerButton, Role, TouchBatch, TouchPoint,
+    AxRelation, AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
+    LiveRegion, NativeBackdrop, NodeId, PointerButton, RiskTier, Role, TouchBatch, TouchPoint,
 };
 use forma_runtime::AxAction;
 #[cfg(any(windows, test))]
@@ -152,6 +152,37 @@ pub fn decode_bounded_utf16_z(units: &[u16], max_units: usize) -> String {
 /// UIA `UIA_WindowControlTypeId` 常量值(与 `windows-sys` 编译期断言一致)。
 pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50032;
 
+/// Maps `LiveRegion` to Windows UIA `LiveSetting` (`Off=0`, `Polite=1`, `Assertive=2`).
+#[must_use]
+pub const fn uia_live_setting(live: LiveRegion) -> i32 {
+    match live {
+        LiveRegion::Off => 0,
+        LiveRegion::Polite => 1,
+        LiveRegion::Assertive => 2,
+    }
+}
+
+/// Formats agent-action metadata for `UIA_FullDescriptionPropertyId` (metadata only, never executes).
+#[must_use]
+pub fn format_uia_full_description(agent_actions: &[(String, String, RiskTier)]) -> String {
+    agent_actions
+        .iter()
+        .map(|(name, desc, risk)| {
+            let tier = match risk {
+                RiskTier::ReadOnly => "read_only",
+                RiskTier::ReversibleMutation => "reversible",
+                RiskTier::Destructive => "destructive",
+            };
+            if desc.is_empty() {
+                format!("{name} ({tier})")
+            } else {
+                format!("{name}: {desc} ({tier})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// 映射后的 Win32 UI Automation 元素快照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win32AxElement {
@@ -175,6 +206,12 @@ pub struct Win32AxElement {
     pub intent: u8,
     /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑像素)。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 /// 将 `forma_kernel::Role as u8` 映射为 UIA `UIA_*ControlTypeId` 常量。
@@ -261,15 +298,15 @@ impl Win32HostAxState {
         }
     }
 
-    /// 解码并增量应用一条 AccessKit v3 语义更新载荷。
+    /// 解码并增量应用一条 AccessKit v4 语义更新载荷。
     ///
     /// # Errors
-    /// 载荷版本不符、截断、非法 UTF-8 或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
+    /// 载荷版本不符、截断、非法 UTF-8、越界判别值或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
     /// 且不修改既有状态。
     pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<AxUpdateDelta, FormaError> {
         let Some(decoded) = decode_tree_update(bytes) else {
             return Err(FormaError::InvalidOperation {
-                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+                reason: "AccessKit v4 语义更新载荷非法".to_owned(),
             });
         };
         let prev_elements = self.elements.clone();
@@ -289,6 +326,9 @@ impl Win32HostAxState {
                 checked: (node.states & AxStates::CHECKED.bits()) != 0,
                 intent: node.intent,
                 rect: node.rect,
+                live_region: node.live_region,
+                relations: node.relations_tuples(),
+                agent_actions: node.agent_action_tuples(),
             },
             |el| el.id,
         );
@@ -1283,11 +1323,22 @@ mod tests {
         )
         .unwrap();
         tree.register(n2, Role::TextInput, "Search").unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Assertive));
+        tree.set_relation(n1, AxRelation::LabelledBy, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("save"),
+                description: String::from("Save doc"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         tree.set_focus(Some(n2)).unwrap();
         let initial = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
 
         let mut state = Win32HostAxState::new();
-        let delta = state.apply_accesskit(&initial).expect("valid v3");
+        let delta = state.apply_accesskit(&initial).expect("valid v4");
         assert!(delta.layout_changed);
         assert!(delta.focus_changed);
         assert_eq!(state.focus(), Some(packed2));
@@ -1303,6 +1354,23 @@ mod tests {
             .unwrap();
         assert_eq!(btn.control_type_id, 50000);
         assert_eq!(btn.rect, Some([4.0, 8.0, 80.0, 32.0]));
+        assert_eq!(btn.live_region, LiveRegion::Assertive);
+        assert_eq!(uia_live_setting(btn.live_region), 2);
+        assert_eq!(uia_live_setting(LiveRegion::Polite), 1);
+        assert_eq!(uia_live_setting(LiveRegion::Off), 0);
+        assert_eq!(btn.relations, vec![(AxRelation::LabelledBy, packed2)]);
+        assert_eq!(
+            btn.agent_actions,
+            vec![(
+                String::from("save"),
+                String::from("Save doc"),
+                RiskTier::ReversibleMutation
+            )]
+        );
+        assert_eq!(
+            format_uia_full_description(&btn.agent_actions),
+            "save: Save doc (reversible)"
+        );
 
         // Corrupt payload must return Err without mutating existing state.
         assert!(matches!(

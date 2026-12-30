@@ -2638,6 +2638,7 @@ pub(crate) fn configure_ax_element(
     focused: bool,
     selected: bool,
     value: Option<&str>,
+    help: Option<&str>,
     identifier: &str,
 ) {
     use objc2_app_kit::NSAccessibility;
@@ -2665,7 +2666,37 @@ pub(crate) fn configure_ax_element(
             el.setAccessibilityValue(Some(val_obj));
         }
     }
+    if let Some(help_text) = help
+        && !help_text.is_empty()
+    {
+        el.setAccessibilityHelp(Some(&NSString::from_str(help_text)));
+    }
     el.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+}
+
+/// Posts a VoiceOver live-region announcement (`Medium=50` for polite, `High=90` for assertive).
+pub(crate) fn post_ax_announcement(container: &NSView, text: &str, priority: isize) {
+    use objc2_app_kit::{
+        NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+        NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+    };
+    use objc2_foundation::{NSDictionary, NSNumber};
+    let msg = NSString::from_str(text);
+    let prio = NSNumber::new_isize(priority);
+    // SAFETY: AppKit notification keys and constant are immutable globals; `container` is a live
+    // `NSView` on the main thread and `user_info` holds valid ObjC values.
+    unsafe {
+        let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+        let msg_obj: &AnyObject = msg.as_ref();
+        let prio_obj: &AnyObject = prio.as_ref();
+        let user_info = NSDictionary::from_slices(&keys, &[msg_obj, prio_obj]);
+        let target: &AnyObject = container.as_ref();
+        NSAccessibilityPostNotificationWithUserInfo(
+            target,
+            NSAccessibilityAnnouncementRequestedNotification,
+            Some(&user_info),
+        );
+    }
 }
 
 /// 发布 VoiceOver 焦点变更通知（`focused` 为 `None` 时投递到容器视图）。
@@ -2754,6 +2785,7 @@ pub fn ax_probe_voiceover_and_parent_cycle(mtm: MainThreadMarker) -> Result<(), 
                 true,
                 true,
                 Some("ready"),
+                None,
                 "forma-ax-42",
             );
 
@@ -2803,6 +2835,7 @@ pub fn ax_probe_voiceover_and_parent_cycle(mtm: MainThreadMarker) -> Result<(), 
                 false,
                 false,
                 Some(""),
+                None,
                 "forma-ax-43",
             );
             if empty_el.accessibilityValue().is_some() {

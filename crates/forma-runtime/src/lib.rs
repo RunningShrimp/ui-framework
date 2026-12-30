@@ -35,7 +35,7 @@ pub mod telemetry;
 mod text_edit;
 mod visual;
 
-pub use accesskit_wire::encode_tree_update;
+pub use accesskit_wire::{ACCESSKIT_WIRE_VERSION, MAX_WIRE_AGENT_ACTIONS, encode_tree_update};
 pub use bridge::TextBridgeAdapter;
 pub use command::{
     CommandContext, CommandHandler, CommandOutcome, CommandRegistry, CommandSpec, PayloadValue,
