@@ -102,9 +102,16 @@ jobs:
         run: |
           set -euo pipefail
           node --check tests/e2e/e2e.mjs
-          for f in packages/forma-ts/src/*.js; do
+          js_count=0
+          for f in packages/forma-ts/src/*.js packages/forma-ts/src/*.mjs; do
+            [ -f "$f" ] || continue
             node --check "$f"
+            js_count=$((js_count + 1))
           done
+          if [ "$js_count" -eq 0 ]; then
+            echo "ERROR: no .js/.mjs files found in packages/forma-ts/src/" >&2
+            exit 1
+          fi
 
       # Zero-dependency Node built-in test runner (`node --test`).
       - name: forma-ts tests
@@ -223,11 +230,20 @@ jobs:
             RUSTFLAGS="-D warnings" cargo build --target "${target}" --release \
               --manifest-path packages/forma-render-embedded/Cargo.toml --no-default-features
             if command -v rust-size >/dev/null 2>&1; then
-              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} + || true
+              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} +
             elif command -v size >/dev/null 2>&1; then
-              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} + || true
+              if size --version 2>/dev/null | grep -qi gnu; then
+                # Host-only GNU binutils fails (exit 3) on foreign-arch ELF .rlib archives.
+                if ! find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} +; then
+                  echo "GNU size could not inspect ${target} archives; reporting artifact byte lengths"
+                  ls -lh "target/${target}/release"/libforma_*.rlib
+                fi
+              else
+                echo "non-GNU size detected; reporting artifact byte lengths"
+                ls -lh "target/${target}/release"/libforma_*.rlib
+              fi
             else
               echo "size tool not available; reporting artifact byte lengths"
-              ls -lh "target/${target}/release"/libforma_*.rlib || true
+              ls -lh "target/${target}/release"/libforma_*.rlib
             fi
           done

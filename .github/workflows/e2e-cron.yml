@@ -33,21 +33,20 @@ jobs:
         with:
           node-version: 22
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
           targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
       - name: build wasm demo
-        run: cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --release
+        run: cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --profile release-small
 
       - name: wasm-bindgen
         run: |
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           wasm-bindgen \
-            target/wasm32-unknown-unknown/release/forma_shell_web_demo.wasm \
+            target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm \
             --target web --out-dir examples/forma-shell-web-demo/pkg
 
       - name: serve demo

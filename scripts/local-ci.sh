@@ -41,7 +41,8 @@ Options:
   -h, --help         Show this help message and exit.
   --job <list>       Run a comma-separated (or repeatable) subset of jobs.
                      Valid names: all, lint, gates-macos, gates-linux,
-                                  android-ndk, cross-check, standalone, embedded
+                                  android-ndk, cross-check, standalone, embedded,
+                                  release (opt-in; excluded from 'all')
                      Default: all
   --skip-podman      Skip gates-linux (marked SKIP) and pass
                      CROSS_CHECK_SKIP_PODMAN=1 to cross-check.
@@ -60,6 +61,8 @@ Jobs:
   standalone         Test all 6 standalone manifests (7 commands, --offline).
   embedded           Build no_std release artifacts for thumbv8m.main, thumbv7em,
                      and riscv32imac and report libforma_*.rlib sizes.
+  release            Opt-in release-readiness gate (scripts/check-release.sh);
+                     not included in --job all.
 EOF
 }
 
@@ -95,7 +98,7 @@ add_job() {
         add_job "$j"
       done
       ;;
-    lint|gates-macos|gates-linux|android-ndk|cross-check|standalone|embedded)
+    lint|gates-macos|gates-linux|android-ndk|cross-check|standalone|embedded|release)
       if ! job_selected "$name"; then
         SELECTED_JOBS="${SELECTED_JOBS} ${name} "
       fi
@@ -220,6 +223,7 @@ job_lint() {
     scripts/check-android.sh
     scripts/build-ohos-host.sh
     scripts/local-ci.sh
+    scripts/check-release.sh
   )
   if command -v shellcheck >/dev/null 2>&1; then
     echo "-- shellcheck -S warning (${#sc_files[@]} scripts)"
@@ -416,11 +420,27 @@ job_embedded() {
     fi
 
     if command -v rust-size >/dev/null 2>&1; then
-      find "${target_dir}/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} + || true
+      find "${target_dir}/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} +
     elif command -v size >/dev/null 2>&1; then
-      find "${target_dir}/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} + || true
+      if size --version 2>/dev/null | grep -qi gnu; then
+        # Host-only GNU binutils fails (exit 3) on foreign-arch ELF .rlib archives.
+        if ! find "${target_dir}/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} +; then
+          echo "[embedded] GNU size could not inspect ${target} archives; reporting artifact byte lengths"
+          ls -lh "${target_dir}/${target}/release"/libforma_*.rlib
+        fi
+      else
+        echo "[embedded] non-GNU size detected; reporting artifact byte lengths"
+        ls -lh "${target_dir}/${target}/release"/libforma_*.rlib
+      fi
+    else
+      echo "[embedded] size tool not available; reporting artifact byte lengths"
+      ls -lh "${target_dir}/${target}/release"/libforma_*.rlib
     fi
   done
+}
+
+job_release() {
+  bash "$REPO_ROOT/scripts/check-release.sh"
 }
 
 run_stage() {
@@ -474,7 +494,8 @@ main() {
   local job
   local fn
 
-  for job in "${ALL_JOBS[@]}"; do
+  local dispatch_jobs=("${ALL_JOBS[@]}" release)
+  for job in "${dispatch_jobs[@]}"; do
     case "$job" in
       lint) fn=job_lint ;;
       gates-macos) fn=job_gates_macos ;;
@@ -483,6 +504,7 @@ main() {
       cross-check) fn=job_cross_check ;;
       standalone) fn=job_standalone ;;
       embedded) fn=job_embedded ;;
+      release) fn=job_release ;;
     esac
     set +e
     run_stage "$job" "$fn"
