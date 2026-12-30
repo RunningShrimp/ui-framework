@@ -1,0 +1,1483 @@
+{
+  "schema_version": "1.0",
+  "track": "technical",
+  "domain_id": "T4_perf_mem_binary",
+  "summary": "Stage 2 Track B T4 audit covering memory/handle leak prevention, zero-copy rendering & compositor links, binary/WASM footprint, cold-start, main-thread blocking, virtual scrolling, glyph atlas lifecycle, and hybrid native-view embedding across all 8 canonical platforms. Core Rust foundations are disciplined (zero-unsafe kernel with generational NodeId freelists, Weak-backref ReactiveGraph with bidirectional edge detachment, RAII Drop guards across Win32/macOS/Wayland/GTK4/fbdev/OHOS/Android/iOS/Web, and O(1) doubly-linked ShapeCache LRU). However, ZERO platforms reach L3 because GitHub Actions runs no ASan/LSan/Miri/Valgrind leak gates, no automated benchmark regression gate (forma bench), no binary-size gate (check-release.sh / check-web-e2e.sh / wasm-opt), and multiple unbounded caches and full-frame CPU copy paths remain: (1) Wayland rejects SceneDirect and executes 3 full-frame CPU operations per frame including a dead backup buffer read only in tests; (2) HarmonyOS PC & Mobile share an identical OH_NativeWindow per-frame mmap/full-copy/munmap path with no Vulkan swapchain and an unoptimized 6.1 MiB libforma_ohos_napi.so on disk; (3) Web ships a 4,693,750 B raw / 1,536,068 B gzip-9 wasm demo (only 36,796 B / 2.3% under the 1.5 MiB script budget before wasm-bindgen/wasm-opt) pulling unused png, running synchronous CPU raster + full putImageData + 2x nearest-neighbor drawImage stretch on the main thread with probe-only WebGPU and zero WebGL2; (4) VirtualWindowState::measured has no eviction cap and degrades from O(1) to O(N log M) scan once any row height is recorded; (5) Font caches in CpuBackend, GpuBackend, and all 4 GPU-capable platform surfaces have no eviction cap and re-validate full SFNT directories plus allocate Vec<Glyph> per GlyphRun per frame; (6) DualKawasePipelines clears its entire 32-texture pool on overflow, grows uniform Vec<wgpu::Buffer> monotonically, and allocates a CommandEncoder/TextureViews/BindGroups per blur pass; (7) Hybrid embedded native views (WebView/video/child platform views) are completely absent (L0) across all 8 platforms.",
+  "architectural_risks": [
+    "No CI performance, memory-leak, sanitizer (ASan/LSan/Miri/Valgrind), or binary/WASM size gates in .github/workflows/ci.yml or e2e-cron.yml; scripts/check-web-e2e.sh (1.5 MiB gzip budget + wasm-opt -Oz) and scripts/check-release.sh (8 MiB stripped forma-inspect) are local-only, and embedded-bare-metal prints .rlib sizes without asserting limits.",
+    "On-disk target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm measures 4,693,750 B raw / 1,536,068 B gzip-9 — only 36,796 B (2.3%) below scripts/check-web-e2e.sh's 1,572,864 B cap before wasm-bindgen glue, while examples/forma-shell-web-demo/Cargo.toml pulls default forma-render (unused png crate) and crates/forma-platform/Cargo.toml documents 5,863,273 B (~5.59 MiB) gzip-9 when default features/workbench fonts are enabled.",
+    "Wayland executes three full-frame CPU operations per frame (rgba_to_argb8888_into swizzle into scratch, tempfile seek+write_all syscall copy into wl_shm, plus a redundant copy_from_slice into WaylandShmBuffer::pixels which is only read under #[cfg(test)]) and rejects PresentFrame::SceneDirect due to a zero-unsafe blocker.",
+    "HarmonyOS-PC and HarmonyOS-Mobile share an identical OH_NativeWindow CPU path (probe_vulkan_ohos_surface unconditionally fails, Region is null/0 full-frame, mmap+copy+munmap every frame, plus pixel-by-pixel nearest-neighbor scaling memcpy loop in forma_xcomponent_napi.cpp), and on-disk bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release/libforma_ohos_napi.so is 6.1 MiB because [profile.release] lacks opt-level/lto/strip (only [profile.release-small] is configured).",
+    "Web runs Parley shaping, Taffy layout, Vello CPU software rasterization, full-frame ImageData copy + putImageData (damage: Vec::new() hardcoded in forma-shell-web-demo/src/web.rs), 2x nearest-neighbor drawImage upscale, and DOM ARIA sync synchronously on the browser main thread with zero WebGPU/WebGL2 rendering and no Web Worker/OffscreenCanvas offload.",
+    "Unbounded caches & growing structures: CpuBackend/GpuBackend/GpuWindowBackend fonts HashMap, Mac/Win32/Android/iOS registered_fonts BTreeMap, VirtualWindowState::measured BTreeMap, DualKawasePipelines blur_uniforms/comp_uniforms Vec<wgpu::Buffer>, plus arena/table Vecs (NodeArena, NodeTable, GraphTopo) that never shrink after peak spikes.",
+    "Count-only GPU caches create VRAM risk: ImageBlobCache caps at 64 entries (16 CPU) regardless of byte size (64x 4K RGBA images > 2 GiB), DualKawasePipelines caps at 32 textures regardless of dimensions and clears the whole pool on a miss when full (thrashing), and GpuWindowBackend::gpu_memory_bytes() omits damage_offscreen, upload_tex, blur pool/overlay/orig textures, vello atlas, and font/image caches.",
+    "GpuWindowBackend::present_bitmap_damaged uploads and blits the full frame even for 1px damage rects, GpuBackend::submit_frame_damaged ignores _damage completely, and vello 0.9 atlas invalidation workaround (mark_all_dirty_if_patchless) forces all cached images dirty on patchless passes; image.content_id == 0 triggers full-byte hash_rgba_bytes every draw call.",
+    "VirtualWindowState::window() degrades from O(1) to O(N log M) full linear scan once any single row height is recorded in measured, and total_height()/offset_of() scan measured linearly.",
+    "Per-GlyphRun CPU overhead: ShapeCache::layout() clones the full parley::Layout<[u8; 4]> on every hit, and both CpuBackend and GpuBackend re-validate full SFNT/TTC table directories (is_valid_font_bytes) and allocate fresh Vec<Glyph> + Vec<i16> per GlyphRun every frame.",
+    "Total Cargo.lock footprint is 368 packages (3,659 lines) pulling heavy trees (wgpu 29/naga/ash/vello 0.9, parley 0.14/harfrust/icu_*_data/skrifa/glifo, rquickjs-sys, taffy, objc2*, windows-sys, wayland-*, png); bindings/forma-uniffi/Cargo.toml defines no release profile tuning at all."
+  ],
+  "domain_platform_ratings": {
+    "Windows": "L2",
+    "Linux": "L1",
+    "macOS": "L2",
+    "HarmonyOS-PC": "L1",
+    "HarmonyOS-Mobile": "L1",
+    "Web": "L1",
+    "Android": "L2",
+    "iOS": "L2"
+  },
+  "items": [
+    {
+      "item_id": "T4-01",
+      "title": "Generational NodeId, Reactive Subscription & Node Table Memory Lifecycle",
+      "cross_ref_tags": [
+        "perf_memory_zerocopy_footprint"
+      ],
+      "description": "Evaluates arena slot reuse, generational stale-handle protection, reactive DAG subscription cleanup, Rc/Arc cycle prevention, and peak-memory compaction in forma-kernel and runtime state tables.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-runtime-ts/src/bridge.rs:585-596",
+            "crates/forma-platform/src/win32/surface.rs:56",
+            "crates/forma-platform/src/win32/surface.rs:684",
+            ".github/workflows/ci.yml:20-47"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose",
+            "alloc::rc::Weak"
+          ],
+          "implementation_depth": "Real zero-unsafe generational NodeArena with freelist slot reuse and wrapping generation bump, Weak<GraphCore> backrefs preventing Signal/Memo/Effect->graph Rc cycles, recursive Owner::dispose() with bidirectional edge detachment (detach_all_edges) and deferred self-dispose inside pull_inner; however NodeArena/NodeTable/GraphTopo Vecs never shrink, free_slot skips eager dirty_effects scrubbing, and Win32Surface::registered_fonts is unbounded.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "CI runs cargo test --workspace on windows-latest, but no ASan/LSan/Miri/heap-soak leak test exists; TsRuntime Rc<RefCell<BridgeState>> relies on non-cyclic JS bridge ownership; peak allocations in NodeTable/GraphTopo persist for session lifetime."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-runtime/src/engine/paint.rs:895-955",
+            ".github/workflows/ci.yml:20-47"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose",
+            "forma_runtime::FrameEngine::memory_watermark"
+          ],
+          "implementation_depth": "Identical generational arena/table/reactive DAG core verified on ubuntu-latest; FrameEngine::memory_watermark exposes nominal viewport+scene-slice bytes (omitting heap payloads inside Path/Image/GlyphRun, backend VRAM, caches, and table Vec capacities); NodeArena, NodeTable, and GraphTopo slots/deps/subs never shrink.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Shares forma-kernel NodeArena/ReactiveGraph lifecycle; WaylandShmBuffer clears damage queue after wire commit (wayland/mod.rs:219-222) but retains full-size backup pixels Vec.",
+            "X11": "No X11 backend exists; only shared headless forma-kernel memory lifecycle compiles and runs."
+          },
+          "lifecycle_and_risks": "Ubuntu CI runs workspace tests without Valgrind/ASan/LSan/Miri; memory_watermark under-reports true RSS substantially (forma bench reads /proc/self/smaps_rollup only manually)."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/macos/surface.rs:95",
+            "crates/forma-platform/src/macos/surface.rs:1031",
+            ".github/workflows/ci.yml:20-47"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose",
+            "alloc::rc::Weak"
+          ],
+          "implementation_depth": "Same generational kernel and Weak-backed reactive graph with recursive Owner::dispose() edge detachment and slot freelist reuse, tested on macos-latest; MacSurface::registered_fonts BTreeMap grows without eviction cap, and arena/table/reactive Vecs never compact.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "CI executes unit tests on macos-latest, but no Instruments/Leaks/ASan/Miri gate runs; dynamic font registration retains Arc<[u8]> indefinitely."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/harmonyos/surface.rs:33-41",
+            "crates/forma-platform/src/harmonyos/surface.rs:478-482",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose"
+          ],
+          "implementation_depth": "Reuses the exact same generational kernel and bounded side-event FIFOs (MAX_SIDE_QUEUE_EVENTS=256) in HarmonyosSurface shared with Mobile; no PC-specific memory budget, eviction, or compaction logic exists, and HarmonyOS-PC CI is cross-check cargo check only.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Target runtime tests never execute in GitHub Actions (bindings/forma-ohos-napi runs on ubuntu-latest host); arena/table/reactive Vecs never shrink and no OHOS profiler gate exists."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/harmonyos/surface.rs:33-41",
+            "crates/forma-platform/src/harmonyos/surface.rs:478-482",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose"
+          ],
+          "implementation_depth": "Shares identical kernel generational freelists, Weak-backed reactive graph, and 256-slot bounded HarmonyosSurface queues with HarmonyOS-PC; adapters removed per closed window, but arena/table/reactive Vecs never shrink and no target-side leak tests run in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Cross-check only in GitHub Actions; scripts/test-ohos-hap.sh is local-only; mobile low-memory pressure hooks (onMemoryLevel) are not wired."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/web/web_surface.rs:36-45",
+            "examples/forma-shell-web-demo/src/web.rs:24-26"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose",
+            "alloc::rc::Weak"
+          ],
+          "implementation_depth": "Compiles the same generational kernel and Owner::dispose() DAG to wasm32 with 256-slot bounded WebSurface side queues; however WASM linear memory never shrinks once grown, and the DEMO thread-local retains Rc<RefCell<Demo>> for the page lifetime without teardown API.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "e2e-cron.yml runs basic Chrome CDP click/hash assertions (daily cron, not push/PR) without testing heap/linear-memory growth across case switches or dynamic font reloads."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/android/surface.rs:382-392",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose"
+          ],
+          "implementation_depth": "Uses shared generational NodeArena/NodeTable and Weak-backed ReactiveGraph; AndroidSurface::registered_fonts BTreeMap grows unboundedly on repeated dynamic font registrations, and no Android onTrimMemory compaction exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "GitHub Actions only runs cargo check on aarch64-linux-android; no emulator soak or LeakCanary/ASan test runs in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/id.rs:8-14",
+            "crates/forma-kernel/src/tree.rs:47-115",
+            "crates/forma-kernel/src/tree.rs:256-277",
+            "crates/forma-kernel/src/table.rs:14-146",
+            "crates/forma-kernel/src/reactive.rs:94-110",
+            "crates/forma-kernel/src/reactive.rs:257-331",
+            "crates/forma-kernel/src/reactive.rs:1040-1255",
+            "crates/forma-platform/src/ios/surface.rs:450-460",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "forma_kernel::NodeId",
+            "forma_kernel::NodeArena::remove_subtree",
+            "forma_kernel::NodeTable::retain",
+            "forma_kernel::ReactiveGraph",
+            "forma_kernel::Owner::dispose"
+          ],
+          "implementation_depth": "Uses shared generational NodeArena/NodeTable and Weak-backed ReactiveGraph; IosSurface::registered_fonts BTreeMap has no eviction cap and no UIApplicationDidReceiveMemoryWarning eviction hook exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "GitHub Actions runs cargo check for aarch64-apple-ios and host-only macOS swift test (no iOS Simulator/device memory or leak tests)."
+        }
+      }
+    },
+    {
+      "item_id": "T4-02",
+      "title": "Native Handle, FFI, COM, ObjC, JNI & DOM Listener Leak Prevention",
+      "cross_ref_tags": [
+        "perf_memory_zerocopy_footprint"
+      ],
+      "description": "Audits RAII Drop ordering and paired acquire/release cleanup for GPU surfaces, HWNDs, COM UIA providers, HMENU/HIMC/HGLOBAL/HDC, ObjC Retained objects, Wayland buffers/pools/offers, GTK4 GObjects, POSIX mmap/fd, OH_NativeWindow/OH_CursorInfo, JNI/ANativeWindow, CVPixelBuffer/CADisplayLink, and DOM Closures.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/win32/surface.rs:38-42",
+            "crates/forma-platform/src/win32/surface.rs:102-112",
+            "crates/forma-platform/src/win32/surface.rs:599",
+            "crates/forma-platform/src/win32/ffi.rs:321-421",
+            "crates/forma-platform/src/win32/ffi.rs:710",
+            "crates/forma-platform/src/win32/ffi.rs:725",
+            "crates/forma-platform/src/win32/ffi.rs:1114",
+            "crates/forma-platform/src/win32/ffi.rs:1151",
+            "crates/forma-platform/src/win32/ffi.rs:1286",
+            "crates/forma-platform/src/win32/ffi.rs:1497-1515",
+            "crates/forma-platform/src/win32/ffi.rs:1725-1752",
+            "crates/forma-platform/src/win32/ffi.rs:1849"
+          ],
+          "native_api_symbols": [
+            "DestroyWindow",
+            "DestroyMenu",
+            "ImmReleaseContext",
+            "ReleaseDC",
+            "GlobalFree",
+            "CloseClipboard",
+            "IRawElementProviderSimple"
+          ],
+          "implementation_depth": "Careful RAII cleanup: Win32Surface drops gpu_backends before DestroyWindow; hand-rolled COM UiaElementProvider implements atomic AddRef/Release with Ordering::Acquire fence before Box::from_raw; MenuHandle, UiaProviderGuard, ImmReleaseContext, GlobalFree, CloseClipboard, and ReleaseDC are paired on error paths; SetMenu(hwnd, null) avoids double-free before DestroyWindow.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Unit tests run on windows-latest, but no automated GDI/USER handle-count soak test, COM refcount stress test, or ASan/LSan gate runs in CI."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:93-99",
+            "crates/forma-platform/src/linux/wayland/wire.rs:286-305",
+            "crates/forma-platform/src/linux/wayland/wire.rs:376-392",
+            "crates/forma-platform/src/linux/wayland/wire.rs:928-956",
+            "crates/forma-platform/src/linux/ffi.rs:213",
+            "crates/forma-platform/src/linux/ffi.rs:329-336",
+            "crates/forma-platform/src/linux/ffi.rs:418-425",
+            "crates/forma-platform/src/linux/ffi.rs:552-574",
+            "crates/forma-platform/src/linux/ffi.rs:820-892",
+            "crates/forma-platform/src/linux/ffi.rs:962-967",
+            "crates/forma-platform/src/linux/ffi.rs:1331-1337",
+            "crates/forma-platform/src/linux/ffi.rs:1419-1426"
+          ],
+          "native_api_symbols": [
+            "wl_buffer::destroy",
+            "wl_shm_pool::destroy",
+            "xdg_toplevel::destroy",
+            "g_signal_handler_disconnect",
+            "g_object_unref",
+            "munmap",
+            "close"
+          ],
+          "implementation_depth": "DoubleShmPool::destroy_objects/Drop destroys wl_buffer and wl_shm_pool; decoration is destroyed before xdg_toplevel per protocol; pending wl_data_offer proxies are bounded and destroyed on eviction. GTK4 GtkWindowHandles::drop disconnects signals, unrefs controllers/picture/widget, and reclaims Box::from_raw(state); fbdev/evdev/DRM wrappers RAII munmap and close fds.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "Real RAII destruction of wl_buffer, wl_shm_pool, xdg_surface, xdg_toplevel, zxdg_toplevel_decoration_v1, and wl_data_offer; tested via pure-Rust mock/unit tests only (no live compositor soak in CI).",
+            "X11": "Absent — zero X11 connections, windows, pixmaps, or cleanup paths exist."
+          },
+          "lifecycle_and_risks": "GTK4 cleanup path is never executed in CI (optional podman cargo check only), and Wayland/fbdev lack live hardware/compositor FD-leak tests or Valgrind/LSan gates."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/macos/surface.rs:32-46",
+            "crates/forma-platform/src/macos/surface.rs:646",
+            "crates/forma-platform/src/macos/surface.rs:823",
+            "crates/forma-platform/src/macos/surface.rs:910",
+            "crates/forma-platform/src/macos/surface.rs:1727",
+            "crates/forma-platform/src/macos/ffi.rs:459",
+            "crates/forma-platform/src/macos/ffi.rs:1202-1285",
+            "crates/forma-platform/src/macos/ffi.rs:1662"
+          ],
+          "native_api_symbols": [
+            "objc2::rc::Retained",
+            "CAMetalLayer",
+            "NSWindow",
+            "NSImageView",
+            "NSBitmapImageRep",
+            "autoreleasepool"
+          ],
+          "implementation_depth": "MacWindow declares gpu_backend first so Rust drops wgpu::Surface before CAMetalLayer/NSView/NSWindow to prevent dangling UAF; ObjC objects use Retained RAII and validAttributesForMarkedText uses Retained::autorelease_return. Caveat: show_rgba allocates NSBitmapImageRep and NSImage per frame without a local autoreleasepool (only tests wrap autoreleasepool).",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Risk of temporary Objective-C autorelease buildup during tight CPU blit loops outside the AppKit runloop drain; no Instruments/Leaks or ASan CI gate."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:77-155",
+            "crates/forma-platform/src/harmonyos/ffi.rs:330-355",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:350-428"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_NativeWindowAbortBuffer",
+            "OH_NativeWindow_NativeWindowFlushBuffer",
+            "OH_CursorInfo_Create",
+            "OH_CursorInfo_Destroy",
+            "mmap",
+            "munmap",
+            "close"
+          ],
+          "implementation_depth": "Shared OHOS FFI pairs OH_CursorInfo_Create/Destroy via CursorInfoGuard Drop, closes fence_fd on RequestBuffer failure, calls OH_NativeWindow_NativeWindowAbortBuffer on every error path after checkout, and calls munmap before returning; C++ glue mirrors AbortBuffer and munmap. No PC-specific window/UDMF/menu handles exist.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "GitHub Actions is cargo check only for aarch64-unknown-linux-ohos; zero OHOS FD/mmap leak tests on 2in1 hardware or emulator."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:77-155",
+            "crates/forma-platform/src/harmonyos/ffi.rs:330-355",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:350-428"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_NativeWindowAbortBuffer",
+            "OH_NativeWindow_NativeWindowFlushBuffer",
+            "OH_CursorInfo_Create",
+            "OH_CursorInfo_Destroy",
+            "mmap",
+            "munmap",
+            "close"
+          ],
+          "implementation_depth": "Identical RAII CursorInfoGuard, fence_fd close, AbortBuffer error handling, and paired mmap/munmap in both Rust ffi.rs and C++ forma_xcomponent_napi.cpp; napi-ohos Rust crate is still pending registration (ohos-napi feature empty).",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Target-side checks are build-only in GitHub Actions; scripts/test-ohos-hap.sh runs locally only and has no multi-thousand-frame FD/memory leak assertion."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:94-103",
+            "crates/forma-platform/src/web/aria_mirror.rs:107-151",
+            "examples/forma-shell-web-demo/src/web.rs:24-26"
+          ],
+          "native_api_symbols": [
+            "wasm_bindgen::closure::Closure",
+            "EventTarget::remove_event_listener_with_callback",
+            "Element::remove",
+            "Document::create_element"
+          ],
+          "implementation_depth": "WebSurface::drop explicitly removes every registered DOM event listener via remove_event_listener_with_callback and detaches both hidden ime_input and aria_container nodes; zero Closure::forget() leaks exist in the codebase. aria_mirror.rs reconciles DOM nodes in place instead of clearing innerHTML.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "No automated attach/detach listener-count or JS/WASM heap soak test runs in e2e-cron.yml; DEMO thread-local intentionally lives for page lifetime."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/android/surface.rs:268-281",
+            "crates/forma-platform/src/android/surface.rs:316-322",
+            "crates/forma-platform/src/android/ffi.rs:95-116",
+            "examples/android-e2e/src/host.rs:94-119",
+            "examples/android-e2e/src/host.rs:195"
+          ],
+          "native_api_symbols": [
+            "ANativeWindow_acquire",
+            "ANativeWindow_release",
+            "ANativeWindow_fromSurface",
+            "AInputQueue_detachLooper",
+            "JNIEnv::DeleteLocalRef"
+          ],
+          "implementation_depth": "AndroidSurface::drop and close() clear gpu_backends before ANativeWindow_release and detach AInputQueue from ALooper; JNI host wraps ANativeWindow_fromSurface in RAII NativeWindowGuard and pairs DeleteLocalRef with no leaking NewGlobalRef.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "GitHub Actions only runs cargo check for Android; scripts/check-android-run.sh is local-only and has no surface-recreation/rotation leak soak gate."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/ios/ffi.rs:34-75",
+            "crates/forma-platform/src/ios/ffi.rs:189-208",
+            "crates/forma-platform/src/ios/surface.rs:34-68",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:5-14",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:192-228"
+          ],
+          "native_api_symbols": [
+            "CVPixelBufferCreate",
+            "CVPixelBufferRelease",
+            "CFRelease",
+            "CADisplayLink",
+            "CAMetalLayer"
+          ],
+          "implementation_depth": "OwnedPixelBuffer RAII pairs CVPixelBufferCreate/CVPixelBufferRelease and calls CFRelease on IOSurface CFDictionary (with CFType key/value callbacks avoiding dangling refs); IosSurface drops gpu_backend before layer/buffer; Swift FormaDisplayLinkProxy uses weak var owner plus displayLink?.invalidate() and [weak self] observers to avoid retain cycles.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "GitHub Actions runs host-only macOS swift test and cargo check (no iOS Simulator/device Instruments/Leaks verification)."
+        }
+      }
+    },
+    {
+      "item_id": "T4-03",
+      "title": "Zero-Copy Rendering Pipeline & Compositor Buffer Copy Audit",
+      "cross_ref_tags": [
+        "perf_memory_zerocopy_footprint",
+        "gpu_backend_fallback_rendergraph"
+      ],
+      "description": "Hunts explicitly for CPU readbacks, software-to-GPU upload copies, full-frame Vec<u8> clones, rgba->bgra/argb swizzles, mmap/memcpy per frame, Wayland wl_shm writes, OH_NativeWindow copies, and Web putImageData.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/extension.rs:166-175",
+            "crates/forma-render/src/common.rs:11-26",
+            "crates/forma-render/src/gpu_window.rs:457-481",
+            "crates/forma-render/src/gpu_window.rs:769-899",
+            "crates/forma-platform/src/win32/surface.rs:739-789",
+            "crates/forma-platform/src/win32/ffi.rs:1791-1855"
+          ],
+          "native_api_symbols": [
+            "wgpu::rwh::Win32WindowHandle",
+            "wgpu::Surface::get_current_texture",
+            "StretchDIBits",
+            "GetDC",
+            "ReleaseDC"
+          ],
+          "implementation_depth": "ImageBuffer uses Arc<[u8]> zero-copy via shared_blob; gpu feature enables real Win32Hwnd wgpu SceneDirect (offscreen -> copy/WGSL blit -> present, zero CPU readback); however default CPU path runs full-frame convert_rgba_to_bgra_opaque + StretchDIBits ignoring damage, and GPU present_bitmap_damaged uploads the full bitmap even for 1px damage.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "CI ci.yml:130-134 skips forma-render GPU tests on Windows; default builds take the double-copy CPU StretchDIBits path, and CpuBackend::readback_rgba clones full pixmap via to_vec() (forma-render/src/lib.rs:1141)."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:42-50",
+            "crates/forma-platform/src/linux/wayland/mod.rs:205-235",
+            "crates/forma-platform/src/linux/wayland/mod.rs:821-824",
+            "crates/forma-platform/src/linux/wayland/wire.rs:209-213",
+            "crates/forma-platform/src/linux/ffi.rs:402-425",
+            "crates/forma-platform/src/linux/surface.rs:307-310",
+            "crates/forma-render/src/gpu_window.rs:483-508",
+            "crates/forma-render/src/gpu_window.rs:526-532"
+          ],
+          "native_api_symbols": [
+            "wl_shm_pool::create_buffer",
+            "wl_surface::attach",
+            "gdk_memory_texture_new",
+            "g_bytes_new",
+            "wgpu::rwh::WaylandWindowHandle"
+          ],
+          "implementation_depth": "No zero-copy path is wired in Linux platform backends. Wayland rejects SceneDirect (zero-unsafe blocker) and executes THREE full-frame CPU operations per frame: rgba_to_argb8888_into swizzle into scratch, tempfile seek+write_all syscall into wl_shm, and a redundant copy_from_slice into WaylandShmBuffer::pixels (read only in #[cfg(test)]). GTK4 rejects SceneDirect and copies the entire frame via g_bytes_new + gdk_memory_texture_new.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "Double-buffered wl_shm unlinked tempfile; forwards damage rects to compositor after writing full frame, but pays triple full-frame CPU copy (swizzle + write_all + dead backup buffer) and rejects SceneDirect at wayland/mod.rs:821-824.",
+            "X11": "Completely absent; GpuSurfaceSource::X11Window falls through to Err(CapabilityDenied) at gpu_window.rs:526-532."
+          },
+          "lifecycle_and_risks": "High CPU bandwidth and wasted RAM (extra width*height*4 dead backup Vec per Wayland window); no DMA-BUF/EGL/Vulkan zero-copy swapchain active on Wayland or GTK4."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/common.rs:11-26",
+            "crates/forma-render/src/gpu_window.rs:435-455",
+            "crates/forma-render/src/gpu_window.rs:769-899",
+            "crates/forma-platform/src/macos/surface.rs:1053-1092",
+            "crates/forma-platform/src/macos/ffi.rs:1176-1285"
+          ],
+          "native_api_symbols": [
+            "CAMetalLayer",
+            "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer",
+            "NSBitmapImageRep",
+            "NSImage",
+            "NSImageView"
+          ],
+          "implementation_depth": "With feature=gpu and FORMA_GPU=1, SceneDirect presents via CAMetalLayer wgpu offscreen -> copy/WGSL blit -> present without CPU readback; default CPU path allocates a brand-new NSBitmapImageRep + NSImage and copies every row via copy_nonoverlapping on every frame, ignoring damage.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Offscreen-to-swapchain still requires an extra GPU pass (vello 0.9 lacks render_to_surface); GPU present_bitmap_damaged uploads full bitmap; default CPU path pays full allocation + row-by-row copy every frame."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:64-156",
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            "crates/forma-platform/src/harmonyos/surface.rs:528-555",
+            "crates/forma-render/src/gpu_window.rs:526-532"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_GetBufferHandleFromNative",
+            "OH_NativeWindow_NativeWindowFlushBuffer",
+            "mmap",
+            "munmap",
+            "poll"
+          ],
+          "implementation_depth": "Strictly CPU full-frame copy: probe_vulkan_ohos_surface unconditionally returns Err, HarmonyosSurface rejects SceneDirect, and GpuSurfaceSource::OhosNativeWindow returns CapabilityDenied. Every frame calls RequestBuffer -> synchronous poll(fence_fd) -> mmap -> full-frame copy_rgba_rows_by_stride (Region null/0) -> munmap -> FlushBuffer.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Per-frame mmap/munmap syscall overhead + full-frame CPU copy + no dirty-rect Region pass-through + potential 1000ms fence poll stall on main thread; identical to Mobile with zero PC-specific Vulkan/GPU optimization."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:64-156",
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            "crates/forma-platform/src/harmonyos/surface.rs:528-555",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:253",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:271",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:340-428"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_GetBufferHandleFromNative",
+            "OH_NativeWindow_NativeWindowFlushBuffer",
+            "mmap",
+            "munmap",
+            "memcpy"
+          ],
+          "implementation_depth": "Identical CPU-only path to HarmonyOS-PC: no VK_OHOS_SURFACE swapchain, per-frame mmap/copy/munmap with null Region; C++ XComponent glue also executes row memcpy or pixel-by-pixel nearest-neighbor scaling memcpy loop on CPU inside RequestBuffer/FlushBuffer.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "High battery/thermal cost and memory bandwidth from repeated mmap/munmap and full-frame CPU copies on mobile GPUs; no hardware Vulkan/GLES zero-copy or OH_NativeVSync pacing."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/web/canvas.rs:117-156",
+            "crates/forma-platform/src/web/canvas.rs:214-275",
+            "crates/forma-render/src/gpu_window.rs:526-532",
+            "examples/forma-shell-web-demo/src/web.rs:161-183"
+          ],
+          "native_api_symbols": [
+            "CanvasRenderingContext2d::put_image_data",
+            "web_sys::ImageData::new_with_u8_clamped_array_and_sh",
+            "CanvasRenderingContext2d::draw_image_with_html_canvas_element_and_dw_and_dh",
+            "navigator.gpu"
+          ],
+          "implementation_depth": "Zero GPU zero-copy path: SceneDirect and GpuSurfaceSource::WebCanvas return CapabilityDenied, WebGpuCanvasTarget only probes navigator.gpu and hardcodes Canvas2d, and no WebGL2 exists. forma-shell-web-demo passes empty damage: Vec::new() every dirty frame, forcing a full 1120x700x4 (3.14 MiB) WASM->JS ImageData copy + putImageData onto an offscreen canvas followed by a second drawImage upscale to 2x DPR #stage.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Double canvas copy every dirty frame on the browser main thread; CanvasTarget partial-damage branch also allocates a fresh Vec per rect (canvas.rs:171-196) instead of reusing a scratch buffer."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/gpu_window.rs:510-525",
+            "crates/forma-platform/src/android/surface.rs:260-266",
+            "crates/forma-platform/src/android/surface.rs:369-455",
+            "crates/forma-platform/src/android/ffi.rs:200-260"
+          ],
+          "native_api_symbols": [
+            "wgpu::rwh::AndroidNdkWindowHandle",
+            "ANativeWindow_lock",
+            "ANativeWindow_setBuffersGeometry"
+          ],
+          "implementation_depth": "With feature=gpu, SceneDirect attaches GpuWindowBackend to ANativeWindow via AndroidNdkWindowHandle (no CPU readback); default CPU path runs full-frame convert_rgba_opaque even when only rows y0..y1 are damaged, then locks ANativeWindow and copies rows. No AHardwareBuffer zero-copy import exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "CI check-android.sh never builds/tests forma-platform --features gpu; default CPU path wastes full-frame bandwidth forcing alpha=0xFF on every pixel before partial-row blit."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/gpu_window.rs:435-455",
+            "crates/forma-platform/src/ios/ffi.rs:47-155",
+            "crates/forma-platform/src/ios/ffi.rs:173-186",
+            "crates/forma-platform/src/ios/surface.rs:36-68"
+          ],
+          "native_api_symbols": [
+            "CAMetalLayer",
+            "CVPixelBufferCreate",
+            "CVPixelBufferLockBaseAddress",
+            "CVPixelBufferUnlockBaseAddress",
+            "kCVPixelBufferIOSurfacePropertiesKey"
+          ],
+          "implementation_depth": "With feature=gpu, SceneDirect renders via CAMetalLayer wgpu backend (no CPU readback); default CPU path allocates an IOSurface-backed 32BGRA CVPixelBuffer, converts full frame RGBA->BGRA on CPU (convert_rgba_to_bgra_opaque), locks base address, and copies row-by-row via copy_nonoverlapping.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "CI never executes iOS Simulator/device GPU or CVPixelBuffer paths; CPU path lacks partial damage and runs full-frame swizzle + copy every frame."
+        }
+      }
+    },
+    {
+      "item_id": "T4-04",
+      "title": "GPU Backend Fallback, RenderGraph Offscreen Pool & Cache Bounds",
+      "cross_ref_tags": [
+        "gpu_backend_fallback_rendergraph"
+      ],
+      "description": "Evaluates GPU/software fallback honesty, Dual-Kawase blur texture/UBO pooling, ImageBlobCache bounds, damage-rect effectiveness on GPU, vello 0.9 atlas invalidation workaround, and gpu_memory_bytes reporting accuracy.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/Cargo.toml:18-22",
+            "crates/forma-render/src/gpu.rs:76-163",
+            "crates/forma-render/src/gpu.rs:965-971",
+            "crates/forma-render/src/gpu_window.rs:457-481",
+            "crates/forma-render/src/gpu_window.rs:1110-1122",
+            "crates/forma-render/src/dual_kawase.rs:10",
+            "crates/forma-render/src/dual_kawase.rs:295-381",
+            "crates/forma-render/src/dual_kawase.rs:433-690",
+            ".github/workflows/ci.yml:130-134"
+          ],
+          "native_api_symbols": [
+            "wgpu::Device",
+            "wgpu::Queue",
+            "wgpu::CommandEncoder",
+            "vello::Renderer",
+            "wgpu::rwh::Win32WindowHandle"
+          ],
+          "implementation_depth": "Real DX12-capable wgpu + vello 0.9 + Dual-Kawase WGSL blur pipeline with fallback to CpuBackend; however GpuBackend::submit_frame_damaged ignores _damage, ImageBlobCache caps at 64 entries (not bytes) and triggers mark_all_dirty_if_patchless on patchless passes, DualKawasePipelines clears its whole 32-texture pool on overflow, grows uniform Vec<wgpu::Buffer> without bound/clear, submits a new CommandEncoder per blur pass, and gpu_memory_bytes() omits blur/upload/damage/atlas allocations.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "ci.yml skips cargo test -p forma-render --features gpu on Windows; count-only image cache allows >2 GiB VRAM with 64 4K images; content_id==0 runs full-byte hash_rgba_bytes every frame."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/gpu_window.rs:483-508",
+            "crates/forma-render/src/gpu_window.rs:526-532",
+            "crates/forma-platform/src/linux/wayland/mod.rs:821-824",
+            "crates/forma-platform/src/linux/surface.rs:307-310",
+            ".github/workflows/ci.yml:130-134"
+          ],
+          "native_api_symbols": [
+            "wgpu::rwh::WaylandDisplayHandle",
+            "wgpu::rwh::WaylandWindowHandle",
+            "vello::Renderer",
+            "wgpu::Device"
+          ],
+          "implementation_depth": "Offscreen GpuBackend compiles and tests on Linux (skips visibly if no adapter), and gpu_window.rs maps WaylandSurface via wgpu::rwh; however neither WaylandWindowSurface nor GTK4 LinuxSurface wires SceneDirect, and X11Window returns CapabilityDenied. Same Dual-Kawase pool thrashing, monotonic UBO Vec, and count-only cache issues apply.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "wgpu WaylandSurface mapping exists in forma-render but is unreachable from WaylandWindowSurface (rejected at wayland/mod.rs:821-824); falls back to wl_shm CPU.",
+            "X11": "Absent — GpuSurfaceSource::X11Window returns CapabilityDenied at gpu_window.rs:526-532."
+          },
+          "lifecycle_and_risks": "Windowed GPU acceleration is effectively unavailable on Linux desktop shells today; headless CI containers may silently skip GPU assertions when no adapter is present."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/Cargo.toml:18-22",
+            "crates/forma-render/src/gpu.rs:76-163",
+            "crates/forma-render/src/gpu.rs:965-971",
+            "crates/forma-render/src/gpu_window.rs:435-455",
+            "crates/forma-render/src/gpu_window.rs:1110-1122",
+            "crates/forma-render/src/dual_kawase.rs:10",
+            "crates/forma-render/src/dual_kawase.rs:295-381",
+            "crates/forma-render/src/dual_kawase.rs:433-690",
+            ".github/workflows/ci.yml:130-134"
+          ],
+          "native_api_symbols": [
+            "wgpu::Device",
+            "wgpu::Queue",
+            "vello::Renderer",
+            "CAMetalLayer",
+            "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer"
+          ],
+          "implementation_depth": "Active Metal wgpu + vello 0.9 + Dual-Kawase WGSL pipeline verified by CI GPU tests on macos-latest with CpuBackend fallback; carries the same cache/pool flaws: count-only 64-entry ImageBlobCache, full-pool clear at 32 blur mip textures, monotonic blur_uniforms/comp_uniforms Vecs, per-blur CommandEncoder submission + TextureView/BindGroup recreation, mark_all_dirty_if_patchless atlas workaround, and under-reported gpu_memory_bytes().",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Dynamic window resize thrashing triggers full blur-pool clear; vello_hybrid is unavailable in Cargo.lock so software-fallback gap remains; BackdropBlur inside PushLayer falls back to tinted rounded rect."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            "crates/forma-platform/src/harmonyos/surface.rs:528-531",
+            "crates/forma-render/src/gpu_window.rs:526-532"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer"
+          ],
+          "implementation_depth": "No Vulkan/GPU swapchain exists on HarmonyOS-PC: probe_vulkan_ohos_surface unconditionally returns Err to force OH_NativeWindow CPU fallback, SceneDirect is rejected, and GpuSurfaceSource::OhosNativeWindow hits the CapabilityDenied catch-all.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Always runs software raster + CPU copy; Dual-Kawase WGSL blur never executes on OHOS PC, falling back to CPU 3-pass box blur allocating cur/tmp Vecs per blur item (forma-render/src/lib.rs:762-803)."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            "crates/forma-platform/src/harmonyos/surface.rs:528-531",
+            "crates/forma-render/src/gpu_window.rs:526-532"
+          ],
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer"
+          ],
+          "implementation_depth": "Identical CPU-only fallback to HarmonyOS-PC: VK_OHOS_SURFACE probe always errors, GpuSurfaceSource::OhosNativeWindow is unhandled, and SceneDirect returns CapabilityDenied.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Software Vello CPU + CPU box blur Vec allocations + mmap copy per frame on mobile devices without GPU acceleration."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/web/canvas.rs:117-120",
+            "crates/forma-platform/src/web/canvas.rs:214-275",
+            "crates/forma-render/src/gpu_window.rs:526-532"
+          ],
+          "native_api_symbols": [
+            "navigator.gpu",
+            "CanvasRenderingContext2d"
+          ],
+          "implementation_depth": "WebGpuCanvasTarget only performs a synchronous navigator.gpu property check and hardcodes active_backend to Canvas2d; GpuSurfaceSource::WebCanvas returns CapabilityDenied; no WebGL2 or wgpu Browser WebGPU backend is wired.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Every browser renders via Vello CPU software rasterization and Canvas2D; no GPU blur or context-loss recovery exists on Web."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/gpu_window.rs:510-525",
+            "crates/forma-platform/src/android/surface.rs:369-455",
+            ".github/workflows/ci.yml:146-172",
+            "scripts/check-android.sh:70-74"
+          ],
+          "native_api_symbols": [
+            "wgpu::rwh::AndroidNdkWindowHandle",
+            "wgpu::Device",
+            "vello::Renderer"
+          ],
+          "implementation_depth": "AndroidSurface wires GpuWindowBackend via AndroidNdkWindowHandle behind feature=gpu (with automatic removal on error and CPU fallback path), but CI never compiles or tests forma-platform --features gpu on Android, and inherits the same count-only caches and Dual-Kawase pool/UBO flaws.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified Vulkan/GLES driver compatibility on real Android devices; no AHardwareBuffer integration or emulator GPU test gate."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/gpu_window.rs:435-455",
+            "crates/forma-platform/src/ios/ffi.rs:173-186",
+            "crates/forma-platform/src/ios/surface.rs:36-68",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "CAMetalLayer",
+            "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer",
+            "wgpu::Device",
+            "vello::Renderer"
+          ],
+          "implementation_depth": "IosSurface wires GpuWindowBackend via CAMetalLayer behind feature=gpu (inheriting the same Dual-Kawase/ImageBlobCache caveats), but GitHub Actions only runs cargo check on aarch64-apple-ios and macOS-host swift test — zero iOS Simulator/device GPU execution.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Metal runtime and memory ceilings (jetsam); no automated GPU fallback test on iOS."
+        }
+      }
+    },
+    {
+      "item_id": "T4-05",
+      "title": "Binary Size, Release Profile Tuning, Dependency Bloat & Cold-Start Gates",
+      "cross_ref_tags": [
+        "perf_memory_zerocopy_footprint"
+      ],
+      "description": "Checks Cargo release profiles (opt-level, lto, strip, panic), Cargo.lock dependency weight, embedded font/ICU assets, standalone cdylib sizes, and whether forma size-report / forma bench / check-release.sh actually gate CI.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "Cargo.toml:27-39",
+            "Cargo.lock:1-3659",
+            "crates/forma-cli/src/size_report.rs:12-26",
+            "crates/forma-cli/src/size_report.rs:155-225",
+            "crates/forma-cli/src/bench.rs:119-128",
+            "crates/forma-cli/src/bench.rs:150-220",
+            "scripts/check-release.sh:34-36",
+            "scripts/check-release.sh:385-415",
+            ".github/workflows/ci.yml:68-85",
+            ".github/workflows/ci.yml:215-249"
+          ],
+          "native_api_symbols": [
+            "forma_cli::size_report::run_size_report",
+            "forma_cli::bench::run_bench",
+            "std::time::Instant"
+          ],
+          "implementation_depth": "Workspace defines release (lto=thin, codegen-units=1, no strip/opt-level override, default unwind) and release-small (opt-level=z, lto=fat, strip=symbols, panic=abort). Cargo.lock totals 368 packages (3,659 lines) pulling wgpu/vello/parley/icu_*_data/rquickjs/taffy/png; embedded fonts add ~2.3 MiB (607 KiB NotoSans + 1.74 MiB NotoSansSC) plus ~3 MiB ICU CJ dict when defaults enabled. forma bench reports ttff_ms/p50/p95/p99 (rss_bytes is null on Windows).",
+          "test_verification": "unit-only",
+          "lifecycle_and_risks": "Neither size-report, bench, nor check-release.sh runs in .github/workflows/ci.yml; no cold-start or Windows exe size regression gate exists."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "Cargo.toml:27-39",
+            "Cargo.lock:1-3659",
+            "apps/forma-inspect/Cargo.toml:40-46",
+            "crates/forma-cli/src/size_report.rs:12-26",
+            "crates/forma-cli/src/bench.rs:119-128",
+            "scripts/check-release.sh:385-415",
+            ".github/workflows/ci.yml:68-85",
+            ".github/workflows/ci.yml:215-249"
+          ],
+          "native_api_symbols": [
+            "forma_cli::size_report::run_size_report",
+            "forma_cli::bench::run_bench",
+            "/proc/self/smaps_rollup"
+          ],
+          "implementation_depth": "Only platform where forma bench reports real resident set size (reading /proc/self/smaps_rollup). apps/forma-inspect sets opt-level=z, fat LTO, panic=abort, strip=symbols directly in [profile.release], and scripts/check-release.sh checks stripped forma-inspect < 8 MiB locally. CI enforces forma-kernel LOC <= 15,000 and uniffi isolation, and prints embedded .rlib sizes without asserting any threshold.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "wayland-client 0.31 and wayland-protocols 0.32 are optional pure-Rust deps (zero libwayland-dev link bloat); no Wayland binary-size or cold-start gate runs in CI.",
+            "X11": "Absent — zero X11/XCB crate dependencies in Cargo.lock."
+          },
+          "lifecycle_and_risks": "No CI enforcement of forma bench, size-report, check-release.sh, or embedded flash/RAM ceilings; 368-crate graph and default 2.3 MiB fonts + 3 MiB ICU CJ data inflate release binaries unless feature-stripped."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "Cargo.toml:27-39",
+            "Cargo.lock:1-3659",
+            "crates/forma-cli/src/size_report.rs:12-26",
+            "crates/forma-cli/src/bench.rs:119-128",
+            "scripts/check-release.sh:385-415",
+            ".github/workflows/ci.yml:20-85"
+          ],
+          "native_api_symbols": [
+            "forma_cli::size_report::run_size_report",
+            "forma_cli::bench::run_bench",
+            "std::time::Instant"
+          ],
+          "implementation_depth": "Same workspace release/release-small profiles and 368-package Cargo.lock (plus objc2* Apple bindings); forma size-report and forma bench run locally (rss_bytes is null on macOS because only /proc/self/smaps_rollup is implemented).",
+          "test_verification": "unit-only",
+          "lifecycle_and_risks": "No macOS Mach task_info RSS measurement, no cold-start regression benchmark, and no check-release.sh / binary-size gate in GitHub Actions."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "bindings/forma-ohos-napi/Cargo.toml:44-49",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "forma_ohos_session_create",
+            "forma_ohos_session_tick"
+          ],
+          "implementation_depth": "bindings/forma-ohos-napi sets opt-level=z/fat LTO/strip only under [profile.release-small], NOT [profile.release]; on-disk aarch64-unknown-linux-ohos/release/libforma_ohos_napi.so measures 6.1 MiB. No PC-specific binary budget, cold-start benchmark, or CI size gate exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unstripped 6.1 MiB .so bloats HAP download and cold-start dynamic linking; GitHub Actions never builds or measures the OHOS .so or HAP."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "bindings/forma-ohos-napi/Cargo.toml:44-49",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "forma_ohos_session_create",
+            "forma_ohos_session_tick"
+          ],
+          "implementation_depth": "Shares the same 6.1 MiB libforma_ohos_napi.so built with untuned [profile.release] (no strip/opt-level=z/fat LTO). No HAP size cap, cold-start ttff benchmark, or CI artifact measurement exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Shared cdylib size degrades mobile install footprint and cold start; release-small is not wired into the release build."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "Cargo.toml:31-39",
+            "examples/forma-shell-web-demo/Cargo.toml:22-27",
+            "crates/forma-platform/Cargo.toml:29-38",
+            "scripts/check-web-e2e.sh:12",
+            "scripts/check-web-e2e.sh:80-112",
+            ".github/workflows/e2e-cron.yml:40-50"
+          ],
+          "native_api_symbols": [
+            "wasm_bindgen"
+          ],
+          "implementation_depth": "On-disk release-small wasm is 4,693,750 B raw / 1,536,068 B gzip-9 (2.3% headroom under 1.5 MiB script budget before wasm-bindgen); pulls unused png crate via default forma-render dep; e2e-cron.yml omits wasm-opt and size budget checks entirely.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "See T4-06 for full WASM analysis; ci.yml only builds forma-platform rlib for wasm32 with zero size or startup-latency gate."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "Cargo.toml:27-39",
+            "bindings/forma-uniffi/Cargo.toml:1-44",
+            "scripts/check-android.sh:70-74",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "native_api_symbols": [
+            "JNIEnv"
+          ],
+          "implementation_depth": "Standalone bindings/forma-uniffi/Cargo.toml defines NO [profile.release] or [profile.release-small] tuning and pulls default forma-text (2.3 MiB fonts + ICU CJ dict), forma-render (png), and serde_json. No APK/SO size budget or Android cold-start benchmark runs in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Shipping un-tuned cdylib/rquickjs-sys + embedded fonts risks bloated APK size and slow cold-start; GitHub Actions checks compilation only."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "Cargo.toml:27-39",
+            "bindings/forma-uniffi/Cargo.toml:1-44",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "native_api_symbols": [
+            "CVPixelBufferCreate"
+          ],
+          "implementation_depth": "bindings/forma-uniffi/Cargo.toml lacks any release-profile size tuning (no lto/strip/opt-level=z) and enables default embedded fonts + ICU CJ dict + png; no XCFramework/IPA size gate or iOS cold-start benchmark runs in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "App-bundle and dynamic-library launch overhead unmeasured; GitHub Actions only runs cargo check on aarch64-apple-ios."
+        }
+      }
+    },
+    {
+      "item_id": "T4-06",
+      "title": "Web WASM Bundle Size, wasm-opt, Main-Thread Blocking & Memory Growth",
+      "cross_ref_tags": [
+        "perf_memory_zerocopy_footprint"
+      ],
+      "description": "Deep audit of WebAssembly bundle size on disk vs 1.5 MiB gzip-9 budget, unused transitive crates (png), wasm-opt/JS glue CI gap, synchronous UI main-thread raster/layout/shaping, and WASM linear memory growth.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on Windows native target."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "N/A on Linux Wayland native target.",
+            "X11": "N/A on Linux X11 (also absent)."
+          },
+          "lifecycle_and_risks": "N/A on Linux native target."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on macOS native target."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on HarmonyOS-PC native target."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on HarmonyOS-Mobile native target."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/Cargo.toml:29-38",
+            "examples/forma-shell-web-demo/Cargo.toml:22-27",
+            "examples/forma-shell-web-demo/src/web.rs:161-190",
+            "examples/forma-shell-web-demo/src/web.rs:400-445",
+            "examples/forma-shell-web-demo/index.html:72-82",
+            "scripts/check-web-e2e.sh:12",
+            "scripts/check-web-e2e.sh:80-112",
+            ".github/workflows/e2e-cron.yml:40-50",
+            "crates/forma-platform/src/web/fuic_host.rs:1-85"
+          ],
+          "native_api_symbols": [
+            "wasm_bindgen",
+            "requestAnimationFrame",
+            "CanvasRenderingContext2d::put_image_data",
+            "web_sys::ImageData::new_with_u8_clamped_array_and_sh",
+            "FuicWebHost::submit_fuic"
+          ],
+          "implementation_depth": "Measured target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm is 4,693,750 B raw / 1,536,068 B gzip-9 (only 36,796 B / 2.3% below 1.5 MiB before wasm-bindgen glue), while forma-platform/Cargo.toml documents web-slim=824,262 B vs full demo with workbench/fonts=5,863,273 B (~5.59 MiB). Pulls unused png crate via default forma-render dep. Good: FuicWebHost uses binary FUIC v2 (zero rquickjs/JSON hot path). Bad: layout + Parley shaping + Vello CPU raster + full 1120x700 putImageData + 2x drawImage + ARIA sync all execute synchronously on the UI main thread inside rAF (plus 200ms hidden-tab setInterval).",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Zero wasm-opt or bundle-size gate in ci.yml/e2e-cron.yml (scripts/check-web-e2e.sh is local-only); no Web Worker or OffscreenCanvas offloading risks dropped frames on complex scenes; WASM linear memory only grows and is never monitored in E2E."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on Android native target."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "implementation_depth": "Not applicable — WebAssembly/browser bundle and main-thread audit targets Web only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "N/A on iOS native target."
+        }
+      }
+    },
+    {
+      "item_id": "T4-07",
+      "title": "Virtual Scroll & Large-List Memory Bounds and Complexity",
+      "cross_ref_tags": [
+        "virtual_scroll_large_list"
+      ],
+      "description": "Audits CollectionView windowing, VirtualWindowState measured-height map bounds, O(1) vs O(N log M) scroll lookup complexity, overscan symmetry, and per-scroll allocations.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95",
+            "crates/forma-cli/src/bench.rs:140-175"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height",
+            "forma_rust_dsl::widgets::data::VirtualList"
+          ],
+          "implementation_depth": "CollectionView instantiates only visible+overscan keyed rows (row-{index}) plus __spacer_top/__spacer_bottom, and VirtualList persists state in state_store with eviction on unmount. However VirtualWindowState::measured BTreeMap has NO eviction cap, window() degrades from O(1) to O(N log M) full scan as soon as any row height is recorded, total_height()/offset_of() scan measured linearly, CollectionView applies overscan only at the trailing end, and scroll updates allocate new Strings per row.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Scrolling a 1M-row variable-height list leaks measured heights unboundedly and stalls frames with O(N log M) scans; forma bench is not gated in CI."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95",
+            "crates/forma-cli/src/bench.rs:140-175"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height",
+            "forma_rust_dsl::widgets::data::VirtualList"
+          ],
+          "implementation_depth": "Shared pure-Rust CollectionView and VirtualWindowState tested on ubuntu-latest (and benchmarkable with real RSS via forma bench); same unbounded measured BTreeMap, O(N log M) variable-height scan, O(M) total_height/offset_of, trailing-only overscan, and per-scroll String allocations.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Uses shared Rust virtualization; scrolling triggers full-frame wl_shm triple CPU copy (see T4-03).",
+            "X11": "Absent — no X11 presentation backend."
+          },
+          "lifecycle_and_risks": "No CI regression gate on forma bench p95/p99 or RSS; variable-height lists need Fenwick tree and bounded height-cache eviction."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95",
+            "crates/forma-cli/src/bench.rs:140-175"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height",
+            "forma_rust_dsl::widgets::data::VirtualList"
+          ],
+          "implementation_depth": "Shared pure-Rust CollectionView and VirtualWindowState tested on macos-latest; carries the same unbounded measured BTreeMap, O(N log M) variable-height scan, O(M) offset computation, trailing-only overscan, and per-scroll String allocations.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "No CI latency/allocation gate; large variable-height scrollback logs accumulate unbounded measured entries."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height"
+          ],
+          "implementation_depth": "Reuses shared pure-Rust CollectionView/VirtualWindowState (O(visible+overscan) fixed-height materialization, O(N log M) variable-height scan, unbounded measured BTreeMap); no HarmonyOS-PC scroll inertia or target perf test.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Scrolling compounds with HarmonyOS OH_NativeWindow per-frame mmap/full-copy CPU cost (T4-03); cross-check only in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height"
+          ],
+          "implementation_depth": "Reuses shared pure-Rust CollectionView/VirtualWindowState with identical unbounded measured BTreeMap and O(N log M) variable-height scan; no mobile device scroll-jank or memory-pressure benchmark in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Mobile CPU raster + OH_NativeWindow mmap copy per scroll tick amplified by unbounded measured-height map."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height"
+          ],
+          "implementation_depth": "Compiles shared pure-Rust CollectionView/VirtualWindowState to wasm32 with identical windowing logic, unbounded measured BTreeMap, O(N log M) variable-height scan, and per-scroll String allocations.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "e2e-cron.yml has no large-list scroll benchmark; variable-height scan + synchronous main-thread CPU raster + full putImageData will stall 60fps scrolling."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height"
+          ],
+          "implementation_depth": "Reuses shared pure-Rust CollectionView/VirtualWindowState with identical windowing, trailing-only overscan, unbounded measured BTreeMap, and O(N log M) variable-height scan.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Build-only in GitHub CI; no Android fling/scroll jank measurement or memory-bound assertion."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-rust-dsl/src/primitives.rs:194-315",
+            "crates/forma-design/src/state/collections.rs:118-127",
+            "crates/forma-design/src/state/collections.rs:234-243",
+            "crates/forma-design/src/state/collections.rs:272-325",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-95"
+          ],
+          "native_api_symbols": [
+            "forma_rust_dsl::CollectionView::to_element",
+            "forma_design::VirtualWindowState::window",
+            "forma_design::VirtualWindowState::record_height"
+          ],
+          "implementation_depth": "Reuses shared pure-Rust CollectionView/VirtualWindowState with identical windowing, trailing-only overscan, unbounded measured BTreeMap, and O(N log M) variable-height scan.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Build-only in GitHub CI; no iOS 120Hz ProMotion scroll benchmark or memory-bound assertion."
+        }
+      }
+    },
+    {
+      "item_id": "T4-08",
+      "title": "Glyph Atlas Packing, Subpixel/HiDPI Rendering & Text Cache Memory Lifecycle",
+      "cross_ref_tags": [
+        "glyph_atlas_subpixel_render"
+      ],
+      "description": "Audits Parley shaping LRU cache, font-blob FIFO limits, vello_cpu glifo / vello GPU glyph atlas caching, unbounded backend font maps, per-GlyphRun SFNT re-validation & Vec allocations, and Web 1x->2x HiDPI stretching.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-text/src/engine.rs:19-20",
+            "crates/forma-text/src/engine.rs:250-285",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478",
+            "crates/forma-render/src/gpu.rs:51",
+            "crates/forma-render/src/gpu.rs:72",
+            "crates/forma-render/src/gpu.rs:188",
+            "crates/forma-render/src/gpu.rs:472-479",
+            "crates/forma-platform/src/win32/surface.rs:684"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs",
+            "parley::Layout"
+          ],
+          "implementation_depth": "Real O(1) arena doubly-linked ShapeCache LRU (4,096 cap) with 2-slot width ring buffer, bounded face_cache (256) and font_blobs (64) FIFOs, and glifo/vello glyph atlas with stable Blob::id(). Defects: ShapeCache::layout clones full parley::Layout on every hit; CpuBackend/GpuBackend fonts HashMap and Win32Surface::registered_fonts have NO eviction cap; every GlyphRun re-validates the full SFNT/TTC directory and allocates fresh Vec<Glyph> + Vec<i16>.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Dynamic font loading leaks GPU/CPU CachedFont entries indefinitely; no CI glyph-atlas VRAM or text-cache churn benchmark."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-text/src/engine.rs:19-20",
+            "crates/forma-text/src/engine.rs:250-285",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478",
+            "crates/forma-render/src/gpu.rs:51",
+            "crates/forma-render/src/gpu.rs:72",
+            "crates/forma-render/src/gpu.rs:188",
+            "crates/forma-render/src/gpu.rs:472-479"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs",
+            "parley::Layout"
+          ],
+          "implementation_depth": "Same bounded ShapeCache (4,096) + face_cache (256) + font_blobs (64) + vello_cpu glifo atlas_cache(true) verified on ubuntu-latest; same defects: full parley::Layout clone per cache hit, unbounded backend fonts HashMap, per-GlyphRun SFNT table re-validation, and Vec<Glyph>/Vec<i16> allocations every frame.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Uses CPU glifo atlas rendered into wl_shm (no compositor subpixel hint negotiation or wp_fractional_scale_v1 fractional glyph scaling).",
+            "X11": "Absent — zero X11 font/subpixel rendering."
+          },
+          "lifecycle_and_risks": "Unbounded font cache on dynamic font churn; no automated atlas memory cap or shaping-alloc regression check in CI."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-text/src/engine.rs:19-20",
+            "crates/forma-text/src/engine.rs:250-285",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478",
+            "crates/forma-render/src/gpu.rs:51",
+            "crates/forma-render/src/gpu.rs:72",
+            "crates/forma-render/src/gpu.rs:188",
+            "crates/forma-render/src/gpu.rs:472-479",
+            "crates/forma-platform/src/macos/surface.rs:1031"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs",
+            "parley::Layout"
+          ],
+          "implementation_depth": "Same bounded ShapeCache/face_cache/font_blobs + glifo/vello glyph atlas tested on macos-latest (including Metal GPU tests when adapter present); same unbounded fonts HashMap/MacSurface::registered_fonts, Layout clone on hit, and per-GlyphRun SFNT re-validation + Vec allocations.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "No CoreText native LCD subpixel smoothing; unbounded font registration retention; no CI atlas VRAM budget check."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-text/src/engine.rs:19-20",
+            "crates/forma-text/src/engine.rs:250-285",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "parley::Layout"
+          ],
+          "implementation_depth": "Reuses shared ShapeCache (4,096), bounded font_blobs/face_cache, and CPU glifo atlas; GPU glyph path never active on OHOS; carries unbounded CpuBackend::fonts, Layout clone, and per-GlyphRun SFNT validation + Vec allocs.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No OH_Drawing fallback or target HiDPI glyph rendering verification in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-text/src/engine.rs:19-20",
+            "crates/forma-text/src/engine.rs:250-285",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "parley::Layout"
+          ],
+          "implementation_depth": "Identical CPU ShapeCache + glifo atlas pipeline to HarmonyOS-PC; carries unbounded CpuBackend::fonts, Layout clone on hit, and per-GlyphRun SFNT validation + Vec allocs; no GPU glyph atlas path active.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Mobile CPU glyph rasterization plus full-frame mmap copy; no target-side memory/perf test in CI."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:451-478",
+            "examples/forma-shell-web-demo/src/web.rs:161-183",
+            "examples/forma-shell-web-demo/src/web.rs:318-326"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "vello_cpu::RenderContext::glyph_run",
+            "CanvasRenderingContext2d::set_image_smoothing_enabled",
+            "CanvasRenderingContext2d::draw_image_with_html_canvas_element_and_dw_and_dh"
+          ],
+          "implementation_depth": "Compiles the same ShapeCache and vello_cpu glifo atlas into wasm32, BUT forma-shell-web-demo rasterizes glyphs at 1x logical (1120x700) and nearest-neighbor stretches them (set_image_smoothing_enabled(false)) onto the 2x DPR (2240x1400) #stage canvas, breaking HiDPI/subpixel sharpness; default web demo omits embedded fonts and fetches NotoSans-Regular.ttf via JS when ?font= is set.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Main-thread shaping/glyph raster stalls rAF; unbounded CpuBackend::fonts retains dynamic font copies; no Web FontFace API or native 2x DPR glyph rasterization in demo."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478",
+            "crates/forma-render/src/gpu.rs:51",
+            "crates/forma-render/src/gpu.rs:72",
+            "crates/forma-render/src/gpu.rs:472-479",
+            "crates/forma-platform/src/android/surface.rs:391"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs"
+          ],
+          "implementation_depth": "Shared bounded ShapeCache (4,096) + face_cache (256) + font_blobs (64) + glifo/vello glyph atlas; same unbounded fonts HashMap/AndroidSurface::registered_fonts, Layout clone, and per-GlyphRun SFNT validation + Vec allocs.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Build-only in GitHub Actions; no Android density/HiDPI glyph-atlas memory test in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:7",
+            "crates/forma-text/src/cache.rs:39-156",
+            "crates/forma-render/src/lib.rs:147",
+            "crates/forma-render/src/lib.rs:189-211",
+            "crates/forma-render/src/lib.rs:451-478",
+            "crates/forma-render/src/gpu.rs:51",
+            "crates/forma-render/src/gpu.rs:72",
+            "crates/forma-render/src/gpu.rs:472-479",
+            "crates/forma-platform/src/ios/surface.rs:459"
+          ],
+          "native_api_symbols": [
+            "forma_text::ShapeCache",
+            "forma_text::TextEngine",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs"
+          ],
+          "implementation_depth": "Shared bounded ShapeCache (4,096) + face_cache (256) + font_blobs (64) + glifo/vello glyph atlas; same unbounded fonts HashMap/IosSurface::registered_fonts, Layout clone, and per-GlyphRun SFNT validation + Vec allocs.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Build-only in GitHub Actions; no iOS Retina 3x glyph-atlas VRAM test in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T4-09",
+      "title": "Hybrid Native View / WebView / Video Embed Memory & Compositing Overhead",
+      "cross_ref_tags": [
+        "hybrid_native_view_embed"
+      ],
+      "description": "Verifies presence, compositing Z-order, clipping, and buffer-copy overhead of embedded child native views, WebViews, or video surfaces inside the FormaUI scene tree across all 8 platforms.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/win32/surface.rs:1-60"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero matches for ICoreWebView2, SetParent, NativeView, PlatformView, or child HWND embedding across crates/, examples/, bindings/, and packages/.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid native view embedding, Z-order hole-punching, or surface-composition lifecycle exists."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:1-30"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero matches for wl_subcompositor, XReparentWindow, WebKitGTK, NativeView, or PlatformView embedding across the repository.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No wl_subcompositor or child subsurface embedding exists.",
+            "X11": "No X11 backend or XReparentWindow embedding exists."
+          },
+          "lifecycle_and_risks": "No hybrid native view lifecycle or compositor subsurface clipping exists."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/macos/surface.rs:32-48"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero matches for WKWebView, NativeView, PlatformView, or child NSView scene-tree embedding (NSImageView/NSVisualEffectView serve as root host chrome only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid native view compositing or layer-lifecycle management exists."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/surface.rs:42-60"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero matches for OH_ArkUI_NodeContent, child XComponent embedding, or Web component composition (single root EntryAbility host only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid native view embedding exists on HarmonyOS-PC."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/surface.rs:42-60"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero matches for OH_ArkUI_NodeContent, child XComponent embedding, or Web component composition (single root EntryAbility host only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid native view embedding exists on HarmonyOS-Mobile."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/web/aria_mirror.rs:107-151"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero DOM/iframe/video hybrid slot embedding inside the Forma scene tree (aria_mirror.rs maintains a hidden offscreen accessibility mirror only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid DOM-over-canvas compositing or input passthrough exists."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": [
+            "examples/android-e2e/src/host.rs:1-40"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero child TextureView/SurfaceView/WebView embedding inside the Forma scene tree (FormaSurfaceView is the root host container only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid platform-view composition or virtual-display overhead tracking exists."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:90-115"
+          ],
+          "native_api_symbols": [],
+          "implementation_depth": "Missing — zero WKWebView or child UIView embedding inside the Forma scene tree (FormaMetalView is the root host container only).",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No hybrid native view compositing or memory lifecycle exists."
+        }
+      }
+    }
+  ],
+  "l3_l4_claims": []
+}

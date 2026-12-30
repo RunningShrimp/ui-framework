@@ -1,0 +1,1135 @@
+{
+  "schema_version": "1.0",
+  "track": "technical",
+  "domain_id": "T2_core_engine_sched",
+  "summary": "FormaUI's pure-Rust core engine (forma-kernel 8,457 LOC zero-dep no_std, forma-layout 1,972 LOC no_std Taffy adapter, forma-text 2,713 LOC Parley shaper, forma-design 12,755 LOC no_std state/tokens, forma-runtime 31,982 LOC FrameEngine/Reactor/ComputePool) delivers genuinely engineered foundations: strict P0-P7 FrameScheduler with [P3,P7] write/tree guards, zero-copy Taffy Flexbox/Grid/Block layout with dirty-subtree caching and DPR pixel snapping, libuv-style 6-phase Reactor with generational TimerHeap and EventCoalescer, 3-state Push-Pull DAGs in both Rust and Forma-TS, bounded 3-priority ComputePool, and deterministic O(1) LRU ShapeCache. Key architectural weaknesses hold the domain at L2 across all 8 platforms: (1) Owner lacks Drop cleanup and mark_check_downstream recurses without a depth cap while cloning subs per node, plus linear scans in flush_undo/detach_deps and full-node scan in forma.js flushRx; (2) ComputePool silently swallows thread spawn failure on wasm32 leaving zero workers and CondvarWaiter returns Timeout immediately; (3) OS VSync/120Hz display links are absent on Windows, macOS, HarmonyOS-PC, HarmonyOS-Mobile, and Linux X11, hardcoded to 60Hz on Wayland, and lack dirty-skip on Web/Android and 120Hz preferredFrameRateRange on iOS; (4) VirtualWindowState degrades to O(N) full scan whenever any variable-height item is measured and lacks view recycling; (5) TextEditorService clones full documents per undo snapshot, scans graphemes O(N) from byte 0, and keys GlyphCacheKey on absolute (x_bits, y_bits); (6) i18n/l10n catalog and RTL layout mirroring are essentially absent (dead locale branch in environment.rs); (7) AccessKit v3 wire codec omits AxRelation/LiveRegion and P7 runs O(N) sync on clean frames; (8) Android, iOS, HarmonyOS-PC, and HarmonyOS-Mobile are strictly build-only (cargo check) in GitHub Actions CI.",
+  "architectural_risks": [
+    "Owner in crates/forma-kernel/src/reactive.rs lacks a Drop implementation: dropping a child Owner without calling Owner::dispose() leaks NodeRef slots in GraphCore and retains Rc<OwnerCell> in parent.children indefinitely.",
+    "ReactiveGraph::mark_check_downstream (crates/forma-kernel/src/reactive.rs:431) recurses without a depth cap or explicit stack and clones subs Vec at every visited node; deep (>10k) Memo chains can overflow the stack, while MAX_REACTIVE_DEPTH=64 only guards pull().",
+    "Linear scans in reactive hot paths: flush_undo.iter().any() (reactive.rs:978) gives O(U^2) for U distinct signals written during a flush; detach_deps/detach_all_edges use Vec::retain giving O(degree^2) on high-fanout detach; forma.js flushRx (line 1011) scans all rxNodes every round O(N*R).",
+    "Silent wasm32 compute blackhole: ComputePool::new (crates/forma-runtime/src/compute.rs:193-208) swallows thread::Builder::spawn errors via `if let Ok(h)`, yielding 0 workers on wasm32-unknown-unknown while try_submit accepts jobs that never execute; CondvarWaiter::wait_for returns WakeReason::Timeout immediately on wasm32 (waiter.rs:92-125).",
+    "OS VSync fragmentation: zero CVDisplayLink/CADisplayLink on macOS, zero DwmFlush/DXGI WaitForVBlank on Windows, zero OH_NativeVSync on HarmonyOS-PC and HarmonyOS-Mobile, zero X11 backend on Linux, hardcoded 60Hz VsyncScheduler::new(60) on Wayland, no dirty-skip on Web rAF or Android Choreographer, and no preferredFrameRateRange (120Hz ProMotion) on iOS.",
+    "Reactor is only wired into UnifiedHostLoop (crates/forma-runtime/src/host.rs:85); native OS shell backends (macos, win32, wayland, android, ios, ohos) are not driven directly by Reactor.",
+    "VirtualWindowState::window() (crates/forma-design/src/state/collections.rs:284-316) falls back to an O(N) scan over 0..item_count whenever even one variable-height row is measured (no Fenwick/segment/prefix-sum tree), and DataTable/LogViewer rebuild visible slice nodes without recycling.",
+    "Origin-coupled glyph cache invalidation: GlyphCacheKey (crates/forma-runtime/src/engine/text.rs:1081-1091) includes absolute x_bits and y_bits, forcing re-shaping of visible text on every scroll offset or 1px translation change.",
+    "Text editing O(N) scaling: TextEditorService::splice_range copies the entire String on every keystroke, EditSnapshot clones full content + spans (MAX_EDIT_HISTORY=32 with Vec::remove(0)), and forma-text prev/next_grapheme_boundary scan from byte 0 on every keypress.",
+    "Rich-text ellipsis & caching bugs: TextEngine::layout_with_overflow_and_widths (crates/forma-text/src/engine.rs:538-660) passes empty spans `&[]` during ellipsis binary search (stripping rich styles) and skips caching truncated layouts, forcing repeated shaping + binary search every frame.",
+    "Clean-frame O(N) P7 overhead & wire lossiness: FrameEngine::run_frame (engine/mod.rs:1244-1275) builds a fresh BTreeMap and runs O(N) sync_action_intents + sync_layout_rects even when scene_reused==true; accesskit_wire::encode_tree_update scans all entries via each_entry and omits AxRelation, LiveRegion, and agent_actions.",
+    "i18n/l10n & RTL layout absence: zero string catalog, pluralization, date/number formatting, or TextDirection/RTL layout mirroring across forma-layout, forma-design, and forma-text; EnvironmentInput::locale CJK branch in environment.rs:282-287 is dead code since all 8 platforms bind platform-specific DLP IDs.",
+    "CI truthfulness gap: Windows, Linux, and macOS run cargo test --workspace on push/PR; Web runs Node tests for forma-ts plus daily Chrome CDP E2E cron (e2e-cron.yml); Android, iOS, HarmonyOS-PC, and HarmonyOS-Mobile are strictly cargo check build-only in GitHub Actions."
+  ],
+  "domain_platform_ratings": {
+    "Windows": "L2",
+    "Linux": "L2",
+    "macOS": "L2",
+    "HarmonyOS-PC": "L2",
+    "HarmonyOS-Mobile": "L2",
+    "Web": "L2",
+    "Android": "L2",
+    "iOS": "L2"
+  },
+  "items": [
+    {
+      "item_id": "T2-01",
+      "title": "Fine-Grained Push-Pull Reactive Kernel (forma-kernel + forma-ts)",
+      "cross_ref_tags": ["reactive_engine_threading_sync"],
+      "description": "Three-state (Clean/Check/Dirty) Push-Pull DAG with generational Rid slots, diamond glitch-free topological flush ordering (owner_depth, dep_depth, creation_seq), MAX_REACTIVE_DEPTH=64 cycle fuse returning full dependency chain, flush_undo rollback on cycle, std catch_unwind panic isolation, [P3,P7] Signal write guard, and no_std purity (8,457 LOC, zero external deps). Audited against Forma-TS JS mirror in packages/forma-ts/src/forma.js.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:202-235", "crates/forma-kernel/src/reactive.rs:336-349", "crates/forma-kernel/src/reactive.rs:431-470", "crates/forma-kernel/src/reactive.rs:627-705", "crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/src/reactive.rs:1213-1255", "crates/forma-kernel/Cargo.toml:1-20"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Memo::get", "Owner::dispose", "GraphCore::mark_check_downstream", "GraphCore::rollback_flush", "std::panic::catch_unwind"],
+          "implementation_depth": "Complete zero-dependency no_std+alloc Push-Pull DAG (29 unit tests run on windows-latest), diamond glitch-free sort, cycle chain diagnostics, panic isolation via catch_unwind, and write guard enforcement. Held at L2 due to missing Owner Drop impl, unbounded recursion in mark_check_downstream, per-node subs Vec clone, and linear scans in flush_undo/detach_deps.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Explicit Owner::dispose() frees child Owners and slots, but Owner has no Drop impl so forgotten dispose() leaks NodeRef slots inside GraphCore and Rc<OwnerCell> in parent.children. Unbounded recursive mark_check_downstream risks stack overflow on >10k Memo chains. flush_undo.iter().any() is O(U^2) on mass Signal writes inside flush."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:202-235", "crates/forma-kernel/src/reactive.rs:431-470", "crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/src/reactive.rs:1213-1255", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Owner::dispose", "GraphCore::mark_check_downstream", "GraphCore::rollback_flush", "std::panic::catch_unwind"],
+          "implementation_depth": "Identical platform-agnostic zero-dep Rust Push-Pull reactive DAG verified by 29 unit tests on ubuntu-latest. Diamond evaluation, memo pruning, cross-graph Rid rejection, write guard, and panic isolation are implemented; held at L2 for Owner Drop leak, recursive mark_check_downstream, and O(degree^2)/O(U^2) linear scans.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "ReactiveGraph is pure single-threaded Rust running above the Wayland shell; no Wayland-specific reactive bridge or thread affinity checks exist.",
+            "X11": "No X11 backend exists; reactive kernel is OS/display-server agnostic and untested against any X11 event loop."
+          },
+          "lifecycle_and_risks": "Same single-threaded Rc<RefCell> lifecycle and unbounded push recursion risks as Windows. Deferred dispose queue prevents borrow panics during self-dispose inside pull_inner, but callers forgetting Owner::dispose() leak reactive slots."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:202-235", "crates/forma-kernel/src/reactive.rs:431-470", "crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/src/reactive.rs:1213-1255", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Owner::dispose", "GraphCore::mark_check_downstream", "GraphCore::rollback_flush", "std::panic::catch_unwind"],
+          "implementation_depth": "Identical zero-dep no_std Rust Push-Pull DAG executed under macos-latest cargo test --workspace (29 unit tests). Provides glitch-free diamond evaluation, cycle chain rollback, and [P3,P7] write guard; held at L2 for missing Owner Drop, recursive mark_check_downstream, and linear-scan detach/undo complexity.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Must execute strictly on the owning UI thread (!Send, !Sync). Missing Owner::dispose() leaks reactive slots until ReactiveGraph drops; dep_depth recomputes from scratch per flush round when candidates.len() > 1 (O(E*(V+E)) worst case)."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/Cargo.toml:1-20", ".github/workflows/ci.yml:163-172", "scripts/cross-check.sh:78-82"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Memo::get", "Owner::dispose", "GraphCore::mark_check_downstream"],
+          "implementation_depth": "Platform-agnostic zero-dep Rust Push-Pull DAG compiles for aarch64-unknown-linux-ohos via cargo check only; no HarmonyOS-PC-specific reactive code, thread model divergence, or target tests exist. Carries same Owner Drop and recursive push-mark limitations.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Untested on aarch64-unknown-linux-ohos target in GitHub Actions CI. Shared single-threaded Rc<RefCell> kernel requires all ArkTS/NAPI mutations to serialize onto the UI thread; no PC 2in1 split."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/Cargo.toml:1-20", ".github/workflows/ci.yml:163-172", "scripts/cross-check.sh:78-82"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Memo::get", "Owner::dispose", "GraphCore::mark_check_downstream"],
+          "implementation_depth": "Identical shared aarch64-unknown-linux-ohos build of the pure-Rust Push-Pull DAG, strictly build-only in GitHub Actions CI. No mobile-specific reactive throttling or target-device execution tests in CI; same Owner Drop and push-recursion caveats.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Shared OHOS target with HarmonyOS-PC. Only host-side bindings/forma-ohos-napi tests run on ubuntu-latest, never on OHOS mobile runtime."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:778-870", "packages/forma-ts/src/forma.js:636", "packages/forma-ts/src/forma.js:835-1040", ".github/workflows/ci.yml:113-116", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "flushRx", "rollbackFlush", "stabilizeNode", "depDepth"],
+          "implementation_depth": "Dual implementation: Rust Push-Pull DAG builds for wasm32-unknown-unknown (build-only on PR) and Forma-TS JS DAG (forma.js) is tested via Node in CI. JS rollbackFlush explicitly marks transitive downstream Memos Dirty (better than Rust), but flushRx scans all rxNodes every round O(N*R) and silently returns on re-entrancy instead of throwing ReactiveCycleDetected.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "No wasm-bindgen target unit tests run for forma-kernel in CI; Forma-TS JS tests execute on Node.js host rather than browser WASM. In JS flushRx, scanning the full rxNodes Map each round degrades scaling on large reactive graphs."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/Cargo.toml:1-20", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Memo::get", "Owner::dispose", "GraphCore::mark_check_downstream"],
+          "implementation_depth": "Pure-Rust Push-Pull DAG compiles cleanly for aarch64-linux-android via cargo check only; no Android NDK unit/emulator test executes in GitHub Actions CI. Identical Owner Drop leak, recursive mark_check_downstream, and linear-scan risks.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "JNI calls must marshal onto the owning Rust UI thread because ReactiveGraph is !Send and !Sync. No CI execution on Android emulator or device."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/reactive.rs:778-870", "crates/forma-kernel/src/reactive.rs:958-1000", "crates/forma-kernel/Cargo.toml:1-20", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ReactiveGraph::flush", "Signal::set", "Memo::get", "Owner::dispose", "GraphCore::mark_check_downstream"],
+          "implementation_depth": "Pure-Rust Push-Pull DAG compiles for aarch64-apple-ios via cargo check only; swift test runs pure-Swift FormaHostCore on macOS host, not iOS Simulator. Shares identical Rust reactive DAG invariants and flaws.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "SwiftUI/UIKit host callbacks must stay on the single owning thread; no CI test executes forma-kernel on aarch64-apple-ios."
+        }
+      }
+    },
+    {
+      "item_id": "T2-02",
+      "title": "Multithreading, Synchronization, Lock Contention & ComputePool",
+      "cross_ref_tags": ["reactive_engine_threading_sync"],
+      "description": "Core UI state (ReactiveGraph, FrameEngine) is single-threaded Rc<RefCell> (!Send/!Sync) with zero unsafe in kernel/layout. Cross-thread work is isolated to ComputePool (bounded 3-priority Mutex<PoolQueues> + Condvar + PoisonError recovery + catch_unwind worker isolation + Drop join), ComputeBridge (generation-guarded budgeted draining), AsyncSignal (atomic coalescing), SharedBackend (Arc<Mutex<Box<dyn RenderBackend>>> in forma-runtime-ts), and LiveAxBridge (bounded sync_channel(32) + MAX_IN_FLIGHT_READERS=16).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/compute.rs:421-470", "crates/forma-runtime/src/reactor/waiter.rs:245-280", "crates/forma-runtime-ts/src/bridge.rs:90-158", "crates/forma-ax/src/live.rs:38-42", "crates/forma-ax/src/live.rs:361", "crates/forma-ax/src/live.rs:601-614"],
+          "native_api_symbols": ["ComputePool::new", "ComputePool::try_submit", "ComputeBridge::try_drain_budgeted", "AsyncSignal::send", "std::sync::Mutex", "std::sync::Condvar", "PoisonError::into_inner", "std::sync::mpsc::sync_channel", "SharedBackend"],
+          "implementation_depth": "Real multi-threaded worker pool (1..=16 threads, backpressure at queue_capacity, panic-isolated workers, graceful Drop join) plus bounded MCP channel (32 pending, 16 readers) and atomic AsyncSignal coalescing (9 unit tests in compute.rs, 3 in waiter.rs). Held at L2 because SharedBackend wraps RenderBackend in a coarse Mutex, AsyncSignal::send uses Release instead of AcqRel on swap, and no lock-contention benchmarks exist.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "ComputePool::drop sets shutdown=true and joins all worker threads cleanly; lock_unpoison prevents panic cascades. Risk: SharedBackend Mutex blocks submit/readback across hot reloads if a slow readback runs; ComputePool queues hold a single coarse Mutex<PoolQueues>."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:245-280", "crates/forma-runtime-ts/src/bridge.rs:90-158", "crates/forma-ax/src/live.rs:38-42", "crates/forma-ax/src/live.rs:601-614", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["ComputePool::new", "ComputePool::try_submit", "AsyncSignal::send", "std::sync::Mutex", "std::sync::Condvar", "PoisonError::into_inner", "std::sync::mpsc::sync_channel"],
+          "implementation_depth": "Full std threading, CondvarWaiter blocking wakeup, ComputePool panic isolation, and LiveAxBridge Unix socket + bounded reader concurrency verified on ubuntu-latest. Held at L2 due to single coarse PoolQueues Mutex, SharedBackend lock serialization, and lack of contention/TSAN gates in CI.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Wayland client state and frame pacing run single-threaded on the owning shell thread; no dedicated Wayland compositor I/O thread.",
+            "X11": "No X11 backend exists; threading model is completely independent of Xlib/XCB thread-safety rules (XInitThreads unused)."
+          },
+          "lifecycle_and_risks": "Single-threaded FrameEngine avoids data races on UI state. AsyncSignal::send uses swap(true, Ordering::Release) while take() uses AcqRel; paired producer writes are visible on take(), though AcqRel on swap is stricter. No ThreadSanitizer job runs in CI."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:245-280", "crates/forma-runtime-ts/src/bridge.rs:90-158", "crates/forma-ax/src/live.rs:38-42", "crates/forma-ax/src/live.rs:601-614", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["ComputePool::new", "ComputePool::try_submit", "AsyncSignal::send", "std::sync::Mutex", "std::sync::Condvar", "PoisonError::into_inner", "std::sync::mpsc::sync_channel"],
+          "implementation_depth": "Same bounded 3-priority ComputePool, CondvarWaiter, AsyncSignal coalescing, and LiveAxBridge concurrency model verified under macos-latest cargo test --workspace. Held at L2 for coarse Mutexes, no GCD/NSThread QoS mapping, and lack of TSAN/contention tests.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "ComputePool worker threads do not set macOS QoS classes (Interactive/Normal/Background map only to queue pop order, not OS thread priority). SharedBackend Mutex can serialize frame submission against readback."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:57-140", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:16", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:133-142", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ComputePool::new", "std::sync::Mutex", "std::sync::Condvar", "pthread_mutex_t", "pthread_once_t"],
+          "implementation_depth": "Rust ComputePool compiles for aarch64-unknown-linux-ohos (build-only); C++ NAPI host adds two global pthread_mutex_t locks (g_draw_mutex, g_mutex) and pthread_once_t init guard, shared identically with Mobile. No PC-specific worker sizing or lock-contention tests.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Global g_draw_mutex and g_mutex in C++ glue create potential lock-order inversion risk if draw/tick callbacks re-enter NAPI state; untested on HarmonyOS-PC target in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:57-140", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:16", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:133-142", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ComputePool::new", "std::sync::Mutex", "std::sync::Condvar", "pthread_mutex_t", "pthread_once_t"],
+          "implementation_depth": "Shared OHOS target compiles ComputePool and C++ pthread_mutex_t serialization (g_draw_mutex, g_mutex) strictly build-only in GitHub Actions CI. No big.LITTLE core affinity or mobile QoS thread scheduling.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Global draw mutex serializes OH_NativeWindow calls against teardown on UI thread; unverified on real OHOS mobile hardware in CI."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": ["crates/forma-runtime/src/compute.rs:193-208", "crates/forma-runtime/src/compute.rs:239-280", "crates/forma-runtime/src/reactor/waiter.rs:92-125", "crates/forma-runtime/src/engine/mod.rs:329-358"],
+          "native_api_symbols": ["ComputePool::new", "std::thread::Builder::spawn", "CondvarWaiter::wait_for", "AtomicU64::compare_exchange_weak", "monotonic_now_ns"],
+          "implementation_depth": "WASM single-thread defect: ComputePool::new silently ignores thread::Builder::spawn failure (`if let Ok(h)`), leaving 0 worker threads while try_submit still enqueues jobs that silently never execute! CondvarWaiter::wait_for returns WakeReason::Timeout immediately on wasm32 (busy-spin hazard if driven in a loop), and no Web Worker backend exists.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Silent dropped background work on wasm32 if any code calls ComputePool::try_submit. wasm32 monotonic_now_ns() increments synthetically (+1000ns/+1ns) unless host calls set_monotonic_clock_ns."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:57-140", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ComputePool::new", "ComputePool::try_submit", "std::sync::Mutex", "std::sync::Condvar", "PoisonError::into_inner"],
+          "implementation_depth": "std-backed ComputePool and CondvarWaiter compile for aarch64-linux-android (build-only in CI); no Android thread-priority/Looper integration or target-runtime concurrency tests exist.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Untested on Android NDK runtime in CI. Single-threaded UI state requires strict JNI thread marshaling; Drop joins all workers which can ANR if called on UI thread while a long job runs."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/compute.rs:170-320", "crates/forma-runtime/src/reactor/waiter.rs:57-140", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["ComputePool::new", "ComputePool::try_submit", "std::sync::Mutex", "std::sync::Condvar", "PoisonError::into_inner"],
+          "implementation_depth": "std-backed ComputePool and CondvarWaiter compile for aarch64-apple-ios (build-only in CI); Swift FormaHostCore types are Sendable value types, but no iOS Simulator concurrency tests run in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No NSThread/DispatchQueue QoS integration; blocking Drop::join() on main thread during scene teardown risks watchdog termination if compute tasks hang."
+        }
+      }
+    },
+    {
+      "item_id": "T2-03",
+      "title": "Zero-Copy Taffy Layout Solver & Incremental Multi-Pass Stability",
+      "cross_ref_tags": ["layout_solver_flex_grid"],
+      "description": "Zero-copy no_std (#![forbid(unsafe_code)]) adapter implementing Taffy 0.9 Flexbox/Grid/Block traits directly over NodeArena + StyleTable (zero intermediate tree copy). Features 16-slot LRU sibling cursor cache, iterative DPR-aligned round_layout_scaled, dirty-root CacheTree invalidation (collect_dirty_nodes up+down), and run_layout_passes hysteresis fuse (MAX_LAYOUT_PASSES=4, LAYOUT_HYSTERESIS_DP=4.0, MAX_TEXT_SETTLE_ROUNDS=1, composite cap=8).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L3",
+          "evidence": ["crates/forma-layout/src/lib.rs:1-28", "crates/forma-layout/src/world.rs:89-145", "crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:394-420", "crates/forma-layout/src/world.rs:491-585", "crates/forma-layout/src/world.rs:588-625", "crates/forma-kernel/src/schedule.rs:175-245", "crates/forma-runtime/src/engine/mod.rs:1332-1430"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "taffy::compute_cached_layout", "taffy::compute_root_layout", "LayoutWorld::child_id_at", "round_layout_scaled", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Production-grade zero-copy no_std Taffy adapter covering Flexbox/Grid/Block, iterative deep-tree rounding and Display::None zeroing, DPR grid snapping, generational cache invalidation, NaN/negative-delta thrash protection, and dirty-subtree sibling cache reuse (14 tests in world.rs, 1 in cache.rs, 2 in leaf.rs, 6 in schedule.rs on windows-latest). Trade-offs: CHILD_CURSOR_CAP=16 degrades to O(C^2) on >16 interleaved/reverse lookups, clamped_styles clones full StyleTable when active, and needs_text_resettle clears entire cache.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Stale NodeId errors are surfaced cleanly via `broken: Cell<bool>` since Taffy traits lack Result returns. LayoutCacheTable::remove_node clears unrounded/final/measure on unmount. Perf risk: full StyleTable clone per pass when any node sets content_clamp_ch, and extra measure_baseline lookup per text leaf."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence": ["crates/forma-layout/src/world.rs:89-145", "crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:491-625", "crates/forma-kernel/src/schedule.rs:175-245", "crates/forma-runtime/src/engine/mod.rs:1332-1430", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "taffy::compute_cached_layout", "LayoutWorld::child_id_at", "round_layout_scaled", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver with incremental dirty-root caching, DPR rounding, and MAX_LAYOUT_PASSES=4 / 4.0dp hysteresis fuse, verified on ubuntu-latest (23 targeted unit tests plus FrameEngine integration tests). Same O(C^2) >16-container cursor fallback and clamped_styles clone trade-offs.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Layout operates strictly in logical dp over NodeArena and snaps to physical pixels using scale_factor; Wayland integer scale outputs work, while fractional-scale-v1 protocol integration is outside forma-layout.",
+            "X11": "No X11 backend exists; layout solver is display-server independent."
+          },
+          "lifecycle_and_risks": "Iterative collect_dirty_nodes and round_layout_scaled prevent stack overflow on deep trees; non-finite/non-positive scale_factor safely normalizes to 1.0. Watch out for full cache.clear() on needs_text_resettle."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence": ["crates/forma-layout/src/world.rs:89-145", "crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:491-625", "crates/forma-kernel/src/schedule.rs:175-245", "crates/forma-runtime/src/engine/mod.rs:1332-1430", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "taffy::compute_cached_layout", "LayoutWorld::child_id_at", "round_layout_scaled", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver verified on macos-latest cargo test --workspace (23 targeted unit tests + engine_tests.rs). Handles Flexbox/Grid/Block, dirty-subtree caching, NaN/negative-delta thrash fusing, and Retina DPR pixel snapping with zero intermediate tree allocation.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Clean unmount via LayoutCacheTable::remove_node. Same perf trade-offs: O(C^2) reverse/interleaved sibling lookup past 16 LRU slots, StyleTable clone under content_clamp_ch, and O(N) prev_sizes/next_sizes diff per layout round."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:588-625", "crates/forma-layout/Cargo.toml:1-24", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver compiles for aarch64-unknown-linux-ohos via cargo check only; no HarmonyOS-PC layout tests or desktop multi-window layout verification run in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified at runtime on aarch64-unknown-linux-ohos in GitHub Actions; capped at L2 pending target automated testing."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:588-625", "crates/forma-layout/Cargo.toml:1-24", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver compiles for shared aarch64-unknown-linux-ohos target (build-only in CI); no mobile fold/cutout layout tests execute on target.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Shared OHOS build with PC; no target CI execution."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:446-463", "crates/forma-layout/Cargo.toml:1-24", ".github/workflows/ci.yml:136-140", ".github/workflows/e2e-cron.yml:23-77"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "round_f32", "run_layout_with_text_dpr"],
+          "implementation_depth": "Compiles cleanly to wasm32-unknown-unknown with no_std custom round_f32 implementation; exercised end-to-end inside Workbench demo only on daily cron (e2e-cron.yml), not full cargo test suite on wasm32 PR gates.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No automated wasm32 layout unit test gate on push/PR; DPR rounding relies on JS supplying accurate device_pixel_ratio."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:588-625", "crates/forma-layout/Cargo.toml:1-24", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver compiles for aarch64-linux-android via cargo check only; no Android emulator/device layout tests execute in GitHub Actions CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target Android ABI/runtime in CI; capped at L2."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-layout/src/world.rs:209-390", "crates/forma-layout/src/world.rs:588-625", "crates/forma-layout/Cargo.toml:1-24", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "taffy::compute_block_layout", "run_layout_with_text_dpr", "run_layout_passes"],
+          "implementation_depth": "Identical zero-copy no_std Taffy solver compiles for aarch64-apple-ios via cargo check only; no iOS Simulator layout test executes in GitHub Actions CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target iOS runtime in CI; capped at L2."
+        }
+      }
+    },
+    {
+      "item_id": "T2-04",
+      "title": "8-Phase Frame Scheduler & Libuv-Style 6-Phase Reactor",
+      "cross_ref_tags": ["animation_vsync_interrupt"],
+      "description": "Strict +1 P0-P7 FrameScheduler enforcing InputEnvIngestion -> ReactiveFlush -> TreeAdaptiveResolve -> LayoutTextCoPass -> ErgonomicGeometryGuard -> IncrementalPaintScene -> GpuSubmitHeadless -> SemanticSyncTelemetry with [P3,P7] write/tree guards and unwind recovery in FrameEngine::tick_with_inputs. Paired with 6-phase Reactor (Timers, PendingAsync, IdlePrepare, PollWait, CheckFrame, Close), generational TimerHeap (O(1) lazy cancel, zero-drift repeat), and EventCoalescer preserving discrete barriers.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L3",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/engine/mod.rs:963-982", "crates/forma-runtime/src/reactor/mod.rs:110-325", "crates/forma-runtime/src/reactor/timer.rs:60-245", "crates/forma-runtime/src/reactor/coalesce.rs:30-145", "crates/forma-runtime/src/host.rs:78-95"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "FrameScheduler::check_tree_mutation", "FrameEngine::tick_with_inputs", "Reactor::run_once", "TimerHeap::pop_expired", "EventCoalescer::push"],
+          "implementation_depth": "Production-grade deterministic frame-phase state machine and 6-phase event reactor with 6 tests in schedule.rs plus 17 unit tests across reactor/{coalesce,mod,timer,waiter}.rs (incl. 10,000-timer ordering, 1,000-move coalescing, real cross-thread CondvarWaiter wakeup) passing on windows-latest. Unwind recovery clears write guard, ends frame, and marks structure dirty before resuming unwind.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Zero-drift repeat timers reschedule at deadline+interval once per tick. Note: Reactor is wired into UnifiedHostLoop (host.rs:85), not directly into native Win32 WndProc message pump; panics inside run_frame are unwound (not converted to Err) after invariant cleanup."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/engine/mod.rs:963-982", "crates/forma-runtime/src/reactor/mod.rs:110-325", "crates/forma-runtime/src/reactor/timer.rs:60-245", "crates/forma-runtime/src/reactor/coalesce.rs:30-145", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "FrameEngine::tick_with_inputs", "Reactor::run_once", "TimerHeap::pop_expired", "EventCoalescer::push"],
+          "implementation_depth": "Full P0-P7 scheduler + 6-phase Reactor + TimerHeap + EventCoalescer verified by 23 targeted unit tests on ubuntu-latest. Enforces strict +1 phase transitions, budget-capped idle/microtask draining, and deferred close handling.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "UnifiedHostLoop can wrap Wayland Surface, though native wayland/mod.rs maintains its own VsyncScheduler/WaylandFramePacer without using Reactor directly.",
+            "X11": "No X11 backend or event loop integration exists."
+          },
+          "lifecycle_and_risks": "No epoll/timerfd integration in PollWait (uses CondvarWaiter + Mutex). Defer-close Vec swap avoids iterator re-entrancy hazards."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/engine/mod.rs:963-982", "crates/forma-runtime/src/reactor/mod.rs:110-325", "crates/forma-runtime/src/reactor/timer.rs:60-245", "crates/forma-runtime/src/reactor/coalesce.rs:30-145", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "FrameEngine::tick_with_inputs", "Reactor::run_once", "TimerHeap::pop_expired", "EventCoalescer::push"],
+          "implementation_depth": "Full P0-P7 scheduler + 6-phase Reactor verified by 23 unit tests on macos-latest. Budgeted idle tasks defer cleanly when frame budget expires, and discrete PointerDown/Up/Key events act as EventCoalescer order barriers.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Reactor is not integrated into AppKit CFRunLoop/NSRunLoop directly; only UnifiedHostLoop composes it. Unwind guard prevents poisoned FramePhase state across panics."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/reactor/mod.rs:110-325", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "Reactor::run_once", "TimerHeap::pop_expired"],
+          "implementation_depth": "Core scheduler and Reactor compile for aarch64-unknown-linux-ohos (build-only in CI); OHOS host calls synchronous api->tick(sid) directly without Reactor.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No target CI test execution and no integration with OHOS EventRunner/UV loop."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/reactor/mod.rs:110-325", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "Reactor::run_once", "TimerHeap::pop_expired"],
+          "implementation_depth": "Shared OHOS build compiles scheduler and Reactor (build-only in CI); EntryAbility/XComponent glue does not instantiate Reactor.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on OHOS mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/reactor/mod.rs:220-310", "crates/forma-runtime/src/engine/mod.rs:329-358", "crates/forma-runtime/src/reactor/waiter.rs:92-125", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "Reactor::run_once", "monotonic_now_ns", "set_monotonic_clock_ns", "CondvarWaiter::wait_for"],
+          "implementation_depth": "FrameScheduler enforces P0-P7 on wasm32, but Reactor's phase-3 time budget relies on synthetic atomic counter increments in monotonic_now_ns (+1000ns/+1ns) unless host calls set_monotonic_clock_ns, and CondvarWaiter returns Timeout immediately.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "If a browser host loops Reactor::run_once without yielding to requestAnimationFrame, PollWait will busy-spin because wasm32 cannot block on Condvar."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/reactor/mod.rs:110-325", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "Reactor::run_once", "TimerHeap::pop_expired"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); Android E2E host drives frames from Java Choreographer instead of Reactor.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No ALooper integration and no target CI test execution."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/schedule.rs:80-160", "crates/forma-runtime/src/reactor/mod.rs:110-325", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["FrameScheduler::begin_frame", "FrameScheduler::advance_to", "Reactor::run_once", "TimerHeap::pop_expired"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); UIKit host drives frames from CADisplayLink instead of Reactor.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No CFRunLoop integration and no iOS Simulator CI test execution."
+        }
+      }
+    },
+    {
+      "item_id": "T2-05",
+      "title": "OS VSync / 120Hz Display Link Integration & Background Throttling",
+      "cross_ref_tags": ["animation_vsync_interrupt"],
+      "description": "Evaluates real OS display-link/VSync callback pacing, dynamic refresh rate (120Hz/ProMotion/VRR), dirty-frame skipping, and background throttling across all 8 platform hosts versus manual poll()/request_redraw() stubs.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": ["crates/forma-platform/src/win32/surface.rs:588-625"],
+          "native_api_symbols": ["Surface::poll", "Surface::request_redraw"],
+          "implementation_depth": "No DwmFlush, DXGI IDXGIOutput::WaitForVBlank, or monitor refresh-rate query exists in crates/forma-platform/src/win32; surface only exposes manual poll() and request_redraw().",
+          "test_verification": "none",
+          "lifecycle_and_risks": "Without OS VSync or display-link pacing, desktop frame cadence depends entirely on host polling timers and risks tearing, stutter, or wasted GPU/CPU on 120Hz/144Hz monitors."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-platform/src/linux/wayland/mod.rs:274", "crates/forma-platform/src/linux/wayland/mod.rs:307", "crates/forma-platform/src/linux/wayland/mod.rs:630-639", "crates/forma-platform/src/linux/wayland/state.rs:1148-1205", "crates/forma-platform/src/lib.rs:290-330"],
+          "native_api_symbols": ["VsyncScheduler::new", "VsyncScheduler::should_present", "WaylandFramePacer::on_frame_requested", "WaylandFramePacer::on_frame_done", "wl_surface.frame"],
+          "implementation_depth": "Wayland implements real wl_surface.frame callback pacing via WaylandFramePacer with a bounded fallback timeout so occluded windows never stall, paired with VsyncScheduler::new(60) (hardcoded 60Hz, no wl_output.mode 120Hz query).",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "Real wl_surface.frame pacing in WaylandFramePacer (state.rs:1148-1205) with timeout guard, but VsyncScheduler is hardcoded to 60Hz (mod.rs:307) and CI runs unit tests only with no live compositor.",
+            "X11": "Absent (L0): no X11 backend, GLX swap interval, or XRandR refresh-rate query exists."
+          },
+          "lifecycle_and_risks": "Hardcoded 60Hz cap prevents native 120Hz/144Hz pacing on high-refresh Wayland displays; occluded fallback timeout avoids deadlock if compositor stops sending frame callbacks."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": ["crates/forma-platform/src/macos/surface.rs:894-955"],
+          "native_api_symbols": ["Surface::poll", "Surface::request_redraw"],
+          "implementation_depth": "Zero CVDisplayLink or CADisplayLink calls exist anywhere in crates/forma-platform/src/macos; surface only exposes manual poll() and request_redraw() with no ProMotion 120Hz or display-sync callback.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No native macOS ProMotion/VSync frame pacing or App Nap/occlusion throttling in the AppKit backend."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:675-725", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:853"],
+          "native_api_symbols": [],
+          "implementation_depth": "Absent: zero OH_NativeVSync calls exist in the repo; C++ XComponent glue triggers api->tick(sid) synchronously on touch/event callbacks only.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "Continuous animations and spring settling cannot pace against display VSync on HarmonyOS-PC."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:675-725", "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:853"],
+          "native_api_symbols": [],
+          "implementation_depth": "Absent: identical shared touch-driven synchronous api->tick(sid) path with zero OH_NativeVSync or LTPO 120Hz frame pacing.",
+          "test_verification": "none",
+          "lifecycle_and_risks": "No OS VSync callback; animations/gestures risk irregular cadence and frame drops on HarmonyOS-Mobile devices."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["examples/forma-shell-web-demo/index.html:74-86"],
+          "native_api_symbols": ["requestAnimationFrame", "setInterval", "document.hidden"],
+          "implementation_depth": "Browser demo schedules frames via requestAnimationFrame(loop) when visible and throttles to setInterval(..., 200) (5Hz) when document.hidden; however loop calls m.tick() unconditionally every rAF without dirty-skipping.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Only exercised in daily Chrome CDP cron (e2e-cron.yml), not push/PR CI. Unconditional m.tick() consumes CPU even on static scenes; 5Hz background polling still ticks hidden tabs."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:83-108"],
+          "native_api_symbols": ["Choreographer.getInstance", "postFrameCallback", "removeFrameCallback"],
+          "implementation_depth": "Java E2E host hooks Choreographer.postFrameCallback with lifecycle startVsync/stopVsync cleanup, but unconditionally re-posts every vsync (no dirty-skip) and does not use NDK AChoreographer_postFrameCallback64 or query Display.Mode 120Hz.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No Android CI test execution (scripts/check-android-run.sh is local-only). Continuous Choreographer loop prevents idle power savings when scene is static."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:5-15", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:216-237", "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:405-446"],
+          "native_api_symbols": ["CADisplayLink", "FormaDisplayLinkProxy", "FormaDisplayLinkPacer::shouldRenderFrame", "RunLoop.Mode.common"],
+          "implementation_depth": "Strongest host pacer in repo: CADisplayLink with weak FormaDisplayLinkProxy (breaks retain cycle), .main/.common mode, and dirty-driven FormaDisplayLinkPacer skipping idle callbacks. Missing preferredFrameRateRange (no explicit 120Hz ProMotion opt-in) and build-only in GitHub CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "swift test runs FormaHostCore on macOS host, not iOS Simulator. Without CAFrameRateRange / CADisableMinimumFrameDurationOnPhone, ProMotion devices cap at 60Hz. Weak proxy properly avoids retain cycles on teardown."
+        }
+      }
+    },
+    {
+      "item_id": "T2-06",
+      "title": "Spring Motion Runtime, Gesture Interruption & Gesture Arena",
+      "cross_ref_tags": ["animation_vsync_interrupt"],
+      "description": "Semi-implicit Euler SpringSolver (MAX_STEP_SECONDS=0.05 guard) preserving position+velocity across retarget() for interruptible transitions, EI-05 critical/over-damping enforcement (damping_milli>=1000) on effects springs, reduced_motion collapse, ScrollInertia exponential decay, and multi-pointer GestureArena (Tap/DoubleTap/LongPress/Drag/Pinch/Pan/EdgeSwipe/Combine Exclusive|Simultaneous|Sequence) with drag-click suppression and EI-08 fallback audit.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/motion.rs:320-440", "crates/forma-runtime/src/input.rs:265-430", "crates/forma-runtime/src/engine/selection.rs:510-625"],
+          "native_api_symbols": ["SpringSolver::retarget", "SpringSolver::step", "ScrollInertia::step", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer", "FrameEngine::step_motion"],
+          "implementation_depth": "Complete pure-Rust interruptible spring physics, reduced-motion handling, and multi-pointer gesture combinators tested on windows-latest. Held at L2 because step_motion(dt_seconds) must be pumped externally (not auto-driven by FrameEngine::tick/VSync), max_scroll only sums direct children vertically, and horizontal ScrollBy is unsupported.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "MAX_STEP_SECONDS=0.05 clamps frame-drop spikes to prevent Euler blow-up. TransitionRuntime::remove_node and GestureArena::remove_node clean state on unmount; pending_gesture_outcomes pruned in unmount_subtree."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/motion.rs:320-440", "crates/forma-runtime/src/input.rs:265-430", "crates/forma-runtime/src/engine/selection.rs:510-625", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["SpringSolver::retarget", "SpringSolver::step", "ScrollInertia::step", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Identical spring runtime and multi-pointer GestureArena tested on ubuntu-latest. Held at L2 because motion requires external dt pumping, lacks native trackpad momentum bridging on Linux, and max_scroll ignores nested/horizontal overflow.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "GestureArena receives logical pointer coordinates independently of Wayland; wl_pointer swipe/pinch gestures are not wired into GestureArena.",
+            "X11": "No X11 backend exists; XInput2 smooth scroll/gestures are absent."
+          },
+          "lifecycle_and_risks": "Reduced-motion clears scroll inertia and snaps spatial axes cleanly; external dt driver required for live animation."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/motion.rs:320-440", "crates/forma-runtime/src/input.rs:265-430", "crates/forma-runtime/src/engine/selection.rs:510-625", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["SpringSolver::retarget", "SpringSolver::step", "ScrollInertia::step", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Identical spring physics and GestureArena verified on macos-latest. Held at L2 due to external dt pumping (no CVDisplayLink driver), vertical-only max_scroll calculation, and lack of native NSEvent gesture phase forwarding.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Clean unmount cleanup via remove_node; without CVDisplayLink, spring animations stall unless host pumps step_motion."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/input.rs:265-430", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["SpringSolver::retarget", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Compiles for aarch64-unknown-linux-ohos (build-only in CI); OHOS XComponent glue does not register mouse/axis/trackpad callbacks for PC 2in1 gestures.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Untested on target; no OH_NativeVSync or PC axis/scroll event wiring."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/input.rs:265-430", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["SpringSolver::retarget", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Shared OHOS build compiles spring physics and GestureArena (build-only in CI); no OH_ArkUI_Gesture or OH_NativeVSync hookup.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Untested on target; touch events drive synchronous tick without VSync spring stepping."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/input.rs:265-430", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["SpringSolver::retarget", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Compiles cleanly to wasm32-unknown-unknown (build-only on PR); Web demo pumps via requestAnimationFrame, but GestureArena lacks horizontal/nested max_scroll and PointerEvent pen/tilt integration.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "MAX_STEP_SECONDS=0.05 prevents spring explosion after tab-background wakeups."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/input.rs:265-430", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["SpringSolver::retarget", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target gesture/motion tests run in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/motion.rs:145-260", "crates/forma-runtime/src/input.rs:265-430", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["SpringSolver::retarget", "TransitionRuntime::begin_enter", "GestureArena::feed_pointer"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no UIGestureRecognizer integration or iOS Simulator motion tests run in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-07",
+      "title": "Widget Catalog Core, Controlled/Uncontrolled State & NodeStateStore",
+      "cross_ref_tags": ["widget_catalog_state"],
+      "description": "16 declarative widget builder modules in crates/forma-rust-dsl/src/widgets/ backed by no_std headless state machines in crates/forma-design/src/state/, Controllable<T> pattern, and typed NodeStateStore keyed by NodeId with atomic cleanup inside FrameEngine::unmount_subtree. Scene diffing uses index-based comparison (engine/paint.rs:289) and when_state tracks only Focused/Disabled/Selected/Checked.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-rust-dsl/src/widgets/navigation.rs:1-110", "crates/forma-runtime/src/engine/text.rs:55-105", "crates/forma-runtime/src/engine/text.rs:404-465", "crates/forma-runtime/src/engine/paint.rs:289-300", "crates/forma-runtime/src/engine/paint.rs:595-610"],
+          "native_api_symbols": ["Controllable", "Tabs::uncontrolled", "Tabs::controlled", "NodeStateStore", "FrameEngine::unmount_subtree", "FrameEngine::active_visual_states", "scene_changed"],
+          "implementation_depth": "Substantial 16-module widget catalog with typed headless state machines and atomic NodeStateStore unmount cleanup tested on windows-latest. Held at L2 because Hovered/Pressed/Error visual states are explicitly unimplemented in FrameEngine, scene_changed diffs by Vec index (inflating damage on insert/remove), and record_scene collects overlay subtrees twice per frame.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Atomic unmount_subtree cleans 40+ parallel NodeTables (incl. state_store_entries). Index-based scene_changed causes unnecessary repaint churn when widgets shift order."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", "crates/forma-runtime/src/engine/text.rs:446-465", "crates/forma-runtime/src/engine/paint.rs:289-300", "crates/forma-runtime/src/engine/paint.rs:603", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree", "FrameEngine::active_visual_states", "scene_changed"],
+          "implementation_depth": "Identical widget catalog and NodeStateStore architecture tested on ubuntu-latest. Held at L2 for untracked Hovered/Pressed/Error when_state selectors, index-based scene diffing, and per-overlay NodeTable allocations in record_scene.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Widgets render identically via pure-Rust scene recording above Wayland wl_shm/wgpu surfaces.",
+            "X11": "No X11 backend exists; widget state machines are platform-independent."
+          },
+          "lifecycle_and_risks": "Hovered/Pressed/Error visual states are reported as unapplied_modifiers rather than tracked live by FrameEngine."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", "crates/forma-runtime/src/engine/text.rs:446-465", "crates/forma-runtime/src/engine/paint.rs:289-300", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree", "FrameEngine::active_visual_states", "scene_changed"],
+          "implementation_depth": "Identical 16-module widget catalog and headless state machines tested on macos-latest. Same gaps: untracked Hovered/Pressed/Error states, index-based scene_changed, and duplicate overlay subtree collection.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Generational NodeId keys prevent stale state reuse after unmount; index-based damage diffing can escalate to full-viewport redraw on list mutations."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree"],
+          "implementation_depth": "Widget state layer compiles for aarch64-unknown-linux-ohos (build-only in CI); no HarmonyOS-PC desktop widget tests or native hover state tracking exist.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Untested on target in CI; missing Hovered/Pressed visual state tracking matters heavily for PC pointer workflows."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree"],
+          "implementation_depth": "Shared OHOS build compiles widget catalog and state machines (build-only in CI); no mobile device tests in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/paint.rs:289-300", ".github/workflows/ci.yml:136-140", ".github/workflows/e2e-cron.yml:23-77"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree"],
+          "implementation_depth": "Compiles for wasm32 and powers Workbench v2 demo tested in daily Chrome CDP cron (e2e-cron.yml); same untracked Hovered/Pressed/Error and index-based scene_changed limitations.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "PR CI only builds forma-platform wasm32 without running widget suite on wasm32."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target widget test execution in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-rust-dsl/src/widgets/mod.rs:1-40", "crates/forma-runtime/src/engine/text.rs:55-105", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Controllable", "NodeStateStore", "FrameEngine::unmount_subtree"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no iOS Simulator widget test execution in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-08",
+      "title": "Virtual Scrolling Windowing & Large-List Algorithmic Complexity",
+      "cross_ref_tags": ["virtual_scroll_large_list"],
+      "description": "VirtualWindowState (no_std) supports Top and BottomSticky anchors, overscan spacers, and NodeStateStore persistence via VIRTUAL_WINDOW_STATE_KEY in mount.rs, backing DataTable, VirtualList, and LogViewer. Critically lacks a Fenwick/segment/prefix-sum tree for variable heights (falls back to O(N) full scan) and performs no view/node recycling pool.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/widgets/data.rs:560-630", "crates/forma-rust-dsl/src/widgets/log_viewer.rs:170-220", "crates/forma-rust-dsl/src/mount.rs:970-1035"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualWindowState::total_height", "VirtualWindowState::offset_of", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Real bounded-window spacer virtualization with uniform-height O(1) math, BottomSticky log tailing, and NodeStateStore persistence tested on windows-latest. Held at L2 because any single measured variable-height item triggers an O(N) scan in window(), total_height()/offset_of() scan BTreeMap entries, there is no node recycling pool, and DataTable requires explicit caller slicing over full Vec<Vec<String>>.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Unbounded log/table growth with variable heights degrades scroll frames to O(N). LogViewer::filtered_entries allocates and lowercases strings on every render call."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/widgets/data.rs:560-630", "crates/forma-rust-dsl/src/widgets/log_viewer.rs:170-220", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualWindowState::total_height", "VirtualWindowState::offset_of", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Identical VirtualWindowState + spacer virtualization tested on ubuntu-latest. Same algorithmic O(N) variable-height window() scan and missing view-node recycling pool.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Virtual scrolling runs entirely in forma-design/forma-rust-dsl above Wayland; no Wayland-specific buffer recycling.",
+            "X11": "No X11 backend exists; virtual scroll state is platform-agnostic."
+          },
+          "lifecycle_and_risks": "measured BTreeMap prunes entries >= item_count on resize, avoiding stale height leaks; large variable-height lists still bottleneck at O(N) per scroll."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/widgets/data.rs:560-630", "crates/forma-rust-dsl/src/widgets/log_viewer.rs:170-220", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualWindowState::total_height", "VirtualWindowState::offset_of", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Identical VirtualWindowState tested on macos-latest. Uniform lists compute windows in O(1), while variable-height lists scan O(N) and rebuild visible nodes without recycling.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "No automated benchmark verifying 100k+ variable-height row scroll frame times; memory for caller Vec<Vec<String>> remains O(N)."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Compiles for aarch64-unknown-linux-ohos (build-only in CI); no large-list stress or PC scroll test executes on target.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Same O(N) variable-height scan risk; unverified on target in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Shared OHOS build compiles VirtualWindowState (build-only in CI); no mobile touch-scroll virtual-list benchmark or CI test.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target mobile CPU/memory budget in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Compiles to wasm32-unknown-unknown (build-only on PR); no automated large-list WASM memory/GC/scroll test gate.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Rebuilding visible nodes without recycling plus O(N) variable-height scanning is more costly on single-threaded WASM."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target scroll test executes in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target Android runtime in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/state/collections.rs:118-334", "crates/forma-rust-dsl/src/mount.rs:970-1035", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["VirtualWindowState::window", "VirtualAnchor::BottomSticky", "VIRTUAL_WINDOW_STATE_KEY"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no iOS Simulator scroll test executes in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target iOS runtime in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-09",
+      "title": "Focus Traps, Responder Chain, Shortcuts, EventBus & Routing",
+      "cross_ref_tags": ["focus_navigation_routing"],
+      "description": "3-phase Capture->Target->Bubble EventBus (MAX_EVENT_LISTENERS=4096) with EI-07 approval shield blocking InputSource::Agent, modal-aware focus trap stack with unmount restoration, OverlayEntry portal stack with modal_scrim blocking, modal-truncated responder chain (resolve_command_responder), and CommandRegistry enforcing HITL Destructive checks before enabled reads. Notably lacks a framework-level URL/history/route-stack module (RouterState exists only in examples/forma-workbench).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:23", "crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:162-255", "crates/forma-runtime/src/engine/selection.rs:644-690", "crates/forma-runtime/src/command.rs:212-265", "crates/forma-runtime/src/engine/mod.rs:739-762", "examples/forma-workbench/src/router.rs:14-120"],
+          "native_api_symbols": ["EventBus::dispatch", "EventBus::arm_approval_shield", "FrameEngine::push_focus_trap", "FrameEngine::pop_focus_trap", "FrameEngine::push_overlay_with_trap", "FrameEngine::resolve_command_responder", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Strong focus-trap, modal-scrim, responder-chain, shortcut (Human-only), and HITL-guarded command architecture tested on windows-latest. Held at L2 because there is no framework-level router/history/deep-link stack in forma-runtime or forma-rust-dsl (RouterState is app-local to forma-workbench) and shortcut lookup uses linear Vec scan.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "unmount_subtree unwinds trapped focus stack and restores pre-modal focus safely if still registered. EventBus snapshot execution avoids borrow panics during dispatch; listener cap 4096 rejects leaks cleanly with ListenerLimitReached."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:162-255", "crates/forma-runtime/src/engine/selection.rs:644-690", "crates/forma-runtime/src/command.rs:212-265", "examples/forma-workbench/src/router.rs:14-120", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::push_focus_trap", "FrameEngine::resolve_command_responder", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Identical focus traversal, modal trap, responder chain, and EventBus tested on ubuntu-latest. Held at L2 due to absence of a core framework navigation router/history stack.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Focus traversal operates internally over AccessibilityTree and Focusables tables; compositor keyboard focus enter/leave synchronization belongs to T3.",
+            "X11": "No X11 backend exists; internal focus model is display-server independent."
+          },
+          "lifecycle_and_risks": "Approval shield intercepts synthetic Agent events on protected subtrees before any listener runs; dispatch_key_modifiers blocks Agent/System from invoking keyboard shortcuts."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:162-255", "crates/forma-runtime/src/engine/selection.rs:644-690", "crates/forma-runtime/src/command.rs:212-265", "examples/forma-workbench/src/router.rs:14-120", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::push_focus_trap", "FrameEngine::resolve_command_responder", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Identical focus trap, responder chain, HITL command gate, and EventBus tested on macos-latest. Missing first-class framework router/history stack keeps rating at L2.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Safe focus-trap restoration on modal unmount. No native NSResponder chain integration inside core engine."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:231-255", "crates/forma-runtime/src/command.rs:212-265", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::resolve_command_responder", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Core focus/event/command engine compiles for aarch64-unknown-linux-ohos (build-only in CI); no PC key-event callback registration in XComponent glue and no core router.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target; without XComponent key callbacks, Tab/shortcut traversal cannot trigger natively."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:231-255", "crates/forma-runtime/src/command.rs:212-265", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::resolve_command_responder", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Shared OHOS build compiles focus/event/command engine (build-only in CI); no back-stack router integration in core.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on OHOS mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:644-690", "examples/forma-workbench/src/router.rs:14-120", ".github/workflows/ci.yml:136-140", ".github/workflows/e2e-cron.yml:23-77"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::push_focus_trap", "RouterState::to_hash", "RouterState::parse_hash"],
+          "implementation_depth": "Core focus/event engine builds for wasm32 (build-only on PR) and workbench example adds hash-based RouterState serialization tested in daily Chrome CDP cron; however routing is not a reusable framework crate.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No History API popstate router in forma-runtime/forma-rust-dsl core."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:644-690", "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:213", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::push_focus_trap", "OnBackInvokedCallback"],
+          "implementation_depth": "Core focus/event engine builds for aarch64-linux-android (build-only in CI) and Android E2E host hooks OnBackInvokedCallback; lacks framework-level navigation stack and target CI tests.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in GitHub Actions CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/events.rs:412-490", "crates/forma-runtime/src/engine/selection.rs:644-690", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["EventBus::dispatch", "FrameEngine::push_focus_trap", "CommandRegistry::invoke_with_ledger"],
+          "implementation_depth": "Core focus/event engine builds for aarch64-apple-ios (build-only in CI); no core navigation controller/back-stack router or iOS Simulator CI tests.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-10",
+      "title": "Rich Text Editing, Caret, Selection, IME Composition & Undo/Redo",
+      "cross_ref_tags": ["rich_text_editing_selection"],
+      "description": "TextEditorService provides UAX #29 grapheme-safe Left/Right/Backspace/Delete navigation, Shift selection anchors, rich LeafSpan migration across splices, inline IME composition (preedit/commit/cancel preserving clean undo history), and undo/redo coalescing. Major algorithmic/caching flaws: full-String copy per keystroke, full-document EditSnapshot clones capped at 32, O(N) grapheme scans from byte 0, and GlyphCacheKey keyed on absolute (x_bits, y_bits).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:14-100", "crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-runtime/src/text_edit.rs:653-682", "crates/forma-text/src/editing.rs:29-63", "crates/forma-text/src/engine.rs:933-990", "crates/forma-runtime/src/engine/text.rs:1080-1145"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "migrate_spans", "prev_grapheme_boundary", "next_grapheme_boundary", "TextEngine::selection_rects", "TextEngine::caret_rect", "GlyphCacheKey"],
+          "implementation_depth": "Genuine rich-span editing, IME composition state, UTF-8 boundary clamping, and coalescing undo/redo tested on windows-latest. Held at L2 due to O(N) splice_range allocation, full-content undo snapshots (MAX_EDIT_HISTORY=32, Vec::remove(0)), O(N) grapheme scans from byte 0, selection_rects/caret_rect ignoring TextSpec fields (italic/align/max_lines/overflow/scale), and GlyphCacheKey invalidating on every (x,y) translation pixel.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Editing a 1MB text buffer can retain 32MB of undo clones per node. Origin-coupled GlyphCacheKey forces re-shaping on every scroll frame. TextEditorService::remove_node cleans all per-node editor tables on unmount."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-runtime/src/text_edit.rs:653-682", "crates/forma-text/src/editing.rs:29-63", "crates/forma-runtime/src/engine/text.rs:1080-1145", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "migrate_spans", "prev_grapheme_boundary", "next_grapheme_boundary", "GlyphCacheKey"],
+          "implementation_depth": "Identical text editing, IME composition, span migration, and undo/redo engine tested on ubuntu-latest. Same O(N) buffer/grapheme scaling, 32-snapshot cap, and origin-coupled GlyphCacheKey flaws.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Core TextEditorService consumes normalized preedit/commit events independent of zwp_text_input_v3 protocol framing (protocol client audited in T3).",
+            "X11": "No X11 backend or XIM integration exists."
+          },
+          "lifecycle_and_risks": "No rope/piece-table backing; large document editing allocates O(N) per keystroke and O(32*N) undo history."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-runtime/src/text_edit.rs:653-682", "crates/forma-text/src/editing.rs:29-63", "crates/forma-runtime/src/engine/text.rs:1080-1145", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "migrate_spans", "prev_grapheme_boundary", "next_grapheme_boundary", "GlyphCacheKey"],
+          "implementation_depth": "Identical rich text editing, UAX #29 grapheme navigation, IME composition, and undo/redo tested on macos-latest. Same O(N) splice/grapheme and (x_bits, y_bits) cache-key defects.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Composition cancel cleanly restores snapshot without polluting undo stack; large files hit O(N) keystroke copy cost."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-text/src/editing.rs:29-63", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "prev_grapheme_boundary"],
+          "implementation_depth": "Core editing engine compiles for aarch64-unknown-linux-ohos (build-only in CI); no PC text-editor stress test or keyboard-shortcut editing test on target.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target; same O(N) splice/grapheme and GlyphCacheKey invalidation costs."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-text/src/editing.rs:29-63", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "prev_grapheme_boundary"],
+          "implementation_depth": "Shared OHOS build compiles core editing engine (build-only in CI); no mobile IME/editing test runs in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-text/src/editing.rs:29-63", "crates/forma-runtime/src/engine/text.rs:1080-1145", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "prev_grapheme_boundary", "GlyphCacheKey"],
+          "implementation_depth": "Compiles cleanly to wasm32-unknown-unknown (build-only on PR); full-document cloning in undo snapshots and O(N) splicing add WASM linear-memory pressure.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Repeated String reallocation during typing can grow WASM linear memory (which never shrinks)."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-text/src/editing.rs:29-63", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "prev_grapheme_boundary"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target editing tests execute in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-runtime/src/text_edit.rs:314-380", "crates/forma-text/src/editing.rs:29-63", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEditorService::splice_range", "TextEditorService::commit_composition", "prev_grapheme_boundary"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no iOS Simulator editing tests execute in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-11",
+      "title": "Complex Text Shaping, Embedded Fonts & Two-Level O(1) LRU Cache",
+      "cross_ref_tags": ["text_shaping_complex_scripts"],
+      "description": "Parley 0.14 shaping engine (#![forbid(unsafe_code)]) with quantize=true deterministic metrics, embedded OFL NotoSans-Regular.ttf (621 KiB) and NotoSansSC-Regular.otf (1.82 MiB, Han fallback), ICU4X cjk-segmentation feature (parley/complex-scripts), and O(1) bounded LRU ShapeCache (4096 entries) + 2-slot LineBreakCache with full-value TextCacheKey equality (zero 64-bit collision). Gaps: no embedded Arabic/Hebrew/Devanagari/Thai/Emoji fallback fonts, no explicit base_direction RTL API on TextSpec, rich-text styles stripped on ellipsis truncation, truncated layouts uncached, and O(clusters*spans) active_span_at scan.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:72-86", "crates/forma-text/src/engine.rs:242-302", "crates/forma-text/src/engine.rs:399-435", "crates/forma-text/src/engine.rs:538-660", "crates/forma-text/src/engine.rs:845-855", "crates/forma-text/src/cache.rs:74-240", "crates/forma-text/src/spec.rs:1-40"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::measure_spec_rich", "TextEngine::shape_glyph_runs_spec", "ShapeCache::unconstrained", "ShapeCache::constrained", "parley::LayoutContext", "parley::FontContext", "ttf_parser::Face::parse"],
+          "implementation_depth": "Strong deterministic Parley shaper with O(1) index-linked LRU ShapeCache, bounded face_cache (256) and font_blobs (64), CJK ICU4X segmentation, and 33 tests across forma-text on windows-latest. Held at L2 due to missing non-CJK complex-script embedded fonts, no explicit BiDi base_direction override on TextSpec, ellipsis stripping rich spans (`&[]`), uncached truncated layouts, and O(clusters*spans) active_span_at.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "ShapeCache/face_cache/font_blobs are all strictly bounded; register_font_data resets ShapeCache to prevent stale metrics. Non-Han complex scripts (Arabic/Indic/Emoji) rely on host fontique discovery."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", "crates/forma-text/src/engine.rs:538-660", "crates/forma-text/src/cache.rs:74-240", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "ShapeCache::unconstrained", "ShapeCache::constrained", "parley::LayoutContext", "parley::FontContext"],
+          "implementation_depth": "Identical Parley + embedded NotoSans/NotoSansSC + O(1) LRU ShapeCache verified by 33 tests on ubuntu-latest (works even in minimal font-less containers). Same BiDi base_direction, ellipsis span-stripping, uncached truncation, and O(clusters*spans) flaws.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Text shaping runs purely on CPU via Parley/fontique with embedded fonts before handing GlyphRunData to renderer; no Wayland dependency.",
+            "X11": "No X11 backend exists; shaping is independent of Xft/X11."
+          },
+          "lifecycle_and_risks": "ShapeCache::layout caches only 1 width per key while LineBreakCache holds 2, causing layout cache misses when alternating 2 widths. Non-CJK complex scripts need system fontconfig fonts."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", "crates/forma-text/src/engine.rs:538-660", "crates/forma-text/src/cache.rs:74-240", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "ShapeCache::unconstrained", "ShapeCache::constrained", "parley::LayoutContext", "parley::FontContext"],
+          "implementation_depth": "Identical Parley shaper + embedded OFL fonts + O(1) LRU cache verified on macos-latest (33 tests). No CoreText fallback bypass; same ellipsis, truncated-cache, BiDi API, and O(clusters*spans) gaps.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "quantize=true keeps metrics bit-identical to Linux containers for embedded Noto fonts. Host Emoji/Arabic depend on fontique system scan."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "parley::LayoutContext"],
+          "implementation_depth": "Compiles for aarch64-unknown-linux-ohos (build-only in CI); no OH_Drawing typography integration or target shaping tests.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Embedded CJK font adds ~1.82 MiB binary footprint unless feature-gated off."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "parley::LayoutContext"],
+          "implementation_depth": "Shared OHOS build compiles Parley shaper (build-only in CI); no target shaping or font-fallback tests.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified system font discovery on OHOS mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-platform/src/web/mod.rs:44", "crates/forma-text/Cargo.toml:14-21", "examples/forma-shell-web-demo/Cargo.toml:19-30", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::register_font_data", "WEB_SLIM_ENABLED", "parley::LayoutContext"],
+          "implementation_depth": "web-slim / forma-shell-web-demo strips cjk-segmentation (~3 MiB ICU4X dictionary) and embedded CJK font to hit ~0.79 MiB gzip core target (full demo is 5.86 MiB gzip), degrading CJK line breaking to per-character and requiring runtime Font URL fetch.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "No host OS font fallback inside browser WASM sandbox; Arabic/Indic/CJK glyphs render tofu unless matching fonts are fetched and passed to register_font_data."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "parley::LayoutContext"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target shaping/Emoji/BiDi tests in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified fontique system-font fallback on Android API 24-35 in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-text/Cargo.toml:1-31", "crates/forma-text/src/engine.rs:242-302", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["TextEngine::register_embedded_noto_sans", "TextEngine::shape_glyph_runs_spec", "parley::LayoutContext"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no iOS Simulator shaping or Arabic/Emoji tests in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified fontique fallback on iOS runtime in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-12",
+      "title": "i18n/l10n Message Catalog, Locale Propagation & RTL Layout Mirroring",
+      "cross_ref_tags": ["i18n_l10n_locale"],
+      "description": "Audits core engine internationalization, localization, plural/number/date formatting, and RTL layout mirroring (OS locale query belongs to T3). Only stub metadata exists: EnvironmentInput::locale (whose CJK fallback branch is dead code because all 8 platforms assign platform-specific DLP IDs), EnvOverride::Locale IR wire variant, and doc comments on TextAlign::Start/End. Zero translation catalog, ICU4X/Fluent message formatter, or TextDirection/RTL mirroring exists in forma-design/forma-layout/forma-text.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780", "crates/forma-text/src/spec.rs:25-36"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale", "TextAlign::Start", "TextAlign::End"],
+          "implementation_depth": "Metadata stub only: EnvironmentInput::locale is dead for CJK DLP selection because profile.dlp_id is never \"dlp-default\". Zero translation catalog, plural rules, date/number/currency formatting, or RTL Flexbox/Grid mirroring.",
+          "test_verification": "unit-only",
+          "lifecycle_and_risks": "Apps targeting Arabic/Hebrew/localized markets must build their own i18n and manual RTL layout mirroring from scratch."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780", "crates/forma-text/src/spec.rs:25-36"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale", "TextAlign::Start", "TextAlign::End"],
+          "implementation_depth": "Metadata stub only: dead locale branch in environment.rs, IR enum variant only, and no catalog/plural/RTL layout engine.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "No Wayland locale or RTL layout mirroring logic exists in core engine or Wayland backend.",
+            "X11": "No X11 backend exists; X11 locale/i18n is absent."
+          },
+          "lifecycle_and_risks": "Cannot format localized dates/numbers/plurals or mirror Flexbox/Grid/Padding for RTL locales."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780", "crates/forma-text/src/spec.rs:25-36"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale", "TextAlign::Start", "TextAlign::End"],
+          "implementation_depth": "Metadata stub only: dead locale CJK branch in environment.rs, zero string catalog, zero plural/format engine, and zero RTL layout mirroring.",
+          "test_verification": "unit-only",
+          "lifecycle_and_risks": "Same lack of translation catalog and RTL layout direction support."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale"],
+          "implementation_depth": "Metadata stub only: shared dead locale field and IR variant with zero i18n/l10n or RTL layout engine; build-only in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Zero localization runtime or RTL layout support on HarmonyOS-PC."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale"],
+          "implementation_depth": "Metadata stub only: shared dead locale field and IR variant with zero i18n/l10n or RTL layout engine; build-only in CI.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Zero localization runtime or RTL layout support on HarmonyOS-Mobile."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "packages/forma-ts/src/forma.js:232"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale"],
+          "implementation_depth": "Metadata stub only: Forma-TS forwards EnvOverride::Locale over FUIC IR, yet neither Rust nor JS implements translation lookup, pluralization, or RTL layout mirroring.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Setting locale via Forma-TS IR has no effect on UI text, formatting, or layout direction."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "crates/forma-runtime/src/ir.rs:777-780"],
+          "native_api_symbols": ["EnvironmentInput::locale", "EnvOverride::Locale"],
+          "implementation_depth": "Metadata stub only: dead locale field and IR variant; zero translation catalog or RTL layout mirroring in Rust engine.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Zero localization or RTL layout mirroring; build-only in CI."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": ["crates/forma-design/src/environment.rs:100", "crates/forma-design/src/environment.rs:280-288", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:247-257"],
+          "native_api_symbols": ["EnvironmentInput::locale", "effectiveUserInterfaceLayoutDirection", "FormaSafeInsets"],
+          "implementation_depth": "Minimal host-side RTL awareness: iOS syncSafeArea flips left/right safe insets on effectiveUserInterfaceLayoutDirection == .rightToLeft, but the core Rust engine still has zero translation catalog, plural/format engine, or RTL layout mirroring.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Safe-area flipping alone does not mirror text alignment, flex row direction, or localized strings; build-only in CI."
+        }
+      }
+    },
+    {
+      "item_id": "T2-13",
+      "title": "Semantic/A11y Tree Invariants, AccessKit v3 Wire Codec & AI Ergonomics",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "description": "Audits core semantic tree invariants, AccessKit v3 serialization, AI MCP concurrency, and ergonomic auditing (native OS bridges UIA/NSAccessibility/AT-SPI2/ArkUI/ARIA/Android/iOS belong to T3). AccessibilityTree enforces NodeId generational identity, interactive non-empty AccessibleName (P2), 14-bit AxStates, AxRelation cleanup on unregister, and bit-exact sync_layout_rects. Gaps: v3 wire omits AxRelation, LiveRegion, and agent_actions; encode_tree_update scans all nodes via each_entry; P7 runs O(N) sync even on clean scene_reused frames.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-kernel/src/accesskit.rs:561-618", "crates/forma-runtime/src/accesskit_wire.rs:35-92", "crates/forma-runtime/src/engine/mod.rs:1244-1278", "crates/forma-ax/src/audit.rs:1-120", "crates/forma-ax/src/live.rs:38-42"],
+          "native_api_symbols": ["AccessibilityTree::register", "AccessibilityTree::unregister", "AccessibilityTree::sync_layout_rects", "AccessibilityTree::take_tree_update", "encode_tree_update", "ErgonomicsReport"],
+          "implementation_depth": "Rich kernel semantic tree (20 tests in accesskit.rs, 5 in accesskit_wire.rs) plus EI-01..08 ergonomic audit and bounded MCP LiveAxBridge tested on windows-latest. Held at L2 because accesskit_wire drops AxRelation, LiveRegion, and agent_actions, encode_tree_update scans O(N) via each_entry instead of O(log N) lookup, P7 runs O(N) sync on clean frames, and AxAction::ScrollBy rejects horizontal dx != 0.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "unregister clears focus and dangling relations cleanly. Clean-frame P7 allocates a fresh BTreeMap for action_intents every tick even when scene_reused==true. OS UIA COM provider lives in T3."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-kernel/src/accesskit.rs:561-618", "crates/forma-runtime/src/accesskit_wire.rs:35-92", "crates/forma-runtime/src/engine/mod.rs:1244-1278", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["AccessibilityTree::register", "AccessibilityTree::unregister", "AccessibilityTree::sync_layout_rects", "encode_tree_update"],
+          "implementation_depth": "Identical semantic tree invariants, v3 wire encoder, and EI-01..08 audit verified on ubuntu-latest. Held at L2 for v3 wire dropping AxRelation/LiveRegion/agent_actions and O(N) clean-frame P7 sync.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Kernel semantic tree and v3 wire codec are emitted cleanly, but Linux lacks any live AT-SPI2 DBus bridge (audited in T3).",
+            "X11": "No X11 backend or AT-SPI2 DBus bridge exists."
+          },
+          "lifecycle_and_risks": "update_rect unconditionally marks changed even on identical Rect (unlike sync_layout_rects bit comparison); O(N) encode lookup hurts large trees."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-kernel/src/accesskit.rs:561-618", "crates/forma-runtime/src/accesskit_wire.rs:35-92", "crates/forma-runtime/src/engine/mod.rs:1244-1278", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["AccessibilityTree::register", "AccessibilityTree::unregister", "AccessibilityTree::sync_layout_rects", "encode_tree_update"],
+          "implementation_depth": "Identical semantic tree invariants, v3 wire encoder, and AI ergonomics server tested on macos-latest. Same wire omission (AxRelation/LiveRegion/agent_actions) and O(N) clean-frame P7 sync flaws.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Safe UTF-8 boundary clamping to u16::MAX in encode_tree_update prevents wire corruption or multi-byte splits. Native NSAccessibility bridge audited in T3."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-runtime/src/accesskit_wire.rs:35-92", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["AccessibilityTree::register", "encode_tree_update"],
+          "implementation_depth": "Core semantic tree and v3 wire codec compile for aarch64-unknown-linux-ohos (build-only in CI); same wire omission of AxRelation/LiveRegion.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on HarmonyOS-PC target in CI; ArkUI accessibility bridge audited in T3."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-runtime/src/accesskit_wire.rs:35-92", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["AccessibilityTree::register", "encode_tree_update"],
+          "implementation_depth": "Shared OHOS build compiles core semantic tree and v3 wire codec (build-only in CI); same wire omission and O(N) P7 cost.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on OHOS mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-runtime/src/accesskit_wire.rs:35-92", ".github/workflows/ci.yml:136-140", ".github/workflows/e2e-cron.yml:23-77"],
+          "native_api_symbols": ["AccessibilityTree::register", "encode_tree_update"],
+          "implementation_depth": "Core semantic tree builds for wasm32 (build-only on PR; ARIA DOM mirror tested on daily Chrome CDP cron and audited in T3); v3 wire omits AxRelation/LiveRegion/agent_actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "O(N) clean-frame P7 overhead adds unnecessary CPU inside rAF tick on large DOM-mirrored trees."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-runtime/src/accesskit_wire.rs:35-92", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["AccessibilityTree::register", "encode_tree_update"],
+          "implementation_depth": "Core semantic tree and v3 wire codec compile for aarch64-linux-android (build-only in CI); no Android target tests run in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in CI; AccessibilityNodeProvider bridge audited in T3."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-kernel/src/accesskit.rs:332-415", "crates/forma-runtime/src/accesskit_wire.rs:35-92", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["AccessibilityTree::register", "encode_tree_update"],
+          "implementation_depth": "Core semantic tree and v3 wire codec compile for aarch64-apple-ios (build-only in CI); no iOS Simulator tests run in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI; UIAccessibilityElement projection audited in T3."
+        }
+      }
+    },
+    {
+      "item_id": "T2-14",
+      "title": "Design Tokens, Composable Theme & DTCG 2025.10 Resolution Engine",
+      "cross_ref_tags": ["theme_dark_mode_tokens"],
+      "description": "Audits the core no_std token, Theme, ControlSkinSpec (7 platform skins), and W3C DTCG 2025.10 JSON parser engine (OS dark-mode listeners belong to T3). Features alias cycle guard (MAX_ALIAS_DEPTH=16), EI-02/EI-05 enforcement in Theme::for_environment, high-contrast opaque clamping, and OnceLock static PackSpec caching. Gaps: dtcg.rs is a 1,169-line hand-rolled JSON subset parser with only 1 unit test; FrameEngine::set_theme marks full structure dirty triggering full relayout even on pure color changes.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:35-130", "crates/forma-design/src/theme.rs:230-310", "crates/forma-design/src/dtcg.rs:1-60", "crates/forma-design/src/dlp.rs:1242-1250", "crates/forma-runtime/src/engine/mod.rs:660-683"],
+          "native_api_symbols": ["Theme::for_platform", "Theme::for_environment", "ControlSkinSpec::for_platform", "apply_dtcg_json", "FrameEngine::set_theme", "std::sync::OnceLock"],
+          "implementation_depth": "Rich no_std Theme & 7-skin token engine (9 tests in theme.rs) with DTCG 2025.10 subset loader, alias depth guard (16), and high-contrast/reduced-motion enforcement passing on windows-latest. Held at L2 because dtcg.rs (1,169 LOC hand-rolled JSON parser) has only 1 unit test and FrameEngine::set_theme triggers full relayout on pure color swaps.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "OnceLock avoids repeated PackSpec construction under std (no_std rebuilds on demand). Color-only dark-mode toggle forces unnecessary full Taffy relayout; OS dark-mode signal wiring audited in T3."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:35-130", "crates/forma-design/src/theme.rs:230-310", "crates/forma-design/src/dtcg.rs:1-60", "crates/forma-runtime/src/engine/mod.rs:660-683", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["Theme::for_platform", "Theme::for_environment", "ControlSkinSpec::for_platform", "apply_dtcg_json", "FrameEngine::set_theme"],
+          "implementation_depth": "Identical no_std Theme/ControlSkinSpec/DTCG engine verified on ubuntu-latest. Held at L2 for thin dtcg.rs test coverage (1 test / 1,169 LOC) and overly broad set_theme layout invalidation.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Token resolution runs platform-agnostically with AdwaitaFlat skin; portal dark-mode query belongs to T3.",
+            "X11": "No X11 backend exists; token engine is display-server independent."
+          },
+          "lifecycle_and_risks": "Hand-rolled JSON parser lacks thorough fuzz/edge-case test suite; dark-mode switch triggers full relayout."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:35-130", "crates/forma-design/src/theme.rs:230-310", "crates/forma-design/src/dtcg.rs:1-60", "crates/forma-runtime/src/engine/mod.rs:660-683", ".github/workflows/ci.yml:20-47"],
+          "native_api_symbols": ["Theme::for_platform", "Theme::for_environment", "ControlSkinSpec::for_platform", "apply_dtcg_json", "FrameEngine::set_theme"],
+          "implementation_depth": "Identical no_std Theme/ControlSkinSpec/DTCG engine verified on macos-latest. Same gaps: 1 unit test for dtcg.rs and full relayout on set_theme.",
+          "test_verification": "real-test",
+          "lifecycle_and_risks": "Theme::for_environment cleanly enforces reduced_motion stiffness=0 and opaque high-contrast colors; OS appearance change listener belongs to T3."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:65-80", "crates/forma-design/src/theme.rs:230-285", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Theme::for_platform", "ControlSkinSpec::HarmonyCapsule"],
+          "implementation_depth": "Compiles for aarch64-unknown-linux-ohos (build-only in CI); maps HarmonyPc and HarmonyMobile to identical HarmonyCapsule skin variant.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target; shares ControlSkinSpec::HarmonyCapsule with Mobile."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:65-80", "crates/forma-design/src/theme.rs:230-285", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Theme::for_platform", "ControlSkinSpec::HarmonyCapsule"],
+          "implementation_depth": "Shared OHOS build compiles Theme/DTCG engine (build-only in CI); same HarmonyCapsule skin as PC.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on target OHOS mobile runtime in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:230-310", "crates/forma-platform/src/web/mod.rs:70-80", ".github/workflows/ci.yml:136-140"],
+          "native_api_symbols": ["Theme::for_platform", "Theme::for_environment", "ControlSkinSpec::WebAdaptive", "MEDIA_QUERY_DARK"],
+          "implementation_depth": "Compiles cleanly for wasm32 (build-only on PR); Web prefers-color-scheme listener is audited in T3, while Rust theme engine exhibits same dtcg.rs test gap and set_theme relayout invalidation.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Dark-mode switch triggers full relayout in FrameEngine::set_theme."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:230-310", "crates/forma-design/src/dtcg.rs:1-60", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Theme::for_platform", "ControlSkinSpec::MaterialExpressive"],
+          "implementation_depth": "Compiles for aarch64-linux-android (build-only in CI); no Android target theme/DTCG tests in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on Android emulator/device in CI."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence": ["crates/forma-design/src/theme.rs:230-310", "crates/forma-design/src/dtcg.rs:1-60", ".github/workflows/ci.yml:163-172"],
+          "native_api_symbols": ["Theme::for_platform", "ControlSkinSpec::AppleLiquid"],
+          "implementation_depth": "Compiles for aarch64-apple-ios (build-only in CI); no iOS Simulator theme/DTCG tests in GitHub Actions.",
+          "test_verification": "build-only",
+          "lifecycle_and_risks": "Unverified on iOS Simulator/device in CI."
+        }
+      }
+    }
+  ],
+  "l3_l4_claims": [
+    {
+      "item_id": "T2-03",
+      "platform": "Windows",
+      "level": "L3",
+      "justification": "Zero-copy no_std (#![forbid(unsafe_code)]) Taffy 0.9 Flexbox/Grid/Block adapter over NodeArena with dirty-subtree CacheTree invalidation, iterative deep-tree safety, DPR-aligned round_layout_scaled, MAX_LAYOUT_PASSES=4 / LAYOUT_HYSTERESIS_DP=4.0 thrash fuse, NaN/negative-delta guards, and stale-handle propagation. Verified by 14 tests in forma-layout/src/world.rs, 1 in cache.rs, 2 in leaf.rs, and 6 in forma-kernel/src/schedule.rs running on windows-latest in CI."
+    },
+    {
+      "item_id": "T2-03",
+      "platform": "Linux",
+      "level": "L3",
+      "justification": "Identical zero-copy no_std Taffy 0.9 layout solver with incremental dirty-root caching, DPR rounding, iterative stack safety, and hysteresis fuse, verified by 23 targeted unit tests plus FrameEngine integration tests running on ubuntu-latest in CI (display-server independent; X11 absent noted in sub_protocol_notes)."
+    },
+    {
+      "item_id": "T2-03",
+      "platform": "macOS",
+      "level": "L3",
+      "justification": "Identical zero-copy no_std Taffy 0.9 layout solver with incremental dirty-root caching, DPR rounding, iterative stack safety, and hysteresis fuse, verified by 23 targeted unit tests plus FrameEngine integration tests running on macos-latest in CI."
+    },
+    {
+      "item_id": "T2-04",
+      "platform": "Windows",
+      "level": "L3",
+      "justification": "Strict +1 P0-P7 FrameScheduler with [P3,P7] write/tree guards and unwind invariant cleanup in FrameEngine::tick_with_inputs, paired with libuv-style 6-phase Reactor, generational TimerHeap (O(1) lazy cancel, zero-drift repeat), and order-preserving EventCoalescer. Verified by 6 tests in schedule.rs and 17 tests across reactor/{coalesce,mod,timer,waiter}.rs (incl. real cross-thread CondvarWaiter wakeup, 10k timer ordering, 1k move coalescing) on windows-latest in CI."
+    },
+    {
+      "item_id": "T2-04",
+      "platform": "Linux",
+      "level": "L3",
+      "justification": "Identical P0-P7 FrameScheduler + unwind guard + 6-phase Reactor + TimerHeap + EventCoalescer verified by 23 targeted unit tests (incl. real CondvarWaiter wakeup and 10k timer ordering) on ubuntu-latest in CI."
+    },
+    {
+      "item_id": "T2-04",
+      "platform": "macOS",
+      "level": "L3",
+      "justification": "Identical P0-P7 FrameScheduler + unwind guard + 6-phase Reactor + TimerHeap + EventCoalescer verified by 23 targeted unit tests (incl. real CondvarWaiter wakeup and 10k timer ordering) on macos-latest in CI."
+    }
+  ]
+}
