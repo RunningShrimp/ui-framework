@@ -171,7 +171,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
             msg.get("reason") == "compiler-artifact"
             and msg.get("profile", {}).get("test") is True
             and msg.get("target", {}).get("name") == "forma_platform"
-            and "lib" in msg.get("target", {}).get("kind", [])
+            and any(k in ("lib", "rlib") for k in msg.get("target", {}).get("kind", []))
             and msg.get("executable") is not None
         ):
             found.append(msg["executable"])
