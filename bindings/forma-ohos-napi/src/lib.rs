@@ -14,8 +14,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FormaError, InputSource,
-    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect, Role,
+    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FoldPosture, FormaError,
+    InputSource, KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect, Role,
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
@@ -24,9 +24,9 @@ use forma_platform::harmonyos::{
 use forma_render::CpuBackend;
 use forma_runtime::{
     BorderSpec, CallbackEvent, ColorSpec, CommandNodeId, ExtendedEngineInput, FrameEngine, Insets,
-    LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Point, RadiusSpec, Size,
-    SizeSpec, Theme, UiCommand, UiCommandExecutor, decode_batch, encode_batch, encode_events,
-    ir_schema::NodeKind,
+    LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Point, RadiusSpec,
+    SafeAreaInsets, Size, SizeSpec, Theme, UiCommand, UiCommandExecutor, decode_batch,
+    encode_batch, encode_events, ir_schema::NodeKind,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -35,6 +35,7 @@ pub struct OhosNapiSession {
     executor: UiCommandExecutor,
     graph: ReactiveGraph,
     surface: HarmonySurfaceAdapter,
+    fold_posture: FoldPosture,
     pending_extended: Vec<ExtendedEngineInput>,
     last_route: String,
     last_state_json: Vec<u8>,
@@ -115,6 +116,7 @@ impl OhosNapiHost {
                 executor: UiCommandExecutor::new(),
                 graph: ReactiveGraph::new(),
                 surface,
+                fold_posture: FoldPosture::default(),
                 pending_extended: Vec::new(),
                 last_route: "/".to_owned(),
                 last_state_json: b"{}".to_vec(),
@@ -440,6 +442,7 @@ impl OhosNapiHost {
     /// Returns [`FormaError`] if `session_id` is unknown or a frame-loop invariant fails.
     pub fn tick_session(&mut self, session_id: u32) -> Result<u64, FormaError> {
         let session = self.session_mut(session_id)?;
+        sync_surface_insets(session)?;
         let extended = std::mem::take(&mut session.pending_extended);
         let Some(cmd_id) = session.executor.root_command_id() else {
             return Ok(0);
@@ -514,12 +517,62 @@ impl OhosNapiHost {
     /// Update `Window.AvoidArea` insets from a compact JSON object
     /// (`{"type":"system|cutout|ime|navigation|titlebar","top":0,"right":0,"bottom":0,"left":0}`).
     ///
+    /// Syncs merged insets directly into `FrameEngine` and sets `needs_tick = true` without
+    /// re-mounting the demo tree so focus and typed text stay preserved.
+    ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] for unknown session ID, malformed JSON, or negative insets.
     pub fn on_avoid_area(&mut self, session_id: u32, rect_json: &str) -> Result<(), FormaError> {
         let (area_type, insets) = parse_avoid_area_json(rect_json)?;
         let session = self.session_mut(session_id)?;
-        session.surface.avoid_area_mut().set_area(area_type, insets)
+        session
+            .surface
+            .avoid_area_mut()
+            .set_area(area_type, insets)?;
+        sync_surface_insets(session)?;
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Update the live foldable display posture and optional hinge rect without re-mounting.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session ID or invalid `hinge_rect`.
+    pub fn on_fold_posture(
+        &mut self,
+        session_id: u32,
+        posture: FoldPosture,
+    ) -> Result<(), FormaError> {
+        posture.validate()?;
+        let canonical = posture.canonicalized();
+        let session = self.session_mut(session_id)?;
+        session.fold_posture = canonical;
+        sync_surface_insets(session)?;
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Read the current canonicalized foldable posture for `session_id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn fold_posture(&self, session_id: u32) -> Result<FoldPosture, FormaError> {
+        Ok(self.session_ref(session_id)?.fold_posture)
+    }
+
+    /// Read the active root node's `(left, top)` content inset from `GeometryIndex`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn root_content_inset(&self, session_id: u32) -> Result<(f32, f32), FormaError> {
+        let session = self.session_ref(session_id)?;
+        let Some(cmd_id) = session.executor.root_command_id() else {
+            return Ok((0.0, 0.0));
+        };
+        let Some(root) = session.executor.node_id(cmd_id) else {
+            return Ok((0.0, 0.0));
+        };
+        Ok(session.engine.content_inset(root).unwrap_or((0.0, 0.0)))
     }
 
     /// Export the session's current route and state snapshot as a bounded `FHMC` envelope.
@@ -744,6 +797,29 @@ pub fn on_avoid_area(session_id: u32, rect_json: &str) -> Result<(), FormaError>
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .on_avoid_area(session_id, rect_json)
     })
+}
+
+/// Apply a foldable posture update through the thread-local host singleton (`onFoldPosture`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid `hinge_rect`.
+pub fn on_fold_posture(session_id: u32, posture: FoldPosture) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .on_fold_posture(session_id, posture)
+    })
+}
+
+fn sync_surface_insets(session: &mut OhosNapiSession) -> Result<(), FormaError> {
+    let merged = session.surface.avoid_area().merged_insets();
+    session.engine.set_safe_area(SafeAreaInsets {
+        top: merged.top,
+        right: merged.right,
+        bottom: merged.bottom,
+        left: merged.left,
+    })?;
+    session.engine.set_fold_posture(session.fold_posture)
 }
 
 /// Export an `FHMC` continuity packet through the thread-local host singleton (`exportContinuityFhmc`).
@@ -1116,17 +1192,13 @@ fn build_demo_fuic_commands(
     let header_h = (usable_h * 0.14).clamp(24.0, 76.0);
     let card_h = (usable_h - header_h - gap).max(24.0);
     let c_pad = (card_h * 0.08).clamp(6.0, 24.0);
-    let inner_w = (content_w - c_pad * 2.0).max(20.0);
     let inner_h = (card_h - c_pad * 2.0).max(16.0);
     let (card_gap, bar_h, tile_h, input_h, cta_h) = compute_demo_card_heights(inner_h, gap);
-    let tile_w = ((inner_w - gap) * 0.5).max(12.0);
     let t_pad = (tile_h * 0.12).clamp(4.0, 16.0);
-    let tile_bar_w = (tile_w - t_pad * 2.0).max(8.0) * 0.65;
     let small_bar_h = (tile_h * 0.16).clamp(4.0, 12.0);
     let badge_w = (content_w * 0.16).clamp(16.0, 64.0);
     let badge_h = (header_h * 0.34).clamp(6.0, 18.0);
     let h_pad = (header_h * 0.22).clamp(6.0, 20.0);
-    let footer_w = (content_w * 0.36).max(24.0);
 
     let root = CommandNodeId(base_id);
     let header = CommandNodeId(base_id + 1);
@@ -1186,8 +1258,14 @@ fn build_demo_fuic_commands(
                     justify: Some(LayoutJustify::SpaceBetween),
                     align_self: None,
                 },
-                ModifierOp::Width(SizeSpec::Fixed(content_w)),
+                ModifierOp::Width(SizeSpec::Percent(1.0)),
                 ModifierOp::Height(SizeSpec::Fixed(header_h)),
+                ModifierOp::Flex {
+                    grow: None,
+                    shrink: Some(1.0),
+                    basis: None,
+                    wrap: None,
+                },
                 ModifierOp::Padding(Insets {
                     top: 0.0,
                     right: h_pad,
@@ -1248,8 +1326,13 @@ fn build_demo_fuic_commands(
                     justify: Some(LayoutJustify::SpaceBetween),
                     align_self: None,
                 },
-                ModifierOp::Width(SizeSpec::Fixed(content_w)),
-                ModifierOp::Height(SizeSpec::Fixed(card_h)),
+                ModifierOp::Width(SizeSpec::Percent(1.0)),
+                ModifierOp::Flex {
+                    grow: Some(1.0),
+                    shrink: Some(1.0),
+                    basis: Some(SizeSpec::Fixed(0.0)),
+                    wrap: None,
+                },
                 ModifierOp::Padding(uniform_insets(c_pad)),
                 ModifierOp::Gap(card_gap),
                 ModifierOp::Background(role_color(ColorRole::Surface)),
@@ -1266,8 +1349,14 @@ fn build_demo_fuic_commands(
             id: accent_bar,
             mode: ModifierMode::Replace,
             ops: vec![
-                ModifierOp::Width(SizeSpec::Fixed((inner_w * 0.45).max(16.0))),
+                ModifierOp::Width(SizeSpec::Percent(0.45)),
                 ModifierOp::Height(SizeSpec::Fixed(bar_h)),
+                ModifierOp::Flex {
+                    grow: None,
+                    shrink: Some(1.0),
+                    basis: None,
+                    wrap: None,
+                },
                 ModifierOp::Background(role_color(ColorRole::Accent)),
                 ModifierOp::CornerRadius(uniform_radius(4.0)),
             ],
@@ -1282,8 +1371,13 @@ fn build_demo_fuic_commands(
             mode: ModifierMode::Replace,
             ops: vec![
                 ModifierOp::Direction(LayoutDirection::Row),
-                ModifierOp::Width(SizeSpec::Fixed(inner_w)),
-                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Width(SizeSpec::Percent(1.0)),
+                ModifierOp::Flex {
+                    grow: Some(1.0),
+                    shrink: Some(1.0),
+                    basis: Some(SizeSpec::Fixed(0.0)),
+                    wrap: None,
+                },
                 ModifierOp::Gap(gap),
             ],
         },
@@ -1297,8 +1391,13 @@ fn build_demo_fuic_commands(
             mode: ModifierMode::Replace,
             ops: vec![
                 ModifierOp::Direction(LayoutDirection::Column),
-                ModifierOp::Width(SizeSpec::Fixed(tile_w)),
-                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Height(SizeSpec::Percent(1.0)),
+                ModifierOp::Flex {
+                    grow: Some(1.0),
+                    shrink: Some(1.0),
+                    basis: Some(SizeSpec::Fixed(0.0)),
+                    wrap: None,
+                },
                 ModifierOp::Padding(uniform_insets(t_pad)),
                 ModifierOp::Gap(6.0),
                 ModifierOp::Background(role_color(ColorRole::Elevated)),
@@ -1315,7 +1414,7 @@ fn build_demo_fuic_commands(
             id: tile_a_bar,
             mode: ModifierMode::Replace,
             ops: vec![
-                ModifierOp::Width(SizeSpec::Fixed(tile_bar_w)),
+                ModifierOp::Width(SizeSpec::Percent(0.65)),
                 ModifierOp::Height(SizeSpec::Fixed(small_bar_h)),
                 ModifierOp::Background(role_color(ColorRole::Success)),
                 ModifierOp::CornerRadius(uniform_radius(3.0)),
@@ -1351,8 +1450,13 @@ fn build_demo_fuic_commands(
             mode: ModifierMode::Replace,
             ops: vec![
                 ModifierOp::Direction(LayoutDirection::Column),
-                ModifierOp::Width(SizeSpec::Fixed(tile_w)),
-                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Height(SizeSpec::Percent(1.0)),
+                ModifierOp::Flex {
+                    grow: Some(1.0),
+                    shrink: Some(1.0),
+                    basis: Some(SizeSpec::Fixed(0.0)),
+                    wrap: None,
+                },
                 ModifierOp::Padding(uniform_insets(t_pad)),
                 ModifierOp::Gap(6.0),
                 ModifierOp::Background(role_color(ColorRole::Elevated)),
@@ -1369,7 +1473,7 @@ fn build_demo_fuic_commands(
             id: tile_b_bar,
             mode: ModifierMode::Replace,
             ops: vec![
-                ModifierOp::Width(SizeSpec::Fixed(tile_bar_w)),
+                ModifierOp::Width(SizeSpec::Percent(0.65)),
                 ModifierOp::Height(SizeSpec::Fixed(small_bar_h)),
                 ModifierOp::Background(role_color(ColorRole::Info)),
                 ModifierOp::CornerRadius(uniform_radius(3.0)),
@@ -1384,8 +1488,14 @@ fn build_demo_fuic_commands(
             id: quick_note,
             mode: ModifierMode::Replace,
             ops: vec![
-                ModifierOp::Width(SizeSpec::Fixed(inner_w)),
+                ModifierOp::Width(SizeSpec::Percent(1.0)),
                 ModifierOp::Height(SizeSpec::Fixed(input_h)),
+                ModifierOp::Flex {
+                    grow: None,
+                    shrink: Some(1.0),
+                    basis: None,
+                    wrap: None,
+                },
                 ModifierOp::Padding(Insets {
                     top: 0.0,
                     right: t_pad,
@@ -1420,8 +1530,14 @@ fn build_demo_fuic_commands(
                     justify: Some(LayoutJustify::Center),
                     align_self: None,
                 },
-                ModifierOp::Width(SizeSpec::Fixed(footer_w.max(inner_w * 0.6))),
+                ModifierOp::Width(SizeSpec::Percent(0.6)),
                 ModifierOp::Height(SizeSpec::Fixed(cta_h)),
+                ModifierOp::Flex {
+                    grow: None,
+                    shrink: Some(1.0),
+                    basis: None,
+                    wrap: None,
+                },
                 ModifierOp::Background(role_color(ColorRole::Accent)),
                 ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border)),
                 ModifierOp::CornerRadius(uniform_radius(12.0)),
@@ -2061,42 +2177,185 @@ mod tests {
                 "root gap changed at {w}x{h}: {root_gap} vs {outer_gap}"
             );
 
-            let (card_gap, card_pad_y) = gap_and_pad_y(&cmds, card);
-            let card_h = fixed_height(&cmds, card);
-            let inner_h = (card_h - card_pad_y).max(16.0);
+            // Execute through a real FrameEngine so flexible Percent/Flex sizing is verified.
+            let mut engine = FrameEngine::new(Size {
+                width: w,
+                height: h,
+            });
+            let graph = ReactiveGraph::new();
+            let mut exec = UiCommandExecutor::new();
+            let mounted = build_demo_fuic_commands(
+                Size {
+                    width: w,
+                    height: h,
+                },
+                None,
+                base_id,
+            );
+            let root_cmd = exec.apply_batch(&mut engine, &mounted).unwrap();
+            let root_node = exec.node_id(root_cmd).unwrap();
+            let _ = engine.tick(&graph, root_node).unwrap();
+
+            let card_rect = engine.world_rect(exec.node_id(card).unwrap()).unwrap();
+            for (name, cid) in [
+                ("accent_bar", accent_bar),
+                ("tiles_row", tiles_row),
+                ("quick_note", quick_note),
+                ("cta_btn", cta_btn),
+            ] {
+                let r = engine.world_rect(exec.node_id(cid).unwrap()).unwrap();
+                assert!(
+                    r.height > 0.0,
+                    "{name} height must be > 0 at {w}x{h}: {r:?}"
+                );
+                assert!(
+                    r.y + r.height <= card_rect.y + card_rect.height + 1.0,
+                    "{name} overflowed card at {w}x{h}: child={r:?} card={card_rect:?}"
+                );
+            }
             let bar_h = fixed_height(&cmds, accent_bar);
-            let tile_h = fixed_height(&cmds, tiles_row);
             let input_h = fixed_height(&cmds, quick_note);
             let cta_h = fixed_height(&cmds, cta_btn);
-
-            for (name, val) in [
-                ("card_gap", card_gap),
-                ("bar_h", bar_h),
-                ("tile_h", tile_h),
-                ("input_h", input_h),
-                ("cta_h", cta_h),
-            ] {
-                assert!(val > 0.0, "{name} must be > 0 at {w}x{h}, got {val}");
-            }
-
-            let stack_h = bar_h + tile_h + input_h + cta_h + 3.0 * card_gap;
-            assert!(
-                stack_h <= inner_h + 1e-4,
-                "card stack overflow at {w}x{h}: stack={stack_h} > inner_h={inner_h}"
-            );
-
-            if inner_h >= 96.0 {
-                let exp_bar = (inner_h * 0.08).clamp(6.0, 18.0);
-                let exp_input = (inner_h * 0.16).clamp(20.0, 44.0);
-                let exp_cta = (inner_h * 0.24).clamp(24.0, 52.0);
-                let exp_tile =
-                    (inner_h - exp_bar - exp_input - exp_cta - outer_gap * 3.0).max(18.0);
-                assert!((card_gap - outer_gap).abs() <= 1e-4);
-                assert!((bar_h - exp_bar).abs() <= 1e-4);
-                assert!((tile_h - exp_tile).abs() <= 1e-4);
-                assert!((input_h - exp_input).abs() <= 1e-4);
-                assert!((cta_h - exp_cta).abs() <= 1e-4);
-            }
+            assert!(bar_h > 0.0 && input_h > 0.0 && cta_h > 0.0);
         }
+    }
+
+    #[test]
+    fn on_avoid_area_and_fold_posture_drive_root_layout_and_trigger_tick() {
+        let mut host = OhosNapiHost::new();
+        let sid = host.create_session(390, 844, 0xBEEF).unwrap();
+        host.mount_demo(sid, false).unwrap();
+        let _ = host.tick_session(sid).unwrap();
+
+        let demo_root = host.session_ref(sid).unwrap().demo_root.unwrap();
+        let quick_note_cmd = CommandNodeId(demo_root.0 + 13);
+        let quick_note_before = host
+            .session_ref(sid)
+            .unwrap()
+            .executor
+            .node_id(quick_note_cmd)
+            .unwrap();
+
+        // Focus Quick Note via Tab and type text.
+        host.dispatch_key(sid, forma_platform::harmonyos::keymap::KEYCODE_TAB, 0, true)
+            .unwrap();
+        let _ = host.tick_session(sid).unwrap();
+        assert!(host.dispatch_text_input(sid, "hello").unwrap());
+        let _ = host.tick_session(sid).unwrap();
+
+        let text_before = host
+            .session_ref(sid)
+            .unwrap()
+            .engine
+            .leaf_text(quick_note_before)
+            .map(|l| l.content.clone());
+        assert_eq!(text_before.as_deref(), Some("hello"));
+
+        // Inject cutout + IME keyboard inset; must trigger tick WITHOUT re-mounting demo.
+        host.on_avoid_area(
+            sid,
+            r#"{"type":"cutout","top":44,"right":0,"bottom":0,"left":0}"#,
+        )
+        .unwrap();
+        host.on_avoid_area(
+            sid,
+            r#"{"type":"ime","top":0,"right":0,"bottom":280,"left":0}"#,
+        )
+        .unwrap();
+        assert!(host.session_ref(sid).unwrap().needs_tick);
+        let _ = host.tick_session(sid).unwrap();
+
+        // NodeId, focus, and typed text remain 100% preserved.
+        let quick_note_after = host
+            .session_ref(sid)
+            .unwrap()
+            .executor
+            .node_id(quick_note_cmd)
+            .unwrap();
+        assert_eq!(quick_note_after, quick_note_before);
+        assert_eq!(
+            host.session_ref(sid).unwrap().engine.focus(),
+            Some(quick_note_before)
+        );
+        assert_eq!(
+            host.session_ref(sid)
+                .unwrap()
+                .engine
+                .leaf_text(quick_note_after)
+                .map(|l| l.content.as_str()),
+            Some("hello")
+        );
+
+        let root_node = host
+            .session_ref(sid)
+            .unwrap()
+            .executor
+            .node_id(demo_root)
+            .unwrap();
+        let root_layout = host
+            .session_ref(sid)
+            .unwrap()
+            .engine
+            .cache()
+            .final_layout(root_node)
+            .unwrap();
+        let expected_pad = (390.0_f32.min(844.0) * 0.05).clamp(8.0, 28.0);
+        assert!(
+            (root_layout.padding.top - (expected_pad + 44.0)).abs() <= 1.0,
+            "padding.top={} expected={}",
+            root_layout.padding.top,
+            expected_pad + 44.0
+        );
+        assert!(
+            (root_layout.padding.bottom - (expected_pad + 280.0)).abs() <= 1.0,
+            "padding.bottom={} expected={}",
+            root_layout.padding.bottom,
+            expected_pad + 280.0
+        );
+        let (_, inset_y) = host.root_content_inset(sid).unwrap();
+        assert!((inset_y - (expected_pad + 44.0)).abs() <= 1.0);
+
+        // Flexible demo children remain strictly inside the inset root box.
+        let card_node = host
+            .session_ref(sid)
+            .unwrap()
+            .executor
+            .node_id(CommandNodeId(demo_root.0 + 4))
+            .unwrap();
+        let card_rect = host
+            .session_ref(sid)
+            .unwrap()
+            .engine
+            .world_rect(card_node)
+            .unwrap();
+        assert!(card_rect.y >= expected_pad + 44.0 - 1.0);
+        assert!(card_rect.y + card_rect.height <= 844.0 - 280.0 - expected_pad + 1.0);
+
+        // Zero-area hinge matches None.
+        let none_posture = FoldPosture {
+            is_foldable: true,
+            state: forma_kernel::FoldState::HalfOpened,
+            hinge_rect: None,
+        };
+        host.on_fold_posture(sid, none_posture).unwrap();
+        let _ = host.tick_session(sid).unwrap();
+        let base_inset = host.root_content_inset(sid).unwrap();
+
+        host.on_fold_posture(
+            sid,
+            FoldPosture {
+                hinge_rect: Some(Rect {
+                    x: 195.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 844.0,
+                }),
+                ..none_posture
+            },
+        )
+        .unwrap();
+        let _ = host.tick_session(sid).unwrap();
+        assert_eq!(host.root_content_inset(sid).unwrap(), base_inset);
+        assert_eq!(host.fold_posture(sid).unwrap().hinge_rect, None);
     }
 }

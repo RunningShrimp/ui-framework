@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{
-    AccessKitTreeUpdate, ColorScheme, ContrastMode, FormaError, NodeId, TreeUpdate,
+    AccessKitTreeUpdate, ColorScheme, ContrastMode, FoldPosture, FormaError, NodeId, TreeUpdate,
 };
 use forma_platform::android::{
     AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface, LifecycleAction,
@@ -33,7 +33,7 @@ use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
     HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
-    pack_node_id, safe_area_from_android, sanitize_dpr,
+    fold_posture_from_jni, pack_node_id, safe_area_from_android, sanitize_dpr,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -378,6 +378,7 @@ struct HostRuntime {
     display_dpr: f32,
     pending_events: Vec<NativeEvent>,
     pending_safe_area: Option<AndroidSafeInsets>,
+    pending_fold_posture: Option<FoldPosture>,
     pending_env: Vec<AndroidEnvironmentEvent>,
     pending_session_events: Vec<SessionEvent>,
     dirty: bool,
@@ -394,6 +395,7 @@ impl HostRuntime {
             display_dpr: 1.0,
             pending_events: Vec::new(),
             pending_safe_area: None,
+            pending_fold_posture: None,
             pending_env: Vec::new(),
             pending_session_events: Vec::new(),
             dirty: false,
@@ -429,6 +431,7 @@ fn apply_route_hash(
     host: &mut HostState,
     hash: &str,
     live_safe_area: SafeAreaInsets,
+    live_fold_posture: FoldPosture,
 ) -> Result<(), FormaError> {
     let prev_tab = host.app.mobile_tab();
     let prev_palette = host.app.command_palette_open();
@@ -444,6 +447,7 @@ fn apply_route_hash(
         host.metrics.dpr,
     )?;
     next_app.set_safe_area(live_safe_area)?;
+    next_app.set_fold_posture(live_fold_posture)?;
     next_app.set_mobile_tab(prev_tab)?;
     if next_app.command_palette_open() != prev_palette {
         next_app.toggle_command_palette()?;
@@ -563,6 +567,8 @@ fn boot(
     if let Some(insets) = rt.pending_safe_area {
         surface.set_safe_area(insets);
     }
+    let fold_posture = rt.pending_fold_posture.unwrap_or_default();
+    let _ = surface.set_fold_posture(fold_posture);
     for env_event in rt.pending_env.drain(..) {
         surface.push_environment_event(env_event);
     }
@@ -597,6 +603,7 @@ fn boot(
         };
         app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
         app.set_safe_area(safe_area)?;
+        app.set_fold_posture(fold_posture)?;
         let (query, stack) = match HostPayload::decode_json(&snap.payload_json) {
             Some(payload) => {
                 app.set_mobile_tab(payload.mobile_tab)?;
@@ -620,6 +627,7 @@ fn boot(
             safe_area,
         )?;
         app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
+        app.set_fold_posture(fold_posture)?;
         let sid = rt.next_session_id;
         rt.next_session_id = rt.next_session_id.saturating_add(1).max(1);
         let stack = RouteStack::new(app.router_hash());
@@ -647,7 +655,7 @@ fn boot(
 
     for event in std::mem::take(&mut rt.pending_session_events) {
         if let Some(prev_hash) = apply_session_event(&mut host.route_stack, event) {
-            apply_route_hash(&mut host, &prev_hash, safe_area)?;
+            apply_route_hash(&mut host, &prev_hash, safe_area, fold_posture)?;
         }
     }
 
@@ -1173,6 +1181,45 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSafeArea
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnFoldPosture(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    is_foldable: u8,
+    state: i32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) {
+    catch_jni(c"e2e_panic nativeOnFoldPosture", (), || {
+        let Some(posture) = fold_posture_from_jni(is_foldable != 0, state, x, y, width, height)
+        else {
+            return;
+        };
+        let _ = with_runtime(|rt| {
+            rt.pending_fold_posture = Some(posture);
+            if let Some(host) = rt.host.as_mut() {
+                if let Err(err) = host.surface.set_fold_posture(posture) {
+                    e2e_log(&format!("e2e_fold_surface_err {err:?}"));
+                }
+                match host.app.set_fold_posture(posture) {
+                    Ok(()) => {
+                        rt.dirty = true;
+                    }
+                    Err(err) => {
+                        e2e_log(&format!("e2e_fold_posture_err {err:?}"));
+                    }
+                }
+            }
+            e2e_log(&format!(
+                "e2e_fold_posture foldable={} state={state} x={x:.1} y={y:.1} w={width:.1} h={height:.1}",
+                posture.is_foldable
+            ));
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnBackInvoked(
     _env: *mut jni::JNIEnv,
     _cls: jni::JClass,
@@ -1189,6 +1236,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnBackInvo
                         host,
                         &prev_hash,
                         safe_area_from_android(rt.pending_safe_area),
+                        rt.pending_fold_posture.unwrap_or_default(),
                     ) {
                         e2e_log(&format!("e2e_back_err {err:?}"));
                     } else {

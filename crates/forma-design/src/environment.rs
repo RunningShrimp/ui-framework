@@ -192,6 +192,37 @@ impl SafeAreaInsets {
             | Platform::Web => Self::zero(),
         }
     }
+
+    /// Validate that all four edges are finite and non-negative.
+    ///
+    /// # Errors
+    /// Returns [`forma_kernel::FormaError::InvalidOperation`] if any edge is NaN, infinite, or negative.
+    pub fn validate(&self) -> Result<(), forma_kernel::FormaError> {
+        let edges = [self.top, self.right, self.bottom, self.left];
+        if edges.iter().any(|&v| !v.is_finite() || v < 0.0) {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: alloc::string::String::from(
+                    "safe area insets must be finite and non-negative",
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Return a validated copy with `-0.0` normalized to `+0.0` on all four edges.
+    ///
+    /// # Errors
+    /// Returns [`forma_kernel::FormaError::InvalidOperation`] if any edge is NaN, infinite, or negative.
+    pub fn validated_normalized(self) -> Result<Self, forma_kernel::FormaError> {
+        self.validate()?;
+        let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+        Ok(Self {
+            top: norm(self.top),
+            right: norm(self.right),
+            bottom: norm(self.bottom),
+            left: norm(self.left),
+        })
+    }
 }
 
 /// 裁决结果。
@@ -664,6 +695,47 @@ mod tests {
                 SafeAreaInsets::zero(),
                 "{desktop:?}"
             );
+        }
+    }
+
+    #[test]
+    fn safe_area_insets_validate_rejects_negative_and_non_finite() {
+        let valid = SafeAreaInsets {
+            top: 44.0,
+            right: -0.0,
+            bottom: 300.0,
+            left: 12.0,
+        };
+        assert!(valid.validate().is_ok());
+        let norm = valid.validated_normalized().unwrap();
+        assert_eq!(norm.top, 44.0);
+        assert_eq!(norm.right.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(norm.bottom, 300.0);
+        assert_eq!(norm.left, 12.0);
+
+        for bad in [
+            SafeAreaInsets {
+                top: -1.0,
+                ..SafeAreaInsets::zero()
+            },
+            SafeAreaInsets {
+                right: f32::NAN,
+                ..SafeAreaInsets::zero()
+            },
+            SafeAreaInsets {
+                bottom: f32::INFINITY,
+                ..SafeAreaInsets::zero()
+            },
+            SafeAreaInsets {
+                left: f32::NEG_INFINITY,
+                ..SafeAreaInsets::zero()
+            },
+        ] {
+            assert!(matches!(
+                bad.validate(),
+                Err(forma_kernel::FormaError::InvalidOperation { .. })
+            ));
+            assert!(bad.validated_normalized().is_err());
         }
     }
 }

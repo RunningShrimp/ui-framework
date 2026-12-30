@@ -28,6 +28,25 @@ public final class FormaUniffiBridge: Sendable {
         try session.tick()
     }
 
+    /// Forwards unswapped physical safe-area insets (dp) into the live Rust session
+    /// and best-effort into `iosSurface` (`safeAreaInsets` excludes the UIKit software keyboard,
+    /// which remains deferred under `PENDING-HARDWARE-IOS`).
+    public func setSafeArea(top: Double, right: Double, bottom: Double, left: Double) throws {
+        let insets = FfiEdgeInsets(
+            top: Float(top),
+            right: Float(right),
+            bottom: Float(bottom),
+            left: Float(left)
+        )
+        try session.setSafeArea(insets: insets)
+        try? iosSurface.setSafeArea(insets: insets)
+    }
+
+    /// Forwards foldable posture and optional physical hinge rectangle into the live Rust session.
+    public func setFoldPosture(_ posture: FfiFoldPosture) throws {
+        try session.setFoldPosture(posture: posture)
+    }
+
     /// Queries the nearest UTF-16 offset in `text` for a world-space point `(x, y)`.
     public func closestUtf16Offset(
         nodeId: UInt64,

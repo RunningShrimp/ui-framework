@@ -1,9 +1,9 @@
 //! 文本/字形缓存、场景图与无障碍/事件总线/后端命令以及视觉主题门面。
 
-use forma_design::{BoxShadowSpec, FocusRingSpec};
+use forma_design::{BoxShadowSpec, FocusRingSpec, SafeAreaInsets};
 use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, ColorRole, DirtyFlags, DispatchReport,
-    EnvironmentSignal, EventPhase, EventType, FormaError, InputSource, InsertPos, Key,
+    EnvironmentSignal, EventPhase, EventType, FoldPosture, FormaError, InputSource, InsertPos, Key,
     LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer, Rect, RenderBackend,
     ResolvedMaterial, ResolvedTokenSet, Role, Stroke, SurfaceRole, TreeUpdate, UiEvent,
 };
@@ -17,6 +17,58 @@ use crate::modifier::{
 use crate::paint::CustomPaint;
 use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
 use crate::visual::NodeTokenInfo;
+
+/// Resolve physical `(top, right, bottom, left)` root insets merging `safe_area` with any active
+/// foldable hinge crease (`SPEC-V4-04-R5`).
+///
+/// Hardware `left`/`right` edges and interior vertical-hinge tie-breaking always use physical
+/// screen coordinates (never mirrored under `LayoutDirection::Rtl`).
+#[must_use]
+pub fn resolve_effective_root_insets(
+    safe_area: SafeAreaInsets,
+    posture: FoldPosture,
+    viewport: Size<f32>,
+) -> SafeAreaInsets {
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let mut out = SafeAreaInsets {
+        top: sanitize(safe_area.top),
+        right: sanitize(safe_area.right),
+        bottom: sanitize(safe_area.bottom),
+        left: sanitize(safe_area.left),
+    };
+    let Some(hinge) = posture.effective_hinge_rect(viewport.width, viewport.height) else {
+        return out;
+    };
+    const EDGE_EPS: f32 = 0.5;
+    if hinge.height >= hinge.width {
+        if hinge.x <= EDGE_EPS && hinge.x + hinge.width < viewport.width - EDGE_EPS {
+            out.left = out.left.max(hinge.x + hinge.width);
+        } else if hinge.x + hinge.width >= viewport.width - EDGE_EPS && hinge.x > EDGE_EPS {
+            out.right = out.right.max(viewport.width - hinge.x);
+        } else {
+            let leading_usable = (hinge.x - out.left).max(0.0);
+            let trailing_usable = ((viewport.width - out.right) - (hinge.x + hinge.width)).max(0.0);
+            if leading_usable >= trailing_usable {
+                out.right = out.right.max(viewport.width - hinge.x);
+            } else {
+                out.left = out.left.max(hinge.x + hinge.width);
+            }
+        }
+    } else if hinge.y <= EDGE_EPS && hinge.y + hinge.height < viewport.height - EDGE_EPS {
+        out.top = out.top.max(hinge.y + hinge.height);
+    } else if hinge.y + hinge.height >= viewport.height - EDGE_EPS && hinge.y > EDGE_EPS {
+        out.bottom = out.bottom.max(viewport.height - hinge.y);
+    } else {
+        let top_usable = (hinge.y - out.top).max(0.0);
+        let bottom_usable = ((viewport.height - out.bottom) - (hinge.y + hinge.height)).max(0.0);
+        if top_usable >= bottom_usable {
+            out.bottom = out.bottom.max(viewport.height - hinge.y);
+        } else {
+            out.top = out.top.max(hinge.y + hinge.height);
+        }
+    }
+    out
+}
 
 impl FrameEngine {
     // -----------------------------------------------------------------------
@@ -907,6 +959,72 @@ impl FrameEngine {
             self.scene.mark_structure_dirty();
         }
         Ok(())
+    }
+
+    /// Update live safe-area insets (including IME keyboard inset) and mark layout dirty if changed.
+    /// Normalizes `-0.0` to `+0.0`; rejects negative or non-finite values without mutating prior state.
+    pub fn set_safe_area(&mut self, insets: SafeAreaInsets) -> Result<(), FormaError> {
+        let normalized = insets.validated_normalized()?;
+        if self.safe_area != normalized {
+            self.safe_area = normalized;
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    /// Read the current raw live safe-area insets (`Copy`, flat).
+    #[must_use]
+    pub const fn safe_area(&self) -> SafeAreaInsets {
+        self.safe_area
+    }
+
+    /// Update foldable posture and optional hinge rectangle; normalizes `-0.0` and zero-area rects,
+    /// and marks layout dirty only when the effective posture changes. Rejects non-finite or
+    /// negative-size `hinge_rect` without mutating prior state.
+    pub fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        let canonical = posture.canonicalized();
+        let prev_eff = (
+            self.fold_posture.is_foldable,
+            self.fold_posture.state,
+            self.fold_posture
+                .effective_hinge_rect(self.viewport.width, self.viewport.height),
+        );
+        let next_eff = (
+            canonical.is_foldable,
+            canonical.state,
+            canonical.effective_hinge_rect(self.viewport.width, self.viewport.height),
+        );
+        self.fold_posture = canonical;
+        if prev_eff != next_eff {
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    /// Read the current canonicalized foldable posture (`Copy`, flat).
+    #[must_use]
+    pub const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
+    }
+
+    /// Return the active viewport-intersecting hinge rect, or `None` when absent/zero-area/closed/full.
+    #[must_use]
+    pub fn effective_hinge_rect(&self) -> Option<Rect> {
+        self.fold_posture
+            .effective_hinge_rect(self.viewport.width, self.viewport.height)
+    }
+
+    /// Return the merged `(top, right, bottom, left)` insets injected into root layout this frame.
+    #[must_use]
+    pub fn effective_root_insets(&self) -> SafeAreaInsets {
+        resolve_effective_root_insets(self.safe_area, self.fold_posture, self.viewport)
+    }
+
+    /// Read a node's `(left, top)` content inset from the current `GeometryIndex`.
+    #[must_use]
+    pub fn content_inset(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.geometry.get(node).map(|entry| entry.content_inset)
     }
 
     // -----------------------------------------------------------------------

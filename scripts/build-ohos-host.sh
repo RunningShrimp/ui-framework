@@ -266,6 +266,7 @@ echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue)
 echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
 cat > "$WORK_DIR/EntryAbility.js" <<EOF
 import UIAbility from '@ohos:app.ability.UIAbility';
+import display from '@ohos:display';
 import hilog from '@ohos:hilog';
 import window from '@ohos:window';
 
@@ -299,6 +300,15 @@ function avoidAreaTypeName(areaType) {
     if (areaType === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) return 'navigation';
   }
   return 'system';
+}
+
+function foldStateCode(status) {
+  if (display && display.FoldStatus) {
+    if (status === display.FoldStatus.FOLD_STATUS_EXPANDED) return 1;
+    if (status === display.FoldStatus.FOLD_STATUS_HALF_FOLDED) return 2;
+    if (status === display.FoldStatus.FOLD_STATUS_FOLDED) return 3;
+  }
+  return 0;
 }
 
 export default class EntryAbility extends UIAbility {
@@ -372,6 +382,32 @@ export default class EntryAbility extends UIAbility {
               this.formaHost.onWindowResize(size.width, size.height);
             }
           });
+          if (display && typeof display.isFoldable === 'function' &&
+              this.formaHost && typeof this.formaHost.onFoldPosture === 'function') {
+            const pushFold = (status) => {
+              try {
+                let x = 0, y = 0, w = 0, h = 0;
+                const region = typeof display.getCurrentFoldCreaseRegion === 'function'
+                  ? display.getCurrentFoldCreaseRegion()
+                  : undefined;
+                if (region && region.creaseRects && region.creaseRects.length > 0) {
+                  const first = region.creaseRects[0];
+                  x = first.left || 0;
+                  y = first.top || 0;
+                  w = first.width || 0;
+                  h = first.height || 0;
+                }
+                this.formaHost.onFoldPosture(true, foldStateCode(status), x, y, w, h);
+              } catch (_) {}
+            };
+            try {
+              if (display.isFoldable()) {
+                pushFold(display.getFoldStatus());
+                display.on('foldStatusChange', (status) => pushFold(status));
+                this.foldListenerRegistered = true;
+              }
+            } catch (_) {}
+          }
         } catch (err2) {
           hilog.error(LOG_DOMAIN, LOG_TAG, 'window listener setup failed: %{public}s', String(err2));
         }
@@ -390,6 +426,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy() {
+    if (this.foldListenerRegistered) {
+      try {
+        display.off('foldStatusChange');
+      } catch (_) {}
+      this.foldListenerRegistered = false;
+    }
     if (this.mainWindow) {
       try {
         this.mainWindow.off('avoidAreaChange');

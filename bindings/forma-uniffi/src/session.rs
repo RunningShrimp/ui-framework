@@ -20,9 +20,9 @@ use serde_json::json;
 
 use crate::error::FormaFfiError;
 use crate::types::{
-    FfiDragPhase, FfiFrameReport, FfiKey, FfiModifiers, FfiPixelBuffer, FfiPlatform,
-    FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiTextGeometrySnapshot, FfiThemeMode,
-    pack_node_id, unpack_node_id,
+    FfiDragPhase, FfiEdgeInsets, FfiFoldPosture, FfiFrameReport, FfiKey, FfiModifiers,
+    FfiPixelBuffer, FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens,
+    FfiTextGeometrySnapshot, FfiThemeMode, pack_node_id, unpack_node_id,
 };
 
 /// Host-implemented push handler invoked for `FUIC` / `FUEV` events during `FormaSession::tick`.
@@ -212,6 +212,20 @@ enum SessionCmd {
         x: f32,
         y: f32,
         reply: Reply<Option<u32>>,
+    },
+    SafeArea {
+        reply: Reply<FfiEdgeInsets>,
+    },
+    SetSafeArea {
+        insets: FfiEdgeInsets,
+        reply: Reply<()>,
+    },
+    FoldPosture {
+        reply: Reply<FfiFoldPosture>,
+    },
+    SetFoldPosture {
+        posture: FfiFoldPosture,
+        reply: Reply<()>,
     },
     SetActionHandler {
         handler: Option<Arc<dyn FfiActionHandler>>,
@@ -531,6 +545,28 @@ impl ActorState {
                         .closest_text_byte_index(id, x, y)
                         .and_then(|b| u32::try_from(b).ok()))
                 };
+                let _ = reply.send(res);
+            }
+            SessionCmd::SafeArea { reply } => {
+                let _ = reply.send(Ok(self.engine.safe_area().into()));
+            }
+            SessionCmd::SetSafeArea { insets, reply } => {
+                let res = self.engine.set_safe_area(insets.into()).map_err(|e| {
+                    FormaFfiError::InvalidInput {
+                        message: e.to_string(),
+                    }
+                });
+                let _ = reply.send(res);
+            }
+            SessionCmd::FoldPosture { reply } => {
+                let _ = reply.send(Ok(self.engine.fold_posture().into()));
+            }
+            SessionCmd::SetFoldPosture { posture, reply } => {
+                let res = self.engine.set_fold_posture(posture.into()).map_err(|e| {
+                    FormaFfiError::InvalidInput {
+                        message: e.to_string(),
+                    }
+                });
                 let _ = reply.send(res);
             }
             SessionCmd::SetActionHandler { handler, reply } => {
@@ -1077,6 +1113,26 @@ impl FormaSession {
             y,
             reply,
         })
+    }
+
+    /// Read the active live safe-area insets applied to root layout.
+    pub fn safe_area(&self) -> Result<FfiEdgeInsets, FormaFfiError> {
+        self.call(|reply| SessionCmd::SafeArea { reply })
+    }
+
+    /// Update live safe-area insets (including IME keyboard inset) on root layout.
+    pub fn set_safe_area(&self, insets: FfiEdgeInsets) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetSafeArea { insets, reply })
+    }
+
+    /// Read the active canonicalized foldable posture.
+    pub fn fold_posture(&self) -> Result<FfiFoldPosture, FormaFfiError> {
+        self.call(|reply| SessionCmd::FoldPosture { reply })
+    }
+
+    /// Update foldable posture and optional hinge rect (zero-area normalizes to `None`).
+    pub fn set_fold_posture(&self, posture: FfiFoldPosture) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetFoldPosture { posture, reply })
     }
 
     /// Register or clear a foreign push callback handler for `FUIC` / `FUEV` events.

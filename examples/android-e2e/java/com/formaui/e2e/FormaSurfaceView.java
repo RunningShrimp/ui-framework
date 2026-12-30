@@ -323,6 +323,24 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native void nativeOnTextInput(String text);
     private static native void nativeOnComposition(int phase, String text);
     static native void nativeOnSafeArea(float top, float right, float bottom, float left);
+    static native void nativeOnFoldPosture(
+            boolean isFoldable,
+            int state,
+            float x,
+            float y,
+            float width,
+            float height);
+
+    /** Pure-SDK entry point for hosts forwarding AndroidX {@code FoldingFeature} posture data. */
+    public static void dispatchFoldPosture(
+            boolean isFoldable,
+            int state,
+            float x,
+            float y,
+            float width,
+            float height) {
+        nativeOnFoldPosture(isFoldable, state, x, y, width, height);
+    }
     static native void nativeOnDisplayDensity(float density);
     static native void nativeOnBackInvoked();
     static native void nativeOnEnvironment(

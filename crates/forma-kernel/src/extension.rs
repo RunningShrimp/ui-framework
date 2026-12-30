@@ -59,6 +59,130 @@ pub struct Size<T> {
     pub height: T,
 }
 
+/// Normalize IEEE `-0.0` to `+0.0` so bitwise/equality checks never see signed-zero noise.
+#[inline]
+fn normalize_signed_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Foldable device posture state aligned with Android `FoldingFeature.State`
+/// and HarmonyOS `display.FoldStatus` (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum FoldState {
+    /// Posture not reported or not applicable (default for non-foldables).
+    #[default]
+    Unknown,
+    /// Unfolded flat (`EXPANDED` / `FLAT`).
+    Flat,
+    /// Partially folded tabletop/book posture (`HALF_FOLDED` / `HALF_OPENED`).
+    HalfOpened,
+    /// Folded shut on outer cover screen (`FOLDED`).
+    Closed,
+}
+
+/// Foldable display posture and optional physical hinge rectangle in logical coordinates
+/// (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct FoldPosture {
+    /// Whether the active device/display exposes a foldable hinge.
+    pub is_foldable: bool,
+    /// Current fold state.
+    pub state: FoldState,
+    /// Optional hinge/crease rectangle in the same coordinate space as root viewport.
+    pub hinge_rect: Option<Rect>,
+}
+
+impl FoldPosture {
+    /// Validate that any supplied `hinge_rect` has finite coordinates and non-negative size.
+    /// Zero-area rectangles (`width == 0.0 || height == 0.0`) are valid and normalize to `None`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any component is non-finite or width/height < 0.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if let Some(r) = self.hinge_rect {
+            let finite =
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+            if !finite || r.width < 0.0 || r.height < 0.0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "fold posture hinge_rect must be finite with non-negative size",
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a copy with `-0.0` normalized to `+0.0` in `hinge_rect`, and zero-area
+    /// `hinge_rect` (`width == 0.0 || height == 0.0`) canonicalized to `None`.
+    #[must_use]
+    pub fn canonicalized(self) -> Self {
+        let hinge_rect = self.hinge_rect.and_then(|r| {
+            let finite =
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+            if !finite || r.width <= 0.0 || r.height <= 0.0 {
+                None
+            } else {
+                Some(Rect {
+                    x: normalize_signed_zero(r.x),
+                    y: normalize_signed_zero(r.y),
+                    width: normalize_signed_zero(r.width),
+                    height: normalize_signed_zero(r.height),
+                })
+            }
+        });
+        Self {
+            is_foldable: self.is_foldable,
+            state: self.state,
+            hinge_rect,
+        }
+    }
+
+    /// Normalize a posture for layout: returns `None` when `!is_foldable`, `state == Closed`,
+    /// `hinge_rect` is `None`, invalid, zero-area (`width <= 0.0 || height <= 0.0`), does not
+    /// strictly intersect `(0, 0, viewport_w, viewport_h)`, or covers the full (or near-full)
+    /// viewport within `0.5` on both axes.
+    #[must_use]
+    pub fn effective_hinge_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<Rect> {
+        if !self.is_foldable
+            || self.state == FoldState::Closed
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w <= 0.0
+            || viewport_h <= 0.0
+        {
+            return None;
+        }
+        let r = self.hinge_rect?;
+        let finite =
+            r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+        if !finite || r.width <= 0.0 || r.height <= 0.0 {
+            return None;
+        }
+        let clipped = r.intersect(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport_w,
+            height: viewport_h,
+        })?;
+        // Guard against pathological full- or near-full-viewport creases leaving a sub-0.5px sliver.
+        let full_eps = if viewport_w > 1.0 && viewport_h > 1.0 {
+            0.5
+        } else {
+            0.0
+        };
+        if clipped.width >= viewport_w - full_eps && clipped.height >= viewport_h - full_eps {
+            return None;
+        }
+        Some(Rect {
+            x: normalize_signed_zero(clipped.x),
+            y: normalize_signed_zero(clipped.y),
+            width: normalize_signed_zero(clipped.width),
+            height: normalize_signed_zero(clipped.height),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. RenderBackend
 // ---------------------------------------------------------------------------
@@ -2008,5 +2132,109 @@ mod tests {
             MAX_CLIPBOARD_IMAGE_WIRE_BYTES,
             MAX_CLIPBOARD_IMAGE_BYTES + 64 * 1024
         );
+    }
+
+    #[test]
+    fn fold_posture_validate_and_effective_hinge_rect_rules() {
+        let valid_zero = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: -0.0,
+                y: 0.0,
+                width: -0.0,
+                height: 800.0,
+            }),
+        };
+        assert!(valid_zero.validate().is_ok());
+        assert_eq!(valid_zero.canonicalized().hinge_rect, None);
+        assert_eq!(valid_zero.effective_hinge_rect(800.0, 800.0), None);
+
+        let valid_hinge = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 390.0,
+                y: -0.0,
+                width: 20.0,
+                height: 800.0,
+            }),
+        };
+        let eff = valid_hinge.effective_hinge_rect(800.0, 800.0).unwrap();
+        assert_eq!(eff.x, 390.0);
+        assert_eq!(eff.y.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(eff.width, 20.0);
+        assert_eq!(eff.height, 800.0);
+
+        // Non-foldable or Closed ignores hinge rect.
+        let closed = FoldPosture {
+            state: FoldState::Closed,
+            ..valid_hinge
+        };
+        assert_eq!(closed.effective_hinge_rect(800.0, 800.0), None);
+        let non_foldable = FoldPosture {
+            is_foldable: false,
+            ..valid_hinge
+        };
+        assert_eq!(non_foldable.effective_hinge_rect(800.0, 800.0), None);
+
+        // Near-full-viewport degenerate hinge within 0.5px on both axes returns None.
+        let near_full = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 799.6,
+            }),
+        };
+        assert_eq!(near_full.effective_hinge_rect(800.0, 800.0), None);
+
+        // Negative width or non-finite coords fail validate() and return None.
+        for bad in [
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: -1.0,
+                height: 10.0,
+            },
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: f32::INFINITY,
+            },
+        ] {
+            let p = FoldPosture {
+                is_foldable: true,
+                state: FoldState::HalfOpened,
+                hinge_rect: Some(bad),
+            };
+            assert!(matches!(
+                p.validate(),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            assert_eq!(p.effective_hinge_rect(800.0, 800.0), None);
+        }
+
+        // Disjoint hinge returns None.
+        let disjoint = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 900.0,
+                y: 0.0,
+                width: 20.0,
+                height: 800.0,
+            }),
+        };
+        assert_eq!(disjoint.effective_hinge_rect(800.0, 800.0), None);
     }
 }

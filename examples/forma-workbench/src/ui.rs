@@ -18,14 +18,14 @@ use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
-    AccessibilityTree, Affine2D, BackendKind, ColorRole, FormaError, FrameStats, ImageBuffer,
-    ImageFit, Key, ListenerId, LuminanceStats, NodeId, Paint, PixelBuffer, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem, Stroke,
-    contrast_ratio,
+    AccessibilityTree, Affine2D, BackendKind, ColorRole, FoldPosture, FormaError, FrameStats,
+    ImageBuffer, ImageFit, Key, ListenerId, LuminanceStats, NodeId, Paint, PixelBuffer,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem,
+    Stroke, contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{CustomPaint, EngineInput, FrameEngine};
+use forma_runtime::{CustomPaint, EngineInput, FrameEngine, resolve_effective_root_insets};
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
@@ -312,6 +312,7 @@ pub struct WorkbenchApp {
     command_palette_open: bool,
     expanded_groups: BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     #[cfg(not(target_arch = "wasm32"))]
     attach_endpoint: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -409,6 +410,7 @@ impl WorkbenchApp {
         expanded_groups.insert(String::from("group-rust"));
         expanded_groups.insert(String::from("group-ts"));
 
+        let fold_posture = FoldPosture::default();
         let ctx = ShellRenderCtx {
             catalog: &catalog,
             preview: &preview,
@@ -419,6 +421,7 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups: &expanded_groups,
             safe_area,
+            fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: DEFAULT_ATTACH_ENDPOINT,
             #[cfg(not(target_arch = "wasm32"))]
@@ -430,6 +433,8 @@ impl WorkbenchApp {
         };
         let palette = ShellPalette::from_preview(&preview);
         apply_shell_theme(&mut shell_engine, &preview, &palette);
+        shell_engine.set_safe_area(safe_area)?;
+        shell_engine.set_fold_posture(fold_posture)?;
         let view = build_shell_view(&ctx, &palette);
         let shell_mounted = mount(&mut shell_engine, None, &view)?;
         sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
@@ -450,6 +455,7 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups,
             safe_area,
+            fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: String::from(DEFAULT_ATTACH_ENDPOINT),
             #[cfg(not(target_arch = "wasm32"))]
@@ -623,13 +629,33 @@ impl WorkbenchApp {
         self.sync_shell()
     }
 
-    /// Update the active shell [`SafeAreaInsets`] (for notch/home-indicator devices).
+    /// Update the active shell [`SafeAreaInsets`] (for notch/home-indicator/IME devices).
     ///
     /// # Errors
-    /// Returns [`FormaError`] if shell sync fails.
+    /// Returns [`FormaError`] if `safe_area` is invalid or shell sync fails.
     pub fn set_safe_area(&mut self, safe_area: SafeAreaInsets) -> Result<(), FormaError> {
-        self.safe_area = safe_area;
+        let normalized = safe_area.validated_normalized()?;
+        self.shell_engine.set_safe_area(normalized)?;
+        self.safe_area = normalized;
         self.sync_shell()
+    }
+
+    /// Update the active shell [`FoldPosture`] (for foldable hinge avoidance).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `posture` is invalid or shell sync fails.
+    pub fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        let canonical = posture.canonicalized();
+        self.shell_engine.set_fold_posture(canonical)?;
+        self.fold_posture = canonical;
+        self.sync_shell()
+    }
+
+    /// Read the active shell [`FoldPosture`].
+    #[must_use]
+    pub const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
     }
 
     /// Access the shell engine's live accessibility tree (for Web ARIA / native AX sync).
@@ -1524,6 +1550,7 @@ impl WorkbenchApp {
             command_palette_open: self.command_palette_open,
             expanded_groups: &self.expanded_groups,
             safe_area: self.safe_area,
+            fold_posture: self.fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: &self.attach_endpoint,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1560,6 +1587,7 @@ struct ShellRenderCtx<'a> {
     command_palette_open: bool,
     expanded_groups: &'a BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     #[cfg(not(target_arch = "wasm32"))]
     attach_endpoint: &'a str,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1778,12 +1806,24 @@ fn build_command_palette(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 
 fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
+    let usable_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let usable_h = (ctx.height as f32 - eff.top - eff.bottom).max(0.0);
     let compact_desk = ctx.width < 1080;
     let top_h = 46.0_f32;
-    let body_h = (ctx.height as f32 - top_h).max(200.0);
-    let left_w = if compact_desk { 212.0 } else { 244.0 };
-    let right_w = if compact_desk { 268.0 } else { 300.0 };
-    let center_w = (ctx.width as f32 - left_w - right_w).max(260.0);
+    let body_h = (usable_h - top_h).max(0.0);
+    let base_left_w: f32 = if compact_desk { 212.0 } else { 244.0 };
+    let base_right_w: f32 = if compact_desk { 268.0 } else { 300.0 };
+    let left_w = base_left_w.min(usable_w);
+    let right_w = base_right_w.min((usable_w - left_w).max(0.0));
+    let center_w = (usable_w - left_w - right_w).max(0.0);
 
     let pad_left = if pal.window_decoration == WindowDecoration::TrafficLeading {
         14.0
@@ -1801,7 +1841,7 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         .align(Align::Center)
         .justify(Justify::SpaceBetween)
         .with_gap(8.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(top_h)
         .padding_insets(forma_rust_dsl::view::EdgeInsets {
             top: 6.0,
@@ -1841,7 +1881,7 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let inspector = build_inspector_panel(ctx, pal, right_w, body_h);
 
     let main_row = Element::row(0.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(body_h)
         .push(sidebar)
         .push(center_stage)
@@ -1858,17 +1898,27 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 
 fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
+    let usable_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let usable_h = (ctx.height as f32 - eff.top - eff.bottom).max(0.0);
     let top_h = 46.0_f32;
-    let body_h = (ctx.height as f32 - top_h).max(200.0);
-    let left_w = 200.0_f32;
-    let right_w = (ctx.width as f32 - left_w).max(260.0);
+    let body_h = (usable_h - top_h).max(0.0);
+    let left_w = 200.0_f32.min(usable_w * 0.45);
+    let right_w = (usable_w - left_w).max(0.0);
 
     let top_bar = Element::new(Role::Navigation, "Workbench Tablet Bar")
         .direction(Direction::Row)
         .align(Align::Center)
         .justify(Justify::SpaceBetween)
         .with_gap(6.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(top_h)
         .padding_xy(10.0, 6.0)
         .fill(pal.chrome_bg)
@@ -1907,7 +1957,7 @@ fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     };
 
     let main_row = Element::row(0.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(body_h)
         .push(sidebar)
         .push(right_pane);
@@ -1924,12 +1974,18 @@ fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
     let active = ctx.preview.active_case();
-    let safe_top = ctx.safe_area.top.clamp(0.0, 64.0);
-    let safe_bottom = ctx.safe_area.bottom.clamp(0.0, 48.0);
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
     let header_h = 46.0_f32;
     let nav_h = 54.0_f32;
-    let content_w = (ctx.width as f32 - ctx.safe_area.left - ctx.safe_area.right).max(280.0);
-    let body_h = (ctx.height as f32 - safe_top - safe_bottom - header_h - nav_h).max(180.0);
+    let content_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let body_h = (ctx.height as f32 - eff.top - eff.bottom - header_h - nav_h).max(0.0);
 
     let header = Element::new(Role::Navigation, "Mobile Header")
         .direction(Direction::Row)
@@ -2001,39 +2057,19 @@ fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         bottom_nav = bottom_nav.push(btn);
     }
 
-    let mut root = Element::column(0.0)
+    Element::column(0.0)
         .width(ctx.width as f32)
         .height(ctx.height as f32)
-        .padding_insets(forma_rust_dsl::view::EdgeInsets {
-            top: 0.0,
-            right: ctx.safe_area.right,
-            bottom: 0.0,
-            left: ctx.safe_area.left,
-        })
-        .fill(pal.chrome_bg);
-    if safe_top > 0.0 {
-        root = root.push(
-            Element::new(Role::Generic, "Safe Area Top")
-                .width(content_w)
-                .height(safe_top)
-                .fill(pal.chrome_bg),
-        );
-    }
-    root = root.push(header).push(body).push(bottom_nav);
-    if safe_bottom > 0.0 {
-        root = root.push(
-            Element::new(Role::Generic, "Safe Area Bottom")
-                .width(content_w)
-                .height(safe_bottom)
-                .fill(pal.chrome_bg),
-        );
-    }
-    root.into()
+        .fill(pal.chrome_bg)
+        .push(header)
+        .push(body)
+        .push(bottom_nav)
+        .into()
 }
 
 fn build_mobile_preview_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     let strip_h = 44.0_f32;
-    let stage_h = (h - strip_h).max(120.0);
+    let stage_h = (h - strip_h).max(0.0);
     let stage = build_preview_canvas(ctx, pal, w, stage_h);
     let addons = ctx.preview.addons();
     let strip = Element::new(Role::Generic, "Mobile Quick Strip")

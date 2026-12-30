@@ -1286,3 +1286,97 @@ fn attach_snapshot_enforces_bounded_line_and_protocol_envelope() {
         );
     }
 }
+
+#[test]
+fn mobile_shell_preserves_full_ime_keyboard_inset_without_clamping() {
+    let app = WorkbenchApp::new_for_platform(
+        Platform::Android,
+        360,
+        740,
+        SafeAreaInsets {
+            top: 80.0,
+            right: 8.0,
+            bottom: 300.0,
+            left: 12.0,
+        },
+    )
+    .expect("mobile workbench");
+    let ax = app.export_ax_json();
+    let nodes = ax["shell"]["nodes"].as_array().expect("shell nodes");
+    let bottom_nav = nodes
+        .iter()
+        .find(|n| n["name"] == "Mobile Bottom Navigation")
+        .expect("Mobile Bottom Navigation");
+    let rect = bottom_nav["rect"].as_array().expect("nav rect array");
+    let nav_x = rect[0].as_f64().expect("nav x");
+    let nav_y = rect[1].as_f64().expect("nav y");
+    let nav_w = rect[2].as_f64().expect("nav w");
+    let nav_h = rect[3].as_f64().expect("nav h");
+    assert!(
+        nav_x >= 11.0,
+        "bottom nav x={nav_x} must honor left inset 12"
+    );
+    // Must stay above full 300dp keyboard inset (not clamped to 48dp!).
+    assert!(
+        nav_y + nav_h <= 740.0 - 300.0 + 1.0,
+        "bottom nav overflowed keyboard inset: y={nav_y} h={nav_h} limit=440"
+    );
+    assert!(
+        (nav_w - (360.0 - 12.0 - 8.0)).abs() <= 1.0,
+        "bottom nav width {nav_w} must match inset width 340"
+    );
+
+    // No dummy Safe Area Top / Bottom spacer nodes.
+    assert!(!nodes.iter().any(|n| n["name"] == "Safe Area Top"));
+    assert!(!nodes.iter().any(|n| n["name"] == "Safe Area Bottom"));
+}
+
+#[test]
+fn tablet_shell_respects_live_safe_area_and_fold_hinge() {
+    let mut app =
+        WorkbenchApp::new_for_platform(Platform::Android, 800, 800, SafeAreaInsets::zero())
+            .expect("tablet workbench");
+    app.set_fold_posture(forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: Some(forma_kernel::Rect {
+            x: 390.0,
+            y: 0.0,
+            width: 20.0,
+            height: 800.0,
+        }),
+    })
+    .expect("set fold posture");
+    let ax = app.export_ax_json();
+    let nodes = ax["shell"]["nodes"].as_array().expect("shell nodes");
+    let top_bar = nodes
+        .iter()
+        .find(|n| n["name"] == "Workbench Tablet Bar")
+        .expect("Workbench Tablet Bar");
+    let top_rect = top_bar["rect"].as_array().expect("top bar rect array");
+    let top_x = top_rect[0].as_f64().expect("top bar x");
+    let top_w = top_rect[2].as_f64().expect("top bar width");
+    assert!(
+        top_x + top_w <= 390.0 + 1.0,
+        "tablet top bar x={top_x} width={top_w} overflowed 390dp vertical hinge pane"
+    );
+    // Every semantic panel inside the inset root must remain strictly inside the 390dp pane.
+    let mut checked_sidebar_or_stage = 0usize;
+    for n in nodes {
+        let name = n["name"].as_str().unwrap_or("");
+        if matches!(
+            name,
+            "Workbench Tablet Bar" | "Catalog Sidebar" | "Preview Stage" | "Inspector Panel"
+        ) && let Some(r) = n["rect"].as_array()
+        {
+            let x = r[0].as_f64().unwrap_or(0.0);
+            let w = r[2].as_f64().unwrap_or(0.0);
+            assert!(
+                x + w <= 390.0 + 1.0,
+                "node {name} overflowed hinge pane: x={x} w={w}"
+            );
+            checked_sidebar_or_stage += 1;
+        }
+    }
+    assert!(checked_sidebar_or_stage >= 1);
+}

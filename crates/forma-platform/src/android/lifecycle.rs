@@ -6,7 +6,9 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{AccessKitTreeUpdate, ColorScheme, ContrastMode, NodeId};
+use forma_kernel::{
+    AccessKitTreeUpdate, ColorScheme, ContrastMode, FoldPosture, FormaError, NodeId,
+};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{AxAction, ImeEvent, WindowId};
 
@@ -94,6 +96,7 @@ pub(crate) struct AndroidBridgeState {
     ime_events: VecDeque<ImeEvent>,
     back_invoked_count: u32,
     safe_area: AndroidSafeInsets,
+    fold_posture: FoldPosture,
     env_events: VecDeque<AndroidEnvironmentEvent>,
     ax_elements: Vec<AndroidAxElement>,
     ax_focus: Option<u64>,
@@ -176,6 +179,16 @@ impl AndroidBridgeState {
 
     pub(crate) const fn safe_area(&self) -> AndroidSafeInsets {
         self.safe_area
+    }
+
+    pub(crate) fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        self.fold_posture = posture.canonicalized();
+        Ok(())
+    }
+
+    pub(crate) const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
     }
 
     pub(crate) fn push_environment_event(&mut self, event: AndroidEnvironmentEvent) {
@@ -493,6 +506,42 @@ mod tests {
             left: 0.0,
         });
         assert_eq!(bridge.safe_area(), valid);
+    }
+
+    #[test]
+    fn android_fold_posture_validates_and_canonicalizes_zero_hinge() {
+        let mut bridge = AndroidBridgeState::new();
+        assert_eq!(bridge.fold_posture(), FoldPosture::default());
+
+        let zero_hinge = FoldPosture {
+            is_foldable: true,
+            state: forma_kernel::FoldState::HalfOpened,
+            hinge_rect: Some(forma_kernel::Rect {
+                x: 390.0,
+                y: 0.0,
+                width: 0.0,
+                height: 800.0,
+            }),
+        };
+        bridge.set_fold_posture(zero_hinge).unwrap();
+        assert_eq!(bridge.fold_posture().hinge_rect, None);
+
+        let bad = FoldPosture {
+            is_foldable: true,
+            state: forma_kernel::FoldState::HalfOpened,
+            hinge_rect: Some(forma_kernel::Rect {
+                x: 390.0,
+                y: 0.0,
+                width: -2.0,
+                height: 800.0,
+            }),
+        };
+        assert!(bridge.set_fold_posture(bad).is_err());
+        assert_eq!(
+            bridge.fold_posture().state,
+            forma_kernel::FoldState::HalfOpened
+        );
+        assert_eq!(bridge.fold_posture().hinge_rect, None);
     }
 
     #[test]

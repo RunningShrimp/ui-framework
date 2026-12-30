@@ -697,6 +697,55 @@ pub fn run_layout_with_text_dpr(
     )
 }
 
+/// Add finite non-negative pixel insets `(top, right, bottom, left)` onto `style.padding`,
+/// resolving authored percentage padding against `viewport.width` per CSS box-model rules.
+///
+/// If `style.box_sizing == taffy::BoxSizing::ContentBox` and an explicit fixed width/height
+/// is set, leaves `box_sizing` intact and subtracts the added insets from the fixed dimension
+/// (clamped at `0.0`) so the root outer box stays pinned to the viewport.
+///
+/// # Physical edge contract under RTL
+/// Hardware `left`/`right` insets are physical screen edges. Because [`LayoutDirection::Rtl`]
+/// swaps `layout.padding.left`/`right` in `mirror_written_rtl`, callers invoking
+/// [`run_layout_with_text_dpr_dir`] with [`LayoutDirection::Rtl`] MUST swap `(left, right)`
+/// into `(top, left, bottom, right)` so physical hardware cutouts/hinges never mirror.
+pub fn add_root_inset_padding(
+    style: &mut Style,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+    viewport: Size<f32>,
+) {
+    use taffy::{BoxSizing, Dimension, LengthPercentage, ResolveOrZero};
+
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let add_t = sanitize(top);
+    let add_r = sanitize(right);
+    let add_b = sanitize(bottom);
+    let add_l = sanitize(left);
+    let ctx = viewport.width.is_finite().then_some(viewport.width);
+
+    let base_t = style.padding.top.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_r = style.padding.right.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_b = style.padding.bottom.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_l = style.padding.left.resolve_or_zero(ctx, |_, _| 0.0);
+
+    style.padding.top = LengthPercentage::length(base_t + add_t);
+    style.padding.right = LengthPercentage::length(base_r + add_r);
+    style.padding.bottom = LengthPercentage::length(base_b + add_b);
+    style.padding.left = LengthPercentage::length(base_l + add_l);
+
+    if style.box_sizing == BoxSizing::ContentBox {
+        if let Some(fixed_w) = style.size.width.into_option() {
+            style.size.width = Dimension::length((fixed_w - add_l - add_r).max(0.0));
+        }
+        if let Some(fixed_h) = style.size.height.into_option() {
+            style.size.height = Dimension::length((fixed_h - add_t - add_b).max(0.0));
+        }
+    }
+}
+
 /// 同 [`run_layout_with_text_dpr`],另支持 `LayoutDirection::{Ltr, Rtl}` 水平镜像（`SPEC-V4-04-R4`）。
 ///
 /// 切换 `direction` 时自动全量失效缓存；同方向脏重排仅镜像本轮写入节点，不重复翻转干净后代。
@@ -1814,5 +1863,57 @@ mod tests {
         assert_eq!(b_root_l.padding.left, 30.0);
         assert_eq!(b_root_l.padding.right, 10.0);
         assert_eq!(b_cache.final_layout(b_child).unwrap().location.x, 140.0);
+    }
+
+    #[test]
+    fn add_root_inset_padding_resolves_percent_and_preserves_border_box() {
+        let viewport = Size {
+            width: 400.0,
+            height: 800.0,
+        };
+        let mut border_box = Style {
+            size: Size {
+                width: Dimension::length(400.0),
+                height: Dimension::length(800.0),
+            },
+            padding: taffy::Rect {
+                left: taffy::LengthPercentage::percent(0.05),
+                right: taffy::LengthPercentage::length(10.0),
+                top: taffy::LengthPercentage::percent(0.025),
+                bottom: taffy::LengthPercentage::length(4.0),
+            },
+            ..Style::default()
+        };
+        add_root_inset_padding(&mut border_box, 44.0, 8.0, 300.0, 12.0, viewport);
+        assert_eq!(border_box.size.width.into_option(), Some(400.0));
+        assert_eq!(border_box.size.height.into_option(), Some(800.0));
+        assert_eq!(
+            border_box.padding.left,
+            taffy::LengthPercentage::length(32.0)
+        );
+        assert_eq!(
+            border_box.padding.right,
+            taffy::LengthPercentage::length(18.0)
+        );
+        assert_eq!(
+            border_box.padding.top,
+            taffy::LengthPercentage::length(54.0)
+        );
+        assert_eq!(
+            border_box.padding.bottom,
+            taffy::LengthPercentage::length(304.0)
+        );
+
+        let mut content_box = Style {
+            box_sizing: taffy::BoxSizing::ContentBox,
+            size: Size {
+                width: Dimension::length(400.0),
+                height: Dimension::length(800.0),
+            },
+            ..Style::default()
+        };
+        add_root_inset_padding(&mut content_box, 44.0, 8.0, 300.0, 12.0, viewport);
+        assert_eq!(content_box.size.width.into_option(), Some(380.0));
+        assert_eq!(content_box.size.height.into_option(), Some(456.0));
     }
 }

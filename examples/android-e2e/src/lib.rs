@@ -161,6 +161,40 @@ mod session {
         }
     }
 
+    /// Validate and normalize raw JNI fold posture scalars (`0=Unknown,1=Flat,2=HalfOpened,3=Closed`).
+    #[must_use]
+    pub(crate) fn fold_posture_from_jni(
+        is_foldable: bool,
+        state: i32,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Option<forma_kernel::FoldPosture> {
+        let fold_state = match state {
+            0 => forma_kernel::FoldState::Unknown,
+            1 => forma_kernel::FoldState::Flat,
+            2 => forma_kernel::FoldState::HalfOpened,
+            3 => forma_kernel::FoldState::Closed,
+            _ => return None,
+        };
+        let finite = x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite();
+        if !finite || width < 0.0 || height < 0.0 {
+            return None;
+        }
+        let posture = forma_kernel::FoldPosture {
+            is_foldable,
+            state: fold_state,
+            hinge_rect: Some(forma_kernel::Rect {
+                x,
+                y,
+                width,
+                height,
+            }),
+        };
+        Some(posture.canonicalized())
+    }
+
     /// Pack a generational [`NodeId`] into a flat `u64` (`index << 32 | generation`).
     #[must_use]
     pub(crate) const fn pack_node_id(node: NodeId) -> u64 {
@@ -699,5 +733,28 @@ mod tests {
             let newest = format!("r{}", len - 1);
             assert_eq!(stack.current().as_deref(), Some(newest.as_str()));
         }
+    }
+
+    #[test]
+    fn fold_posture_from_jni_validates_bounds_and_zero_area() {
+        assert_eq!(fold_posture_from_jni(true, 99, 0.0, 0.0, 10.0, 10.0), None);
+        assert_eq!(
+            fold_posture_from_jni(true, 2, f32::NAN, 0.0, 10.0, 10.0),
+            None
+        );
+        assert_eq!(fold_posture_from_jni(true, 2, 0.0, 0.0, -2.0, 10.0), None);
+        let zero = fold_posture_from_jni(true, 2, 400.0, 0.0, 0.0, 800.0).unwrap();
+        assert_eq!(zero.hinge_rect, None);
+        assert_eq!(zero.state, forma_kernel::FoldState::HalfOpened);
+        let active = fold_posture_from_jni(true, 2, 390.0, -0.0, 20.0, 800.0).unwrap();
+        assert_eq!(
+            active.hinge_rect,
+            Some(forma_kernel::Rect {
+                x: 390.0,
+                y: 0.0,
+                width: 20.0,
+                height: 800.0,
+            })
+        );
     }
 }

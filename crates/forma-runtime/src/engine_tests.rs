@@ -7698,3 +7698,296 @@ fn chrome_drag_region_yields_to_interactive_button() {
         ChromeHitZone::Client
     );
 }
+
+#[test]
+fn root_layout_applies_live_safe_area_and_keyboard_insets() {
+    let mut engine = FrameEngine::new(Size {
+        width: 390.0,
+        height: 844.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(390.0),
+                    height: Dimension::length(844.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            child,
+            Style {
+                flex_grow: 1.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+
+    let insets = forma_design::SafeAreaInsets {
+        top: 44.0,
+        right: 8.0,
+        bottom: 300.0,
+        left: 12.0,
+    };
+    engine.set_safe_area(insets).unwrap();
+    assert_eq!(engine.safe_area(), insets);
+    let _ = engine.tick(&graph, root).unwrap();
+
+    let root_layout = engine.cache().final_layout(root).unwrap();
+    assert!((root_layout.size.width - 390.0).abs() <= 1.0);
+    assert!((root_layout.size.height - 844.0).abs() <= 1.0);
+    assert!((root_layout.padding.top - 44.0).abs() <= 1.0);
+    assert!((root_layout.padding.right - 8.0).abs() <= 1.0);
+    assert!((root_layout.padding.bottom - 300.0).abs() <= 1.0);
+    assert!((root_layout.padding.left - 12.0).abs() <= 1.0);
+    assert_eq!(engine.content_inset(root), Some((12.0, 44.0)));
+
+    let child_rect = engine.world_rect(child).unwrap();
+    assert!((child_rect.x - 12.0).abs() <= 1.0);
+    assert!((child_rect.y - 44.0).abs() <= 1.0);
+    assert!((child_rect.width - 370.0).abs() <= 1.0);
+    assert!((child_rect.height - 500.0).abs() <= 1.0);
+
+    // Re-applying identical values (including -0.0) keeps scene_reused == true.
+    let mut engine_same = FrameEngine::new(Size {
+        width: 390.0,
+        height: 844.0,
+    });
+    let root2 = engine_same.create_node();
+    engine_same
+        .set_safe_area(forma_design::SafeAreaInsets {
+            top: -0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: -0.0,
+        })
+        .unwrap();
+    let _ = engine_same.tick(&graph, root2).unwrap();
+    engine_same
+        .set_safe_area(forma_design::SafeAreaInsets::zero())
+        .unwrap();
+    let report = engine_same.tick(&graph, root2).unwrap();
+    assert!(report.scene_reused);
+
+    // Reject negative and NaN without overwriting prior valid state.
+    assert!(matches!(
+        engine.set_safe_area(forma_design::SafeAreaInsets {
+            bottom: -5.0,
+            ..insets
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        engine.set_safe_area(forma_design::SafeAreaInsets {
+            top: f32::NAN,
+            ..insets
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(engine.safe_area(), insets);
+
+    // Authored root style remains untouched across ephemeral overlay.
+    assert_eq!(
+        engine.style(root).unwrap().padding.top,
+        forma_layout::LengthPercentage::length(0.0)
+    );
+}
+
+#[test]
+fn fold_posture_zero_hinge_rect_matches_none() {
+    let build_scene = |posture: forma_kernel::FoldPosture, safe: forma_design::SafeAreaInsets| {
+        let mut engine = FrameEngine::new(Size {
+            width: 800.0,
+            height: 800.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.create_node();
+        let child = engine.create_node();
+        engine.insert_child(root, child, InsertPos::Append).unwrap();
+        engine
+            .set_style(
+                root,
+                Style {
+                    display: forma_layout::Display::Flex,
+                    flex_direction: forma_layout::FlexDirection::Column,
+                    size: Size {
+                        width: Dimension::length(800.0),
+                        height: Dimension::length(800.0),
+                    },
+                    ..Style::default()
+                },
+            )
+            .unwrap();
+        engine
+            .set_style(
+                child,
+                Style {
+                    flex_grow: 1.0,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::auto(),
+                    },
+                    ..Style::default()
+                },
+            )
+            .unwrap();
+        engine.set_safe_area(safe).unwrap();
+        engine.set_fold_posture(posture).unwrap();
+        let _ = engine.tick(&graph, root).unwrap();
+        (
+            engine.effective_hinge_rect(),
+            engine.effective_root_insets(),
+            engine.cache().final_layout(root).unwrap(),
+            engine.world_rect(child).unwrap(),
+            engine.content_inset(root),
+            engine,
+            root,
+        )
+    };
+
+    let none_posture = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: None,
+    };
+    let zero_w = forma_kernel::FoldPosture {
+        hinge_rect: Some(Rect {
+            x: 400.0,
+            y: 0.0,
+            width: 0.0,
+            height: 800.0,
+        }),
+        ..none_posture
+    };
+    let zero_all = forma_kernel::FoldPosture {
+        hinge_rect: Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }),
+        ..none_posture
+    };
+    let base = build_scene(none_posture, forma_design::SafeAreaInsets::zero());
+    for z in [zero_w, zero_all] {
+        let got = build_scene(z, forma_design::SafeAreaInsets::zero());
+        assert_eq!(got.0, None);
+        assert_eq!(got.1, base.1);
+        assert_eq!(got.2, base.2);
+        assert_eq!(got.3, base.3);
+        assert_eq!(got.4, base.4);
+    }
+
+    // Interior vertical hinge with asymmetric safe_area subtracts safe_area before choosing pane:
+    // left_usable = 390 - 100 = 290; right_usable = (800 - 0) - 410 = 390 -> keep right pane!
+    let v_hinge = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: Some(Rect {
+            x: 390.0,
+            y: 0.0,
+            width: 20.0,
+            height: 800.0,
+        }),
+    };
+    let asym_safe = forma_design::SafeAreaInsets {
+        left: 100.0,
+        ..forma_design::SafeAreaInsets::zero()
+    };
+    let v_res = build_scene(v_hinge, asym_safe);
+    assert_eq!(v_res.1.left, 410.0);
+    assert_eq!(v_res.1.right, 0.0);
+    assert!((v_res.3.x - 410.0).abs() <= 1.0);
+    assert!((v_res.3.width - 390.0).abs() <= 1.0);
+
+    // Interior horizontal hinge tie-break favors top pane; asymmetric top safe_area flips to bottom.
+    let h_hinge = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: Some(Rect {
+            x: 0.0,
+            y: 390.0,
+            width: 800.0,
+            height: 20.0,
+        }),
+    };
+    let h_tie = build_scene(h_hinge, forma_design::SafeAreaInsets::zero());
+    assert_eq!(h_tie.1.bottom, 410.0);
+    assert_eq!(h_tie.1.top, 0.0);
+    let h_asym = build_scene(
+        h_hinge,
+        forma_design::SafeAreaInsets {
+            top: 80.0,
+            ..forma_design::SafeAreaInsets::zero()
+        },
+    );
+    assert_eq!(h_asym.1.top, 410.0);
+    assert_eq!(h_asym.1.bottom, 0.0);
+
+    // Closed, !is_foldable, and near-full (0, 0, 800, 799.6) yield None and match base.
+    for ignored in [
+        forma_kernel::FoldPosture {
+            state: forma_kernel::FoldState::Closed,
+            ..v_hinge
+        },
+        forma_kernel::FoldPosture {
+            is_foldable: false,
+            ..v_hinge
+        },
+        forma_kernel::FoldPosture {
+            hinge_rect: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 799.6,
+            }),
+            ..v_hinge
+        },
+    ] {
+        let got = build_scene(ignored, forma_design::SafeAreaInsets::zero());
+        assert_eq!(got.0, None);
+        assert_eq!(got.3, base.3);
+    }
+
+    // Extreme safe_area + hinge >= viewport clamps content box cleanly to 0 without NaN/panic.
+    let extreme = build_scene(
+        v_hinge,
+        forma_design::SafeAreaInsets {
+            left: 500.0,
+            right: 500.0,
+            ..forma_design::SafeAreaInsets::zero()
+        },
+    );
+    assert!(extreme.3.width.is_finite() && extreme.3.width == 0.0);
+    assert!(extreme.2.size.width.is_finite());
+
+    // Negative-width hinge rejected without overwriting prior valid state.
+    let mut engine = v_res.5;
+    assert!(matches!(
+        engine.set_fold_posture(forma_kernel::FoldPosture {
+            hinge_rect: Some(Rect {
+                x: 390.0,
+                y: 0.0,
+                width: -4.0,
+                height: 800.0,
+            }),
+            ..v_hinge
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(engine.fold_posture(), v_hinge);
+}

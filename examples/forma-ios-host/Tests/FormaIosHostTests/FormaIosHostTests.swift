@@ -545,4 +545,27 @@ struct FormaIosHostTests {
         )
         #expect(hitOffset >= 0 && hitOffset <= liveGeom.text.utf16.count)
     }
+
+    @Test("Bridge forwards physical safe area and fold posture to session")
+    func bridgeForwardsPhysicalSafeAreaAndFoldPostureToSession() throws {
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        try bridge.setSafeArea(top: 54, right: 8, bottom: 34, left: 12)
+        let saved = try bridge.session.safeArea()
+        #expect(saved.top == 54)
+        #expect(saved.right == 8)
+        #expect(saved.bottom == 34)
+        #expect(saved.left == 12)
+
+        try bridge.setFoldPosture(
+            FfiFoldPosture(
+                isFoldable: true,
+                state: .halfOpened,
+                hingeRect: FfiRect(x: 195, y: 0, width: 0, height: 844)
+            )
+        )
+        let posture = try bridge.session.foldPosture()
+        #expect(posture.isFoldable == true)
+        #expect(posture.state == .halfOpened)
+        #expect(posture.hingeRect == nil)
+    }
 }

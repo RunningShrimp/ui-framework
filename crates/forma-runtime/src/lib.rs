@@ -49,13 +49,13 @@ pub use engine::set_monotonic_clock_ns;
 pub use engine::{
     AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, ImeCursorRect,
     ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts, TelemetryClock,
-    TickReport, parse_key_name,
+    TickReport, parse_key_name, resolve_effective_root_insets,
 };
 pub use forma_design::{
-    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SpringSpec,
-    Springs, Theme,
+    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SafeAreaInsets,
+    SpringSpec, Springs, Theme,
 };
-pub use forma_kernel::RenderBackend;
+pub use forma_kernel::{FoldPosture, FoldState, RenderBackend};
 pub use forma_layout::{LeafSpan, Point, Size};
 pub use headless::HeadlessShell;
 pub use hitl::{

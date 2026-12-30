@@ -46,6 +46,7 @@ struct RustOhosApi {
     int64_t (*tick)(uint32_t session_id) = nullptr;
     int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
     int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
+    int32_t (*on_fold_posture)(uint32_t session_id, uint8_t is_foldable, uint8_t state, float x, float y, float width, float height) = nullptr;
     int32_t (*on_key)(uint32_t session_id, int32_t keycode, uint32_t modifiers, uint8_t pressed) = nullptr;
     int32_t (*on_composition)(uint32_t session_id, uint8_t phase, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
@@ -133,6 +134,14 @@ struct HostState {
     char pending_avoid_area[kMaxAvoidAreaJsonLen + 1] = {};
     size_t pending_avoid_len = 0;
     uint64_t pending_avoid_seq = 0;
+    bool has_pending_fold_posture = false;
+    uint8_t pending_fold_is_foldable = 0;
+    uint8_t pending_fold_state = 0;
+    float pending_fold_x = 0.0f;
+    float pending_fold_y = 0.0f;
+    float pending_fold_w = 0.0f;
+    float pending_fold_h = 0.0f;
+    uint64_t pending_fold_seq = 0;
 };
 
 pthread_once_t g_rust_init_once = PTHREAD_ONCE_INIT;
@@ -162,7 +171,7 @@ bool LoadSym(void* handle, const char* name, Fn* out) {
 }
 
 static void InitRustApiOnce() {
-    constexpr uint32_t kExpectedRustAbiVersion = 1;
+    constexpr uint32_t kExpectedRustAbiVersion = 2;
     dlerror();
     void* handle = dlopen("libforma_ohos_napi.so", RTLD_LAZY);
     if (handle == nullptr) {
@@ -181,6 +190,7 @@ static void InitRustApiOnce() {
         LoadSym(handle, "forma_ohos_session_tick", &api.tick) &&
         LoadSym(handle, "forma_ohos_session_set_dark_mode", &api.set_dark_mode) &&
         LoadSym(handle, "forma_ohos_session_on_avoid_area", &api.on_avoid_area) &&
+        LoadSym(handle, "forma_ohos_session_on_fold_posture", &api.on_fold_posture) &&
         LoadSym(handle, "forma_ohos_session_on_key", &api.on_key) &&
         LoadSym(handle, "forma_ohos_session_on_composition", &api.on_composition) &&
         LoadSym(handle, "forma_ohos_session_on_text_input", &api.on_text_input) &&
@@ -511,6 +521,14 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
     const bool pending_buf_ok = pending_avoid.alloc(kMaxAvoidAreaJsonLen + 1);
     size_t pending_avoid_len = 0;
     uint64_t copied_avoid_seq = 0;
+    bool has_pending_fold = false;
+    uint8_t pending_fold_is_foldable = 0;
+    uint8_t pending_fold_state = 0;
+    float pending_fold_x = 0.0f;
+    float pending_fold_y = 0.0f;
+    float pending_fold_w = 0.0f;
+    float pending_fold_h = 0.0f;
+    uint64_t copied_fold_seq = 0;
     {
         MutexGuard lock(g_mutex);
         old_sid = g_state.session_id;
@@ -533,6 +551,16 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             pending_avoid.data()[copy_len] = '\0';
             pending_avoid_len = copy_len;
             copied_avoid_seq = g_state.pending_avoid_seq;
+        }
+        if (g_state.has_pending_fold_posture) {
+            has_pending_fold = true;
+            pending_fold_is_foldable = g_state.pending_fold_is_foldable;
+            pending_fold_state = g_state.pending_fold_state;
+            pending_fold_x = g_state.pending_fold_x;
+            pending_fold_y = g_state.pending_fold_y;
+            pending_fold_w = g_state.pending_fold_w;
+            pending_fold_h = g_state.pending_fold_h;
+            copied_fold_seq = g_state.pending_fold_seq;
         }
     }
     if (!pending_buf_ok) {
@@ -610,6 +638,19 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             FORMA_LOGW("replaying pending AvoidArea returned %{public}d", avoid_rc);
         }
     }
+    if (has_pending_fold) {
+        const int32_t fold_rc = api->on_fold_posture(
+            sid,
+            pending_fold_is_foldable,
+            pending_fold_state,
+            pending_fold_x,
+            pending_fold_y,
+            pending_fold_w,
+            pending_fold_h);
+        if (fold_rc != 0) {
+            FORMA_LOGW("replaying pending FoldPosture returned %{public}d", fold_rc);
+        }
+    }
 
     {
         MutexGuard lock(g_mutex);
@@ -623,6 +664,9 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
             g_state.pending_avoid_area[0] = '\0';
             g_state.pending_avoid_len = 0;
+        }
+        if (has_pending_fold && g_state.pending_fold_seq == copied_fold_seq) {
+            g_state.has_pending_fold_posture = false;
         }
     }
     *out_rw = rw;
@@ -1110,6 +1154,66 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 6) {
+        return MakeBool(env, false);
+    }
+    bool is_foldable = false;
+    double raw_state = 0.0;
+    double rx = 0.0;
+    double ry = 0.0;
+    double rw = 0.0;
+    double rh = 0.0;
+    if (napi_get_value_bool(env, args[0], &is_foldable) != napi_ok ||
+        napi_get_value_double(env, args[1], &raw_state) != napi_ok ||
+        napi_get_value_double(env, args[2], &rx) != napi_ok ||
+        napi_get_value_double(env, args[3], &ry) != napi_ok ||
+        napi_get_value_double(env, args[4], &rw) != napi_ok ||
+        napi_get_value_double(env, args[5], &rh) != napi_ok) {
+        return MakeBool(env, false);
+    }
+    if (raw_state < 0.0 || raw_state > 3.0) {
+        return MakeBool(env, false);
+    }
+    const uint8_t foldable = is_foldable ? 1 : 0;
+    const uint8_t state = static_cast<uint8_t>(raw_state);
+    const float x = static_cast<float>(rx);
+    const float y = static_cast<float>(ry);
+    const float w = static_cast<float>(rw);
+    const float h = static_cast<float>(rh);
+    const bool finite = (x == x) && (y == y) && (w == w) && (h == h) &&
+                        (x - x == 0.0f) && (y - y == 0.0f) && (w - w == 0.0f) && (h - h == 0.0f);
+    if (!finite || w < 0.0f || h < 0.0f) {
+        return MakeBool(env, false);
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+        if (sid == 0) {
+            g_state.has_pending_fold_posture = true;
+            g_state.pending_fold_is_foldable = foldable;
+            g_state.pending_fold_state = state;
+            g_state.pending_fold_x = x;
+            g_state.pending_fold_y = y;
+            g_state.pending_fold_w = w;
+            g_state.pending_fold_h = h;
+            g_state.pending_fold_seq += 1;
+            return MakeBool(env, true);
+        }
+    }
+    if (api == nullptr) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->on_fold_posture(sid, foldable, state, x, y, w, h);
+    return MakeBool(env, rc == 0);
+}
+
 napi_value JsOnKey(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {};
@@ -1498,6 +1602,7 @@ napi_value JsGetStatus(napi_env env, napi_callback_info info) {
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"onAvoidArea", nullptr, JsOnAvoidArea, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onFoldPosture", nullptr, JsOnFoldPosture, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onKey", nullptr, JsOnKey, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onComposition", nullptr, JsOnComposition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},

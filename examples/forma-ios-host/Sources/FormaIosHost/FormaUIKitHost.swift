@@ -135,8 +135,12 @@ public final class FormaMetalView: UIView, UITextInput {
     /// Optional override hook called when VoiceOver activates a projected node.
     public var onAccessibilityActivate: ((UInt64) -> Bool)?
 
-    /// Optional UniFFI bridge used for live `closestPosition(to:)` hit-testing and sync.
-    public var uniffiBridge: FormaUniffiBridge?
+    /// Optional UniFFI bridge used for live `closestPosition(to:)` hit-testing, safe-area sync, and snapshots.
+    public var uniffiBridge: FormaUniffiBridge? {
+        didSet {
+            syncSafeArea()
+        }
+    }
 
     /// Read-only view of the configured `CADisplayLink` frame-rate range.
     public var displayLinkPreferredFrameRateRange: CAFrameRateRange? {
@@ -300,6 +304,13 @@ public final class FormaMetalView: UIView, UITextInput {
             trailing: Double(isRtl ? raw.left : raw.right)
         )
         try? registry.setSafeArea(sceneId: sceneId, insets: insets)
+        // Forward unswapped physical edges to avoid double-swapping under RTL layout.
+        try? uniffiBridge?.setSafeArea(
+            top: Double(raw.top),
+            right: Double(raw.right),
+            bottom: Double(raw.bottom),
+            left: Double(raw.left)
+        )
     }
 
     private func syncEnvironment() {

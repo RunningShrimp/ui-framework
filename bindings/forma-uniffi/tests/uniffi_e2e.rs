@@ -14,9 +14,10 @@ use forma_runtime::{
 };
 use forma_uniffi::{
     FfiActionHandler, FfiAlign, FfiColor, FfiDisplay, FfiDragPhase, FfiEdgeInsets,
-    FfiFlexDirection, FfiFlexWrap, FfiJustify, FfiKey, FfiLayoutStyle, FfiModifiers, FfiOverflow,
-    FfiPlatform, FfiPointerPhase, FfiThemeMode, ForeignTextMeasurer, FormaLayoutEngine,
-    FormaSession, contrast_ratio, forma_uniffi_version, safe_area_insets,
+    FfiFlexDirection, FfiFlexWrap, FfiFoldPosture, FfiFoldState, FfiJustify, FfiKey,
+    FfiLayoutStyle, FfiModifiers, FfiOverflow, FfiPlatform, FfiPointerPhase, FfiRect, FfiThemeMode,
+    ForeignTextMeasurer, FormaFfiError, FormaLayoutEngine, FormaSession, contrast_ratio,
+    forma_uniffi_version, safe_area_insets,
 };
 
 struct CountingMeasurer {
@@ -587,4 +588,61 @@ fn session_focused_text_geometry_and_ios_surface_bridge_roundtrip() {
         Err(FormaFfiError::InvalidInput { .. })
     ));
     drop(bridge);
+}
+
+#[test]
+fn session_safe_area_and_fold_posture_roundtrip_and_zero_hinge() {
+    let session = FormaSession::new(400, 300, FfiPlatform::Ios).unwrap();
+    let root = session.apply_fuic(sample_fuic_batch("Submit")).unwrap();
+    let _ = session.tick().unwrap();
+
+    let insets = FfiEdgeInsets {
+        top: 54.0,
+        right: 8.0,
+        bottom: 34.0,
+        left: 12.0,
+    };
+    session.set_safe_area(insets).unwrap();
+    assert_eq!(session.safe_area().unwrap(), insets);
+    let _ = session.tick().unwrap();
+    let root_rect = session.node_world_rect(root).unwrap().unwrap();
+    // sample_fuic_batch sets fixed 400x300 border-box root; safe area must not grow outer box.
+    assert!((root_rect.width - 400.0).abs() <= 1.0);
+    assert!((root_rect.height - 300.0).abs() <= 1.0);
+
+    // Reject negative safe area.
+    assert!(matches!(
+        session.set_safe_area(FfiEdgeInsets {
+            top: -1.0,
+            ..insets
+        }),
+        Err(FormaFfiError::InvalidInput { .. })
+    ));
+
+    let zero_hinge = FfiFoldPosture {
+        is_foldable: true,
+        state: FfiFoldState::HalfOpened,
+        hinge_rect: Some(FfiRect {
+            x: 195.0,
+            y: 0.0,
+            width: 0.0,
+            height: 844.0,
+        }),
+    };
+    session.set_fold_posture(zero_hinge).unwrap();
+    assert_eq!(session.fold_posture().unwrap().hinge_rect, None);
+
+    // Reject negative hinge width.
+    assert!(matches!(
+        session.set_fold_posture(FfiFoldPosture {
+            hinge_rect: Some(FfiRect {
+                x: 195.0,
+                y: 0.0,
+                width: -5.0,
+                height: 844.0,
+            }),
+            ..zero_hinge
+        }),
+        Err(FormaFfiError::InvalidInput { .. })
+    ));
 }

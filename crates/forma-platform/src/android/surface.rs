@@ -278,6 +278,23 @@ impl AndroidSurface {
         self.bridge.safe_area()
     }
 
+    /// 更新折叠屏姿态与铰链矩形。
+    ///
+    /// # Errors
+    /// 若 `hinge_rect` 非有限或宽/高为负，则返回 [`FormaError::InvalidOperation`]。
+    pub fn set_fold_posture(
+        &mut self,
+        posture: forma_kernel::FoldPosture,
+    ) -> Result<(), FormaError> {
+        self.bridge.set_fold_posture(posture)
+    }
+
+    /// 读取最近一次合法折叠屏姿态。
+    #[must_use]
+    pub const fn fold_posture(&self) -> forma_kernel::FoldPosture {
+        self.bridge.fold_posture()
+    }
+
     /// 推入一条环境偏好 / Material You 动态强调色事件(有界 FIFO,上限 256)。
     pub fn push_environment_event(&mut self, event: AndroidEnvironmentEvent) {
         self.bridge.push_environment_event(event);

@@ -89,6 +89,89 @@ impl From<SafeAreaInsets> for FfiEdgeInsets {
     }
 }
 
+impl From<FfiEdgeInsets> for SafeAreaInsets {
+    fn from(insets: FfiEdgeInsets) -> Self {
+        Self {
+            top: insets.top,
+            right: insets.right,
+            bottom: insets.bottom,
+            left: insets.left,
+        }
+    }
+}
+
+/// Foldable device posture state aligned with `forma_kernel::FoldState` (`SPEC-V4-04-R5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiFoldState {
+    /// Posture not reported or not applicable.
+    #[default]
+    Unknown,
+    /// Unfolded flat (`EXPANDED` / `FLAT`).
+    Flat,
+    /// Partially folded tabletop/book posture (`HALF_FOLDED` / `HALF_OPENED`).
+    HalfOpened,
+    /// Folded shut on outer cover screen (`FOLDED`).
+    Closed,
+}
+
+impl From<forma_kernel::FoldState> for FfiFoldState {
+    fn from(s: forma_kernel::FoldState) -> Self {
+        match s {
+            forma_kernel::FoldState::Unknown => Self::Unknown,
+            forma_kernel::FoldState::Flat => Self::Flat,
+            forma_kernel::FoldState::HalfOpened => Self::HalfOpened,
+            forma_kernel::FoldState::Closed => Self::Closed,
+        }
+    }
+}
+
+impl From<FfiFoldState> for forma_kernel::FoldState {
+    fn from(s: FfiFoldState) -> Self {
+        match s {
+            FfiFoldState::Unknown => Self::Unknown,
+            FfiFoldState::Flat => Self::Flat,
+            FfiFoldState::HalfOpened => Self::HalfOpened,
+            FfiFoldState::Closed => Self::Closed,
+        }
+    }
+}
+
+/// Foldable display posture and optional physical hinge rect (`SPEC-V4-04-R5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, uniffi::Record)]
+pub struct FfiFoldPosture {
+    /// Whether the active device/display exposes a foldable hinge.
+    pub is_foldable: bool,
+    /// Current fold state.
+    pub state: FfiFoldState,
+    /// Optional hinge/crease rectangle in logical viewport coordinates.
+    pub hinge_rect: Option<FfiRect>,
+}
+
+impl From<forma_kernel::FoldPosture> for FfiFoldPosture {
+    fn from(p: forma_kernel::FoldPosture) -> Self {
+        Self {
+            is_foldable: p.is_foldable,
+            state: p.state.into(),
+            hinge_rect: p.hinge_rect.map(FfiRect::from),
+        }
+    }
+}
+
+impl From<FfiFoldPosture> for forma_kernel::FoldPosture {
+    fn from(p: FfiFoldPosture) -> Self {
+        Self {
+            is_foldable: p.is_foldable,
+            state: p.state.into(),
+            hinge_rect: p.hinge_rect.map(|r| Rect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            }),
+        }
+    }
+}
+
 /// Straight (non-premultiplied) RGBA8 color.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
 pub struct FfiColor {

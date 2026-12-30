@@ -6,6 +6,7 @@
 mod paint;
 mod selection;
 mod text;
+pub use text::resolve_effective_root_insets;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,13 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use forma_design::{MotionPhysicsTable, Theme};
+use forma_design::{MotionPhysicsTable, SafeAreaInsets, Theme};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, CursorIcon, EventBus,
-    EventType, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
-    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NodeArena, NodeId, NodeTable, PassOutcome,
-    PointerButton, PointerSample, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier,
-    ScrollDelta, SurfaceRole, TouchBatch, UiEvent, VirtualClock, run_layout_passes,
+    EventType, FoldPosture, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key,
+    KeyModifiers, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NodeArena, NodeId, NodeTable,
+    PassOutcome, PointerButton, PointerSample, ReactiveGraph, RecordedSceneFrame, Rect,
+    RenderBackend, RiskTier, ScrollDelta, SurfaceRole, TouchBatch, UiEvent, VirtualClock,
+    run_layout_passes,
 };
 use forma_layout::{
     Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -499,6 +501,8 @@ pub struct FrameEngine {
     ax: AccessibilityTree,
     backend: Box<dyn RenderBackend>,
     viewport: Size<f32>,
+    safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     clock: VirtualClock,
     blocked_actions: u32,
     frame: u64,
@@ -562,6 +566,8 @@ impl FrameEngine {
             ax: AccessibilityTree::default(),
             backend: Box::new(NullBackend::default()),
             viewport,
+            safe_area: SafeAreaInsets::zero(),
+            fold_posture: FoldPosture::default(),
             clock: VirtualClock::new(0),
             blocked_actions: 0,
             frame: 0,
@@ -1815,33 +1821,51 @@ impl FrameEngine {
         let mut layout_passes = 0u32;
         let mut settle_round = 0u32;
         if relayout {
-            let clamped_styles = (!self.scene.content_clamps.is_empty()).then(|| {
-                let mut out = StyleTable::new();
-                self.scene.styles.for_each(|node, style| {
-                    out.insert(node, style.clone());
-                });
-                let text_scale = self.visual.adaptive_env.text_scale;
-                self.scene.content_clamps.for_each(|node, &max_ch| {
-                    let font_size = self
-                        .scene
-                        .leaf_texts
-                        .get(node)
-                        .map_or(16.0, |l| l.font_size);
-                    let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
-                    if let Some(style) = out.get_mut(node) {
-                        let next_max = match style.max_size.width.into_option() {
-                            Some(existing) if existing.is_finite() => existing.min(limit),
-                            _ => limit,
-                        };
-                        style.max_size.width = Dimension::length(next_max);
-                    } else {
-                        let mut style = Style::default();
-                        style.max_size.width = Dimension::length(limit);
-                        out.insert(node, style);
+            let root_insets = self.effective_root_insets();
+            let has_root_insets = root_insets.top > 0.0
+                || root_insets.right > 0.0
+                || root_insets.bottom > 0.0
+                || root_insets.left > 0.0;
+            let clamped_styles =
+                (!self.scene.content_clamps.is_empty() || has_root_insets).then(|| {
+                    let mut out = StyleTable::new();
+                    self.scene.styles.for_each(|node, style| {
+                        out.insert(node, style.clone());
+                    });
+                    let text_scale = self.visual.adaptive_env.text_scale;
+                    self.scene.content_clamps.for_each(|node, &max_ch| {
+                        let font_size = self
+                            .scene
+                            .leaf_texts
+                            .get(node)
+                            .map_or(16.0, |l| l.font_size);
+                        let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
+                        if let Some(style) = out.get_mut(node) {
+                            let next_max = match style.max_size.width.into_option() {
+                                Some(existing) if existing.is_finite() => existing.min(limit),
+                                _ => limit,
+                            };
+                            style.max_size.width = Dimension::length(next_max);
+                        } else {
+                            let mut style = Style::default();
+                            style.max_size.width = Dimension::length(limit);
+                            out.insert(node, style);
+                        }
+                    });
+                    if has_root_insets {
+                        let mut root_style = out.get(root).cloned().unwrap_or_default();
+                        forma_layout::add_root_inset_padding(
+                            &mut root_style,
+                            root_insets.top,
+                            root_insets.right,
+                            root_insets.bottom,
+                            root_insets.left,
+                            self.viewport,
+                        );
+                        out.insert(root, root_style);
                     }
+                    out
                 });
-                out
-            });
             let mut prev_sizes: NodeTable<(f32, f32)> = NodeTable::new();
             if !full_relayout {
                 self.cache.for_each_final_layout(|id, layout| {
