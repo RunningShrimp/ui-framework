@@ -1068,6 +1068,37 @@ fn uniform_radius(px: f32) -> RadiusSpec {
     RadiusSpec::Explicit([px, px, px, px])
 }
 
+/// Returns `(card_gap, bar_h, tile_h, input_h, cta_h)` for the demo card stack.
+///
+/// Preserves the exact mobile/PC sizing when `inner_h >= 96.0`, and scales all
+/// vertical slices proportionally on compact viewports so every element stays
+/// strictly positive and fits inside `inner_h`.
+fn compute_demo_card_heights(inner_h: f32, gap: f32) -> (f32, f32, f32, f32, f32) {
+    if inner_h >= 96.0 {
+        let bar_h = (inner_h * 0.08).clamp(6.0, 18.0);
+        let input_h = (inner_h * 0.16).clamp(20.0, 44.0);
+        let cta_h = (inner_h * 0.24).clamp(24.0, 52.0);
+        let tile_h = (inner_h - bar_h - input_h - cta_h - gap * 3.0).max(18.0);
+        return (gap, bar_h, tile_h, input_h, cta_h);
+    }
+
+    let safe_h = inner_h.max(1.0);
+    let raw_gap = gap.max(1.0);
+    let raw_bar_h = (safe_h * 0.08).clamp(6.0, 18.0);
+    let raw_input_h = (safe_h * 0.16).clamp(20.0, 44.0);
+    let raw_cta_h = (safe_h * 0.24).clamp(24.0, 52.0);
+    let raw_tile_h = (safe_h - raw_bar_h - raw_input_h - raw_cta_h - raw_gap * 3.0).max(18.0);
+    let total = raw_bar_h + raw_tile_h + raw_input_h + raw_cta_h + raw_gap * 3.0;
+    let scale = (safe_h / total).min(1.0);
+    (
+        raw_gap * scale,
+        raw_bar_h * scale,
+        raw_tile_h * scale,
+        raw_input_h * scale,
+        raw_cta_h * scale,
+    )
+}
+
 fn build_demo_fuic_commands(
     viewport: Size<f32>,
     prev_root: Option<CommandNodeId>,
@@ -1087,10 +1118,7 @@ fn build_demo_fuic_commands(
     let c_pad = (card_h * 0.08).clamp(6.0, 24.0);
     let inner_w = (content_w - c_pad * 2.0).max(20.0);
     let inner_h = (card_h - c_pad * 2.0).max(16.0);
-    let bar_h = (inner_h * 0.08).clamp(6.0, 18.0);
-    let input_h = (inner_h * 0.16).clamp(20.0, 44.0);
-    let cta_h = (inner_h * 0.24).clamp(24.0, 52.0);
-    let tile_h = (inner_h - bar_h - input_h - cta_h - gap * 3.0).max(18.0);
+    let (card_gap, bar_h, tile_h, input_h, cta_h) = compute_demo_card_heights(inner_h, gap);
     let tile_w = ((inner_w - gap) * 0.5).max(12.0);
     let t_pad = (tile_h * 0.12).clamp(4.0, 16.0);
     let tile_bar_w = (tile_w - t_pad * 2.0).max(8.0) * 0.65;
@@ -1115,7 +1143,7 @@ fn build_demo_fuic_commands(
     let cta_btn = CommandNodeId(base_id + 12);
     let quick_note = CommandNodeId(base_id + 13);
 
-    let mut cmds = Vec::with_capacity(46);
+    let mut cmds = Vec::with_capacity(48);
     if let Some(old_root) = prev_root {
         cmds.push(UiCommand::RemoveSubtree { id: old_root });
     }
@@ -1223,7 +1251,7 @@ fn build_demo_fuic_commands(
                 ModifierOp::Width(SizeSpec::Fixed(content_w)),
                 ModifierOp::Height(SizeSpec::Fixed(card_h)),
                 ModifierOp::Padding(uniform_insets(c_pad)),
-                ModifierOp::Gap(gap),
+                ModifierOp::Gap(card_gap),
                 ModifierOp::Background(role_color(ColorRole::Surface)),
                 ModifierOp::Border(BorderSpec::role(2.0, ColorRole::Border)),
                 ModifierOp::CornerRadius(uniform_radius(16.0)),
@@ -2122,5 +2150,117 @@ mod tests {
         );
 
         assert!(close_session(sid).unwrap());
+    }
+
+    #[test]
+    fn demo_card_stack_fits_inside_inner_height_across_compact_and_full_viewports() {
+        use forma_runtime::{ModifierOp, SizeSpec};
+
+        fn fixed_height(cmds: &[UiCommand], target: CommandNodeId) -> f32 {
+            cmds.iter()
+                .find_map(|cmd| match cmd {
+                    UiCommand::SetModifiers { id, ops, .. } if *id == target => {
+                        ops.iter().find_map(|op| match op {
+                            ModifierOp::Height(SizeSpec::Fixed(h)) => Some(*h),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        fn gap_and_pad_y(cmds: &[UiCommand], target: CommandNodeId) -> (f32, f32) {
+            cmds.iter()
+                .find_map(|cmd| match cmd {
+                    UiCommand::SetModifiers { id, ops, .. } if *id == target => {
+                        let gap = ops.iter().find_map(|op| match op {
+                            ModifierOp::Gap(g) => Some(*g),
+                            _ => None,
+                        });
+                        let pad_y = ops.iter().find_map(|op| match op {
+                            ModifierOp::Padding(p) => Some(p.top + p.bottom),
+                            _ => None,
+                        });
+                        Some((gap.unwrap(), pad_y.unwrap()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        }
+
+        let cases = [
+            (120.0_f32, 80.0_f32),
+            (240.0, 120.0),
+            (320.0, 240.0),
+            (640.0, 1299.0),
+            (1045.0, 662.0),
+            (1280.0, 2598.0),
+            (2090.0, 1324.0),
+        ];
+
+        for (w, h) in cases {
+            let base_id = 100;
+            let cmds = build_demo_fuic_commands(
+                Size {
+                    width: w,
+                    height: h,
+                },
+                Some(CommandNodeId(1)),
+                base_id,
+            );
+            assert_eq!(cmds.len(), 48, "unexpected command count for {w}x{h}");
+
+            let root = CommandNodeId(base_id);
+            let card = CommandNodeId(base_id + 4);
+            let accent_bar = CommandNodeId(base_id + 5);
+            let tiles_row = CommandNodeId(base_id + 6);
+            let cta_btn = CommandNodeId(base_id + 12);
+            let quick_note = CommandNodeId(base_id + 13);
+
+            let outer_gap = (w.min(h) * 0.03).clamp(6.0, 18.0);
+            let (root_gap, _) = gap_and_pad_y(&cmds, root);
+            assert!(
+                (root_gap - outer_gap).abs() <= 1e-4,
+                "root gap changed at {w}x{h}: {root_gap} vs {outer_gap}"
+            );
+
+            let (card_gap, card_pad_y) = gap_and_pad_y(&cmds, card);
+            let card_h = fixed_height(&cmds, card);
+            let inner_h = (card_h - card_pad_y).max(16.0);
+            let bar_h = fixed_height(&cmds, accent_bar);
+            let tile_h = fixed_height(&cmds, tiles_row);
+            let input_h = fixed_height(&cmds, quick_note);
+            let cta_h = fixed_height(&cmds, cta_btn);
+
+            for (name, val) in [
+                ("card_gap", card_gap),
+                ("bar_h", bar_h),
+                ("tile_h", tile_h),
+                ("input_h", input_h),
+                ("cta_h", cta_h),
+            ] {
+                assert!(val > 0.0, "{name} must be > 0 at {w}x{h}, got {val}");
+            }
+
+            let stack_h = bar_h + tile_h + input_h + cta_h + 3.0 * card_gap;
+            assert!(
+                stack_h <= inner_h + 1e-4,
+                "card stack overflow at {w}x{h}: stack={stack_h} > inner_h={inner_h}"
+            );
+
+            if inner_h >= 96.0 {
+                let exp_bar = (inner_h * 0.08).clamp(6.0, 18.0);
+                let exp_input = (inner_h * 0.16).clamp(20.0, 44.0);
+                let exp_cta = (inner_h * 0.24).clamp(24.0, 52.0);
+                let exp_tile =
+                    (inner_h - exp_bar - exp_input - exp_cta - outer_gap * 3.0).max(18.0);
+                assert!((card_gap - outer_gap).abs() <= 1e-4);
+                assert!((bar_h - exp_bar).abs() <= 1e-4);
+                assert!((tile_h - exp_tile).abs() <= 1e-4);
+                assert!((input_h - exp_input).abs() <= 1e-4);
+                assert!((cta_h - exp_cta).abs() <= 1e-4);
+            }
+        }
     }
 }

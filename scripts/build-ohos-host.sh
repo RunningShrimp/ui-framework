@@ -482,6 +482,12 @@ function runE2eProbe(attempt) {
       if (typeof rawTabRc === 'number' && Number.isInteger(rawTabRc)) {
         tabRc = rawTabRc;
       }
+      if (tabRc === 0) {
+        const rawTabUpRc = host.onKey(2049, 0, false);
+        if (typeof rawTabUpRc === 'number' && Number.isInteger(rawTabUpRc) && rawTabUpRc !== 0) {
+          tabRc = rawTabUpRc;
+        }
+      }
     }
     let imeBegan = -102;
     let imeUpdated = -102;

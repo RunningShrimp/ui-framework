@@ -830,7 +830,7 @@ napi_value JsOnKey(napi_env env, napi_callback_info info) {
         key_raw > static_cast<double>(INT32_MAX) ||
         static_cast<double>(static_cast<int32_t>(key_raw)) != key_raw ||
         !isfinite(mod_raw) || mod_raw < 0.0 ||
-        mod_raw > static_cast<double>(UINT32_MAX) ||
+        mod_raw > static_cast<double>(UINT8_MAX) ||
         static_cast<double>(static_cast<uint32_t>(mod_raw)) != mod_raw) {
         return MakeInt32(env, kErrJsInvalidArg);
     }

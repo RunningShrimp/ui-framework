@@ -67,13 +67,13 @@ jobs:
 
       # AGENTS.md budget gate (<= 3000 chars).
       - name: agents budget
-        run: test $(wc -m < AGENTS.md) -le 3000
+        run: test "$(wc -m < AGENTS.md)" -le 3000
 
       # Kernel LOC budget (<= 15000).
       - name: kernel LOC budget
         if: runner.os == 'Linux'
         run: |
-          total=$(find crates/forma-kernel -name '*.rs' | xargs wc -l | tail -1 | awk '{print $1}')
+          total=$(find crates/forma-kernel -name '*.rs' -print0 | xargs -0 wc -l | tail -1 | awk '{print $1}')
           echo "forma-kernel LOC: $total / 15000"
           [ "$total" -le 15000 ]
 
