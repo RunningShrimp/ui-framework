@@ -71,14 +71,18 @@ cargo run -q -p forma-cli -- arch-lint
 cargo run -q -p forma-cli -- codegen-ir --check
 ```
 
-For full local CI and platform verification:
+Cloud GitHub Actions is currently disabled on this repository (`enabled: false`); `.github/workflows/*.yml` are retained as the local-CI/`act` source, and `bash scripts/local-ci.sh` is the primary CI gate:
 
 ```bash
 # Local CI gate (supports --with-wasm and --with-linux)
 bash scripts/gate.sh
 
-# Full local CI mirror (all 5 GitHub Actions jobs + actionlint/shellcheck)
+# Primary CI gate (8 default stages: lint, Podman-backed act, macOS/Linux gates,
+# Android NDK, cross-check, standalone, embedded; plus opt-in --job release)
 bash scripts/local-ci.sh
+
+# Run only workflow lint and Podman-backed act branch-flow checks
+bash scripts/local-ci.sh --job lint,act
 
 # Release readiness check
 bash scripts/check-release.sh

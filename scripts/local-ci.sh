@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Local CI mirror for `.github/workflows/ci.yml` plus workflow/script linting.
+# Local CI mirror for `.github/workflows/ci.yml` and `branch-flow.yml` (via `act`)
+# plus workflow/script linting.
 # Compatible with Bash 3.2 (macOS default `/bin/bash`) and Bash 5+.
 set -euo pipefail
 
@@ -8,6 +9,7 @@ cd "$REPO_ROOT"
 
 readonly ALL_JOBS=(
   lint
+  act
   gates-macos
   gates-linux
   android-ndk
@@ -24,6 +26,8 @@ readonly STRAY_LOCKS=(
 
 SELECTED_JOBS=""
 JOB_FLAG_SEEN=0
+ACT_EXPLICIT=0
+ACT_TMP_DIR=""
 SKIP_PODMAN=0
 SKIP_ANDROID=0
 
@@ -40,17 +44,20 @@ Run FormaUI local CI stages mirroring .github/workflows/ci.yml.
 Options:
   -h, --help         Show this help message and exit.
   --job <list>       Run a comma-separated (or repeatable) subset of jobs.
-                     Valid names: all, lint, gates-macos, gates-linux,
+                     Valid names: all, lint, act, gates-macos, gates-linux,
                                   android-ndk, cross-check, standalone, embedded,
                                   release (opt-in; excluded from 'all')
                      Default: all
-  --skip-podman      Skip gates-linux (marked SKIP) and pass
+  --skip-podman      Skip act and gates-linux (marked SKIP) and pass
                      CROSS_CHECK_SKIP_PODMAN=1 to cross-check.
   --skip-android     Skip android-ndk (marked SKIP).
 
 Jobs:
   lint               actionlint, shellcheck, AGENTS.md budget, forma-kernel LOC,
                      and root Cargo.lock uniffi isolation.
+  act                Podman/Docker-backed act executing .github/workflows/branch-flow.yml
+                     across positive & negative PR cases (SKIP under --skip-podman
+                     or when act is not installed during --job all).
   gates-macos        gate.sh, platform gpu / no-default-features tests,
                      iOS sim check, wasm32 build, JS/MJS syntax checks, forma-ts tests.
   gates-linux        Single podman container (rust:1.99-trixie, --offline, -j 1)
@@ -91,14 +98,18 @@ trap on_term TERM
 
 add_job() {
   local name="$1"
+  local from_all="${2:-0}"
   local j
   case "$name" in
     all)
       for j in "${ALL_JOBS[@]}"; do
-        add_job "$j"
+        add_job "$j" 1
       done
       ;;
-    lint|gates-macos|gates-linux|android-ndk|cross-check|standalone|embedded|release)
+    lint|act|gates-macos|gates-linux|android-ndk|cross-check|standalone|embedded|release)
+      if [[ "$name" == "act" && "$from_all" -eq 0 ]]; then
+        ACT_EXPLICIT=1
+      fi
       if ! job_selected "$name"; then
         SELECTED_JOBS="${SELECTED_JOBS} ${name} "
       fi
@@ -246,6 +257,144 @@ job_lint() {
   uniffi_count=$(grep -c 'name = "uniffi' Cargo.lock || true)
   echo "-- uniffi entries in root Cargo.lock: $uniffi_count"
   test "$uniffi_count" -eq 0
+}
+
+_run_act() {
+  local docker_host="$1"
+  shift
+  if [[ -n "$docker_host" ]]; then
+    DOCKER_HOST="$docker_host" act "$@"
+  else
+    act "$@"
+  fi
+}
+
+job_act() {
+  if ! command -v act >/dev/null 2>&1; then
+    echo "[local-ci] ERROR: act is required for --job act (install via 'brew install act')" >&2
+    return 1
+  fi
+
+  local docker_host=""
+  local runtime=""
+  local sock=""
+  if [[ -n "${DOCKER_HOST:-}" ]]; then
+    docker_host="$DOCKER_HOST"
+    case "$docker_host" in
+      *podman*)
+        if command -v podman >/dev/null 2>&1; then
+          runtime="podman"
+        fi
+        ;;
+      *)
+        if command -v docker >/dev/null 2>&1; then
+          runtime="docker"
+        fi
+        ;;
+    esac
+  elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    docker_host=""
+    runtime="docker"
+  elif command -v podman >/dev/null 2>&1; then
+    if sock="$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null)" && [[ -n "$sock" && -S "$sock" ]]; then
+      docker_host="unix://${sock}"
+      runtime="podman"
+    elif [[ -S "/run/user/$(id -u)/podman/podman.sock" ]]; then
+      docker_host="unix:///run/user/$(id -u)/podman/podman.sock"
+      runtime="podman"
+    fi
+  fi
+
+  if [[ -z "$docker_host" && -z "$runtime" ]]; then
+    echo "[local-ci] ERROR: neither Docker daemon nor Podman socket found (start Docker or 'podman machine start', or set DOCKER_HOST; or pass --skip-podman)" >&2
+    return 1
+  fi
+
+  local arch=""
+  case "$(uname -m)" in
+    arm64|aarch64) arch="linux/arm64" ;;
+    x86_64|amd64) arch="linux/amd64" ;;
+    *)
+      echo "[local-ci] ERROR: unsupported host architecture '$(uname -m)' for act container" >&2
+      return 1
+      ;;
+  esac
+
+  local image="docker.io/library/rust:1.99-trixie"
+  if [[ "$runtime" == "podman" ]]; then
+    if ! podman image exists "$image"; then
+      echo "[local-ci] ERROR: cached image '$image' not found in Podman (run 'podman pull $image')" >&2
+      return 1
+    fi
+  elif [[ "$runtime" == "docker" ]]; then
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      echo "[local-ci] ERROR: cached image '$image' not found in Docker (run 'docker pull $image')" >&2
+      return 1
+    fi
+  fi
+
+  # Non-local so the subshell EXIT trap can still read it after job_act returns.
+  ACT_TMP_DIR="$(mktemp -d)"
+  trap 'if [[ -n "${ACT_TMP_DIR:-}" ]]; then rm -rf "$ACT_TMP_DIR"; fi' EXIT
+
+  local act_args=(
+    --container-architecture "$arch"
+    --container-daemon-socket -
+    -P "ubuntu-latest=${image}"
+    --pull=false
+    --rm
+  )
+
+  echo "-- act --list (.github/workflows)"
+  _run_act "$docker_host" --list -W .github/workflows "${act_args[@]}"
+
+  local cases=(
+    "pass:feat/local-ci-act:dev:branch-flow: OK"
+    "pass:dev:main:branch-flow: OK"
+    "fail:feat/local-ci-act:main:Invalid merge target"
+    "fail:main:dev:Invalid merge target"
+  )
+  local idx=0
+  local spec expect head_ref base_ref marker event_json log_file rc
+  for spec in "${cases[@]}"; do
+    idx=$((idx + 1))
+    expect="${spec%%:*}"
+    spec="${spec#*:}"
+    head_ref="${spec%%:*}"
+    spec="${spec#*:}"
+    base_ref="${spec%%:*}"
+    marker="${spec#*:}"
+
+    event_json="${ACT_TMP_DIR}/event-${idx}.json"
+    log_file="${ACT_TMP_DIR}/case-${idx}.log"
+    cat >"$event_json" <<EOF
+{"pull_request":{"head":{"ref":"${head_ref}","repo":{"full_name":"RunningShrimp/ui-framework"}},"base":{"ref":"${base_ref}"}},"repository":{"full_name":"RunningShrimp/ui-framework"}}
+EOF
+
+    echo "-- act branch-flow [${expect}]: ${head_ref} -> ${base_ref}"
+    set +e
+    _run_act "$docker_host" pull_request \
+      -W .github/workflows/branch-flow.yml \
+      "${act_args[@]}" \
+      -e "$event_json" >"$log_file" 2>&1
+    rc=$?
+    set -e
+
+    if [[ "$expect" == "pass" ]]; then
+      if [[ "$rc" -ne 0 ]] || ! grep -qF "$marker" "$log_file"; then
+        echo "[local-ci] ERROR: act branch-flow expected exit 0 and '${marker}' for ${head_ref} -> ${base_ref} (got exit ${rc})" >&2
+        cat "$log_file" >&2
+        return 1
+      fi
+    else
+      if [[ "$rc" -eq 0 ]] || ! grep -qF "$marker" "$log_file"; then
+        echo "[local-ci] ERROR: act branch-flow expected non-zero exit and '${marker}' for ${head_ref} -> ${base_ref} (got exit ${rc})" >&2
+        cat "$log_file" >&2
+        return 1
+      fi
+    fi
+    echo "   OK (exit ${rc})"
+  done
 }
 
 job_gates_macos() {
@@ -452,6 +601,16 @@ run_stage() {
     return 0
   fi
 
+  if [[ "$job" == "act" && "$SKIP_PODMAN" -eq 1 ]]; then
+    echo "[local-ci] === $job: SKIP (--skip-podman) ==="
+    record_summary "$job" "SKIP" "0"
+    return 0
+  fi
+  if [[ "$job" == "act" && "$ACT_EXPLICIT" -eq 0 ]] && ! command -v act >/dev/null 2>&1; then
+    echo "[local-ci] === $job: SKIP (act not installed; install via 'brew install act') ==="
+    record_summary "$job" "SKIP" "0"
+    return 0
+  fi
   if [[ "$job" == "gates-linux" && "$SKIP_PODMAN" -eq 1 ]]; then
     echo "[local-ci] === $job: SKIP (--skip-podman) ==="
     record_summary "$job" "SKIP" "0"
@@ -498,6 +657,7 @@ main() {
   for job in "${dispatch_jobs[@]}"; do
     case "$job" in
       lint) fn=job_lint ;;
+      act) fn=job_act ;;
       gates-macos) fn=job_gates_macos ;;
       gates-linux) fn=job_gates_linux ;;
       android-ndk) fn=job_android_ndk ;;
