@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use forma_design::VirtualWindowState;
 use forma_kernel::{FormaError, ReactiveGraph};
 use forma_runtime::{FrameEngine, Size};
 use forma_rust_dsl::{CollectionView, Text, View, mount, sync_semantics, update};
@@ -38,6 +39,8 @@ pub struct BenchConfig {
     pub check: bool,
     /// Optional p95 latency ceiling in ms used when `check` is enabled.
     pub max_p95_ms: Option<f64>,
+    /// Benchmark headless variable-height `VirtualWindowState` (`SPEC-V4-05-R3`).
+    pub variable_height: bool,
 }
 
 impl Default for BenchConfig {
@@ -50,6 +53,7 @@ impl Default for BenchConfig {
             json: false,
             check: false,
             max_p95_ms: None,
+            variable_height: false,
         }
     }
 }
@@ -237,6 +241,56 @@ fn measure_run(
     ))
 }
 
+fn measure_variable_window_run(
+    run_index: usize,
+    config: &BenchConfig,
+    all_samples: &mut Vec<f64>,
+) -> (BenchRun, &'static str) {
+    let run_start = Instant::now();
+    let mut vw = VirtualWindowState::new(config.items, ROW_HEIGHT, VIEWPORT_H).with_overscan(2);
+    for idx in 0..config.items {
+        if idx % 7 == 0 {
+            vw.record_height(idx, 104.0);
+        } else if idx % 5 == 0 {
+            vw.record_height(idx, 24.0);
+        }
+    }
+    let _warm = vw.reconcile_slots();
+    let ttff_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+
+    let max_scroll = vw.max_scroll();
+    let next_section = Some(config.items.min(50));
+    let mut samples = Vec::with_capacity(config.frames);
+    for frame in 1..=config.frames {
+        let offset = if max_scroll > 0.0 {
+            ((frame as f64) / (config.frames as f64) * f64::from(max_scroll)) as f32
+        } else {
+            0.0
+        };
+        let frame_start = Instant::now();
+        vw.set_scroll_offset(offset);
+        let _win = vw.window();
+        let _slots = vw.reconcile_slots();
+        let _sticky = vw.sticky_header_y(0, next_section, 32.0);
+        let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        samples.push(ms);
+        all_samples.push(ms);
+    }
+
+    (
+        BenchRun {
+            run_index,
+            ttff_ms,
+            p50_ms: percentile(&samples, 0.50).unwrap_or(0.0),
+            p95_ms: percentile(&samples, 0.95).unwrap_or(0.0),
+            p99_ms: percentile(&samples, 0.99).unwrap_or(0.0),
+            duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,
+            window_rows: vw.active_slot_count(),
+        },
+        "headless-state-machine",
+    )
+}
+
 /// Execute all benchmark iterations and aggregate honestly across every sample.
 pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
     if let Err(msg) = validate(config) {
@@ -245,13 +299,22 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
     let mut runs = Vec::with_capacity(config.runs);
     let mut all_samples = Vec::with_capacity(config.runs.saturating_mul(config.frames));
     let mut backend_name = "cpu";
+    let workload = if config.variable_height {
+        "virtual-window-variable"
+    } else {
+        "collection-view"
+    };
     for i in 0..config.runs {
-        let (run, name) = measure_run(i, config, &mut all_samples)?;
+        let (run, name) = if config.variable_height {
+            measure_variable_window_run(i, config, &mut all_samples)
+        } else {
+            measure_run(i, config, &mut all_samples)?
+        };
         backend_name = name;
         runs.push(run);
     }
     Ok(BenchReport {
-        workload: "collection-view",
+        workload,
         backend: backend_name,
         items: config.items,
         frames_per_run: config.frames,
@@ -316,6 +379,7 @@ mod tests {
             json: true,
             check: false,
             max_p95_ms: None,
+            variable_height: false,
         };
         let report = run_bench(&config).unwrap();
         assert_eq!(report.runs.len(), 3);
@@ -398,5 +462,23 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn bench_variable_height_reports_virtual_window_workload() {
+        let config = BenchConfig {
+            runs: 3,
+            items: 1000,
+            frames: 8,
+            variable_height: true,
+            ..BenchConfig::default()
+        };
+        let report = run_bench(&config).unwrap();
+        assert_eq!(report.workload, "virtual-window-variable");
+        assert_eq!(report.backend, "headless-state-machine");
+        assert_eq!(report.runs.len(), 3);
+        for run in &report.runs {
+            assert!(run.window_rows > 0 && run.window_rows < 60);
+        }
     }
 }

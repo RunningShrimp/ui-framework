@@ -213,6 +213,8 @@ struct BenchArgs {
     check: bool,
     #[arg(long = "max-p95-ms")]
     max_p95_ms: Option<f64>,
+    #[arg(long = "variable-height")]
+    variable_height: bool,
 }
 
 #[derive(Args, Debug)]
@@ -372,6 +374,7 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                 json: args.json,
                 check: args.check,
                 max_p95_ms: args.max_p95_ms,
+                variable_height: args.variable_height,
             };
             bench::validate(&cfg).map_err(CliError::usage)?;
             let report =

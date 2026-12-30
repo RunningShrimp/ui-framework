@@ -65,10 +65,10 @@ pub use schema::{
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
-    ComboboxState, DateRangeState, DragDropState, FieldState, FieldValidation, FormState,
-    MenuState, NumberInputState, OverlayState, PaginationState, RangeSliderState, SliderState,
-    StateChange, TabsState, ToastEntry, ToastQueueState, VirtualAnchor, VirtualWindow,
-    VirtualWindowState,
+    ComboboxState, DateRangeState, DragDropState, FenwickHeights, FieldState, FieldValidation,
+    FormState, MenuState, NumberInputState, OverlayState, PaginationState, RangeSliderState,
+    RecycledSlot, SliderState, StateChange, TabsState, ToastEntry, ToastQueueState, VirtualAnchor,
+    VirtualWindow, VirtualWindowState, clamp_sticky_header_y,
 };
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba};
 pub use style::{
