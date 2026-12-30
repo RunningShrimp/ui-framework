@@ -198,8 +198,9 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
         engine.hit_rect(node)
     });
     let current_gen = projector.current_gen();
-    let (mode, body, reset_required, removed_count) = if config.since_gen > 0 {
+    let (mode, body, reset_required, removed_count, node_count) = if config.since_gen > 0 {
         let delta = projector.delta_since(config.since_gen);
+        let node_count = delta.nodes.len();
         let removed_count = delta.removed.len();
         let text = if delta.reset_required {
             if config.json {
@@ -229,6 +230,7 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
             text,
             delta.reset_required,
             removed_count,
+            node_count,
         )
     } else if config.diff || config.watch {
         // Never fabricate state mutations during inspect --diff.
@@ -240,15 +242,27 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
             .map(|d| d.render())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "no changes".into());
-        (if config.watch { "watch" } else { "diff" }, text, false, 0)
+        (
+            if config.watch { "watch" } else { "diff" },
+            text,
+            false,
+            0,
+            engine.ax().len(),
+        )
     } else {
-        ("snapshot", initial.snapshot.render(), false, 0)
+        (
+            "snapshot",
+            initial.snapshot.render(),
+            false,
+            0,
+            engine.ax().len(),
+        )
     };
     if config.json {
         Ok(json!({
             "story": story_id,
             "mode": mode,
-            "node_count": engine.ax().len(),
+            "node_count": node_count,
             "removed_count": removed_count,
             "since_gen": config.since_gen,
             "current_gen": current_gen,
@@ -533,6 +547,7 @@ mod tests {
         assert_eq!(parsed["since_gen"], 99);
         assert_eq!(parsed["current_gen"], 1);
         assert_eq!(parsed["reset_required"], true);
+        assert_eq!(parsed["node_count"], 0);
         assert_eq!(parsed["output"], "");
 
         let text = run_inspect(&InspectConfig {

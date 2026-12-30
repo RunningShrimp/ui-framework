@@ -2585,7 +2585,7 @@
     return widgetBox(
       role,
       name,
-      Object.assign({}, p, { axStates: axStates }),
+      Object.assign({}, p, { axStates: axStates, onTrigger: undefined }),
       Object.assign({ direction: d.direction || "row", align: "center", gap: 6 }, d),
       kids
     );
@@ -2635,12 +2635,12 @@
       [text(p.title != null ? String(p.title) : label, { key: "title" })]
     );
     const kids = expanded ? [hdr].concat(restArgs(arguments, 1)) : [hdr];
-    return widgetBox("Generic", label, Object.assign({}, p, { axStates: hdrAx }), { direction: "column", gap: 4 }, kids);
+    return widgetBox("Generic", label, Object.assign({}, p, { axStates: hdrAx, onTrigger: undefined }), { direction: "column", gap: 4 }, kids);
   }
 
   function AdaptiveShell(props) {
     const p = props || {};
-    const dir = p.direction === "row" ? "row" : (p.compact ? "column" : "row");
+    const dir = (p.direction === "row" || p.direction === "column") ? p.direction : (p.compact ? "column" : "row");
     return widgetBox("Generic", "AdaptiveShell", Object.assign({}, p, { direction: dir }), { gap: 8 }, restArgs(arguments, 1));
   }
 
@@ -3041,7 +3041,7 @@
       { direction: "column", align: "center", gap: 4 },
       [caption(p.hint != null ? String(p.hint) : name, { key: "hint" })]
     );
-    return widgetBox("Generic", name, p, { direction: "column", gap: 8, padding: 12 }, [trigger].concat(restArgs(arguments, 1)));
+    return widgetBox("Generic", name, Object.assign({}, p, { onTrigger: undefined }), { direction: "column", gap: 8, padding: 12 }, [trigger].concat(restArgs(arguments, 1)));
   }
 
   function FilterBar(props) {
@@ -3373,6 +3373,7 @@
       name,
       Object.assign({}, p, {
         selected: undefined,
+        onTrigger: undefined,
         axStates: mergeAxStates(p.axStates, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0),
       }),
       { direction: "column" },

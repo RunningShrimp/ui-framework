@@ -948,3 +948,41 @@ test("numeric_selected_does_not_leak_to_container_ax_states", () => {
     );
   }
 });
+
+test("widgets_bind_onTrigger_once_and_adaptive_shell_honors_explicit_direction", () => {
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+
+  const singleTriggerCases = [
+    ["Accordion", () => FormaTS.Accordion({ title: "Details", onTrigger: () => {} })],
+    ["FileUploadDropzone", () => FormaTS.FileUploadDropzone({ name: "Upload", onTrigger: () => {} })],
+    ["Select", () => FormaTS.Select({ name: "Country", options: ["CN", "US"], selected: 0, open: false, onTrigger: () => {} })],
+    ["SearchInput", () => FormaTS.SearchInput({ name: "Search", query: "hi", onTrigger: () => {} })],
+    ["NumberInput", () => FormaTS.NumberInput({ name: "Qty", value: "1", onTrigger: () => {} })],
+    ["Combobox", () => FormaTS.Combobox({ name: "City", options: ["NYC", "SF"], query: "N", open: false, onTrigger: () => {} })],
+  ];
+
+  for (const [name, build] of singleTriggerCases) {
+    batches.length = 0;
+    mount(build());
+    const nodes = decodeFuicModifierOps(batches[0]);
+    const bindCount = nodes.reduce(
+      (sum, n) => sum + n.ops.filter((o) => o.tag === IR.MODIFIER_OP.BindCallback).length,
+      0,
+    );
+    assert.equal(bindCount, 1, `${name}: expected exactly 1 BindCallback op for onTrigger`);
+  }
+
+  batches.length = 0;
+  const colShell = FormaTS.AdaptiveShell({ name: "Shell", compact: false, direction: "column" }, text("Main"));
+  assert.equal(colShell.props.direction, "column");
+  mount(colShell);
+  const colDir = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Direction);
+  assert.equal(colDir.value, IR.LAYOUT_DIRECTION.Column);
+  assert.equal(FormaTS.AdaptiveShell({ name: "Shell", compact: true, direction: "row" }).props.direction, "row");
+});

@@ -155,7 +155,7 @@ apps/forma-inspect (--no-default-features --lib --bins): lib 25 passed; bin 4 pa
 ### 3. Live `forma-inspect` & `since_gen` Sampling Outputs
 ```text
 forma-inspect headless OK | mode=Expanded | anchors=52 | tokens=1169 | ei_violations=47 | frame_ms=37.407 | backend=custom | gpu_bytes=0 | reactive_evals=0 | render_batches=116 | draw_calls=0
-{"boundary":"ui-state-not-instructions","current_gen":1,"mode":"diff","node_count":5,"output":"","removed_count":0,"reset_required":true,"since_gen":99,"story":"list"}
+{"boundary":"ui-state-not-instructions","current_gen":1,"mode":"diff","node_count":0,"output":"","removed_count":0,"reset_required":true,"since_gen":99,"story":"list"}
 ```
 *(Note: `--headless-demo` runs on `FrameEngine::new`'s `NullBackend`, honestly reporting `backend=custom`, `gpu_bytes=0`, live `frame_ms=37.407`, `render_batches=116`, and `draw_calls=0`.)*
 
