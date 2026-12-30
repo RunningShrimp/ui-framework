@@ -20,20 +20,23 @@
 #
 # 可选环境变量(未设置时与默认 CI 行为一致):
 #   CROSS_CHECK_OFFLINE=1     向宿主与容器 cargo check 透传 --offline(默认 0)
-#   CROSS_CHECK_JOBS=<n>      容器内 cargo check -j 并行度,须为正整数(默认 1)
+#   CROSS_CHECK_JOBS=<n>      容器内 cargo check -j 并行度,须为正整数(默认空,沿用 Cargo 默认并行度)
 #   CROSS_CHECK_SKIP_PODMAN=1 显式跳过 Linux gtk-ffi 容器检查并打印 SKIP(默认 0)
 set -euo pipefail
 
 CROSS_CHECK_OFFLINE="${CROSS_CHECK_OFFLINE:-0}"
 CROSS_CHECK_SKIP_PODMAN="${CROSS_CHECK_SKIP_PODMAN:-0}"
-CROSS_CHECK_JOBS="${CROSS_CHECK_JOBS:-1}"
-if ! [[ "$CROSS_CHECK_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+CROSS_CHECK_JOBS="${CROSS_CHECK_JOBS:-}"
+if [[ -n "$CROSS_CHECK_JOBS" ]] && ! [[ "$CROSS_CHECK_JOBS" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: CROSS_CHECK_JOBS must be a positive integer (got '$CROSS_CHECK_JOBS')" >&2
   exit 2
 fi
 
 CARGO_EXTRA_ARGS=()
-PODMAN_CARGO_ARGS=(-j "$CROSS_CHECK_JOBS")
+PODMAN_CARGO_ARGS=()
+if [[ -n "$CROSS_CHECK_JOBS" ]]; then
+  PODMAN_CARGO_ARGS+=(-j "$CROSS_CHECK_JOBS")
+fi
 if [[ "$CROSS_CHECK_OFFLINE" == "1" ]]; then
   CARGO_EXTRA_ARGS+=(--offline)
   PODMAN_CARGO_ARGS+=(--offline)
@@ -93,7 +96,7 @@ elif command -v podman >/dev/null 2>&1; then
     -e CARGO_TARGET_DIR=/target \
     -w /work docker.io/library/rust:1.99-trixie \
     cargo check -q -p "${LINUX_EXTRA[0]}" --features gtk-ffi \
-    "${PODMAN_CARGO_ARGS[@]}"
+    ${PODMAN_CARGO_ARGS[@]+"${PODMAN_CARGO_ARGS[@]}"}
   SLOTS=$((SLOTS + ${#LINUX_EXTRA[@]}))
 else
   echo "SKIP: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(M7.7 §4)" >&2

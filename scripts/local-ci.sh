@@ -54,6 +54,7 @@ Jobs:
                      iOS sim check, wasm32 build, JS/MJS syntax checks, forma-ts tests.
   gates-linux        Single podman container (rust:1.99-trixie, --offline, -j 1)
                      running all 8 Linux CI checks (rc1..rc8).
+                     Note: rust:1.99-trixie omits cargo-clippy; -D warnings enforces rustc warnings.
   android-ndk        Auto-discover Android NDK and run scripts/check-android.sh.
   cross-check        Run scripts/cross-check.sh with offline/-j 1 settings.
   standalone         Test all 6 standalone manifests (7 commands, --offline).
@@ -279,7 +280,7 @@ job_gates_linux() {
     -v forma-cc-registry:/usr/local/cargo/registry \
     -v forma-cc-target:/target \
     -e CARGO_TARGET_DIR=/target \
-    -e RUSTFLAGS='-D warnings' \
+    -e RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D warnings" \
     -w /work \
     docker.io/library/rust:1.99-trixie \
     bash -c '
@@ -314,21 +315,32 @@ job_android_ndk() {
   elif [[ -n "${ANDROID_NDK_ROOT:-}" && -d "$ANDROID_NDK_ROOT" ]]; then
     ndk="$ANDROID_NDK_ROOT"
   else
-    local candidates=""
+    local numeric_candidates=""
+    local other_candidates=""
     local d
     local base
     for d in "$HOME/android-env/sdk/ndk/"* "$HOME/Library/Android/sdk/ndk/"*; do
       if [[ -d "$d" ]]; then
         base="$(basename "$d")"
-        if [[ -z "$candidates" ]]; then
-          candidates="${base}"$'\t'"${d}"
+        if [[ "$base" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+          if [[ -z "$numeric_candidates" ]]; then
+            numeric_candidates="${base}"$'\t'"${d}"
+          else
+            numeric_candidates="${numeric_candidates}"$'\n'"${base}"$'\t'"${d}"
+          fi
         else
-          candidates="${candidates}"$'\n'"${base}"$'\t'"${d}"
+          if [[ -z "$other_candidates" ]]; then
+            other_candidates="${base}"$'\t'"${d}"
+          else
+            other_candidates="${other_candidates}"$'\n'"${base}"$'\t'"${d}"
+          fi
         fi
       fi
     done
-    if [[ -n "$candidates" ]]; then
-      ndk=$(printf '%s\n' "$candidates" | sort_versions | tail -n 1 | cut -f2-)
+    if [[ -n "$numeric_candidates" ]]; then
+      ndk=$(printf '%s\n' "$numeric_candidates" | sort_versions | tail -n 1 | cut -f2-)
+    elif [[ -n "$other_candidates" ]]; then
+      ndk=$(printf '%s\n' "$other_candidates" | sort_versions | tail -n 1 | cut -f2-)
     fi
   fi
 
