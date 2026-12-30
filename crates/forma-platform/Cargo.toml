@@ -14,7 +14,7 @@ keywords = ["formaui", "platform", "wayland", "accessibility", "wasm"]
 crate-type = ["rlib"]
 
 [features]
-default = ["cpu", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["cpu", "system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # CPU 位图呈现(默认);gpu 开启 ADR-011 M5d 窗口 GPU 呈现代理。
 cpu = ["dep:forma-render"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
@@ -34,6 +34,8 @@ ohos-selftest = []
 # `wasm-opt -Oz`（binaryen 134）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
 # 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）为 `opt_gzip9 = 5,863,273 B`（`~5.59 MiB`）。
 web-slim = []
+# 透传 forma-runtime/forma-text 的系统字体发现;wasm/ohos 宿主可 `default-features = false` 关闭。
+system-fonts = ["forma-runtime/system-fonts"]
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 # 透传 forma-runtime/forma-text 的内嵌 Noto Sans 拉丁字体(~607 KiB)。
@@ -44,7 +46,7 @@ embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 [dependencies]
 forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features = false }
-forma-render = { version = "0.1.0", path = "../forma-render", optional = true }
+forma-render = { version = "0.1.0", path = "../forma-render", default-features = false, features = ["vello-cpu"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
@@ -52,7 +54,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSRunLoop", "NSRange", "NSAttributedString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSEnumerator", "NSRunLoop", "NSRange", "NSAttributedString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSPasteboard", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }

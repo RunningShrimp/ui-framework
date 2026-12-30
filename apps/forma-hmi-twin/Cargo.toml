@@ -13,7 +13,7 @@ publish = false
 [features]
 default = ["console"]
 device = ["dep:forma-render-embedded"]
-console = ["forma-runtime/embedded-latin-font", "forma-runtime/embedded-cjk-font"]
+console = ["forma-runtime/embedded-latin-font", "forma-runtime/embedded-cjk-font", "forma-runtime/system-fonts"]
 linux-wayland = ["forma-platform/linux-wayland"]
 
 [dependencies]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wave 27B4: Reproducible Web < 1.5 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
+# Wave 38 WP5 (SPEC-V4-03-R4): Reproducible Web <= 1.2 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
 #
 # Preconditions: wasm32-unknown-unknown Rust target, wasm-bindgen, wasm-opt (PATH or Homebrew),
 # python3, node >= 22, npm, and Chrome/Chromium (CHROME_BIN or standard path).
@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-MAX_GZ_BYTES=1572864 # 1.5 MiB
+MAX_GZ_BYTES=1258291 # 1.2 MiB (SPEC-V4-03-R4: wasm-opt -Oz wasm + JS glue gzip-9)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-e2e.XXXXXX")
 SERVER_PID=""
@@ -27,11 +27,16 @@ stop_chrome() {
 }
 
 cleanup() {
+  local status=$?
   stop_chrome
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
+  fi
+  if [[ "$status" -ne 0 && -f "$WORK/chrome.log" ]]; then
+    echo "--- chrome.log ---" >&2
+    tail -n 60 "$WORK/chrome.log" >&2 || true
   fi
   rm -rf "$WORK"
 }
@@ -73,7 +78,7 @@ launch_chrome() {
     --remote-debugging-address=127.0.0.1 \
     --remote-debugging-port="$cdp_port" \
     "$@" \
-    about:blank >/dev/null 2>&1 &
+    about:blank >"$WORK/chrome.log" 2>&1 &
   CHROME_PID=$!
   wait_for_url "http://127.0.0.1:${cdp_port}/json/version" "Chrome CDP (${cdp_port})"
 }
@@ -116,14 +121,24 @@ command -v npm >/dev/null 2>&1 || die "npm not found"
 
 cd "$REPO_ROOT"
 
-# ── 1. Build wasm32 release-small, run wasm-bindgen & wasm-opt -Oz ──
-step "1/5 build forma-shell-web-demo (wasm32-unknown-unknown, release-small)"
+# ── 1. Verify reachable wasm32 graph excludes png & forma-syntax, then build release-small ──
+step "1/5 check wasm32 reachable graph excludes png & forma-syntax, build forma-shell-web-demo (release-small)"
+# Use `cargo tree -p` (per-package feature resolution matching `cargo build -p`); workspace
+# `cargo metadata` unifies `forma-workbench`'s desktop default features (`png`, `full-showcase`).
+REACHABLE_TREE=$(cargo tree --locked -p forma-shell-web-demo --target wasm32-unknown-unknown -e normal,build --prefix none --format '{p}' | sort -u)
+for forbidden in png forma-syntax; do
+  if printf '%s\n' "$REACHABLE_TREE" | grep -q "^${forbidden} v"; then
+    die "forbidden crate reachable in wasm32 graph: $forbidden"
+  fi
+done
+REACHABLE_CRATES=$(printf '%s\n' "$REACHABLE_TREE" | wc -l | tr -d ' ')
+step "graph check PASS: png and forma-syntax excluded (${REACHABLE_CRATES} reachable wasm32 crates)"
 cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
 
 RAW_WASM_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
 [[ -f "$RAW_WASM_IN" ]] || die "built wasm missing: $RAW_WASM_IN"
 
-step "2/5 wasm-bindgen + wasm-opt -Oz + gzip -9 budget (< $MAX_GZ_BYTES bytes / 1.5 MiB)"
+step "2/5 wasm-bindgen + wasm-opt -Oz + gzip -9 budget (<= $MAX_GZ_BYTES bytes / 1.2 MiB)"
 mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
 
@@ -131,8 +146,13 @@ BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
 BG_JS="$WORK/pkg/forma_shell_web_demo.js"
 OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
 [[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
+[[ -f "$BG_JS" ]] || die "wasm-bindgen JS glue missing: $BG_JS"
 
 "$WASM_OPT" -Oz \
+  --converge \
+  --low-memory-unused \
+  --strip-debug \
+  --strip-producers \
   --enable-bulk-memory-opt \
   --enable-nontrapping-float-to-int \
   --enable-sign-ext \
@@ -142,21 +162,21 @@ OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
   -o "$OPT_WASM" \
   "$BG_WASM"
 
-RAW_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
+RAW_IN_BYTES=$(wc -c < "$RAW_WASM_IN" | tr -d ' ')
+RAW_IN_GZ9=$(gzip -9 -c "$RAW_WASM_IN" | wc -c | tr -d ' ')
+BG_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
+BG_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
 OPT_BYTES=$(wc -c < "$OPT_WASM" | tr -d ' ')
-JS_BYTES=$(wc -c < "$BG_JS" | tr -d ' ')
-RAW_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
 OPT_GZ9=$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d ' ')
+JS_BYTES=$(wc -c < "$BG_JS" | tr -d ' ')
 JS_GZ9=$(gzip -9 -c "$BG_JS" | wc -c | tr -d ' ')
-RAW_HEADROOM=$((MAX_GZ_BYTES - RAW_GZ9))
-OPT_HEADROOM=$((MAX_GZ_BYTES - OPT_GZ9))
+TOTAL_GZ9=$((OPT_GZ9 + JS_GZ9))
+CONCAT_GZ9=$(gzip -9 -c "$OPT_WASM" "$BG_JS" | wc -c | tr -d ' ')
+OPT_HEADROOM=$((MAX_GZ_BYTES - TOTAL_GZ9))
 
-step "wasm sizes: raw=${RAW_BYTES} B (gz9=${RAW_GZ9} B, headroom=${RAW_HEADROOM} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B, headroom=${OPT_HEADROOM} B); js=${JS_BYTES} B (gz9=${JS_GZ9} B)"
-if (( RAW_GZ9 >= MAX_GZ_BYTES )); then
-  die "raw_gz9 ($RAW_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
-fi
-if (( OPT_GZ9 >= MAX_GZ_BYTES )); then
-  die "opt_gz9 ($OPT_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
+step "wasm sizes: raw_in=${RAW_IN_BYTES} B (gz9=${RAW_IN_GZ9} B); bindgen=${BG_BYTES} B (gz9=${BG_GZ9} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B); js=${JS_BYTES} B (gz9=${JS_GZ9} B); total_gz9=${TOTAL_GZ9} B; concat_gz9=${CONCAT_GZ9} B; headroom=${OPT_HEADROOM} B (limit=${MAX_GZ_BYTES} B)"
+if (( TOTAL_GZ9 > MAX_GZ_BYTES )); then
+  die "total_gz9 (opt_wasm + js = $TOTAL_GZ9) > $MAX_GZ_BYTES (1.2 MiB)"
 fi
 
 # Serve the optimized artifact to Chrome.

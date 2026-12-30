@@ -286,6 +286,56 @@ jobs:
       - name: forma-inspect linux-wayland check
         run: cargo check --manifest-path apps/forma-inspect/Cargo.toml --features linux-wayland
 
+      # PENDING-CI-OHOS-SDK: ubuntu-latest lacks the HarmonyOS NDK/sysroot, so the real stripped
+      # libforma_ohos_napi.so <= 2,500,000 B assertion runs inside scripts/build-ohos-host.sh on
+      # hosts with DevEco Studio SDK. Do not proxy with a host .so; wire into CI once an OHOS SDK
+      # runner is provisioned.
+      - name: binding size-profile & OHOS gate guard
+        run: |
+          set -euo pipefail
+          if [ -e bindings/forma-ohos-napi/Cargo.lock ]; then
+            echo "ERROR: stray bindings/forma-ohos-napi/Cargo.lock must not exist" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          ohos = tomllib.loads(Path("bindings/forma-ohos-napi/Cargo.toml").read_text(encoding="utf-8"))
+          for prof_name in ("release", "release-small"):
+              prof = ohos.get("profile", {}).get(prof_name, {})
+              assert prof.get("opt-level") == "z", f"forma-ohos-napi profile.{prof_name}.opt-level != 'z'"
+              assert prof.get("lto") in (True, "fat"), f"forma-ohos-napi profile.{prof_name}.lto invalid"
+              assert prof.get("codegen-units") == 1, f"forma-ohos-napi profile.{prof_name}.codegen-units != 1"
+              assert prof.get("strip") in (True, "symbols"), f"forma-ohos-napi profile.{prof_name}.strip invalid"
+              assert prof.get("panic") == "abort", f"forma-ohos-napi profile.{prof_name}.panic != 'abort'"
+          assert ohos["dependencies"]["forma-render"].get("default-features") is False, (
+              "forma-ohos-napi forma-render must set default-features = false"
+          )
+
+          uniffi = tomllib.loads(Path("bindings/forma-uniffi/Cargo.toml").read_text(encoding="utf-8"))
+          u_rel = uniffi.get("profile", {}).get("release", {})
+          assert u_rel.get("opt-level") == "z", "forma-uniffi profile.release.opt-level != 'z'"
+          assert u_rel.get("lto") in (True, "fat"), "forma-uniffi profile.release.lto invalid"
+          assert u_rel.get("codegen-units") == 1, "forma-uniffi profile.release.codegen-units != 1"
+          assert u_rel.get("strip") in (True, "symbols"), "forma-uniffi profile.release.strip invalid"
+          for prof_name in ("release", "release-small"):
+              prof = uniffi.get("profile", {}).get(prof_name, {})
+              assert prof.get("panic") != "abort", (
+                  f"forma-uniffi profile.{prof_name} must NOT set panic = 'abort' (breaks catch_unwind)"
+              )
+
+          script = Path("scripts/build-ohos-host.sh").read_text(encoding="utf-8")
+          gate_start = script.find("MAX_OHOS_NAPI_SO_BYTES=2500000")
+          assert gate_start != -1, "scripts/build-ohos-host.sh missing MAX_OHOS_NAPI_SO_BYTES=2500000"
+          gate_block = script[gate_start:gate_start + 500]
+          assert '-gt "$MAX_OHOS_NAPI_SO_BYTES"' in gate_block, (
+              "scripts/build-ohos-host.sh size gate missing -gt \"$MAX_OHOS_NAPI_SO_BYTES\""
+          )
+          assert "exit 1" in gate_block, "scripts/build-ohos-host.sh size gate missing exit 1"
+          print("PASS: binding size profiles, forma-uniffi unwind safety, and OHOS gate script intact")
+          PY
+
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
     runs-on: ubuntu-latest
@@ -364,7 +414,30 @@ jobs:
           WB_VERSION: ${{ steps.wb.outputs.version }}
         run: cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked
 
-      - name: run chrome cdp smoke
+      - uses: actions/cache@v4
+        id: binaryen-cache
+        with:
+          path: ~/.local/binaryen-134
+          key: ${{ runner.os }}-binaryen-version_134.a-x86_64-linux
+
+      - name: install pinned binaryen version_134.a (SHA-256 verified)
+        if: steps.binaryen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
+          # Real SHA-256 verified from WebAssembly/binaryen releases API & .sha256 asset for version_134.a.
+          SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+          TMP_TAR=$(mktemp "${TMPDIR:-/tmp}/binaryen.XXXXXX.tar.gz")
+          trap 'rm -f "$TMP_TAR"' EXIT
+          curl -fsSL "$URL" -o "$TMP_TAR"
+          echo "${SHA256}  ${TMP_TAR}" | sha256sum -c -
+          mkdir -p "$HOME/.local/binaryen-134"
+          tar -xzf "$TMP_TAR" --strip-components=1 -C "$HOME/.local/binaryen-134"
+
+      - name: add binaryen to PATH
+        run: echo "$HOME/.local/binaryen-134/bin" >> "$GITHUB_PATH"
+
+      - name: run web bundle budget & chrome cdp smoke
         env:
           WB_VERSION: ${{ steps.wb.outputs.version }}
         run: |
@@ -374,77 +447,5 @@ jobs:
             echo "ERROR: wasm-bindgen mismatch (got '$installed', expected '$WB_VERSION')" >&2
             exit 1
           fi
-          CHROME=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
-          if [ -z "$CHROME" ]; then
-            echo "ERROR: Chrome/Chromium not found on runner" >&2
-            exit 1
-          fi
-          cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
-          WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-smoke.XXXXXX")
-          SERVER_PID=""
-          CHROME_PID=""
-          cleanup() {
-            local status=$?
-            if [ -n "$CHROME_PID" ]; then kill "$CHROME_PID" >/dev/null 2>&1 || true; wait "$CHROME_PID" 2>/dev/null || true; fi
-            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" >/dev/null 2>&1 || true; wait "$SERVER_PID" 2>/dev/null || true; fi
-            if [ "$status" -ne 0 ] && [ -f "$WORK/chrome.log" ]; then
-              echo "--- chrome.log ---" >&2
-              tail -n 60 "$WORK/chrome.log" >&2 || true
-            fi
-            rm -rf "$WORK"
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-
-          mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
-          wasm-bindgen --target web --out-dir "$WORK/pkg" \
-            "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
-          cp examples/forma-shell-web-demo/index.html "$WORK/index.html"
-          cp crates/forma-text/assets/NotoSans-Regular.ttf "$WORK/fonts/NotoSans-Regular.ttf"
-
-          read -r HTTP_PORT CDP_PORT < <(python3 -c '
-          import socket
-          s1 = socket.socket(); s1.bind(("127.0.0.1", 0))
-          s2 = socket.socket(); s2.bind(("127.0.0.1", 0))
-          print(s1.getsockname()[1], s2.getsockname()[1])
-          s1.close(); s2.close()
-          ')
-
-          python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
-          SERVER_PID=$!
-
-          "$CHROME" \
-            --headless=new --disable-gpu --no-sandbox --no-first-run \
-            --no-default-browser-check --disable-background-networking \
-            --user-data-dir="$WORK/chrome-profile" \
-            --remote-debugging-address=127.0.0.1 \
-            --remote-debugging-port="$CDP_PORT" \
-            about:blank >"$WORK/chrome.log" 2>&1 &
-          CHROME_PID=$!
-
-          python3 - "$HTTP_PORT" "$CDP_PORT" <<'PY'
-          import sys, time, urllib.request
-          http_port, cdp_port = sys.argv[1], sys.argv[2]
-          for url, label in [
-              (f"http://127.0.0.1:{http_port}/index.html", "static server"),
-              (f"http://127.0.0.1:{cdp_port}/json/version", "Chrome CDP"),
-          ]:
-              ok = False
-              for _ in range(150):
-                  try:
-                      with urllib.request.urlopen(url, timeout=1) as resp:
-                          if resp.status == 200:
-                              ok = True
-                              break
-                  except Exception:
-                      time.sleep(0.2)
-              if not ok:
-                  sys.stderr.write(f"ERROR: timed out waiting for {label}: {url}\n")
-                  sys.exit(1)
-          PY
-
-          E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
-            CDP_PORT="$CDP_PORT" \
-            node tests/e2e/e2e.mjs | tee "$WORK/e2e.log"
-          grep -q "E2E PASS" "$WORK/e2e.log"
+          wasm-opt --version | grep -q '134'
+          bash scripts/check-web-e2e.sh

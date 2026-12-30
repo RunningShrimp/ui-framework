@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 forma-kernel = { path = "../../crates/forma-kernel" }
-forma-render = { path = "../../crates/forma-render" }
+forma-render = { path = "../../crates/forma-render", default-features = false, features = ["vello-cpu"] }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 
@@ -36,9 +36,17 @@ missing_docs = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
 [profile.release-small]
 inherits = "release"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

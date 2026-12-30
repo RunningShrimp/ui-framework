@@ -222,13 +222,37 @@ export CC_aarch64_unknown_linux_ohos="$WORK_DIR/ohos-clang.sh"
 export CXX_aarch64_unknown_linux_ohos="$CLANGXX"
 export AR_aarch64_unknown_linux_ohos="$LLVM_AR"
 
+cat > "$WORK_DIR/discard-eh.lds" <<'EOF'
+SECTIONS {
+  /DISCARD/ : {
+    *(.eh_frame)
+    *(.eh_frame.*)
+    *(.eh_frame_hdr)
+    *(.gcc_except_table)
+    *(.gcc_except_table.*)
+  }
+} INSERT AFTER .text;
+EOF
+
 echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
+# PENDING-HARDWARE-OHOS: LLD discards unwind sections for release-small (panic = "abort");
+# verify on-device HarmonyOS dlopen smoke alongside Task 4's BufferQueue check.
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
 cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
   --profile release-small --lib --crate-type cdylib \
-  --target aarch64-unknown-linux-ohos
+  --target aarch64-unknown-linux-ohos -- \
+  -C link-arg=-Wl,--no-eh-frame-hdr \
+  -C link-arg=-Wl,-T,"$WORK_DIR/discard-eh.lds"
 cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release-small/libforma_ohos_napi.so" \
   "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
 "$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
+MAX_OHOS_NAPI_SO_BYTES=2500000
+OHOS_NAPI_SO_BYTES=$(wc -c < "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so" | tr -d '[:space:]')
+echo "libforma_ohos_napi.so stripped: ${OHOS_NAPI_SO_BYTES} / ${MAX_OHOS_NAPI_SO_BYTES} B"
+if [[ "$OHOS_NAPI_SO_BYTES" -gt "$MAX_OHOS_NAPI_SO_BYTES" ]]; then
+  echo "ERROR: libforma_ohos_napi.so stripped (${OHOS_NAPI_SO_BYTES} B) > ${MAX_OHOS_NAPI_SO_BYTES} B" >&2
+  exit 1
+fi
 
 echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue) ==="
 "$CLANGXX" --target=aarch64-linux-ohos --sysroot="$SYSROOT" \

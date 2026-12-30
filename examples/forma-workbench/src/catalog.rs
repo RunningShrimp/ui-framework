@@ -74,7 +74,8 @@ impl Default for DefaultCatalog {
 }
 
 impl DefaultCatalog {
-    /// Construct the default catalog (24 curated stories + 7 `CORE_WIDGET_META`-derived stories).
+    /// Construct the default catalog (24 curated stories + 7 `CORE_WIDGET_META`-derived stories;
+    /// `full-showcase` enables the 12 wave8 stories plus 8 heavy desktop showcase stories).
     #[must_use]
     pub fn new() -> Self {
         let mut entries = vec![
@@ -226,37 +227,40 @@ impl DefaultCatalog {
                     KnobSpec::new("expanded", "Expand Subtree", KnobValue::Bool(true)),
                 ],
             },
-            UseCaseEntry {
-                id: String::from("collection-view-10k"),
-                folder: String::from("Forma-Rust"),
-                category: String::from("Data"),
-                component: String::from("CollectionView"),
-                case_name: String::from("Collection 10k"),
-                tags: vec![
-                    String::from("list"),
-                    String::from("virtual"),
-                    String::from("collection"),
-                    String::from("10k"),
-                ],
-                frontend: FrontendKind::Rust,
-                source_snippet: String::from(
-                    "CollectionView::new(\"Rows\", 10_000, |i| {\n  Element::row(8.0)\n    .push(Text::new(format!(\"Row #{i:05}\")))\n    .into()\n}).height(280.0).scroll_offset(scroll)",
+        ];
+        #[cfg(feature = "full-showcase")]
+        entries.push(UseCaseEntry {
+            id: String::from("collection-view-10k"),
+            folder: String::from("Forma-Rust"),
+            category: String::from("Data"),
+            component: String::from("CollectionView"),
+            case_name: String::from("Collection 10k"),
+            tags: vec![
+                String::from("list"),
+                String::from("virtual"),
+                String::from("collection"),
+                String::from("10k"),
+            ],
+            frontend: FrontendKind::Rust,
+            source_snippet: String::from(
+                "CollectionView::new(\"Rows\", 10_000, |i| {\n  Element::row(8.0)\n    .push(Text::new(format!(\"Row #{i:05}\")))\n    .into()\n}).height(280.0).scroll_offset(scroll)",
+            ),
+            ts_script: None,
+            knobs: vec![
+                KnobSpec::new(
+                    "scroll_px",
+                    "Scroll Offset",
+                    KnobValue::Slider {
+                        value: 0.0,
+                        min: 0.0,
+                        max: 2400.0,
+                        step: 40.0,
+                    },
                 ),
-                ts_script: None,
-                knobs: vec![
-                    KnobSpec::new(
-                        "scroll_px",
-                        "Scroll Offset",
-                        KnobValue::Slider {
-                            value: 0.0,
-                            min: 0.0,
-                            max: 2400.0,
-                            step: 40.0,
-                        },
-                    ),
-                    KnobSpec::new("total_rows", "Total Rows", KnobValue::Int(10_000)),
-                ],
-            },
+                KnobSpec::new("total_rows", "Total Rows", KnobValue::Int(10_000)),
+            ],
+        });
+        entries.extend([
             UseCaseEntry {
                 id: String::from("ts-counter"),
                 folder: String::from("Forma-TS"),
@@ -356,6 +360,9 @@ globalThis.__wb_toggle = () => {
                     KnobSpec::new("selected", "Selected", KnobValue::Bool(false)),
                 ],
             },
+        ]);
+        #[cfg(feature = "full-showcase")]
+        entries.extend([
             UseCaseEntry {
                 id: String::from("data-table-sortable"),
                 folder: String::from("Forma-Rust"),
@@ -970,8 +977,9 @@ globalThis.__wb_toggle = () => {
                 ts_script: None,
                 knobs: vec![],
             },
-            UseCaseEntry {
-                id: String::from("ts-agent-approval"),
+        ]);
+        entries.push(UseCaseEntry {
+            id: String::from("ts-agent-approval"),
                 folder: String::from("Forma-TS"),
                 category: String::from("AI-Native"),
                 component: String::from("AgentApprovalCard"),
@@ -1016,10 +1024,13 @@ globalThis.__wb_approve = () => {
                     "Risk Tier",
                     KnobValue::String(String::from("Destructive")),
                 )],
-            },
-        ];
+            });
         // Derive core widget stories directly from `CORE_WIDGET_META` (`SPEC-V2-05-R5`).
         for meta in CORE_WIDGET_META {
+            #[cfg(not(feature = "full-showcase"))]
+            if matches!(meta.id, "data-table" | "auto-form" | "modal-dialog") {
+                continue;
+            }
             entries.push(entry_from_meta(meta));
         }
         Self { entries }
