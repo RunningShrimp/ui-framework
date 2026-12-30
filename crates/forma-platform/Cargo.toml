@@ -101,6 +101,7 @@ web-sys = { version = "0.3", features = [
     "TouchEvent",
     "TouchList",
     "Performance",
+    "WebGlContextEvent",
 ] }
 
 [[test]]

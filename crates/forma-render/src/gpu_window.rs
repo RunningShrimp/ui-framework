@@ -6,17 +6,294 @@
 //! WGSL 全屏三角 blit(Bgra8Unorm) → `present()`」
 //! (vello 0.9 无 `render_to_surface`,ADR-011「M5 补充」段已记录)。
 //!
-//! unsafe 纪律:全模块仅 `attach` 内的 `create_surface_unsafe` 一处受控 `unsafe`
-//! (`attach` 为公开 `unsafe` 入口，其余代码保持安全)。
+//! unsafe 纪律:全模块仅 `create_surface_checked` 内的 `create_surface_unsafe` 一处受控
+//! `unsafe`（由公开 `unsafe` 入口 `attach` 与内部 `rebuild_gpu_resources` 共用，其余代码保持安全）。
 
 // ADR-011「M5 补充」:本文件是 ADR-008 ffi 破例的受控扩展,
-// 全模块仅 `attach` 的 `create_surface_unsafe` 单点受控 unsafe。
+// 全模块仅 `create_surface_checked` 的 `create_surface_unsafe` 单点受控 unsafe。
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use forma_kernel::FormaError;
+
+/// 设备丢失后允许的连续重建上限（达到后降级 CPU 并停止重试；SPEC-V4-01-R2）。
+pub const MAX_RECOVERY_ATTEMPTS: u8 = 2;
+
+/// 真实 GPU 适配器探测结果（SPEC-V4-01-R2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuProbeResult {
+    /// 是否实际成功枚举到满足特征的硬件或软件适配器。
+    pub adapter_available: bool,
+    /// 是否为软件光栅适配器（如 WARP / Lavapipe）。
+    pub is_software_adapter: bool,
+    /// 合成器材质（模糊/半透明）是否受支持。
+    pub compositor_materials: bool,
+}
+
+/// GPU 设备生命周期与重建状态机（SPEC-V4-01-R2）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceRecoveryState {
+    /// 设备与交换链处于健康状态。
+    Healthy,
+    /// 交换链失面（`Outdated`/`Lost` 重配置重试后仍失败）。
+    SurfaceLost,
+    /// 设备丢失（`reason_code` 对应 `wgpu::DeviceLostReason as u8`：`0=Unknown`, `1=Destroyed`）。
+    DeviceLost {
+        /// 底层驱动上报的丢失原因码。
+        reason_code: u8,
+    },
+    /// 已成功重建 `Device`/`Queue`/`Renderer`/`Surface`。
+    Recovered {
+        /// 累计成功重建代数（首次恢复为 `1`）。
+        generation: u64,
+    },
+    /// 连续重建失败达到 [`MAX_RECOVERY_ATTEMPTS`]，已终止 GPU 重试并回落 CPU。
+    FailedFallbackCpu,
+}
+
+/// 当前平台是否具备原生合成器模糊/半透明材质能力（仅在非软件 GPU 可用时生效）。
+const fn os_supports_compositor_materials() -> bool {
+    cfg!(any(target_vendor = "apple", windows))
+}
+
+/// 纯分类器：由枚举到的 `wgpu::DeviceType` 列表构造 [`GpuProbeResult`]（无 GPU 可单测）。
+///
+/// 仅当全部适配器均为 `DeviceType::Cpu` 时标记 `is_software_adapter = true`；
+/// 若同时存在 `Cpu` 与 `Other`（如虚拟/未知适配器），保守判定为非纯软件适配器。
+fn probe_from_adapter_types(types: &[wgpu::DeviceType]) -> GpuProbeResult {
+    let adapter_available = !types.is_empty();
+    let is_software_adapter =
+        adapter_available && types.iter().all(|t| matches!(t, wgpu::DeviceType::Cpu));
+    let compositor_materials =
+        adapter_available && !is_software_adapter && os_supports_compositor_materials();
+    GpuProbeResult {
+        adapter_available,
+        is_software_adapter,
+        compositor_materials,
+    }
+}
+
+/// 执行真实 `wgpu` 适配器探测（SPEC-V4-01-R2；仅非 `wasm32` `feature = "gpu"` 编译）。
+///
+/// 优先枚举 `Backends::PRIMARY`；若为空则复用 `common::request_adapter_with_fallback`
+/// 发现 WARP / Lavapipe 等软件光栅适配器。无缓存；高频热路径应走 `forma-platform::common::cached_gpu_probe`。
+#[must_use]
+pub fn probe_gpu_capabilities() -> GpuProbeResult {
+    let instance = crate::common::create_wgpu_instance();
+    // Note: `pollster::block_on` is non-wasm only; `gpu_window.rs` requires `feature = "gpu"` (disabled on wasm32).
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
+    if !adapters.is_empty() {
+        let types: Vec<wgpu::DeviceType> =
+            adapters.iter().map(|a| a.get_info().device_type).collect();
+        return probe_from_adapter_types(&types);
+    }
+    match crate::common::request_adapter_with_fallback(&instance) {
+        Ok(adapter) => probe_from_adapter_types(&[adapter.get_info().device_type]),
+        Err(_) => probe_from_adapter_types(&[]),
+    }
+}
+
+/// 请求与 `surface` 兼容的适配器，主请求失败时以 `force_fallback_adapter: true` 重试一次。
+/// 两次均失败时保留并返回主请求的 `RequestAdapterError`（与 Task 1 `common::request_adapter_with_fallback` 语义一致）。
+fn request_surface_adapter(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+) -> Result<wgpu::Adapter, FormaError> {
+    let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: Some(surface),
+        force_fallback_adapter: false,
+    }));
+    match primary {
+        Ok(adapter) => Ok(adapter),
+        Err(primary_err) => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(surface),
+                force_fallback_adapter: true,
+            }))
+            .map_err(|_| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: format!("adapter request failed: {primary_err}"),
+            })
+        }
+    }
+}
+
+/// 单代 `wgpu::Device` 独占的零锁原子信号槽（每代重建新分配，防止旧设备析构回调污染新代）。
+struct RecoverySignals {
+    device_lost: AtomicBool,
+    device_lost_reason: AtomicU8,
+    uncaptured_error: AtomicBool,
+    /// `0=None`, `1=OutOfMemory`, `2=Validation`, `3=Internal`.
+    last_error_kind: AtomicU8,
+}
+
+impl RecoverySignals {
+    const fn new() -> Self {
+        Self {
+            device_lost: AtomicBool::new(false),
+            device_lost_reason: AtomicU8::new(0),
+            uncaptured_error: AtomicBool::new(false),
+            last_error_kind: AtomicU8::new(0),
+        }
+    }
+
+    fn record_device_lost(&self, reason_code: u8) {
+        // Release ordering ensures readers observing `device_lost == true` see `reason_code`.
+        self.device_lost_reason
+            .store(reason_code, Ordering::Release);
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    fn record_uncaptured_error(&self, kind: u8) {
+        self.last_error_kind.store(kind, Ordering::Release);
+        self.uncaptured_error.store(true, Ordering::Release);
+    }
+
+    fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    fn device_lost_reason(&self) -> u8 {
+        self.device_lost_reason.load(Ordering::Acquire)
+    }
+
+    fn has_uncaptured_error(&self) -> bool {
+        self.uncaptured_error.load(Ordering::Acquire)
+    }
+
+    fn last_uncaptured_error_kind(&self) -> u8 {
+        self.last_error_kind.load(Ordering::Acquire)
+    }
+}
+
+fn wire_device_callbacks(device: &wgpu::Device, signals: Arc<RecoverySignals>) {
+    let err_signals = Arc::clone(&signals);
+    device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+        let kind = match err {
+            wgpu::Error::OutOfMemory { .. } => 1,
+            wgpu::Error::Validation { .. } => 2,
+            wgpu::Error::Internal { .. } => 3,
+        };
+        err_signals.record_uncaptured_error(kind);
+    }));
+    device.set_device_lost_callback(move |reason: wgpu::DeviceLostReason, _msg: String| {
+        let code = match reason {
+            wgpu::DeviceLostReason::Unknown => 0,
+            wgpu::DeviceLostReason::Destroyed => 1,
+        };
+        signals.record_device_lost(code);
+    });
+}
+
+struct DeviceRecoveryController {
+    signals: Arc<RecoverySignals>,
+    state: DeviceRecoveryState,
+    generation: u64,
+    consecutive_failures: u8,
+}
+
+impl DeviceRecoveryController {
+    fn new(signals: Arc<RecoverySignals>) -> Self {
+        Self {
+            signals,
+            state: DeviceRecoveryState::Healthy,
+            generation: 0,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn current_state(&self) -> DeviceRecoveryState {
+        if self.state != DeviceRecoveryState::FailedFallbackCpu && self.signals.is_device_lost() {
+            DeviceRecoveryState::DeviceLost {
+                reason_code: self.signals.device_lost_reason(),
+            }
+        } else {
+            self.state
+        }
+    }
+
+    fn mark_surface_lost(&mut self) {
+        if self.state != DeviceRecoveryState::FailedFallbackCpu {
+            self.state = DeviceRecoveryState::SurfaceLost;
+        }
+    }
+
+    fn record_failure<T>(
+        &mut self,
+        err: FormaError,
+    ) -> Result<(DeviceRecoveryState, Option<T>), FormaError> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= MAX_RECOVERY_ATTEMPTS {
+            self.state = DeviceRecoveryState::FailedFallbackCpu;
+            Ok((DeviceRecoveryState::FailedFallbackCpu, None))
+        } else {
+            Err(err)
+        }
+    }
+
+    fn recover_with<T, F>(
+        &mut self,
+        mut rebuild: F,
+    ) -> Result<(DeviceRecoveryState, Option<T>), FormaError>
+    where
+        F: FnMut() -> Result<(Arc<RecoverySignals>, T), FormaError>,
+    {
+        if self.state == DeviceRecoveryState::FailedFallbackCpu {
+            return Ok((DeviceRecoveryState::FailedFallbackCpu, None));
+        }
+        self.state = if self.signals.is_device_lost() {
+            DeviceRecoveryState::DeviceLost {
+                reason_code: self.signals.device_lost_reason(),
+            }
+        } else {
+            DeviceRecoveryState::SurfaceLost
+        };
+        match rebuild() {
+            Ok((next_signals, payload)) => {
+                // Re-entrant loss during rebuild counts as a failed attempt so recovery cannot loop.
+                if next_signals.is_device_lost() {
+                    let reason_code = next_signals.device_lost_reason();
+                    drop(payload);
+                    self.state = DeviceRecoveryState::DeviceLost { reason_code };
+                    return self.record_failure(FormaError::CapabilityDenied {
+                        extension: String::from("render-gpu-window"),
+                        reason: format!(
+                            "rebuilt GPU device lost immediately (reason_code={reason_code})"
+                        ),
+                    });
+                }
+                self.signals = next_signals;
+                self.consecutive_failures = 0;
+                self.generation = self.generation.saturating_add(1);
+                let recovered = DeviceRecoveryState::Recovered {
+                    generation: self.generation,
+                };
+                self.state = recovered;
+                Ok((recovered, Some(payload)))
+            }
+            Err(err) => self.record_failure(err),
+        }
+    }
+}
+
+struct RebuiltGpuStack {
+    // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
+    // so `surface` must tear down before `blit`, `blur`, `renderer`, `queue`, and `device`
+    // (including when dropped early on re-entrant `DeviceLost`).
+    surface: wgpu::Surface<'static>,
+    blit: Option<PresentBlitPipeline>,
+    blur: crate::dual_kawase::DualKawasePipelines,
+    renderer: std::sync::Mutex<vello::Renderer>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    config: wgpu::SurfaceConfiguration,
+    signals: Arc<RecoverySignals>,
+}
 
 /// 跨端原生 GPU 窗口表面句柄（仅在 `ffi.rs`/`gpu_window.rs` 边界内解包；SPEC-V3-01-R3）。
 ///
@@ -108,8 +385,8 @@ impl GpuSurfaceSource {
 /// 真窗口 GPU 呈现后端(Level 0/1 的窗口执行体)。
 pub struct GpuWindowBackend {
     // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
-    // so `surface` and derived GPU resources must tear down before `queue` and `device`.
-    surface: wgpu::Surface<'static>,
+    // so `surface` and derived GPU resources must tear down before `queue`, `device`, and `instance`.
+    surface: Option<wgpu::Surface<'static>>,
     /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
     offscreen: Option<wgpu::Texture>,
     /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
@@ -122,6 +399,9 @@ pub struct GpuWindowBackend {
     renderer: std::sync::Mutex<vello::Renderer>,
     queue: wgpu::Queue,
     device: wgpu::Device,
+    instance: wgpu::Instance,
+    surface_source: GpuSurfaceSource,
+    recovery: DeviceRecoveryController,
     scene: vello::Scene,
     config: wgpu::SurfaceConfiguration,
     fonts: HashMap<u64, crate::gpu::CachedFont>,
@@ -616,6 +896,100 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
     acc
 }
 
+/// ADR-011「M5 补充」单点受控 unsafe：由 `attach` 与 `rebuild_gpu_resources` 共用。
+///
+/// # Safety
+/// 调用方须保证 `source` 含有的原生窗口/层句柄当前真实有效且未被销毁，并在本函数返回的
+/// `wgpu::Surface` 存活期间持续有效；重建时须先 drop 旧 `Surface` 再调用本函数。
+unsafe fn create_surface_checked(
+    instance: &wgpu::Instance,
+    source: GpuSurfaceSource,
+) -> Result<wgpu::Surface<'static>, FormaError> {
+    let platform_name = source.validate_handle()?;
+    let target = map_surface_target(source, platform_name)?;
+    // SAFETY: 句柄有效性、存活期与旧 Surface 先析构契约由 `attach` 及调用方保证。
+    unsafe { instance.create_surface_unsafe(target) }.map_err(|e| FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason: format!("surface 创建失败: {e}"),
+    })
+}
+
+/// 跨平台共享的 adapter/device/callback/format/config/blit-pipeline 装配路径。
+fn build_gpu_stack_for_surface(
+    instance: &wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    width: u16,
+    height: u16,
+) -> Result<RebuiltGpuStack, FormaError> {
+    let adapter = request_surface_adapter(instance, &surface)?;
+    let (device, queue) = request_device_pair(&adapter)?;
+    let signals = Arc::new(RecoverySignals::new());
+    wire_device_callbacks(&device, Arc::clone(&signals));
+    let caps = surface.get_capabilities(&adapter);
+    let (format, usage, needs_blit) = resolve_surface_config(&caps.formats, caps.usages)?;
+    let alpha_mode =
+        caps.alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("surface 未报告任何 alpha_mode"),
+            })?;
+    let config = wgpu::SurfaceConfiguration {
+        usage,
+        format,
+        width: u32::from(width),
+        height: u32::from(height),
+        present_mode: wgpu::PresentMode::Fifo,
+        alpha_mode,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+    };
+    surface.configure(&device, &config);
+    let blit = needs_blit.then(|| PresentBlitPipeline::new(&device, format));
+    let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
+        &device,
+        "render-gpu-window",
+    )?);
+    let blur = crate::dual_kawase::DualKawasePipelines::new(&device);
+    Ok(RebuiltGpuStack {
+        surface,
+        blit,
+        blur,
+        renderer,
+        queue,
+        device,
+        config,
+        signals,
+    })
+}
+
+/// 重建 `Surface` + `Device` + `Queue` + `Renderer` + `PresentBlitPipeline` + `DualKawasePipelines`。
+///
+/// # Safety
+/// 同 [`create_surface_checked`]：调用前须先 drop 旧 `Surface`，且 `source` 含有的原生句柄仍有效。
+unsafe fn rebuild_gpu_resources(
+    instance: &wgpu::Instance,
+    source: GpuSurfaceSource,
+    width: u32,
+    height: u32,
+) -> Result<RebuiltGpuStack, FormaError> {
+    if width == 0 || height == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("GPU surface size must be non-zero, got {width}x{height}"),
+        });
+    }
+    let w = u16::try_from(width).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("GPU surface width exceeds u16::MAX: {width}"),
+    })?;
+    let h = u16::try_from(height).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("GPU surface height exceeds u16::MAX: {height}"),
+    })?;
+    // SAFETY: 句柄有效性及旧 Surface 先析构契约由 `recover_device_and_surface` 保证。
+    let surface = unsafe { create_surface_checked(instance, source)? };
+    build_gpu_stack_for_surface(instance, surface, w, h)
+}
+
 impl GpuWindowBackend {
     /// 从平台原生窗口句柄构造 surface 并完成一次 configure。
     ///
@@ -641,81 +1015,110 @@ impl GpuWindowBackend {
                 reason: format!("GPU surface size must be non-zero, got {width}x{height}"),
             });
         }
-        let platform_name = source.validate_handle()?;
-        let target = map_surface_target(source, platform_name)?;
         let instance = crate::common::create_wgpu_instance();
-        // ADR-011「M5 补充」单点受控 unsafe:指针由平台 ffi 校验并保证存活期。
         // SAFETY: 句柄有效性及存活期契约见 GpuSurfaceSource 与 attach 的安全前提。
-        let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| {
-            FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: format!("surface 创建失败: {e}"),
-            }
-        })?;
-        Self::attach_surface(&instance, surface, width, height)
+        let surface = unsafe { create_surface_checked(&instance, source)? };
+        Self::attach_surface(instance, source, surface, width, height)
     }
 
     /// 跨平台共享的 adapter/device/format/config/blit-pipeline 装配路径。
     fn attach_surface(
-        instance: &wgpu::Instance,
+        instance: wgpu::Instance,
+        surface_source: GpuSurfaceSource,
         surface: wgpu::Surface<'static>,
         width: u16,
         height: u16,
     ) -> Result<Self, FormaError> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu-window"),
-            reason: format!("adapter request failed: {e}"),
-        })?;
-        let (device, queue) = request_device_pair(&adapter)?;
-        let caps = surface.get_capabilities(&adapter);
-        let (format, usage, needs_blit) = resolve_surface_config(&caps.formats, caps.usages)?;
-        let alpha_mode =
-            caps.alpha_modes
-                .first()
-                .copied()
-                .ok_or_else(|| FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: String::from("surface 未报告任何 alpha_mode"),
-                })?;
-        let config = wgpu::SurfaceConfiguration {
-            usage,
-            format,
-            width: u32::from(width),
-            height: u32::from(height),
-            present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
-        let blit = needs_blit.then(|| PresentBlitPipeline::new(&device, format));
-        let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
-            &device,
-            "render-gpu-window",
-        )?);
-        let blur = crate::dual_kawase::DualKawasePipelines::new(&device);
+        let stack = build_gpu_stack_for_surface(&instance, surface, width, height)?;
         Ok(Self {
-            surface,
+            surface: Some(stack.surface),
             offscreen: None,
             damage_offscreen: None,
             upload_tex: None,
-            blit,
-            blur,
-            renderer,
-            queue,
-            device,
+            blit: stack.blit,
+            blur: stack.blur,
+            renderer: stack.renderer,
+            queue: stack.queue,
+            device: stack.device,
+            instance,
+            surface_source,
+            recovery: DeviceRecoveryController::new(stack.signals),
             scene: vello::Scene::new(),
-            config,
+            config: stack.config,
             fonts: HashMap::new(),
             image_cache: crate::gpu::ImageBlobCache::default(),
             missing_font_count: 0,
             skipped_present_count: 0,
         })
+    }
+
+    /// 当前 GPU 设备/交换链恢复状态（SPEC-V4-01-R2）。
+    #[must_use]
+    pub fn device_recovery_state(&self) -> DeviceRecoveryState {
+        self.recovery.current_state()
+    }
+
+    /// 累计成功重建设备与交换链的代数（初始为 `0`，首次恢复后为 `1`）。
+    #[must_use]
+    pub fn recovery_generation(&self) -> u64 {
+        self.recovery.generation
+    }
+
+    /// 当前设备代次是否收到过 `wgpu` 未捕获错误。
+    #[must_use]
+    pub fn has_uncaptured_error(&self) -> bool {
+        self.recovery.signals.has_uncaptured_error()
+    }
+
+    /// 当前设备代次最近一次未捕获错误类别（`0=None`, `1=OutOfMemory`, `2=Validation`, `3=Internal`）。
+    #[must_use]
+    pub fn last_uncaptured_error_kind(&self) -> u8 {
+        self.recovery.signals.last_uncaptured_error_kind()
+    }
+
+    fn clear_gpu_textures_and_surface(&mut self) {
+        self.offscreen = None;
+        self.damage_offscreen = None;
+        self.upload_tex = None;
+        self.blit = None;
+        self.surface = None;
+    }
+
+    /// 完整重建 `Surface`/`Device`/`Queue`/`Renderer`（连续失败达 [`MAX_RECOVERY_ATTEMPTS`] 后回落 CPU；SPEC-V4-01-R2）。
+    ///
+    /// # Errors
+    /// 重建失败且尚未达到 [`MAX_RECOVERY_ATTEMPTS`] 时返回 `FormaError`；达上限后返回 `Ok(DeviceRecoveryState::FailedFallbackCpu)`。
+    pub fn recover_device_and_surface(&mut self) -> Result<DeviceRecoveryState, FormaError> {
+        if self.recovery.state == DeviceRecoveryState::FailedFallbackCpu {
+            return Ok(DeviceRecoveryState::FailedFallbackCpu);
+        }
+        // Drop old swapchain and transient GPU textures before creating a new surface on the same native handle.
+        self.clear_gpu_textures_and_surface();
+        let (instance, source, width, height) = (
+            &self.instance,
+            self.surface_source,
+            self.config.width,
+            self.config.height,
+        );
+        let (state, payload) = self.recovery.recover_with(|| {
+            // SAFETY: `clear_gpu_textures_and_surface` just dropped the previous `Surface`,
+            // and `GpuWindowBackend::attach` guarantees `source` remains alive for `self`.
+            let stack = unsafe { rebuild_gpu_resources(instance, source, width, height)? };
+            Ok((Arc::clone(&stack.signals), stack))
+        })?;
+        if let Some(stack) = payload {
+            // Atomic commit: old device/queue/renderer/blur stay live until rebuild succeeds.
+            self.surface = Some(stack.surface);
+            self.blit = stack.blit;
+            self.blur = stack.blur;
+            self.renderer = stack.renderer;
+            self.queue = stack.queue;
+            self.device = stack.device;
+            self.config = stack.config;
+            self.scene.reset();
+            self.image_cache = crate::gpu::ImageBlobCache::default();
+        }
+        Ok(state)
     }
 
     /// 因缺失 `font_id` 而跳过的 `GlyphRun` 累计次数（诊断计数，SPEC-V3-01-R2）。
@@ -748,10 +1151,39 @@ impl GpuWindowBackend {
         Ok(())
     }
 
-    /// 取帧:Outdated/Lost 重配置后重试一次;Occluded/Timeout 瞬态跳过返回 `Ok(None)`;
-    /// 其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
+    /// 取帧:Outdated/Lost 重配置后重试一次;仍失败时完整重建一次 `Device`/`Surface` 再取帧;
+    /// Occluded/Timeout 瞬态跳过返回 `Ok(None)`; 其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
     fn acquire_presentable(&mut self) -> Result<Option<wgpu::SurfaceTexture>, FormaError> {
-        let (kind, tex) = split_surface_acquire(self.surface.get_current_texture());
+        if self.recovery.current_state() == DeviceRecoveryState::FailedFallbackCpu {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("GPU recovery exhausted; fallback to CPU"),
+            });
+        }
+        if self.surface.is_none()
+            || self.recovery.signals.is_device_lost()
+            || self.recovery.state == DeviceRecoveryState::SurfaceLost
+        {
+            match self.recover_device_and_surface()? {
+                DeviceRecoveryState::Recovered { .. } => {}
+                _ => {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: String::from("render-gpu-window"),
+                        reason: String::from("GPU device or surface lost; fallback to CPU"),
+                    });
+                }
+            }
+        }
+        let (kind, tex) = {
+            let surface = self
+                .surface
+                .as_ref()
+                .ok_or_else(|| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: String::from("GPU surface unavailable after recovery"),
+                })?;
+            split_surface_acquire(surface.get_current_texture())
+        };
         match classify_surface_acquire(false, kind) {
             AcquireDisposition::Present => Ok(tex),
             AcquireDisposition::TransientSkip => {
@@ -759,9 +1191,17 @@ impl GpuWindowBackend {
                 Ok(None)
             }
             AcquireDisposition::ReconfigureAndRetry => {
-                self.surface.configure(&self.device, &self.config);
-                let (retry_kind, retry_tex) =
-                    split_surface_acquire(self.surface.get_current_texture());
+                let (retry_kind, retry_tex) = {
+                    let surface =
+                        self.surface
+                            .as_ref()
+                            .ok_or_else(|| FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: String::from("GPU surface unavailable for reconfigure"),
+                            })?;
+                    surface.configure(&self.device, &self.config);
+                    split_surface_acquire(surface.get_current_texture())
+                };
                 match classify_surface_acquire(true, retry_kind) {
                     AcquireDisposition::Present => Ok(retry_tex),
                     AcquireDisposition::TransientSkip => {
@@ -769,10 +1209,50 @@ impl GpuWindowBackend {
                         Ok(None)
                     }
                     AcquireDisposition::Fatal | AcquireDisposition::ReconfigureAndRetry => {
-                        Err(FormaError::CapabilityDenied {
-                            extension: String::from("render-gpu-window"),
-                            reason: format!("acquire failed after reconfigure: {retry_kind:?}"),
-                        })
+                        if !matches!(
+                            retry_kind,
+                            SurfaceAcquireKind::Outdated | SurfaceAcquireKind::Lost
+                        ) {
+                            return Err(FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: format!("acquire failed after reconfigure: {retry_kind:?}"),
+                            });
+                        }
+                        self.recovery.mark_surface_lost();
+                        match self.recover_device_and_surface()? {
+                            DeviceRecoveryState::Recovered { .. } => {}
+                            _ => {
+                                return Err(FormaError::CapabilityDenied {
+                                    extension: String::from("render-gpu-window"),
+                                    reason: String::from(
+                                        "GPU recovery exhausted after surface loss; fallback to CPU",
+                                    ),
+                                });
+                            }
+                        }
+                        let surface =
+                            self.surface
+                                .as_ref()
+                                .ok_or_else(|| FormaError::CapabilityDenied {
+                                    extension: String::from("render-gpu-window"),
+                                    reason: String::from("GPU surface unavailable after rebuild"),
+                                })?;
+                        let (final_kind, final_tex) =
+                            split_surface_acquire(surface.get_current_texture());
+                        match classify_surface_acquire(true, final_kind) {
+                            AcquireDisposition::Present => Ok(final_tex),
+                            AcquireDisposition::TransientSkip => {
+                                self.skipped_present_count =
+                                    self.skipped_present_count.saturating_add(1);
+                                Ok(None)
+                            }
+                            AcquireDisposition::Fatal | AcquireDisposition::ReconfigureAndRetry => {
+                                Err(FormaError::CapabilityDenied {
+                                    extension: String::from("render-gpu-window"),
+                                    reason: format!("acquire failed after rebuild: {final_kind:?}"),
+                                })
+                            }
+                        }
                     }
                 }
             }
@@ -889,23 +1369,12 @@ impl GpuWindowBackend {
         })
     }
 
-    /// 渲染一帧并呈现到窗口(offscreen → copy/blit → present)。
-    ///
-    /// # Errors
-    /// vello 渲染失败 / 取帧失败时返回 `FormaError`。
-    pub fn present_frame(
+    fn render_and_present_full(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
+        frame_tex: wgpu::SurfaceTexture,
+        start: std::time::Instant,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        let start = std::time::Instant::now();
-        // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
-        let Some(frame_tex) = self.acquire_presentable()? else {
-            return Ok(forma_kernel::FrameStats {
-                raster_time_ns: 0,
-                draw_calls: 0,
-                gpu_time_ns: 0,
-            });
-        };
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
@@ -954,6 +1423,26 @@ impl GpuWindowBackend {
         })
     }
 
+    /// 渲染一帧并呈现到窗口(offscreen → copy/blit → present)。
+    ///
+    /// # Errors
+    /// vello 渲染失败 / 取帧失败时返回 `FormaError`。
+    pub fn present_frame(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        let start = std::time::Instant::now();
+        // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
+        let Some(frame_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
+        self.render_and_present_full(frame, frame_tex, start)
+    }
+
     /// 场景帧增量渲染(M6b):并集包围盒内重绘,持久离屏只更新脏区。
     ///
     /// 离屏缺失(首帧即增量)退化为整帧 [`Self::present_frame`];空脏区
@@ -990,6 +1479,7 @@ impl GpuWindowBackend {
             });
         };
         let start = std::time::Instant::now();
+        let gen_before = self.recovery.generation;
         let Some(surface_tex) = self.acquire_presentable()? else {
             // Invalidate persistent offscreen so the next visible frame redraws full content instead of dropping skipped damage rects.
             self.offscreen = None;
@@ -999,6 +1489,9 @@ impl GpuWindowBackend {
                 gpu_time_ns: 0,
             });
         };
+        if self.recovery.generation != gen_before || self.offscreen.is_none() {
+            return self.render_and_present_full(frame, surface_tex, start);
+        }
         let (bx, by, bw, bh) = bbox;
 
         // 复用尺寸匹配的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
@@ -1115,7 +1608,9 @@ impl GpuWindowBackend {
         }
         self.config.width = u32::from(width);
         self.config.height = u32::from(height);
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = self.surface.as_ref() {
+            surface.configure(&self.device, &self.config);
+        }
         self.offscreen = None;
         self.damage_offscreen = None;
         self.upload_tex = None;
@@ -1791,5 +2286,206 @@ mod tests {
                 assert_eq!(&bgra_damaged[off..off + 4], &expected, "at ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn device_lost_recreates_device_and_increments_generation() {
+        use std::sync::Arc;
+        let (_adapter, device, _queue) = crate::common::require_test_device(
+            "device_lost_recreates_device_and_increments_generation",
+        );
+        let signals = Arc::new(super::RecoverySignals::new());
+        super::wire_device_callbacks(&device, Arc::clone(&signals));
+
+        assert_eq!(signals.last_uncaptured_error_kind(), 0);
+        signals.record_uncaptured_error(2);
+        assert!(signals.has_uncaptured_error());
+        assert_eq!(signals.last_uncaptured_error_kind(), 2);
+
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        assert!(signals.is_device_lost());
+        assert_eq!(
+            signals.device_lost_reason(),
+            wgpu::DeviceLostReason::Destroyed as u8
+        );
+
+        let mut controller = super::DeviceRecoveryController::new(signals);
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::DeviceLost { reason_code: 1 }
+        );
+
+        let (state, payload) = controller
+            .recover_with(|| {
+                let (_new_adapter, new_dev, _new_q) = crate::common::require_test_device(
+                    "device_lost_recreates_device_and_increments_generation",
+                );
+                let next = Arc::new(super::RecoverySignals::new());
+                super::wire_device_callbacks(&new_dev, Arc::clone(&next));
+                let _renderer = crate::common::init_vello_renderer(&new_dev, "render-gpu-window")?;
+                Ok((Arc::clone(&next), (new_dev, next)))
+            })
+            .unwrap();
+        let (_new_dev, next_signals) = payload.unwrap();
+
+        // Explicit drop verifies the old device's destroyed callback cannot poison the new generation.
+        drop(device);
+        assert!(!next_signals.is_device_lost());
+        assert_eq!(next_signals.last_uncaptured_error_kind(), 0);
+        assert_eq!(
+            state,
+            super::DeviceRecoveryState::Recovered { generation: 1 }
+        );
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::Recovered { generation: 1 }
+        );
+        assert_eq!(controller.generation, 1);
+
+        let none = super::probe_from_adapter_types(&[]);
+        assert!(!none.adapter_available);
+        assert!(!none.is_software_adapter);
+        assert!(!none.compositor_materials);
+
+        let cpu = super::probe_from_adapter_types(&[wgpu::DeviceType::Cpu]);
+        assert!(cpu.adapter_available);
+        assert!(cpu.is_software_adapter);
+        assert!(!cpu.compositor_materials);
+
+        let hw = super::probe_from_adapter_types(&[wgpu::DeviceType::DiscreteGpu]);
+        assert!(hw.adapter_available);
+        assert!(!hw.is_software_adapter);
+        assert_eq!(
+            hw.compositor_materials,
+            super::os_supports_compositor_materials()
+        );
+
+        let mixed =
+            super::probe_from_adapter_types(&[wgpu::DeviceType::Cpu, wgpu::DeviceType::Other]);
+        assert!(mixed.adapter_available);
+        assert!(!mixed.is_software_adapter);
+    }
+
+    #[test]
+    fn surface_lost_rebuilds_and_increments_generation() {
+        use std::sync::Arc;
+        let mut controller =
+            super::DeviceRecoveryController::new(Arc::new(super::RecoverySignals::new()));
+        controller.mark_surface_lost();
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::SurfaceLost
+        );
+        let res = controller.recover_with(|| Ok((Arc::new(super::RecoverySignals::new()), ())));
+        assert_eq!(
+            res.unwrap(),
+            (
+                super::DeviceRecoveryState::Recovered { generation: 1 },
+                Some(())
+            )
+        );
+        assert_eq!(controller.generation, 1);
+    }
+
+    #[test]
+    fn reentrant_device_lost_during_recovery_falls_back_without_looping() {
+        use std::sync::Arc;
+        let signals = Arc::new(super::RecoverySignals::new());
+        signals.record_device_lost(0);
+        let mut controller = super::DeviceRecoveryController::new(signals);
+        let mut attempts = 0u32;
+
+        let first = controller.recover_with(|| {
+            attempts += 1;
+            let next = Arc::new(super::RecoverySignals::new());
+            next.record_device_lost(0);
+            Ok((next, ()))
+        });
+        assert!(matches!(first, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(attempts, 1);
+        assert_eq!(controller.generation, 0);
+        assert_eq!(controller.consecutive_failures, 1);
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::DeviceLost { reason_code: 0 }
+        );
+
+        let second = controller.recover_with(|| {
+            attempts += 1;
+            let next = Arc::new(super::RecoverySignals::new());
+            next.record_device_lost(0);
+            Ok((next, ()))
+        });
+        assert_eq!(
+            second.unwrap(),
+            (super::DeviceRecoveryState::FailedFallbackCpu, None)
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(controller.generation, 0);
+        assert_eq!(controller.consecutive_failures, 2);
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::FailedFallbackCpu
+        );
+
+        let third = controller.recover_with(|| {
+            attempts += 1;
+            Ok((Arc::new(super::RecoverySignals::new()), ()))
+        });
+        assert_eq!(
+            third.unwrap(),
+            (super::DeviceRecoveryState::FailedFallbackCpu, None)
+        );
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn repeated_device_loss_falls_back_to_cpu_without_looping() {
+        use std::sync::Arc;
+        let signals = Arc::new(super::RecoverySignals::new());
+        signals.record_device_lost(0);
+        let mut controller = super::DeviceRecoveryController::new(signals);
+        let mut attempts = 0u32;
+
+        let first = controller.recover_with(|| {
+            attempts += 1;
+            Err::<(Arc<super::RecoverySignals>, ()), FormaError>(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("simulated failure 1"),
+            })
+        });
+        assert!(matches!(first, Err(FormaError::CapabilityDenied { .. })));
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            controller.current_state(),
+            super::DeviceRecoveryState::DeviceLost { reason_code: 0 }
+        );
+
+        let second = controller.recover_with(|| {
+            attempts += 1;
+            Err::<(Arc<super::RecoverySignals>, ()), FormaError>(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("simulated failure 2"),
+            })
+        });
+        assert_eq!(
+            second.unwrap(),
+            (super::DeviceRecoveryState::FailedFallbackCpu, None)
+        );
+        assert_eq!(attempts, 2);
+
+        let third = controller.recover_with(|| {
+            attempts += 1;
+            Ok((Arc::new(super::RecoverySignals::new()), ()))
+        });
+        assert_eq!(
+            third.unwrap(),
+            (super::DeviceRecoveryState::FailedFallbackCpu, None)
+        );
+        assert_eq!(attempts, 2);
     }
 }

@@ -3,11 +3,32 @@
 //! 把 [`PixelBuffer`] 以 `ImageData` 提交到页面 `<canvas>` 的 2D 上下文。
 //! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use forma_kernel::{FormaError, PixelBuffer};
 use forma_runtime::present::{PresentFrame, PresentOutcome, PresentTarget};
 use forma_runtime::{Size, WindowId};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{Clamped, JsCast, JsValue};
-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+use web_sys::{CanvasRenderingContext2d, EventTarget, HtmlCanvasElement, WebGlContextEvent};
+
+type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
+type ListenerEntry = (EventTarget, &'static str, EventClosure);
+
+fn register_listener(
+    listeners: &mut Vec<ListenerEntry>,
+    target: &EventTarget,
+    name: &'static str,
+    mut handler: impl FnMut(web_sys::Event) + 'static,
+) -> Result<(), JsValue> {
+    let callback: EventClosure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+        handler(event);
+    }));
+    target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())?;
+    listeners.push((target.clone(), name, callback));
+    Ok(())
+}
 
 /// Web Canvas2D 呈现目标。
 ///
@@ -18,13 +39,27 @@ pub struct CanvasTarget {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
     window: Option<WindowId>,
+    context_loss: Rc<RefCell<crate::web::ContextLossState>>,
+    listeners: Vec<ListenerEntry>,
+}
+
+impl Drop for CanvasTarget {
+    fn drop(&mut self) {
+        for (target, name, closure) in self.listeners.drain(..) {
+            let _ =
+                target.remove_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
+        }
+    }
 }
 
 impl CanvasTarget {
     /// 绑定页面中的画布元素(`id` 必须在文档中且为 `<canvas>`)。
     ///
+    /// 同时挂载 `webglcontextlost`（调用 `prevent_default()`）与 `webglcontextrestored`
+    /// 监听器（标准 Canvas2D `contextlost`/`contextrestored` 为独立事件，不在本钩子范围内）。
+    ///
     /// # Errors
-    /// 无 `window`/`document`、找不到元素、元素不是画布、拿不到 2D 上下文时返回 `JsValue` 错误。
+    /// 无 `window`/`document`、找不到元素、元素不是画布、拿不到 2D 上下文或监听器注册失败时返回 `JsValue` 错误。
     pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
         let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
         let document = window
@@ -42,11 +77,66 @@ impl CanvasTarget {
             .ok_or_else(|| JsValue::from_str("no 2d context"))?
             .dyn_into::<CanvasRenderingContext2d>()
             .map_err(|_| JsValue::from_str("context is not CanvasRenderingContext2d"))?;
+        let context_loss = Rc::new(RefCell::new(crate::web::ContextLossState::default()));
+        let mut listeners: Vec<ListenerEntry> = Vec::new();
+        let target: &EventTarget = canvas.as_ref();
+        let attach_res: Result<(), JsValue> = (|| {
+            register_listener(&mut listeners, target, "webglcontextlost", {
+                let state = Rc::clone(&context_loss);
+                move |event: web_sys::Event| {
+                    event.prevent_default();
+                    let msg = event
+                        .dyn_ref::<WebGlContextEvent>()
+                        .map(WebGlContextEvent::status_message);
+                    state.borrow_mut().on_context_lost(msg);
+                }
+            })?;
+            register_listener(&mut listeners, target, "webglcontextrestored", {
+                let state = Rc::clone(&context_loss);
+                move |_event: web_sys::Event| {
+                    state.borrow_mut().on_context_restored();
+                }
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = attach_res {
+            for (target, name, closure) in listeners.drain(..) {
+                let _ = target
+                    .remove_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
+            }
+            return Err(err);
+        }
         Ok(Self {
             canvas,
             ctx,
             window: None,
+            context_loss,
+            listeners,
         })
+    }
+
+    /// 当前画布是否处于 `webglcontextlost` 丢失状态。
+    #[must_use]
+    pub fn is_context_lost(&self) -> bool {
+        self.context_loss.borrow().is_lost()
+    }
+
+    /// 累计收到的 `webglcontextrestored` 恢复次数。
+    #[must_use]
+    pub fn context_restored_count(&self) -> u32 {
+        self.context_loss.borrow().restored_count()
+    }
+
+    /// 读取并清除待处理的上下文恢复标记。
+    #[must_use]
+    pub fn take_context_restored(&self) -> bool {
+        self.context_loss.borrow_mut().take_restored()
+    }
+
+    /// 最近一次 `webglcontextlost` 事件上报的状态消息（普通 `Event` 为空串）。
+    #[must_use]
+    pub fn last_context_loss_message(&self) -> String {
+        self.context_loss.borrow().last_message()
     }
 
     /// 绑定画布所属窗口;此后不同 `WindowId` 的提交将被显式拒绝。
@@ -112,6 +202,12 @@ impl PresentTarget for CanvasTarget {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        if self.is_context_lost() {
+            return Err(FormaError::CapabilityDenied {
+                extension: "platform.web".to_owned(),
+                reason: "canvas graphics context lost".to_owned(),
+            });
+        }
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { .. } => {
@@ -275,6 +371,30 @@ impl WebGpuCanvasTarget {
     #[must_use]
     pub fn canvas(&self) -> &HtmlCanvasElement {
         self.fallback.canvas()
+    }
+
+    /// 当前画布是否处于 `webglcontextlost` 丢失状态。
+    #[must_use]
+    pub fn is_context_lost(&self) -> bool {
+        self.fallback.is_context_lost()
+    }
+
+    /// 累计收到的 `webglcontextrestored` 恢复次数。
+    #[must_use]
+    pub fn context_restored_count(&self) -> u32 {
+        self.fallback.context_restored_count()
+    }
+
+    /// 读取并清除待处理的上下文恢复标记。
+    #[must_use]
+    pub fn take_context_restored(&self) -> bool {
+        self.fallback.take_context_restored()
+    }
+
+    /// 最近一次 `webglcontextlost` 事件上报的状态消息（普通 `Event` 为空串）。
+    #[must_use]
+    pub fn last_context_loss_message(&self) -> String {
+        self.fallback.last_context_loss_message()
     }
 }
 

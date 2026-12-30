@@ -37,6 +37,10 @@ pub struct IosSurface {
     gpu_backend: Option<forma_render::GpuWindowBackend>,
     #[cfg(feature = "gpu")]
     gpu_size: (u16, u16),
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
     core: SurfaceCore<OpaqueLayerHandle>,
     active_window: Option<WindowId>,
     pending_layer: Option<OpaqueLayerHandle>,
@@ -77,6 +81,10 @@ impl IosSurface {
             gpu_backend: None,
             #[cfg(feature = "gpu")]
             gpu_size: (0, 0),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
             core: SurfaceCore::new(),
             active_window: None,
             pending_layer: None,
@@ -443,7 +451,10 @@ impl PresentTarget for IosSurface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        self.active_window.is_some_and(|id| self.core.is_open(id))
+        crate::common::scene_direct_supported(
+            self.active_window.is_some_and(|id| self.core.is_open(id)),
+            self.gpu_fallback_cpu,
+        )
     }
 
     #[cfg(feature = "gpu")]
@@ -500,8 +511,24 @@ impl PresentTarget for IosSurface {
                             ),
                         });
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("iOS GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if self.gpu_backend.is_none() {
-                        let mut backend = ffi::attach_gpu_window(layer, pw, ph)?;
+                        let mut backend = match ffi::attach_gpu_window(layer, pw, ph) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
@@ -513,12 +540,15 @@ impl PresentTarget for IosSurface {
                         backend.resize(pw, ph);
                         self.gpu_size = (pw, ph);
                     }
-                    let result = if let Some(backend) = self.gpu_backend.as_mut() {
-                        if damage.is_empty() {
+                    let (result, exhausted) = if let Some(backend) = self.gpu_backend.as_mut() {
+                        let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
+                        };
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (res, exhausted)
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: "render-gpu-window".to_owned(),
@@ -526,8 +556,15 @@ impl PresentTarget for IosSurface {
                         });
                     };
                     if result.is_err() {
-                        // 报错即丢弃后端,允许下一帧重新挂接恢复。
+                        // 报错即丢弃后端并记录失败预算,达上限后锁定 CPU 回落。
                         self.release_gpu_backend();
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {

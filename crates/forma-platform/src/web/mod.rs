@@ -192,6 +192,51 @@ impl MediaQueryWatcher {
     }
 }
 
+/// Web 图形上下文丢失/恢复状态机（宿主全平台可测；SPEC-V4-01-R2）。
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContextLossState {
+    lost: bool,
+    restored_pending: bool,
+    restored_count: u32,
+    last_message: String,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl ContextLossState {
+    pub(crate) fn on_context_lost(&mut self, status_message: Option<String>) {
+        self.lost = true;
+        self.restored_pending = false;
+        self.last_message = status_message.unwrap_or_default();
+    }
+
+    pub(crate) fn on_context_restored(&mut self) {
+        self.lost = false;
+        self.restored_pending = true;
+        self.restored_count = self.restored_count.saturating_add(1);
+        self.last_message.clear();
+    }
+
+    #[must_use]
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    #[must_use]
+    pub(crate) fn restored_count(&self) -> u32 {
+        self.restored_count
+    }
+
+    pub(crate) fn take_restored(&mut self) -> bool {
+        core::mem::take(&mut self.restored_pending)
+    }
+
+    #[must_use]
+    pub(crate) fn last_message(&self) -> String {
+        self.last_message.clone()
+    }
+}
+
 /// 由逻辑窗口尺寸与 `devicePixelRatio` 计算画布后备像素尺寸。
 ///
 /// - `dpr` 收敛到 `[1.0, 4.0]`(低于 1 无意义,高于 4 只烧内存);
@@ -272,5 +317,29 @@ mod tests {
             super::WebRenderBackendKind::WebGpu
         );
         const { assert!(super::WEB_PREFER_VECTOR_ICONS) };
+    }
+
+    #[test]
+    fn web_context_loss_state_handles_plain_and_gl_events() {
+        let mut state = super::ContextLossState::default();
+        assert!(!state.is_lost());
+        assert_eq!(state.restored_count(), 0);
+        assert!(!state.take_restored());
+
+        state.on_context_lost(None);
+        assert!(state.is_lost());
+        assert!(state.last_message().is_empty());
+        assert!(!state.take_restored());
+
+        state.on_context_lost(Some(String::from("driver reset")));
+        assert!(state.is_lost());
+        assert_eq!(state.last_message(), "driver reset");
+
+        state.on_context_restored();
+        assert!(!state.is_lost());
+        assert_eq!(state.restored_count(), 1);
+        assert!(state.last_message().is_empty());
+        assert!(state.take_restored());
+        assert!(!state.take_restored());
     }
 }

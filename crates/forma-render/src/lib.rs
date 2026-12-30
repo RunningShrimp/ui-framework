@@ -24,7 +24,10 @@ pub mod gpu;
 pub mod gpu_window;
 
 #[cfg(feature = "gpu")]
-pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
+pub use gpu_window::{
+    DeviceRecoveryState, GpuProbeResult, GpuSurfaceSource, GpuWindowBackend, MAX_RECOVERY_ATTEMPTS,
+    probe_gpu_capabilities,
+};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {

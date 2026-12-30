@@ -40,6 +40,10 @@ struct WindowImeState {
 pub struct Win32Surface {
     #[cfg(feature = "gpu")]
     gpu_backends: BTreeMap<u64, forma_render::GpuWindowBackend>,
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
     core: SurfaceCore<isize>,
     open_windows: BTreeMap<u64, isize>,
     bgra: Vec<u8>,
@@ -64,6 +68,10 @@ impl Default for Win32Surface {
         Self {
             #[cfg(feature = "gpu")]
             gpu_backends: BTreeMap::new(),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
             core: SurfaceCore::default(),
             open_windows: BTreeMap::new(),
             bgra: Vec::new(),
@@ -655,16 +663,7 @@ impl PresentTarget for Win32Surface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && !self.open_windows.is_empty()
+        crate::common::scene_direct_supported(!self.open_windows.is_empty(), self.gpu_fallback_cpu)
     }
 
     fn register_font_bytes(
@@ -736,27 +735,54 @@ impl PresentTarget for Win32Surface {
                         }
                         (target.handle, pw, ph)
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("Win32 GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if !self.gpu_backends.contains_key(&window.0) {
-                        let mut backend = ffi::attach_gpu_window(hwnd, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(hwnd, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
                         }
                         self.gpu_backends.insert(window.0, backend);
                     }
-                    let result = if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
-                        if damage.is_empty() {
-                            backend.present_frame(&scene).map(|_| ())
+                    let (result, exhausted) =
+                        if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
+                            let res = if damage.is_empty() {
+                                backend.present_frame(&scene).map(|_| ())
+                            } else {
+                                backend.present_frame_damaged(&scene, &damage).map(|_| ())
+                            };
+                            let exhausted = backend.device_recovery_state()
+                                == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                            (res, exhausted)
                         } else {
-                            backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
-                    } else {
-                        return Err(FormaError::CapabilityDenied {
-                            extension: String::from("render-gpu-window"),
-                            reason: String::from("GPU backend unavailable"),
-                        });
-                    };
+                            return Err(FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: String::from("GPU backend unavailable"),
+                            });
+                        };
                     if result.is_err() {
                         self.gpu_backends.remove(&window.0);
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {

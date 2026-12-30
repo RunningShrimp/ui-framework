@@ -44,6 +44,10 @@ pub struct AndroidSurface {
     #[cfg(all(target_os = "android", feature = "gpu"))]
     gpu_backends: BTreeMap<u64, (forma_render::GpuWindowBackend, (u16, u16))>,
     #[cfg(all(target_os = "android", feature = "gpu"))]
+    gpu_fallback_cpu: bool,
+    #[cfg(all(target_os = "android", feature = "gpu"))]
+    consecutive_gpu_failures: u8,
+    #[cfg(all(target_os = "android", feature = "gpu"))]
     registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     core: SurfaceCore<OpaqueWindowHandle>,
     looper: Option<ffi::LooperHandle>,
@@ -68,6 +72,10 @@ impl AndroidSurface {
         Self {
             #[cfg(all(target_os = "android", feature = "gpu"))]
             gpu_backends: BTreeMap::new(),
+            #[cfg(all(target_os = "android", feature = "gpu"))]
+            gpu_fallback_cpu: false,
+            #[cfg(all(target_os = "android", feature = "gpu"))]
+            consecutive_gpu_failures: 0,
             #[cfg(all(target_os = "android", feature = "gpu"))]
             registered_fonts: BTreeMap::new(),
             core: SurfaceCore::new(),
@@ -366,16 +374,10 @@ impl PresentTarget for AndroidSurface {
 
     #[cfg(all(target_os = "android", feature = "gpu"))]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && self.core.first_id().is_some_and(|id| self.core.is_open(id))
+        crate::common::scene_direct_supported(
+            self.core.first_id().is_some_and(|id| self.core.is_open(id)),
+            self.gpu_fallback_cpu,
+        )
     }
 
     #[cfg(all(target_os = "android", feature = "gpu"))]
@@ -443,26 +445,45 @@ impl PresentTarget for AndroidSurface {
                         }
                         (target.handle, pw, ph)
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("Android GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if !self.gpu_backends.contains_key(&window.0) {
-                        let mut backend = ffi::attach_gpu_window(handle, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(handle, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
                         self.gpu_backends
                             .insert(window.0, (backend, (width, height)));
                     }
-                    let result = if let Some((backend, stored_size)) =
+                    let (result, exhausted) = if let Some((backend, stored_size)) =
                         self.gpu_backends.get_mut(&window.0)
                     {
                         if *stored_size != (width, height) {
                             backend.resize(width, height);
                             *stored_size = (width, height);
                         }
-                        if damage.is_empty() {
+                        let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
+                        };
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (res, exhausted)
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: String::from("render-gpu-window"),
@@ -471,6 +492,13 @@ impl PresentTarget for AndroidSurface {
                     };
                     if result.is_err() {
                         self.gpu_backends.remove(&window.0);
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {

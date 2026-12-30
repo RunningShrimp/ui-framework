@@ -93,6 +93,10 @@ pub struct MacSurface {
     pending_ime_events: Vec<ImeEvent>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
 }
 
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
@@ -273,6 +277,10 @@ impl MacSurface {
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
             registered_fonts: BTreeMap::new(),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
         }
     }
 
@@ -791,6 +799,14 @@ impl MacSurface {
 
     /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。
     fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        #[cfg(feature = "gpu")]
+        let fallback_cpu = self.gpu_fallback_cpu;
+        #[cfg(feature = "gpu")]
+        let mut gpu_attach_failed = false;
+        #[cfg(feature = "gpu")]
+        let mut gpu_present_failure: Option<bool> = None;
+        #[cfg(feature = "gpu")]
+        let mut gpu_present_ok = false;
         let window = self
             .windows
             .get_mut(&id.0)
@@ -799,7 +815,7 @@ impl MacSurface {
                 reason: "窗口未打开或已关闭".to_owned(),
             })?;
         #[cfg(feature = "gpu")]
-        if window.gpu_layer.is_some() {
+        if window.gpu_layer.is_some() && !fallback_cpu {
             let (phys_w, phys_h) = ffi::physical_dims(window.width, window.height, window.scale);
             let target_w = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
             let target_h = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
@@ -814,11 +830,17 @@ impl MacSurface {
                             .ok_or_else(|| FormaError::InvalidOperation {
                                 reason: String::from("GPU 分派竞态:金属层已撤下"),
                             })?;
-                    if let Ok(mut backend) = ffi::attach_gpu_window(layer, target_w, target_h) {
-                        for (&font_id, bytes) in &self.registered_fonts {
-                            backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                    match ffi::attach_gpu_window(layer, target_w, target_h) {
+                        Ok(mut backend) => {
+                            for (&font_id, bytes) in &self.registered_fonts {
+                                backend
+                                    .register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                            }
+                            window.gpu_backend = Some(backend);
                         }
-                        window.gpu_backend = Some(backend);
+                        Err(_) => {
+                            gpu_attach_failed = true;
+                        }
                     }
                 }
                 let damage = window.pending_damage.take();
@@ -828,14 +850,37 @@ impl MacSurface {
                         None => backend.present_bitmap(frame).is_ok(),
                     };
                     if ok {
-                        return Ok(());
+                        gpu_present_ok = true;
+                    } else {
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        window.gpu_backend = None;
+                        gpu_present_failure = Some(exhausted);
                     }
-                    window.gpu_backend = None;
                 }
             } else {
                 // Skip GPU bitmap attach when caller frame size does not match Retina physical dims.
                 let _ = window.pending_damage.take();
             }
+        }
+        #[cfg(feature = "gpu")]
+        if gpu_present_ok {
+            self.consecutive_gpu_failures = 0;
+            return Ok(());
+        }
+        #[cfg(feature = "gpu")]
+        if gpu_attach_failed {
+            crate::common::record_gpu_surface_failure(
+                &mut self.consecutive_gpu_failures,
+                &mut self.gpu_fallback_cpu,
+                false,
+            );
+        } else if let Some(exhausted) = gpu_present_failure {
+            crate::common::record_gpu_surface_failure(
+                &mut self.consecutive_gpu_failures,
+                &mut self.gpu_fallback_cpu,
+                exhausted,
+            );
         }
         let win_w = if window.width.is_finite() {
             window.width.round().max(0.0) as u32
@@ -1035,19 +1080,12 @@ impl PresentTarget for MacSurface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && self
-            .windows
-            .values()
-            .any(|w| w.open && w.gpu_layer.is_some())
+        crate::common::scene_direct_supported(
+            self.windows
+                .values()
+                .any(|w| w.open && w.gpu_layer.is_some()),
+            self.gpu_fallback_cpu,
+        )
     }
 
     fn register_font_bytes(
@@ -1080,6 +1118,12 @@ impl PresentTarget for MacSurface {
             PresentFrame::SceneDirect { scene, damage, .. } => {
                 #[cfg(feature = "gpu")]
                 {
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("macOS GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     let target = self
                         .windows
                         .get_mut(&window.0)
@@ -1098,7 +1142,17 @@ impl PresentTarget for MacSurface {
                             ffi::physical_dims(target.width, target.height, target.scale);
                         let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
                         let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
-                        let mut backend = ffi::attach_gpu_window(layer, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(layer, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
                         }
@@ -1106,20 +1160,25 @@ impl PresentTarget for MacSurface {
                     }
                     // `GpuWindowBackend::present_frame*` returns `Result<FrameStats, FormaError>`
                     // and increments `skipped_present_count` on transient `Occluded`/`Timeout`.
-                    let outcome = if let Some(backend) = target.gpu_backend.as_mut() {
+                    let (outcome, exhausted) = if let Some(backend) = target.gpu_backend.as_mut() {
                         let skipped_before = backend.skipped_present_count();
                         let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
                         };
-                        res.map(|()| {
-                            scene_direct_present_outcome(
-                                skipped_before,
-                                backend.skipped_present_count(),
-                                damage.len(),
-                            )
-                        })
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (
+                            res.map(|()| {
+                                scene_direct_present_outcome(
+                                    skipped_before,
+                                    backend.skipped_present_count(),
+                                    damage.len(),
+                                )
+                            }),
+                            exhausted,
+                        )
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: String::from("render-gpu-window"),
@@ -1128,6 +1187,13 @@ impl PresentTarget for MacSurface {
                     };
                     if outcome.is_err() {
                         target.gpu_backend = None;
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     return outcome;
                 }
