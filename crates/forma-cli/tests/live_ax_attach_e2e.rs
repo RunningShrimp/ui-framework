@@ -94,6 +94,7 @@ fn spawn_real_bridge(
     let tcp_addr = bridge.local_addr().to_string();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     let handle = thread::spawn(move || {
         let graph = ReactiveGraph::new();
@@ -123,6 +124,7 @@ fn spawn_real_bridge(
             .unwrap();
         engine.set_focus(Some(btn_node)).unwrap();
         engine.tick(&graph, mounted.root).unwrap();
+        let _ = ready_tx.send(());
 
         let mut hitl = HitlLedger::new();
         let mut actions = EmptyActions;
@@ -153,6 +155,10 @@ fn spawn_real_bridge(
             thread::sleep(Duration::from_millis(2));
         }
     });
+
+    ready_rx
+        .recv()
+        .expect("live AX bridge setup thread exited before ready");
 
     (
         tcp_addr,
