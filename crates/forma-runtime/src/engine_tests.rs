@@ -1053,7 +1053,8 @@ fn tick_clears_write_guard_at_frame_end() {
 fn failed_layout_releases_writes_and_allows_the_next_frame() {
     let mut engine = FrameEngine::new(viewport());
     let graph = ReactiveGraph::new();
-    let signal = graph.owner().signal(0).unwrap();
+    let owner = graph.owner();
+    let signal = owner.signal(0).unwrap();
     let stale = engine.create_node();
     engine.unmount_subtree(stale).unwrap();
     let root = sample_tree(&mut engine);
