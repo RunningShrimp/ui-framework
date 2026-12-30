@@ -648,6 +648,8 @@
   const rxEvalStack = [];
   const rxFlushUndo = new Map();
   const rxFlushParticipants = new Set();
+  const rxDirtyQueue = [];
+  const rxDirtySet = new Set();
   let rxNextOwnerId = 1;
   let rxNextNodeId = 1;
   let rxNextSeq = 0;
@@ -655,6 +657,39 @@
   let currentOwner = 0;
   let flushActive = false;
   let flushRound = 0;
+  let lastFlushVisited = 0;
+
+  function enqueueDirtyEffect(node) {
+    if (!node || node.disposed || node.tag !== RX_EFFECT || node.state === RX_CLEAN) return;
+    if (rxDirtySet.has(node.id)) return;
+    rxDirtySet.add(node.id);
+    rxDirtyQueue.push(node);
+  }
+
+  function pruneDirtyQueue(extra) {
+    const survivors = [];
+    rxDirtySet.clear();
+    for (let i = 0; i < rxDirtyQueue.length; i += 1) {
+      const n = rxDirtyQueue[i];
+      if (n && !n.disposed && n.tag === RX_EFFECT && n.state !== RX_CLEAN && !rxDirtySet.has(n.id)) {
+        rxDirtySet.add(n.id);
+        survivors.push(n);
+      }
+    }
+    if (extra) {
+      for (let i = 0; i < extra.length; i += 1) {
+        const n = extra[i];
+        if (n && !n.disposed && n.tag === RX_EFFECT && n.state !== RX_CLEAN && !rxDirtySet.has(n.id)) {
+          rxDirtySet.add(n.id);
+          survivors.push(n);
+        }
+      }
+    }
+    rxDirtyQueue.length = 0;
+    for (let i = 0; i < survivors.length; i += 1) {
+      rxDirtyQueue.push(survivors[i]);
+    }
+  }
 
   rxOwners.set(0, { depth: 0, children: [], nodes: [] });
 
@@ -817,9 +852,11 @@
         if (entry.direct) {
           node.state = RX_DIRTY;
           if (flushActive) rxFlushParticipants.add(node.id);
+          enqueueDirtyEffect(node);
         } else if (node.state === RX_CLEAN) {
           node.state = RX_CHECK;
           if (flushActive) rxFlushParticipants.add(node.id);
+          enqueueDirtyEffect(node);
         }
       } else if (node.tag === RX_MEMO) {
         if (node.state === RX_CLEAN) node.state = RX_CHECK;
@@ -888,7 +925,13 @@
         if (node.tag === RX_MEMO && changed) {
           for (let i = 0; i < node.subs.length; i += 1) {
             const sub = rxNodes.get(node.subs[i]);
-            if (sub && sub.state === RX_CLEAN) sub.state = RX_CHECK;
+            if (sub && sub.state === RX_CLEAN) {
+              sub.state = RX_CHECK;
+              if (sub.tag === RX_EFFECT) {
+                if (flushActive) rxFlushParticipants.add(sub.id);
+                enqueueDirtyEffect(sub);
+              }
+            }
           }
         }
       } else if (node.tag === RX_MEMO) {
@@ -1004,38 +1047,49 @@
     if (flushActive) return;
     flushActive = true;
     flushRound = 0;
+    lastFlushVisited = 0;
     rxFlushUndo.clear();
     rxFlushParticipants.clear();
+    let currentCandidates = null;
     try {
-      while (true) {
+      while (rxDirtyQueue.length > 0) {
+        const batch = rxDirtyQueue.splice(0, rxDirtyQueue.length);
+        rxDirtySet.clear();
         const candidates = [];
-        rxNodes.forEach(function (node) {
+        for (let i = 0; i < batch.length; i += 1) {
+          const node = batch[i];
+          lastFlushVisited += 1;
           if (!node.disposed && node.tag === RX_EFFECT && node.state !== RX_CLEAN) {
             candidates.push(node);
           }
-        });
-        if (candidates.length === 0) break;
+        }
+        if (candidates.length === 0) continue;
+        currentCandidates = candidates;
         if (flushRound >= MAX_REACTIVE_DEPTH) {
           throw rollbackFlush(candidates.map(function (n) { return n.id; }));
         }
         flushRound += 1;
-        const depthCache = new Map();
-        const visiting = new Set();
-        candidates.sort(function (a, b) {
-          if (a.ownerDepth !== b.ownerDepth) return a.ownerDepth - b.ownerDepth;
-          const da = depDepth(a.id, depthCache, visiting);
-          const db = depDepth(b.id, depthCache, visiting);
-          if (da !== db) return da - db;
-          return a.seq - b.seq;
-        });
+        if (candidates.length > 1) {
+          const depthCache = new Map();
+          const visiting = new Set();
+          candidates.sort(function (a, b) {
+            if (a.ownerDepth !== b.ownerDepth) return a.ownerDepth - b.ownerDepth;
+            const da = depDepth(a.id, depthCache, visiting);
+            const db = depDepth(b.id, depthCache, visiting);
+            if (da !== db) return da - db;
+            return a.seq - b.seq;
+          });
+        }
         for (let i = 0; i < candidates.length; i += 1) {
           stabilizeNode(candidates[i], false);
         }
+        currentCandidates = null;
       }
     } catch (err) {
       if (err && err.code === "ReactiveCycleDetected") {
         rollbackFlush(err.__rxCycleIds || []);
       }
+      pruneDirtyQueue(currentCandidates);
       throw err;
     } finally {
       rxFlushUndo.clear();
@@ -1178,6 +1232,7 @@
     if (flushActive) {
       runEval(node);
     } else {
+      enqueueDirtyEffect(node);
       flushRx();
     }
   }
@@ -2457,6 +2512,7 @@
     customPaint,
     snapshotSignals,
     restoreSignals,
+    _lastFlushVisitCount: function () { return lastFlushVisited; },
   };
 
   global.FormaTS = FormaTS;

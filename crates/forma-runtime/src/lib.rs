@@ -60,7 +60,9 @@ pub use hitl::{
     ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_OUTSTANDING_APPROVALS,
     MAX_PENDING_APPROVALS,
 };
-pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
+pub use host::{
+    HostLoopConfig, HostTickReport, MonotonicClock, SystemMonotonicClock, UnifiedHostLoop,
+};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,

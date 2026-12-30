@@ -398,3 +398,67 @@ test("requestApproval and pendingApprovals fail closed on invalid or missing hos
   );
   assert.throws(() => destructive.approve(42), /Rust host/);
 });
+
+test("flushRx dirtyQueue visits only affected effect among 1000 unrelated signals", () => {
+  createRoot((dispose) => {
+    const signals = [];
+    const effectsRun = new Array(1000).fill(0);
+    const disposers = [];
+
+    for (let i = 0; i < 1000; i += 1) {
+      const s = signal(0);
+      signals.push(s);
+      createRoot((innerDispose) => {
+        disposers.push(innerDispose);
+        effect(() => {
+          s.get();
+          effectsRun[i] += 1;
+        });
+      });
+    }
+
+    signals[0].set(1);
+    assert.ok(
+      FormaTS._lastFlushVisitCount() <= 2,
+      `expected <= 2 visited nodes, got ${FormaTS._lastFlushVisitCount()}`,
+    );
+    assert.equal(effectsRun[0], 2);
+    assert.equal(effectsRun[999], 1);
+
+    // Disposing one owner must not leave stale visits affecting unrelated updates.
+    disposers[0]();
+    signals[1].set(1);
+    assert.ok(
+      FormaTS._lastFlushVisitCount() <= 2,
+      `expected <= 2 visited nodes after dispose, got ${FormaTS._lastFlushVisitCount()}`,
+    );
+    assert.equal(effectsRun[1], 2);
+
+    // Cycle rollback via Memo -> Effect must reset participants without breaking subsequent updates.
+    const a = signal(0);
+    const b = signal(0);
+    const ma = computed(() => a.get());
+    let memoEffectRuns = 0;
+    effect(() => {
+      memoEffectRuns += 1;
+      const v = ma.get();
+      if (v > 0) b.set(v + 1);
+    });
+    effect(() => {
+      const v = b.get();
+      if (v > 0) a.set(v + 1);
+    });
+    assert.equal(memoEffectRuns, 1);
+    assert.throws(() => a.set(1), (err) => err.code === "ReactiveCycleDetected");
+    assert.equal(b.get(), 0);
+
+    signals[2].set(1);
+    assert.ok(
+      FormaTS._lastFlushVisitCount() <= 2,
+      `expected <= 2 visited nodes after cycle rollback, got ${FormaTS._lastFlushVisitCount()}`,
+    );
+    assert.equal(effectsRun[2], 2);
+
+    dispose();
+  });
+});

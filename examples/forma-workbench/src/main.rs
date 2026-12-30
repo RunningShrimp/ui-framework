@@ -534,9 +534,11 @@ mod host {
         height: u32,
         explicit_theme: bool,
     ) -> Result<(), FormaError> {
-        use forma_kernel::{ContrastMode, EnvironmentSignal, OsShellBridge};
+        use forma_kernel::{ContrastMode, EnvironmentSignal, OsShellBridge, VirtualClock};
         use forma_platform::macos::{MacShellBridge, MacSurface, MainThreadMarker, POLL_INTERVAL};
-        use forma_runtime::{Surface, WindowSpec};
+        use forma_runtime::{
+            CondvarWaiter, HostLoopConfig, ReactorConfig, Surface, UnifiedHostLoop, WindowSpec,
+        };
 
         let mtm = MainThreadMarker::new().ok_or_else(|| FormaError::InvalidOperation {
             reason: String::from("macOS GUI must run on the main thread"),
@@ -559,41 +561,55 @@ mod host {
         }
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
         let mut loop_state = HostLoopState::from_env();
+        let interval_ns = u64::try_from(POLL_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        let mut host = UnifiedHostLoop::new(
+            surface,
+            CondvarWaiter::new(),
+            HostLoopConfig {
+                reactor: ReactorConfig::default(),
+                vsync_interval_ns: Some(interval_ns),
+            },
+            VirtualClock::new(0),
+        )?;
 
         loop {
-            bridge.drain_into(&mut surface);
-            let dark_now = bridge.is_dark_mode();
-            let mut theme_signal_changed = dark_now != os_dark;
-            os_dark = dark_now;
-            for signal in bridge.take_environment_signals() {
-                if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
-                    let hc = !matches!(mode, ContrastMode::Standard);
-                    if hc != os_high_contrast {
-                        os_high_contrast = hc;
-                        theme_signal_changed = true;
+            bridge.drain_into(host.surface_mut());
+            let report = host.step_with_host_frame(|surface, polled| {
+                let dark_now = bridge.is_dark_mode();
+                let mut theme_signal_changed = dark_now != os_dark;
+                os_dark = dark_now;
+                for signal in bridge.take_environment_signals() {
+                    if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
+                        let hc = !matches!(mode, ContrastMode::Standard);
+                        if hc != os_high_contrast {
+                            os_high_contrast = hc;
+                            theme_signal_changed = true;
+                        }
                     }
                 }
-            }
-            if !explicit_theme && theme_signal_changed {
-                let target = resolve_os_theme(os_dark, os_high_contrast);
-                if app.preview().addons().theme != target {
-                    app.set_theme(target)?;
-                    loop_state.dirty = true;
+                if !explicit_theme && theme_signal_changed {
+                    let target = resolve_os_theme(os_dark, os_high_contrast);
+                    if app.preview().addons().theme != target {
+                        app.set_theme(target)?;
+                        loop_state.dirty = true;
+                    }
                 }
-            }
-            if loop_state.process_shell_events(&mut app, surface.poll())? {
+                if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                    return Ok((0, true));
+                }
+                let native = surface.take_native();
+                loop_state.process_native_inputs(&mut app, &native)?;
+                let mut rendered = false;
+                if loop_state.dirty {
+                    loop_state.present_workbench_frame(surface, win, &mut app)?;
+                    loop_state.dirty = false;
+                    rendered = true;
+                }
+                Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+            })?;
+            if report.exited {
                 break;
             }
-            let native = surface.take_native();
-            loop_state.process_native_inputs(&mut app, &native)?;
-            if loop_state.dirty {
-                loop_state.present_workbench_frame(&mut surface, win, &mut app)?;
-                loop_state.dirty = false;
-            }
-            if loop_state.is_smoke_expired() {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
         }
         Ok(())
     }
@@ -605,9 +621,11 @@ mod host {
         height: u32,
         explicit_theme: bool,
     ) -> Result<(), FormaError> {
-        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, VirtualClock};
         use forma_platform::win32::{EnvironmentEvent, POLL_INTERVAL, Win32Surface};
-        use forma_runtime::{Surface, WindowSpec};
+        use forma_runtime::{
+            CondvarWaiter, HostLoopConfig, ReactorConfig, Surface, UnifiedHostLoop, WindowSpec,
+        };
 
         let mut surface = Win32Surface::new()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
@@ -623,49 +641,63 @@ mod host {
         let _ = surface.set_dark_titlebar(win, dark);
         let _ = surface.set_backdrop(win, forma_kernel::NativeBackdrop::Mica);
         let mut loop_state = HostLoopState::from_env();
+        let interval_ns = u64::try_from(POLL_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        let mut host = UnifiedHostLoop::new(
+            surface,
+            CondvarWaiter::new(),
+            HostLoopConfig {
+                reactor: ReactorConfig::default(),
+                vsync_interval_ns: Some(interval_ns),
+            },
+            VirtualClock::new(0),
+        )?;
 
         loop {
-            if loop_state.process_shell_events(&mut app, surface.poll())? {
+            let report = host.step_with_host_frame(|surface, polled| {
+                if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                    return Ok((0, true));
+                }
+                let mut theme_signal_changed = false;
+                for ev in surface.take_environment_events() {
+                    match ev {
+                        EnvironmentEvent::ColorSchemeChanged(scheme) => {
+                            let d = matches!(scheme, ColorScheme::Dark);
+                            if d != os_dark {
+                                os_dark = d;
+                                theme_signal_changed = true;
+                            }
+                        }
+                        EnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
+                            let hc = !matches!(mode, ContrastMode::Standard);
+                            if hc != os_high_contrast {
+                                os_high_contrast = hc;
+                                theme_signal_changed = true;
+                            }
+                        }
+                        EnvironmentEvent::Signal(_) => {}
+                    }
+                }
+                if !explicit_theme && theme_signal_changed {
+                    let target = resolve_os_theme(os_dark, os_high_contrast);
+                    if app.preview().addons().theme != target {
+                        app.set_theme(target)?;
+                        let _ = surface.set_dark_titlebar(win, os_dark);
+                        loop_state.dirty = true;
+                    }
+                }
+                let native = surface.take_native();
+                loop_state.process_native_inputs(&mut app, &native)?;
+                let mut rendered = false;
+                if loop_state.dirty {
+                    loop_state.present_workbench_frame(surface, win, &mut app)?;
+                    loop_state.dirty = false;
+                    rendered = true;
+                }
+                Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+            })?;
+            if report.exited {
                 break;
             }
-            let mut theme_signal_changed = false;
-            for ev in surface.take_environment_events() {
-                match ev {
-                    EnvironmentEvent::ColorSchemeChanged(scheme) => {
-                        let d = matches!(scheme, ColorScheme::Dark);
-                        if d != os_dark {
-                            os_dark = d;
-                            theme_signal_changed = true;
-                        }
-                    }
-                    EnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
-                        let hc = !matches!(mode, ContrastMode::Standard);
-                        if hc != os_high_contrast {
-                            os_high_contrast = hc;
-                            theme_signal_changed = true;
-                        }
-                    }
-                    EnvironmentEvent::Signal(_) => {}
-                }
-            }
-            if !explicit_theme && theme_signal_changed {
-                let target = resolve_os_theme(os_dark, os_high_contrast);
-                if app.preview().addons().theme != target {
-                    app.set_theme(target)?;
-                    let _ = surface.set_dark_titlebar(win, os_dark);
-                    loop_state.dirty = true;
-                }
-            }
-            let native = surface.take_native();
-            loop_state.process_native_inputs(&mut app, &native)?;
-            if loop_state.dirty {
-                loop_state.present_workbench_frame(&mut surface, win, &mut app)?;
-                loop_state.dirty = false;
-            }
-            if loop_state.is_smoke_expired() {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
         }
         Ok(())
     }
@@ -683,42 +715,60 @@ mod host {
     ) -> Result<(), FormaError> {
         use std::time::Duration;
 
+        use forma_kernel::VirtualClock;
         use forma_platform::linux::WaylandWindowSurface;
-        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
+        use forma_runtime::{
+            CondvarWaiter, HostLoopConfig, PresentFrame, PresentTarget, ReactorConfig, Surface,
+            UnifiedHostLoop, WindowSpec,
+        };
 
         let mut surface = WaylandWindowSurface::connect_display()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
         let mut loop_state = HostLoopState::from_env();
         let poll_interval = Duration::from_millis(8);
+        let interval_ns = u64::try_from(poll_interval.as_nanos()).unwrap_or(u64::MAX);
+        let mut host = UnifiedHostLoop::new(
+            surface,
+            CondvarWaiter::new(),
+            HostLoopConfig {
+                reactor: ReactorConfig::default(),
+                vsync_interval_ns: Some(interval_ns),
+            },
+            VirtualClock::new(0),
+        )?;
 
         loop {
-            if loop_state.process_shell_events(&mut app, surface.poll())? {
-                break;
-            }
-            let native = surface.take_native_events();
-            loop_state.process_native_inputs(&mut app, &native)?;
-            if loop_state.dirty && surface.is_frame_pacing_ready() {
-                let frame = app.render_frame()?;
-                loop_state.maybe_save_snapshot(&frame)?;
-                loop_state.check_gpu_opt_in();
-                if let Err(err) = surface.present_frame(
-                    win,
-                    PresentFrame::CpuPixels {
-                        pixels: std::sync::Arc::new(frame),
-                        damage: Vec::new(),
-                    },
-                ) {
-                    if !surface.is_compositor_connected() {
-                        break;
-                    }
-                    return Err(err);
+            let report = host.step_with_host_frame(|surface, polled| {
+                if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                    return Ok((0, true));
                 }
-                loop_state.dirty = false;
-            }
-            if loop_state.is_smoke_expired() {
+                let native = surface.take_native_events();
+                loop_state.process_native_inputs(&mut app, &native)?;
+                let mut rendered = false;
+                if loop_state.dirty && surface.is_frame_pacing_ready() {
+                    let frame = app.render_frame()?;
+                    loop_state.maybe_save_snapshot(&frame)?;
+                    loop_state.check_gpu_opt_in();
+                    if let Err(err) = surface.present_frame(
+                        win,
+                        PresentFrame::CpuPixels {
+                            pixels: std::sync::Arc::new(frame),
+                            damage: Vec::new(),
+                        },
+                    ) {
+                        if !surface.is_compositor_connected() {
+                            return Ok((0, true));
+                        }
+                        return Err(err);
+                    }
+                    loop_state.dirty = false;
+                    rendered = true;
+                }
+                Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+            })?;
+            if report.exited {
                 break;
             }
-            std::thread::sleep(poll_interval);
         }
         Ok(())
     }
@@ -735,36 +785,54 @@ mod host {
         height: u32,
         _explicit_theme: bool,
     ) -> Result<(), FormaError> {
+        use forma_kernel::VirtualClock;
         use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
-        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
+        use forma_runtime::{
+            CondvarWaiter, HostLoopConfig, PresentFrame, PresentTarget, ReactorConfig, Surface,
+            UnifiedHostLoop, WindowSpec,
+        };
 
         let mut surface = LinuxSurface::new();
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
         let mut loop_state = HostLoopState::from_env();
+        let interval_ns = u64::try_from(POLL_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+        let mut host = UnifiedHostLoop::new(
+            surface,
+            CondvarWaiter::new(),
+            HostLoopConfig {
+                reactor: ReactorConfig::default(),
+                vsync_interval_ns: Some(interval_ns),
+            },
+            VirtualClock::new(0),
+        )?;
 
         loop {
-            if loop_state.process_shell_events(&mut app, surface.poll())? {
+            let report = host.step_with_host_frame(|surface, polled| {
+                if loop_state.process_shell_events(&mut app, polled.to_vec())? {
+                    return Ok((0, true));
+                }
+                let native = surface.take_native_events();
+                loop_state.process_native_inputs(&mut app, &native)?;
+                let mut rendered = false;
+                if loop_state.dirty {
+                    let frame = app.render_frame()?;
+                    loop_state.maybe_save_snapshot(&frame)?;
+                    loop_state.check_gpu_opt_in();
+                    let _ = surface.present_frame(
+                        win,
+                        PresentFrame::CpuPixels {
+                            pixels: std::sync::Arc::new(frame),
+                            damage: Vec::new(),
+                        },
+                    );
+                    loop_state.dirty = false;
+                    rendered = true;
+                }
+                Ok((usize::from(rendered), loop_state.is_smoke_expired()))
+            })?;
+            if report.exited {
                 break;
             }
-            let native = surface.take_native_events();
-            loop_state.process_native_inputs(&mut app, &native)?;
-            if loop_state.dirty {
-                let frame = app.render_frame()?;
-                loop_state.maybe_save_snapshot(&frame)?;
-                loop_state.check_gpu_opt_in();
-                let _ = surface.present_frame(
-                    win,
-                    PresentFrame::CpuPixels {
-                        pixels: std::sync::Arc::new(frame),
-                        damage: Vec::new(),
-                    },
-                );
-                loop_state.dirty = false;
-            }
-            if loop_state.is_smoke_expired() {
-                break;
-            }
-            std::thread::sleep(POLL_INTERVAL);
         }
         Ok(())
     }

@@ -30,6 +30,28 @@ use crate::present::{PresentFrame, PresentTarget};
 use crate::reactor::{Reactor, ReactorConfig, ReactorTickStats, ReactorWaiter, VirtualWaiter};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec};
 
+/// 单调纳秒时钟抽象(`SPEC-V4-01-R4`;默认使用系统单调时钟,测试可注入确定性时钟)。
+pub trait MonotonicClock {
+    /// 返回当前单调时间戳(纳秒)。
+    fn now_ns(&self) -> u64;
+}
+
+/// 基于 [`crate::engine::monotonic_now_ns`] 的默认单调时钟。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemMonotonicClock;
+
+impl MonotonicClock for SystemMonotonicClock {
+    fn now_ns(&self) -> u64 {
+        crate::engine::monotonic_now_ns()
+    }
+}
+
+impl MonotonicClock for VirtualClock {
+    fn now_ns(&self) -> u64 {
+        Self::now_ns(self)
+    }
+}
+
 /// [`UnifiedHostLoop`] 配置参数。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostLoopConfig {
@@ -46,6 +68,8 @@ pub struct HostTickReport {
     pub reactor: ReactorTickStats,
     /// 本轮实际驱动 `tick_with_inputs` 的窗口数。
     pub frames_ticked: usize,
+    /// 本轮帧执行阶段实测单调耗时(纳秒,不含 `PollWait` 阻塞等待)。
+    pub elapsed_in_frame_ns: u64,
     /// 是否收到窗口关闭请求(宿主据此退出 [`UnifiedHostLoop::run`])。
     pub exited: bool,
 }
@@ -67,6 +91,8 @@ pub struct UnifiedHostLoop<S: Surface, W: ReactorWaiter> {
     reactor: Reactor<W>,
     config: HostLoopConfig,
     clock: VirtualClock,
+    monotonic_clock: Box<dyn MonotonicClock>,
+    last_elapsed_in_frame_ns: u64,
     last_tick_ns: Option<u64>,
     compute_pool: Arc<ComputePool>,
     commands: CommandRegistry,
@@ -77,21 +103,48 @@ pub struct UnifiedHostLoop<S: Surface, W: ReactorWaiter> {
 
 impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
     /// 构造统一宿主循环并启动有界共享 [`ComputePool`]。
-    #[must_use]
-    pub fn new(surface: S, waiter: W, config: HostLoopConfig, clock: VirtualClock) -> Self {
+    ///
+    /// # Errors
+    /// 线程池创建失败时返回 [`FormaError::CapabilityDenied`]。
+    pub fn new(
+        surface: S,
+        waiter: W,
+        config: HostLoopConfig,
+        clock: VirtualClock,
+    ) -> Result<Self, FormaError> {
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
-        Self {
+        Ok(Self {
             surface,
             reactor: Reactor::new(waiter, config.reactor),
             config,
             clock,
+            monotonic_clock: Box::new(SystemMonotonicClock),
+            last_elapsed_in_frame_ns: 0,
             last_tick_ns: None,
-            compute_pool: Arc::new(ComputePool::new(workers, 256)),
+            compute_pool: Arc::new(ComputePool::new(workers, 256)?),
             commands: CommandRegistry::new(),
             hitl_ledger: HitlLedger::new(),
             bridge: None,
             windows: BTreeMap::new(),
-        }
+        })
+    }
+
+    /// 注入自定义单调时钟(供确定性测试或平台原生单调源替换默认时钟)。
+    #[must_use]
+    pub fn with_monotonic_clock(mut self, clock: Box<dyn MonotonicClock>) -> Self {
+        self.monotonic_clock = clock;
+        self
+    }
+
+    /// 只读访问底层平台表面。
+    #[must_use]
+    pub fn surface(&self) -> &S {
+        &self.surface
+    }
+
+    /// 可变访问底层平台表面(供宿主执行平台桥接与原生输入排空)。
+    pub fn surface_mut(&mut self) -> &mut S {
+        &mut self.surface
     }
 
     /// 获取宿主共享计算线程池句柄。
@@ -197,6 +250,29 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
     /// # Errors
     /// 窗口 tick、呈现提交(含 [`FrameEngine::capture_rgba`])或关窗错误原样透传。
     pub fn step_once(&mut self) -> Result<HostTickReport, FormaError> {
+        self.step_inner(false, |host, _polled, dt_seconds| {
+            host.dispatch_and_present_windows(dt_seconds)
+        })
+    }
+
+    /// 以外部宿主帧回调执行一轮反应式调度与单调帧耗时测量(帧执行前不阻塞等待,仅在帧末按剩余周期节流)。
+    ///
+    /// # Errors
+    /// `run_frame` 回调返回的错误原样透传。
+    pub fn step_with_host_frame(
+        &mut self,
+        run_frame: impl FnOnce(&mut S, &[ShellEvent]) -> Result<(usize, bool), FormaError>,
+    ) -> Result<HostTickReport, FormaError> {
+        self.step_inner(true, |host, polled, _dt_seconds| {
+            run_frame(&mut host.surface, polled)
+        })
+    }
+
+    fn step_inner(
+        &mut self,
+        pace_after_frame: bool,
+        run: impl FnOnce(&mut Self, &[ShellEvent], f32) -> Result<(usize, bool), FormaError>,
+    ) -> Result<HostTickReport, FormaError> {
         let polled = self.surface.poll();
         for event in &polled {
             if let Some((wid, platform_event)) = shell_event_to_platform(&self.surface, event) {
@@ -209,12 +285,46 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0
         });
         self.last_tick_ns = Some(now_ns);
-        let vsync_deadline_ns = self
-            .config
-            .vsync_interval_ns
-            .map(|interval| now_ns.saturating_add(interval));
-        let reactor_stats = self.reactor.run_once(now_ns, 0, vsync_deadline_ns);
+        let vsync_deadline_ns = if pace_after_frame {
+            Some(now_ns)
+        } else {
+            self.config
+                .vsync_interval_ns
+                .map(|interval| now_ns.saturating_add(interval))
+        };
+        let reactor_stats =
+            self.reactor
+                .run_once(now_ns, self.last_elapsed_in_frame_ns, vsync_deadline_ns);
 
+        // Capture active frame start after Phase 4 PollWait so idle sleep never consumes frame budget.
+        let frame_start_ns = self.monotonic_clock.now_ns();
+        let (frames_ticked, exited) = run(self, &polled, dt_seconds)?;
+        let frame_end_ns = self.monotonic_clock.now_ns();
+        let elapsed_in_frame_ns = frame_end_ns.saturating_sub(frame_start_ns);
+        self.last_elapsed_in_frame_ns = elapsed_in_frame_ns;
+
+        if pace_after_frame
+            && !exited
+            && let Some(interval) = self.config.vsync_interval_ns
+        {
+            let remaining_ns = interval.saturating_sub(elapsed_in_frame_ns);
+            if remaining_ns > 0 {
+                let _ = self.reactor.waiter().wait_for(Some(remaining_ns));
+            }
+        }
+
+        Ok(HostTickReport {
+            reactor: reactor_stats,
+            frames_ticked,
+            elapsed_in_frame_ns,
+            exited,
+        })
+    }
+
+    fn dispatch_and_present_windows(
+        &mut self,
+        dt_seconds: f32,
+    ) -> Result<(usize, bool), FormaError> {
         let mut closing: Vec<WindowId> = Vec::new();
         let mut pending_inputs: BTreeMap<WindowId, Vec<EngineInput>> = BTreeMap::new();
         for (wid, event) in self.reactor.last_events() {
@@ -402,11 +512,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
         }
         let exited = closed_any && self.windows.is_empty();
 
-        Ok(HostTickReport {
-            reactor: reactor_stats,
-            frames_ticked,
-            exited,
-        })
+        Ok((frames_ticked, exited))
     }
 
     /// 持续驱动宿主循环直至收到窗口关闭请求。
@@ -425,8 +531,10 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
 
 impl<S: Surface> UnifiedHostLoop<S, VirtualWaiter> {
     /// 构造带确定性 [`VirtualWaiter`] 与 [`VirtualClock`] 的无头宿主循环。
-    #[must_use]
-    pub fn headless(surface: S, start_ns: u64, config: HostLoopConfig) -> Self {
+    ///
+    /// # Errors
+    /// 线程池创建失败时返回 [`FormaError::CapabilityDenied`]。
+    pub fn headless(surface: S, start_ns: u64, config: HostLoopConfig) -> Result<Self, FormaError> {
         Self::new(
             surface,
             VirtualWaiter::new(start_ns),
@@ -704,7 +812,7 @@ mod tests {
     #[test]
     fn unified_host_loop_enforces_single_use_hitl_ledger_redeem() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let graph = ReactiveGraph::new();
         let rctx = graph.context();
         let runs = Rc::new(Cell::new(0u32));
@@ -769,7 +877,7 @@ mod tests {
     #[test]
     fn unified_host_loop_runs_reactor_and_presents_scene_direct() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let win = host
             .open_window(&WindowSpec::new("main", 320, 200))
             .unwrap();
@@ -805,7 +913,7 @@ mod tests {
     #[test]
     fn unified_host_loop_dispatches_pointer_click_and_key_to_engine_listeners() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let win = host
             .open_window(&WindowSpec::new("input", 200, 120))
             .unwrap();
@@ -953,7 +1061,7 @@ mod tests {
     #[test]
     fn unified_host_loop_steps_active_motion_when_clock_advances() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let win = host
             .open_window(&WindowSpec::new("motion", 100, 100))
             .unwrap();
@@ -988,7 +1096,7 @@ mod tests {
     #[test]
     fn unified_host_loop_cpu_fallback_uses_capture_rgba() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let win = host.open_window(&WindowSpec::new("cpu", 64, 48)).unwrap();
         let mut engine = FrameEngine::new(Size {
             width: 64.0,
@@ -1058,7 +1166,7 @@ mod tests {
     #[test]
     fn unified_host_loop_multi_window_and_unattached_close_requested() {
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let w1 = host.open_window(&WindowSpec::new("one", 100, 80)).unwrap();
         let w2 = host.open_window(&WindowSpec::new("two", 100, 80)).unwrap();
         let unattached = host
@@ -1144,7 +1252,7 @@ mod tests {
         }
 
         let mut host =
-            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
         let win = host
             .open_window(&WindowSpec::new("fonts", 160, 60))
             .unwrap();
@@ -1182,5 +1290,162 @@ mod tests {
             seen_at_present.get() > 0,
             "expected registered fonts to be synced before SceneDirect present_frame"
         );
+    }
+
+    struct AdvancingPresentTarget {
+        window: WindowId,
+        size: Size<f32>,
+        clock: VirtualClock,
+        advance_ns: u64,
+    }
+
+    impl PresentTarget for AdvancingPresentTarget {
+        fn size(&self, window: WindowId) -> Option<Size<f32>> {
+            (window == self.window).then_some(self.size)
+        }
+
+        fn supports_scene_direct(&self) -> bool {
+            true
+        }
+
+        fn present_frame(
+            &mut self,
+            window: WindowId,
+            _frame: PresentFrame,
+        ) -> Result<PresentOutcome, FormaError> {
+            assert_eq!(window, self.window);
+            let _ = self.clock.advance_ns(self.advance_ns);
+            Ok(PresentOutcome::PresentedFull)
+        }
+    }
+
+    #[test]
+    fn unified_host_loop_reports_measured_elapsed_frame_ns() {
+        let fake_clock = VirtualClock::new(10_000);
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default())
+                .unwrap()
+                .with_monotonic_clock(Box::new(fake_clock.clone()));
+        let win = host
+            .open_window(&WindowSpec::new("timing", 120, 80))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 120.0,
+            height: 80.0,
+        });
+        let root = engine.create_node();
+        let graph = ReactiveGraph::new();
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(AdvancingPresentTarget {
+                window: win,
+                size: Size {
+                    width: 120.0,
+                    height: 80.0,
+                },
+                clock: fake_clock,
+                advance_ns: 1_500_000,
+            }),
+        )
+        .unwrap();
+
+        let report = host.step_once().unwrap();
+        assert_eq!(report.frames_ticked, 1);
+        assert_eq!(report.elapsed_in_frame_ns, 1_500_000);
+    }
+
+    #[test]
+    fn unified_host_loop_feeds_measured_elapsed_ns_into_next_reactor_budget() {
+        let fake_clock = VirtualClock::new(0);
+        let config = HostLoopConfig {
+            reactor: ReactorConfig {
+                frame_budget_ns: 1_500_000,
+                idle_budget_ns: 500_000,
+            },
+            vsync_interval_ns: None,
+        };
+        let mut host = UnifiedHostLoop::headless(HeadlessShell::new(), 0, config)
+            .unwrap()
+            .with_monotonic_clock(Box::new(fake_clock.clone()));
+        let win = host
+            .open_window(&WindowSpec::new("budget", 120, 80))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 120.0,
+            height: 80.0,
+        });
+        let root = engine.create_node();
+        let graph = ReactiveGraph::new();
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(AdvancingPresentTarget {
+                window: win,
+                size: Size {
+                    width: 120.0,
+                    height: 80.0,
+                },
+                clock: fake_clock,
+                advance_ns: 1_500_000,
+            }),
+        )
+        .unwrap();
+
+        let r1 = host.step_once().unwrap();
+        assert_eq!(r1.elapsed_in_frame_ns, 1_500_000);
+
+        let ran = Rc::new(Cell::new(false));
+        let ran_sink = Rc::clone(&ran);
+        host.reactor.push_microtask(move || {
+            ran_sink.set(true);
+        });
+
+        // Tick 2 receives last_elapsed_in_frame_ns == 1_500_000, exhausting frame_budget_ns.
+        let r2 = host.step_once().unwrap();
+        assert_eq!(r2.reactor.microtasks_ran, 0);
+        assert!(!ran.get());
+        assert_eq!(r2.elapsed_in_frame_ns, 0);
+
+        // Tick 3 receives 0 elapsed ns and drains the deferred microtask (no permanent starvation).
+        let r3 = host.step_once().unwrap();
+        assert_eq!(r3.reactor.microtasks_ran, 1);
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn unified_host_loop_step_with_host_frame_measures_elapsed_ns() {
+        let fake_clock = VirtualClock::new(500);
+        let config = HostLoopConfig {
+            reactor: ReactorConfig::default(),
+            vsync_interval_ns: Some(8_000_000),
+        };
+        let mut host = UnifiedHostLoop::headless(HeadlessShell::new(), 0, config)
+            .unwrap()
+            .with_monotonic_clock(Box::new(fake_clock.clone()));
+        let win = host
+            .open_window(&WindowSpec::new("ext-frame", 120, 80))
+            .unwrap();
+        host.surface
+            .push_event(ShellEvent::RedrawRequested { id: win });
+
+        let mut saw_redraw = false;
+        let report = host
+            .step_with_host_frame(|_surface, polled| {
+                saw_redraw = polled
+                    .iter()
+                    .any(|ev| matches!(ev, ShellEvent::RedrawRequested { id } if *id == win));
+                let _ = fake_clock.advance_ns(1_500_000);
+                Ok((1, true))
+            })
+            .unwrap();
+        assert!(saw_redraw);
+        assert_eq!(report.frames_ticked, 1);
+        assert_eq!(report.elapsed_in_frame_ns, 1_500_000);
+        assert!(report.exited);
     }
 }

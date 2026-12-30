@@ -625,7 +625,7 @@ mod tests {
         let graph = ReactiveGraph::new();
         let cx = ViewContext::new(graph);
         let ctrl = FormController::new(&cx, schema).unwrap();
-        let pool = ComputePool::new(2, 16);
+        let pool = ComputePool::new(2, 16).unwrap();
 
         let w1_entered = Arc::new(Barrier::new(2));
         let w1_release = Arc::new(Barrier::new(2));
@@ -745,7 +745,7 @@ mod tests {
         let graph = ReactiveGraph::new();
         let cx = ViewContext::new(graph);
         let ctrl = FormController::new(&cx, schema).unwrap();
-        let pool = ComputePool::new(2, 16);
+        let pool = ComputePool::new(2, 16).unwrap();
 
         let a_entered = Arc::new(Barrier::new(2));
         let a_release = Arc::new(Barrier::new(2));
@@ -883,7 +883,7 @@ mod tests {
         let graph = ReactiveGraph::new();
         let cx = ViewContext::new(graph);
         let ctrl = FormController::new(&cx, schema).unwrap();
-        let pool = ComputePool::new(1, 1);
+        let pool = ComputePool::new(1, 1).unwrap();
 
         let blocker_entered = Arc::new(Barrier::new(2));
         let blocker_release = Arc::new(Barrier::new(2));
@@ -1061,7 +1061,7 @@ mod tests {
         let graph = ReactiveGraph::new();
         let cx = ViewContext::new(graph);
         let ctrl = FormController::new(&cx, schema).unwrap();
-        let pool = ComputePool::new(1, 4);
+        let pool = ComputePool::new(1, 4).unwrap();
 
         // Self-cancelling within the active epoch emits a current-epoch ComputeEvent::Cancelled.
         ctrl.register_async_validator(
