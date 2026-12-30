@@ -45,9 +45,6 @@ pub struct MacShellBridge {
     file_dialog_authorized: std::sync::atomic::AtomicBool,
     /// 最近一次在主线程采样到的 macOS 深色外观状态。
     dark_mode: std::sync::atomic::AtomicBool,
-    /// 内存剪贴板覆盖槽（仅测试使用，避免单测污染用户真实剪贴板）。
-    #[cfg(test)]
-    test_clipboard: Mutex<Option<String>>,
 }
 
 impl Default for MacShellBridge {
@@ -67,8 +64,6 @@ impl Default for MacShellBridge {
             clipboard_authorized: std::sync::atomic::AtomicBool::new(true),
             file_dialog_authorized: std::sync::atomic::AtomicBool::new(false),
             dark_mode: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            test_clipboard: Mutex::default(),
         }
     }
 }
@@ -341,15 +336,8 @@ impl OsShellBridge for MacShellBridge {
         {
             return None;
         }
-        #[cfg(test)]
-        {
-            self.test_clipboard.lock().ok().and_then(|g| g.clone())
-        }
-        #[cfg(not(test))]
-        {
-            let mtm = objc2::MainThreadMarker::new()?;
-            crate::macos::ffi::read_pasteboard_text(mtm)
-        }
+        let mtm = objc2::MainThreadMarker::new()?;
+        crate::macos::ffi::read_pasteboard_text(mtm)
     }
 
     fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
@@ -357,23 +345,13 @@ impl OsShellBridge for MacShellBridge {
             .clipboard_authorized
             .load(std::sync::atomic::Ordering::Relaxed);
         crate::guard_clipboard_write(authorized, text)?;
-        #[cfg(test)]
-        {
-            if let Ok(mut slot) = self.test_clipboard.lock() {
-                *slot = Some(text.to_owned());
-            }
-            Ok(())
-        }
-        #[cfg(not(test))]
-        {
-            let Some(mtm) = objc2::MainThreadMarker::new() else {
-                return Err(forma_runtime::capability_denied(
-                    "clipboard",
-                    "NSPasteboard requires the main thread",
-                ));
-            };
-            crate::macos::ffi::write_pasteboard_text(mtm, text)
-        }
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "NSPasteboard requires the main thread",
+            ));
+        };
+        crate::macos::ffi::write_pasteboard_text(mtm, text)
     }
 
     fn open_file_dialog(&mut self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
@@ -605,23 +583,39 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_roundtrips_utf8_and_rejects_over_4mib() {
-        let mut bridge = MacShellBridge::default();
-        bridge.set_clipboard_authorized(true);
+    fn clipboard_guard_rejects_unauthorized_and_over_4mib() {
         let sample = "中文剪贴板 UTF-8 ✓";
-        bridge.write_clipboard(sample).unwrap();
-        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
+        assert!(matches!(
+            crate::guard_clipboard_write(false, "x"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(crate::guard_clipboard_write(true, sample).is_ok());
 
         let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+        assert!(matches!(
+            crate::guard_clipboard_write(true, &oversized),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let mut bridge = MacShellBridge::default();
+        bridge.set_clipboard_authorized(false);
+        assert_eq!(bridge.read_clipboard(), None);
+        assert!(matches!(
+            bridge.write_clipboard("blocked"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        bridge.set_clipboard_authorized(true);
         assert!(matches!(
             bridge.write_clipboard(&oversized),
             Err(FormaError::InvalidOperation { .. })
         ));
-        assert_eq!(
-            bridge.read_clipboard().as_deref(),
-            Some(sample),
-            "oversized write must leave clipboard unchanged"
-        );
+        // Authorized libtest worker thread must hit the real MainThreadMarker guard (no mock).
+        assert_eq!(bridge.read_clipboard(), None);
+        assert!(matches!(
+            bridge.write_clipboard("ok"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 
     #[test]
@@ -669,83 +663,5 @@ mod tests {
             Some("Second".to_owned())
         );
         assert!(bridge.take_window_chrome().is_none());
-    }
-
-    #[test]
-    fn drain_into_applies_chrome_backdrop_menu_signals_and_accesskit() {
-        use forma_kernel::{AccessibilityTree, NodeId, Role};
-        use forma_runtime::{Surface, WindowSpec};
-
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = MacSurface::new(mtm);
-        let bridge = MacShellBridge::default();
-
-        // Chrome queued before a window opens stays pending until drain_into finds an open window.
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "Wave25B2 Title".to_owned(),
-        });
-        bridge.drain_into(&mut surface);
-        assert_eq!(
-            bridge.take_environment_signals().len(),
-            3,
-            "first snapshot emits all three axes"
-        );
-        assert_eq!(bridge.is_dark_mode(), surface.is_dark_mode());
-
-        let id = surface
-            .open(&WindowSpec {
-                title: "Initial".to_owned(),
-                width: 320,
-                height: 240,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-        assert!(bridge.attach_compositor_backdrop(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 120.0,
-                height: 80.0,
-            },
-            8.0,
-            NativeBackdrop::Mica,
-        ));
-        bridge.sync_global_menu_bar(&CommandTree {
-            root_label: "App".to_owned(),
-            items: vec![CommandItem::leaf("quit", "Quit", true)],
-        });
-        let mut tree = AccessibilityTree::default();
-        tree.register(
-            NodeId {
-                index: 1,
-                generation: 1,
-            },
-            Role::Button,
-            "OK",
-        )
-        .unwrap();
-        let update = tree.take_tree_update().unwrap();
-        bridge.push_accesskit_update(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&update, &tree),
-        });
-
-        bridge.drain_into(&mut surface);
-
-        let win = surface.window_state(id).unwrap();
-        assert_eq!(win.window.title().to_string(), "Wave25B2 Title");
-        assert!(win.effect.is_some());
-        assert!(surface.accesskit_live());
-        assert_eq!(surface.accessibility_elements().len(), 1);
-        assert!(bridge.take_window_chrome().is_none());
-        assert!(bridge.take_last_menu().is_none());
-        assert!(bridge.take_accesskit_updates().is_empty());
-        assert!(
-            bridge.take_environment_signals().is_empty(),
-            "unchanged snapshot emits no duplicate signals"
-        );
-
-        surface.close(id).unwrap();
     }
 }

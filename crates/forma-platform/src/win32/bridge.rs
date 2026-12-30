@@ -94,8 +94,6 @@ pub struct Win32ShellBridge {
     dark_mode: AtomicBool,
     high_contrast: AtomicBool,
     reduced_motion: AtomicBool,
-    #[cfg(test)]
-    test_clipboard: Mutex<Option<String>>,
 }
 
 impl Default for Win32ShellBridge {
@@ -120,8 +118,6 @@ impl Default for Win32ShellBridge {
             dark_mode: AtomicBool::new(false),
             high_contrast: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(false),
-            #[cfg(test)]
-            test_clipboard: Mutex::default(),
         }
     }
 }
@@ -449,15 +445,11 @@ impl OsShellBridge for Win32ShellBridge {
         if !self.clipboard_authorized.load(Ordering::Relaxed) {
             return None;
         }
-        #[cfg(test)]
-        {
-            self.test_clipboard.lock().ok().and_then(|g| g.clone())
-        }
-        #[cfg(all(windows, not(test)))]
+        #[cfg(windows)]
         {
             crate::win32::ffi::read_clipboard_text(self.live_active_hwnd())
         }
-        #[cfg(all(not(windows), not(test)))]
+        #[cfg(not(windows))]
         {
             None
         }
@@ -466,18 +458,11 @@ impl OsShellBridge for Win32ShellBridge {
     fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
         let authorized = self.clipboard_authorized.load(Ordering::Relaxed);
         crate::guard_clipboard_write(authorized, text)?;
-        #[cfg(test)]
-        {
-            if let Ok(mut slot) = self.test_clipboard.lock() {
-                *slot = Some(text.to_owned());
-            }
-            Ok(())
-        }
-        #[cfg(all(windows, not(test)))]
+        #[cfg(windows)]
         {
             crate::win32::ffi::write_clipboard_text(self.live_active_hwnd(), text, authorized)
         }
-        #[cfg(all(not(windows), not(test)))]
+        #[cfg(not(windows))]
         {
             Err(forma_runtime::capability_denied(
                 "clipboard",
@@ -629,15 +614,19 @@ mod tests {
         ));
 
         bridge.set_clipboard_authorized(true);
-        let sample = "Win32 剪贴板 UTF-8";
-        bridge.write_clipboard(sample).unwrap();
-        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
         let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
         assert!(matches!(
             bridge.write_clipboard(&oversized),
             Err(FormaError::InvalidOperation { .. })
         ));
-        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(bridge.read_clipboard(), None);
+            assert!(matches!(
+                bridge.write_clipboard("hello"),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
 
         let req = FileDialogRequest {
             title: "Open".to_owned(),

@@ -111,5 +111,9 @@ harness = false
 name = "macos_ime"
 harness = false
 
+[[test]]
+name = "macos_main_thread"
+harness = false
+
 [lints]
 workspace = true

@@ -530,6 +530,23 @@ pub(crate) fn ime_caret_point(rect: ImeCursorRect) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// Decodes NUL-terminated UTF-16 clipboard code units while enforcing
+/// [`forma_kernel::MAX_CLIPBOARD_BYTES`] on both code-unit count and final UTF-8 byte length.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn decode_clipboard_utf16_units(units: &[u16]) -> Option<String> {
+    let bounded = &units[..units.len().min(forma_kernel::MAX_CLIPBOARD_BYTES + 1)];
+    let end = bounded
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(bounded.len());
+    if end > forma_kernel::MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&bounded[..end]);
+    (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
+}
+
 /// 判断消息泵产出的事件是否应保留(`Close` 在窗口句柄移出表后仍须投递)。
 #[cfg(any(windows, test))]
 #[must_use]
@@ -948,5 +965,35 @@ mod tests {
         ] {
             assert_eq!(ime_caret_point(bad), None);
         }
+    }
+
+    #[test]
+    fn clipboard_utf16_codec_handles_cjk_emoji_nul_and_4mib_limits() {
+        assert_eq!(decode_clipboard_utf16_units(&[]), Some(String::new()));
+        let with_nul: Vec<u16> = "ok\0ignored".encode_utf16().collect();
+        assert_eq!(
+            decode_clipboard_utf16_units(&with_nul),
+            Some(String::from("ok"))
+        );
+        let emoji: Vec<u16> = "😀中文".encode_utf16().collect();
+        assert_eq!(
+            decode_clipboard_utf16_units(&emoji),
+            Some(String::from("😀中文"))
+        );
+        // Unpaired surrogate decodes lossily to U+FFFD.
+        assert_eq!(
+            decode_clipboard_utf16_units(&[0xD83D]),
+            Some(String::from("\u{FFFD}"))
+        );
+        let exact_ascii = vec![u16::from(b'a'); forma_kernel::MAX_CLIPBOARD_BYTES];
+        assert_eq!(
+            decode_clipboard_utf16_units(&exact_ascii).map(|s| s.len()),
+            Some(forma_kernel::MAX_CLIPBOARD_BYTES)
+        );
+        let over_ascii = vec![u16::from(b'a'); forma_kernel::MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(decode_clipboard_utf16_units(&over_ascii), None);
+        // 1,500,000 BMP CJK units are below MAX_CLIPBOARD_BYTES units but 4,500,000 UTF-8 bytes (> 4 MiB).
+        let over_utf8 = vec!['中' as u16; 1_500_000];
+        assert_eq!(decode_clipboard_utf16_units(&over_utf8), None);
     }
 }

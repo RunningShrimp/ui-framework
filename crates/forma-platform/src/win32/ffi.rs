@@ -1460,12 +1460,7 @@ pub(crate) fn read_clipboard_text(hwnd: isize) -> Option<String> {
             }
             units.push(unit);
         }
-        if units.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
-            None
-        } else {
-            let decoded = String::from_utf16_lossy(&units);
-            (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
-        }
+        crate::win32::decode::decode_clipboard_utf16_units(&units)
     }
 }
 

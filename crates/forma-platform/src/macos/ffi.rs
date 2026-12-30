@@ -731,7 +731,6 @@ pub fn ime_probe_first_rect(view: &NSView, loc: usize, len: usize) -> ([f64; 4],
 }
 
 /// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`，仅限主线程）。
-#[allow(dead_code)]
 pub(crate) fn read_pasteboard_text(_mtm: MainThreadMarker) -> Option<String> {
     let pasteboard = NSPasteboard::generalPasteboard();
     // SAFETY: NSPasteboardTypeString is an immutable AppKit global string constant.
@@ -743,7 +742,6 @@ pub(crate) fn read_pasteboard_text(_mtm: MainThreadMarker) -> Option<String> {
 }
 
 /// 写入系统剪贴板纯文本（强制 `<= 4 MiB` 校验，仅限主线程）。
-#[allow(dead_code)]
 pub(crate) fn write_pasteboard_text(_mtm: MainThreadMarker, text: &str) -> Result<(), FormaError> {
     crate::guard_clipboard_write(true, text)?;
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -1069,18 +1067,17 @@ pub(crate) fn set_rounded(view: &NSView, radius: f32) {
     }
 }
 
-// M5b 集成前仅测试消费(MacSurface 分派在 M5b 下一切片接线),dead_code 在此显式留痕。
-#[allow(dead_code)]
-/// 造 CAMetalLayer(GPU M5b §5):像素格式交 wgpu 协商,这里只定 drawable 尺寸。
-pub(crate) fn make_metal_layer(width: f64, height: f64) -> Retained<CAMetalLayer> {
+/// Creates a `CAMetalLayer` sized to `(width, height)` for `tests/macos_main_thread.rs`.
+#[doc(hidden)]
+pub fn make_metal_layer(width: f64, height: f64) -> Retained<CAMetalLayer> {
     let layer = CAMetalLayer::new();
     layer.setDrawableSize(CGSize::new(width, height));
     layer
 }
 
-#[allow(dead_code)]
-/// 把金属层挂到视图(与 [`set_rounded`] 同型:setLayer + wantsLayer)。
-pub(crate) fn attach_layer(view: &NSView, layer: &CAMetalLayer) {
+/// Attaches `layer` to `view` (`setLayer` + `wantsLayer`) for `tests/macos_main_thread.rs`.
+#[doc(hidden)]
+pub fn attach_layer(view: &NSView, layer: &CAMetalLayer) {
     view.setLayer(Some(layer));
     view.setWantsLayer(true);
 }
@@ -1525,6 +1522,141 @@ pub(crate) fn window_set_title(window: &NSWindow, title: &str) {
     window.setAcceptsMouseMovedEvents(true);
 }
 
+/// Executes the VoiceOver AX element configuration, `accessibilityPerformPress` selector
+/// forwarding, and weak-ref parent-cycle deallocation check on the main thread
+/// (for `tests/macos_main_thread.rs`; SPEC-V4-01-R1).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if any AX property, action dispatch,
+/// or deallocation invariant fails.
+#[doc(hidden)]
+pub fn ax_probe_voiceover_and_parent_cycle(mtm: MainThreadMarker) -> Result<(), FormaError> {
+    use objc2::rc::{Weak, autoreleasepool};
+    use objc2_app_kit::NSAccessibility;
+
+    let fail = |reason: &str| FormaError::InvalidOperation {
+        reason: reason.to_owned(),
+    };
+    let _ = take_ax_actions();
+    let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
+        autoreleasepool(|_| -> Result<_, FormaError> {
+            let container = NSView::new(mtm);
+            let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
+            let el = FormaAxElement::new(mtm, 42);
+            configure_ax_element(
+                &el,
+                &container,
+                "AXButton",
+                "Save",
+                frame,
+                false,
+                true,
+                true,
+                Some("ready"),
+                "forma-ax-42",
+            );
+
+            let parent = el
+                .accessibilityParent()
+                .ok_or_else(|| fail("parent not set"))?;
+            if !core::ptr::eq(
+                Retained::as_ptr(&parent).cast::<NSView>(),
+                Retained::as_ptr(&container),
+            ) {
+                return Err(fail("accessibilityParent did not point to container"));
+            }
+            drop(parent);
+            if el.isAccessibilityEnabled() {
+                return Err(fail("expected disabled AX element"));
+            }
+            if !el.isAccessibilityFocused() {
+                return Err(fail("expected focused AX element"));
+            }
+            if !el.isAccessibilitySelected() {
+                return Err(fail("expected selected AX element"));
+            }
+            let value = el
+                .accessibilityValue()
+                .ok_or_else(|| fail("value not set"))?
+                .downcast::<NSString>()
+                .map_err(|_| fail("value was not NSString"))?;
+            if value.to_string() != "ready" {
+                return Err(fail("unexpected accessibilityValue"));
+            }
+            let ident = el
+                .accessibilityIdentifier()
+                .ok_or_else(|| fail("identifier not set"))?;
+            if ident.to_string() != "forma-ax-42" {
+                return Err(fail("unexpected accessibilityIdentifier"));
+            }
+
+            // Empty value leaves accessibilityValue unset.
+            let empty_el = FormaAxElement::new(mtm, 43);
+            configure_ax_element(
+                &empty_el,
+                &container,
+                "AXButton",
+                "Empty",
+                frame,
+                true,
+                false,
+                false,
+                Some(""),
+                "forma-ax-43",
+            );
+            if empty_el.accessibilityValue().is_some() {
+                return Err(fail("empty value must leave accessibilityValue unset"));
+            }
+
+            // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
+            // SAFETY: selector matches FormaAxElement's registered method.
+            let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
+            if !pressed {
+                return Err(fail("accessibilityPerformPress returned false"));
+            }
+            if take_ax_actions() != vec![(42, forma_runtime::AxAction::Press)] {
+                return Err(fail("AX press action was not recorded"));
+            }
+
+            let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
+            let weak_container = Weak::from_retained(&container);
+            let weak_child = Weak::from_retained(&base);
+
+            set_accessibility_children(&container, &[base]);
+            post_ax_layout_changed(&container);
+            let children = container
+                .accessibilityChildren()
+                .ok_or_else(|| fail("children not attached"))?;
+            if children.len() != 1 {
+                return Err(fail("expected 1 accessibility child"));
+            }
+            drop(children);
+            post_ax_focus_changed(&container, weak_child.load().as_deref());
+            post_ax_focus_changed(&container, None);
+
+            set_accessibility_children(&container, &[]);
+            if !container
+                .accessibilityChildren()
+                .is_none_or(|c| c.is_empty())
+            {
+                return Err(fail("accessibilityChildren did not clear"));
+            }
+            Ok((weak_container, weak_child))
+        })?;
+
+    if weak_child.load().is_some() {
+        return Err(fail(
+            "AX child must deallocate cleanly after clearing children",
+        ));
+    }
+    if weak_container.load().is_some() {
+        return Err(fail(
+            "Container view must deallocate cleanly without parent retain cycle",
+        ));
+    }
+    Ok(())
+}
+
 /// 读取 NSWorkspace 无障碍偏好快照(E-M12l §2.1):三开关同步读取,主线程调用。
 pub(crate) fn read_accessibility_snapshot(
     _mtm: objc2::MainThreadMarker,
@@ -1542,21 +1674,16 @@ pub(crate) fn read_accessibility_snapshot(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        Cell, FormaAxElement, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
+        Cell, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
         NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
-        configure_ax_element, handle_insert_text, handle_set_marked_text, handle_unmark_text,
-        image_size_points, ime_caret_to_appkit_local, ime_cursor_rect_for_window,
-        ime_has_marked_text, ime_marked_range, ime_selected_range, parse_shortcut,
-        post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
-        set_accessibility_children, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
-        should_route_keydown_to_ime, take_ax_actions, take_ime_events, take_mac_ime_dispatches,
-        utf16_len,
+        handle_insert_text, handle_set_marked_text, handle_unmark_text, image_size_points,
+        ime_caret_to_appkit_local, ime_cursor_rect_for_window, ime_has_marked_text,
+        ime_marked_range, ime_selected_range, parse_shortcut, resolve_scale_factor,
+        set_ime_cursor_rect, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
+        take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
     use forma_runtime::ImeEvent;
-    use objc2::MainThreadMarker;
-    use objc2::rc::{Retained, Weak, autoreleasepool};
-    use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
-    use objc2_foundation::{NSNotFound, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::NSNotFound;
 
     #[test]
     fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
@@ -1650,108 +1777,6 @@ mod tests {
         assert_eq!(resolve_scale_factor(0.0, 2.0), 2.0);
         assert_eq!(resolve_scale_factor(f32::NAN, 1.5), 1.5);
         assert_eq!(resolve_scale_factor(-1.0, 0.0), 1.0);
-    }
-
-    #[test]
-    fn configure_ax_element_sets_voiceover_properties_and_breaks_parent_cycle() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let _ = take_ax_actions();
-        let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
-            autoreleasepool(|_| {
-                let container = NSView::new(mtm);
-                let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
-                let el = FormaAxElement::new(mtm, 42);
-                configure_ax_element(
-                    &el,
-                    &container,
-                    "AXButton",
-                    "Save",
-                    frame,
-                    false,
-                    true,
-                    true,
-                    Some("ready"),
-                    "forma-ax-42",
-                );
-
-                let parent = el.accessibilityParent().expect("parent set");
-                assert!(core::ptr::eq(
-                    Retained::as_ptr(&parent).cast::<NSView>(),
-                    Retained::as_ptr(&container)
-                ));
-                drop(parent);
-                assert!(!el.isAccessibilityEnabled());
-                assert!(el.isAccessibilityFocused());
-                assert!(el.isAccessibilitySelected());
-                let value = el
-                    .accessibilityValue()
-                    .expect("value set")
-                    .downcast::<NSString>()
-                    .expect("NSString value");
-                assert_eq!(value.to_string(), "ready");
-                assert_eq!(
-                    el.accessibilityIdentifier().expect("id set").to_string(),
-                    "forma-ax-42"
-                );
-
-                // Empty value leaves accessibilityValue unset.
-                let empty_el = FormaAxElement::new(mtm, 43);
-                configure_ax_element(
-                    &empty_el,
-                    &container,
-                    "AXButton",
-                    "Empty",
-                    frame,
-                    true,
-                    false,
-                    false,
-                    Some(""),
-                    "forma-ax-43",
-                );
-                assert!(empty_el.accessibilityValue().is_none());
-
-                // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
-                // SAFETY: selector matches FormaAxElement's registered method.
-                let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
-                assert!(pressed);
-                assert_eq!(
-                    take_ax_actions(),
-                    vec![(42, forma_runtime::AxAction::Press)]
-                );
-
-                let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
-                let weak_container = Weak::from_retained(&container);
-                let weak_child = Weak::from_retained(&base);
-
-                set_accessibility_children(&container, &[base]);
-                post_ax_layout_changed(&container);
-                let children = container
-                    .accessibilityChildren()
-                    .expect("children attached");
-                assert_eq!(children.len(), 1);
-                drop(children);
-                post_ax_focus_changed(&container, weak_child.load().as_deref());
-                post_ax_focus_changed(&container, None);
-
-                set_accessibility_children(&container, &[]);
-                assert!(
-                    container
-                        .accessibilityChildren()
-                        .is_none_or(|c| c.is_empty())
-                );
-                (weak_container, weak_child)
-            });
-
-        assert!(
-            weak_child.load().is_none(),
-            "AX child must deallocate cleanly after clearing children"
-        );
-        assert!(
-            weak_container.load().is_none(),
-            "Container view must deallocate cleanly without parent retain cycle"
-        );
     }
 
     #[test]

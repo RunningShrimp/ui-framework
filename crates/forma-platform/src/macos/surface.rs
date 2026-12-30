@@ -751,6 +751,44 @@ impl MacSurface {
         }
     }
 
+    /// Returns the raw kernel `Role as u8` recorded for `node_id` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ax_role_for_node(&self, node_id: u64) -> Option<u8> {
+        self.ax_roles.get(&node_id).copied()
+    }
+
+    /// Attaches a `CAMetalLayer` sized via `ffi::physical_dims` and scaled via
+    /// `ffi::set_layer_contents_scale` to `id` (for `tests/macos_main_thread.rs`).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)]
+    pub fn attach_gpu_layer_for_test(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        let (phys_w, phys_h) = ffi::physical_dims(window.width, window.height, window.scale);
+        let layer = ffi::make_metal_layer(f64::from(phys_w), f64::from(phys_h));
+        ffi::set_layer_contents_scale(&layer, f64::from(window.scale));
+        ffi::attach_layer(&window.view, &layer);
+        window.gpu_layer = Some(layer);
+        true
+    }
+
+    /// Clears `gpu_layer` (and `gpu_backend` when `feature = "gpu"`) on `id`
+    /// (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    pub fn clear_gpu_for_test(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        window.gpu_layer = None;
+        #[cfg(feature = "gpu")]
+        {
+            window.gpu_backend = None;
+        }
+        true
+    }
+
     /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。
     fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
         let window = self
@@ -1214,7 +1252,6 @@ mod tests {
     };
     use crate::macos::ffi;
     use forma_kernel::{AccessibilityTree, NodeId, Role};
-    use objc2::MainThreadMarker;
 
     fn node(index: u32) -> NodeId {
         NodeId {
@@ -1230,18 +1267,6 @@ mod tests {
         assert!((size.width - 320.0).abs() < f64::EPSILON);
         assert!((size.height - 240.0).abs() < f64::EPSILON);
         assert!(ffi::layer_ptr(&layer) != 0);
-    }
-
-    #[test]
-    fn attach_layer_becomes_view_layer() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let layer = ffi::make_metal_layer(64.0, 48.0);
-        let view = objc2_app_kit::NSView::new(mtm);
-        ffi::attach_layer(&view, &layer);
-        assert!(view.wantsLayer());
-        assert!(view.layer().is_some());
     }
 
     #[test]
@@ -1336,38 +1361,6 @@ mod tests {
             [10.0, 40.0, 30.0, 40.0]
         );
         assert_eq!(super::node_screen_frame(container, None), container);
-    }
-
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn blit_gpu_dispatch_presents_once_and_stays_cached() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = crate::macos::surface::MacSurface::new(mtm);
-        let spec = forma_runtime::WindowSpec {
-            title: String::from("m5d"),
-            width: 64,
-            height: 64,
-            scale_factor: 2.0,
-        };
-        let id = <crate::macos::surface::MacSurface as forma_runtime::Surface>::open(
-            &mut surface,
-            &spec,
-        )
-        .unwrap();
-        {
-            let window = surface.windows.get_mut(&id.0).unwrap();
-            let layer = ffi::make_metal_layer(64.0, 64.0);
-            ffi::attach_layer(&window.view, &layer);
-            window.gpu_layer = Some(layer);
-        }
-        let frame = forma_kernel::PixelBuffer {
-            width: 64,
-            height: 64,
-            rgba: vec![64_u8; 64 * 64 * 4],
-        };
-        surface.blit(id, &frame).unwrap();
     }
 
     #[test]
@@ -1547,187 +1540,6 @@ mod tests {
             None
         );
         assert_eq!(ax_element_value(&checkbox("checked"), None), None);
-    }
-
-    #[test]
-    fn tab_ax_element_omits_accessibility_value_on_voiceover() {
-        use forma_kernel::{AccessKitTreeUpdate, AxStates};
-        use forma_runtime::{Surface, WindowSpec};
-        use objc2_app_kit::NSAccessibility;
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("ax-tab-test"),
-                width: 320,
-                height: 240,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-
-        let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Tab, "Overview").unwrap();
-        tree.update_states(node(1), AxStates::SELECTED).unwrap();
-        let update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&update, &tree),
-        });
-        assert_eq!(
-            surface.ax_roles.get(&((1u64 << 32) | 7)),
-            Some(&(Role::Tab as u8))
-        );
-
-        let container = &surface.window_state(id).unwrap().container;
-        let children = container
-            .accessibilityChildren()
-            .expect("children attached");
-        assert_eq!(children.len(), 1);
-        let tab_el = children
-            .objectAtIndex(0)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        assert!(tab_el.isAccessibilitySelected());
-        assert!(tab_el.accessibilityValue().is_none());
-        drop((tab_el, children));
-        surface.close(id).unwrap();
-    }
-
-    #[test]
-    fn apply_accesskit_sets_voiceover_hierarchy_notifications_and_clears_on_close() {
-        use forma_kernel::{AccessKitTreeUpdate, AxStates};
-        use forma_runtime::{Surface, WindowSpec};
-        use objc2_app_kit::NSAccessibility;
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("ax-test"),
-                width: 320,
-                height: 240,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-
-        let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Button, "Submit").unwrap();
-        tree.update_states(node(1), AxStates::DISABLED.union(AxStates::SELECTED))
-            .unwrap();
-        tree.register(node(2), Role::Checkbox, "Agree").unwrap();
-        tree.update_states(node(2), AxStates::CHECKED).unwrap();
-        tree.set_focus(Some(node(1))).unwrap();
-        let update = tree.take_tree_update().unwrap();
-        let bytes = forma_runtime::encode_tree_update(&update, &tree);
-        surface.apply_accesskit(&AccessKitTreeUpdate { serialized: bytes });
-
-        assert_eq!(surface.accessibility_elements().len(), 2);
-        let n1 = (u64::from(node(1).index) << 32) | u64::from(node(1).generation);
-        let n2 = (u64::from(node(2).index) << 32) | u64::from(node(2).generation);
-        assert_eq!(surface.accessibility_focus(), Some(n1));
-
-        let container = &surface.window_state(id).unwrap().container;
-        let children = container
-            .accessibilityChildren()
-            .expect("children attached");
-        assert_eq!(children.len(), 2);
-        let el0 = children
-            .objectAtIndex(0)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        let el1 = children
-            .objectAtIndex(1)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        assert_eq!(
-            el0.accessibilityIdentifier().unwrap().to_string(),
-            format!("forma-ax-{n1}")
-        );
-        assert!(!el0.isAccessibilityEnabled());
-        assert!(el0.isAccessibilityFocused());
-        assert!(el0.isAccessibilitySelected());
-        assert!(el0.accessibilityValue().is_none());
-        let p0 = el0.accessibilityParent().expect("parent set");
-        assert!(core::ptr::eq(
-            objc2::rc::Retained::as_ptr(&p0).cast::<objc2_app_kit::NSView>(),
-            objc2::rc::Retained::as_ptr(container)
-        ));
-        assert_eq!(
-            el1.accessibilityIdentifier().unwrap().to_string(),
-            format!("forma-ax-{n2}")
-        );
-        assert!(el1.isAccessibilityEnabled());
-        assert!(!el1.isAccessibilityFocused());
-        assert!(!el1.isAccessibilitySelected());
-        assert_eq!(
-            el1.accessibilityValue()
-                .expect("checkbox value")
-                .downcast::<objc2_foundation::NSString>()
-                .expect("NSString")
-                .to_string(),
-            "1"
-        );
-        drop((p0, el0, el1, children));
-
-        // Move focus to node(2) without changing element list.
-        tree.set_focus(Some(node(2))).unwrap();
-        let focus_update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&focus_update, &tree),
-        });
-        assert_eq!(surface.accessibility_focus(), Some(n2));
-
-        // Removing focused node clears focus and updates VoiceOver tree cleanly.
-        tree.unregister(node(2)).unwrap();
-        let remove_update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&remove_update, &tree),
-        });
-        assert_eq!(surface.accessibility_focus(), None);
-        assert_eq!(surface.accessibility_elements().len(), 1);
-
-        // Closing the window clears accessibilityChildren from the container.
-        surface.close(id).unwrap();
-        assert!(
-            surface
-                .window_state(id)
-                .unwrap()
-                .container
-                .accessibilityChildren()
-                .is_none_or(|c| c.is_empty())
-        );
-    }
-
-    #[test]
-    fn gpu_skipped_present_count_returns_zero_for_unknown_and_cpu_windows() {
-        use forma_runtime::{Surface, WindowId, WindowSpec};
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        assert_eq!(surface.gpu_skipped_present_count(WindowId(999_999)), 0);
-
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("gpu-skip-cpu"),
-                width: 64,
-                height: 64,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-        let window = surface.windows.get_mut(&id.0).unwrap();
-        window.gpu_layer = None;
-        #[cfg(feature = "gpu")]
-        {
-            window.gpu_backend = None;
-        }
-        assert_eq!(surface.gpu_skipped_present_count(id), 0);
-        surface.close(id).unwrap();
     }
 
     #[cfg(feature = "gpu")]

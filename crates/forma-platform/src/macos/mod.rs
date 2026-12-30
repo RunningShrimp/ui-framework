@@ -20,9 +20,9 @@ pub use bridge::MacShellBridge;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use ffi::{
-    ime_probe_conforms_to_client, ime_probe_first_rect, ime_probe_has_marked_text,
-    ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
-    ime_probe_set_marked_text, ime_probe_unmark_text,
+    attach_layer, ax_probe_voiceover_and_parent_cycle, ime_probe_conforms_to_client,
+    ime_probe_first_rect, ime_probe_has_marked_text, ime_probe_insert_text, ime_probe_marked_range,
+    ime_probe_selected_range, ime_probe_set_marked_text, ime_probe_unmark_text, make_metal_layer,
 };
 #[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};

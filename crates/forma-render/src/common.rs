@@ -506,6 +506,64 @@ pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
     })
 }
 
+/// Requests a headless `wgpu::Adapter` on `Backends::PRIMARY`, retrying with
+/// `force_fallback_adapter: true` so software adapters (WARP / Lavapipe) are discovered.
+/// Returns the primary `RequestAdapterError` if both attempts fail.
+#[cfg(feature = "gpu")]
+pub(crate) fn request_adapter_with_fallback(
+    instance: &wgpu::Instance,
+) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+    let primary = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }));
+    match primary {
+        Ok(adapter) => Ok(adapter),
+        Err(primary_err) => {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+            .map_err(|_| primary_err)
+        }
+    }
+}
+
+/// Strict test helper (SPEC-V4-01-R1): returns a hardware or software `wgpu::Adapter`
+/// or panics with actionable diagnostics naming `test_name`.
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) fn assert_gpu_adapter_available(test_name: &str) -> wgpu::Adapter {
+    let instance = create_wgpu_instance();
+    request_adapter_with_fallback(&instance).unwrap_or_else(|err| {
+        panic!(
+            "GPU test '{test_name}' requires a hardware or software wgpu adapter \
+             (Metal/DX12+WARP/Vulkan+Lavapipe), but none was found: {err}"
+        )
+    })
+}
+
+/// Strict test helper (SPEC-V4-01-R1): obtains `(adapter, device, queue)` for GPU tests
+/// using default features/limits or panics with adapter info diagnostics.
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) fn require_test_device(test_name: &str) -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+    let adapter = assert_gpu_adapter_available(test_name);
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("forma-test-device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .unwrap_or_else(|err| {
+        panic!("GPU test '{test_name}' failed to request device on adapter {info:?}: {err}")
+    });
+    (adapter, device, queue)
+}
+
 #[cfg(feature = "gpu")]
 pub(crate) fn init_vello_renderer(
     device: &wgpu::Device,

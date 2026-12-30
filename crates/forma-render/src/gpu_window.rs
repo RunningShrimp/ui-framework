@@ -1665,30 +1665,9 @@ mod tests {
 
     #[test]
     fn present_blit_pipeline_copies_rgba8_into_bgra8_full_and_scissored() {
-        let instance = crate::common::create_wgpu_instance();
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            }))
-        else {
-            eprintln!("SKIPPED (no GPU adapter)");
-            return;
-        };
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("forma-blit-test"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::default(),
-                trace: wgpu::Trace::Off,
-            }))
-        else {
-            eprintln!("SKIPPED (no GPU adapter)");
-            return;
-        };
+        let (_adapter, device, queue) = crate::common::require_test_device(
+            "present_blit_pipeline_copies_rgba8_into_bgra8_full_and_scissored",
+        );
 
         let (w, h) = (4u32, 4u32);
         let full_frame = forma_kernel::PixelBuffer {

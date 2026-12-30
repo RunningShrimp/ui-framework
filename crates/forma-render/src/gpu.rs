@@ -742,14 +742,11 @@ impl GpuBackend {
             });
         }
         let instance = crate::common::create_wgpu_instance();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: format!("adapter request failed: {e}"),
+        let adapter = crate::common::request_adapter_with_fallback(&instance).map_err(|e| {
+            FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: format!("adapter request failed: {e}"),
+            }
         })?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forma-gpu-backend"),
@@ -1046,23 +1043,20 @@ mod tests {
 
     #[test]
     fn m1_probe_reports_truth_per_environment() {
-        // 探测必须不 panic 且结果即真相:mac 门禁机必有 Metal(必 true);
-        // Linux CI 容器可能无 GPU(false 合法),不做双向断言。
-        let ready = gpu_available();
-        #[cfg(target_os = "macos")]
-        assert!(ready, "macOS gate machine must expose a Metal adapter");
-        #[cfg(not(target_os = "macos"))]
-        let _ = ready;
+        let _adapter =
+            crate::common::assert_gpu_adapter_available("m1_probe_reports_truth_per_environment");
+        assert!(
+            gpu_available(),
+            "gpu_available() must report true when a PRIMARY adapter is present"
+        );
     }
 
     #[test]
     fn m3_gpu_backend_roundtrips_rect() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect");
-            return;
-        }
+        let _adapter =
+            crate::common::assert_gpu_adapter_available("m3_gpu_backend_roundtrips_rect");
         let mut backend = super::GpuBackend::new(64, 64).expect("device");
         let frame = RecordedSceneFrame {
             frame_index: 0,
@@ -1112,10 +1106,9 @@ mod tests {
     fn m3_gpu_luminance_matches_cpu_within_tolerance() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): m3_gpu_luminance_matches_cpu_within_tolerance");
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "m3_gpu_luminance_matches_cpu_within_tolerance",
+        );
         let frame = RecordedSceneFrame {
             frame_index: 0,
             items: vec![SceneItem::Rect {
@@ -1160,10 +1153,8 @@ mod tests {
     fn m3_gpu_scrim_alpha_blend_matches_cpu() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): m3_gpu_scrim_alpha_blend_matches_cpu");
-            return;
-        }
+        let _adapter =
+            crate::common::assert_gpu_adapter_available("m3_gpu_scrim_alpha_blend_matches_cpu");
         // Scrim = 黑底上 32% 白遮罩(SCRAM_ALPHA,extension.rs);GPU 与 CPU
         // 同帧渲染,中心像素逐通道容差一致(ADR-011 M3 收口,详设
         // PHASE-8-GPU-M3-CLOSEOUT.md)。
@@ -1214,12 +1205,9 @@ mod tests {
 
     #[test]
     fn m3_gpu_backend_requires_submitted_frame_for_readback() {
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): m3_gpu_backend_requires_submitted_frame_for_readback"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "m3_gpu_backend_requires_submitted_frame_for_readback",
+        );
         let mut backend = super::GpuBackend::new(16, 16).expect("device");
         match backend.readback_rgba(None) {
             Err(FormaError::CapabilityDenied { .. }) => {}
@@ -1240,10 +1228,9 @@ mod tests {
     fn gpu_submit_frame_defers_readback_until_requested() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): gpu_submit_frame_defers_readback_until_requested");
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_submit_frame_defers_readback_until_requested",
+        );
         let mut backend = super::GpuBackend::new(32, 32).expect("device");
         let frame = RecordedSceneFrame {
             frame_index: 0,
@@ -1287,12 +1274,9 @@ mod tests {
             SceneItem, Stroke,
         };
 
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): paint_ir_gpu_renders_all_variants_and_reuses_buffers"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "paint_ir_gpu_renders_all_variants_and_reuses_buffers",
+        );
         let img = ImageBuffer::new(
             2,
             2,
@@ -1481,10 +1465,8 @@ mod tests {
         assert_eq!(dc, 0);
         assert_eq!(missing, 1);
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): gpu_backend_tracks_missing_font_id");
-            return;
-        }
+        let _adapter =
+            crate::common::assert_gpu_adapter_available("gpu_backend_tracks_missing_font_id");
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
         let stats = gpu
             .submit_frame(&RecordedSceneFrame {
@@ -1541,12 +1523,9 @@ mod tests {
         assert_eq!(dc, 1, "registered valid SFNT font must encode GlyphRun");
         assert_eq!(missing, 0);
 
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): gpu_backend_encodes_glyph_run_without_path_fallback"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_backend_encodes_glyph_run_without_path_fallback",
+        );
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
         gpu.register_font_bytes(11, font_bytes)
             .expect("register font");
@@ -1605,10 +1584,9 @@ mod tests {
         assert_eq!(crate::dual_kawase::dual_kawase_iterations(8.0), 2);
         assert_eq!(crate::dual_kawase::dual_kawase_iterations(100.0), 5);
 
-        if !super::gpu_available() {
-            eprintln!("SKIPPED (no GPU adapter): dual_kawase_blur_reduces_checkerboard_variance");
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "dual_kawase_blur_reduces_checkerboard_variance",
+        );
         let mut items = Vec::new();
         let tile = 8.0_f32;
         for gy in 0..8 {
@@ -1722,12 +1700,9 @@ mod tests {
         let replaced_id = cache.get(&7).unwrap().blob.id();
         assert_ne!(first_id, replaced_id);
 
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): gpu_cached_font_preserves_stable_blob_id_for_atlas_cache"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_cached_font_preserves_stable_blob_id_for_atlas_cache",
+        );
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
         gpu.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
         let gpu_first_id = gpu.fonts.get(&7).unwrap().blob.id();
@@ -1751,12 +1726,9 @@ mod tests {
             super::GpuBackend::new(0, 0),
             Err(FormaError::InvalidOperation { .. })
         ));
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): gpu_backend_rejects_zero_dimensions_without_panic"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_backend_rejects_zero_dimensions_without_panic",
+        );
         let mut gpu = super::GpuBackend::new(32, 32).expect("device");
         gpu.on_resize(0, 0);
         assert_eq!(gpu.width, 32);
@@ -1767,12 +1739,9 @@ mod tests {
     fn dual_kawase_translucent_composite_preserves_alpha_without_double_blend() {
         use forma_kernel::Rect;
 
-        if !super::gpu_available() {
-            eprintln!(
-                "SKIPPED (no GPU adapter): dual_kawase_translucent_composite_preserves_alpha_without_double_blend"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "dual_kawase_translucent_composite_preserves_alpha_without_double_blend",
+        );
         let gpu = super::GpuBackend::new(16, 16).expect("device");
         let target = crate::common::create_offscreen_texture(&gpu.device, 16, 16, "dk-alpha-test");
         let staging = crate::common::create_readback_buffer(&gpu.device, 16, 16, "dk-alpha-rb");
