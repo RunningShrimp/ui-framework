@@ -1711,7 +1711,6 @@ impl FrameEngine {
                     let hit = match hit_target {
                         Some(PointerHitTarget::UiNode(node)) => Some(node),
                         Some(PointerHitTarget::NativeView(_)) => {
-                            let _ = self.blocked_by_modal_scrim(None);
                             continue;
                         }
                         None => None,

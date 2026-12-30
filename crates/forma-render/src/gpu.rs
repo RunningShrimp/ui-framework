@@ -702,7 +702,11 @@ fn rect_inside_rounded_rect(
         let dy = qy.abs() - (half_h - r);
         let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
         let inside = dx.max(dy).min(0.0);
-        if outside + inside - r > 0.01 {
+        let signed_dist = outside + inside - r;
+        if !matches!(
+            signed_dist.partial_cmp(&0.01),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
             return false;
         }
     }
@@ -2964,12 +2968,9 @@ mod tests {
         assert!(hit_chain);
         assert!(exp_chain.x <= 10.0 && exp_chain.x + exp_chain.width >= 94.0);
 
-        if !super::gpu_available() {
-            eprintln!(
-                "PENDING-HARDWARE-GPU: skipping GPU half of dirty_rect_outside_blur_halo_skips_blur_passes"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "dirty_rect_outside_blur_halo_skips_blur_passes",
+        );
         let mut gpu = super::GpuBackend::new(256, 256).expect("device");
         let base_items = vec![
             SceneItem::Rect {
@@ -3083,12 +3084,9 @@ mod tests {
             Affine2D, RecordedSceneFrame, Rect, RenderBackend, RoundedClip, SceneItem,
         };
 
-        if !super::gpu_available() {
-            eprintln!(
-                "PENDING-HARDWARE-GPU: skipping damaged_frame_preserves_fallback_backdrop_blur"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "damaged_frame_preserves_fallback_backdrop_blur",
+        );
         let mut gpu = super::GpuBackend::new(128, 128).expect("device");
         let fallback_items = vec![
             SceneItem::Rect {

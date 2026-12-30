@@ -23,10 +23,10 @@ use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, E_FAIL, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, ERROR_BROKEN_PIPE,
     ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree,
-    POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocString, VARIANT_FALSE,
-    VARIANT_TRUE, WPARAM,
+    ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, FreeLibrary, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+    LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocString,
+    VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -1755,7 +1755,7 @@ unsafe extern "system" fn dt_query_interface(
     }
     // SAFETY: `riid` is verified non-null; `GUID` is `#[repr(C)] Copy`.
     let iid = unsafe { *riid };
-    if iid == IID_IUNKNOWN || iid == IID_IDROPTARGET {
+    if guid_eq(&iid, &IID_IUNKNOWN) || guid_eq(&iid, &IID_IDROPTARGET) {
         unsafe {
             *ppv = this.cast();
             let _ = dt_add_ref(this);
@@ -3227,16 +3227,20 @@ struct IUnknownVtbl {
     // PENDING-SDK-VERIFY-WIN32: kept for exact `IUnknown` slot layout (`0..=2` per `unknwn.h`);
     // live `QueryInterface`/`AddRef` dispatch is deferred until Windows SDK COM verification.
     #[allow(dead_code)]
-    query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> i32,
     #[allow(dead_code)]
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
 }
 
 /// Owned COM interface pointer invoking `IUnknown::Release` on `Drop` (`unknwn.h` slots 0..=2).
 #[derive(Debug)]
 struct ComPtr {
-    raw: *mut c_void,
+    raw: *mut core::ffi::c_void,
 }
 
 impl Drop for ComPtr {
@@ -3278,9 +3282,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 fn ensure_win32_hybrid_libs() -> Option<&'static Win32HybridLibs> {
     WIN32_HYBRID_LIBS
         .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{
-                FreeLibrary, GetProcAddress, LoadLibraryW,
-            };
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
             let wv2_name = wide_nul("WebView2Loader.dll");
             let dcomp_name = wide_nul("dcomp.dll");
             // SAFETY: NUL-terminated UTF-16 DLL names.

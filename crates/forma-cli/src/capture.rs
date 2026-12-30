@@ -1256,12 +1256,14 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
                     scene: frame.scene.clone(),
                     width: frame.buffer.width,
                     height: frame.buffer.height,
-                    max_channel_diff: 0,
-                    mean_abs_err: 0.0,
-                    ssim: 1.0,
-                    status: "pass".to_owned(),
-                    pass: true,
-                    error: None,
+                    max_channel_diff: 255,
+                    mean_abs_err: 255.0,
+                    ssim: 0.0,
+                    status: "uncommitted".to_owned(),
+                    pass: false,
+                    error: Some(
+                        "golden update aborted because another requested backend failed".to_owned(),
+                    ),
                 });
             }
             results.extend(failures);
@@ -2475,6 +2477,29 @@ mod tests {
         assert_eq!(pending_code, EXIT_GATE);
         let pending_json: Value = serde_json::from_str(&pending_out).unwrap();
         assert_eq!(pending_json["overall_pass"], Value::Bool(false));
+        let pending_results = pending_json["results"].as_array().unwrap();
+        assert!(!pending_results.is_empty());
+        assert!(
+            pending_results
+                .iter()
+                .all(|r| r["pass"] == Value::Bool(false) && r["status"] != "pass"),
+            "aborted partial --update must never report pass: true or status: \"pass\": {pending_out}"
+        );
+        assert!(
+            pending_results
+                .iter()
+                .filter(|r| r["backend"] == "cpu")
+                .all(|r| r["status"] == "uncommitted"
+                    && r["pass"] == Value::Bool(false)
+                    && r["error"].as_str().is_some_and(|s| !s.is_empty())),
+            "captured cpu entries on aborted partial --update must report status: \"uncommitted\": {pending_out}"
+        );
+        assert!(
+            pending_results
+                .iter()
+                .any(|r| r["backend"] == "cpu" && r["status"] == "uncommitted"),
+            "expected at least one uncommitted cpu entry: {pending_out}"
+        );
         assert!(!dir.join("manifest.json").exists());
         assert!(!dir.join("cpu").exists());
 

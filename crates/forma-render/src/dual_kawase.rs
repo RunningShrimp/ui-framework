@@ -38,7 +38,7 @@ pub(crate) enum FrameCompositeOp {
         seg_idx: usize,
         scissor: Option<(u32, u32, u32, u32)>,
     },
-    /// Subsequent vector segment (`seg1..`): premultiplied `SrcOver`.
+    /// Subsequent vector segment (`seg1..`): straight-alpha `SrcOver`.
     BlitOver {
         seg_idx: usize,
         scissor: Option<(u32, u32, u32, u32)>,
