@@ -43,6 +43,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: verify dx12 warp system dlls
         run: |
@@ -80,7 +83,18 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
+          py=""
+          for cand in python python3; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              py="$cand"
+              break
+            fi
+          done
+          if [ -z "$py" ]; then
+            echo "ERROR: working Python interpreter not found on windows-latest" >&2
+            exit 1
+          fi
+          "$py" - <<'PY'
           import datetime, json, os
           status = "pass" if os.environ["JOB_STATUS"] == "success" else "failed"
           doc = {
