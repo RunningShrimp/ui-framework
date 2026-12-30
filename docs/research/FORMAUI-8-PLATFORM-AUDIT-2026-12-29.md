@@ -2,7 +2,7 @@
 
 > **基线提交**: `7cbc80d`（分支 `feat/wave24-8-platform-p0-and-capabilities`，承接 Wave 23 v1.0 契约锁定）
 > **关联文档**: [`README.md`](../../README.md) · [`FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md`](FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md) · [`RELEASE-SIGN-OFF.md`](../acceptance/RELEASE-SIGN-OFF.md)（历史归档） · [`2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md`](../superpowers/plans/2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md)
-> **审计口径**: 以当前 `HEAD 7cbc80d` 源码、`Cargo.toml`/`Cargo.lock`、SDK 头文件与实测产物为准；单元测试、模拟器与虚拟机验证**不等同于**真机/物理板/商店签名 GA。下文 §1–§5 保留 Wave 24 之前的 `7cbc80d` 基线表与根因分析，**Wave 25–33 增量收敛与实测见 §6–§14（Wave 25 §6 / Wave 26 §7 / Wave 27 §8 / Wave 28 §9 / Wave 29 §10 / Wave 30 §11 / Wave 31 §12 / Wave 32 §13 / Wave 33 §14）**。
+> **审计口径**: 以当前 `HEAD 7cbc80d` 源码、`Cargo.toml`/`Cargo.lock`、SDK 头文件与实测产物为准；单元测试、模拟器与虚拟机验证**不等同于**真机/物理板/商店签名 GA。下文 §1–§5 保留 Wave 24 之前的 `7cbc80d` 基线表与根因分析，**Wave 25–34 增量收敛与实测见 §6–§15（Wave 25 §6 / Wave 26 §7 / Wave 27 §8 / Wave 28 §9 / Wave 29 §10 / Wave 30 §11 / Wave 31 §12 / Wave 32 §13 / Wave 33 §14 / Wave 34 §15）**。
 
 ---
 
@@ -213,3 +213,44 @@
 | **Station 2：Ubuntu `26.04 ARM64` Wayland（`wayland-0` Mutter，`3850b2b`）** | `wayland/{state,wire,tests}.rs` 确定性按键连发引擎（`MAX_KEY_REPEATS_PER_TICK = 8`、`ActiveKeyRepeat`、`on_keyboard_key_at` / `tick_key_repeat`、`destroy_window` 经 `on_keyboard_leave` 清理）；`2a1dac6` 为 `on_keyboard_key` 添加 `#[cfg(test)]` 消除 Linux `dead_code` 警告 | `forma-platform --features linux-wayland,fbdev --offline`：**`146 passed / 0 failed`**（全部 6 项新增 `key_repeat_*` 单测 + `wayland_live_compositor_shm_roundtrip_when_display_available` `ok`；`3850b2b` 捕获 `on_keyboard_key` `dead_code` 警告，已于 `2a1dac6` 修复）；`apps/forma-hmi-twin --features linux-wayland -- --gui`：exit `0`、**`81,851 B`**、**`1280×800`**、SHA-256 `26ea0bb1c8a8f35fe62c7c8ebce5ef20029b2497d53dd656f9308ba0aacf6e3c` — **`PARITY_MATCH=YES`**（**双旗舰应用均达成 100% 三端逐字节 SHA-256 一致**：`forma-hmi-twin` `81,851 B` / `26ea0bb1...6e3c` 与 `forma-inspect` `145,183 B` / `2bd4b1d4022ff0349d9697649f0e5267963673ed2e829ba2268bcf2f494fc377`）。已清理 `/var/tmp/forma-w33-*` 并挂起 VM | 仅 VM `wayland-0` 验证，非物理 Linux 桌面/板卡签收（`pending-physical-board`）；Wayland GPU `SceneDirect` 仍受限于零 `unsafe` 边界 |
 | **Station 3：Android 15 AVD（`pixel7_api35`，`2a1dac6` 复验）** | `FormaSurfaceView.java` 在 `onKeyDown` 转发可打印 Unicode 字符至 `nativeOnTextInput`；`host.rs` 输出含文本内容的 `e2e_ime` logcat；`check-android-run.sh` 注入 `FormaIME` 并断言。`3850b2b` 首跑通过 `e2e_ime FormaIME` 且实际唤起软键盘（`e2e_safe_area bottom=336.4`），导致单次 `KEYCODE_BACK` 关闭 IME 而未触发 `OnBackInvokedCallback`；`2a1dac6` 调换 Step 6/7（`e2e_back` 先于 `tab=1` + `FormaIME`） | `2a1dac6` 复跑 exit `0`（`60s`）：`libforma_android_e2e.so` **`3,985,528 B`**、`forma-e2e.apk` **`4,010,512 B`**（`< 7 MiB`）、4× `0x4000` `PT_LOAD`、冷启动 **`753 ms`**、`e2e_input=11`、`e2e_ax=11`（末条 `count=146 tab=1 case=ergonomic-form-card`）、`ax-tree.json` `146` shell / `28` preview 节点、`after.png`/`android-e2e.png` **`248,925 B`** SHA-256 `fb61d831bfc3e3013ed4ec97c64426e9794597bde97766d7a3cee55c96bc6e1f`、**`e2e_back count=1`**、**`e2e_ime` `F`..`FormaIME`（`e2e_ime=1`）**、`[android-e2e] PASS: e2e_input=11 e2e_ime=1` | 仅 AVD 模拟器，非物理 Android 真机签收（`pending-physical-board`） |
 | **Station 4：Web E2E + macOS `FORMA_GPU=1` 冒烟（`3850b2b`）** | `MacSurface::gpu_skipped_present_count` 与 `scene_direct_present_outcome` 映射瞬态 `Occluded`/`Timeout` 跳过计数至 `PresentOutcome::SkippedStatic`（`macos/mod.rs` 未改动）；Web E2E 回归复核 | `bash scripts/check-web-e2e.sh` exit `0`（`30.46s`，`raw_gz9=1,313,699 B`，`opt_gz9=1,364,810 B`，裸 `/` `0` errors，`E2E PASS`，`formaLoadFont` 加固 OK，`forma-ts` **`6 passed / 0 failed`**）；macOS `FORMA_GPU=1` `forma-workbench --features gpu` exit `0`（`1120×700` PNG **`82,502 B`**，`FOUND_FALLBACK=False`，已删除） | 本轮未重跑 **Win11 Prism** 与 **iOS Simulator**（沿用 §13）；**Final Dual Gate（`gate.sh` + Podman）于本 docs 提交时为 `pending`**；维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`** |
+
+---
+
+## 15. Wave 34 本地 CI 复现脚本、`actionlint` 清理与 HarmonyOS 加固实测增量（`9fb3482` / `f4ba3f8` / `5a754cc`）
+
+> **审查与门禁状态**：Wave 34A（`9fb3482`，`1 file, +90`：[Wave 34 计划文档](../superpowers/plans/2026-12-30-wave-34-local-ci-actionlint-and-ohos-hardening.md)）→ 34B（`f4ba3f8`，`8 files, +693/-18`：新增 `scripts/local-ci.sh`、清理 `.github/workflows/ci.yml` `actionlint`/`shellcheck` 告警、OHOS 演示容量/小视口缩放与 `mod_raw > 255.0 -> -101` 加固、`scripts/cross-check.sh` opt-in 环境变量、`README.md` 与 Wave 33 计划 SHA-256 补充；集成 **`11/11`** + bonus `clippy` PASS；独立复审 `6949e7fa` **`APPROVE`**，`0 Critical / 0 Important / 5 Minor`）→ 34B-Fix（`5a754cc`，`3 files, +28/-15`：Tab 释放探针 fail-closed `-102`、保留 `CROSS_CHECK_JOBS` 未设置默认行为、保留 Podman `RUSTFLAGS`、数值化 NDK 目录排序）。**`Final Post-Docs Gate: pending`**（于本 docs 提交时）；以下本地 CI、模拟器、仿真器、Prism 与容器数据**不构成**物理真机硅片或商业 AGC 签收（**not 8/8 GA; `pending-physical-board / pending-commercial-agc`**）。
+
+### Station 1：全量 `bash scripts/local-ci.sh`（`5a754cc`，exit `0`，`4m7s` / `247s`，零 `rustc`/`clippy`/`actionlint`/`shellcheck` 告警，未传 `--skip-*`）
+
+| 阶段 | 状态 | 耗时 | 关键输出与验证口径 |
+| --- | :---: | :---: | --- |
+| `lint` | `PASS` | `1s` | `actionlint .github/workflows/*.yml` OK（`0` diagnostics）；`shellcheck -S warning`（8 个脚本）OK；`AGENTS.md` `2,841 / 3,000` 字符；`forma-kernel` `8,457 / 15,000` LOC；根 `Cargo.lock` `uniffi == 0` |
+| `gates-macos` | `PASS` | `119s` | `gate.sh` `12/12`（workspace **`1,473 passed / 0 failed`** + `backdrop` **`2 passed / 0 failed`** + `macos_ime` **`3 passed / 0 failed`**，`gpu` **`49 passed / 0 failed`**，`arch-lint` `11 crates / 0 violations`，`codegen-ir --check` OK，`reproducible-build` OK，`governance smoke` OK）；`forma-platform --features gpu` **`181 passed / 0 failed`**；`forma-design --no-default-features --lib` **`107 passed / 0 failed`**；`forma-text --no-default-features --lib` **`33 passed / 0 failed`**；`check-ios-sim.sh` 默认模式 PASS（`swift test` **`8 passed / 0 failed`**）；`wasm32-unknown-unknown` 构建 OK；`node --check`（`e2e.mjs` + `4` 个 `packages/forma-ts/src/` 文件）；`forma-ts` **`6 passed / 0 failed`** |
+| `gates-linux` | `PASS` | `58s` | Podman `rust:1.99-trixie`（`SUMMARY: rc1=0 rc2=0 rc3=0 rc4=0 rc5=0 rc6=0 rc7=0 rc8=0`）：workspace **`1,429 passed / 0 failed`**；`linux-wayland,fbdev` **`146 passed / 0 failed`**；`gpu`/`workbench`/`hmi-twin`/`inspect` `--features linux-wayland` OK；`forma-design --no-default-features --lib` **`107 passed / 0 failed`**；`forma-text --no-default-features --lib` **`33 passed / 0 failed`** |
+| `android-ndk` | `PASS` | `9s` | NDK `27.2.12479018`（`API=24`），`check-android: OK(runtime-ts 在 aarch64-linux-android 上通过 C 工具链与 bindgen 检查)` |
+| `cross-check` | `PASS` | `41s` | **`cross-check: OK (23 crate-slots × 5 平台检查线)`**（`x86_64-pc-windows-gnu`、`aarch64-linux-android`、`aarch64-apple-ios`、`aarch64-unknown-linux-ohos`、Podman `linux-gnu gtk-ffi`） |
+| `standalone` | `PASS` | `10s` | `6` 个 manifest / `7` 条命令共 **`132 passed / 0 failed`**：`forma-inspect` **`44 passed / 0 failed`**；`forma-hmi-twin` `console` **`17 passed / 0 failed`** / `device` **`15 passed / 0 failed`**；`forma-ohos-napi` **`9 passed / 0 failed`**；`forma-uniffi` **`29 passed / 0 failed`**；`forma-embedded-mcu` **`9 passed / 0 failed`**；`forma-embedded-rpi` **`9 passed / 0 failed`** |
+| `embedded` | `PASS` | `9s` | 3 个裸金属 `no_std` release 目标 `.rlib` 字节统计见下表（轻微说明：macOS BSD `size` 不支持 `-t`，已由 `|| true` 抑制，`.rlib` `wc -c` 数值打印正常） |
+
+**裸金属 `no_std` release `.rlib` 字节数（`embedded` 阶段，`5a754cc`）**：
+
+| 目标 | `design` | `kernel` | `layout` | `render_embedded` |
+| --- | ---: | ---: | ---: | ---: |
+| `thumbv8m.main-none-eabihf` | `2,333,022 B` | `1,745,316 B` | `2,584,260 B` | `212,572 B` |
+| `thumbv7em-none-eabihf` | `2,332,782 B` | `1,745,180 B` | `2,584,076 B` | `212,448 B` |
+| `riscv32imac-unknown-none-elf` | `2,332,734 B` | `1,746,308 B` | `2,581,404 B` | `215,412 B` |
+
+### Station 2：HarmonyOS NEXT 8-Marker 交互式 E2E（`5a754cc`，单次调用）
+
+| 设备 | 耗时 / 退出码 | 重试与关键指标 |
+| --- | :---: | --- |
+| `Mate 90 Pro`（Mobile，API `26`） | `71.760s` / exit `0` | 冷启动期 `hdc probe` 在 attempts `1–6` 重试（超时 + `E001005`），于 **attempt 7 成功**（实战验证 Wave 32 15 次退避重试循环）；`entry-signed.hap` **`2,967,536 B`**（低于 `3.00 MB` **`32,464 B`**）；全部 8 项 Hilog 标记 + `E2E_STATS` 逐字通过 |
+| `MateBook Pro`（PC `2in1`，API `26`） | `48.090s` / exit `0` | 零重试；`entry-signed.hap` **`2,967,523 B`**（低于 `3.00 MB` **`32,477 B`**）；全部 8 项 Hilog 标记 + `E2E_STATS` 逐字通过 |
+
+- **共享产物体积与动态依赖**：`OHOS_SLIM_SIZE so_bytes=2857616 host_so_bytes=24480 hap_bytes=2898519 hap_headroom_3mib=247209` — `libforma_ohos_napi.so` **`2,857,616 B` / `2.73 MiB`**；`libforma_ohos_host.so` **`24,480 B` / `23.91 KiB`**（零 `libc++_shared.so`/`libstdc++`，`DT_NEEDED`：`[libace_ndk.z.so, libace_napi.z.so, libnative_window.so, libhilog_ndk.z.so, libc.so]`）；`entry-unsigned.hap` **`2,898,519 B` / `2.76 MiB`**（低于 `3.00 MB` **`101,481 B`**、低于 `3 MiB` **`247,209 B`**）。
+- **核心标记**：双端逐字通过全部 8 项 Hilog 标记 + `E2E_STATS`（`ax=4`、`IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true`、`TEXT_INPUT rc=1 ok=true`、`FHMC_ROUNDTRIP bytes=23 ok=true`）；完成后全部 5 台模拟器已停止。
+
+### 沿用基线与诚实边界
+
+- **未在 Wave 34 重跑的活体 VM/模拟器站**：**Windows 11 Prism** 与 **iOS Simulator** 沿用 **§13**；**Ubuntu `26.04 ARM64` Wayland** 与 **Android 15 AVD** 沿用 **§14**（`gates-linux` 容器与 `android-ndk` NDK 冒烟已于 Station 1 通过，但不替代活体合成器/AVD 运行）。
+- **门禁与分级口径**：**`Final Post-Docs Gate: pending`**（于本 docs 提交时）；维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**；`napi-ohos`/`napi-derive-ohos` 登记、Wayland GPU `SceneDirect`、物理硅片与商业 AGC 签收仍开放。

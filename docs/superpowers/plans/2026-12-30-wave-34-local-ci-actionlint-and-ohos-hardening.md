@@ -1,7 +1,7 @@
 # Wave 34 实施计划：本地 CI 复现脚本、`actionlint` 清理与 HarmonyOS 加固
 
 > **基线**: `dcae40f`（自 `feat/wave33-ohos-focused-ime-wayland-key-repeat-android-ime-macos-gpu-skip` 切出分支 `feat/wave34-local-ci-actionlint-and-ohos-hardening`）
-> **状态**: `Wave 34A 进行中`
+> **状态**: `Wave 34A–34C 代码、复审与双站 Live 验证完成（基线提交 5a754cc）；文档对账完成，Final Post-Docs Gate: pending`
 > **前置波次**: [Wave 33 计划](2026-12-30-wave-33-ohos-focused-ime-wayland-key-repeat-android-ime-macos-gpu-skip.md) · [Wave 32 计划](2026-12-30-wave-32-win32-3os-parity-ohos-ime-hotboot-ios-uikit-sim.md)
 > **关联规范**: [SPEC-V3-03](../../sdd/v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) · [SPEC-V3-05](../../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md) · [ADR-008](../../adr/ADR-008-native-window-backend-and-unsafe-boundary.md) · [ADR-011](../../adr/ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](../../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](../../adr/ADR-025-V1-API-STABILITY-CONTRACT.md)
 
@@ -88,3 +88,40 @@ flowchart LR
 1. **裸金属 MCU / `cross-check.sh` / `check-android.sh` 失败**：`embedded`（`thumbv8m.main` / `thumbv7em` / `riscv32imac`）、`scripts/cross-check.sh` 或 `scripts/check-android.sh` 在 `scripts/local-ci.sh` 中失败（需区分宿主工具链缺失与真实代码回归后再决定修法或局部重规划）。
 2. **HarmonyOS 签名 `.hap > 3,000,000 B`**：`34B2` 改动导致 `Mate 90 Pro` 或 `MateBook Pro` 签名 `.hap` 超过 `3,000,000 B`（需先回收体积余量再合入）。
 3. **Podman VM ENOSPC**：`gates-linux` 或 `cross-check` 容器卷/镜像空间不足触发 `ENOSPC`（需清理无用构建缓存/评估存储配额，避免盲目重试）。
+
+---
+
+## Wave 34C 收口摘要（`9fb3482` / `f4ba3f8` / `5a754cc`）
+
+> **门禁与诚实边界**：**`Final Post-Docs Gate: pending`**（于本 docs 提交时）。本地 CI、容器、模拟器、仿真器与转译层结果不替代物理真机硅片或商业 AGC 签收（维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**）。
+
+### 提交与独立复审（`dcae40f..5a754cc`）
+
+- `9fb3482`：`docs(wave34a): plan wave 34 local-ci runner, actionlint cleanup, and ohos hardening`（`1 file, +90`）。
+- `f4ba3f8`：`feat(wave34b): add local-ci runner, fix actionlint warnings, and harden ohos demo/cross-check`（`8 files, +693/-18`；集成 `11/11` + bonus `clippy` PASS；独立复审 `6949e7fa` **`APPROVE`**，`0 Critical / 0 Important / 5 Minor`）。
+- `5a754cc`：`fix(wave34b): fail-close tab release probe and preserve cross-check/rustflags defaults`（`3 files, +28/-15`：Tab 释放 fail-closed `-102`、保留 `CROSS_CHECK_JOBS` 未设置默认行为、保留 Podman `RUSTFLAGS`、数值化 NDK 目录排序）。
+
+### Station 1：全量 `bash scripts/local-ci.sh`（`5a754cc`，exit `0`，`4m7s` / `247s`，零警告，无 `--skip-*`）
+
+| 阶段 | 结果 | 耗时 | 摘要 |
+| --- | :---: | :---: | --- |
+| `lint` | `PASS` | `1s` | `actionlint .github/workflows/*.yml` OK（`0` diagnostics）；`shellcheck -S warning`（8 个脚本）OK；`AGENTS.md` `2,841 / 3,000` 字符；`forma-kernel` `8,457 / 15,000` LOC；根 `Cargo.lock` `uniffi == 0` |
+| `gates-macos` | `PASS` | `119s` | `gate.sh` `12/12`（`1,473 passed / 0 failed` + `backdrop` `2 passed / 0 failed` + `macos_ime` `3 passed / 0 failed`，`gpu` `49 passed / 0 failed`，`arch-lint` `11 crates / 0 violations`，`codegen-ir --check` OK，`reproducible-build` OK，`governance smoke` OK）；`forma-platform --features gpu` `181 passed / 0 failed`；`forma-design --no-default-features --lib` `107 passed / 0 failed`；`forma-text --no-default-features --lib` `33 passed / 0 failed`；`check-ios-sim.sh` 默认 PASS（`swift test` `8 passed / 0 failed`）；`wasm32-unknown-unknown` 构建 OK；`node --check`（`e2e.mjs` + 4 个 `packages/forma-ts/src/` 文件）；`forma-ts` `6 passed / 0 failed` |
+| `gates-linux` | `PASS` | `58s` | Podman `rust:1.99-trixie`（`SUMMARY: rc1=0 rc2=0 rc3=0 rc4=0 rc5=0 rc6=0 rc7=0 rc8=0`）：workspace `1,429 passed / 0 failed`；`linux-wayland,fbdev` `146 passed / 0 failed`；`gpu`/`workbench`/`hmi-twin`/`inspect` `--features linux-wayland` OK；`forma-design --no-default-features --lib` `107 passed / 0 failed`；`forma-text --no-default-features --lib` `33 passed / 0 failed` |
+| `android-ndk` | `PASS` | `9s` | NDK `27.2.12479018`（`API=24`），`check-android: OK(runtime-ts 在 aarch64-linux-android 上通过 C 工具链与 bindgen 检查)` |
+| `cross-check` | `PASS` | `41s` | `cross-check: OK (23 crate-slots × 5 平台检查线)`（`x86_64-pc-windows-gnu`、`aarch64-linux-android`、`aarch64-apple-ios`、`aarch64-unknown-linux-ohos`、Podman `linux-gnu gtk-ffi`） |
+| `standalone` | `PASS` | `10s` | `132 passed / 0 failed`（6 manifests / 7 commands）：`forma-inspect` `44 passed / 0 failed`、`forma-hmi-twin` `console` `17 passed / 0 failed` / `device` `15 passed / 0 failed`、`forma-ohos-napi` `9 passed / 0 failed`、`forma-uniffi` `29 passed / 0 failed`、`forma-embedded-mcu` `9 passed / 0 failed`、`forma-embedded-rpi` `9 passed / 0 failed` |
+| `embedded` | `PASS` | `9s` | `thumbv8m.main-none-eabihf`（`design=2,333,022 B`, `kernel=1,745,316 B`, `layout=2,584,260 B`, `render_embedded=212,572 B`）、`thumbv7em-none-eabihf`（`design=2,332,782 B`, `kernel=1,745,180 B`, `layout=2,584,076 B`, `render_embedded=212,448 B`）、`riscv32imac-unknown-none-elf`（`design=2,332,734 B`, `kernel=1,746,308 B`, `layout=2,581,404 B`, `render_embedded=215,412 B`）；注：macOS BSD `size` 不支持 `-t`（已由 `\|\| true` 抑制，`.rlib` `wc -c` 统计正常） |
+
+### Station 2：HarmonyOS NEXT 8-Marker 交互式 E2E（`5a754cc`，单次调用）
+
+- `Mate 90 Pro`（`71.760s`，exit `0`）：冷启动期 `hdc probe` 在 attempts `1–6` 重试（超时 + `E001005`）并于 **attempt 7 成功**（验证 Wave 32 15 次退避重试循环）。
+- `MateBook Pro`（`48.090s`，exit `0`）：零重试。
+- `OHOS_SLIM_SIZE so_bytes=2857616 host_so_bytes=24480 hap_bytes=2898519 hap_headroom_3mib=247209`：`libforma_ohos_napi.so` `2,857,616 B` / `2.73 MiB`；`libforma_ohos_host.so` `24,480 B` / `23.91 KiB`（零 `libc++_shared.so`/`libstdc++`，`DT_NEEDED`: `[libace_ndk.z.so, libace_napi.z.so, libnative_window.so, libhilog_ndk.z.so, libc.so]`）；`entry-unsigned.hap` `2,898,519 B` / `2.76 MiB`（`-101,481 B` under `3.00 MB` & `-247,209 B` under `3 MiB`）；`entry-signed.hap`: `Mate 90 Pro` `2,967,536 B`（`-32,464 B` under `3.00 MB`）、`MateBook Pro` `2,967,523 B`（`-32,477 B` under `3.00 MB`）。
+- 全部 8 项 Hilog 标记 + `E2E_STATS` 双端逐字通过（`ax=4`、`IME_COMPOSITION began=1 updated=1 ended=1 cancelled=1 ok=true`、`TEXT_INPUT rc=1 ok=true`、`FHMC_ROUNDTRIP bytes=23 ok=true`）；全部 5 台模拟器已停止。
+
+### 沿用基线与后续动作
+
+- Win11 Prism 与 iOS Simulator 活体站沿用 [审计报告 §13](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md)；Ubuntu Wayland 与 Android 15 AVD 活体站沿用 [审计报告 §14](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md)。
+- 详细对账见 [审计报告 §15](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md)、[`README.md`](../../../README.md) 与 [`CHANGELOG.md`](../../../CHANGELOG.md)。
+- **`Final Post-Docs Gate: pending`**（待本 docs 提交后执行 `bash scripts/local-ci.sh --job lint,gates-macos,standalone` 及全仓卫生审计）。
