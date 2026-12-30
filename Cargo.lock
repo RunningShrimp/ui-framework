@@ -693,6 +693,7 @@ dependencies = [
  "forma-design",
  "forma-kernel",
  "forma-layout",
+ "forma-platform",
  "forma-render",
  "forma-runtime",
  "serde_json",

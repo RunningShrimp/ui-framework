@@ -18,6 +18,9 @@ forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features = false }
 forma-design = { version = "0.1.0", path = "../forma-design" }
 
+[target.'cfg(windows)'.dependencies]
+forma-platform = { version = "0.1.0", path = "../forma-platform", default-features = false }
+
 [dev-dependencies]
 forma-layout = { version = "0.1.0", path = "../forma-layout" }
 

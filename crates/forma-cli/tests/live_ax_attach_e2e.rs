@@ -78,9 +78,15 @@ fn spawn_real_bridge(
     #[cfg(not(unix))]
     let (sock_dir, sock_path): (Option<PathBuf>, Option<PathBuf>) = (None, None);
 
+    #[cfg(windows)]
+    let named_pipe = Some(format!(r"\\.\pipe\forma-ax-e2e-{}", std::process::id()));
+    #[cfg(not(windows))]
+    let named_pipe: Option<String> = None;
+
     let mut bridge = LiveAxBridge::from_config(LiveAxConfig {
         tcp_addr: Some("127.0.0.1:0".parse().unwrap()),
         unix_socket: sock_path.clone(),
+        named_pipe,
         bearer_token: TOKEN.to_owned(),
         profile: SessionProfile::Sandbox,
     })
@@ -387,4 +393,34 @@ fn forma_cli_attach_round_trips_real_live_ax_bridge_over_tcp_and_unix() {
     }
     #[cfg(not(unix))]
     let _ = sock_path;
+
+    #[cfg(windows)]
+    {
+        let pipe_uri = format!(r"pipe://\\.\pipe\forma-ax-e2e-{}", std::process::id());
+        let pipe_out = run_forma(
+            &[
+                "inspect",
+                "--attach",
+                &pipe_uri,
+                "--token-env",
+                "FORMA_E2E_TOKEN",
+                "--json",
+            ],
+            Some(TOKEN),
+        );
+        assert!(
+            pipe_out.status.success(),
+            "pipe inspect stderr: {}",
+            String::from_utf8_lossy(&pipe_out.stderr)
+        );
+        let pipe_json: Value = serde_json::from_slice(&pipe_out.stdout).unwrap();
+        assert_eq!(pipe_json["mode"], "snapshot");
+        assert!(
+            pipe_json["output"]
+                .as_str()
+                .unwrap()
+                .contains("Save Changes"),
+            "{pipe_json}"
+        );
+    }
 }

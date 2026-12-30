@@ -88,8 +88,9 @@ pub use motion::{
 };
 pub use paint::{CustomPaint, CustomPaintFn};
 pub use platform::{
-    BaseWindowTable, ImeEvent, Modifiers, PlatformCapabilities, PlatformEvent, PointerKind,
-    WindowEntry, WindowEvent, capability_denied,
+    BaseWindowTable, ImeEvent, MAX_WINDOWS_PIPE_PATH_LEN, Modifiers, PlatformCapabilities,
+    PlatformEvent, PointerKind, WINDOWS_PIPE_PREFIX, WindowEntry, WindowEvent, capability_denied,
+    validate_windows_pipe_name,
 };
 pub use present::{
     MemoryTarget, PresentDecision, PresentFrame, PresentOutcome, PresentPlanner, PresentReport,

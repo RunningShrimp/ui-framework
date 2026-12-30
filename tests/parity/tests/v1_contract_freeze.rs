@@ -153,6 +153,7 @@ fn v1_contract_freeze_forma_kernel_forma_error_variants() {
             FormaError::MissingAccessibleName { .. } => "MissingAccessibleName",
             FormaError::ApprovalQueueFull { .. } => "ApprovalQueueFull",
             FormaError::InvalidOperation { .. } => "InvalidOperation",
+            FormaError::Platform { .. } => "Platform",
         }
     }
 
@@ -233,11 +234,18 @@ fn v1_contract_freeze_forma_kernel_forma_error_variants() {
             },
             "InvalidOperation",
         ),
+        (
+            FormaError::Platform {
+                code: 0x3003,
+                message: "buffer too small".into(),
+            },
+            "Platform",
+        ),
     ];
     assert_eq!(
         samples.len(),
-        17,
-        "must exercise all 17 FormaError variants"
+        18,
+        "must exercise all 18 FormaError variants"
     );
     for (err, tag) in samples {
         assert_eq!(variant_tag(&err), tag);

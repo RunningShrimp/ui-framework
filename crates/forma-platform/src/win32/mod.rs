@@ -24,6 +24,8 @@ pub use decode::{
 };
 
 #[cfg(windows)]
+pub use ffi::{NamedPipeListener, NamedPipeStream, connect_named_pipe};
+#[cfg(windows)]
 pub use surface::{POLL_INTERVAL, Win32Surface};
 
 #[cfg(not(windows))]

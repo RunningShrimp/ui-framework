@@ -29,6 +29,8 @@ pub use compact::{
     MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
     render_compact_from, render_compact_with, render_diff,
 };
+#[cfg(windows)]
+pub use forma_platform::win32::{NamedPipeStream, connect_named_pipe};
 pub use genui::{
     A2uiCompileResult, A2uiCompiler, A2uiSandboxReport, DEFAULT_ALLOWED_PROPS,
     DEFAULT_ALLOWED_SCHEMES, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH,

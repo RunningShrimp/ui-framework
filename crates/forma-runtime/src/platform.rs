@@ -89,6 +89,50 @@ impl core::ops::BitOrAssign for PlatformCapabilities {
     }
 }
 
+/// Required local Windows named-pipe prefix for FormaUI live attach.
+pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\forma-ax-";
+/// Maximum Windows named-pipe path length (Win32 API limit).
+pub const MAX_WINDOWS_PIPE_PATH_LEN: usize = 256;
+
+/// Validates a strictly local Windows named pipe endpoint (`\\.\pipe\forma-ax-<id>`).
+///
+/// Rejects remote UNC pipes (`\\server\pipe\...`), embedded NUL, slashes/backslashes in `<id>`,
+/// empty `<id>`, `.` / `..`, or length > 256.
+///
+/// # Errors
+/// - Returns [`FormaError::CapabilityDenied`] if `pipe_path` does not start with
+///   [`WINDOWS_PIPE_PREFIX`].
+/// - Returns [`FormaError::InvalidOperation`] if `pipe_path` exceeds [`MAX_WINDOWS_PIPE_PATH_LEN`]
+///   or contains an invalid suffix.
+pub fn validate_windows_pipe_name(pipe_path: &str) -> Result<String, FormaError> {
+    if pipe_path.len() > MAX_WINDOWS_PIPE_PATH_LEN {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("named pipe path exceeds {MAX_WINDOWS_PIPE_PATH_LEN} bytes"),
+        });
+    }
+    let Some(suffix) = pipe_path.strip_prefix(WINDOWS_PIPE_PREFIX) else {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "named pipe `{pipe_path}` must start with `{WINDOWS_PIPE_PREFIX}` (local only)"
+            ),
+        });
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || suffix == "."
+        || suffix == ".."
+        || suffix.contains("..")
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("invalid named pipe suffix `{suffix}`"),
+        });
+    }
+    Ok(pipe_path.to_owned())
+}
+
 /// 构造统一的 [`FormaError::CapabilityDenied`] 错误。
 #[must_use]
 pub fn capability_denied(extension: &str, reason: impl Into<String>) -> FormaError {
@@ -425,5 +469,54 @@ mod tests {
         table.remove(id);
         assert!(table.is_empty());
         assert!(!table.is_open(id));
+    }
+
+    #[test]
+    fn validate_windows_pipe_name_enforces_local_forma_ax_prefix() {
+        assert_eq!(
+            validate_windows_pipe_name(r"\\.\pipe\forma-ax-42").unwrap(),
+            r"\\.\pipe\forma-ax-42"
+        );
+        assert_eq!(
+            validate_windows_pipe_name(r"\\.\pipe\forma-ax-my_app.1").unwrap(),
+            r"\\.\pipe\forma-ax-my_app.1"
+        );
+
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\evil\pipe\forma-ax-42"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\other"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        for bad in [
+            r"\\.\pipe\forma-ax-",
+            r"\\.\pipe\forma-ax-a\b",
+            r"\\.\pipe\forma-ax-a/b",
+            r"\\.\pipe\forma-ax-.",
+            r"\\.\pipe\forma-ax-..",
+            r"\\.\pipe\forma-ax-a..b",
+            "\\\\.\\pipe\\forma-ax-a\0b",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_pipe_name(bad),
+                    Err(FormaError::InvalidOperation { .. })
+                ),
+                "expected InvalidOperation for {bad:?}"
+            );
+        }
+
+        let overlong = format!(
+            "{}{}",
+            WINDOWS_PIPE_PREFIX,
+            "a".repeat(MAX_WINDOWS_PIPE_PATH_LEN - WINDOWS_PIPE_PREFIX.len() + 1)
+        );
+        assert!(matches!(
+            validate_windows_pipe_name(&overlong),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }

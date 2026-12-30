@@ -1,10 +1,11 @@
-//! 非阻塞回环 HTTP / Unix Domain Socket MCP 实时桥(`LiveAxBridge`):供任意运行中 FormaUI 应用挂载。
+//! 非阻塞回环 HTTP / Unix Domain Socket / Windows Named Pipe MCP 实时桥(`LiveAxBridge`):供任意运行中 FormaUI 应用挂载。
 //!
 //! 复用 [`crate::http`] 的请求解析、SSE 编码与 K8 守卫(`Host` / `Origin` / 常量时间 `Bearer`)
 //! 以及 [`GovernedSession::handle_request`] 的治理分发,零新增外部依赖。
 //!
-//! Unix-only [`LiveAxConfig`] 实例(无 TCP 监听器)应使用 [`LiveAxBridge::tcp_addr`] 与
-//! [`LiveAxBridge::unix_socket_path`] 查询绑定端点;[`LiveAxBridge::local_addr`] 仅在 TCP
+//! 仅绑定 Unix socket 或 Windows named pipe(`pipe://`)的 [`LiveAxConfig`] 实例应使用
+//! [`LiveAxBridge::tcp_addr`]、[`LiveAxBridge::unix_socket_path`] 与
+//! [`LiveAxBridge::named_pipe_name`] 查询绑定端点;[`LiveAxBridge::local_addr`] 仅在 TCP
 //! 已绑定时返回真实地址。
 
 use std::io::{Read, Write};
@@ -58,6 +59,8 @@ pub struct LiveAxConfig {
     pub tcp_addr: Option<SocketAddr>,
     /// Optional Unix domain socket path (`0600` permissions enforced on Unix).
     pub unix_socket: Option<PathBuf>,
+    /// Optional local Windows named-pipe endpoint (`\\.\pipe\forma-ax-<id>`).
+    pub named_pipe: Option<String>,
     /// Required non-empty Bearer authentication token.
     pub bearer_token: String,
     /// Session risk profile (`ReadOnly` or `Sandbox`).
@@ -119,6 +122,8 @@ enum ClientStream {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    #[cfg(windows)]
+    NamedPipe(forma_platform::win32::NamedPipeStream),
 }
 
 impl ClientStream {
@@ -126,27 +131,33 @@ impl ClientStream {
         matches!(self, Self::Tcp(_))
     }
 
-    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+    fn set_nonblocking(&mut self, nonblocking: bool) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nonblocking(nonblocking),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_nonblocking(nonblocking),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_nonblocking(nonblocking),
         }
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_read_timeout(timeout),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_read_timeout(timeout),
         }
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_write_timeout(timeout),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_write_timeout(timeout),
         }
     }
 
@@ -155,6 +166,8 @@ impl ClientStream {
             Self::Tcp(stream) => stream.shutdown(how),
             #[cfg(unix)]
             Self::Unix(stream) => stream.shutdown(how),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.shutdown(),
         }
     }
 }
@@ -165,6 +178,8 @@ impl Read for ClientStream {
             Self::Tcp(stream) => stream.read(buf),
             #[cfg(unix)]
             Self::Unix(stream) => stream.read(buf),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.read(buf),
         }
     }
 }
@@ -175,6 +190,8 @@ impl Write for ClientStream {
             Self::Tcp(stream) => stream.write(buf),
             #[cfg(unix)]
             Self::Unix(stream) => stream.write(buf),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.write(buf),
         }
     }
 
@@ -183,6 +200,8 @@ impl Write for ClientStream {
             Self::Tcp(stream) => stream.flush(),
             #[cfg(unix)]
             Self::Unix(stream) => stream.flush(),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.flush(),
         }
     }
 }
@@ -222,10 +241,11 @@ struct ReaderCtx {
     in_flight: Arc<AtomicUsize>,
 }
 
-/// 实时应用挂载的非阻塞回环 HTTP / Unix Domain Socket MCP 桥。
+/// 实时应用挂载的非阻塞回环 HTTP / Unix Domain Socket / Windows Named Pipe MCP 桥。
 pub struct LiveAxBridge {
     local_addr: Option<SocketAddr>,
     unix_socket_path: Option<PathBuf>,
+    named_pipe_name: Option<String>,
     #[cfg(unix)]
     unix_socket_id: Option<UnixSocketIdentity>,
     session: GovernedSession,
@@ -281,17 +301,19 @@ impl LiveAxBridge {
         Self::from_config(LiveAxConfig {
             tcp_addr: Some(addr),
             unix_socket: None,
+            named_pipe: None,
             bearer_token: bearer_token.into(),
             profile,
         })
     }
 
     /// Construct a [`LiveAxBridge`] from [`LiveAxConfig`] supporting loopback TCP,
-    /// `0600` Unix domain sockets, or both.
+    /// `0600` Unix domain sockets, local Windows named pipes (`pipe://`), or any combination.
     ///
     /// # Errors
     ///
-    /// - Non-loopback TCP address or unsafe Unix socket mode returns [`FormaError::CapabilityDenied`];
+    /// - Non-loopback TCP address, unsafe Unix socket mode, or non-local Windows pipe name
+    ///   returns [`FormaError::CapabilityDenied`];
     /// - Missing listeners, empty Bearer token, or OS bind errors return [`FormaError::InvalidOperation`].
     pub fn from_config(cfg: LiveAxConfig) -> Result<Self, FormaError> {
         if cfg.bearer_token.trim().is_empty() {
@@ -299,9 +321,11 @@ impl LiveAxBridge {
                 reason: "LiveAxBridge requires non-empty bearer token".into(),
             });
         }
-        if cfg.tcp_addr.is_none() && cfg.unix_socket.is_none() {
+        if cfg.tcp_addr.is_none() && cfg.unix_socket.is_none() && cfg.named_pipe.is_none() {
             return Err(FormaError::InvalidOperation {
-                reason: "LiveAxBridge requires at least one of tcp_addr or unix_socket".into(),
+                reason:
+                    "LiveAxBridge requires at least one of tcp_addr, unix_socket, or named_pipe"
+                        .into(),
             });
         }
 
@@ -355,6 +379,27 @@ impl LiveAxBridge {
             None
         };
 
+        #[cfg(windows)]
+        let (pipe_listener, named_pipe_name) = match cfg.named_pipe {
+            Some(name) => {
+                let listener = forma_platform::win32::NamedPipeListener::bind(&name)?;
+                let bound_name = listener.pipe_name();
+                (Some(listener), Some(bound_name))
+            }
+            None => (None, None),
+        };
+
+        #[cfg(not(windows))]
+        let named_pipe_name: Option<String> = {
+            if cfg.named_pipe.is_some() {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: "Windows named pipes are not supported on this platform".into(),
+                });
+            }
+            None
+        };
+
         let expected_host: Arc<str> = local_addr
             .map_or_else(String::new, |addr| addr.to_string())
             .into();
@@ -377,6 +422,8 @@ impl LiveAxBridge {
                     tcp_listener,
                     #[cfg(unix)]
                     unix_listener,
+                    #[cfg(windows)]
+                    pipe_listener,
                     reader_ctx,
                 );
             }) {
@@ -400,6 +447,7 @@ impl LiveAxBridge {
         Ok(Self {
             local_addr,
             unix_socket_path,
+            named_pipe_name,
             #[cfg(unix)]
             unix_socket_id,
             session,
@@ -434,8 +482,9 @@ impl LiveAxBridge {
 
     /// 返回实际监听的回环地址(支持端口 `0` 自动分配)。
     ///
-    /// Note: only valid when a TCP listener is bound. For Unix-only [`LiveAxConfig`] instances,
-    /// prefer [`Self::tcp_addr`] and [`Self::unix_socket_path`].
+    /// Note: only valid when a TCP listener is bound. For Unix-only or Windows named-pipe-only
+    /// [`LiveAxConfig`] instances, prefer [`Self::tcp_addr`], [`Self::unix_socket_path`], and
+    /// [`Self::named_pipe_name`].
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -452,6 +501,12 @@ impl LiveAxBridge {
     #[must_use]
     pub fn unix_socket_path(&self) -> Option<PathBuf> {
         self.unix_socket_path.clone()
+    }
+
+    /// Return the bound Windows named-pipe endpoint name, if a pipe listener is active.
+    #[must_use]
+    pub fn named_pipe_name(&self) -> Option<String> {
+        self.named_pipe_name.clone()
     }
 
     /// Non-blocking readiness check: peeks one queued authenticated request without needing
@@ -615,6 +670,7 @@ fn try_acquire_reader(in_flight: &Arc<AtomicUsize>) -> Option<InFlightGuard> {
 fn accept_loop(
     tcp_listener: Option<TcpListener>,
     #[cfg(unix)] unix_listener: Option<std::os::unix::net::UnixListener>,
+    #[cfg(windows)] mut pipe_listener: Option<forma_platform::win32::NamedPipeListener>,
     ctx: ReaderCtx,
 ) {
     while !ctx.shutdown.load(Ordering::Acquire) {
@@ -631,6 +687,13 @@ fn accept_loop(
         {
             accepted = true;
             dispatch_reader(ClientStream::Unix(stream), ctx.clone());
+        }
+        #[cfg(windows)]
+        if let Some(listener) = pipe_listener.as_mut()
+            && let Ok(Some(stream)) = listener.try_accept()
+        {
+            accepted = true;
+            dispatch_reader(ClientStream::NamedPipe(stream), ctx.clone());
         }
         if !accepted {
             std::thread::sleep(LISTENER_IDLE_SLEEP);
@@ -1533,6 +1596,7 @@ mod tests {
         let cfg = LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sock_path.clone()),
+            named_pipe: None,
             bearer_token: "unix-token".into(),
             profile: SessionProfile::ReadOnly,
         };
@@ -1598,6 +1662,7 @@ mod tests {
             LiveAxBridge::from_config(LiveAxConfig {
                 tcp_addr: None,
                 unix_socket: Some(loose_dir.join("ax.sock")),
+                named_pipe: None,
                 bearer_token: "unix-token".into(),
                 profile: SessionProfile::ReadOnly,
             }),
@@ -1613,6 +1678,7 @@ mod tests {
             LiveAxBridge::from_config(LiveAxConfig {
                 tcp_addr: None,
                 unix_socket: Some(sym_dir.join("ax.sock")),
+                named_pipe: None,
                 bearer_token: "unix-token".into(),
                 profile: SessionProfile::ReadOnly,
             }),
@@ -2008,6 +2074,7 @@ mod tests {
         let bridge = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sock_path.clone()),
+            named_pipe: None,
             bearer_token: "inode-token".into(),
             profile: SessionProfile::ReadOnly,
         })
@@ -2044,6 +2111,7 @@ mod tests {
         let err = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sym.join("nested").join("ax.sock")),
+            named_pipe: None,
             bearer_token: "anc-token".into(),
             profile: SessionProfile::ReadOnly,
         });
@@ -2085,6 +2153,7 @@ mod tests {
         let err = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(missing_dir.join("ax.sock")),
+            named_pipe: None,
             bearer_token: "ww-token".into(),
             profile: SessionProfile::ReadOnly,
         });

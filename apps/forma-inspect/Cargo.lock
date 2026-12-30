@@ -243,6 +243,7 @@ dependencies = [
  "base64",
  "forma-design",
  "forma-kernel",
+ "forma-platform",
  "forma-render",
  "forma-runtime",
  "serde_json",

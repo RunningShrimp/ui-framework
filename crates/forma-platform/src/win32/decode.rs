@@ -23,6 +23,132 @@ pub const MAX_ENV_EVENT_QUEUE: usize = 256;
 /// Win32 UIA 反向语义动作队列容量上限(FIFO,队满丢弃最旧)。
 pub const MAX_AX_ACTION_QUEUE: usize = 256;
 
+/// Win32 `FNERR_BUFFERTOOSMALL` (`0x3003`).
+pub const FNERR_BUFFERTOOSMALL_CODE: u32 = 0x3003;
+/// Win32 `FNERR_INVALIDFILENAME` (`0x3002`).
+pub const FNERR_INVALIDFILENAME_CODE: u32 = 0x3002;
+/// Win32 `FNERR_SUBCLASSFAILURE` (`0x3001`).
+pub const FNERR_SUBCLASSFAILURE_CODE: u32 = 0x3001;
+/// Win32 `CDERR_DIALOGFAILURE` (`0xFFFF`).
+pub const CDERR_DIALOGFAILURE_CODE: u32 = 0xFFFF;
+
+/// UIA `UIA_InvokePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_INVOKE_PATTERN_ID: i32 = 10000;
+/// UIA `UIA_ValuePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_VALUE_PATTERN_ID: i32 = 10002;
+/// UIA `UIA_SelectionItemPatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_SELECTION_ITEM_PATTERN_ID: i32 = 10010;
+/// UIA `UIA_TogglePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_TOGGLE_PATTERN_ID: i32 = 10015;
+
+/// UIA `ToggleState_Off` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_OFF: i32 = 0;
+/// UIA `ToggleState_On` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_ON: i32 = 1;
+/// UIA `ToggleState_Indeterminate` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_INDETERMINATE: i32 = 2;
+
+/// Maximum UTF-16 code units read from `IValueProvider::SetValue(PCWSTR)`.
+#[cfg(any(windows, test))]
+pub const MAX_UIA_VALUE_UNITS: usize = 65_536;
+
+/// Supported Win32 UI Automation control pattern kinds (`SPEC-V4-02-R3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiaPatternKind {
+    /// `IInvokeProvider` (`UIA_InvokePatternId`).
+    Invoke,
+    /// `IValueProvider` (`UIA_ValuePatternId`).
+    Value,
+    /// `IToggleProvider` (`UIA_TogglePatternId`).
+    Toggle,
+    /// `ISelectionItemProvider` (`UIA_SelectionItemPatternId`).
+    SelectionItem,
+}
+
+/// Formats a Win32 `CommDlgExtendedError()` code into a concise diagnostic message.
+#[must_use]
+pub const fn format_commdlg_error(code: u32) -> &'static str {
+    match code {
+        FNERR_BUFFERTOOSMALL_CODE => "FNERR_BUFFERTOOSMALL: file dialog buffer too small",
+        FNERR_INVALIDFILENAME_CODE => "FNERR_INVALIDFILENAME: invalid file name",
+        FNERR_SUBCLASSFAILURE_CODE => "FNERR_SUBCLASSFAILURE: subclass failure",
+        CDERR_DIALOGFAILURE_CODE => "CDERR_DIALOGFAILURE: dialog creation failed",
+        0x0001 => "CDERR_STRUCTSIZE: invalid OPENFILENAMEW struct size",
+        0x0002 => "CDERR_INITIALIZATION: dialog initialization failed",
+        0x0009 => "CDERR_MEMALLOCFAILURE: memory allocation failed",
+        0x000A => "CDERR_MEMLOCKFAILURE: memory lock failed",
+        _ => "GetOpenFileNameW failed",
+    }
+}
+
+/// Maps `(GetOpenFileNameW return, CommDlgExtendedError(), parsed_paths)`:
+/// - `ok != 0` -> `Ok(paths)`
+/// - `ok == 0 && commdlg_err == 0` -> `Ok(Vec::new())` (user cancelled)
+/// - `ok == 0 && commdlg_err != 0` -> `Err(FormaError::Platform { code, message })`
+///
+/// # Errors
+/// Returns [`FormaError::Platform`] when `ok == 0` and `commdlg_err != 0`.
+pub fn map_open_file_dialog_result(
+    ok: i32,
+    commdlg_err: u32,
+    paths: Vec<String>,
+) -> Result<Vec<String>, FormaError> {
+    if ok != 0 {
+        return Ok(paths);
+    }
+    if commdlg_err == 0 {
+        return Ok(Vec::new());
+    }
+    Err(FormaError::Platform {
+        code: commdlg_err,
+        message: format_commdlg_error(commdlg_err).to_owned(),
+    })
+}
+
+/// Classifies a Win32 `UIA_PATTERN_ID` into one of the four implemented provider patterns.
+#[must_use]
+pub const fn classify_uia_pattern_id(pattern_id: i32) -> Option<UiaPatternKind> {
+    match pattern_id {
+        UIA_INVOKE_PATTERN_ID => Some(UiaPatternKind::Invoke),
+        UIA_VALUE_PATTERN_ID => Some(UiaPatternKind::Value),
+        UIA_TOGGLE_PATTERN_ID => Some(UiaPatternKind::Toggle),
+        UIA_SELECTION_ITEM_PATTERN_ID => Some(UiaPatternKind::SelectionItem),
+        _ => None,
+    }
+}
+
+/// Maps `AxStates` bitflags to Win32 UIA `ToggleState` (`INDETERMINATE` > `CHECKED` > `OFF`).
+#[must_use]
+pub const fn uia_toggle_state_from_ax_states(states: u16) -> i32 {
+    if (states & AxStates::INDETERMINATE.bits()) != 0 {
+        TOGGLE_STATE_INDETERMINATE
+    } else if (states & AxStates::CHECKED.bits()) != 0 {
+        TOGGLE_STATE_ON
+    } else {
+        TOGGLE_STATE_OFF
+    }
+}
+
+/// Returns `true` when `AxStates::SELECTED` is set.
+#[must_use]
+pub const fn uia_is_selected_from_ax_states(states: u16) -> bool {
+    (states & AxStates::SELECTED.bits()) != 0
+}
+
+/// Returns `true` when `AxStates::READONLY` is set.
+#[must_use]
+pub const fn uia_is_read_only_from_ax_states(states: u16) -> bool {
+    (states & AxStates::READONLY.bits()) != 0
+}
+
+/// Decodes a bounded UTF-16 slice up to the first NUL or `max_units`.
+#[must_use]
+pub fn decode_bounded_utf16_z(units: &[u16], max_units: usize) -> String {
+    let limit = units.len().min(max_units);
+    let end = units[..limit].iter().position(|&u| u == 0).unwrap_or(limit);
+    String::from_utf16_lossy(&units[..end])
+}
+
 /// UIA `UIA_WindowControlTypeId` 常量值(与 `windows-sys` 编译期断言一致)。
 pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50032;
 
@@ -1234,5 +1360,77 @@ mod tests {
         pacer.request_fallback_tick();
         assert_eq!(pacer.advance_fallback(4_000_000), None);
         assert_eq!(pacer.advance_fallback(8_333_333), Some(8_333_333));
+    }
+
+    #[test]
+    fn win32_file_dialog_distinguishes_cancel_from_commdlg_error() {
+        assert_eq!(
+            map_open_file_dialog_result(1, 0, vec![r"C:\a.txt".to_owned()]).unwrap(),
+            vec![r"C:\a.txt".to_owned()]
+        );
+        assert_eq!(
+            map_open_file_dialog_result(0, 0, Vec::new()).unwrap(),
+            Vec::<String>::new()
+        );
+        let err = map_open_file_dialog_result(0, FNERR_BUFFERTOOSMALL_CODE, Vec::new())
+            .expect_err("0x3003 must return Platform error");
+        assert!(matches!(
+            err,
+            FormaError::Platform {
+                code: 0x3003,
+                ref message,
+            } if message.contains("FNERR_BUFFERTOOSMALL")
+        ));
+        let unknown = map_open_file_dialog_result(0, 0x9999, Vec::new())
+            .expect_err("unknown non-zero code must return Platform error");
+        assert!(matches!(
+            unknown,
+            FormaError::Platform {
+                code: 0x9999,
+                ref message,
+            } if message == "GetOpenFileNameW failed"
+        ));
+    }
+
+    #[test]
+    fn uia_pattern_classification_and_state_mapping() {
+        assert_eq!(
+            classify_uia_pattern_id(UIA_INVOKE_PATTERN_ID),
+            Some(UiaPatternKind::Invoke)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_VALUE_PATTERN_ID),
+            Some(UiaPatternKind::Value)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_TOGGLE_PATTERN_ID),
+            Some(UiaPatternKind::Toggle)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_SELECTION_ITEM_PATTERN_ID),
+            Some(UiaPatternKind::SelectionItem)
+        );
+        assert_eq!(classify_uia_pattern_id(99_999), None);
+
+        assert_eq!(uia_toggle_state_from_ax_states(0), TOGGLE_STATE_OFF);
+        assert_eq!(
+            uia_toggle_state_from_ax_states(AxStates::CHECKED.bits()),
+            TOGGLE_STATE_ON
+        );
+        assert_eq!(
+            uia_toggle_state_from_ax_states(
+                AxStates::CHECKED.bits() | AxStates::INDETERMINATE.bits()
+            ),
+            TOGGLE_STATE_INDETERMINATE
+        );
+        assert!(uia_is_selected_from_ax_states(AxStates::SELECTED.bits()));
+        assert!(!uia_is_selected_from_ax_states(0));
+        assert!(uia_is_read_only_from_ax_states(AxStates::READONLY.bits()));
+        assert!(!uia_is_read_only_from_ax_states(0));
+
+        let with_nul: Vec<u16> = "hi\0ignored".encode_utf16().collect();
+        assert_eq!(decode_bounded_utf16_z(&with_nul, 16), "hi");
+        let long: Vec<u16> = "abcdef".encode_utf16().collect();
+        assert_eq!(decode_bounded_utf16_z(&long, 3), "abc");
     }
 }
