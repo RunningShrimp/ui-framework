@@ -38,6 +38,26 @@ pub use stub::{AndroidSurface, POLL_INTERVAL};
 /// 本平台后端是否在当前目标可用(非 Android 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "android");
 
+/// 查询 Android 系统区域（`__system_property_get` → POSIX env → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(raw) = ffi::query_system_locale()
+            && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+        {
+            return tag;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(env_tag) = crate::common::locale::query_posix_env_locale() {
+            return env_tag;
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
+
 #[cfg(not(target_os = "android"))]
 mod stub {
     use forma_kernel::FormaError;

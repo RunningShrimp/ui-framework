@@ -46,6 +46,20 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
     any(feature = "gtk", feature = "gtk-ffi")
 ));
 
+/// 查询 Linux 系统区域（POSIX `LC_ALL` → `LC_MESSAGES` → `LANG` → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::common::locale::query_posix_env_locale()
+            .unwrap_or_else(|| crate::common::locale::FALLBACK_LOCALE.to_owned())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::common::locale::FALLBACK_LOCALE.to_owned()
+    }
+}
+
 #[cfg(not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))))]
 mod stub {
     use forma_kernel::FormaError;

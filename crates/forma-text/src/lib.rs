@@ -24,5 +24,5 @@ pub use engine::{ImeHitTestLine, ShapedGlyphRun, ShapedGlyphRuns, TextEngine};
 pub use outline::FontFaceMeta;
 pub use spec::{
     FontFamily, FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign, TextCacheKey,
-    TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
+    TextDirection, TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
 };

@@ -3,6 +3,7 @@
 //! 真相源:§4.4「结果原地写回 LayoutCacheTable」;P7 之后渲染与命中投影均从
 //! 取整结果(`final_layout`)读取。键为内核 `NodeId`(带代际),代际过期条目自然失配。
 
+use crate::world::LayoutDirection;
 use core::cell::Cell;
 use forma_kernel::{NodeId, NodeTable};
 use taffy::{AvailableSpace, Cache, Layout, LayoutOutput, RunMode, Size};
@@ -19,6 +20,7 @@ pub struct LayoutCacheTable {
     pub(crate) unrounded: NodeTable<Layout>,
     pub(crate) final_layout: NodeTable<Layout>,
     measure: NodeTable<NodeMeasure>,
+    pub(crate) last_direction: Option<LayoutDirection>,
     cache_hits: Cell<u64>,
 }
 
@@ -87,6 +89,7 @@ impl LayoutCacheTable {
         self.unrounded.clear();
         self.final_layout.clear();
         self.measure.clear();
+        self.last_direction = None;
     }
 
     pub(crate) fn measure_get(

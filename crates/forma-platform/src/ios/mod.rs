@@ -34,6 +34,20 @@ pub use stub::{IosSurface, POLL_INTERVAL};
 /// 本平台后端是否在当前目标可用(非 iOS 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "ios");
 
+/// 查询 iOS 首选系统区域（`CFLocaleCopyPreferredLanguages` → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(raw) = ffi::query_system_locale()
+            && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+        {
+            return tag;
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
+
 /// iOS 辅助事件队列(环境偏好、VoiceOver 反向动作)FIFO 容量上限。
 pub const MAX_IOS_SIDE_QUEUE: usize = 256;
 

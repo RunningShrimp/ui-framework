@@ -116,6 +116,56 @@ pub mod web;
 /// Windows Win32 平台后端。
 pub mod win32;
 
+/// 查询当前宿主系统区域（规范化非空 BCP 47 标签，如 `"en-US"`、`"zh-CN"`、`"ar-SA"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos::query_system_locale()
+    }
+    #[cfg(windows)]
+    {
+        win32::query_system_locale()
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        linux::query_system_locale()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        ios::query_system_locale()
+    }
+    #[cfg(target_os = "android")]
+    {
+        android::query_system_locale()
+    }
+    #[cfg(all(target_os = "linux", target_env = "ohos"))]
+    {
+        harmonyos::query_system_locale()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::query_system_locale()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "ios",
+        target_os = "android",
+        target_arch = "wasm32"
+    )))]
+    {
+        common::locale::FALLBACK_LOCALE.to_owned()
+    }
+}
+
+/// 校验字符串是否符合基础 BCP 47 语言标签语法。
+#[must_use]
+pub fn is_valid_bcp47(tag: &str) -> bool {
+    common::locale::is_valid_bcp47(tag)
+}
+
 /// 桌面 CJK 输入法纯安全状态机（macOS / Win32 / Linux / Wayland 共用，SPEC-V3-02-R2）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImeBridgeState {

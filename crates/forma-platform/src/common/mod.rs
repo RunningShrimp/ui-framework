@@ -10,6 +10,7 @@ pub(crate) mod accesskit_decode;
 pub(crate) mod blit;
 pub(crate) mod clipboard_codec;
 pub(crate) mod drag_drop;
+pub(crate) mod locale;
 pub(crate) mod stub;
 pub(crate) mod surface_core;
 

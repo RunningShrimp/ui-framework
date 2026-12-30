@@ -18,6 +18,7 @@ pub mod color;
 pub mod dlp;
 pub mod dtcg;
 pub mod environment;
+pub mod i18n;
 pub mod icons;
 pub(crate) mod math;
 pub mod meta;
@@ -44,6 +45,7 @@ pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
     PointerPrecision, SafeAreaInsets, WindowSizeClass, resolve,
 };
+pub use i18n::{I18nCatalog, PluralCategory, TextDirection, is_rtl_locale, plural_category_for};
 pub use icons::{IconCmd, IconId, IconPath, IconRegistry};
 pub use meta::{BehaviorProbeMeta, ComponentMeta, PartMeta, PropKind, PropMeta, SlotMeta};
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs, duration_ms, sample};

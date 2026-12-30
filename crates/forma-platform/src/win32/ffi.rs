@@ -187,6 +187,26 @@ const _: () = {
 };
 
 // Standard COM interface IDs (from UIAutomationCore.idl).
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+const LOCALE_NAME_MAX_LENGTH: usize = 85;
+
+/// 查询 Windows 当前用户默认 BCP 47 区域名（`GetUserDefaultLocaleName`）。
+pub(crate) fn query_system_locale() -> Option<String> {
+    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: `buf` holds `LOCALE_NAME_MAX_LENGTH` (85) writable UTF-16 code units matching Win32 docs.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32) };
+    if len <= 0 || (len as usize) > LOCALE_NAME_MAX_LENGTH {
+        return None;
+    }
+    let slice = &buf[..(len as usize).saturating_sub(1)];
+    let raw = String::from_utf16_lossy(slice);
+    (!raw.is_empty()).then_some(raw)
+}
+
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_0046);
 const IID_IRAW_ELEMENT_PROVIDER_SIMPLE: GUID =
     GUID::from_u128(0xD6DD_68D1_86FD_4332_8666_9ABE_DEA2_D24C);

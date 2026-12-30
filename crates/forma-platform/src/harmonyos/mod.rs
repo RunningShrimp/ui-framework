@@ -65,6 +65,48 @@ pub use stub::{HarmonyosSurface, POLL_INTERVAL};
 /// 本平台后端是否在当前目标可用(非 ohos 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(all(target_os = "linux", target_env = "ohos"));
 
+fn system_locale_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SYSTEM_LOCALE_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SYSTEM_LOCALE_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 供 ArkTS `@kit.LocalizationKit` (`i18n.System.getSystemLocale()`) 注入宿主区域。
+///
+/// - 传入空串或仅空白时清除覆盖（回退 POSIX env → `"en-US"`）；
+/// - 传入合法标签时保存规范化 BCP 47 值；
+/// - 传入非空非法标签时保持原有值不变。
+pub fn set_system_locale_override(tag: &str) {
+    let mut slot = system_locale_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tag.trim().is_empty() {
+        *slot = None;
+    } else if let Some(normalized) = crate::common::locale::normalize_bcp47_tag(tag) {
+        *slot = Some(normalized);
+    }
+}
+
+/// 查询 HarmonyOS（Mobile & PC 2in1 共用）系统区域（宿主注入覆盖 → POSIX env → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    {
+        let slot = system_locale_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tag) = slot.as_ref() {
+            return tag.clone();
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(env_tag) = crate::common::locale::query_posix_env_locale() {
+            return env_tag;
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
+
 #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
 mod stub {
     use forma_kernel::FormaError;
@@ -236,5 +278,23 @@ mod tests {
             bad_drop.into_unified_drop(),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn harmonyos_locale_override_normalizes_ignores_invalid_and_clears() {
+        static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCALE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        super::set_system_locale_override("ar_sa");
+        assert_eq!(super::query_system_locale(), "ar-SA");
+
+        super::set_system_locale_override("??");
+        assert_eq!(super::query_system_locale(), "ar-SA");
+
+        super::set_system_locale_override("");
+        let cleared = super::query_system_locale();
+        assert!(crate::is_valid_bcp47(&cleared));
     }
 }

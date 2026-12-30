@@ -229,6 +229,72 @@ unsafe extern "C" {
 
     /// 释放 `CFTypeRef`。
     pub fn CFRelease(cf: *const c_void);
+
+    fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFStringGetLength(the_string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut core::ffi::c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+}
+
+const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// 读取 iOS `CFLocaleCopyPreferredLanguages()` 首项为 UTF-8 字符串。
+pub(crate) fn query_system_locale() -> Option<String> {
+    // SAFETY: CoreFoundation `CFLocaleCopyPreferredLanguages` follows the Create/Copy rule and
+    // returns either null or a CFArray owned by the caller that must be released once.
+    let arr = unsafe { CFLocaleCopyPreferredLanguages() };
+    if arr.is_null() {
+        return None;
+    }
+    let result = (|| {
+        // SAFETY: `arr` is a non-null CFArray returned by `CFLocaleCopyPreferredLanguages`.
+        let count = unsafe { CFArrayGetCount(arr) };
+        if count <= 0 {
+            return None;
+        }
+        // SAFETY: `0 < count` guarantees index 0 is in bounds; elements are CFString instances.
+        let elem = unsafe { CFArrayGetValueAtIndex(arr, 0) };
+        if elem.is_null() {
+            return None;
+        }
+        // SAFETY: `elem` is a non-null CFString owned by `arr` for the duration of this call.
+        let len = unsafe { CFStringGetLength(elem) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: `elem` is valid and `len >= 0`.
+        let max_len = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CFSTRING_ENCODING_UTF8) };
+        if max_len < 0 {
+            return None;
+        }
+        let cap = usize::try_from(max_len).ok()?.checked_add(1)?;
+        let cap_isize = isize::try_from(cap).ok()?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` provides `cap_isize` writable bytes for the NUL-terminated UTF-8 output.
+        let ok = unsafe {
+            CFStringGetCString(
+                elem,
+                buf.as_mut_ptr().cast::<core::ffi::c_char>(),
+                cap_isize,
+                K_CFSTRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
+    })();
+    // SAFETY: Matches the single owning reference returned by `CFLocaleCopyPreferredLanguages`.
+    unsafe { CFRelease(arr) };
+    result
 }
 
 #[link(name = "CoreVideo", kind = "framework")]

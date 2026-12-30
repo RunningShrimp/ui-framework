@@ -473,7 +473,7 @@ mod cpu_backend {
                         || run.glyphs.is_empty()
                         || !run.font_size.is_finite()
                         || run.font_size <= 0.0
-                        || run.rgba[3] == 0
+                        || (!run.is_color && run.rgba[3] == 0)
                     {
                         return false;
                     }

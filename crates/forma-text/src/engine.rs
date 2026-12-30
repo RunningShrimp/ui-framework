@@ -5,17 +5,17 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily as ParleyFontFamily, FontStyle,
-    GenericFamily, LayoutContext, LineHeight, StyleProperty,
-    fontique::{Blob, FontWeight},
+    Alignment, AlignmentOptions, BaseDirection, FontContext, FontFamily as ParleyFontFamily,
+    FontStyle, GenericFamily, LayoutContext, LineHeight, StyleProperty,
+    fontique::{Blob, FallbackKey, FontWeight, Language, Script},
 };
 
 use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
 use crate::editing::{clamp_char_boundary, grapheme_boundaries, next_grapheme_boundary};
 use crate::outline::FontFaceMeta;
 use crate::spec::{
-    FontFamily, MAX_SHAPE_CACHE_ENTRIES, TextAlign, TextCacheKey, TextOverflow, TextSpanSpec,
-    TextSpec, TextStyleSpec,
+    FontFamily, MAX_SHAPE_CACHE_ENTRIES, TextAlign, TextCacheKey, TextDirection, TextOverflow,
+    TextSpanSpec, TextSpec, TextStyleSpec,
 };
 
 const MAX_FACE_CACHE_ENTRIES: usize = 256;
@@ -312,18 +312,87 @@ impl TextEngine {
 
     /// 注册任意字体数据(生产面动态字体;测试内嵌字体优先)。
     ///
-    /// 注册成功后将该字体族追加到通用字体族与 `Hani` 回退链尾部,并驱逐
-    /// 字体加载前的 `ShapeCache` 过期度量与布局条目。
+    /// 注册成功后将该字体族追加到通用字体族以及探测匹配的脚本/`Emoji` 回退链尾部,
+    /// 并驱逐字体加载前的 `ShapeCache` 过期度量与布局条目。
     pub fn register_font_data(&mut self, data: Vec<u8>) {
         if data.is_empty() {
             return;
         }
         let boxed: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data.into_boxed_slice());
-        let blob = Blob::new(boxed);
-        let registered = self.font_ctx.collection.register_fonts(blob, None);
-        if let Some((family, _)) = registered.first() {
-            use parley::fontique::{FallbackKey, Script};
+        let _ = self.register_font_bytes_internal(boxed);
+    }
 
+    /// 校验并按需挂载可选脚本/彩色表情字体包（`SPEC-V4-04-R4`）。
+    ///
+    /// 拒绝空载荷、过短切片、非法 SFNT/TTC 魔数或无法解析的字体容器。
+    /// 注册成功时按每张字面的 `FontInfo::index()` 探测彩色表与代表性码位，
+    /// 并追加到 `GenericFamily::Emoji` 与对应脚本回退链（`Hani`/`Hira`/`Kana`/`Hang`/`Arab`/`Hebr`/`Deva`/`Thai`）。
+    ///
+    /// # Errors
+    /// 输入为空、魔数非法或 `ttf_parser` 校验失败时返回 [`forma_kernel::FormaError::InvalidOperation`]。
+    pub fn register_optional_font_pack(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<usize, forma_kernel::FormaError> {
+        if bytes.len() < 4 {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: "optional font pack is empty or truncated".to_owned(),
+            });
+        }
+        let magic = &bytes[..4];
+        let valid_magic = matches!(
+            magic,
+            [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"ttcf" | b"typ1"
+        );
+        if !valid_magic {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: "optional font pack has invalid SFNT/TTC magic".to_owned(),
+            });
+        }
+        if magic == b"ttcf" {
+            if !ttf_parser::fonts_in_collection(bytes).is_some_and(|n| n > 0) {
+                return Err(forma_kernel::FormaError::InvalidOperation {
+                    reason: "optional TTC font pack contains zero faces".to_owned(),
+                });
+            }
+        } else if ttf_parser::Face::parse(bytes, 0).is_err() {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: "optional font pack failed SFNT header validation".to_owned(),
+            });
+        }
+
+        let owned: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec().into_boxed_slice());
+        let registered = self.register_font_bytes_internal(owned);
+        if registered == 0 {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: "optional font pack registered zero faces".to_owned(),
+            });
+        }
+        Ok(registered)
+    }
+
+    fn register_font_bytes_internal(&mut self, data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> usize {
+        const SCRIPT_PROBES: [([u8; 4], &[char]); 8] = [
+            (*b"Hani", &['中', '布']),
+            (*b"Hira", &['あ']),
+            (*b"Kana", &['ア']),
+            (*b"Hang", &['한']),
+            (*b"Arab", &['م', 'ا']),
+            (*b"Hebr", &['ש', 'א']),
+            (*b"Deva", &['अ']),
+            (*b"Thai", &['ก']),
+        ];
+
+        let blob = Blob::new(Arc::clone(&data));
+        let registered = self.font_ctx.collection.register_fonts(blob, None);
+        let raw_bytes = (*data).as_ref();
+        let mut total_faces = 0usize;
+
+        for (family, fonts) in registered {
+            if fonts.is_empty() {
+                continue;
+            }
+            total_faces = total_faces.saturating_add(fonts.len());
             for generic in [
                 GenericFamily::SansSerif,
                 GenericFamily::Serif,
@@ -332,16 +401,45 @@ impl TextEngine {
             ] {
                 self.font_ctx
                     .collection
-                    .append_generic_families(generic, core::iter::once(*family));
+                    .append_generic_families(generic, core::iter::once(family));
             }
-            let key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
-            let _ = self
-                .font_ctx
-                .collection
-                .append_fallbacks(key, core::iter::once(*family));
+            let mut has_emoji = false;
+            let mut script_seen = [false; 8];
+            for info in fonts {
+                let Ok(face) = ttf_parser::Face::parse(raw_bytes, info.index()) else {
+                    continue;
+                };
+                if FontFaceMeta::from_face(&face).is_color_font {
+                    has_emoji = true;
+                }
+                for (slot, (_, probes)) in SCRIPT_PROBES.iter().enumerate() {
+                    if !script_seen[slot] && probes.iter().any(|&ch| face.glyph_index(ch).is_some())
+                    {
+                        script_seen[slot] = true;
+                    }
+                }
+            }
+            if has_emoji {
+                self.font_ctx
+                    .collection
+                    .append_generic_families(GenericFamily::Emoji, core::iter::once(family));
+            }
+            for (slot, (tag, _)) in SCRIPT_PROBES.iter().enumerate() {
+                if script_seen[slot] {
+                    let key = FallbackKey::new(Script::from_bytes(*tag), None);
+                    let _ = self
+                        .font_ctx
+                        .collection
+                        .append_fallbacks(key, core::iter::once(family));
+                }
+            }
+        }
+
+        if total_faces > 0 {
             // Evict stale pre-font entries; preserves capacity while staying within `engine.rs`.
             self.cache = ShapeCache::new(self.cache_capacity);
         }
+        total_faces
     }
 
     /// 缓存命中统计只读快照。
@@ -713,6 +811,14 @@ impl TextEngine {
             scale,
             true, // quantize:跨平台逐位一致
         );
+        builder.set_base_direction(match spec.direction {
+            TextDirection::Auto => BaseDirection::Auto,
+            TextDirection::Ltr => BaseDirection::Ltr,
+            TextDirection::Rtl => BaseDirection::Rtl,
+        });
+        if let Some(loc) = spec.locale.as_deref() {
+            builder.push_default(StyleProperty::Locale(Language::parse(loc).ok()));
+        }
         let parley_family = if spec.embedded_noto {
             ParleyFontFamily::named(EMBEDDED_FAMILY)
         } else {
@@ -1785,5 +1891,24 @@ mod tests {
             before.as_slice(),
             "pre-existing Hani fallback families must remain ahead of embedded Noto Sans SC"
         );
+    }
+
+    #[test]
+    fn optional_font_pack_rejects_invalid_headers() {
+        let mut e = TextEngine::new();
+        for bad in [
+            b"".as_slice(),
+            b"OT".as_slice(),
+            b"garbage".as_slice(),
+            b"ttcf\x00\x01\x00\x00\x00\x00\x00\x00".as_slice(),
+        ] {
+            assert!(
+                matches!(
+                    e.register_optional_font_pack(bad),
+                    Err(forma_kernel::FormaError::InvalidOperation { .. })
+                ),
+                "expected InvalidOperation for {bad:?}"
+            );
+        }
     }
 }

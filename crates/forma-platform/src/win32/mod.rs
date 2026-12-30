@@ -34,6 +34,25 @@ pub use stub::{POLL_INTERVAL, Win32Surface};
 /// 本平台后端是否在当前目标可用(非 Windows 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 
+/// 查询 Windows 系统区域（`GetUserDefaultLocaleName` → POSIX env → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = ffi::query_system_locale()
+            && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+        {
+            return tag;
+        }
+        crate::common::locale::query_posix_env_locale()
+            .unwrap_or_else(|| crate::common::locale::FALLBACK_LOCALE.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        crate::common::locale::FALLBACK_LOCALE.to_owned()
+    }
+}
+
 #[cfg(not(windows))]
 mod stub {
     use forma_kernel::{

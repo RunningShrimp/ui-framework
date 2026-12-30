@@ -25,6 +25,44 @@ pub type AInputQueue = c_void;
 /// 不透明句柄:`AInputEvent`。
 pub type AInputEvent = c_void;
 
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __system_property_get(
+        name: *const core::ffi::c_char,
+        value: *mut core::ffi::c_char,
+    ) -> core::ffi::c_int;
+}
+
+/// 读取 Android 系统属性 `persist.sys.locale` / `ro.product.locale`（零 `libc` 依赖）。
+#[cfg(target_os = "android")]
+pub(crate) fn query_system_locale() -> Option<String> {
+    const PROP_VALUE_MAX: usize = 92;
+    for prop in [c"persist.sys.locale", c"ro.product.locale"] {
+        let mut buf = [0u8; PROP_VALUE_MAX];
+        // SAFETY: `prop` is a static NUL-terminated C string and `buf` holds `PROP_VALUE_MAX`
+        // (92) writable bytes as required by Android Bionic `__system_property_get`.
+        let len = unsafe {
+            __system_property_get(
+                prop.as_ptr().cast::<core::ffi::c_char>(),
+                buf.as_mut_ptr().cast::<core::ffi::c_char>(),
+            )
+        };
+        if len > 0 && (len as usize) < PROP_VALUE_MAX {
+            if let Ok(s) = std::str::from_utf8(&buf[..len as usize]) {
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn query_system_locale() -> Option<String> {
+    None
+}
+
 /// NDK `ARect`(供 `ANativeWindow_lock` 的 `in_out_dirty` 使用)。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -38,3 +38,22 @@ pub use objc2::MainThreadMarker;
 
 /// 本平台后端是否在当前目标可用(非 macOS 目标编译为空壳,保证 workspace 跨平台构建)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "macos");
+
+/// 查询 macOS 首选系统区域（`CFLocaleCopyPreferredLanguages` → POSIX env → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(raw) = ffi::query_system_locale()
+            && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+        {
+            return tag;
+        }
+        crate::common::locale::query_posix_env_locale()
+            .unwrap_or_else(|| crate::common::locale::FALLBACK_LOCALE.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::common::locale::FALLBACK_LOCALE.to_owned()
+    }
+}

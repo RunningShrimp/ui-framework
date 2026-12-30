@@ -22,7 +22,10 @@ pub use cache::LayoutCacheTable;
 pub use leaf::{
     LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextBridge, LeafTextOverflow,
 };
-pub use world::{StyleTable, run_layout, run_layout_with_text, run_layout_with_text_dpr};
+pub use world::{
+    LayoutDirection, StyleTable, run_layout, run_layout_with_direction, run_layout_with_text,
+    run_layout_with_text_dpr, run_layout_with_text_dpr_dir,
+};
 // re-export 视口尺寸类型:运行时层(forma-runtime)不直依 taffy,经本 crate 取类型。
 pub use taffy::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, Layout,

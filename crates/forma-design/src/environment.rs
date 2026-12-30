@@ -5,6 +5,7 @@
 //! P3 空间几何 > P4 平台文化;本层不渲染,不依赖 layout/render。
 
 use crate::dlp::Anatomy;
+use crate::i18n::{TextDirection, is_rtl_locale};
 use crate::platform::{Platform, WindowDecoration};
 use crate::primitives::MaterialTier;
 use crate::style::FocusKind;
@@ -222,6 +223,8 @@ pub struct AdaptiveResolution {
     pub window_decoration: WindowDecoration,
     /// 材质窗口底板惯用值(§3.4;真实配方随激活 DLP,E2 落地)。
     pub backdrop: NativeBackdrop,
+    /// 由宿主 locale 推导出的文本/布局书写方向(`SPEC-V4-04-R4`)。
+    pub text_direction: TextDirection,
 }
 
 /// 最小触控热区(platform-dlp EI-01:Coarse ≥48dp,Fine ≥24px)。
@@ -276,18 +279,11 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
     );
 
     let profile = env.platform.profile();
-    // P4:平台基包优先(轴 3)。E2 起内置八端全挂官方专属包,平台文化(排版/
-    // 密度/惯用配色)由包内承载;此细化分支保留为「宿主挂 dlp-default 兜底」
-    // 场景的 CJK 排版皮肤入口(dlp-cjk 仍可被宿主显式选择;E1「专属包补齐前
-    // 靠 locale 细化」的口径就此作废)。
-    let mut dlp_id = profile.dlp_id;
-    if dlp_id == "dlp-default"
-        && (env.locale.starts_with("zh")
-            || env.locale.starts_with("ja")
-            || env.locale.starts_with("ko"))
-    {
-        dlp_id = "dlp-cjk";
-    }
+    let text_direction = if is_rtl_locale(env.locale) {
+        TextDirection::Rtl
+    } else {
+        TextDirection::Ltr
+    };
 
     AdaptiveResolution {
         size_class,
@@ -298,11 +294,12 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
         motion_ms,
         navigation_mode,
         content_clamp,
-        dlp_id,
+        dlp_id: profile.dlp_id,
         anatomy: profile.anatomy,
         focus_kind: profile.focus_kind,
         window_decoration: profile.window_decoration,
         backdrop: profile.backdrop,
+        text_direction,
     }
 }
 
@@ -596,6 +593,33 @@ mod tests {
         assert_eq!(r.window_decoration, WindowDecoration::TrafficLeading);
         assert_eq!(r.anatomy.primary_modifier, PrimaryModifier::Cmd);
         assert_eq!(r.backdrop, NativeBackdrop::Acrylic);
+        assert_eq!(r.text_direction, TextDirection::Ltr);
+    }
+
+    #[test]
+    fn environment_resolve_sets_text_direction_from_locale() {
+        for loc in ["ar-SA", "he-IL", "fa", "ur-PK"] {
+            assert_eq!(
+                resolve(&EnvironmentInput {
+                    locale: loc,
+                    ..EnvironmentInput::default()
+                })
+                .text_direction,
+                TextDirection::Rtl,
+                "{loc}"
+            );
+        }
+        for loc in ["en-US", "zh-CN", "ja"] {
+            assert_eq!(
+                resolve(&EnvironmentInput {
+                    locale: loc,
+                    ..EnvironmentInput::default()
+                })
+                .text_direction,
+                TextDirection::Ltr,
+                "{loc}"
+            );
+        }
     }
 
     #[test]

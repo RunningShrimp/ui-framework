@@ -127,6 +127,8 @@ pub(crate) fn text_spec_at_scale(leaf: &LeafText, text_scale: f32) -> TextSpec {
         overflow,
         scale_factor: effective_scale(leaf.scale_factor),
         available_width: None,
+        direction: forma_text::TextDirection::Auto,
+        locale: None,
     }
 }
 

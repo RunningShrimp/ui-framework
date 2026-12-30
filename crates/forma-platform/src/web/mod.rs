@@ -48,6 +48,40 @@ use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 /// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
+/// 查询浏览器首选区域（`navigator.languages[0]` → `navigator.language` → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = web_sys::window()
+            && let Ok(navigator) =
+                js_sys::Reflect::get(&window, &js_sys::JsString::from("navigator"))
+            && !navigator.is_null()
+            && !navigator.is_undefined()
+        {
+            if let Ok(languages) =
+                js_sys::Reflect::get(&navigator, &js_sys::JsString::from("languages"))
+                && js_sys::Array::is_array(&languages)
+            {
+                let first = js_sys::Array::from(&languages).get(0);
+                if let Some(raw) = first.as_string()
+                    && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+                {
+                    return tag;
+                }
+            }
+            if let Ok(language) =
+                js_sys::Reflect::get(&navigator, &js_sys::JsString::from("language"))
+                && let Some(raw) = language.as_string()
+                && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+            {
+                return tag;
+            }
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
+
 /// 集成契约常量：Web 宿主/渲染器应通过 `forma_design::icons::IconRegistry` 矢量路径渲染 UI 图标，
 /// 禁止依赖 OS 字体绘制 `⌘`/`⌥`/`✓` 等易产生 tofu 的符号。
 pub const WEB_PREFER_VECTOR_ICONS: bool = true;

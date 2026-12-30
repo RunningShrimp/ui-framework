@@ -36,6 +36,18 @@ pub enum TextAlign {
     Justify,
 }
 
+/// 段落基础书写方向（`SPEC-V4-04-R4`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum TextDirection {
+    /// 按文本首强方向字符自动推断（默认）。
+    #[default]
+    Auto,
+    /// 强制从左到右基方向。
+    Ltr,
+    /// 强制从右到左基方向。
+    Rtl,
+}
+
 /// 溢出策略(`SPEC-03-R2.3`)。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum TextOverflow {
@@ -133,6 +145,10 @@ pub struct TextSpec {
     pub scale_factor: f32,
     /// 可选布局约束宽度(逻辑像素),供编辑光标命中与换行使用。
     pub available_width: Option<f32>,
+    /// 段落基础书写方向(`SPEC-V4-04-R4`)。
+    pub direction: TextDirection,
+    /// 可选 BCP 47 塑形语言标签(`SPEC-V4-04-R4`)。
+    pub locale: Option<String>,
 }
 
 impl Default for TextSpec {
@@ -156,6 +172,8 @@ impl TextSpec {
             overflow: TextOverflow::Clip,
             scale_factor: 1.0,
             available_width: None,
+            direction: TextDirection::Auto,
+            locale: None,
         }
     }
 
@@ -237,6 +255,20 @@ impl TextSpec {
         self
     }
 
+    /// 设置段落基础书写方向(`SPEC-V4-04-R4`)。
+    #[must_use]
+    pub fn with_direction(mut self, direction: TextDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// 设置可选 BCP 47 塑形语言标签(`SPEC-V4-04-R4`)。
+    #[must_use]
+    pub fn with_locale(mut self, locale: Option<String>) -> Self {
+        self.locale = locale;
+        self
+    }
+
     /// 归一化 HiDPI 缩放倍率(非有限或 `<= 0` 回退 `1.0`)。
     pub(crate) fn effective_scale(&self) -> f32 {
         if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
@@ -282,6 +314,8 @@ impl From<&TextStyleSpec> for TextSpec {
             overflow: TextOverflow::Clip,
             scale_factor: 1.0,
             available_width: None,
+            direction: TextDirection::Auto,
+            locale: None,
         }
     }
 }
@@ -348,6 +382,8 @@ pub struct TextCacheKey {
     max_lines: Option<usize>,
     overflow: TextOverflow,
     scale_factor_bits: u32,
+    direction: TextDirection,
+    locale: Option<String>,
     spans_hash: u64,
     spans: Vec<TextSpanKey>,
 }
@@ -405,6 +441,8 @@ impl TextCacheKey {
             max_lines: spec.max_lines,
             overflow: spec.overflow,
             scale_factor_bits: canonical_f32_bits(spec.effective_scale()),
+            direction: spec.direction,
+            locale: spec.locale.clone(),
             spans_hash,
             spans: span_keys,
         }
@@ -599,6 +637,14 @@ mod tests {
         assert_ne!(
             k_base,
             TextCacheKey::from_spec("hi", &base.clone().with_scale_factor(2.0))
+        );
+        assert_ne!(
+            k_base,
+            TextCacheKey::from_spec("hi", &base.clone().with_direction(TextDirection::Rtl))
+        );
+        assert_ne!(
+            k_base,
+            TextCacheKey::from_spec("hi", &base.clone().with_locale(Some("ar-SA".to_owned())))
         );
     }
 }

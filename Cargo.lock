@@ -752,10 +752,12 @@ dependencies = [
  "forma-design",
  "forma-kernel",
  "forma-layout",
+ "forma-platform",
  "forma-render",
  "forma-runtime",
  "forma-runtime-ts",
  "forma-rust-dsl",
+ "forma-text",
 ]
 
 [[package]]
