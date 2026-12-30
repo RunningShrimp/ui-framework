@@ -44,24 +44,32 @@ pub use table::{NodeStateKey, NodeTable};
 pub use tree::{InsertPos, NodeArena};
 
 pub use accesskit::{
-    AccessibilityTree, AxEntry, AxRelation, AxStates, Role, TreeUpdate, is_anchor,
+    AccessibilityTree, AxAgentAction, AxEntry, AxRelation, AxStates, LiveRegion, Role, TreeUpdate,
+    is_anchor,
 };
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{
-    ActionIntent, DispatchReport, EventBus, EventPhase, EventType, InputSource, Key, ListenerId,
-    MAX_EVENT_LISTENERS, UiEvent,
+    ActionIntent, CursorIcon, DispatchReport, EventBus, EventPhase, EventType, InputSource, Key,
+    ListenerId, MAX_EVENT_LISTENERS, Modifiers, MouseButton, PointerKind, PointerSample,
+    ScrollDelta, ScrollPhase, UiEvent,
 };
 pub use extension::{
-    AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackendKind, COARSE_MIN_HIT_DP,
-    COLOR_ROLE_COUNT, ColorRole, ColorScheme, CommandItem, CommandTree, ContrastMode,
-    EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST, FileDialogRequest,
-    FilePickerRequest, FrameStats, GlyphRunData, ImageBuffer, ImageFit, KeyModifiers,
-    LuminanceStats, MAX_CLIPBOARD_BYTES, MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES,
-    MAX_TOUCH_POINTS, NativeBackdrop, OsShellBridge, Paint, PickerFuture, PixelBuffer,
-    PointerButton, PointerPrecision, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend,
-    RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA,
-    SceneItem, Size, Stroke, SurfaceRole, TouchBatch, TouchPoint, WindowChromeSpec, contrast_ratio,
-    validate_clipboard_text,
+    AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackdropKind, BackendKind,
+    COARSE_MIN_HIT_DP, COLOR_ROLE_COUNT, ChromeHitZone, ClipboardPayload, ColorRole, ColorScheme,
+    CommandItem, CommandTree, ContrastMode, DragDropEvent, EnvSignalSink, EnvironmentSignal,
+    ExternalTextureCounters, ExternalTextureProbe, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST,
+    FileDialogRequest, FilePickerRequest, FoldPosture, FoldState, FrameStats, GlyphRunData,
+    HybridSurfaceHost, ImageBuffer, ImageFit, KeyModifiers, LuminanceStats, MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_FILE_URIS, MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_IMAGE_BYTES,
+    MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES,
+    MAX_MENU_DEPTH, MAX_OCCLUDING_RECTS, MAX_PENDING_ACCESSKIT_UPDATES, MAX_TOUCH_POINTS,
+    NativeBackdrop, NativeViewArena, NativeViewHitResult, NativeViewId, NativeViewSlot,
+    OsShellBridge, Paint, PickerFuture, PixelBuffer, PointerButton, PointerPrecision,
+    PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, ResizeEdge,
+    ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA, SceneItem, Size,
+    Stroke, SurfaceRole, TouchBatch, TouchPoint, WindowChromeSpec, contrast_ratio,
+    hit_test_native_views, is_point_in_rounded_rect, rect_contains_point, resolve_chrome_hit_zone,
+    validate_clipboard_payload, validate_clipboard_text, validate_native_view_slot,
 };
 
 /// P1 冲刺最大重入深度(core-engine §4.1;超出即熔断 `ReactiveCycleDetected`)。

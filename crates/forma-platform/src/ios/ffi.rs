@@ -184,6 +184,75 @@ pub(crate) fn attach_gpu_window(
     unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
 }
 
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceExtendedLinearDisplayP3: *const c_void;
+    static kCGColorSpaceDisplayP3: *const c_void;
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const c_void;
+    fn CGColorSpaceRelease(space: *const c_void);
+}
+
+/// Configures `CAMetalLayer` EDR flag and CoreGraphics colorspace without pulling in `objc2`
+/// (`SPEC-V4-06-R2`). Guards every `CAMetalLayer` selector with `respondsToSelector:` because
+/// `layer_handle_from_raw` only guarantees `CALayer`.
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+pub(crate) fn configure_metal_layer_color_space(
+    layer: OpaqueLayerHandle,
+    color_space: forma_render::ColorSpacePreference,
+) {
+    let obj = layer.addr() as *mut c_void;
+    if obj.is_null() {
+        return;
+    }
+    type MsgSendResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8;
+    type MsgSendSetBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
+    type MsgSendSetPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+
+    // SAFETY: Main-thread caller holds a live `CALayer` inside `IosSurface`; every `objc_msgSend`
+    // cast matches the exact non-variadic Objective-C method signature for arm64/x86_64 Apple ABI,
+    // `respondsToSelector:` guards `CAMetalLayer`-only selectors, and non-null CGColorSpaceRef is
+    // released exactly once after `setColorspace:` retains it.
+    unsafe {
+        let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        if sel_responds.is_null() {
+            return;
+        }
+        let responds_fn: MsgSendResponds = core::mem::transmute(objc_msgSend as *const ());
+
+        let sel_edr = sel_registerName(c"setWantsExtendedDynamicRangeContent:".as_ptr());
+        if !sel_edr.is_null() && responds_fn(obj, sel_responds, sel_edr) != 0 {
+            let set_bool: MsgSendSetBool = core::mem::transmute(objc_msgSend as *const ());
+            let wants_edr = matches!(
+                color_space,
+                forma_render::ColorSpacePreference::HdrExtendedLinear
+            );
+            set_bool(obj, sel_edr, wants_edr);
+        }
+
+        let sel_cs = sel_registerName(c"setColorspace:".as_ptr());
+        if !sel_cs.is_null() && responds_fn(obj, sel_responds, sel_cs) != 0 {
+            let name = match color_space {
+                forma_render::ColorSpacePreference::HdrExtendedLinear => {
+                    kCGColorSpaceExtendedLinearDisplayP3
+                }
+                forma_render::ColorSpacePreference::DisplayP3 => kCGColorSpaceDisplayP3,
+                forma_render::ColorSpacePreference::SdrSrgb => kCGColorSpaceSRGB,
+            };
+            if name.is_null() {
+                return;
+            }
+            let cs_ptr = CGColorSpaceCreateWithName(name);
+            if !cs_ptr.is_null() {
+                let set_ptr: MsgSendSetPtr = core::mem::transmute(objc_msgSend as *const ());
+                set_ptr(obj, sel_cs, cs_ptr);
+                CGColorSpaceRelease(cs_ptr);
+            }
+        }
+    }
+}
+
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
     unsafe {
@@ -229,6 +298,72 @@ unsafe extern "C" {
 
     /// 释放 `CFTypeRef`。
     pub fn CFRelease(cf: *const c_void);
+
+    fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFStringGetLength(the_string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut core::ffi::c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+}
+
+const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// 读取 iOS `CFLocaleCopyPreferredLanguages()` 首项为 UTF-8 字符串。
+pub(crate) fn query_system_locale() -> Option<String> {
+    // SAFETY: CoreFoundation `CFLocaleCopyPreferredLanguages` follows the Create/Copy rule and
+    // returns either null or a CFArray owned by the caller that must be released once.
+    let arr = unsafe { CFLocaleCopyPreferredLanguages() };
+    if arr.is_null() {
+        return None;
+    }
+    let result = (|| {
+        // SAFETY: `arr` is a non-null CFArray returned by `CFLocaleCopyPreferredLanguages`.
+        let count = unsafe { CFArrayGetCount(arr) };
+        if count <= 0 {
+            return None;
+        }
+        // SAFETY: `0 < count` guarantees index 0 is in bounds; elements are CFString instances.
+        let elem = unsafe { CFArrayGetValueAtIndex(arr, 0) };
+        if elem.is_null() {
+            return None;
+        }
+        // SAFETY: `elem` is a non-null CFString owned by `arr` for the duration of this call.
+        let len = unsafe { CFStringGetLength(elem) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: `elem` is valid and `len >= 0`.
+        let max_len = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CFSTRING_ENCODING_UTF8) };
+        if max_len < 0 {
+            return None;
+        }
+        let cap = usize::try_from(max_len).ok()?.checked_add(1)?;
+        let cap_isize = isize::try_from(cap).ok()?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` provides `cap_isize` writable bytes for the NUL-terminated UTF-8 output.
+        let ok = unsafe {
+            CFStringGetCString(
+                elem,
+                buf.as_mut_ptr().cast::<core::ffi::c_char>(),
+                cap_isize,
+                K_CFSTRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
+    })();
+    // SAFETY: Matches the single owning reference returned by `CFLocaleCopyPreferredLanguages`.
+    unsafe { CFRelease(arr) };
+    result
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -263,6 +398,140 @@ unsafe extern "C" {
 
     /// 解锁基地址。
     pub fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVPixelBuffer, unlock_flags: u32) -> c_int;
+
+    fn CVMetalTextureCacheCreate(
+        allocator: *const CFAllocator,
+        cache_attributes: *const CFDictionary,
+        metal_device: *mut c_void,
+        texture_attributes: *const CFDictionary,
+        cache_out: *mut *mut c_void,
+    ) -> c_int;
+
+    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid native view CoreVideo Metal cache + pure C ObjC runtime (SPEC-V4-06-R1)
+//
+// Zero `objc2` crate: every `objc_msgSend` call is cast to the exact per-selector
+// typed `extern "C" fn(...) -> R` signature (never variadic — arm64 ABI rule).
+// ---------------------------------------------------------------------------
+
+const RTLD_LAZY: c_int = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const core::ffi::c_char, flags: c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const core::ffi::c_char) -> *mut c_void;
+    fn sel_registerName(name: *const core::ffi::c_char) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+/// RAII handle for `CVMetalTextureCacheRef` (`CFRelease` on `Drop`).
+pub(crate) struct OwnedMetalTextureCache(*mut c_void);
+
+impl Drop for OwnedMetalTextureCache {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CVMetalTextureCacheCreate` and is released exactly once.
+            unsafe {
+                CVMetalTextureCacheFlush(self.0, 0);
+                CFRelease(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+impl OwnedMetalTextureCache {
+    /// # Safety
+    /// `metal_device`, when non-null, must point to a valid Objective-C `MTLDevice` object
+    /// alive for the duration of this call.
+    pub(crate) unsafe fn create(metal_device: *mut c_void) -> Result<Self, FormaError> {
+        if metal_device.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "hybrid.ios",
+                "null MTLDevice passed to CVMetalTextureCacheCreate",
+            ));
+        }
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: Caller guarantees `metal_device` is a valid `MTLDevice` and `out` is a valid stack pointer.
+        let rc = unsafe {
+            CVMetalTextureCacheCreate(
+                ptr::null(),
+                ptr::null(),
+                metal_device,
+                ptr::null(),
+                &mut out,
+            )
+        };
+        if rc != K_CVRETURN_SUCCESS || out.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "hybrid.ios",
+                format!("CVMetalTextureCacheCreate failed with CVReturn={rc}"),
+            ));
+        }
+        Ok(Self(out))
+    }
+}
+
+static IOS_WEBKIT_LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn ensure_ios_webkit_loaded() -> bool {
+    *IOS_WEBKIT_LOADED.get_or_init(|| {
+        // SAFETY: Static NUL-terminated framework path with valid `RTLD_LAZY` flag.
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: Static NUL-terminated Objective-C class name.
+        let cls = unsafe { objc_getClass(c"WKWebView".as_ptr()) };
+        if cls.is_null() {
+            // SAFETY: `handle` is non-null from `dlopen` above and will not be kept.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            return false;
+        }
+        // Keep handle open for process lifetime so `WKWebView` metadata stays valid.
+        true
+    })
+}
+
+/// Typed `objc_msgSend` helper for `-(void)setHidden:(BOOL)` using exact arm64 ABI signature.
+///
+/// # Safety
+/// `obj`, when non-null, must point to a valid Objective-C object responding to `setHidden:`
+/// and must be called on the main thread when mutating UIKit/CALayer instances.
+pub(crate) unsafe fn objc_set_hidden(obj: *mut c_void, hidden: bool) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Static NUL-terminated selector name.
+    let sel = unsafe { sel_registerName(c"setHidden:".as_ptr()) };
+    if sel.is_null() {
+        return false;
+    }
+    type MsgSendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, u8);
+    // SAFETY: `objc_msgSend` is cast to the exact non-variadic `-(void)setHidden:(BOOL)` signature
+    // before invocation, avoiding arm64 variadic ABI UB.
+    let f: MsgSendBool = unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj` responds to `setHidden:` on the main thread.
+    unsafe { f(obj, sel, u8::from(hidden)) };
+    true
+}
+
+pub(crate) fn ios_hybrid_runtime_available() -> bool {
+    ensure_ios_webkit_loaded()
 }
 
 #[cfg(all(test, target_os = "ios"))]

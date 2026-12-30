@@ -10,7 +10,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, KeyModifiers, NativeBackdrop, PixelBuffer, PointerButton, Rect};
+use forma_kernel::{
+    ClipboardPayload, CursorIcon, DragDropEvent, EventType, FormaError, KeyModifiers, Modifiers,
+    NativeBackdrop, PixelBuffer, PointerButton, PointerSample, Rect, ScrollDelta,
+};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
@@ -35,6 +38,9 @@ pub struct MacWindow {
     /// GPU 窗口后端(M5d §3;须最先析构以保证 `gpu_layer` 寿命覆盖 `wgpu::Surface`)。
     #[cfg(feature = "gpu")]
     pub gpu_backend: Option<forma_render::GpuWindowBackend>,
+    /// Last `recovery_generation()` for which `CAMetalLayer` colorspace was applied (`SPEC-V4-06-R2`).
+    #[cfg(feature = "gpu")]
+    pub gpu_recovery_gen: u64,
     /// 原生窗口。
     pub window: Retained<NSWindow>,
     /// 内容容器(效果视图与图像视图的父视图)。
@@ -91,9 +97,28 @@ pub struct MacSurface {
     pending_ax_actions: Vec<(forma_kernel::NodeId, AxAction)>,
     /// 挂起的 IME 事件队列。
     pending_ime_events: Vec<ImeEvent>,
+    /// 每窗口跨应用拖放状态机与事件队列。
+    drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    /// 每窗口装饰规格与实时可交互命中矩形（逻辑 dp）。
+    chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
+    /// 活跃系统菜单栏状态项。
+    tray_items: BTreeMap<u64, Retained<objc2_app_kit::NSStatusItem>>,
+    /// 父窗口到子弹出面板 (`NSPanel`) 的映射，父窗关闭时级联销毁。
+    popup_children: BTreeMap<u64, Vec<WindowId>>,
+    /// 壳层句柄 ID 递增器。
+    next_shell_id: u64,
+    /// 跨线程 `TrayHandle::drop` 入队的待销毁 ID，主线程消费。
+    pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
+    vsync: crate::macos::MacVsyncDriver,
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
 }
+
+use forma_kernel::{AxRelation, LiveRegion, RiskTier};
 
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
 #[derive(Clone, Debug, PartialEq)]
@@ -111,9 +136,15 @@ pub struct AxElement {
     /// 节点布局矩形镜像(ADR-010):`[x, y, width, height]`,窗口内容
     /// 左上原点逻辑像素;`None` = 容器矩形占位。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
-/// 内核 `Role as u8` → AX 角色串(E-M12q §2;越界回退 `AXGroup`)。
+/// 内核 `Role as u8` → AX 角色串(E-M12q §2;覆盖 0..=26,越界回退 `AXGroup`)。
 #[must_use]
 pub fn ax_role_string(role: u8) -> &'static str {
     match role {
@@ -131,12 +162,24 @@ pub fn ax_role_string(role: u8) -> &'static str {
         11 => "AXStaticText",
         12 => "AXHeading",
         13 => "AXList",
+        14 => "AXRow",
+        15 => "AXGroup", // Navigation
+        16 => "AXGroup", // Generic
+        17 => "AXProgressIndicator",
+        18 => "AXGroup", // Alert
+        19 => "AXMenu",
+        20 => "AXMenuItem",
+        21 => "AXOutline",
+        22 => "AXGrid",
+        23 => "AXComboBox",
+        24 => "AXHelpTag",
+        25 => "AXTabGroup", // TabList
+        26 => "AXGroup",    // Status
         _ => "AXGroup",
     }
 }
 
-/// `AxStates` 位集 → 状态摘要(E-M12q §2):按位序拼接,空集为空串,
-/// u16 高 8 位未定义位忽略。
+/// `AxStates` 位集 → 状态摘要(E-M12q §2 / `SPEC-V4-06-R4`):按位序拼接 bits `0..=13`,空集为空串。
 #[must_use]
 pub fn ax_states_summary(states: u16) -> String {
     let names = [
@@ -148,6 +191,12 @@ pub fn ax_states_summary(states: u16) -> String {
         "required",
         "readonly",
         "multiselectable",
+        "invalid",
+        "busy",
+        "pressed",
+        "indeterminate",
+        "has_popup",
+        "modal",
     ];
     names
         .iter()
@@ -184,6 +233,29 @@ fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
 /// 判断状态摘要串中是否包含精确状态词（按 `,` 分隔，避免子串误匹配）。
 fn ax_has_state(states: &str, needle: &str) -> bool {
     states.split(',').any(|s| s == needle)
+}
+
+fn format_ax_help(el: &AxElement) -> Option<String> {
+    if el.agent_actions.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = el
+        .agent_actions
+        .iter()
+        .map(|(name, desc, risk)| {
+            let tier = match risk {
+                RiskTier::ReadOnly => "read_only",
+                RiskTier::ReversibleMutation => "reversible",
+                RiskTier::Destructive => "destructive",
+            };
+            if desc.is_empty() {
+                format!("{name} ({tier})")
+            } else {
+                format!("{name}: {desc} ({tier})")
+            }
+        })
+        .collect();
+    Some(parts.join("; "))
 }
 
 /// 推导元素的 `accessibilityValue`（仅对可勾选控件 `Switch`/`Checkbox`/`Radio` 输出 `"1"` / `"0"`；
@@ -225,6 +297,7 @@ fn build_ax_elements(
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
             let el = ffi::FormaAxElement::new(mtm, e.id);
             let identifier = format!("forma-ax-{}", e.id);
+            let help = format_ax_help(e);
             ffi::configure_ax_element(
                 &el,
                 parent,
@@ -238,6 +311,7 @@ fn build_ax_elements(
                 focus == Some(e.id),
                 ax_has_state(&e.states, "selected"),
                 ax_element_value(e, roles.get(&e.id).copied()),
+                help.as_deref(),
                 &identifier,
             );
             // FormaAxElement inherits directly from NSAccessibilityElement.
@@ -272,8 +346,30 @@ impl MacSurface {
             pending_key_modifiers: Vec::new(),
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            drag_trackers: BTreeMap::new(),
+            chrome_specs: BTreeMap::new(),
+            tray_items: BTreeMap::new(),
+            popup_children: BTreeMap::new(),
+            next_shell_id: 1,
+            pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registered_fonts: BTreeMap::new(),
+            vsync: crate::macos::MacVsyncDriver::new(),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
         }
+    }
+
+    /// 返回 macOS VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &crate::macos::MacVsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回 macOS VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut crate::macos::MacVsyncDriver {
+        &mut self.vsync
     }
 
     /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
@@ -282,6 +378,13 @@ impl MacSurface {
             ffi::set_ime_cursor_rect_for_window(active_id.0, rect);
         } else {
             ffi::set_ime_cursor_rect(rect);
+        }
+    }
+
+    /// 更新当前活动窗口的 IME 命中测试快照(`NSTextInputClient::characterIndexForPoint:`)。
+    pub fn update_ime_hit_test(&self, snapshot: Option<forma_runtime::ImeHitTestSnapshot>) {
+        if let Some(active_id) = self.active {
+            ffi::set_ime_hit_test_for_window(active_id.0, snapshot);
         }
     }
 
@@ -301,6 +404,16 @@ impl MacSurface {
                     ShellEvent::CompositionCancelled { id }
                 }
                 ffi::MacImeDispatch::TextInput(text) => ShellEvent::TextInput { id, text },
+                ffi::MacImeDispatch::Command { key, modifiers } => {
+                    self.pending_key_modifiers
+                        .push((id, Some(key), modifiers, true));
+                    self.pending_native.push(NativeEvent::KeyPressed {
+                        id,
+                        key,
+                        shift: modifiers.contains(KeyModifiers::SHIFT),
+                    });
+                    continue;
+                }
             };
             self.pending_shell.push_back(event);
         }
@@ -356,39 +469,52 @@ impl MacSurface {
         ffi::take_menu_commands()
     }
 
-    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
-    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
-        let material = match material {
+    fn apply_backdrop_to_window(
+        &mut self,
+        id: WindowId,
+        region: Rect,
+        radius: f32,
+        material: NativeBackdrop,
+    ) -> bool {
+        let Some(w) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        let ns_material = match material {
             NativeBackdrop::None => {
-                for w in self.windows.values_mut() {
-                    if let Some(effect) = w.effect.take() {
-                        effect.removeFromSuperview();
-                    }
+                if let Some(effect) = w.effect.take() {
+                    effect.removeFromSuperview();
                 }
                 return true;
             }
             NativeBackdrop::Acrylic => NSVisualEffectMaterial::UnderWindowBackground,
             NativeBackdrop::Mica => NSVisualEffectMaterial::Sidebar,
         };
-        for w in self.windows.values_mut() {
-            let effect = match &w.effect {
-                Some(effect) => effect.clone(),
-                None => {
-                    let effect = ffi::make_effect_view(self.mtm, material);
-                    w.container.addSubview_positioned_relativeTo(
-                        &effect,
-                        NSWindowOrderingMode::Below,
-                        Some(&w.view),
-                    );
-                    w.effect = Some(effect.clone());
-                    effect
-                }
-            };
-            effect.setMaterial(material);
-            effect.setFrame(appkit_rect(region, w.height));
-            if radius > 0.0 {
-                ffi::set_rounded(&effect, radius);
+        let effect = match &w.effect {
+            Some(effect) => effect.clone(),
+            None => {
+                let effect = ffi::make_effect_view(self.mtm, ns_material);
+                w.container.addSubview_positioned_relativeTo(
+                    &effect,
+                    NSWindowOrderingMode::Below,
+                    Some(&w.view),
+                );
+                w.effect = Some(effect.clone());
+                effect
             }
+        };
+        effect.setMaterial(ns_material);
+        effect.setFrame(appkit_rect(region, w.height));
+        if radius > 0.0 {
+            ffi::set_rounded(&effect, radius);
+        }
+        true
+    }
+
+    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
+    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
+        let ids: Vec<u64> = self.windows.keys().copied().collect();
+        for id in ids {
+            let _ = self.apply_backdrop_to_window(WindowId(id), region, radius, material);
         }
         true
     }
@@ -413,7 +539,7 @@ impl MacSurface {
         ffi::read_accessibility_snapshot(self.mtm)
     }
 
-    /// 应用窗口壳层规格（标题）到当前活动且已打开的窗口；若无可用窗口返回 `false`。
+    /// 应用窗口壳层规格（标题、无边框/透明标题栏、拖拽区与背景材质）到当前活动窗口。
     pub fn apply_window_chrome(&mut self, spec: &forma_kernel::WindowChromeSpec) -> bool {
         let Some(id) = self.active else {
             return false;
@@ -421,7 +547,7 @@ impl MacSurface {
         if !self.is_open(id) {
             return false;
         }
-        self.set_title(id, &spec.title).is_ok()
+        <Self as crate::shell::OsShell>::apply_window_chrome(self, id, spec).is_ok()
     }
 
     /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
@@ -448,13 +574,40 @@ impl MacSurface {
                     states: ax_states_summary(n.states),
                     action: ax_intent_action(n.intent),
                     rect: n.rect,
+                    live_region: n.live_region,
+                    relations: n.relations_tuples(),
+                    agent_actions: n.agent_action_tuples(),
                 },
                 |el| el.id,
             );
             let layout_changed = self.ax_elements != prev_elements || self.ax_roles != prev_roles;
             let focus_changed = self.ax_focus != prev_focus;
+            let announcements: Vec<(String, LiveRegion)> = decoded
+                .changed
+                .iter()
+                .filter(|n| n.live_region != LiveRegion::Off && !n.name.is_empty())
+                .filter(|n| {
+                    prev_elements
+                        .iter()
+                        .find(|prev| prev.id == n.id)
+                        .is_none_or(|prev| prev.label != n.name)
+                })
+                .map(|n| (n.name.clone(), n.live_region))
+                .collect();
             if layout_changed || focus_changed {
                 self.attach_ax_children(layout_changed, focus_changed);
+            }
+            if let Some(id) = self.active
+                && let Some(win) = self.windows.get(&id.0).filter(|w| w.open)
+            {
+                for (text, live) in announcements {
+                    let priority = if live == LiveRegion::Assertive {
+                        90
+                    } else {
+                        50
+                    };
+                    ffi::post_ax_announcement(&win.container, &text, priority);
+                }
             }
         }
     }
@@ -537,7 +690,69 @@ impl MacSurface {
             self.translate(&event);
         }
         self.drain_ime_dispatches();
+        self.drain_raw_drag_drop_events();
         self.detect_window_changes();
+    }
+
+    fn drain_raw_drag_drop_events(&mut self) {
+        let ids: Vec<u64> = self.windows.keys().copied().collect();
+        for win_id in ids {
+            let raw = ffi::take_drag_drop_events_for_window(win_id);
+            if raw.is_empty() {
+                continue;
+            }
+            let tracker = self.drag_trackers.entry(win_id).or_default();
+            for ev in raw {
+                let _ = tracker.push(ev);
+            }
+        }
+    }
+
+    /// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        ffi::read_pasteboard_payload(self.mtm)
+    }
+
+    /// 写入系统富剪贴板载荷（`NSPasteboard::generalPasteboard`）。
+    ///
+    /// # Errors
+    /// 载荷非法或 AppKit 写入失败时返回 [`FormaError`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        ffi::write_pasteboard_payload(self.mtm, payload)
+    }
+
+    /// 排空指定窗口的跨应用拖放事件（按窗口 ID 隔离）。
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.drain_raw_drag_drop_events();
+        self.drag_trackers
+            .get_mut(&id.0)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
+    }
+
+    /// Constructs and translates a live AppKit `NSEvent` into `pending_native` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    pub fn translate_mouse_event_for_test(
+        &mut self,
+        is_down: bool,
+        x: f64,
+        y: f64,
+        pressure: f32,
+    ) -> bool {
+        let ev_type = if is_down {
+            NSEventType::LeftMouseDown
+        } else {
+            NSEventType::MouseMoved
+        };
+        let Some(event) = ffi::make_mouse_event_for_test(ev_type, x, y, pressure) else {
+            return false;
+        };
+        self.translate(&event);
+        true
     }
 
     fn translate(&mut self, event: &objc2_app_kit::NSEvent) {
@@ -561,30 +776,82 @@ impl MacSurface {
         let height = window.height;
         let (x, y_up) = ffi::event_point(event);
         let y = height - y_up;
+        let mods = ffi::event_modifiers(event);
+        let structured_mods = Modifiers::from_key_modifiers(mods);
+        let make_sample = |button: Option<PointerButton>, x: f32, y: f32| {
+            let (tilt_x, tilt_y) = ffi::event_tilt(event);
+            PointerSample {
+                pointer_id: 0,
+                kind: ffi::event_pointer_kind(event),
+                button,
+                buttons_mask: ffi::event_buttons_mask(),
+                x,
+                y,
+                pressure: ffi::event_pressure(event),
+                tilt_x,
+                tilt_y,
+                twist: ffi::event_rotation(event),
+            }
+            .sanitized()
+        };
         let native = match ffi::event_type(event) {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
+                if ffi::event_type(event) == NSEventType::LeftMouseDown
+                    && let Some((spec, interactive_rects)) = self.chrome_specs.get(&id.0)
+                {
+                    let size = forma_kernel::Size {
+                        width: window.width,
+                        height: window.height,
+                    };
+                    if forma_kernel::resolve_chrome_hit_zone(spec, size, (x, y), interactive_rects)
+                        == forma_kernel::ChromeHitZone::Drag
+                    {
+                        ffi::perform_window_drag(&window.window, event);
+                        return;
+                    }
+                }
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, true));
-                Some(NativeEvent::PointerPressed { id, x, y })
+                Some(NativeEvent::Pointer {
+                    id,
+                    event_type: EventType::PointerDown,
+                    sample: make_sample(Some(button), x, y),
+                    modifiers: structured_mods,
+                })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, false));
-                Some(NativeEvent::PointerReleased { id, x, y })
+                Some(NativeEvent::Pointer {
+                    id,
+                    event_type: EventType::PointerUp,
+                    sample: make_sample(Some(button), x, y),
+                    modifiers: structured_mods,
+                })
             }
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged
-            | NSEventType::MouseMoved => Some(NativeEvent::PointerMoved { id, x, y }),
-            NSEventType::ScrollWheel => Some(NativeEvent::Wheel {
+            | NSEventType::MouseMoved => Some(NativeEvent::Pointer {
+                id,
+                event_type: EventType::PointerMove,
+                sample: make_sample(None, x, y),
+                modifiers: structured_mods,
+            }),
+            NSEventType::ScrollWheel => Some(NativeEvent::Scroll {
                 id,
                 x,
                 y,
-                delta_y: ffi::event_scroll_y(event),
+                delta: ScrollDelta {
+                    dx: ffi::event_scroll_x(event),
+                    dy: ffi::event_scroll_y_canonical(event),
+                    phase: ffi::event_scroll_phase(event),
+                },
+                modifiers: structured_mods,
             }),
             NSEventType::KeyDown => {
                 let mods = ffi::event_modifiers(event);
@@ -751,8 +1018,54 @@ impl MacSurface {
         }
     }
 
+    /// Returns the raw kernel `Role as u8` recorded for `node_id` (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ax_role_for_node(&self, node_id: u64) -> Option<u8> {
+        self.ax_roles.get(&node_id).copied()
+    }
+
+    /// Attaches a `CAMetalLayer` sized via `ffi::physical_dims` and scaled via
+    /// `ffi::set_layer_contents_scale` to `id` (for `tests/macos_main_thread.rs`).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)]
+    pub fn attach_gpu_layer_for_test(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        let (phys_w, phys_h) = ffi::physical_dims(window.width, window.height, window.scale);
+        let layer = ffi::make_metal_layer(f64::from(phys_w), f64::from(phys_h));
+        ffi::set_layer_contents_scale(&layer, f64::from(window.scale));
+        ffi::attach_layer(&window.view, &layer);
+        window.gpu_layer = Some(layer);
+        true
+    }
+
+    /// Clears `gpu_layer` (and `gpu_backend` when `feature = "gpu"`) on `id`
+    /// (for `tests/macos_main_thread.rs`).
+    #[doc(hidden)]
+    pub fn clear_gpu_for_test(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        window.gpu_layer = None;
+        #[cfg(feature = "gpu")]
+        {
+            window.gpu_backend = None;
+        }
+        true
+    }
+
     /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。
     fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        #[cfg(feature = "gpu")]
+        let fallback_cpu = self.gpu_fallback_cpu;
+        #[cfg(feature = "gpu")]
+        let mut gpu_attach_failed = false;
+        #[cfg(feature = "gpu")]
+        let mut gpu_present_failure: Option<bool> = None;
+        #[cfg(feature = "gpu")]
+        let mut gpu_present_ok = false;
         let window = self
             .windows
             .get_mut(&id.0)
@@ -761,7 +1074,7 @@ impl MacSurface {
                 reason: "窗口未打开或已关闭".to_owned(),
             })?;
         #[cfg(feature = "gpu")]
-        if window.gpu_layer.is_some() {
+        if window.gpu_layer.is_some() && !fallback_cpu {
             let (phys_w, phys_h) = ffi::physical_dims(window.width, window.height, window.scale);
             let target_w = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
             let target_h = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
@@ -776,11 +1089,22 @@ impl MacSurface {
                             .ok_or_else(|| FormaError::InvalidOperation {
                                 reason: String::from("GPU 分派竞态:金属层已撤下"),
                             })?;
-                    if let Ok(mut backend) = ffi::attach_gpu_window(layer, target_w, target_h) {
-                        for (&font_id, bytes) in &self.registered_fonts {
-                            backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                    match ffi::attach_gpu_window(layer, target_w, target_h) {
+                        Ok(mut backend) => {
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                            window.gpu_recovery_gen = backend.recovery_generation();
+                            for (&font_id, bytes) in &self.registered_fonts {
+                                backend
+                                    .register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                            }
+                            window.gpu_backend = Some(backend);
                         }
-                        window.gpu_backend = Some(backend);
+                        Err(_) => {
+                            gpu_attach_failed = true;
+                        }
                     }
                 }
                 let damage = window.pending_damage.take();
@@ -789,15 +1113,47 @@ impl MacSurface {
                         Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
                         None => backend.present_bitmap(frame).is_ok(),
                     };
-                    if ok {
-                        return Ok(());
+                    if backend.recovery_generation() != window.gpu_recovery_gen {
+                        if let Some(layer) = window.gpu_layer.as_ref() {
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                        }
+                        window.gpu_recovery_gen = backend.recovery_generation();
                     }
-                    window.gpu_backend = None;
+                    if ok {
+                        gpu_present_ok = true;
+                    } else {
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        window.gpu_backend = None;
+                        gpu_present_failure = Some(exhausted);
+                    }
                 }
             } else {
                 // Skip GPU bitmap attach when caller frame size does not match Retina physical dims.
                 let _ = window.pending_damage.take();
             }
+        }
+        #[cfg(feature = "gpu")]
+        if gpu_present_ok {
+            self.consecutive_gpu_failures = 0;
+            return Ok(());
+        }
+        #[cfg(feature = "gpu")]
+        if gpu_attach_failed {
+            crate::common::record_gpu_surface_failure(
+                &mut self.consecutive_gpu_failures,
+                &mut self.gpu_fallback_cpu,
+                false,
+            );
+        } else if let Some(exhausted) = gpu_present_failure {
+            crate::common::record_gpu_surface_failure(
+                &mut self.consecutive_gpu_failures,
+                &mut self.gpu_fallback_cpu,
+                exhausted,
+            );
         }
         let win_w = if window.width.is_finite() {
             window.width.round().max(0.0) as u32
@@ -820,8 +1176,32 @@ impl MacSurface {
     }
 }
 
+impl MacSurface {
+    fn drain_tray_removals(&mut self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in ids {
+            if let Some(item) = self.tray_items.remove(&id) {
+                ffi::remove_status_item(mtm, &item);
+            }
+        }
+    }
+}
+
 impl Drop for MacSurface {
     fn drop(&mut self) {
+        self.drain_tray_removals();
+        if let Some(mtm) = MainThreadMarker::new() {
+            for (_id, item) in core::mem::take(&mut self.tray_items) {
+                ffi::remove_status_item(mtm, &item);
+            }
+        }
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
         let on_main = MainThreadMarker::new().is_some();
@@ -832,6 +1212,7 @@ impl Drop for MacSurface {
             }
             ffi::clear_menu_for_window(window_id);
             ffi::clear_ime_state_for_window(window_id, idx + 1 == total);
+            ffi::clear_drag_drop_events_for_window(window_id);
         }
         if self.menu_installed && on_main {
             // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
@@ -876,6 +1257,8 @@ impl Surface for MacSurface {
                 gpu_layer,
                 #[cfg(feature = "gpu")]
                 gpu_backend: None,
+                #[cfg(feature = "gpu")]
+                gpu_recovery_gen: 0,
                 width: spec.width as f32,
                 height: spec.height as f32,
                 scale,
@@ -892,11 +1275,28 @@ impl Surface for MacSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        self.drain_tray_removals();
         self.pump_os();
         self.pending_shell.drain(..).collect()
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if !self.windows.contains_key(&id.0) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        // Cascade-close child NSPanel popups in LIFO order before closing the owner window.
+        if let Some(children) = self.popup_children.remove(&id.0) {
+            for child in children.into_iter().rev() {
+                if self.windows.get(&child.0).is_some_and(|w| w.open) {
+                    let _ = self.close(child);
+                }
+            }
+        }
+        for list in self.popup_children.values_mut() {
+            list.retain(|child| *child != id);
+        }
         let Some(window) = self.windows.get_mut(&id.0) else {
             return Err(FormaError::InvalidOperation {
                 reason: "窗口未打开".to_owned(),
@@ -922,6 +1322,9 @@ impl Surface for MacSurface {
         if closed {
             let any_open = self.windows.values().any(|w| w.open);
             ffi::clear_ime_state_for_window(id.0, !any_open);
+            ffi::clear_drag_drop_events_for_window(id.0);
+            self.drag_trackers.remove(&id.0);
+            self.chrome_specs.remove(&id.0);
         }
         if self.active == Some(id) {
             self.active = self
@@ -944,6 +1347,14 @@ impl Surface for MacSurface {
             })?;
         ffi::window_set_title(&window.window, title);
         Ok(())
+    }
+
+    fn update_ime_hit_test(
+        &mut self,
+        id: WindowId,
+        snapshot: Option<forma_runtime::ImeHitTestSnapshot>,
+    ) {
+        ffi::set_ime_hit_test_for_window(id.0, snapshot);
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
@@ -978,12 +1389,178 @@ impl Surface for MacSurface {
             | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
             | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::CLIPBOARD;
+            | PlatformCapabilities::CLIPBOARD
+            | PlatformCapabilities::CURSOR
+            | PlatformCapabilities::WINDOW_CHROME
+            | PlatformCapabilities::NATIVE_POPUP
+            | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::SYSTEM_TRAY;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
             base
         }
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        if !self.windows.contains_key(&id.0) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        ffi::set_cursor(self.mtm, cursor);
+        Ok(())
+    }
+}
+
+impl crate::shell::OsShell for MacSurface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        let Some(win) = self.windows.get(&window.0) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        };
+        if !win.open {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口已关闭".to_owned(),
+            });
+        }
+        let (width, height) = (win.width, win.height);
+        ffi::apply_window_chrome_flags(&win.window, spec);
+        self.set_title(window, &spec.title)?;
+        let _ = self.apply_backdrop_to_window(
+            window,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            0.0,
+            spec.backdrop,
+        );
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.0 = spec.clone();
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        if !self.windows.get(&window.0).is_some_and(|w| w.open) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
+        entry.1 = rects.to_vec();
+        Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        let Some(parent_win) = self.windows.get(&parent.0).filter(|w| w.open) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "父窗口未打开".to_owned(),
+            });
+        };
+        let parent_frame = parent_win.window.frame();
+        let x = parent_frame.origin.x + f64::from(spec.anchor.x);
+        let y = parent_frame.origin.y + parent_frame.size.height
+            - f64::from(spec.anchor.y + spec.anchor.height + spec.height as f32);
+        let scale = parent_win.scale;
+        let id = ffi::alloc_window_id();
+        let (window, container, view) =
+            ffi::create_popup_panel(self.mtm, id, spec.width as f32, spec.height as f32, x, y)?;
+        self.windows.insert(
+            id,
+            MacWindow {
+                #[cfg(feature = "gpu")]
+                gpu_backend: None,
+                #[cfg(feature = "gpu")]
+                gpu_recovery_gen: 0,
+                window,
+                container,
+                view,
+                effect: None,
+                gpu_layer: None,
+                width: spec.width as f32,
+                height: spec.height as f32,
+                scale,
+                focused: false,
+                open: true,
+                pending_damage: None,
+            },
+        );
+        let popup_id = WindowId(id);
+        self.popup_children
+            .entry(parent.0)
+            .or_default()
+            .push(popup_id);
+        Ok(crate::shell::NativePopupHandle {
+            window: popup_id,
+            parent,
+        })
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        let item = ffi::create_status_item(self.mtm, spec)?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        self.tray_items.insert(id, item);
+        Ok(crate::shell::TrayHandle::new(
+            id,
+            Some(std::sync::Arc::clone(&self.pending_tray_removals)),
+        ))
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some(item) = self.tray_items.remove(&id) {
+            ffi::remove_status_item(self.mtm, &item);
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        Ok(ffi::run_save_panel_dialog(self.mtm, spec))
+    }
+}
+
+impl MacSurface {
+    /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
+    pub(crate) fn apply_cursor(&self, cursor: CursorIcon) {
+        ffi::set_cursor(self.mtm, cursor);
     }
 }
 
@@ -997,19 +1574,12 @@ impl PresentTarget for MacSurface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && self
-            .windows
-            .values()
-            .any(|w| w.open && w.gpu_layer.is_some())
+        crate::common::scene_direct_supported(
+            self.windows
+                .values()
+                .any(|w| w.open && w.gpu_layer.is_some()),
+            self.gpu_fallback_cpu,
+        )
     }
 
     fn register_font_bytes(
@@ -1037,11 +1607,18 @@ impl PresentTarget for MacSurface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        self.drain_tray_removals();
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { scene, damage, .. } => {
                 #[cfg(feature = "gpu")]
                 {
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("macOS GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     let target = self
                         .windows
                         .get_mut(&window.0)
@@ -1060,7 +1637,22 @@ impl PresentTarget for MacSurface {
                             ffi::physical_dims(target.width, target.height, target.scale);
                         let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
                         let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
-                        let mut backend = ffi::attach_gpu_window(layer, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(layer, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        ffi::configure_metal_layer_color_space(
+                            layer,
+                            backend.effective_color_space(),
+                        );
+                        target.gpu_recovery_gen = backend.recovery_generation();
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
                         }
@@ -1068,20 +1660,34 @@ impl PresentTarget for MacSurface {
                     }
                     // `GpuWindowBackend::present_frame*` returns `Result<FrameStats, FormaError>`
                     // and increments `skipped_present_count` on transient `Occluded`/`Timeout`.
-                    let outcome = if let Some(backend) = target.gpu_backend.as_mut() {
+                    let (outcome, exhausted) = if let Some(backend) = target.gpu_backend.as_mut() {
                         let skipped_before = backend.skipped_present_count();
                         let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
                         };
-                        res.map(|()| {
-                            scene_direct_present_outcome(
-                                skipped_before,
-                                backend.skipped_present_count(),
-                                damage.len(),
-                            )
-                        })
+                        if backend.recovery_generation() != target.gpu_recovery_gen {
+                            if let Some(layer) = target.gpu_layer.as_ref() {
+                                ffi::configure_metal_layer_color_space(
+                                    layer,
+                                    backend.effective_color_space(),
+                                );
+                            }
+                            target.gpu_recovery_gen = backend.recovery_generation();
+                        }
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (
+                            res.map(|()| {
+                                scene_direct_present_outcome(
+                                    skipped_before,
+                                    backend.skipped_present_count(),
+                                    damage.len(),
+                                )
+                            }),
+                            exhausted,
+                        )
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: String::from("render-gpu-window"),
@@ -1090,6 +1696,13 @@ impl PresentTarget for MacSurface {
                     };
                     if outcome.is_err() {
                         target.gpu_backend = None;
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     return outcome;
                 }
@@ -1214,7 +1827,6 @@ mod tests {
     };
     use crate::macos::ffi;
     use forma_kernel::{AccessibilityTree, NodeId, Role};
-    use objc2::MainThreadMarker;
 
     fn node(index: u32) -> NodeId {
         NodeId {
@@ -1233,18 +1845,6 @@ mod tests {
     }
 
     #[test]
-    fn attach_layer_becomes_view_layer() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let layer = ffi::make_metal_layer(64.0, 48.0);
-        let view = objc2_app_kit::NSView::new(mtm);
-        ffi::attach_layer(&view, &layer);
-        assert!(view.wantsLayer());
-        assert!(view.layer().is_some());
-    }
-
-    #[test]
     fn macos_accesskit_delta_preserves_unchanged_and_removes_deleted() {
         let mut elements: Vec<super::AxElement> = Vec::new();
         let mut focus = None;
@@ -1256,6 +1856,9 @@ mod tests {
             states: super::ax_states_summary(n.states),
             action: super::ax_intent_action(n.intent),
             rect: n.rect,
+            live_region: n.live_region,
+            relations: n.relations_tuples(),
+            agent_actions: n.agent_action_tuples(),
         };
 
         let first = DecodedTreeUpdate {
@@ -1267,6 +1870,9 @@ mod tests {
                     states: 0,
                     intent: 0,
                     rect: Some([0.0, 0.0, 80.0, 32.0]),
+                    live_region: forma_kernel::LiveRegion::Off,
+                    relations: Vec::new(),
+                    agent_actions: Vec::new(),
                 },
                 DecodedNode {
                     id: 20,
@@ -1275,6 +1881,9 @@ mod tests {
                     states: 0,
                     intent: 0,
                     rect: None,
+                    live_region: forma_kernel::LiveRegion::Off,
+                    relations: Vec::new(),
+                    agent_actions: Vec::new(),
                 },
             ],
             removed: Vec::new(),
@@ -1292,6 +1901,9 @@ mod tests {
                 states: 0,
                 intent: 0,
                 rect: None,
+                live_region: forma_kernel::LiveRegion::Off,
+                relations: Vec::new(),
+                agent_actions: Vec::new(),
             }],
             removed: vec![10],
             focus: None,
@@ -1307,11 +1919,60 @@ mod tests {
     }
 
     #[test]
-    fn shared_decoder_works_for_macos_v3() {
+    fn shared_decoder_works_for_macos_v4_with_extended_roles_states_and_metadata() {
+        use forma_kernel::{AxAgentAction, AxRelation, AxStates, LiveRegion, RiskTier};
+
         let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Button, "保存").unwrap();
+        let btn = node(1);
+        let lbl = node(2);
+        tree.register(btn, Role::ProgressBar, "同步中").unwrap();
+        tree.register(lbl, Role::ListItem, "条目").unwrap();
+        tree.update_states(
+            btn,
+            AxStates::INVALID
+                .union(AxStates::BUSY)
+                .union(AxStates::MODAL),
+        )
+        .unwrap();
+        tree.set_live_region(btn, Some(LiveRegion::Polite));
+        tree.set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_agent_actions(
+            btn,
+            vec![AxAgentAction {
+                name: String::from("retry"),
+                description: String::from("重试"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         let update = tree.take_tree_update().unwrap();
-        assert!(decode_tree_update(&forma_runtime::encode_tree_update(&update, &tree)).is_some());
+        let bytes = forma_runtime::encode_tree_update(&update, &tree);
+        let decoded = decode_tree_update(&bytes).unwrap();
+        let packed_btn = (u64::from(btn.index) << 32) | u64::from(btn.generation);
+        let packed_lbl = (u64::from(lbl.index) << 32) | u64::from(lbl.generation);
+        let raw = decoded.changed.iter().find(|n| n.id == packed_btn).unwrap();
+        assert_eq!(super::ax_role_string(Role::ListItem as u8), "AXRow");
+        assert_eq!(
+            super::ax_role_string(Role::ProgressBar as u8),
+            "AXProgressIndicator"
+        );
+        assert_eq!(super::ax_role_string(Role::MenuItem as u8), "AXMenuItem");
+        assert_eq!(super::ax_role_string(Role::ComboBox as u8), "AXComboBox");
+        assert_eq!(super::ax_role_string(Role::Tooltip as u8), "AXHelpTag");
+        assert_eq!(super::ax_states_summary(raw.states), "invalid,busy,modal");
+        assert_eq!(raw.live_region, LiveRegion::Polite);
+        assert_eq!(
+            raw.relations_tuples(),
+            vec![(AxRelation::LabelledBy, packed_lbl)]
+        );
+        assert_eq!(
+            raw.agent_action_tuples(),
+            vec![(
+                String::from("retry"),
+                String::from("重试"),
+                RiskTier::ReversibleMutation
+            )]
+        );
     }
 
     #[test]
@@ -1336,38 +1997,6 @@ mod tests {
             [10.0, 40.0, 30.0, 40.0]
         );
         assert_eq!(super::node_screen_frame(container, None), container);
-    }
-
-    #[cfg(feature = "gpu")]
-    #[test]
-    fn blit_gpu_dispatch_presents_once_and_stays_cached() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = crate::macos::surface::MacSurface::new(mtm);
-        let spec = forma_runtime::WindowSpec {
-            title: String::from("m5d"),
-            width: 64,
-            height: 64,
-            scale_factor: 2.0,
-        };
-        let id = <crate::macos::surface::MacSurface as forma_runtime::Surface>::open(
-            &mut surface,
-            &spec,
-        )
-        .unwrap();
-        {
-            let window = surface.windows.get_mut(&id.0).unwrap();
-            let layer = ffi::make_metal_layer(64.0, 64.0);
-            ffi::attach_layer(&window.view, &layer);
-            window.gpu_layer = Some(layer);
-        }
-        let frame = forma_kernel::PixelBuffer {
-            width: 64,
-            height: 64,
-            rgba: vec![64_u8; 64 * 64 * 4],
-        };
-        surface.blit(id, &frame).unwrap();
     }
 
     #[test]
@@ -1466,6 +2095,9 @@ mod tests {
             states: states.to_owned(),
             action: "AXPress",
             rect: None,
+            live_region: forma_kernel::LiveRegion::Off,
+            relations: Vec::new(),
+            agent_actions: Vec::new(),
         };
         assert_eq!(
             ax_element_value(&checkbox("checked"), Some(Role::Checkbox as u8)),
@@ -1549,187 +2181,6 @@ mod tests {
         assert_eq!(ax_element_value(&checkbox("checked"), None), None);
     }
 
-    #[test]
-    fn tab_ax_element_omits_accessibility_value_on_voiceover() {
-        use forma_kernel::{AccessKitTreeUpdate, AxStates};
-        use forma_runtime::{Surface, WindowSpec};
-        use objc2_app_kit::NSAccessibility;
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("ax-tab-test"),
-                width: 320,
-                height: 240,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-
-        let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Tab, "Overview").unwrap();
-        tree.update_states(node(1), AxStates::SELECTED).unwrap();
-        let update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&update, &tree),
-        });
-        assert_eq!(
-            surface.ax_roles.get(&((1u64 << 32) | 7)),
-            Some(&(Role::Tab as u8))
-        );
-
-        let container = &surface.window_state(id).unwrap().container;
-        let children = container
-            .accessibilityChildren()
-            .expect("children attached");
-        assert_eq!(children.len(), 1);
-        let tab_el = children
-            .objectAtIndex(0)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        assert!(tab_el.isAccessibilitySelected());
-        assert!(tab_el.accessibilityValue().is_none());
-        drop((tab_el, children));
-        surface.close(id).unwrap();
-    }
-
-    #[test]
-    fn apply_accesskit_sets_voiceover_hierarchy_notifications_and_clears_on_close() {
-        use forma_kernel::{AccessKitTreeUpdate, AxStates};
-        use forma_runtime::{Surface, WindowSpec};
-        use objc2_app_kit::NSAccessibility;
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("ax-test"),
-                width: 320,
-                height: 240,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-
-        let mut tree = AccessibilityTree::default();
-        tree.register(node(1), Role::Button, "Submit").unwrap();
-        tree.update_states(node(1), AxStates::DISABLED.union(AxStates::SELECTED))
-            .unwrap();
-        tree.register(node(2), Role::Checkbox, "Agree").unwrap();
-        tree.update_states(node(2), AxStates::CHECKED).unwrap();
-        tree.set_focus(Some(node(1))).unwrap();
-        let update = tree.take_tree_update().unwrap();
-        let bytes = forma_runtime::encode_tree_update(&update, &tree);
-        surface.apply_accesskit(&AccessKitTreeUpdate { serialized: bytes });
-
-        assert_eq!(surface.accessibility_elements().len(), 2);
-        let n1 = (u64::from(node(1).index) << 32) | u64::from(node(1).generation);
-        let n2 = (u64::from(node(2).index) << 32) | u64::from(node(2).generation);
-        assert_eq!(surface.accessibility_focus(), Some(n1));
-
-        let container = &surface.window_state(id).unwrap().container;
-        let children = container
-            .accessibilityChildren()
-            .expect("children attached");
-        assert_eq!(children.len(), 2);
-        let el0 = children
-            .objectAtIndex(0)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        let el1 = children
-            .objectAtIndex(1)
-            .downcast::<objc2_app_kit::NSAccessibilityElement>()
-            .expect("NSAccessibilityElement");
-        assert_eq!(
-            el0.accessibilityIdentifier().unwrap().to_string(),
-            format!("forma-ax-{n1}")
-        );
-        assert!(!el0.isAccessibilityEnabled());
-        assert!(el0.isAccessibilityFocused());
-        assert!(el0.isAccessibilitySelected());
-        assert!(el0.accessibilityValue().is_none());
-        let p0 = el0.accessibilityParent().expect("parent set");
-        assert!(core::ptr::eq(
-            objc2::rc::Retained::as_ptr(&p0).cast::<objc2_app_kit::NSView>(),
-            objc2::rc::Retained::as_ptr(container)
-        ));
-        assert_eq!(
-            el1.accessibilityIdentifier().unwrap().to_string(),
-            format!("forma-ax-{n2}")
-        );
-        assert!(el1.isAccessibilityEnabled());
-        assert!(!el1.isAccessibilityFocused());
-        assert!(!el1.isAccessibilitySelected());
-        assert_eq!(
-            el1.accessibilityValue()
-                .expect("checkbox value")
-                .downcast::<objc2_foundation::NSString>()
-                .expect("NSString")
-                .to_string(),
-            "1"
-        );
-        drop((p0, el0, el1, children));
-
-        // Move focus to node(2) without changing element list.
-        tree.set_focus(Some(node(2))).unwrap();
-        let focus_update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&focus_update, &tree),
-        });
-        assert_eq!(surface.accessibility_focus(), Some(n2));
-
-        // Removing focused node clears focus and updates VoiceOver tree cleanly.
-        tree.unregister(node(2)).unwrap();
-        let remove_update = tree.take_tree_update().unwrap();
-        surface.apply_accesskit(&AccessKitTreeUpdate {
-            serialized: forma_runtime::encode_tree_update(&remove_update, &tree),
-        });
-        assert_eq!(surface.accessibility_focus(), None);
-        assert_eq!(surface.accessibility_elements().len(), 1);
-
-        // Closing the window clears accessibilityChildren from the container.
-        surface.close(id).unwrap();
-        assert!(
-            surface
-                .window_state(id)
-                .unwrap()
-                .container
-                .accessibilityChildren()
-                .is_none_or(|c| c.is_empty())
-        );
-    }
-
-    #[test]
-    fn gpu_skipped_present_count_returns_zero_for_unknown_and_cpu_windows() {
-        use forma_runtime::{Surface, WindowId, WindowSpec};
-
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let mut surface = super::MacSurface::new(mtm);
-        assert_eq!(surface.gpu_skipped_present_count(WindowId(999_999)), 0);
-
-        let id = surface
-            .open(&WindowSpec {
-                title: String::from("gpu-skip-cpu"),
-                width: 64,
-                height: 64,
-                scale_factor: 1.0,
-            })
-            .unwrap();
-        let window = surface.windows.get_mut(&id.0).unwrap();
-        window.gpu_layer = None;
-        #[cfg(feature = "gpu")]
-        {
-            window.gpu_backend = None;
-        }
-        assert_eq!(surface.gpu_skipped_present_count(id), 0);
-        surface.close(id).unwrap();
-    }
-
     #[cfg(feature = "gpu")]
     #[test]
     fn scene_direct_outcome_maps_transient_skip_to_skipped_static() {
@@ -1751,5 +2202,15 @@ mod tests {
             super::scene_direct_present_outcome(2, 2, 3),
             PresentOutcome::PresentedPartial { rects: 3 }
         );
+    }
+
+    #[test]
+    fn mac_vsync_driver_new_reports_valid_refresh_hz_and_drops_cleanly() {
+        use crate::VsyncDriver;
+        use crate::macos::MacVsyncDriver;
+
+        let driver = MacVsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+        drop(driver);
     }
 }

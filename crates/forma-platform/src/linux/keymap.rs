@@ -153,12 +153,28 @@ pub fn translate_raw_event(
             *last_pointer = (px, py);
             Some(NativeEvent::PointerMoved { id, x: px, y: py })
         }
-        RawLinuxEvent::Scroll { dx: _, dy } => Some(NativeEvent::Wheel {
-            id,
-            x: last_pointer.0,
-            y: last_pointer.1,
-            delta_y: dy as f32,
-        }),
+        RawLinuxEvent::Scroll { dx, dy } => {
+            if dx != 0.0 {
+                Some(NativeEvent::Scroll {
+                    id,
+                    x: last_pointer.0,
+                    y: last_pointer.1,
+                    delta: forma_kernel::ScrollDelta {
+                        dx: dx as f32,
+                        dy: dy as f32,
+                        phase: forma_kernel::ScrollPhase::Update,
+                    },
+                    modifiers: forma_kernel::Modifiers::NONE,
+                })
+            } else {
+                Some(NativeEvent::Wheel {
+                    id,
+                    x: last_pointer.0,
+                    y: last_pointer.1,
+                    delta_y: dy as f32,
+                })
+            }
+        }
     }
 }
 
@@ -301,6 +317,20 @@ mod tests {
                 x: 122.0,
                 y: 50.0,
                 delta_y: -3.0,
+            })
+        );
+        assert_eq!(
+            translate_raw_event(id, RawLinuxEvent::Scroll { dx: -12.5, dy: 4.0 }, &mut last),
+            Some(NativeEvent::Scroll {
+                id,
+                x: 122.0,
+                y: 50.0,
+                delta: forma_kernel::ScrollDelta {
+                    dx: -12.5,
+                    dy: 4.0,
+                    phase: forma_kernel::ScrollPhase::Update,
+                },
+                modifiers: forma_kernel::Modifiers::NONE,
             })
         );
         assert_eq!(

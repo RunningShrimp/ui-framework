@@ -230,7 +230,9 @@ impl VisualThemeService {
         let paint_changed = layout_changed
             || self.adaptive_env.glass_opacity.to_bits() != env.glass_opacity.to_bits()
             || self.adaptive_env.reduced_motion != env.reduced_motion
-            || self.adaptive_env.primary_pointer != env.primary_pointer;
+            || self.adaptive_env.primary_pointer != env.primary_pointer
+            || self.adaptive_env.color_scheme != env.color_scheme
+            || self.adaptive_env.contrast_mode != env.contrast_mode;
         let reduced = env.reduced_motion;
         self.adaptive_env = env;
         Ok((layout_changed, paint_changed, reduced))
@@ -342,4 +344,28 @@ pub(crate) fn with_alpha_bytes(rgba: [u8; 4], alpha: u8) -> [u8; 4] {
         (f32::from(rgba[2]) * scale).round() as u8,
         alpha,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use forma_kernel::{ColorScheme, ContrastMode};
+
+    #[test]
+    fn adaptive_env_color_and_contrast_mark_paint_dirty() {
+        let mut visual = VisualThemeService::new();
+        let mut next = visual.adaptive_env.clone();
+        next.color_scheme = ColorScheme::Dark;
+        let (layout_changed, paint_changed, _) = visual.set_adaptive_environment(next).unwrap();
+        assert!(!layout_changed);
+        assert!(paint_changed);
+
+        let mut hc = visual.adaptive_env.clone();
+        hc.contrast_mode = ContrastMode::High;
+        let (layout_changed, paint_changed, _) = visual.set_adaptive_environment(hc).unwrap();
+        assert!(!layout_changed);
+        assert!(paint_changed);
+    }
 }

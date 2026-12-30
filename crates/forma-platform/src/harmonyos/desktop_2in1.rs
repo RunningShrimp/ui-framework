@@ -9,6 +9,10 @@
 
 use forma_kernel::FormaError;
 
+use crate::harmonyos::pc_ffi::{
+    OhosWindowProperties, query_window_avoid_area, query_window_properties,
+    set_window_decor_visible, udmf_roundtrip_probe,
+};
 use crate::harmonyos::stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, TitlebarAvoidRect,
 };
@@ -79,6 +83,38 @@ impl ImmersiveTitlebarChain {
         self.expect_step_index(0, TitlebarStep::DecorHidden)?;
         self.steps.push(TitlebarStep::DecorHidden);
         Ok(())
+    }
+
+    /// 步骤 1（原生委托）：调用 [`set_window_decor_visible`] 后再推进步骤状态机。
+    ///
+    /// 若原生调用返回 `CapabilityDenied` 或其它错误，不会推进已完成步骤。
+    ///
+    /// # Errors
+    /// 透传 [`set_window_decor_visible`] 或 [`Self::step_hide_window_decor`] 错误。
+    pub fn hide_window_decor_native(&mut self, window_id: i32) -> Result<(), FormaError> {
+        set_window_decor_visible(window_id, false)?;
+        self.step_hide_window_decor()
+    }
+
+    /// 通过原生 `OH_WindowManager_GetWindowProperties` 查询窗口属性（`SPEC-V4-02-R2`）。
+    ///
+    /// # Errors
+    /// 透传 [`query_window_properties`] 错误。
+    pub fn query_native_window_properties(
+        window_id: i32,
+    ) -> Result<OhosWindowProperties, FormaError> {
+        query_window_properties(window_id)
+    }
+
+    /// 通过原生 `OH_WindowManager_GetWindowAvoidArea` 查询避让区（`SPEC-V4-02-R2`）。
+    ///
+    /// # Errors
+    /// 透传 [`query_window_avoid_area`] 错误。
+    pub fn query_native_avoid_area(
+        window_id: i32,
+        avoid_area_type: i32,
+    ) -> Result<HarmonySafeInsets, FormaError> {
+        query_window_avoid_area(window_id, avoid_area_type)
     }
 
     /// 步骤 2:`setWindowDecorHeight(height_dp)`。
@@ -302,6 +338,14 @@ impl UdmfDropPayload {
         Ok(())
     }
 
+    /// 通过原生 UDMF (`libudmf.so`) 往返校验载荷（`SPEC-V4-02-R2`）。
+    ///
+    /// # Errors
+    /// 透传 [`udmf_roundtrip_probe`] 错误。
+    pub fn roundtrip_via_native_udmf(&self) -> Result<Self, FormaError> {
+        udmf_roundtrip_probe(self)
+    }
+
     /// 校验并转换为标准化 [`HarmonyDragDropEvent`]。
     ///
     /// # Errors
@@ -315,6 +359,27 @@ impl UdmfDropPayload {
             x: self.point.0,
             y: self.point.1,
         })
+    }
+
+    /// 校验并转换为全平台统一的 [`forma_kernel::DragDropEvent::Drop`]（`SPEC-V4-04-R2`）。
+    ///
+    /// # Errors
+    /// 坐标非有限或 `ClipboardPayload::validate` 失败时返回 [`FormaError::InvalidOperation`]。
+    pub fn into_unified_drop(self) -> Result<forma_kernel::DragDropEvent, FormaError> {
+        if !self.point.0.is_finite() || !self.point.1.is_finite() {
+            return Err(invalid_desktop("UDMF 拖拽坐标含非有限浮点值"));
+        }
+        let payload = forma_kernel::ClipboardPayload {
+            plain_text: self.text,
+            file_uris: self.uri_list,
+            ..forma_kernel::ClipboardPayload::default()
+        };
+        payload.validate()?;
+        Ok(forma_kernel::DragDropEvent::Drop(
+            payload,
+            self.point.0,
+            self.point.1,
+        ))
     }
 }
 
@@ -399,5 +464,36 @@ mod tests {
             point: (0.0, 0.0),
         };
         assert!(empty.into_drag_drop_event().is_err());
+    }
+
+    #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
+    #[test]
+    fn desktop_native_ffi_returns_capability_denied_off_ohos() {
+        let mut chain = ImmersiveTitlebarChain::new(1920.0, 1080.0).unwrap();
+        assert!(matches!(
+            chain.hide_window_decor_native(1),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(chain.completed_steps().is_empty());
+
+        assert!(matches!(
+            ImmersiveTitlebarChain::query_native_window_properties(1),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            ImmersiveTitlebarChain::query_native_avoid_area(1, 0),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let payload = UdmfDropPayload {
+            mime_types: vec!["text/plain".to_owned()],
+            text: Some("hello".to_owned()),
+            uri_list: Vec::new(),
+            point: (10.0, 20.0),
+        };
+        assert!(matches!(
+            payload.roundtrip_via_native_udmf(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

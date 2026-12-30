@@ -721,6 +721,71 @@ fn inspect_node_reports_destructive_intent() {
     assert!(matches!(m.get("intent"), Some(PayloadValue::Str(s)) if s == "destructive"));
 }
 
+#[test]
+fn inspect_node_reports_live_region_relations_and_agent_actions() {
+    use forma_kernel::{AxRelation, LiveRegion, RiskTier};
+
+    let mut engine = FrameEngine::new(viewport());
+    let (root, btn) = sample_tree(&mut engine);
+    engine.register_ax(root, Role::Heading, "Header").unwrap();
+    engine.register_ax(btn, Role::Button, "Delete").unwrap();
+    engine.set_ax_live(btn, Some(LiveRegion::Assertive));
+    engine
+        .set_ax_relation(btn, AxRelation::LabelledBy, Some(root))
+        .unwrap();
+    engine.set_agent_actions(
+        btn,
+        vec![("remove".into(), "Remove item".into(), RiskTier::Destructive)],
+    );
+    let graph = ReactiveGraph::new();
+    let _owner = graph.owner();
+    engine.tick(&graph, root).unwrap();
+
+    let mut hitl = HitlLedger::new();
+    let mut actions = NullActions;
+    let mut server = AxServer::new();
+    let mut ctx = AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+    let out = server
+        .call(
+            &mut ctx,
+            TOOL_INSPECT_NODE,
+            &map(&[("target", PayloadValue::Str("@e2".into()))]),
+        )
+        .unwrap();
+    let PayloadValue::Map(m) = out else {
+        panic!("object expected");
+    };
+    assert_eq!(
+        m.get("live_region"),
+        Some(&PayloadValue::Str("assertive".into()))
+    );
+    let Some(PayloadValue::Map(rels)) = m.get("relations") else {
+        panic!("relations map expected: {m:?}");
+    };
+    assert_eq!(
+        rels.get("labelled_by"),
+        Some(&PayloadValue::Str("@e1".into()))
+    );
+    let Some(PayloadValue::List(acts)) = m.get("agent_actions") else {
+        panic!("agent_actions list expected: {m:?}");
+    };
+    assert_eq!(acts.len(), 1);
+    let PayloadValue::Map(a0) = &acts[0] else {
+        panic!("action map expected");
+    };
+    assert_eq!(a0.get("name"), Some(&PayloadValue::Str("remove".into())));
+    assert_eq!(
+        a0.get("risk"),
+        Some(&PayloadValue::Str("destructive".into()))
+    );
+}
+
 // AX-M10 边界:语义树意图是 P7 发布的镜像——声明之后、首帧之前读到的是上一帧的值。
 #[test]
 fn inspect_node_intent_waits_for_frame_publish() {
@@ -2419,7 +2484,7 @@ fn query_telemetry_reports_structural_memory_watermark() {
         field(memory, "retained_scene_bytes"),
         PayloadValue::Num(_)
     ));
-    assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Null);
+    assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Num(0.0));
 }
 
 // E-M8:默认令牌集下强调色按钮的焦点环按 EI-04 回退取色,审计保持合格。

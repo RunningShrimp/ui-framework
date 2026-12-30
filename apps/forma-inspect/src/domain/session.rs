@@ -195,6 +195,12 @@ pub struct SessionState {
     pub tokens_used: u32,
     /// Compact snapshot token budget.
     pub token_budget: u32,
+    /// Live GPU allocation bytes (`0` on CPU-only targets, never `None`/`null`).
+    pub gpu_bytes: u64,
+    /// Active render backend label (`"cpu"`, `"wgpu_gpu"`, or `"custom"`).
+    pub backend: String,
+    /// Reactive and render batch profiler counters from the latest frame.
+    pub profiler: forma_runtime::ProfilerSnapshot,
 }
 
 impl Default for SessionState {
@@ -211,6 +217,9 @@ impl Default for SessionState {
             node_budget: crate::domain::tree_diff::MAX_COMPACT_NODES,
             tokens_used: 0,
             token_budget: crate::domain::tree_diff::MAX_COMPACT_TOKENS as u32,
+            gpu_bytes: 0,
+            backend: String::from("cpu"),
+            profiler: forma_runtime::ProfilerSnapshot::default(),
         }
     }
 }

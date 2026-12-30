@@ -8,7 +8,8 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use forma_kernel::{
-    CommandTree, FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton,
+    ClipboardPayload, CommandTree, CursorIcon, DragDropEvent, FileDialogRequest, FormaError,
+    KeyModifiers, Modifiers, NativeBackdrop, PointerButton, ScrollDelta, ScrollPhase,
 };
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
@@ -20,7 +21,8 @@ use crate::common::blit::convert_rgba_to_bgra_opaque;
 use crate::common::surface_core::SurfaceCore;
 use crate::win32::decode::{
     AxUpdateDelta, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Win32AxElement, Win32HostAxState,
-    physical_to_logical, push_bounded_fifo, scale_from_dpi, take_ime_end_should_cancel,
+    Win32VsyncDriver, physical_to_logical, push_bounded_fifo, scale_from_dpi,
+    take_ime_end_should_cancel,
 };
 use crate::win32::ffi;
 
@@ -40,8 +42,13 @@ struct WindowImeState {
 pub struct Win32Surface {
     #[cfg(feature = "gpu")]
     gpu_backends: BTreeMap<u64, forma_render::GpuWindowBackend>,
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
     core: SurfaceCore<isize>,
     open_windows: BTreeMap<u64, isize>,
+    vsync: Win32VsyncDriver,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
     ime_states: BTreeMap<u64, WindowImeState>,
@@ -56,6 +63,13 @@ pub struct Win32Surface {
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     clipboard_authorized: bool,
     file_dialog_authorized: bool,
+    drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    tray_items: BTreeMap<u64, (isize, u32)>,
+    hotkey_items: BTreeMap<u64, (isize, i32)>,
+    pending_hotkey_triggers: VecDeque<u64>,
+    next_shell_id: u64,
+    pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -64,8 +78,16 @@ impl Default for Win32Surface {
         Self {
             #[cfg(feature = "gpu")]
             gpu_backends: BTreeMap::new(),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
             core: SurfaceCore::default(),
             open_windows: BTreeMap::new(),
+            vsync: Win32VsyncDriver::monotonic_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::DisplayHandleUnavailable,
+            ),
             bgra: Vec::new(),
             ime: crate::ImeBridgeState::default(),
             ime_states: BTreeMap::new(),
@@ -81,6 +103,13 @@ impl Default for Win32Surface {
             // Match pre-Wave-25 behavior and Win32ShellBridge::default().
             clipboard_authorized: true,
             file_dialog_authorized: false,
+            drag_trackers: BTreeMap::new(),
+            tray_items: BTreeMap::new(),
+            hotkey_items: BTreeMap::new(),
+            pending_hotkey_triggers: VecDeque::new(),
+            next_shell_id: 1,
+            pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             _not_send_sync: PhantomData,
         }
     }
@@ -100,6 +129,13 @@ impl std::fmt::Debug for Win32Surface {
 
 impl Drop for Win32Surface {
     fn drop(&mut self) {
+        self.drain_shell_removals();
+        for (_id, (hwnd, uid)) in core::mem::take(&mut self.tray_items) {
+            let _ = ffi::remove_tray_icon(hwnd, uid);
+        }
+        for (_id, (hwnd, hkid)) in core::mem::take(&mut self.hotkey_items) {
+            let _ = ffi::unregister_global_hotkey(hwnd, hkid);
+        }
         // Release GPU surfaces before destroying any owning HWNDs.
         #[cfg(feature = "gpu")]
         {
@@ -112,10 +148,75 @@ impl Drop for Win32Surface {
 }
 
 impl Win32Surface {
+    fn drain_shell_removals(&mut self) {
+        let tray_ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in tray_ids {
+            if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
+                let _ = ffi::remove_tray_icon(hwnd, uid);
+            }
+        }
+        let hotkey_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in hotkey_ids {
+            if let Some((hwnd, hkid)) = self.hotkey_items.remove(&id) {
+                let _ = ffi::unregister_global_hotkey(hwnd, hkid);
+            }
+        }
+    }
+
+    fn cleanup_shell_items_for_hwnd(&mut self, hwnd: isize) {
+        let tray_ids: Vec<u64> = self
+            .tray_items
+            .iter()
+            .filter(|(_, (owner, _))| *owner == hwnd)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in tray_ids {
+            if let Some((owner, uid)) = self.tray_items.remove(&id) {
+                let _ = ffi::remove_tray_icon(owner, uid);
+            }
+        }
+        let hotkey_ids: Vec<u64> = self
+            .hotkey_items
+            .iter()
+            .filter(|(_, (owner, _))| *owner == hwnd)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in hotkey_ids {
+            if let Some((owner, hkid)) = self.hotkey_items.remove(&id) {
+                let _ = ffi::unregister_global_hotkey(owner, hkid);
+            }
+        }
+    }
+
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
+    }
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
-        Ok(Self::default())
+        let mut surface = Self::default();
+        surface.vsync = Win32VsyncDriver::new();
+        Ok(surface)
+    }
+
+    /// 返回 Win32 VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &Win32VsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回 Win32 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut Win32VsyncDriver {
+        &mut self.vsync
     }
 
     /// 查询当前 Windows 系统应用主题是否为深色模式(`AppsUseLightTheme == 0`,失败回退 `false`)。
@@ -320,6 +421,48 @@ impl Win32Surface {
         ffi::write_clipboard_text(hwnd, text, self.clipboard_authorized)
     }
 
+    /// 读取系统富剪贴板载荷（`CF_UNICODETEXT` / `HTML Format` / `CF_DIBV5|CF_DIB` / `CF_HDROP`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self, id: WindowId) -> Option<ClipboardPayload> {
+        if !self.clipboard_authorized {
+            return None;
+        }
+        let hwnd = self.core.open_handle(id, "Win32").ok()?;
+        ffi::read_clipboard_payload(hwnd)
+    }
+
+    /// 原子写入系统富剪贴板载荷。
+    pub fn write_clipboard_payload(
+        &self,
+        id: WindowId,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::write_clipboard_payload(hwnd, payload, self.clipboard_authorized)
+    }
+
+    /// 排空指定窗口的 OLE `IDropTarget` 跨应用拖放事件。
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.pump_os();
+        self.drag_trackers
+            .get_mut(&id.0)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
+    }
+
+    /// 仅供 `tests/win32_clipboard.rs` 验证 `IDropTarget` 虚表序列。
+    #[doc(hidden)]
+    pub fn probe_drop_target_sequence(
+        &self,
+        id: WindowId,
+        uris: &[String],
+        x: i32,
+        y: i32,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::probe_drop_target_sequence(hwnd, id.0, uris, x, y)
+    }
+
     /// 打开 Win32 原生文件对话框（默认拒绝未授权上下文）。
     pub fn open_file_dialog(
         &self,
@@ -338,6 +481,17 @@ impl Win32Surface {
         }
         for ev in ffi::drain_env_events() {
             push_bounded_fifo(&mut self.env_events, ev, MAX_ENV_EVENT_QUEUE);
+        }
+        for hkid in ffi::drain_hotkey_events() {
+            if let Some((&logical_id, _)) =
+                self.hotkey_items.iter().find(|(_, (_, id))| *id == hkid)
+            {
+                push_bounded_fifo(
+                    &mut self.pending_hotkey_triggers,
+                    logical_id,
+                    MAX_ENV_EVENT_QUEUE,
+                );
+            }
         }
     }
 
@@ -441,11 +595,35 @@ impl Win32Surface {
                 native_event = Some(NativeEvent::PointerReleased { id, x: lx, y: ly });
             }
             ffi::RawKind::Wheel { x, y, delta_y } => {
-                native_event = Some(NativeEvent::Wheel {
+                // Negate Win32 WM_MOUSEWHEEL polarity (+120 = scroll up) to canonical +dy = scroll down.
+                native_event = Some(NativeEvent::Scroll {
                     id,
                     x: x / ptr_scale,
                     y: y / ptr_scale,
-                    delta_y,
+                    delta: ScrollDelta {
+                        dx: 0.0,
+                        dy: -delta_y,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::from_key_modifiers(self.last_modifiers),
+                });
+            }
+            ffi::RawKind::Wheel2D {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                native_event = Some(NativeEvent::Scroll {
+                    id,
+                    x: x / ptr_scale,
+                    y: y / ptr_scale,
+                    delta: ScrollDelta {
+                        dx: delta_x,
+                        dy: delta_y,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::from_key_modifiers(self.last_modifiers),
                 });
             }
             ffi::RawKind::KeyDown { key, modifiers } => {
@@ -534,6 +712,9 @@ impl Win32Surface {
             ffi::RawKind::SemanticAction { node_id, action } => {
                 self.ax_state.push_semantic_action(node_id, action);
             }
+            ffi::RawKind::DragDrop { event } => {
+                let _ = self.drag_trackers.entry(id.0).or_default().push(event);
+            }
         }
         if let Some(ev) = shell_event {
             self.core.push_event(ev);
@@ -586,6 +767,7 @@ impl Surface for Win32Surface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        self.drain_shell_removals();
         self.pump_os();
         self.core.drain_events()
     }
@@ -600,9 +782,11 @@ impl Surface for Win32Surface {
             }
             self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
+            self.drag_trackers.remove(&id.0);
             if self.open_windows.is_empty() {
                 self.ax_state.clear();
             }
+            self.cleanup_shell_items_for_hwnd(hwnd);
             ffi::destroy(id.0, hwnd);
         }
         Ok(())
@@ -634,17 +818,170 @@ impl Surface for Win32Surface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        let base = PlatformCapabilities::PRESENT_PIXELS
-            | PlatformCapabilities::MULTI_WINDOW
-            | PlatformCapabilities::IME
-            | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::ACCESSIBILITY;
-        if cfg!(feature = "gpu") {
-            base | PlatformCapabilities::GPU_SURFACE
-        } else {
-            base
+        crate::win32::decode::win32_shell_capabilities(
+            !self.tray_items.is_empty(),
+            cfg!(feature = "gpu"),
+        )
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::set_window_cursor(hwnd, cursor);
+        Ok(())
+    }
+}
+
+impl crate::shell::OsShell for Win32Surface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        let _ = self.core.set_title_checked(window, &spec.title, "Win32")?;
+        ffi::set_title(hwnd, &spec.title);
+        ffi::apply_window_chrome_cache(hwnd, spec);
+        let _ = self.set_backdrop(window, spec.backdrop);
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::set_chrome_interactive_rects(hwnd, rects);
+        Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        let parent_hwnd = self.core.open_handle(parent, "Win32")?;
+        let win_spec = WindowSpec::new("", spec.width.max(1), spec.height.max(1));
+        let mut created_hwnd = 0isize;
+        let id = self
+            .core
+            .insert_window_with(0isize, &win_spec, false, |win_id| {
+                let hwnd = ffi::create_popup_window(
+                    parent_hwnd,
+                    win_id.0,
+                    spec.anchor.x,
+                    spec.anchor.y + spec.anchor.height,
+                    spec.width,
+                    spec.height,
+                )?;
+                created_hwnd = hwnd;
+                Ok(hwnd)
+            })?;
+        self.open_windows.insert(id.0, created_hwnd);
+        Ok(crate::shell::NativePopupHandle { window: id, parent })
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        let Some(first_id) = self.first_open_window() else {
+            return Err(FormaError::InvalidOperation {
+                reason: "Win32 tray requires an open owner window".to_owned(),
+            });
+        };
+        let hwnd = self.core.open_handle(first_id, "Win32")?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let uid = (id & 0xFFFF_FFFF) as u32;
+        ffi::create_tray_icon(hwnd, uid, &spec.tooltip)?;
+        self.tray_items.insert(id, (hwnd, uid));
+        Ok(crate::shell::TrayHandle::new(
+            id,
+            Some(std::sync::Arc::clone(&self.pending_tray_removals)),
+        ))
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
+            ffi::remove_tray_icon(hwnd, uid)?;
         }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        let hwnd = self
+            .first_open_window()
+            .and_then(|w| self.handle(w))
+            .unwrap_or(0);
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let hkid = (id & 0x7FFF_FFFF) as i32;
+        ffi::register_global_hotkey(hwnd, hkid, &spec.shortcut)?;
+        self.hotkey_items.insert(id, (hwnd, hkid));
+        Ok(crate::shell::GlobalHotkeyHandle::new(
+            id,
+            spec.shortcut.clone(),
+            Some(std::sync::Arc::clone(&self.pending_hotkey_removals)),
+        ))
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hwnd, hkid)) = self.hotkey_items.remove(&id) {
+            ffi::unregister_global_hotkey(hwnd, hkid)?;
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        let hwnd = self
+            .first_open_window()
+            .and_then(|w| self.handle(w))
+            .unwrap_or(0);
+        ffi::save_file_dialog(hwnd, spec)
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        spec.validate()?;
+        let Some((&(hwnd, uid))) = self.tray_items.values().next() else {
+            return Err(forma_runtime::capability_denied(
+                "notifications",
+                "Win32 balloon notification requires an active tray item",
+            ));
+        };
+        ffi::send_balloon_notification(
+            hwnd,
+            uid,
+            &spec.title,
+            spec.subtitle.as_deref(),
+            &spec.body,
+            spec.silent,
+        )
     }
 }
 
@@ -655,16 +992,7 @@ impl PresentTarget for Win32Surface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && !self.open_windows.is_empty()
+        crate::common::scene_direct_supported(!self.open_windows.is_empty(), self.gpu_fallback_cpu)
     }
 
     fn register_font_bytes(
@@ -690,6 +1018,7 @@ impl PresentTarget for Win32Surface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        self.drain_shell_removals();
         let pixels = match frame {
             PresentFrame::CpuPixels { pixels, .. } => pixels,
             PresentFrame::SceneDirect {
@@ -736,27 +1065,54 @@ impl PresentTarget for Win32Surface {
                         }
                         (target.handle, pw, ph)
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("Win32 GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if !self.gpu_backends.contains_key(&window.0) {
-                        let mut backend = ffi::attach_gpu_window(hwnd, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(hwnd, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
                         }
                         self.gpu_backends.insert(window.0, backend);
                     }
-                    let result = if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
-                        if damage.is_empty() {
-                            backend.present_frame(&scene).map(|_| ())
+                    let (result, exhausted) =
+                        if let Some(backend) = self.gpu_backends.get_mut(&window.0) {
+                            let res = if damage.is_empty() {
+                                backend.present_frame(&scene).map(|_| ())
+                            } else {
+                                backend.present_frame_damaged(&scene, &damage).map(|_| ())
+                            };
+                            let exhausted = backend.device_recovery_state()
+                                == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                            (res, exhausted)
                         } else {
-                            backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
-                    } else {
-                        return Err(FormaError::CapabilityDenied {
-                            extension: String::from("render-gpu-window"),
-                            reason: String::from("GPU backend unavailable"),
-                        });
-                    };
+                            return Err(FormaError::CapabilityDenied {
+                                extension: String::from("render-gpu-window"),
+                                reason: String::from("GPU backend unavailable"),
+                            });
+                        };
                     if result.is_err() {
                         self.gpu_backends.remove(&window.0);
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {
@@ -1500,5 +1856,13 @@ mod tests {
         surface.close(w2).expect("close w2");
         assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), None);
         assert_eq!(ffi::default_ime_cursor_rect_for_test(), None);
+    }
+
+    #[test]
+    fn win32_vsync_driver_new_reports_valid_refresh_hz() {
+        use crate::VsyncDriver;
+
+        let driver = Win32VsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
     }
 }

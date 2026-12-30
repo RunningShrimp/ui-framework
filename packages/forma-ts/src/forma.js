@@ -78,6 +78,7 @@
 
   const NODE_KIND_MAP = buildLookup(IR.NODE_KIND);
   const OVERLAY_KIND_MAP = buildLookup(IR.OVERLAY_KIND);
+  const ICON_ID_MAP = buildLookup(IR.ICON_ID);
   const ROLE_MAP = buildLookup(IR.ROLE, { input: "TextInput" });
   const COLOR_ROLE_MAP = buildLookup(IR.COLOR_ROLE);
   const COLOR_ROLE_COUNT = Object.keys(IR.COLOR_ROLE).length;
@@ -648,6 +649,8 @@
   const rxEvalStack = [];
   const rxFlushUndo = new Map();
   const rxFlushParticipants = new Set();
+  const rxDirtyQueue = [];
+  const rxDirtySet = new Set();
   let rxNextOwnerId = 1;
   let rxNextNodeId = 1;
   let rxNextSeq = 0;
@@ -655,6 +658,39 @@
   let currentOwner = 0;
   let flushActive = false;
   let flushRound = 0;
+  let lastFlushVisited = 0;
+
+  function enqueueDirtyEffect(node) {
+    if (!node || node.disposed || node.tag !== RX_EFFECT || node.state === RX_CLEAN) return;
+    if (rxDirtySet.has(node.id)) return;
+    rxDirtySet.add(node.id);
+    rxDirtyQueue.push(node);
+  }
+
+  function pruneDirtyQueue(extra) {
+    const survivors = [];
+    rxDirtySet.clear();
+    for (let i = 0; i < rxDirtyQueue.length; i += 1) {
+      const n = rxDirtyQueue[i];
+      if (n && !n.disposed && n.tag === RX_EFFECT && n.state !== RX_CLEAN && !rxDirtySet.has(n.id)) {
+        rxDirtySet.add(n.id);
+        survivors.push(n);
+      }
+    }
+    if (extra) {
+      for (let i = 0; i < extra.length; i += 1) {
+        const n = extra[i];
+        if (n && !n.disposed && n.tag === RX_EFFECT && n.state !== RX_CLEAN && !rxDirtySet.has(n.id)) {
+          rxDirtySet.add(n.id);
+          survivors.push(n);
+        }
+      }
+    }
+    rxDirtyQueue.length = 0;
+    for (let i = 0; i < survivors.length; i += 1) {
+      rxDirtyQueue.push(survivors[i]);
+    }
+  }
 
   rxOwners.set(0, { depth: 0, children: [], nodes: [] });
 
@@ -817,9 +853,11 @@
         if (entry.direct) {
           node.state = RX_DIRTY;
           if (flushActive) rxFlushParticipants.add(node.id);
+          enqueueDirtyEffect(node);
         } else if (node.state === RX_CLEAN) {
           node.state = RX_CHECK;
           if (flushActive) rxFlushParticipants.add(node.id);
+          enqueueDirtyEffect(node);
         }
       } else if (node.tag === RX_MEMO) {
         if (node.state === RX_CLEAN) node.state = RX_CHECK;
@@ -888,7 +926,13 @@
         if (node.tag === RX_MEMO && changed) {
           for (let i = 0; i < node.subs.length; i += 1) {
             const sub = rxNodes.get(node.subs[i]);
-            if (sub && sub.state === RX_CLEAN) sub.state = RX_CHECK;
+            if (sub && sub.state === RX_CLEAN) {
+              sub.state = RX_CHECK;
+              if (sub.tag === RX_EFFECT) {
+                if (flushActive) rxFlushParticipants.add(sub.id);
+                enqueueDirtyEffect(sub);
+              }
+            }
           }
         }
       } else if (node.tag === RX_MEMO) {
@@ -1004,38 +1048,49 @@
     if (flushActive) return;
     flushActive = true;
     flushRound = 0;
+    lastFlushVisited = 0;
     rxFlushUndo.clear();
     rxFlushParticipants.clear();
+    let currentCandidates = null;
     try {
-      while (true) {
+      while (rxDirtyQueue.length > 0) {
+        const batch = rxDirtyQueue.splice(0, rxDirtyQueue.length);
+        rxDirtySet.clear();
         const candidates = [];
-        rxNodes.forEach(function (node) {
+        for (let i = 0; i < batch.length; i += 1) {
+          const node = batch[i];
+          lastFlushVisited += 1;
           if (!node.disposed && node.tag === RX_EFFECT && node.state !== RX_CLEAN) {
             candidates.push(node);
           }
-        });
-        if (candidates.length === 0) break;
+        }
+        if (candidates.length === 0) continue;
+        currentCandidates = candidates;
         if (flushRound >= MAX_REACTIVE_DEPTH) {
           throw rollbackFlush(candidates.map(function (n) { return n.id; }));
         }
         flushRound += 1;
-        const depthCache = new Map();
-        const visiting = new Set();
-        candidates.sort(function (a, b) {
-          if (a.ownerDepth !== b.ownerDepth) return a.ownerDepth - b.ownerDepth;
-          const da = depDepth(a.id, depthCache, visiting);
-          const db = depDepth(b.id, depthCache, visiting);
-          if (da !== db) return da - db;
-          return a.seq - b.seq;
-        });
+        if (candidates.length > 1) {
+          const depthCache = new Map();
+          const visiting = new Set();
+          candidates.sort(function (a, b) {
+            if (a.ownerDepth !== b.ownerDepth) return a.ownerDepth - b.ownerDepth;
+            const da = depDepth(a.id, depthCache, visiting);
+            const db = depDepth(b.id, depthCache, visiting);
+            if (da !== db) return da - db;
+            return a.seq - b.seq;
+          });
+        }
         for (let i = 0; i < candidates.length; i += 1) {
           stabilizeNode(candidates[i], false);
         }
+        currentCandidates = null;
       }
     } catch (err) {
       if (err && err.code === "ReactiveCycleDetected") {
         rollbackFlush(err.__rxCycleIds || []);
       }
+      pruneDirtyQueue(currentCandidates);
       throw err;
     } finally {
       rxFlushUndo.clear();
@@ -1178,6 +1233,7 @@
     if (flushActive) {
       runEval(node);
     } else {
+      enqueueDirtyEffect(node);
       flushRx();
     }
   }
@@ -2422,6 +2478,1115 @@
     return Modifier.new().customPaint(itemsOrCallback);
   }
 
+  // -------------------------------------------------------------------------
+  // Thin stateless Forma-TS widget catalog wrappers (SPEC-V4-05-R2 / ADR-017)
+  // -------------------------------------------------------------------------
+  function restArgs(args, start) {
+    const out = [];
+    for (let i = start; i < args.length; i += 1) {
+      if (Array.isArray(args[i])) {
+        for (let j = 0; j < args[i].length; j += 1) {
+          if (args[i][j] != null) out.push(args[i][j]);
+        }
+      } else if (args[i] != null) {
+        out.push(args[i]);
+      }
+    }
+    return out;
+  }
+
+  function nonEmptyName(p, fallback) {
+    const candidates = [p.name, p.label, p.title, p.anchorLabel, fallback];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const c = candidates[i];
+      if (c != null && String(c).length > 0) return String(c);
+    }
+    return String(fallback || "widget");
+  }
+
+  function mergeAxStates(base, addBits, clearBits) {
+    const start = base == null ? 0 : validateAxStates(base);
+    const add = addBits == null ? 0 : validateAxStates(addBits);
+    const clr = clearBits == null ? 0 : validateAxStates(clearBits);
+    return validateAxStates((start & ~clr) | add);
+  }
+
+  function widgetBox(role, defaultName, props, defaults, children) {
+    const p = props || {};
+    const d = defaults || {};
+    const axStates = (p.axStates != null || d.axStates != null)
+      ? mergeAxStates(p.axStates, d.axStates || 0, 0)
+      : undefined;
+    const merged = Object.assign({}, d, p, {
+      role: role,
+      name: nonEmptyName(p, defaultName),
+      axStates: axStates,
+    });
+    return h("view", merged, children || []);
+  }
+
+  function widgetOverlay(overlayKind, overlayRole, defaultName, props, defaults, children) {
+    const p = props || {};
+    const d = defaults || {};
+    const isOpen = p.open !== undefined ? Boolean(p.open) : true;
+    const name = nonEmptyName(p, defaultName);
+    const mergedAx = (p.axStates != null || d.axStates != null)
+      ? mergeAxStates(p.axStates, d.axStates || 0, 0)
+      : undefined;
+    const rootProps = {
+      key: p.key,
+      role: "Generic",
+      name: name + " Scrim",
+      direction: "column",
+      surface: isOpen && d.modalScrim ? "scrim" : undefined,
+    };
+    if (!isOpen) return h("view", rootProps);
+    const overlayProps = Object.assign({}, d, p, {
+      key: undefined,
+      role: overlayRole,
+      name: name,
+      axStates: mergedAx,
+      overlayKind: overlayKind,
+      onOverlayClose: p.onOverlayClose !== undefined ? p.onOverlayClose : p.onClose,
+    });
+    return h("view", rootProps, h("overlay", overlayProps, children || []));
+  }
+
+  function widgetActionControl(role, defaultName, props, defaults, children) {
+    const p = props || {};
+    const d = defaults || {};
+    const axStates = mergeAxStates(p.axStates, d.axStates || 0, 0);
+    const merged = Object.assign({}, d, p, {
+      role: role,
+      name: nonEmptyName(p, defaultName),
+      axStates: axStates,
+      onTrigger: p.onTrigger !== undefined ? p.onTrigger : d.onTrigger,
+      disabled: p.disabled !== undefined ? p.disabled : d.disabled,
+      intent: p.intent !== undefined ? p.intent : d.intent,
+    });
+    return h("view", merged, children || []);
+  }
+
+  function widgetTextInput(role, defaultName, props, defaults, extraChildren) {
+    const p = props || {};
+    const d = defaults || {};
+    const name = nonEmptyName(p, defaultName);
+    const axStates = mergeAxStates(p.axStates, d.axStates || 0, 0);
+    const val = p.value != null ? String(p.value) : (p.query != null ? String(p.query) : "");
+    const inputNode = input({
+      key: "input",
+      name: name,
+      value: val,
+      multiline: Boolean(d.multiline || p.multiline),
+      height: p.height,
+      onTrigger: p.onTrigger,
+    });
+    const kids = [inputNode].concat(extraChildren || []);
+    return widgetBox(
+      role,
+      name,
+      Object.assign({}, p, { axStates: axStates, onTrigger: undefined }),
+      Object.assign({ direction: d.direction || "row", align: "center", gap: 6 }, d),
+      kids
+    );
+  }
+
+  function widgetItemsBar(role, defaultName, items, props, defaults, itemBuilder, extraChildren) {
+    const list = Array.isArray(items) ? items : [];
+    const built = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const node = itemBuilder(list[i], i);
+      if (node != null) built.push(node);
+    }
+    return widgetBox(role, defaultName, props, defaults, built.concat(extraChildren || []));
+  }
+
+  function widgetIcon(id, props) {
+    resolveEnum(ICON_ID_MAP, id, "icon id");
+    const p = props || {};
+    const size = p.size == null ? 16 : p.size;
+    const hasLabel = typeof p.label === "string" && p.label.length > 0;
+    let mod = p.modifier instanceof Modifier ? p.modifier : Modifier.new();
+    if (p.color !== undefined && p.color !== null) mod = mod.foreground(p.color);
+    if (p.customPaint !== undefined && p.customPaint !== null) mod = mod.customPaint(p.customPaint);
+    const viewProps = Object.assign({}, p, {
+      color: undefined,
+      customPaint: undefined,
+      modifier: mod,
+      width: size,
+      height: size,
+      shrink: false,
+      role: hasLabel ? "Image" : "Generic",
+      name: hasLabel ? p.label : "",
+    });
+    return h("view", viewProps);
+  }
+
+  function Accordion(props) {
+    const p = props || {};
+    const expanded = Boolean(p.expanded);
+    const label = nonEmptyName(p, "Accordion");
+    const hdrAx = mergeAxStates(p.axStates, expanded ? IR.AX_STATE.EXPANDED : 0, 0);
+    const hdr = widgetActionControl(
+      "Button",
+      label,
+      { key: "header", name: label, axStates: hdrAx, onTrigger: p.onToggle || p.onTrigger },
+      { direction: "row", align: "center", gap: 8 },
+      [text(p.title != null ? String(p.title) : label, { key: "title" })]
+    );
+    const kids = expanded ? [hdr].concat(restArgs(arguments, 1)) : [hdr];
+    return widgetBox("Generic", label, Object.assign({}, p, { axStates: hdrAx, onTrigger: undefined }), { direction: "column", gap: 4 }, kids);
+  }
+
+  function AdaptiveShell(props) {
+    const p = props || {};
+    const dir = (p.direction === "row" || p.direction === "column") ? p.direction : (p.compact ? "column" : "row");
+    return widgetBox("Generic", "AdaptiveShell", Object.assign({}, p, { direction: dir }), { gap: 8 }, restArgs(arguments, 1));
+  }
+
+  function AlertBanner(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "title" }));
+    if (p.message != null) kids.push(caption(String(p.message), { key: "message" }));
+    if (typeof p.onDismiss === "function") {
+      kids.push(button("Dismiss", { key: "dismiss", name: "Dismiss", onTrigger: p.onDismiss }));
+    }
+    return widgetBox("Alert", "AlertBanner", p, { direction: "column", gap: 4, padding: 12 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function Avatar(props) {
+    const p = props || {};
+    const size = p.size == null ? 32 : p.size;
+    const kids = p.initials != null ? [caption(String(p.initials), { key: "initials" })] : [];
+    return widgetBox("Image", "Avatar", p, { width: size, height: size, align: "center", justify: "center" }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function AvatarGroup(props) {
+    const p = props || {};
+    const items = Array.isArray(p.items) ? p.items : [];
+    const max = Number.isFinite(p.maxVisible) && p.maxVisible >= 0 ? Math.floor(p.maxVisible) : items.length;
+    return widgetItemsBar(
+      "Generic",
+      "AvatarGroup",
+      items.slice(0, max),
+      p,
+      { direction: "row", gap: 4, align: "center" },
+      function (it, i) {
+        const spec = typeof it === "string" ? { name: it, initials: it } : (it || {});
+        return Avatar(Object.assign({ key: "av-" + i }, spec));
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Badge(props) {
+    const p = props || {};
+    const kids = p.label != null ? [caption(String(p.label), { key: "label" })] : [];
+    return widgetBox("Generic", "Badge", p, { direction: "row", align: "center", padding: { top: 2, right: 6, bottom: 2, left: 6 } }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function BottomNavigationBar(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "TabList",
+      "BottomNavigationBar",
+      p.items,
+      p,
+      { direction: "row", align: "center", justify: "space_around", gap: 4 },
+      function (it, i) {
+        const spec = typeof it === "string" ? { label: it } : (it || {});
+        const label = nonEmptyName(spec, "Tab " + (i + 1));
+        const active = p.active === i || (spec.id != null && p.active === spec.id);
+        return widgetActionControl(
+          "Tab",
+          label,
+          {
+            key: spec.id != null ? String(spec.id) : "nav-" + i,
+            name: label,
+            selected: active,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
+          },
+          { direction: "column", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function BottomSheet(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "sheet-title" }));
+    return widgetOverlay("Sheet", "Dialog", "BottomSheet", p, { modalScrim: true, dismissOnOutside: true }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function Breadcrumb(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Navigation",
+      "Breadcrumb",
+      p.segments,
+      p,
+      { direction: "row", align: "center", gap: 4 },
+      function (seg, i) {
+        const label = String(seg == null ? "" : seg) || ("Segment " + (i + 1));
+        return widgetActionControl(
+          "Link",
+          label,
+          {
+            key: "crumb-" + i,
+            name: label,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function CalendarView(props) {
+    const p = props || {};
+    const events = Array.isArray(p.events) ? p.events : [];
+    const header = caption((p.year || 2026) + "-" + (p.month || 1), { key: "cal-header" });
+    const eventRows = events.map(function (ev, i) {
+      const label = ev && ev.title ? String(ev.title) : ("Event " + (i + 1));
+      return widgetActionControl(
+        "Button",
+        label,
+        {
+          key: "ev-" + i,
+          name: label,
+          onTrigger: typeof p.onSelectDay === "function" ? function () { p.onSelectDay(ev.day != null ? ev.day : i + 1); } : undefined,
+        },
+        { direction: "row" },
+        [caption(label, { key: "lbl" })]
+      );
+    });
+    return widgetBox("Grid", "CalendarView", p, { direction: "column", gap: 4 }, [header].concat(eventRows, restArgs(arguments, 1)));
+  }
+
+  function Card(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "card-title" }));
+    const defaults = {
+      direction: "column",
+      gap: 8,
+      padding: 12,
+      surface: "elevated",
+      border: p.accentBorder ? { width: 1, color: "Accent" } : undefined,
+    };
+    const allKids = kids.concat(restArgs(arguments, 1));
+    if (typeof p.onTrigger === "function") {
+      return widgetActionControl("Button", "Card", p, defaults, allKids);
+    }
+    return widgetBox("Generic", "Card", p, defaults, allKids);
+  }
+
+  function Carousel(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Generic",
+      "Carousel",
+      p.items,
+      p,
+      { direction: "row", gap: 8, align: "center" },
+      function (it, i) {
+        const label = typeof it === "string" ? it : ("Slide " + (i + 1));
+        return h("view", { key: "slide-" + i, role: "Generic", name: label }, [caption(label, { key: "lbl" })]);
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Chip(props) {
+    const p = props || {};
+    const label = nonEmptyName(p, "Chip");
+    return widgetActionControl(
+      "Button",
+      label,
+      p,
+      { direction: "row", align: "center", padding: { top: 4, right: 10, bottom: 4, left: 10 } },
+      [caption(p.label != null ? String(p.label) : label, { key: "lbl" })].concat(restArgs(arguments, 1))
+    );
+  }
+
+  function CodeView(props) {
+    const p = props || {};
+    const content = p.code != null ? String(p.code) : "";
+    return widgetBox("Generic", "CodeView", p, { direction: "column", padding: 8 }, [text(content, { key: "code", textRole: "Mono", multiline: true })].concat(restArgs(arguments, 1)));
+  }
+
+  function CollectionView(props, renderRow) {
+    const p = props || {};
+    const name = nonEmptyName(p, "CollectionView");
+    const total = p.total === undefined ? 0 : (Number.isFinite(p.total) ? Math.floor(p.total) : 0);
+    const height = p.height === undefined ? 320 : (Number.isFinite(p.height) ? p.height : 0);
+    const rowHeight = p.rowHeight === undefined ? 40 : (Number.isFinite(p.rowHeight) ? p.rowHeight : 0);
+    const scrollOffset = Number.isFinite(p.scrollOffset) ? Math.max(0, p.scrollOffset) : 0;
+    const overscan = Number.isFinite(p.overscan) && p.overscan >= 0 ? Math.floor(p.overscan) : 2;
+    if (total <= 0 || height <= 0 || rowHeight <= 0) {
+      return widgetBox("List", name, Object.assign({}, p, { height: Math.max(0, height) }), { direction: "column" }, []);
+    }
+    if (typeof renderRow !== "function") {
+      throw new TypeError("CollectionView requires a renderRow function");
+    }
+    const visibleStart = Math.floor(scrollOffset / rowHeight);
+    const visibleCount = Math.ceil(height / rowHeight);
+    const first = Math.max(0, Math.min(total, visibleStart - overscan));
+    const end = Math.max(first, Math.min(total, visibleStart + visibleCount + overscan));
+    const kids = [];
+    const topPx = first * rowHeight;
+    if (topPx > 0) {
+      kids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: topPx, shrink: false }));
+    }
+    for (let i = first; i < end; i += 1) {
+      const rowNode = renderRow(i);
+      if (rowNode != null) kids.push(rowNode);
+    }
+    const bottomPx = Math.max(0, (total - end) * rowHeight);
+    if (bottomPx > 0) {
+      kids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: bottomPx, shrink: false }));
+    }
+    return widgetBox(
+      "List",
+      name,
+      Object.assign({}, p, { height: height, scrollOffset: scrollOffset, scrollAxis: p.scrollAxis || "Vertical" }),
+      { direction: "column" },
+      kids
+    );
+  }
+
+  function Combobox(props) {
+    const p = props || {};
+    const options = Array.isArray(p.options) ? p.options : [];
+    const isOpen = Boolean(p.open);
+    const extra = restArgs(arguments, 1);
+    if (isOpen) {
+      const items = options.map(function (opt, i) {
+        const label = String(opt == null ? "" : opt) || ("Option " + (i + 1));
+        return widgetActionControl(
+          "MenuItem",
+          label,
+          {
+            key: "opt-" + i,
+            name: label,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(opt, i); } : undefined,
+          },
+          { direction: "row" },
+          [text(label, { key: "lbl" })]
+        );
+      });
+      extra.push(h("overlay", { key: "popup", overlayKind: "Popover", role: "List", name: nonEmptyName(p, "Combobox") + " Options", modalScrim: false }, items));
+    }
+    return widgetTextInput(
+      "ComboBox",
+      "Combobox",
+      p,
+      { direction: "column", axStates: mergeAxStates(0, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0) },
+      extra
+    );
+  }
+
+  function CommandPalette(props) {
+    const p = props || {};
+    const items = Array.isArray(p.items) ? p.items : [];
+    const list = items.map(function (it, i) {
+      const spec = typeof it === "string" ? { label: it } : (it || {});
+      const label = nonEmptyName(spec, "Command " + (i + 1));
+      return widgetActionControl(
+        "MenuItem",
+        label,
+        {
+          key: spec.id != null ? String(spec.id) : "cmd-" + i,
+          name: label,
+          onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
+        },
+        { direction: "row" },
+        [text(label, { key: "lbl" })]
+      );
+    });
+    return widgetOverlay("Modal", "Dialog", "CommandPalette", p, { modalScrim: true, dismissOnOutside: true }, list.concat(restArgs(arguments, 1)));
+  }
+
+  function ConfirmPopover(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "title" }));
+    if (p.message != null) kids.push(caption(String(p.message), { key: "message" }));
+    if (typeof p.onCancel === "function") kids.push(button("Cancel", { key: "cancel", name: "Cancel", onTrigger: p.onCancel }));
+    if (typeof p.onConfirm === "function") kids.push(button("Confirm", { key: "confirm", name: "Confirm", intent: "primary", onTrigger: p.onConfirm }));
+    return widgetOverlay("Popover", "Dialog", "ConfirmPopover", p, { modalScrim: false, dismissOnOutside: true }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function ContainerQueryBox(props) {
+    return widgetBox("Generic", "ContainerQueryBox", props, { direction: "column" }, restArgs(arguments, 1));
+  }
+
+  function DataTable(props) {
+    const p = props || {};
+    const columns = Array.isArray(p.columns) ? p.columns : [];
+    const rows = Array.isArray(p.rows) ? p.rows : [];
+    const pad = p.compact ? 4 : 8;
+    const kids = [];
+    if (columns.length > 0) {
+      kids.push(row(
+        { key: "header", role: "Generic", name: "Header", gap: pad },
+        columns.map(function (col, ci) {
+          const label = String(col == null ? "" : col) || ("Col " + (ci + 1));
+          return widgetActionControl(
+            "Button",
+            label,
+            {
+              key: "h-" + ci,
+              name: label,
+              onTrigger: typeof p.onSort === "function" ? function () { p.onSort(ci); } : undefined,
+            },
+            { direction: "row", padding: pad },
+            [caption(label, { key: "lbl" })]
+          );
+        })
+      ));
+    }
+    for (let r = 0; r < rows.length; r += 1) {
+      const cells = Array.isArray(rows[r]) ? rows[r] : [];
+      kids.push(row(
+        {
+          key: "r-" + r,
+          role: "Generic",
+          name: "Row " + (r + 1),
+          gap: pad,
+          onTrigger: typeof p.onRowClick === "function" ? function () { p.onRowClick(r); } : undefined,
+        },
+        cells.map(function (cell, ci) {
+          return text(cell == null ? "" : String(cell), { key: "c-" + r + "-" + ci });
+        })
+      ));
+    }
+    return widgetBox("Grid", "DataTable", p, { direction: "column", gap: pad }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function DatePicker(props) {
+    const p = props || {};
+    const label = (p.year || 2026) + "-" + (p.month || 1);
+    return widgetBox("Generic", "DatePicker", p, { direction: "column", gap: 4 }, [caption(label, { key: "date" })].concat(restArgs(arguments, 1)));
+  }
+
+  function Divider(props) {
+    const p = props || {};
+    const thickness = p.thickness == null ? 1 : p.thickness;
+    const isVert = p.orientation === "vertical";
+    const defaults = isVert
+      ? { width: thickness, background: p.color || "Border" }
+      : { height: thickness, background: p.color || "Border" };
+    return widgetBox("Generic", "Divider", Object.assign({}, p, { color: undefined }), defaults, []);
+  }
+
+  function DockTabs(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "TabList",
+      "DockTabs",
+      p.tabs,
+      p,
+      { direction: "row", align: "center", gap: 4 },
+      function (tab, i) {
+        const spec = typeof tab === "string" ? { id: tab, title: tab } : (tab || {});
+        const label = nonEmptyName(spec, "Tab " + (i + 1));
+        const active = spec.id != null ? p.activeId === spec.id : p.activeId === i;
+        return widgetActionControl(
+          "Tab",
+          label,
+          {
+            key: spec.id != null ? String(spec.id) : "dock-" + i,
+            name: label,
+            selected: active,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
+          },
+          { direction: "row", align: "center", gap: 4 },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Drawer(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "drawer-title" }));
+    return widgetOverlay("Sheet", "Dialog", "Drawer", p, { modalScrim: true, dismissOnOutside: true, width: p.width }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function EmptyState(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.icon != null) kids.push(widgetIcon(p.icon, { key: "icon" }));
+    if (p.title != null) kids.push(title(String(p.title), { key: "title" }));
+    if (p.description != null) kids.push(caption(String(p.description), { key: "desc" }));
+    return widgetBox("Generic", "EmptyState", p, { direction: "column", align: "center", gap: 8, padding: 16 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function FileUploadDropzone(props) {
+    const p = props || {};
+    const name = nonEmptyName(p, "FileUploadDropzone");
+    const trigger = widgetActionControl(
+      "Button",
+      name,
+      { key: "upload-trigger", name: name, onTrigger: p.onUpload || p.onTrigger },
+      { direction: "column", align: "center", gap: 4 },
+      [caption(p.hint != null ? String(p.hint) : name, { key: "hint" })]
+    );
+    return widgetBox("Generic", name, Object.assign({}, p, { onTrigger: undefined }), { direction: "column", gap: 8, padding: 12 }, [trigger].concat(restArgs(arguments, 1)));
+  }
+
+  function FilterBar(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Generic",
+      "FilterBar",
+      p.tags,
+      p,
+      { direction: "row", align: "center", gap: 6 },
+      function (tag, i) {
+        const label = String(tag == null ? "" : tag) || ("Filter " + (i + 1));
+        return Chip({
+          key: "tag-" + i,
+          label: label,
+          name: label,
+          onTrigger: typeof p.onRemove === "function" ? function () { p.onRemove(i); } : undefined,
+        });
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function FloatingActionButton(props) {
+    const p = props || {};
+    const label = nonEmptyName(p, "Action");
+    return widgetActionControl(
+      "Button",
+      label,
+      p,
+      { direction: "row", align: "center", justify: "center", padding: 12 },
+      [text(p.label != null ? String(p.label) : label, { key: "lbl" })].concat(restArgs(arguments, 1))
+    );
+  }
+
+  function FocusScope(props) {
+    const p = props || {};
+    const baseMod = Modifier.new().focusTrap(Boolean(p.trapped));
+    const mergedMod = p.modifier instanceof Modifier ? baseMod.merge(p.modifier) : baseMod;
+    return widgetBox(
+      "Generic",
+      "FocusScope",
+      Object.assign({}, p, { modifier: mergedMod }),
+      { direction: "column" },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function FormField(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.label != null) kids.push(caption(String(p.label), { key: "label" }));
+    kids.push.apply(kids, restArgs(arguments, 1));
+    if (p.error != null) kids.push(caption(String(p.error), { key: "error", color: "Danger" }));
+    else if (p.helper != null) kids.push(caption(String(p.helper), { key: "helper", color: "TextMuted" }));
+    const flags = (p.required ? IR.AX_STATE.REQUIRED : 0) | (p.busy ? IR.AX_STATE.BUSY : 0) | (p.error != null ? IR.AX_STATE.INVALID : 0);
+    return widgetBox("Generic", "FormField", Object.assign({}, p, { axStates: mergeAxStates(p.axStates, flags, 0) }), { direction: "column", gap: 4 }, kids);
+  }
+
+  function Icon(id, props) {
+    return widgetIcon(id, props);
+  }
+
+  function InlineEditableText(props) {
+    const p = props || {};
+    if (p.editing) {
+      return widgetTextInput("TextInput", "InlineEditableText", p, { direction: "row" }, restArgs(arguments, 1));
+    }
+    const label = p.value != null && String(p.value).length > 0 ? String(p.value) : nonEmptyName(p, "InlineEditableText");
+    return widgetActionControl("Button", label, p, { direction: "row", align: "center" }, [text(label, { key: "val" })].concat(restArgs(arguments, 1)));
+  }
+
+  function ListTile(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(text(String(p.title), { key: "title" }));
+    if (p.subtitle != null) kids.push(caption(String(p.subtitle), { key: "subtitle", color: "TextMuted" }));
+    const allKids = kids.concat(restArgs(arguments, 1));
+    if (typeof p.onTrigger === "function") {
+      return widgetActionControl("Button", "ListTile", p, { direction: "row", align: "center", gap: 8 }, allKids);
+    }
+    return widgetBox("ListItem", "ListTile", p, { direction: "row", align: "center", gap: 8 }, allKids);
+  }
+
+  function LogViewer(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "List",
+      "LogViewer",
+      p.entries,
+      p,
+      { direction: "column", gap: 2 },
+      function (entry, i) {
+        const line = typeof entry === "string" ? entry : (entry && entry.message ? String(entry.message) : "");
+        return caption(line, { key: "log-" + i, textRole: "Mono" });
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function MenuBar(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Navigation",
+      "MenuBar",
+      p.items,
+      p,
+      { direction: "row", align: "center", gap: 6 },
+      function (it, i) {
+        const spec = typeof it === "string" ? { label: it } : (it || {});
+        const label = nonEmptyName(spec, "Menu " + (i + 1));
+        return widgetActionControl(
+          "MenuItem",
+          label,
+          {
+            key: "menu-" + i,
+            name: label,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function ModalDialog(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(title(String(p.title), { key: "modal-title" }));
+    return widgetOverlay("Modal", "Dialog", "ModalDialog", p, { modalScrim: true, dismissOnOutside: true }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function NavigationHeader(props) {
+    const p = props || {};
+    const kids = [];
+    if (typeof p.onBack === "function") kids.push(button("Back", { key: "back", name: "Back", onTrigger: p.onBack }));
+    if (p.title != null) kids.push(title(String(p.title), { key: "title" }));
+    if (p.subtitle != null) kids.push(caption(String(p.subtitle), { key: "subtitle", color: "TextMuted" }));
+    return widgetBox("Navigation", "NavigationHeader", p, { direction: "row", align: "center", gap: 8 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function NumberInput(props) {
+    const p = props || {};
+    const extra = [];
+    if (p.prefix != null) extra.push(caption(String(p.prefix), { key: "prefix" }));
+    if (p.suffix != null) extra.push(caption(String(p.suffix), { key: "suffix" }));
+    return widgetTextInput("TextInput", "NumberInput", p, { direction: "row" }, extra.concat(restArgs(arguments, 1)));
+  }
+
+  function OtpInput(props) {
+    return widgetTextInput("TextInput", "OtpInput", props, { direction: "row" }, restArgs(arguments, 1));
+  }
+
+  function Pagination(props) {
+    const p = props || {};
+    const page = Number.isFinite(p.page) ? Math.floor(p.page) : 1;
+    const totalPages = Number.isFinite(p.totalPages) ? Math.max(1, Math.floor(p.totalPages)) : 1;
+    const items = [];
+    for (let i = 1; i <= totalPages; i += 1) items.push(i);
+    return widgetItemsBar(
+      "Navigation",
+      "Pagination",
+      items,
+      p,
+      { direction: "row", align: "center", gap: 4 },
+      function (num) {
+        return widgetActionControl(
+          "Button",
+          "Page " + num,
+          {
+            key: "page-" + num,
+            name: "Page " + num,
+            selected: num === page,
+            onTrigger: typeof p.onChange === "function" ? function () { p.onChange(num); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(String(num), { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Popover(props) {
+    const p = props || {};
+    const kids = p.content != null ? [text(String(p.content), { key: "content" })] : [];
+    return widgetOverlay("Popover", "Generic", "Popover", p, { modalScrim: false, dismissOnOutside: true }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function ProgressBar(props) {
+    const p = props || {};
+    const ratio = Number.isFinite(p.ratio) ? Math.max(0, Math.min(1, p.ratio)) : 0;
+    const kids = p.showLabel ? [caption(Math.round(ratio * 100) + "%", { key: "label" })] : [];
+    return widgetBox("ProgressBar", "ProgressBar", p, { direction: "row", align: "center", gap: 8 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function PullToRefresh(props) {
+    const p = props || {};
+    const axStates = mergeAxStates(p.axStates, p.refreshing ? IR.AX_STATE.BUSY : 0, 0);
+    return widgetBox("Generic", "PullToRefresh", Object.assign({}, p, { axStates: axStates }), { direction: "column" }, restArgs(arguments, 1));
+  }
+
+  function RangeSlider(props) {
+    return widgetActionControl("Slider", "RangeSlider", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+  }
+
+  function Rating(props) {
+    const p = props || {};
+    const max = Number.isFinite(p.max) && p.max > 0 ? Math.floor(p.max) : 5;
+    const value = Number.isFinite(p.value) ? p.value : 0;
+    const stars = [];
+    for (let i = 1; i <= max; i += 1) stars.push(i);
+    return widgetItemsBar(
+      "Generic",
+      "Rating",
+      stars,
+      p,
+      { direction: "row", align: "center", gap: 4 },
+      function (star) {
+        return widgetActionControl(
+          "Button",
+          "Rate " + star,
+          {
+            key: "star-" + star,
+            name: "Rate " + star,
+            selected: star <= value,
+            onTrigger: typeof p.onRate === "function" ? function () { p.onRate(star); } : undefined,
+          },
+          { direction: "row" },
+          [caption(String(star), { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function ResponsiveGrid(props) {
+    const p = props || {};
+    return widgetBox("Generic", "ResponsiveGrid", p, { direction: "row", gap: p.gap == null ? 8 : p.gap }, restArgs(arguments, 1));
+  }
+
+  function RichEditor(props) {
+    return widgetTextInput("TextInput", "RichEditor", props, { direction: "column", multiline: true }, restArgs(arguments, 1));
+  }
+
+  function SearchInput(props) {
+    const p = props || {};
+    const extra = [];
+    if (typeof p.onClear === "function") {
+      extra.push(button("Clear", { key: "clear", name: "Clear", onTrigger: p.onClear }));
+    }
+    return widgetTextInput("TextInput", "SearchInput", p, { direction: "row" }, extra.concat(restArgs(arguments, 1)));
+  }
+
+  function SeekBar(props) {
+    return widgetActionControl("Slider", "SeekBar", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+  }
+
+  function SegmentedControl(props) {
+    const p = props || {};
+    const containerProps = Object.assign({}, p, { selected: undefined });
+    return widgetItemsBar(
+      "TabList",
+      "SegmentedControl",
+      p.options,
+      containerProps,
+      { direction: "row", align: "center", gap: 4 },
+      function (opt, i) {
+        const label = String(opt == null ? "" : opt) || ("Option " + (i + 1));
+        return widgetActionControl(
+          "Tab",
+          label,
+          {
+            key: "seg-" + i,
+            name: label,
+            selected: p.selected === i,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Select(props) {
+    const p = props || {};
+    const name = nonEmptyName(p, "Select");
+    const options = Array.isArray(p.options) ? p.options : [];
+    const selected = Number.isFinite(p.selected) ? Math.floor(p.selected) : 0;
+    const isOpen = Boolean(p.open);
+    const currentLabel = options[selected] != null ? String(options[selected]) : name;
+    const trigger = widgetActionControl(
+      "Button",
+      currentLabel,
+      {
+        key: "trigger",
+        name: currentLabel,
+        axStates: mergeAxStates(p.axStates, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0),
+        onTrigger: p.onTrigger,
+      },
+      { direction: "row", align: "center", gap: 6 },
+      [text(currentLabel, { key: "lbl" })]
+    );
+    const kids = [trigger];
+    if (isOpen) {
+      const menuItems = options.map(function (opt, i) {
+        const label = String(opt == null ? "" : opt) || ("Option " + (i + 1));
+        return widgetActionControl(
+          "MenuItem",
+          label,
+          {
+            key: "opt-" + i,
+            name: label,
+            selected: i === selected,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+          },
+          { direction: "row" },
+          [text(label, { key: "lbl" })]
+        );
+      });
+      kids.push(h("overlay", { key: "popup", overlayKind: "Popover", role: "List", name: name + " Options", modalScrim: false }, menuItems));
+    }
+    return widgetActionControl(
+      "ComboBox",
+      name,
+      Object.assign({}, p, {
+        selected: undefined,
+        onTrigger: undefined,
+        axStates: mergeAxStates(p.axStates, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0),
+      }),
+      { direction: "column" },
+      kids.concat(restArgs(arguments, 1))
+    );
+  }
+
+  function ShortcutRecorder(props) {
+    const p = props || {};
+    const label = p.combo != null && String(p.combo).length > 0 ? String(p.combo) : nonEmptyName(p, "ShortcutRecorder");
+    return widgetActionControl("Button", label, p, { direction: "row", align: "center" }, [caption(label, { key: "combo" })].concat(restArgs(arguments, 1)));
+  }
+
+  function Skeleton(props) {
+    const p = props || {};
+    return widgetBox("Generic", "Skeleton", p, { width: p.width == null ? 120 : p.width, height: p.height == null ? 16 : p.height, cornerRadius: p.cornerRadius == null ? 4 : p.cornerRadius }, []);
+  }
+
+  function Slider(props) {
+    return widgetActionControl("Slider", "Slider", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+  }
+
+  function SplitPane(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.leading != null) kids.push(p.leading);
+    if (p.trailing != null) kids.push(p.trailing);
+    return widgetBox("Generic", "SplitPane", p, { direction: "row", gap: 4 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function StatusBar(props) {
+    const p = props || {};
+    const kids = p.text != null ? [caption(String(p.text), { key: "status-text" })] : [];
+    return widgetBox("Status", "StatusBar", p, { direction: "row", align: "center", gap: 8 }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function StatusDot(props) {
+    const p = props || {};
+    const size = p.size == null ? 8 : p.size;
+    return widgetBox("Status", "StatusDot", p, { width: size, height: size, cornerRadius: size / 2 }, []);
+  }
+
+  function Stepper(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Navigation",
+      "Stepper",
+      p.steps,
+      p,
+      { direction: "row", align: "center", gap: 8 },
+      function (step, i) {
+        const label = String(step == null ? "" : step) || ("Step " + (i + 1));
+        return widgetActionControl(
+          "Button",
+          label,
+          {
+            key: "step-" + i,
+            name: label,
+            selected: p.current === i,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function SwipeActionRow(props) {
+    const p = props || {};
+    const kids = restArgs(arguments, 1);
+    if (p.swipeOpen && p.actionLabel != null) {
+      kids.push(button(String(p.actionLabel), { key: "swipe-action", name: String(p.actionLabel), onTrigger: p.onAction }));
+    }
+    return widgetBox("Generic", "SwipeActionRow", p, { direction: "row", align: "center", gap: 8 }, kids);
+  }
+
+  function Tabs(props) {
+    const p = props || {};
+    const containerProps = Object.assign({}, p, { selected: undefined });
+    return widgetItemsBar(
+      "TabList",
+      "Tabs",
+      p.labels,
+      containerProps,
+      { direction: "row", align: "center", gap: 4 },
+      function (lbl, i) {
+        const label = String(lbl == null ? "" : lbl) || ("Tab " + (i + 1));
+        return widgetActionControl(
+          "Tab",
+          label,
+          {
+            key: "tab-" + i,
+            name: label,
+            selected: p.selected === i,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function ToastStack(props) {
+    const p = props || {};
+    const entries = Array.isArray(p.entries) ? p.entries : [];
+    const items = entries.map(function (entry, i) {
+      const e = typeof entry === "string" ? { text: entry } : (entry || {});
+      const key = e.id != null ? String(e.id) : "toast-" + i;
+      const msg = e.text != null ? String(e.text) : (e.message != null ? String(e.message) : "");
+      const rowKids = [caption(msg, { key: key + "-msg" })];
+      if (typeof p.onDismiss === "function") {
+        rowKids.push(button("Dismiss", {
+          key: key + "-dismiss",
+          name: "Dismiss " + (msg || key),
+          onTrigger: function () { p.onDismiss(e.id != null ? e.id : i); },
+        }));
+      }
+      return row({ key: key, role: "Status", name: msg || "Toast", gap: 8, align: "center" }, rowKids);
+    });
+    return widgetOverlay(
+      "Toast",
+      "Status",
+      "ToastStack",
+      Object.assign({}, p, { open: entries.length > 0 }),
+      { modalScrim: false, dismissOnOutside: false },
+      items.concat(restArgs(arguments, 1))
+    );
+  }
+
+  function Toggle(props) {
+    const p = props || {};
+    const label = nonEmptyName(p, "Toggle");
+    return widgetActionControl(
+      "Switch",
+      label,
+      p,
+      { direction: "row", align: "center", gap: 8, height: 24 },
+      [caption(p.label != null ? String(p.label) : label, { key: "lbl" })].concat(restArgs(arguments, 1))
+    );
+  }
+
+  function ToolBar(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Navigation",
+      "ToolBar",
+      p.items,
+      p,
+      { direction: "row", align: "center", gap: 6 },
+      function (it, i) {
+        const spec = typeof it === "string" ? { label: it } : (it || {});
+        const label = nonEmptyName(spec, "Tool " + (i + 1));
+        return button(label, { key: spec.id != null ? String(spec.id) : "tool-" + i, name: label, onTrigger: spec.onTrigger });
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function Tooltip(props) {
+    const p = props || {};
+    const kids = p.text != null ? [caption(String(p.text), { key: "tooltip-text" })] : [];
+    return widgetOverlay("Tooltip", "Tooltip", "Tooltip", p, { modalScrim: false, dismissOnOutside: false }, kids.concat(restArgs(arguments, 1)));
+  }
+
+  function TreeView(props) {
+    const p = props || {};
+    return widgetItemsBar(
+      "Tree",
+      "TreeView",
+      p.roots,
+      p,
+      { direction: "column", gap: 2 },
+      function (node, i) {
+        const spec = typeof node === "string" ? { label: node } : (node || {});
+        const label = nonEmptyName(spec, "Node " + (i + 1));
+        return widgetActionControl(
+          "Button",
+          label,
+          {
+            key: spec.id != null ? String(spec.id) : "node-" + i,
+            name: label,
+            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
+          },
+          { direction: "row", align: "center" },
+          [caption(label, { key: "lbl" })]
+        );
+      },
+      restArgs(arguments, 1)
+    );
+  }
+
+  function perf_hud(props) {
+    const p = props || {};
+    const d = p.diagnostics || {};
+    const backend = typeof d.backend === "string" ? d.backend : "cpu";
+    const level = Number.isFinite(d.renderLevel) ? d.renderLevel : 0;
+    const frameUs = Number.isFinite(d.lastFrameUs) ? d.lastFrameUs : 0;
+    const bufBytes = Number.isFinite(d.pixelBufferBytes) ? d.pixelBufferBytes : 0;
+    const sceneBytes = Number.isFinite(d.retainedSceneBytes) ? d.retainedSceneBytes : 0;
+    const summary = backend + " L" + level + " " + frameUs + "us buf=" + bufBytes + "B scene=" + sceneBytes + "B";
+    return widgetBox(
+      "Status",
+      "perf_hud",
+      p,
+      { direction: "row", align: "center", padding: { top: 4, right: 8, bottom: 4, left: 8 }, background: "Surface" },
+      [caption(summary, { key: "perf-hud-summary", color: "TextMuted" })].concat(restArgs(arguments, 1))
+    );
+  }
+
   const FormaTS = {
     signal,
     memo,
@@ -2457,6 +3622,73 @@
     customPaint,
     snapshotSignals,
     restoreSignals,
+    Accordion,
+    AdaptiveShell,
+    AlertBanner,
+    Avatar,
+    AvatarGroup,
+    Badge,
+    BottomNavigationBar,
+    BottomSheet,
+    Breadcrumb,
+    CalendarView,
+    Card,
+    Carousel,
+    Chip,
+    CodeView,
+    CollectionView,
+    Combobox,
+    CommandPalette,
+    ConfirmPopover,
+    ContainerQueryBox,
+    DataTable,
+    DatePicker,
+    Divider,
+    DockTabs,
+    Drawer,
+    EmptyState,
+    FileUploadDropzone,
+    FilterBar,
+    FloatingActionButton,
+    FocusScope,
+    FormField,
+    Icon,
+    InlineEditableText,
+    ListTile,
+    LogViewer,
+    MenuBar,
+    ModalDialog,
+    NavigationHeader,
+    NumberInput,
+    OtpInput,
+    Pagination,
+    Popover,
+    ProgressBar,
+    PullToRefresh,
+    RangeSlider,
+    Rating,
+    ResponsiveGrid,
+    RichEditor,
+    SearchInput,
+    SeekBar,
+    SegmentedControl,
+    Select,
+    ShortcutRecorder,
+    Skeleton,
+    Slider,
+    SplitPane,
+    StatusBar,
+    StatusDot,
+    Stepper,
+    SwipeActionRow,
+    Tabs,
+    ToastStack,
+    Toggle,
+    ToolBar,
+    Tooltip,
+    TreeView,
+    perf_hud,
+    _lastFlushVisitCount: function () { return lastFlushVisited; },
   };
 
   global.FormaTS = FormaTS;

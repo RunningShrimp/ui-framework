@@ -263,6 +263,7 @@ impl<'a> Parser<'a> {
 #[derive(Clone, Debug)]
 struct FlatToken {
     value: JsonVal,
+    ty: Option<String>,
 }
 
 fn flatten_tokens(
@@ -281,7 +282,17 @@ fn flatten_tokens(
         };
         if let JsonVal::Obj(child) = v {
             if let Some(val) = child.get("$value") {
-                out.insert(path, FlatToken { value: val.clone() });
+                let ty = child.get("$type").and_then(|t| match t {
+                    JsonVal::Str(s) => Some(s.clone()),
+                    _ => None,
+                });
+                out.insert(
+                    path,
+                    FlatToken {
+                        value: val.clone(),
+                        ty,
+                    },
+                );
             } else {
                 flatten_tokens(child, &path, out);
             }
@@ -386,6 +397,67 @@ fn parse_dimension(val: &JsonVal) -> Result<f32, FormaError> {
     }
 }
 
+fn parse_color_components(
+    map: &BTreeMap<String, JsonVal>,
+    key: &str,
+) -> Result<Option<(String, Vec<f32>, f32)>, FormaError> {
+    let Some(cs_val) = map.get("colorSpace") else {
+        return Ok(None);
+    };
+    let JsonVal::Str(cs) = cs_val else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("DTCG color `{key}` colorSpace must be a string"),
+        });
+    };
+    let Some(JsonVal::Arr(comp_vals)) = map.get("components") else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("DTCG color `{key}` requires `components` array"),
+        });
+    };
+    let mut comps = Vec::with_capacity(comp_vals.len());
+    for item in comp_vals {
+        match item {
+            JsonVal::Num(n) if n.is_finite() => comps.push(*n as f32),
+            JsonVal::Null => comps.push(0.0),
+            JsonVal::Str(s) if s == "none" => comps.push(0.0),
+            _ => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("DTCG color `{key}` component must be number or 'none'"),
+                });
+            }
+        }
+    }
+    let alpha = match map.get("alpha") {
+        Some(JsonVal::Num(a)) if a.is_finite() => *a as f32,
+        Some(_) => {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("DTCG color `{key}` alpha must be a finite number"),
+            });
+        }
+        None => 1.0,
+    };
+    Ok(Some((cs.clone(), comps, alpha)))
+}
+
+fn parse_wide_color_val(
+    tokens: &BTreeMap<String, FlatToken>,
+    tok: &FlatToken,
+    key: &str,
+) -> Result<Option<crate::color::WideColor>, FormaError> {
+    let is_declared_color = tok.ty.as_deref() == Some("color");
+    let resolved = resolve_alias(tokens, &tok.value, 0)?;
+    let JsonVal::Obj(map) = resolved else {
+        return Ok(None);
+    };
+    if !is_declared_color && !(map.contains_key("colorSpace") && map.contains_key("components")) {
+        return Ok(None);
+    }
+    let Some((cs, comps, alpha)) = parse_color_components(map, key)? else {
+        return Ok(None);
+    };
+    crate::color::parse_dtcg_wide_color(&cs, &comps, alpha).map(Some)
+}
+
 fn parse_color_val(
     tokens: &BTreeMap<String, FlatToken>,
     val: &JsonVal,
@@ -395,42 +467,8 @@ fn parse_color_val(
     match resolved {
         JsonVal::Str(s) => parse_hex_color(s),
         JsonVal::Obj(map) => {
-            if let Some(cs_val) = map.get("colorSpace") {
-                let JsonVal::Str(cs) = cs_val else {
-                    return Err(FormaError::InvalidOperation {
-                        reason: format!("DTCG color `{key}` colorSpace must be a string"),
-                    });
-                };
-                let Some(JsonVal::Arr(comp_vals)) = map.get("components") else {
-                    return Err(FormaError::InvalidOperation {
-                        reason: format!("DTCG color `{key}` requires `components` array"),
-                    });
-                };
-                let mut comps = Vec::with_capacity(comp_vals.len());
-                for item in comp_vals {
-                    match item {
-                        JsonVal::Num(n) if n.is_finite() => comps.push(*n as f32),
-                        JsonVal::Null => comps.push(0.0),
-                        JsonVal::Str(s) if s == "none" => comps.push(0.0),
-                        _ => {
-                            return Err(FormaError::InvalidOperation {
-                                reason: format!(
-                                    "DTCG color `{key}` component must be number or 'none'"
-                                ),
-                            });
-                        }
-                    }
-                }
-                let alpha = match map.get("alpha") {
-                    Some(JsonVal::Num(a)) if a.is_finite() => *a as f32,
-                    Some(_) => {
-                        return Err(FormaError::InvalidOperation {
-                            reason: format!("DTCG color `{key}` alpha must be a finite number"),
-                        });
-                    }
-                    None => 1.0,
-                };
-                crate::color::parse_dtcg_color_space(cs, &comps, alpha)
+            if let Some((cs, comps, alpha)) = parse_color_components(map, key)? {
+                crate::color::parse_dtcg_color_space(&cs, &comps, alpha)
             } else if let Some(JsonVal::Str(hex)) = map.get("hex") {
                 parse_hex_color(hex)
             } else {
@@ -983,6 +1021,13 @@ pub(crate) fn apply_dtcg_json(
         scroll_physics,
     };
     base.idiom_pack = id;
+    for (key, tok) in &flat {
+        if let Some(wide) = parse_wide_color_val(&flat, tok, key)? {
+            base.wide_colors.insert(key.clone(), wide);
+        } else if tok.ty.as_deref() == Some("color") || base.wide_colors.contains_key(key) {
+            base.wide_colors.remove(key);
+        }
+    }
     Ok(base)
 }
 

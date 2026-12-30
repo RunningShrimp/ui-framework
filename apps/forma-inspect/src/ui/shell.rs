@@ -170,6 +170,10 @@ pub fn build_inspect_view(state: &InspectAppState) -> View {
             "Tokens {}/{}",
             state.session.tokens_used, state.session.token_budget
         )))
+        .trailing(Text::caption(format!(
+            "{} GPU {}B",
+            state.session.backend, state.session.gpu_bytes
+        )))
         .trailing(Text::caption(chain_text));
 
     root = root.push(body).push(status_bar);

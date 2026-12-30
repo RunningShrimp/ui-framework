@@ -6,7 +6,10 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{AccessKitTreeUpdate, ColorScheme, ContrastMode, NodeId};
+use forma_kernel::{
+    AccessKitTreeUpdate, AxRelation, ColorScheme, ContrastMode, FoldPosture, FormaError,
+    LiveRegion, NodeId, RiskTier,
+};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{AxAction, ImeEvent, WindowId};
 
@@ -16,6 +19,39 @@ use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
 /// Android 有界事件队列上限(FIFO,队满丢弃最旧)。
 pub const MAX_ANDROID_EVENT_QUEUE: usize = 256;
+/// Minimum accepted Android display density ratio (`SPEC-V4-05-R1`).
+pub const MIN_ANDROID_DPR: f32 = 0.5;
+/// Maximum accepted Android display density ratio (`SPEC-V4-05-R1`).
+pub const MAX_ANDROID_DPR: f32 = 8.0;
+
+/// Clamp a valid positive Android DPR into `[MIN_ANDROID_DPR, MAX_ANDROID_DPR]`; map invalid values to `1.0`.
+#[must_use]
+pub fn sanitize_display_density(dpr: f32) -> f32 {
+    if dpr.is_finite() && dpr > 0.0 {
+        dpr.clamp(MIN_ANDROID_DPR, MAX_ANDROID_DPR)
+    } else {
+        1.0
+    }
+}
+
+/// Coalesce a batch of Android environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+///
+/// `DynamicAccentChanged` is handled separately by the host and ignored by this theme-only helper.
+pub fn apply_android_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[AndroidEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            AndroidEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            AndroidEnvironmentEvent::ContrastModeChanged(contrast) => next.contrast = contrast,
+            AndroidEnvironmentEvent::ReducedMotionChanged(reduced) => next.reduced_motion = reduced,
+            AndroidEnvironmentEvent::DynamicAccentChanged(_) => {}
+        }
+    }
+    provider.update(next)
+}
 
 /// Android 系统栏、刘海与输入法安全区插值(逻辑 dp,拒绝负数与非有限值)。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -78,6 +114,12 @@ pub struct AndroidAxElement {
     pub intent: u8,
     /// 可选逻辑矩形 `[x, y, width, height]`。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
@@ -94,6 +136,7 @@ pub(crate) struct AndroidBridgeState {
     ime_events: VecDeque<ImeEvent>,
     back_invoked_count: u32,
     safe_area: AndroidSafeInsets,
+    fold_posture: FoldPosture,
     env_events: VecDeque<AndroidEnvironmentEvent>,
     ax_elements: Vec<AndroidAxElement>,
     ax_focus: Option<u64>,
@@ -178,6 +221,16 @@ impl AndroidBridgeState {
         self.safe_area
     }
 
+    pub(crate) fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        self.fold_posture = posture.canonicalized();
+        Ok(())
+    }
+
+    pub(crate) const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
+    }
+
     pub(crate) fn push_environment_event(&mut self, event: AndroidEnvironmentEvent) {
         push_bounded(&mut self.env_events, event);
     }
@@ -199,6 +252,9 @@ impl AndroidBridgeState {
                     states: n.states,
                     intent: n.intent,
                     rect: n.rect,
+                    live_region: n.live_region,
+                    relations: n.relations_tuples(),
+                    agent_actions: n.agent_action_tuples(),
                 },
                 |el| el.id,
             );
@@ -496,6 +552,42 @@ mod tests {
     }
 
     #[test]
+    fn android_fold_posture_validates_and_canonicalizes_zero_hinge() {
+        let mut bridge = AndroidBridgeState::new();
+        assert_eq!(bridge.fold_posture(), FoldPosture::default());
+
+        let zero_hinge = FoldPosture {
+            is_foldable: true,
+            state: forma_kernel::FoldState::HalfOpened,
+            hinge_rect: Some(forma_kernel::Rect {
+                x: 390.0,
+                y: 0.0,
+                width: 0.0,
+                height: 800.0,
+            }),
+        };
+        bridge.set_fold_posture(zero_hinge).unwrap();
+        assert_eq!(bridge.fold_posture().hinge_rect, None);
+
+        let bad = FoldPosture {
+            is_foldable: true,
+            state: forma_kernel::FoldState::HalfOpened,
+            hinge_rect: Some(forma_kernel::Rect {
+                x: 390.0,
+                y: 0.0,
+                width: -2.0,
+                height: 800.0,
+            }),
+        };
+        assert!(bridge.set_fold_posture(bad).is_err());
+        assert_eq!(
+            bridge.fold_posture().state,
+            forma_kernel::FoldState::HalfOpened
+        );
+        assert_eq!(bridge.fold_posture().hinge_rect, None);
+    }
+
+    #[test]
     fn android_environment_queue_supports_material_you_and_caps_at_256() {
         let mut bridge = AndroidBridgeState::new();
         bridge.push_environment_event(AndroidEnvironmentEvent::ColorSchemeChanged(
@@ -567,6 +659,17 @@ mod tests {
             },
         )
         .unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Assertive));
+        tree.set_relation(n1, AxRelation::LabelledBy, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("tap"),
+                description: String::from("Activate"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         let _ = tree.set_focus(Some(n1));
         let update = tree.take_tree_update().unwrap();
         let packed_n1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
@@ -578,6 +681,14 @@ mod tests {
         });
         assert_eq!(bridge.accessibility_elements().len(), 2);
         assert_eq!(bridge.accessibility_focus(), Some(packed_n1));
+        let el1 = bridge
+            .accessibility_elements()
+            .into_iter()
+            .find(|e| e.id == packed_n1)
+            .unwrap();
+        assert_eq!(el1.live_region, LiveRegion::Assertive);
+        assert_eq!(el1.relations, vec![(AxRelation::LabelledBy, packed_n2)]);
+        assert_eq!(el1.agent_actions.len(), 1);
 
         // Corrupt payloads must be ignored without mutating existing snapshot.
         bridge.apply_accesskit(&AccessKitTreeUpdate {
@@ -615,5 +726,37 @@ mod tests {
                 AxAction::SetValue(format!("v{}", MAX_ANDROID_EVENT_QUEUE + 7))
             ))
         );
+    }
+
+    #[test]
+    fn android_sanitize_density_and_env_batch_dedup() {
+        assert_eq!(sanitize_display_density(0.0), 1.0);
+        assert_eq!(sanitize_display_density(-2.0), 1.0);
+        assert_eq!(sanitize_display_density(f32::NAN), 1.0);
+        assert_eq!(sanitize_display_density(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_display_density(0.1), MIN_ANDROID_DPR);
+        assert_eq!(sanitize_display_density(16.0), MAX_ANDROID_DPR);
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Android,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_android_environment_events(
+            &mut provider,
+            &[
+                AndroidEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                AndroidEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                AndroidEnvironmentEvent::DynamicAccentChanged([0xAA, 0xBB, 0xCC, 0xFF]),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_android_environment_events(
+            &mut provider,
+            &[AndroidEnvironmentEvent::ColorSchemeChanged(
+                ColorScheme::Dark
+            )],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

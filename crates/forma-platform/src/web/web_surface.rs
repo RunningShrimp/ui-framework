@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use forma_kernel::{
-    AccessibilityTree, EventType, FormaError, Key, KeyModifiers, NodeId, PointerButton, TouchBatch,
-    TouchPoint,
+    AccessibilityTree, ClipboardPayload, DragDropEvent, EventType, FormaError, Key, KeyModifiers,
+    NodeId, PointerButton, TouchBatch, TouchPoint,
 };
 use forma_runtime::{
     EngineInput, PlatformCapabilities, ShellEvent, Size, Surface, WindowId, WindowSpec,
@@ -21,11 +21,13 @@ use forma_runtime::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    CompositionEvent, EventTarget, HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent,
-    MediaQueryListEvent, PointerEvent, TouchEvent, WheelEvent,
+    Blob, BlobPropertyBag, ClipboardItem, CompositionEvent, DragEvent, EventTarget,
+    HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent, MediaQueryListEvent,
+    PointerEvent, TouchEvent, WheelEvent,
 };
 
 use crate::web::aria_mirror::{build_aria_mirror, sync_aria_dom};
+use crate::web::clipboard_dnd::WebClipboardDndState;
 use crate::web::{
     MEDIA_QUERY_DARK, MEDIA_QUERY_FORCED_COLORS, MEDIA_QUERY_HIGH_CONTRAST,
     MEDIA_QUERY_REDUCED_MOTION, MediaQuerySnapshot, MediaQueryWatcher, WebEnvironmentEvent,
@@ -45,6 +47,7 @@ fn push_bounded<T>(queue: &mut Vec<T>, item: T) {
 }
 
 type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
+type JsValueClosure = Closure<dyn FnMut(wasm_bindgen::JsValue)>;
 type ListenerEntry = (EventTarget, &'static str, EventClosure);
 
 /// 共享事件队列(闭包写入,宿主经 `take_*` 排空)。
@@ -54,6 +57,8 @@ struct Queues {
     events: Vec<ShellEvent>,
     /// 引擎输入(指针/键/滚轮)。
     inputs: Vec<EngineInput>,
+    /// 无损扩展引擎输入队列（多模态指针/取消/双轴滚动/修饰键，`SPEC-V4-04-R1`）。
+    extended_inputs: Vec<forma_runtime::ExtendedEngineInput>,
     /// 逐事件保留的指针按键快照（防止同帧多次事件互相覆盖）。
     pointer_buttons: Vec<(EventType, PointerButton, f64, f64)>,
     /// 逐事件保留的键盘修饰键快照。
@@ -90,6 +95,14 @@ pub struct WebSurface {
     last_pointer_button: Rc<Cell<Option<PointerButton>>>,
     /// 已注册监听器列表(`Drop` 时精确移除,零泄漏)。
     listeners: Vec<ListenerEntry>,
+    /// 富剪贴板缓存与跨应用拖放状态机。
+    clip_dnd: Rc<RefCell<WebClipboardDndState>>,
+    /// 最近一次异步 `navigator.clipboard.write` 拒绝原因。
+    last_clipboard_error: Rc<RefCell<Option<String>>>,
+    /// 异步 Promise `.catch` 回调（单实例持久化复用，避免在途 Promise 被提前释放）。
+    clipboard_catch: RefCell<Option<JsValueClosure>>,
+    /// 隐藏 IME `<input>` 上次写入的量化样式键 `(left_10, top_10, width_10, height_10)`。
+    last_ime_style_key: Cell<Option<(i32, i32, i32, i32)>>,
 }
 
 impl Drop for WebSurface {
@@ -149,12 +162,16 @@ impl WebSurface {
 
         let width = Rc::new(Cell::new(canvas.client_width().max(1) as u32));
         let height = Rc::new(Cell::new(canvas.client_height().max(1) as u32));
-        let scale = Rc::new(Cell::new(sanitize_scale(window.device_pixel_ratio())));
+        let scale = Rc::new(Cell::new(crate::web::sanitize_dpr(
+            window.device_pixel_ratio(),
+        )));
         let focused = Rc::new(Cell::new(true));
         let open = Rc::new(Cell::new(true));
         let composing = Rc::new(Cell::new(false));
         let queues = Rc::new(RefCell::new(Queues::default()));
         let media_watcher = Rc::new(RefCell::new(MediaQueryWatcher::new()));
+        let clip_dnd = Rc::new(RefCell::new(WebClipboardDndState::new(false)));
+        let last_clipboard_error = Rc::new(RefCell::new(None));
         let last_modifiers = Rc::new(Cell::new(KeyModifiers::default()));
         let last_pointer_button = Rc::new(Cell::new(None));
 
@@ -174,11 +191,40 @@ impl WebSurface {
                         let button = crate::web::mapping::pointer_button(pointer.button());
                         let x = f64::from(pointer.offset_x());
                         let y = f64::from(pointer.offset_y());
+                        let sample = crate::web::mapping::pointer_sample(
+                            pointer.pointer_id().max(0) as u32,
+                            crate::web::mapping::pointer_kind_from_dom(&pointer.pointer_type()),
+                            Some(button),
+                            pointer.buttons(),
+                            x,
+                            y,
+                            pointer.pressure(),
+                            pointer.tilt_x() as f32,
+                            pointer.tilt_y() as f32,
+                            pointer.twist() as f32,
+                        );
+                        let mods = crate::web::mapping::modifiers(
+                            pointer.shift_key(),
+                            pointer.ctrl_key(),
+                            pointer.alt_key(),
+                            pointer.meta_key(),
+                        );
                         last_pointer_button.set(Some(button));
+                        let mut q = queues.borrow_mut();
                         push_bounded(
-                            &mut queues.borrow_mut().pointer_buttons,
+                            &mut q.pointer_buttons,
                             (EventType::PointerDown, button, x, y),
                         );
+                        push_bounded(
+                            &mut q.extended_inputs,
+                            forma_runtime::ExtendedEngineInput::PointerEvent {
+                                event_type: EventType::PointerDown,
+                                sample,
+                                modifiers: mods,
+                                source: forma_kernel::InputSource::Human,
+                            },
+                        );
+                        drop(q);
                         push_input(&queues, EventType::PointerDown, x, y, 0.0);
                     }
                 }
@@ -191,11 +237,37 @@ impl WebSurface {
                         let button = crate::web::mapping::pointer_button(pointer.button());
                         let x = f64::from(pointer.offset_x());
                         let y = f64::from(pointer.offset_y());
-                        last_pointer_button.set(Some(button));
-                        push_bounded(
-                            &mut queues.borrow_mut().pointer_buttons,
-                            (EventType::PointerUp, button, x, y),
+                        let sample = crate::web::mapping::pointer_sample(
+                            pointer.pointer_id().max(0) as u32,
+                            crate::web::mapping::pointer_kind_from_dom(&pointer.pointer_type()),
+                            Some(button),
+                            pointer.buttons(),
+                            x,
+                            y,
+                            pointer.pressure(),
+                            pointer.tilt_x() as f32,
+                            pointer.tilt_y() as f32,
+                            pointer.twist() as f32,
                         );
+                        let mods = crate::web::mapping::modifiers(
+                            pointer.shift_key(),
+                            pointer.ctrl_key(),
+                            pointer.alt_key(),
+                            pointer.meta_key(),
+                        );
+                        last_pointer_button.set(Some(button));
+                        let mut q = queues.borrow_mut();
+                        push_bounded(&mut q.pointer_buttons, (EventType::PointerUp, button, x, y));
+                        push_bounded(
+                            &mut q.extended_inputs,
+                            forma_runtime::ExtendedEngineInput::PointerEvent {
+                                event_type: EventType::PointerUp,
+                                sample,
+                                modifiers: mods,
+                                source: forma_kernel::InputSource::Human,
+                            },
+                        );
+                        drop(q);
                         push_input(&queues, EventType::PointerUp, x, y, 0.0);
                     }
                 }
@@ -204,12 +276,48 @@ impl WebSurface {
                 let queues = Rc::clone(&queues);
                 move |event: web_sys::Event| {
                     if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
-                        push_input(
-                            &queues,
-                            EventType::PointerMove,
-                            f64::from(pointer.offset_x()),
-                            f64::from(pointer.offset_y()),
-                            0.0,
+                        let x = f64::from(pointer.offset_x());
+                        let y = f64::from(pointer.offset_y());
+                        let sample = crate::web::mapping::pointer_sample(
+                            pointer.pointer_id().max(0) as u32,
+                            crate::web::mapping::pointer_kind_from_dom(&pointer.pointer_type()),
+                            None,
+                            pointer.buttons(),
+                            x,
+                            y,
+                            pointer.pressure(),
+                            pointer.tilt_x() as f32,
+                            pointer.tilt_y() as f32,
+                            pointer.twist() as f32,
+                        );
+                        let mods = crate::web::mapping::modifiers(
+                            pointer.shift_key(),
+                            pointer.ctrl_key(),
+                            pointer.alt_key(),
+                            pointer.meta_key(),
+                        );
+                        push_bounded(
+                            &mut queues.borrow_mut().extended_inputs,
+                            forma_runtime::ExtendedEngineInput::PointerEvent {
+                                event_type: EventType::PointerMove,
+                                sample,
+                                modifiers: mods,
+                                source: forma_kernel::InputSource::Human,
+                            },
+                        );
+                        push_input(&queues, EventType::PointerMove, x, y, 0.0);
+                    }
+                }
+            })?;
+            register(&mut listeners, canvas_target, "pointercancel", {
+                let queues = Rc::clone(&queues);
+                move |event: web_sys::Event| {
+                    if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                        push_bounded(
+                            &mut queues.borrow_mut().extended_inputs,
+                            forma_runtime::ExtendedEngineInput::CancelPointer {
+                                pointer_id: pointer.pointer_id().max(0) as u32,
+                            },
                         );
                     }
                 }
@@ -232,25 +340,66 @@ impl WebSurface {
                                     });
                                 }
                             }
+                            let batch = crate::web::mapping::touch_batch(&pts);
+                            let mut q = queues.borrow_mut();
+                            push_bounded(&mut q.touches, batch);
                             push_bounded(
-                                &mut queues.borrow_mut().touches,
-                                crate::web::mapping::touch_batch(&pts),
+                                &mut q.extended_inputs,
+                                forma_runtime::ExtendedEngineInput::Touch(batch),
                             );
                         }
                     }
                 })?;
             }
+            register(&mut listeners, canvas_target, "touchcancel", {
+                let queues = Rc::clone(&queues);
+                move |event: web_sys::Event| {
+                    if let Some(touch_ev) = event.dyn_ref::<TouchEvent>() {
+                        let list = touch_ev.changed_touches();
+                        let mut q = queues.borrow_mut();
+                        for idx in 0..list.length() {
+                            if let Some(t) = list.item(idx) {
+                                push_bounded(
+                                    &mut q.extended_inputs,
+                                    forma_runtime::ExtendedEngineInput::CancelPointer {
+                                        pointer_id: t.identifier().max(0) as u32,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            })?;
             register(&mut listeners, canvas_target, "wheel", {
                 let queues = Rc::clone(&queues);
                 move |event: web_sys::Event| {
                     if let Some(wheel) = event.dyn_ref::<WheelEvent>() {
-                        push_input(
-                            &queues,
-                            EventType::Wheel,
-                            f64::from(wheel.offset_x()),
-                            f64::from(wheel.offset_y()),
-                            wheel.delta_y() as f32,
+                        let x = f64::from(wheel.offset_x());
+                        let y = f64::from(wheel.offset_y());
+                        let delta = crate::web::mapping::scroll_delta(
+                            wheel.delta_x(),
+                            wheel.delta_y(),
+                            forma_kernel::ScrollPhase::Update,
                         );
+                        let mods = crate::web::mapping::modifiers(
+                            wheel.shift_key(),
+                            wheel.ctrl_key(),
+                            wheel.alt_key(),
+                            wheel.meta_key(),
+                        );
+                        push_bounded(
+                            &mut queues.borrow_mut().extended_inputs,
+                            forma_runtime::ExtendedEngineInput::Scroll {
+                                at: forma_runtime::Point {
+                                    x: x as f32,
+                                    y: y as f32,
+                                },
+                                delta,
+                                modifiers: mods,
+                                source: forma_kernel::InputSource::Human,
+                            },
+                        );
+                        push_input(&queues, EventType::Wheel, x, y, wheel.delta_y() as f32);
                     }
                 }
             })?;
@@ -283,6 +432,16 @@ impl WebSurface {
                                 &mut queues.borrow_mut().key_modifiers,
                                 (EventType::KeyDown, mapped, mods),
                             );
+                            push_bounded(
+                                &mut queues.borrow_mut().extended_inputs,
+                                forma_runtime::ExtendedEngineInput::Key {
+                                    key: mapped,
+                                    key_name: Some(key.clone()),
+                                    modifiers: mods,
+                                    pressed: true,
+                                    source: forma_kernel::InputSource::Human,
+                                },
+                            );
                             push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
                             let modifiers =
                                 keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
@@ -312,6 +471,16 @@ impl WebSurface {
                             push_bounded(
                                 &mut queues.borrow_mut().key_modifiers,
                                 (EventType::KeyUp, mapped, mods),
+                            );
+                            push_bounded(
+                                &mut queues.borrow_mut().extended_inputs,
+                                forma_runtime::ExtendedEngineInput::Key {
+                                    key: mapped,
+                                    key_name: Some(keyboard.key()),
+                                    modifiers: mods,
+                                    pressed: false,
+                                    source: forma_kernel::InputSource::Human,
+                                },
                             );
                             push_key(&queues, EventType::KeyUp, mapped, keyboard.shift_key());
                         }
@@ -397,7 +566,7 @@ impl WebSurface {
                 move |_event: web_sys::Event| {
                     let w = canvas.client_width().max(1) as u32;
                     let h = canvas.client_height().max(1) as u32;
-                    let s = sanitize_scale(window_scale());
+                    let s = crate::web::sanitize_dpr(window_scale());
                     width.set(w);
                     height.set(h);
                     scale.set(s);
@@ -487,6 +656,76 @@ impl WebSurface {
                     push_bounded(&mut q.env_events, item);
                 }
             }
+            let canvas_target: &EventTarget = canvas.as_ref();
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragenter", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let items = ev
+                            .data_transfer()
+                            .map(|dt| {
+                                let arr = dt.types();
+                                (0..arr.length())
+                                    .filter_map(|i| arr.get(i).as_string())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let _ = st.borrow_mut().on_drag_enter(
+                            items,
+                            ev.offset_x() as f32,
+                            ev.offset_y() as f32,
+                        );
+                    }
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragover", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let _ = st
+                            .borrow_mut()
+                            .on_drag_over(ev.offset_x() as f32, ev.offset_y() as f32);
+                    }
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "dragleave", move |_event| {
+                    st.borrow_mut().on_drag_leave();
+                })?;
+            }
+            {
+                let st = Rc::clone(&clip_dnd);
+                register(&mut listeners, canvas_target, "drop", move |event| {
+                    if let Some(ev) = event.dyn_ref::<DragEvent>() {
+                        ev.prevent_default();
+                        let (mut text, mut html, mut uri_list) = (None, None, None);
+                        let mut file_names = Vec::new();
+                        if let Some(dt) = ev.data_transfer() {
+                            text = dt.get_data("text/plain").ok();
+                            html = dt.get_data("text/html").ok();
+                            uri_list = dt.get_data("text/uri-list").ok();
+                            if let Some(files) = dt.files() {
+                                for i in 0..files.length() {
+                                    if let Some(f) = files.item(i) {
+                                        file_names.push(f.name());
+                                    }
+                                }
+                            }
+                        }
+                        let _ = st.borrow_mut().on_drag_drop(
+                            text,
+                            html,
+                            uri_list.as_deref(),
+                            &file_names,
+                            ev.offset_x() as f32,
+                            ev.offset_y() as f32,
+                        );
+                    }
+                })?;
+            }
             Ok(())
         })();
         if let Err(err) = attach_res {
@@ -512,12 +751,107 @@ impl WebSurface {
             last_modifiers,
             last_pointer_button,
             listeners,
+            clip_dnd,
+            last_clipboard_error,
+            clipboard_catch: RefCell::new(None),
+            last_ime_style_key: Cell::new(Some((-99990, 0, 10, 10))),
         })
+    }
+
+    /// 设置 Web 剪贴板授权开关。
+    pub fn set_clipboard_authorized(&mut self, authorized: bool) {
+        self.clip_dnd.borrow_mut().set_authorized(authorized);
+    }
+
+    /// 排空自上次调用以来的跨应用拖放事件。
+    pub fn take_drag_drop_events(&mut self) -> Vec<DragDropEvent> {
+        self.clip_dnd.borrow_mut().drain_drag_drop_events()
+    }
+
+    /// 读取最近缓存的剪贴板载荷（未授权恒返回 `None`）。
+    #[must_use]
+    pub fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        self.clip_dnd.borrow().read_cached_payload()
+    }
+
+    /// 同步写入在 Web 端恒诚实返回 `CapabilityDenied`（须使用异步 [`Self::write_clipboard_payload_async`]）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(&self, _payload: &ClipboardPayload) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "navigator.clipboard.write is async",
+        ))
+    }
+
+    /// 异步写入 `navigator.clipboard.write` 并挂接 `.catch` 处理拒绝，避免未捕获 Promise 拒绝。
+    ///
+    /// # Errors
+    /// 未授权、安全上下文缺失 `navigator.clipboard` 或载荷非法时返回 [`FormaError`]。
+    pub fn write_clipboard_payload_async(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        self.clip_dnd.borrow().prepare_write_payload(payload)?;
+        let window = web_sys::window().ok_or_else(|| invalid("window"))?;
+        let clip = window.navigator().clipboard();
+        if clip.is_undefined() || clip.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "navigator.clipboard unavailable",
+            ));
+        }
+        let rec = js_sys::Object::new();
+        let add_text = |mime: &str, data: &str| -> Result<(), FormaError> {
+            let bag = BlobPropertyBag::new();
+            bag.set_type(mime);
+            let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(data));
+            let blob = Blob::new_with_str_sequence_and_options(&parts, &bag)
+                .map_err(|_| invalid("blob"))?;
+            let _ = js_sys::Reflect::set(&rec, &mime.into(), &blob);
+            Ok(())
+        };
+        if let Some(t) = payload.plain_text.as_deref() {
+            add_text("text/plain", t)?;
+        }
+        if let Some(h) = payload.html.as_deref() {
+            add_text("text/html", h)?;
+        }
+        if let Some(img) = payload.image_rgba.as_ref() {
+            let png = crate::common::clipboard_codec::encode_png_rgba(img)?;
+            let bag = BlobPropertyBag::new();
+            bag.set_type("image/png");
+            let u8a = js_sys::Uint8Array::from(png.as_slice());
+            let parts = js_sys::Array::of1(&u8a);
+            let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
+                .map_err(|_| invalid("blob"))?;
+            let _ = js_sys::Reflect::set(&rec, &"image/png".into(), &blob);
+        }
+        let item = ClipboardItem::new_with_record_from_str_to_blob_promise(&rec)
+            .map_err(|_| invalid("ClipboardItem"))?;
+        let items = js_sys::Array::of1(&item);
+        let promise = clip.write(&items);
+        let mut catch_slot = self.clipboard_catch.borrow_mut();
+        let cb = catch_slot.get_or_insert_with(|| {
+            let err_slot = Rc::clone(&self.last_clipboard_error);
+            Closure::wrap(Box::new(move |err: wasm_bindgen::JsValue| {
+                *err_slot.borrow_mut() =
+                    Some(err.as_string().unwrap_or_else(|| "rejected".to_owned()));
+            }) as Box<dyn FnMut(wasm_bindgen::JsValue)>)
+        });
+        let _ = promise.catch(cb);
+        Ok(())
     }
 
     /// 排空由浏览器 `matchMedia` 实时 `change` 事件推送的环境偏好变更。
     pub fn take_environment_events(&mut self) -> Vec<WebEnvironmentEvent> {
         std::mem::take(&mut self.queues.borrow_mut().env_events)
+    }
+
+    /// 排空无损扩展引擎输入队列（多模态指针/取消/双轴滚动/修饰键，`SPEC-V4-04-R1`）。
+    pub fn take_extended_inputs(&mut self) -> Vec<forma_runtime::ExtendedEngineInput> {
+        std::mem::take(&mut self.queues.borrow_mut().extended_inputs)
     }
 
     /// 最近一次键盘事件修饰键位掩码。
@@ -597,12 +931,50 @@ impl WebSurface {
         &self.ime_input
     }
 
+    /// Update the hidden `<input>` IME anchor position in viewport CSS pixels.
+    pub fn update_ime_caret_rect(&self, rect: Option<forma_runtime::ImeCursorRect>) {
+        self.update_ime_caret_rect_in_viewport(
+            rect,
+            self.width.get().max(1) as f32,
+            self.height.get().max(1) as f32,
+        );
+    }
+
+    /// Update the hidden `<input>` IME anchor position scaled from logical viewport coordinates
+    /// to the canvas bounding client rect (uses `js_sys::Reflect` to avoid extra `web-sys` features).
+    pub fn update_ime_caret_rect_in_viewport(
+        &self,
+        rect: Option<forma_runtime::ImeCursorRect>,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        let (canvas_origin, canvas_css_size) = canvas_client_rect(&self.canvas).unwrap_or((
+            (0.0, 0.0),
+            (
+                f64::from(self.width.get().max(1)),
+                f64::from(self.height.get().max(1)),
+            ),
+        ));
+        let (key, style) = crate::web::format_ime_input_style(
+            canvas_origin,
+            canvas_css_size,
+            (logical_w, logical_h),
+            rect,
+        );
+        if self.last_ime_style_key.get() != Some(key) {
+            let _ = self.ime_input.set_attribute("style", &style);
+            self.last_ime_style_key.set(Some(key));
+        }
+    }
+
     /// 窗口是否聚焦。
     #[must_use]
     pub fn is_focused(&self) -> bool {
         self.focused.get()
     }
 }
+
+impl crate::shell::OsShell for WebSurface {}
 
 impl Surface for WebSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
@@ -615,7 +987,8 @@ impl Surface for WebSurface {
         self.open.set(true);
         self.width.set(spec.width.max(1));
         self.height.set(spec.height.max(1));
-        self.scale.set(sanitize_scale(f64::from(spec.scale_factor)));
+        self.scale
+            .set(crate::web::sanitize_dpr(f64::from(spec.scale_factor)));
         self.queues
             .borrow_mut()
             .events
@@ -682,6 +1055,22 @@ impl Surface for WebSurface {
         PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
+            | PlatformCapabilities::CURSOR
+    }
+
+    fn set_cursor(
+        &mut self,
+        id: WindowId,
+        cursor: forma_kernel::CursorIcon,
+    ) -> Result<(), FormaError> {
+        if id != WINDOW_ID || !self.open.get() {
+            return Err(invalid("窗口未打开"));
+        }
+        self.canvas
+            .style()
+            .set_property("cursor", crate::web::mapping::cursor_to_css(cursor))
+            .map_err(|_| invalid("无法更新 CSS cursor 属性"))?;
+        Ok(())
     }
 }
 
@@ -692,13 +1081,23 @@ fn window_scale() -> f64 {
         .unwrap_or(1.0)
 }
 
-/// 设备像素比钳制到 `[1, 4]`(与 `crate::web::backing_size` 一致,防零/NaN)。
-fn sanitize_scale(scale: f64) -> f64 {
-    if scale.is_finite() {
-        scale.clamp(1.0, 4.0)
-    } else {
-        1.0
-    }
+fn canvas_client_rect(canvas: &HtmlCanvasElement) -> Option<((f64, f64), (f64, f64))> {
+    let getter = js_sys::Reflect::get(
+        canvas.as_ref(),
+        &wasm_bindgen::JsValue::from_str("getBoundingClientRect"),
+    )
+    .ok()?;
+    let func: js_sys::Function = getter.dyn_into().ok()?;
+    let dom_rect = func.call0(canvas.as_ref()).ok()?;
+    let read = |field: &str| {
+        js_sys::Reflect::get(&dom_rect, &wasm_bindgen::JsValue::from_str(field))
+            .ok()?
+            .as_f64()
+    };
+    Some((
+        (read("left")?, read("top")?),
+        (read("width")?, read("height")?),
+    ))
 }
 
 fn push_input(queues: &Rc<RefCell<Queues>>, event_type: EventType, x: f64, y: f64, delta: f32) {

@@ -1,5 +1,7 @@
 .build/
 .swiftpm/
+.uniffi/
+.uniffi-stage.*
 DerivedData/
 *.xcodeproj
 *.xcworkspace

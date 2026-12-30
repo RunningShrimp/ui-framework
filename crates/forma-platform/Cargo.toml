@@ -14,22 +14,32 @@ keywords = ["formaui", "platform", "wayland", "accessibility", "wasm"]
 crate-type = ["rlib"]
 
 [features]
-default = ["cpu", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["cpu", "clipboard-png", "system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # CPU 位图呈现(默认);gpu 开启 ADR-011 M5d 窗口 GPU 呈现代理。
 cpu = ["dep:forma-render"]
+# 桌面剪贴板 PNG 编解码(默认开启;wasm/ohos 宿主 `default-features = false` 保持零 png 依赖)。
+clipboard-png = ["dep:forma-render", "forma-render?/png"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
 gtk-ffi = []
 gtk = ["gtk-ffi"]
 # 轻量 Linux Wayland 后端(可选 wayland-client / wayland-protocols,零 GTK4/GLib/Pango 链接)。
 linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]
+# 零新增外依纯 Rust Linux X11 11.0 二进制线协议后端(UnixStream + 运行时 dlopen)。
+linux-x11 = []
+# 零新增外依纯 Rust Linux AT-SPI2 D-Bus 1.0 二进制线协议无障碍桥接。
+linux-atspi = []
+# 零新增外依纯 Rust Linux XDG Desktop Portal D-Bus 1.0 后端（默认关闭，不进入 WASM/OHOS）。
+linux-portal = []
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
 # 仅限 OHOS AppSpawn 自检(scripts/test-ohos-hap.sh)导出 forma_ohos_run_ffi_selftest(零新增外依)。
 ohos-selftest = []
 # Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
-# `wasm-opt -Oz`（binaryen 134）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
-# 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）为 `opt_gzip9 = 5,863,273 B`（`~5.59 MiB`）。
+# `wasm-opt -Oz`（Binaryen `version_134.a`）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
+# 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）实测 `opt_wasm + js` gzip-9 = `1,250,620 B`（`~1.19 MiB`）。
 web-slim = []
+# 透传 forma-runtime/forma-text 的系统字体发现;wasm/ohos 宿主可 `default-features = false` 关闭。
+system-fonts = ["forma-runtime/system-fonts"]
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 # 透传 forma-runtime/forma-text 的内嵌 Noto Sans 拉丁字体(~607 KiB)。
@@ -40,16 +50,16 @@ embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 [dependencies]
 forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features = false }
-forma-render = { version = "0.1.0", path = "../forma-render", optional = true }
+forma-render = { version = "0.1.0", path = "../forma-render", default-features = false, features = ["vello-cpu"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", default-features = false, features = ["client", "unstable"], optional = true }
+wayland-client = { version = "0.31", features = ["system", "dlopen"], optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSRunLoop", "NSRange", "NSAttributedString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSPasteboard", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSEnumerator", "NSRunLoop", "NSRange", "NSAttributedString", "NSURL", "NSDictionary", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSButton", "NSCursor", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 
@@ -59,18 +69,25 @@ features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_DataExchange",
+  "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
+  "Win32_System_Pipes",
   "Win32_System_Registry",
+  "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_Ime",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ]
 
@@ -80,6 +97,8 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window",
     "Document",
+    "History",
+    "Location",
     "HtmlCanvasElement",
     "HtmlInputElement",
     "CanvasRenderingContext2d",
@@ -92,8 +111,20 @@ web-sys = { version = "0.3", features = [
     "CompositionEvent",
     "InputEvent",
     "WheelEvent",
+    "DragEvent",
+    "DataTransfer",
+    "DataTransferItem",
+    "DataTransferItemList",
+    "File",
+    "FileList",
+    "Clipboard",
+    "ClipboardItem",
+    "Navigator",
+    "Blob",
+    "BlobPropertyBag",
     "Element",
     "HtmlElement",
+    "CssStyleDeclaration",
     "Node",
     "MediaQueryList",
     "MediaQueryListEvent",
@@ -101,6 +132,13 @@ web-sys = { version = "0.3", features = [
     "TouchEvent",
     "TouchList",
     "Performance",
+    "WebGlContextEvent",
+    "WebGl2RenderingContext",
+    "WebGlProgram",
+    "WebGlShader",
+    "WebGlTexture",
+    "WebGlUniformLocation",
+    "WebGlVertexArrayObject",
 ] }
 
 [[test]]
@@ -109,6 +147,10 @@ harness = false
 
 [[test]]
 name = "macos_ime"
+harness = false
+
+[[test]]
+name = "macos_main_thread"
 harness = false
 
 [lints]

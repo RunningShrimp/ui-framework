@@ -15,20 +15,15 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 forma-kernel = { path = "../../crates/forma-kernel" }
-forma-render = { path = "../../crates/forma-render" }
+forma-render = { path = "../../crates/forma-render", default-features = false, features = ["vello-cpu"] }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 
 [features]
 default = []
-# pending-hardware: ArkTS NAPI exports require registering `napi-ohos` and
-# `napi-derive-ohos` in `docs/design/DEPENDENCY-REGISTRY.md` and adding them
-# under `[target.'cfg(all(target_os = "linux", target_env = "ohos"))'.dependencies]`:
-#   napi-ohos = "1"
-#   napi-derive-ohos = "1"
-# Kept out of active dependencies here so host checks run offline with zero network fetches:
-#   cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml --offline
-ohos-napi = []
+# ArkTS proc-macro NAPI exports are intentionally absent until `napi-ohos` and
+# `napi-derive-ohos` are registered in `docs/design/DEPENDENCY-REGISTRY.md`.
+# HarmonyOS hosts load the C-ABI surface in `src/capi.rs` via `dlopen`/`dlsym`.
 embedded-latin-font = ["forma-runtime/embedded-latin-font"]
 embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
@@ -41,9 +36,17 @@ missing_docs = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
 [profile.release-small]
 inherits = "release"
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"

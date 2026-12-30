@@ -68,10 +68,38 @@ pub fn build_overlay_pane(state: &InspectAppState) -> View {
                     .color_role(ColorRole::Text),
                 ),
         );
-    preview.into()
+    let profiler_card = Card::new("Profiler")
+        .push(
+            Text::caption(format!(
+                "Backend: {} | GPU: {} B",
+                state.session.backend, state.session.gpu_bytes
+            ))
+            .color_role(ColorRole::Text),
+        )
+        .push(
+            Text::caption(format!(
+                "Reactive: {} evals / {} us",
+                state.session.profiler.reactive_eval_count,
+                state.session.profiler.reactive_duration_us
+            ))
+            .color_role(ColorRole::Text),
+        )
+        .push(
+            Text::caption(format!(
+                "Render: {} batches / {} draws",
+                state.session.profiler.render_batches, state.session.profiler.draw_calls
+            ))
+            .color_role(ColorRole::Text),
+        );
+    Element::column(6.0)
+        .push(preview)
+        .push(profiler_card)
+        .into()
 }
 
-fn active_layer_summary(toggles: OverlayToggleState) -> String {
+/// Summarize enabled diagnostic overlay layer keys (or `"none"` when all are off).
+#[must_use]
+pub fn active_layer_summary(toggles: OverlayToggleState) -> String {
     let mut names = Vec::new();
     if toggles.hit_rects {
         names.push("hit_rects");

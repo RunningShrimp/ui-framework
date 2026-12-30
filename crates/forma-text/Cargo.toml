@@ -11,7 +11,9 @@ categories = ["gui", "text-processing"]
 keywords = ["formaui", "ui", "text", "parley", "grapheme"]
 
 [features]
-default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+# 启用 fontique 系统字体发现(桌面默认开启);wasm/ohos 等无系统字体后端的目标可关闭。
+system-fonts = ["parley/system"]
 # CJK 词典分词(ICU4X complex scripts):宿主/桌面默认开启;
 # wasm 构建可经 forma-runtime 关闭该特性,省 ~3MB 体积(行内折行退化为逐字符断行)。
 cjk-segmentation = ["parley/complex-scripts"]
@@ -23,7 +25,7 @@ embedded-cjk-font = []
 [dependencies]
 forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 # 说明:parley 0.14 的 complex-scripts 需显式开启(否则 ICU 缺 CJ 词典,告警 NotoSans 分词缺失)。
-parley = { version = "0.14.0" }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
 ttf-parser = "0.25"
 unicode-segmentation = "1.14"
 

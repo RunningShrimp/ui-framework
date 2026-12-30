@@ -11,11 +11,15 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{AxStates, ColorScheme, ContrastMode, FormaError, NodeId, Role};
+use forma_kernel::{
+    AxRelation, AxStates, ColorScheme, ContrastMode, FormaError, LiveRegion, NodeId, RiskTier, Role,
+};
 use forma_runtime::AxAction;
 
 use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 pub mod keymap;
 
 #[cfg(target_os = "ios")]
@@ -33,6 +37,20 @@ pub use stub::{IosSurface, POLL_INTERVAL};
 
 /// 本平台后端是否在当前目标可用(非 iOS 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "ios");
+
+/// 查询 iOS 首选系统区域（`CFLocaleCopyPreferredLanguages` → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(raw) = ffi::query_system_locale()
+            && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+        {
+            return tag;
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
 
 /// iOS 辅助事件队列(环境偏好、VoiceOver 反向动作)FIFO 容量上限。
 pub const MAX_IOS_SIDE_QUEUE: usize = 256;
@@ -91,6 +109,22 @@ pub enum IosEnvironmentEvent {
     ReducedMotionChanged(bool),
 }
 
+/// Coalesce a batch of iOS environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+pub fn apply_ios_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[IosEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            IosEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            IosEnvironmentEvent::ContrastModeChanged(contrast) => next.contrast = contrast,
+            IosEnvironmentEvent::ReducedMotionChanged(reduced) => next.reduced_motion = reduced,
+        }
+    }
+    provider.update(next)
+}
+
 /// 映射后的 iOS VoiceOver / `UIAccessibility` 元素快照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct IosAxElement {
@@ -114,6 +148,12 @@ pub struct IosAxElement {
     pub intent: u8,
     /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑点)。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 /// 将 `forma_kernel::Role as u8` 映射为 iOS VoiceOver 语义特征名。
@@ -260,7 +300,7 @@ impl IosHostState {
     pub(crate) fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
         let Some(decoded) = decode_tree_update(bytes) else {
             return Err(FormaError::InvalidOperation {
-                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+                reason: "AccessKit v4 语义更新载荷非法".to_owned(),
             });
         };
         merge_ax_update(
@@ -278,6 +318,9 @@ impl IosHostState {
                 checked: (node.states & AxStates::CHECKED.bits()) != 0,
                 intent: node.intent,
                 rect: node.rect,
+                live_region: node.live_region,
+                relations: node.relations_tuples(),
+                agent_actions: node.agent_action_tuples(),
             },
             |el| el.id,
         );
@@ -342,6 +385,55 @@ mod stub {
             pub fn pixel_buffer(&self) -> Option<OpaqueBufferHandle> {
                 None
             }
+
+            /// 读取 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn read_clipboard_payload(
+                &self,
+            ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+                Err(capability_denied("clipboard", REASON))
+            }
+
+            /// 写入 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn write_clipboard_payload(
+                &mut self,
+                _payload: &forma_kernel::ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied("clipboard", REASON))
+            }
+
+            /// 发起 iOS 拖放（缺乏 `UIDragInteraction` / `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn start_drag_drop(
+                &mut self,
+                _payload: &forma_kernel::ClipboardPayload,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied("drag_drop", REASON))
+            }
+
+            /// 空壳接收拖放事件（非 iOS 目标恒返回 `CapabilityDenied`）。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn push_drag_drop_event(
+                &mut self,
+                _event: forma_kernel::DragDropEvent,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 排空拖放事件（非 iOS 目标恒空）。
+            #[must_use]
+            pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+                Vec::new()
+            }
         }
     }
 }
@@ -396,6 +488,25 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        let payload = forma_kernel::ClipboardPayload::from_plain_text("x");
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.start_drag_drop(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.push_drag_drop_event(forma_kernel::DragDropEvent::Leave),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.drain_drag_drop_events().is_empty());
+        crate::shell::assert_all_os_shell_denied(&mut s);
     }
 
     #[test]
@@ -491,7 +602,9 @@ mod tests {
 
     #[test]
     fn ios_accesskit_decodes_merges_removes_focus_and_bounds_semantic_actions() {
-        use forma_kernel::{AccessibilityTree, AxStates, NodeId, Rect, Role};
+        use forma_kernel::{
+            AccessibilityTree, AxRelation, AxStates, LiveRegion, NodeId, Rect, RiskTier, Role,
+        };
         use forma_runtime::{AxAction, encode_tree_update};
 
         let n1 = NodeId {
@@ -520,6 +633,17 @@ mod tests {
         .unwrap();
         tree.register(n2, Role::Switch, "深色模式").unwrap();
         tree.update_states(n2, AxStates::CHECKED).unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Polite));
+        tree.set_relation(n1, AxRelation::Controls, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("save"),
+                description: String::from("保存草稿"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         tree.set_focus(Some(n1)).unwrap();
         let initial_bytes = encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
 
@@ -533,6 +657,9 @@ mod tests {
         assert!(els[0].focused);
         assert!(els[0].enabled);
         assert_eq!(els[0].rect, Some([8.0, 12.0, 96.0, 44.0]));
+        assert_eq!(els[0].live_region, LiveRegion::Polite);
+        assert_eq!(els[0].relations, vec![(AxRelation::Controls, packed2)]);
+        assert_eq!(els[0].agent_actions.len(), 1);
         assert_eq!(els[1].trait_name, "switch");
         assert!(els[1].checked);
 
@@ -569,5 +696,34 @@ mod tests {
         // Stale-only action is filtered cleanly.
         host.push_semantic_action(packed1, AxAction::Press);
         assert!(host.take_semantic_actions().is_empty());
+    }
+
+    #[test]
+    fn ios_env_batch_dedup_updates_theme_provider_once() {
+        use super::{IosEnvironmentEvent, apply_ios_environment_events};
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Ios,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_ios_environment_events(
+            &mut provider,
+            &[
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ContrastModeChanged(ContrastMode::High),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_ios_environment_events(
+            &mut provider,
+            &[
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ContrastModeChanged(ContrastMode::High),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

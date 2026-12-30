@@ -7,6 +7,19 @@
 
 use forma_kernel::FramePhase;
 
+/// Per-frame reactive and render profiler snapshot (`SPEC-V4-05-R5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfilerSnapshot {
+    /// Memo/Effect evaluations executed during the last P1 reactive flush.
+    pub reactive_eval_count: u64,
+    /// Duration of the last P1 reactive flush in microseconds (`last_ns(ReactiveFlush) / 1_000`).
+    pub reactive_duration_us: u64,
+    /// Contiguous `(SceneItem discriminant, clip bits)` render batches in the last recorded scene.
+    pub render_batches: u32,
+    /// Draw calls submitted by the backend for the last frame (`0` when scene was reused).
+    pub draw_calls: u32,
+}
+
 /// 相位耗时桶上界(纳秒):1µs、4µs、16µs、64µs、256µs、1.024ms、4.096ms。
 pub const PHASE_BUCKET_BOUNDS_NS: [u64; 7] =
     [1_000, 4_000, 16_000, 64_000, 256_000, 1_024_000, 4_096_000];

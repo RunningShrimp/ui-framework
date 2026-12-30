@@ -1,0 +1,767 @@
+{
+  "schema_version": "1.0",
+  "repo_root": "/Users/rs/Desktop/project/ui-framework",
+  "workspace_summary": {
+    "crates": [
+      "crates/forma-ax",
+      "crates/forma-cli",
+      "crates/forma-design",
+      "crates/forma-kernel",
+      "crates/forma-layout",
+      "crates/forma-platform",
+      "crates/forma-render",
+      "crates/forma-runtime",
+      "crates/forma-runtime-ts",
+      "crates/forma-rust-dsl",
+      "crates/forma-text",
+      "examples/android-e2e",
+      "examples/forma-acceptance-app",
+      "examples/forma-embedded-demo",
+      "examples/forma-shell-web-demo",
+      "examples/forma-workbench",
+      "packages/forma-render-embedded",
+      "packages/forma-syntax",
+      "tests/parity",
+      "apps/forma-hmi-twin (standalone)",
+      "apps/forma-inspect (standalone)",
+      "bindings/forma-ohos-napi (standalone)",
+      "bindings/forma-uniffi (standalone)",
+      "examples/forma-embedded-mcu (standalone)",
+      "examples/forma-embedded-rpi (standalone)"
+    ],
+    "total_crates": 25,
+    "rust_loc_estimate": {
+      "crates/forma-kernel": 8457,
+      "crates/forma-layout": 1972,
+      "crates/forma-text": 2713,
+      "crates/forma-render": 7905,
+      "crates/forma-design": 12755,
+      "crates/forma-runtime": 31982,
+      "crates/forma-platform": 34962,
+      "crates/forma-rust-dsl": 21210,
+      "crates/forma-runtime-ts": 3744,
+      "crates/forma-ax": 18294,
+      "crates/forma-cli": 16310,
+      "packages/forma-render-embedded": 2455,
+      "packages/forma-syntax": 1654,
+      "examples/android-e2e": 1267,
+      "examples/forma-acceptance-app": 2302,
+      "examples/forma-embedded-demo": 2687,
+      "examples/forma-embedded-mcu": 1937,
+      "examples/forma-embedded-rpi": 2349,
+      "examples/forma-shell-web-demo": 746,
+      "examples/forma-workbench": 13667,
+      "apps/forma-hmi-twin": 4878,
+      "apps/forma-inspect": 6285,
+      "bindings/forma-ohos-napi": 3058,
+      "bindings/forma-uniffi": 4408,
+      "tests/parity": 3550,
+      "total_rust_loc_incl_tests": 211547
+    },
+    "other_languages_or_sdks": [
+      "TypeScript/JavaScript (Node.js >= 22, packages/forma-ts, examples/forma-demo-ts, examples/forma-window-demo, tests/e2e/e2e.mjs)",
+      "Swift 6 / SwiftPM (UIKit / QuartzCore, examples/forma-ios-host, bindings/forma-uniffi generated Swift)",
+      "HarmonyOS ArkTS / Stage Model / C++ NAPI / XComponent (examples/forma-ohos-host, DevEco SDK hvigor/es2abc/restool)",
+      "Android Java / JNI / SurfaceView / SDK 35 & NDK r27c (examples/android-e2e/java, scripts/android/AndroidManifest.xml)",
+      "Kotlin (bindings/forma-uniffi/generated/kotlin, bindings/forma-uniffi/examples/kotlin_sample.kt)",
+      "Python (bindings/forma-uniffi/python, apps/forma-hmi-twin/hil/test_hmi_twin.py)",
+      "WebAssembly / wasm-bindgen / web-sys (examples/forma-shell-web-demo, crates/forma-platform/src/web)",
+      "C/C++ embedded toolchain via rquickjs-sys (QuickJS-NG in crates/forma-runtime-ts)",
+      "Embedded bare-metal targets (thumbv8m.main-none-eabihf, thumbv7em-none-eabihf, riscv32imac-unknown-none-elf)"
+    ],
+    "build_files": [
+      "Cargo.toml",
+      "rustfmt.toml",
+      "apps/forma-hmi-twin/Cargo.toml",
+      "apps/forma-inspect/Cargo.toml",
+      "bindings/forma-ohos-napi/Cargo.toml",
+      "bindings/forma-uniffi/Cargo.toml",
+      "bindings/forma-uniffi/pyproject.toml",
+      "bindings/forma-uniffi/uniffi.toml",
+      "crates/forma-ax/Cargo.toml",
+      "crates/forma-cli/Cargo.toml",
+      "crates/forma-design/Cargo.toml",
+      "crates/forma-kernel/Cargo.toml",
+      "crates/forma-layout/Cargo.toml",
+      "crates/forma-platform/Cargo.toml",
+      "crates/forma-render/Cargo.toml",
+      "crates/forma-runtime/Cargo.toml",
+      "crates/forma-runtime-ts/Cargo.toml",
+      "crates/forma-rust-dsl/Cargo.toml",
+      "crates/forma-text/Cargo.toml",
+      "examples/android-e2e/Cargo.toml",
+      "examples/android-e2e/build.rs",
+      "examples/forma-acceptance-app/Cargo.toml",
+      "examples/forma-demo-ts/package.json",
+      "examples/forma-demo-ts/tsconfig.json",
+      "examples/forma-embedded-demo/Cargo.toml",
+      "examples/forma-embedded-mcu/Cargo.toml",
+      "examples/forma-embedded-rpi/Cargo.toml",
+      "examples/forma-ios-host/Package.swift",
+      "examples/forma-ohos-host/hvigorfile.ts",
+      "examples/forma-ohos-host/oh-package.json5",
+      "examples/forma-ohos-host/entry/hvigorfile.ts",
+      "examples/forma-ohos-host/entry/oh-package.json5",
+      "examples/forma-ohos-host/entry/src/main/cpp/CMakeLists.txt",
+      "examples/forma-shell-web-demo/Cargo.toml",
+      "examples/forma-window-demo/package.json",
+      "examples/forma-window-demo/tsconfig.json",
+      "examples/forma-workbench/Cargo.toml",
+      "packages/forma-render-embedded/Cargo.toml",
+      "packages/forma-syntax/Cargo.toml",
+      "packages/forma-ts/package.json",
+      "scripts/android/AndroidManifest.xml",
+      "tests/parity/Cargo.toml"
+    ],
+    "ci_files": [
+      ".github/workflows/ci.yml",
+      ".github/workflows/e2e-cron.yml",
+      ".github/workflows/branch-flow.yml",
+      ".github/actions/forma-test/action.yml",
+      "scripts/gate.sh",
+      "scripts/local-ci.sh",
+      "scripts/cross-check.sh",
+      "scripts/check-android.sh",
+      "scripts/check-android-run.sh",
+      "scripts/check-ios-sim.sh",
+      "scripts/check-ios-rquickjs.sh",
+      "scripts/build-ios-xcframework.sh",
+      "scripts/build-ohos-host.sh",
+      "scripts/test-ohos-hap.sh",
+      "scripts/ohos-package-release.sh",
+      "scripts/check-web-e2e.sh",
+      "scripts/check-release.sh",
+      "scripts/reproducible-build.sh",
+      "scripts/e2e-governance-smoke.sh",
+      "scripts/gen-uniffi-bindings.sh"
+    ]
+  },
+  "platforms": {
+    "Windows": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/win32"
+      ],
+      "cfg_macros": [
+        "cfg(windows)",
+        "cfg(not(windows))",
+        "cfg(any(windows, test))",
+        "cfg(all(test, windows))",
+        "cfg(all(windows, not(test)))",
+        "cfg(target_os = \"windows\")",
+        "cfg(all(feature = \"gpu\", any(target_os = \"macos\", target_os = \"windows\")))",
+        "target.'cfg(windows)'.dependencies.windows-sys (version 0.59)"
+      ],
+      "build_entries": [
+        "crates/forma-platform/Cargo.toml:56 (windows-sys 0.59 with Win32_Foundation, Dwm, Gdi, Com, DataExchange, Ole, Accessibility, Controls_Dialogs, HiDpi, Ime, KeyboardAndMouse, WindowsAndMessaging)",
+        "crates/forma-render/src/gpu_window.rs:459 (GpuSurfaceSource::Win32Hwnd via wgpu::rwh::Win32WindowHandle)",
+        "scripts/cross-check.sh:54 (target x86_64-pc-windows-gnu)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "gates (windows-latest)",
+          "file_line": ".github/workflows/ci.yml:20-47",
+          "type": "real-test",
+          "command": "cargo test --workspace"
+        },
+        {
+          "name": "portable-cross-check (x86_64-pc-windows-gnu)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:54-68",
+          "type": "build-only",
+          "command": "cargo check -q -p <crate> --target x86_64-pc-windows-gnu"
+        }
+      ],
+      "native_api_hits": [
+        "CreateWindowExW (crates/forma-platform/src/win32/ffi.rs:72,1651,1667)",
+        "WndProc (crates/forma-platform/src/win32/ffi.rs:1612)",
+        "DwmSetWindowAttribute (crates/forma-platform/src/win32/ffi.rs:25,1756,1765)",
+        "GetDpiForWindow (crates/forma-platform/src/win32/ffi.rs:61,801,829)",
+        "WM_DPICHANGED (crates/forma-platform/src/win32/ffi.rs:77,814)",
+        "ImmGetContext (crates/forma-platform/src/win32/ffi.rs:65,1088,1134)",
+        "ImmSetCompositionWindow (crates/forma-platform/src/win32/ffi.rs:65,1150)",
+        "WM_IME_COMPOSITION (crates/forma-platform/src/win32/ffi.rs:78,996)",
+        "OpenClipboard (crates/forma-platform/src/win32/ffi.rs:32,1434,1506)",
+        "SetClipboardData (crates/forma-platform/src/win32/ffi.rs:32,1514)",
+        "CreatePopupMenu (crates/forma-platform/src/win32/ffi.rs:71,690,1271)",
+        "IRawElementProviderSimpleVtbl (hand-rolled COM vtable, crates/forma-platform/src/win32/ffi.rs:274,304,309)",
+        "UiaReturnRawElementProvider (crates/forma-platform/src/win32/ffi.rs:53,1043)",
+        "wgpu::rwh::Win32WindowHandle (crates/forma-render/src/gpu_window.rs:463)"
+      ],
+      "notes": "Real Win32 backend (5,884 LOC across bridge.rs, decode.rs, ffi.rs, mod.rs, surface.rs) using windows-sys 0.59. No IDWrite/ID3D12/ID3D11/DXGI/IDComposition/RegisterDragDrop/IFileOpenDialog/Shell_NotifyIconW/RegisterHotKey/ICoreWebView2 hits in source code. Non-Windows builds compile to a CapabilityDenied stub. CI executes cargo test --workspace on windows-latest."
+    },
+    "Linux": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/linux",
+        "crates/forma-platform/src/linux/wayland"
+      ],
+      "cfg_macros": [
+        "cfg(target_os = \"linux\")",
+        "cfg(all(target_os = \"linux\", feature = \"linux-wayland\"))",
+        "cfg(any(all(target_os = \"linux\", feature = \"linux-wayland\"), test))",
+        "cfg(all(target_os = \"linux\", any(feature = \"gtk\", feature = \"gtk-ffi\")))",
+        "cfg(all(target_os = \"linux\", any(feature = \"gtk\", feature = \"gtk-ffi\", feature = \"fbdev\")))",
+        "cfg(all(target_os = \"linux\", feature = \"fbdev\"))",
+        "cfg(all(target_os = \"linux\", not(target_env = \"ohos\")))",
+        "cfg(unix)",
+        "target.'cfg(target_os = \"linux\")'.dependencies (wayland-client 0.31, wayland-protocols 0.32)"
+      ],
+      "build_entries": [
+        "crates/forma-platform/Cargo.toml:21-26 (features: gtk-ffi, gtk, linux-wayland, fbdev)",
+        "crates/forma-platform/Cargo.toml:45-47 (optional wayland-client 0.31, wayland-protocols 0.32)",
+        "crates/forma-render/src/gpu_window.rs:483-508 (GpuSurfaceSource::WaylandSurface via wgpu::rwh::WaylandDisplayHandle/WaylandWindowHandle)",
+        "examples/forma-workbench/Cargo.toml (features: gtk, linux-wayland)",
+        "apps/forma-hmi-twin/Cargo.toml (feature: linux-wayland)",
+        "apps/forma-inspect/Cargo.toml (feature: linux-wayland)",
+        "examples/forma-embedded-rpi/Cargo.toml (uses forma-platform fbdev/DRM/KMS + evdev)",
+        "scripts/cross-check.sh:84-103 (podman linux-gnu gtk-ffi cargo check)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "gates (ubuntu-latest)",
+          "file_line": ".github/workflows/ci.yml:20-47",
+          "type": "real-test",
+          "command": "cargo test --workspace"
+        },
+        {
+          "name": "gates (ubuntu-latest) / linux wayland & fbdev clippy/test",
+          "file_line": ".github/workflows/ci.yml:87-92",
+          "type": "real-test",
+          "command": "cargo clippy -p forma-platform --features \"linux-wayland,fbdev\" --all-targets -- -D warnings && cargo test -p forma-platform --features \"linux-wayland,fbdev\""
+        },
+        {
+          "name": "gates (ubuntu-latest) / workbench linux-wayland check",
+          "file_line": ".github/workflows/ci.yml:93-96",
+          "type": "build-only",
+          "command": "cargo check -p forma-workbench --features linux-wayland"
+        },
+        {
+          "name": "standalone-workspaces / linux-wayland checks",
+          "file_line": ".github/workflows/ci.yml:195-199",
+          "type": "build-only",
+          "command": "cargo check --manifest-path apps/forma-hmi-twin/Cargo.toml --features linux-wayland && cargo check --manifest-path apps/forma-inspect/Cargo.toml --features linux-wayland"
+        },
+        {
+          "name": "portable-cross-check / linux-gnu gtk-ffi (podman)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:84-103",
+          "type": "build-only",
+          "command": "cargo check -q -p forma-platform --features gtk-ffi (podman rust:1.99-trixie; skipped if podman absent)"
+        }
+      ],
+      "sub_protocols": {
+        "Wayland": {
+          "present": true,
+          "files": [
+            "crates/forma-platform/src/linux/wayland/mod.rs",
+            "crates/forma-platform/src/linux/wayland/state.rs",
+            "crates/forma-platform/src/linux/wayland/wire.rs",
+            "crates/forma-platform/src/linux/wayland/tests.rs"
+          ],
+          "cfg_macros": [
+            "cfg(all(target_os = \"linux\", feature = \"linux-wayland\"))",
+            "cfg(any(all(target_os = \"linux\", feature = \"linux-wayland\"), test))",
+            "cfg(not(all(target_os = \"linux\", feature = \"linux-wayland\")))",
+            "cfg(all(target_os = \"linux\", not(target_env = \"ohos\")))"
+          ],
+          "native_api_hits": [
+            "wl_compositor (crates/forma-platform/src/linux/wayland/wire.rs:20,549,552)",
+            "wl_surface (crates/forma-platform/src/linux/wayland/wire.rs:22,358,384)",
+            "wl_shm / wl_shm_pool / wl_buffer (crates/forma-platform/src/linux/wayland/wire.rs:21-22)",
+            "xdg_wm_base (crates/forma-platform/src/linux/wayland/wire.rs:33; mod.rs:70,95,124)",
+            "xdg_toplevel (crates/forma-platform/src/linux/wayland/wire.rs:31,33,360)",
+            "zxdg_toplevel_decoration_v1 (crates/forma-platform/src/linux/wayland/wire.rs:31,361,698)",
+            "wl_seat (crates/forma-platform/src/linux/wayland/wire.rs:21,724)",
+            "wl_pointer (crates/forma-platform/src/linux/wayland/wire.rs:21,451,756)",
+            "wl_keyboard (crates/forma-platform/src/linux/wayland/wire.rs:21,452,822)",
+            "wl_data_device / wl_data_offer / wl_data_source (crates/forma-platform/src/linux/wayland/wire.rs:20,883,886)",
+            "zwp_text_input_v3 (crates/forma-platform/src/linux/wayland/wire.rs:28)",
+            "wgpu::rwh::WaylandDisplayHandle / WaylandWindowHandle (crates/forma-render/src/gpu_window.rs:495-500)"
+          ],
+          "notes": "Genuine pure-Rust Wayland implementation (5,783 LOC) via wayland-client 0.31 and wayland-protocols 0.32 (xdg_shell, xdg_decoration zv1, text_input zv3, wl_shm double buffering). CI executes unit/state tests with --features linux-wayland,fbdev on ubuntu-latest, but no live Wayland compositor E2E test runs in CI."
+        },
+        "X11": {
+          "present": false,
+          "files": [],
+          "cfg_macros": [],
+          "native_api_hits": [
+            "GpuSurfaceSource::X11Window enum variant ONLY (crates/forma-render/src/gpu_window.rs:47-51) -> unhandled catch-all returning Err(CapabilityDenied) at lines 526-532"
+          ],
+          "notes": "No X11/Xlib/XCB backend, crate dependency, module, or native API call exists anywhere in the repo (0 hits for XOpenDisplay, xcb_connect, XCreateWindow, glXCreateContextAttribsARB, XdndEnter, XOpenIM, XCreateIC, XReparentWindow). crates/forma-platform/src/linux/keymap.rs:5 only notes that GDK_KEY_* values align with X11 keysym numbers."
+        }
+      },
+      "native_api_hits": [
+        "GTK4/GLib/GIO FFI (gtk_*, Gdk*, #[link(name = \"gtk-4\"|\"glib-2.0\"|\"gobject-2.0\"|\"gio-2.0\")], crates/forma-platform/src/linux/ffi.rs:452,515,527,579)",
+        "GDK_* keysyms (crates/forma-platform/src/linux/keymap.rs:13+)",
+        "Wayland client protocols (wl_compositor, wl_surface, xdg_wm_base, xdg_toplevel, zxdg_toplevel_decoration_v1, wl_seat, wl_pointer, wl_keyboard, wl_data_device, zwp_text_input_v3)",
+        "Embedded Linux /dev/fb0 + DRM/KMS dumb buffers + /dev/input/event evdev (crates/forma-platform/src/linux/fbdev.rs, hotplug.rs, ffi.rs)"
+      ],
+      "notes": "Linux has three distinct backends inside crates/forma-platform/src/linux: (1) pure-Rust Wayland (feature linux-wayland), (2) GTK4 FFI (feature gtk / gtk-ffi, NOT tested in CI — only optional podman cargo check), and (3) embedded fbdev/DRM/KMS + evdev (feature fbdev). No X11 backend and no AT-SPI2 DBus implementation (AT-SPI2/org.a11y.atspi appear only in comments and pure action-index mapping). Note: linux-wayland and fbdev CI tests are pure unit/mock tests without live compositor or framebuffer hardware."
+    },
+    "macOS": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/macos"
+      ],
+      "cfg_macros": [
+        "cfg(target_os = \"macos\")",
+        "cfg(not(target_os = \"macos\"))",
+        "cfg(any(target_os = \"macos\", target_os = \"windows\"))",
+        "cfg(all(feature = \"gpu\", any(target_os = \"macos\", target_os = \"windows\")))",
+        "cfg(not(any(target_os = \"macos\", test)))",
+        "cfg(target_vendor = \"apple\")",
+        "target.'cfg(target_os = \"macos\")'.dependencies (objc2 0.6, objc2-foundation 0.3, objc2-app-kit 0.3, objc2-quartz-core 0.3, objc2-core-foundation 0.3)"
+      ],
+      "build_entries": [
+        "crates/forma-platform/Cargo.toml:49-54 (objc2, objc2-foundation, objc2-app-kit, objc2-quartz-core, objc2-core-foundation)",
+        "crates/forma-render/src/gpu.rs:1052 (target_os = macos)",
+        "crates/forma-render/src/gpu_window.rs:435-455 (GpuSurfaceSource::AppleMetalLayer)",
+        "crates/forma-runtime-ts/examples/window_demo.rs:15",
+        "examples/forma-workbench/src/main.rs:434,519,908,972"
+      ],
+      "ci_jobs": [
+        {
+          "name": "gates (macos-latest)",
+          "file_line": ".github/workflows/ci.yml:20-47",
+          "type": "real-test",
+          "command": "cargo test --workspace"
+        },
+        {
+          "name": "gates (macos-latest) / gpu test (forma-render)",
+          "file_line": ".github/workflows/ci.yml:130-134",
+          "type": "real-test",
+          "command": "cargo test -p forma-render --features gpu -- --nocapture"
+        }
+      ],
+      "native_api_hits": [
+        "NSApplication (crates/forma-platform/src/macos/ffi.rs:23,980)",
+        "NSWindow (crates/forma-platform/src/macos/ffi.rs:28,989)",
+        "NSView (crates/forma-platform/src/macos/ffi.rs:27,363)",
+        "NSVisualEffectView (crates/forma-platform/src/macos/ffi.rs:28,1055)",
+        "CAMetalLayer (crates/forma-platform/src/macos/ffi.rs:35,1075)",
+        "backingScaleFactor (crates/forma-platform/src/macos/ffi.rs:1319)",
+        "NSTextInputClient (crates/forma-platform/src/macos/ffi.rs:26,394; tests/macos_ime.rs:50,68)",
+        "setMarkedText (crates/forma-platform/src/macos/ffi.rs:410,604,615)",
+        "NSPasteboard (crates/forma-platform/src/macos/bridge.rs:372; ffi.rs:26)",
+        "NSAccessibilityProtocol / NSAccessibility (crates/forma-platform/Cargo.toml:52; ffi.rs:23,90)",
+        "NSMenu (crates/forma-platform/src/macos/ffi.rs:25,901)",
+        "NSOpenPanel (crates/forma-platform/src/macos/bridge.rs:387; ffi.rs:26)"
+      ],
+      "notes": "Real AppKit/Cocoa backend (4,528 LOC across bridge.rs, ffi.rs, mod.rs, surface.rs) plus integration tests (tests/backdrop.rs, tests/macos_ime.rs). No CoreText/CVDisplayLink/CADisplayLink/NSStatusBar/UNUserNotificationCenter/RegisterEventHotKey/WKWebView/NSDraggingDestination hits in macos module. CI runs workspace and GPU tests on macos-latest (GPU test skips visibly if no adapter)."
+    },
+    "HarmonyOS-PC": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/harmonyos",
+        "bindings/forma-ohos-napi",
+        "examples/forma-ohos-host"
+      ],
+      "cfg_macros": [
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\"))",
+        "cfg(not(all(target_os = \"linux\", target_env = \"ohos\")))",
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\", feature = \"ohos-selftest\"))",
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\", feature = \"ohos-napi\"))",
+        "cfg(all(test, target_os = \"linux\", target_env = \"ohos\"))",
+        "cfg(target_env = \"ohos\")"
+      ],
+      "build_entries": [
+        "examples/forma-ohos-host/entry/src/main/module.json5:7-11 (deviceTypes includes \"2in1\" alongside \"phone\" and \"tablet\" in one shared entry)",
+        "scripts/cross-check.sh:78-82 (target aarch64-unknown-linux-ohos; shared with HarmonyOS-Mobile)",
+        "scripts/build-ohos-host.sh (shared Stage-model HAP builder; NOT wired into GitHub Actions)",
+        "scripts/ohos-package-release.sh (shared release signing script; NOT wired into GitHub Actions)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "portable-cross-check (aarch64-unknown-linux-ohos)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:78-82",
+          "type": "build-only",
+          "command": "cargo check -q -p forma-platform --target aarch64-unknown-linux-ohos"
+        }
+      ],
+      "native_api_hits": [
+        "OH_NativeWindow_NativeWindowRequestBuffer / FlushBuffer / AbortBuffer / GetBufferHandleFromNative (crates/forma-platform/src/harmonyos/ffi.rs:72-120,201; shared with Mobile)",
+        "OH_ArkUI_XComponent_GetNativeWindow (crates/forma-platform/src/harmonyos/ffi.rs:259-265; shared with Mobile)",
+        "OH_CursorInfo_Create / Destroy & OH_InputMethodProxy_NotifyCursorUpdate (crates/forma-platform/src/harmonyos/ffi.rs:361-376; shared with Mobile)",
+        "OH_ArkUI_AccessibilityElementInfoSet* (crates/forma-platform/src/harmonyos/ffi.rs:380-415; shared with Mobile)"
+      ],
+      "notes": "NO HarmonyOS-PC-specific native API calls, cfg flags, or CI/emulator tests exist. HarmonyFormFactor::Pc2In1 exists as an enum variant (framebuffer.rs:13) returning identical PlatformCapabilities::PRESENT_PIXELS as Mobile. desktop_2in1.rs (403 LOC) contains only pure-Rust state machine / DTO validation (ImmersiveTitlebarChain, UdmfDropPayload) with ZERO calls to setWindowDecorVisible, setWindowDecorHeight, setWindowTitleButtonVisible, setWindowLimits, OH_WindowManager, OH_UdmfData, OH_Pasteboard, DocumentViewPicker, or XComponent key/mouse/axis callbacks. standalone-workspaces runs bindings/forma-ohos-napi cargo test on ubuntu-latest host (not OHOS target), and ohos-napi feature is currently empty (pending napi-ohos registration)."
+    },
+    "HarmonyOS-Mobile": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/harmonyos",
+        "bindings/forma-ohos-napi",
+        "examples/forma-ohos-host"
+      ],
+      "cfg_macros": [
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\"))",
+        "cfg(not(all(target_os = \"linux\", target_env = \"ohos\")))",
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\", feature = \"ohos-selftest\"))",
+        "cfg(all(target_os = \"linux\", target_env = \"ohos\", feature = \"ohos-napi\"))",
+        "cfg(all(test, target_os = \"linux\", target_env = \"ohos\"))",
+        "cfg(target_env = \"ohos\")"
+      ],
+      "build_entries": [
+        "crates/forma-platform/Cargo.toml:28 (feature ohos-selftest)",
+        "bindings/forma-ohos-napi/Cargo.toml (standalone cdylib/rlib; feature ohos-napi is empty)",
+        "examples/forma-ohos-host/entry/src/main/cpp/CMakeLists.txt",
+        "examples/forma-ohos-host/entry/src/main/module.json5:7-11 (deviceTypes: [\"phone\", \"tablet\", \"2in1\"])",
+        "scripts/cross-check.sh:78-82 (target aarch64-unknown-linux-ohos)",
+        "scripts/test-ohos-hap.sh (local-only AppSpawn selftest; default emulator \"Mate 90 Pro\"; NOT in GitHub Actions)",
+        "scripts/build-ohos-host.sh --sign-and-test (local-only HAP smoke; default emulator \"Mate 90 Pro\"; NOT in GitHub Actions)",
+        "scripts/ohos-package-release.sh (local/manual release signing)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "portable-cross-check (aarch64-unknown-linux-ohos)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:78-82",
+          "type": "build-only",
+          "command": "cargo check -q -p forma-platform --target aarch64-unknown-linux-ohos"
+        }
+      ],
+      "native_api_hits": [
+        "UIAbility / WindowStage (examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1,24,54,87)",
+        "getWindowAvoidArea + TYPE_SYSTEM / TYPE_CUTOUT / TYPE_KEYBOARD / TYPE_NAVIGATION_INDICATOR (EntryAbility.ets:11-17,64-67,97-100)",
+        "onContinue (EntryAbility.ets:38)",
+        "OH_NativeXComponent / OH_NativeXComponent_RegisterCallback / GetXComponentSize / GetTouchEvent (examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:529,536,577,583,662,667,1199)",
+        "OH_NativeWindow_NativeWindowRequestBuffer / FlushBuffer / AbortBuffer / GetBufferHandleFromNative / HandleOpt (crates/forma-platform/src/harmonyos/ffi.rs:72-120,201; forma_xcomponent_napi.cpp)",
+        "OH_ArkUI_XComponent_GetNativeWindow (crates/forma-platform/src/harmonyos/ffi.rs:259-265)",
+        "OH_CursorInfo_Create / Destroy & OH_InputMethodProxy_NotifyCursorUpdate (crates/forma-platform/src/harmonyos/ffi.rs:361-376)",
+        "OH_ArkUI_AccessibilityElementInfoSet* (crates/forma-platform/src/harmonyos/ffi.rs:380-415)"
+      ],
+      "notes": "Shared OHOS backend (4,415 LOC in crates/forma-platform/src/harmonyos + 3,058 LOC in bindings/forma-ohos-napi + ArkTS/C++ host). probe_vulkan_ohos_surface (ffi.rs:272-283) unconditionally returns Err to fall back to OH_NativeWindow CPU path (GpuSurfaceSource::OhosNativeWindow in gpu_window.rs also falls through to CapabilityDenied). No foldable (isFoldable/getFoldStatus), PhotoViewPicker, abilityAccessCtrl, OH_Drawing, OH_NativeVSync, or OH_Pasteboard calls. GitHub CI only runs cargo check on aarch64-unknown-linux-ohos; standalone-workspaces runs bindings/forma-ohos-napi host tests on ubuntu-latest (not OHOS target). Note: OH_ArkUI_AccessibilityElementInfo contains substring 'UIAccessibilityElement' — not iOS UIAccessibility."
+    },
+    "Web": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/web",
+        "examples/forma-shell-web-demo",
+        "packages/forma-ts"
+      ],
+      "cfg_macros": [
+        "cfg(target_arch = \"wasm32\")",
+        "cfg(not(target_arch = \"wasm32\"))",
+        "cfg(all(target_arch = \"wasm32\", feature = \"cpu\"))",
+        "cfg(all(target_family = \"wasm\", target_os = \"unknown\"))",
+        "cfg(feature = \"web-slim\")",
+        "target.'cfg(target_arch = \"wasm32\")'.dependencies (wasm-bindgen 0.2, js-sys 0.3, web-sys 0.3)"
+      ],
+      "build_entries": [
+        "crates/forma-platform/Cargo.toml:32 (feature web-slim)",
+        "crates/forma-platform/Cargo.toml:78-105 (wasm-bindgen, js-sys, web-sys features)",
+        "examples/forma-shell-web-demo/Cargo.toml (wasm32 Workbench v2 host)",
+        "packages/forma-ts/package.json (npm JS/TS reactive core & FUIC v2 codec)",
+        "scripts/check-web-e2e.sh (local wasm-opt -Oz + 1.5 MiB gzip budget + Chrome CDP E2E)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "e2e-cron / web e2e (chrome cdp)",
+          "file_line": ".github/workflows/e2e-cron.yml:23-77",
+          "type": "real-test",
+          "command": "cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --profile release-small && wasm-bindgen ... && node tests/e2e/e2e.mjs (daily cron 03:00 UTC + workflow_dispatch)"
+        },
+        {
+          "name": "gates (ubuntu-latest & macos-latest) / wasm32 web",
+          "file_line": ".github/workflows/ci.yml:136-140",
+          "type": "build-only",
+          "command": "cargo build -p forma-platform --target wasm32-unknown-unknown"
+        },
+        {
+          "name": "gates (ubuntu-latest) / forma-ts tests",
+          "file_line": ".github/workflows/ci.yml:113-116",
+          "type": "real-test",
+          "command": "npm --prefix packages/forma-ts test (Node.js host test runner for JS reactive/IR core)"
+        }
+      ],
+      "native_api_hits": [
+        "wasm_bindgen (crates/forma-platform/src/web/web_surface.rs:21-22; aria_mirror.rs:116; canvas.rs:9)",
+        "HtmlCanvasElement / CanvasRenderingContext2d / ImageData (crates/forma-platform/src/web/canvas.rs:10,18-19,143,149)",
+        "HtmlInputElement / CompositionEvent / KeyboardEvent / PointerEvent / WheelEvent / TouchEvent (crates/forma-platform/src/web/web_surface.rs:24-25,72,173,221,246,269,337)",
+        "device_pixel_ratio (crates/forma-platform/src/web/mod.rs:206,208; web_surface.rs:152,691)",
+        "MediaQueryList / prefers-color-scheme (crates/forma-platform/src/web/mod.rs:71; web_surface.rs:465)",
+        "ARIA DOM mirror: role, aria-label, aria-disabled, aria-checked (crates/forma-platform/src/web/aria_mirror.rs:84-93)",
+        "navigator.gpu probe only (crates/forma-platform/src/web/canvas.rs:218-249; active_backend hardcoded to Canvas2d)"
+      ],
+      "notes": "Zero-unsafe Web backend (2,316 LOC in crates/forma-platform/src/web). WebGpuCanvasTarget only probes navigator.gpu and always falls back to Canvas2d; GpuSurfaceSource::WebCanvas in gpu_window.rs returns CapabilityDenied. No WebGl2RenderingContext, ResizeObserver, navigator.clipboard, showOpenFilePicker, Notification, or FontFace web API hits in web module (FontFace hits are Rust struct in forma-text). Real Chrome CDP E2E runs on daily cron / manual workflow_dispatch (e2e-cron.yml), while push/PR CI (ci.yml) only runs cargo build for wasm32 and Node tests for packages/forma-ts."
+    },
+    "Android": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/android",
+        "examples/android-e2e"
+      ],
+      "cfg_macros": [
+        "cfg(target_os = \"android\")",
+        "cfg(not(target_os = \"android\"))",
+        "cfg(any(target_os = \"android\", test))",
+        "cfg(all(target_os = \"android\", feature = \"gpu\"))",
+        "cfg(not(all(target_os = \"android\", feature = \"gpu\")))",
+        "cfg(all(test, target_os = \"android\"))",
+        "cfg(all(target_os = \"android\", link(name = \"android\")))"
+      ],
+      "build_entries": [
+        "examples/android-e2e/Cargo.toml (cdylib host crate)",
+        "examples/android-e2e/build.rs (NDK/linker config)",
+        "scripts/android/AndroidManifest.xml (minSdkVersion=24, targetSdkVersion=35, enableOnBackInvokedCallback=true)",
+        "scripts/check-android.sh (NDK r27c cargo check for forma-runtime-ts)",
+        "scripts/check-android-run.sh (local-only APK build + pixel7_api35 emulator E2E; NOT in GitHub Actions)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "android-ndk-smoke (runtime-ts C deps)",
+          "file_line": ".github/workflows/ci.yml:146-161; scripts/check-android.sh:70-74",
+          "type": "build-only",
+          "command": "cargo check -q -p forma-runtime-ts --target aarch64-linux-android"
+        },
+        {
+          "name": "portable-cross-check (aarch64-linux-android)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:54-68",
+          "type": "build-only",
+          "command": "cargo check -q -p <crate> --target aarch64-linux-android"
+        }
+      ],
+      "native_api_hits": [
+        "ANativeWindow / ANativeWindow_* (crates/forma-platform/src/android/ffi.rs:20,106,108,115; surface.rs:303,417)",
+        "AInputEvent / AMotionEvent (crates/forma-platform/src/android/ffi.rs:26,180,350,361-363)",
+        "JNIEnv (examples/android-e2e/src/host.rs:75,84,133)",
+        "SurfaceView / SurfaceHolder.Callback (examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:11,22)",
+        "InputConnection (examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:16,141)",
+        "AccessibilityNodeProvider / AccessibilityNodeInfo (examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:12-13,36,166,197)",
+        "WindowInsets (examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:11,33)",
+        "OnBackInvokedCallback (examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:12,213)",
+        "wgpu::rwh::AndroidNdkWindowHandle (crates/forma-render/src/gpu_window.rs:517-520)"
+      ],
+      "notes": "Real Android NDK backend (2,175 LOC in crates/forma-platform/src/android) plus SurfaceView/JNI E2E host (examples/android-e2e, 1,267 LOC Rust + 2 Java files). No AChoreographer/DisplayCutout/FoldingFeature/AHardwareBuffer/ClipboardManager/startDragAndDrop/NotificationManager/requestPermissions/ACTION_OPEN_DOCUMENT hits in source. GitHub Actions is build-only (cargo check); emulator script scripts/check-android-run.sh is local-only and not wired into CI."
+    },
+    "iOS": {
+      "present": true,
+      "adapter_dirs": [
+        "crates/forma-platform/src/ios",
+        "examples/forma-ios-host"
+      ],
+      "cfg_macros": [
+        "cfg(target_os = \"ios\")",
+        "cfg(not(target_os = \"ios\"))",
+        "cfg(all(test, target_os = \"ios\"))",
+        "cfg(not(any(target_os = \"ios\", test)))",
+        "cfg(not(any(windows, target_os = \"ios\", test)))",
+        "cfg(target_vendor = \"apple\")"
+      ],
+      "build_entries": [
+        "examples/forma-ios-host/Package.swift (SwiftPM 6.0, platforms: [.iOS(.v17), .macOS(.v14)])",
+        "scripts/cross-check.sh:71-76 (target aarch64-apple-ios)",
+        "scripts/check-ios-sim.sh (local-only iphonesimulator typecheck + optional --run-sim; NOT in GitHub Actions)",
+        "scripts/check-ios-rquickjs.sh (local-only aarch64-apple-ios-sim rquickjs check; NOT in GitHub Actions)",
+        "scripts/build-ios-xcframework.sh (builds FormaUniffi.xcframework from bindings/forma-uniffi)"
+      ],
+      "ci_jobs": [
+        {
+          "name": "portable-cross-check (aarch64-apple-ios)",
+          "file_line": ".github/workflows/ci.yml:163-172; scripts/cross-check.sh:71-76",
+          "type": "build-only",
+          "command": "cargo check -q -p forma-platform --target aarch64-apple-ios"
+        },
+        {
+          "name": "gates (macos-latest) / ios host swift tests",
+          "file_line": ".github/workflows/ci.yml:142-144",
+          "type": "build-only",
+          "command": "swift test --package-path examples/forma-ios-host (executes pure-Swift FormaHostCore tests on macOS host, NOT on iOS Simulator/device)"
+        }
+      ],
+      "native_api_hits": [
+        "CVPixelBuffer / CVPixelBufferRelease (crates/forma-platform/src/ios/ffi.rs:17,33,39)",
+        "UIScene (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:606,608)",
+        "UIWindow / UIView (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95,160,590)",
+        "safeAreaInsets / UITraitCollection (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:192,248,579)",
+        "CADisplayLink (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:14,114,220)",
+        "CAMetalLayer (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:97,101)",
+        "UITextInput (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95)",
+        "UITouch (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:269,273)",
+        "UIAccessibilityElement (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:71)",
+        "wgpu::rwh::AppKitWindowHandle / UiKitWindowHandle (via GpuSurfaceSource::AppleMetalLayer, crates/forma-render/src/gpu_window.rs:435-455)"
+      ],
+      "notes": "Real CoreVideo/CoreFoundation Rust backend (2,050 LOC in crates/forma-platform/src/ios) plus Swift 6 UIKit host package (examples/forma-ios-host). No UIPasteboard/UIDragInteraction/UIGestureRecognizer/UITouchTypePencil/UNUserNotificationCenter/UIDocumentPickerViewController/WKWebView hits. In GitHub Actions, no iOS Simulator or device tests run: portable-cross-check is cargo check only, and swift test executes FormaHostCore unit tests on macOS host (check-ios-sim.sh is only in scripts/local-ci.sh)."
+    }
+  },
+  "special_checks": {
+    "harmonyos_pc_mobile_split": {
+      "code_split_detected": false,
+      "evidence": [
+        "crates/forma-platform/src/harmonyos/mod.rs:24-27 (single target cfg(all(target_os = \"linux\", target_env = \"ohos\")) shared by Mobile and Pc2In1)",
+        "crates/forma-platform/src/harmonyos/framebuffer.rs:8-23 (HarmonyFormFactor::{Mobile, Pc2In1} both return identical PlatformCapabilities::PRESENT_PIXELS)",
+        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:38-318 (pure-Rust ImmersiveTitlebarChain 5-step state machine and UdmfDropPayload DTO; zero FFI calls to setWindowDecorVisible/setWindowDecorHeight/OH_UdmfData)",
+        "crates/forma-platform/src/harmonyos/surface.rs:53-99,512 (form_factor only stored, printed in Debug, and forwarded to identical capabilities())",
+        "crates/forma-platform/src/harmonyos/ffi.rs:272-283 (probe_vulkan_ohos_surface unconditionally returns Err to fall back to OH_NativeWindow CPU)",
+        "examples/forma-ohos-host/entry/src/main/module.json5:7-11 (single shared EntryAbility declaring deviceTypes: [\"phone\", \"tablet\", \"2in1\"])",
+        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114 (shared UIAbility/WindowStage/getWindowAvoidArea/onContinue lifecycle; no deviceInfo.deviceType or setWindowDecorVisible branching)",
+        "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662,737,1199 (only DispatchTouchEvent registered; no RegisterKeyEventCallback/RegisterMouseEventCallback/RegisterAxisEventCallback)",
+        "scripts/test-ohos-hap.sh:21 & scripts/build-ohos-host.sh:18 (both target single default emulator \"Mate 90 Pro\" mobile form factor)"
+      ],
+      "verdict": "No real code/target/FFI bifurcation exists between HarmonyOS-PC and HarmonyOS-Mobile. Both share the exact same cfg(all(target_os = \"linux\", target_env = \"ohos\")) target, single EntryAbility, and OH_NativeWindow/XComponent touch-only host. HarmonyFormFactor::{Mobile, Pc2In1} returns identical PlatformCapabilities::PRESENT_PIXELS, and desktop_2in1.rs consists solely of pure-Rust validation/DTO state machines with zero PC window-decor, UDMF, key/mouse/axis, or desktop-shell native API calls."
+    },
+    "linux_wayland_x11_split": {
+      "wayland_present": true,
+      "x11_present": false,
+      "evidence": [
+        "crates/forma-platform/Cargo.toml:24,45-47 (linux-wayland feature adds wayland-client 0.31 and wayland-protocols 0.32; zero X11/xcb/xlib deps)",
+        "crates/forma-platform/src/linux/mod.rs:14-37 (exports wayland, fbdev, hotplug, keymap, and optional gtk/gtk-ffi; no x11 module)",
+        "crates/forma-platform/src/linux/wayland/wire.rs:17-33 (real wayland-client & wayland-protocols bindings: wl_compositor, wl_surface, wl_shm, xdg_wm_base, xdg_toplevel, zxdg_toplevel_decoration_v1, wl_seat, wl_pointer, wl_keyboard, wl_data_device, zwp_text_input_v3)",
+        "crates/forma-platform/src/linux/wayland/mod.rs (904 LOC), state.rs (1,517 LOC), wire.rs (1,911 LOC), tests.rs (1,451 LOC)",
+        "crates/forma-render/src/gpu_window.rs:483-508 (real GpuSurfaceSource::WaylandSurface using wgpu::rwh::WaylandDisplayHandle/WaylandWindowHandle)",
+        "crates/forma-render/src/gpu_window.rs:47-51,526-532 (GpuSurfaceSource::X11Window is an unhandled enum variant falling through to Err(CapabilityDenied))",
+        "crates/forma-platform/src/linux/keymap.rs:5 (only mentions X11 keysym standard values in a comment for GDK_KEY_* constants)"
+      ],
+      "verdict": "Linux has a genuine pure-Rust Wayland backend (5,783 LOC, feature linux-wayland) plus optional GTK4 FFI (feature gtk/gtk-ffi) and embedded fbdev/DRM/KMS+evdev (feature fbdev). X11/Xlib/XCB is completely absent: there are zero X11 modules, dependencies, or native API calls, and GpuSurfaceSource::X11Window is an unhandled enum variant returning CapabilityDenied."
+    },
+    "ci_truthfulness_summary": {
+      "real_test_platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "Web"
+      ],
+      "build_only_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Android",
+        "iOS"
+      ],
+      "untested_platforms": [],
+      "notes": "On push/PR (.github/workflows/ci.yml), only Windows, Linux, and macOS execute real workspace Rust tests (plus Linux runs pure-Rust mock/unit tests for linux-wayland,fbdev and JS Node tests for packages/forma-ts; macOS runs GPU tests that skip if no adapter). Web executes real headless Chrome CDP E2E tests in .github/workflows/e2e-cron.yml (daily 03:00 UTC schedule + workflow_dispatch only, NOT on push/PR). Android, iOS, HarmonyOS-Mobile, and HarmonyOS-PC are strictly build-only (cargo check) in GitHub Actions: swift test on macos-latest tests pure-Swift FormaHostCore on macOS host (not iOS Simulator), standalone-workspaces tests bindings/forma-ohos-napi on ubuntu-latest host (not OHOS target), and HarmonyOS-PC has zero dedicated PC 2in1 CI or emulator script. Local emulator scripts (check-android-run.sh, check-ios-sim.sh, test-ohos-hap.sh, build-ohos-host.sh) exist but are NOT wired into .github/workflows/. Also GTK4 (gtk/gtk-ffi) tests never run in CI (only optional podman cargo check in cross-check.sh), and embedded bare-metal targets (thumbv8m.main, thumbv7em, riscv32imac) are build-only."
+    }
+  },
+  "functional_modules": {
+    "widgets": [
+      {"path": "crates/forma-rust-dsl/src/widgets", "crate": "forma-rust-dsl", "role": "16 declarative UI widget builder modules (auto_form, bars, data, display, feedback, forms, input, layout, log_viewer, menus, mobile, navigation, overlay, pickers, text_code)"},
+      {"path": "crates/forma-rust-dsl/src/{form,primitives,view}.rs", "crate": "forma-rust-dsl", "role": "View trait, primitive builders, and typed form abstractions"},
+      {"path": "crates/forma-design/src/state", "crate": "forma-design", "role": "Headless widget state machines (core, collections, form, inputs, overlays)"},
+      {"path": "crates/forma-design/src/{color,dtcg,icons,motion,primitives,schema,style,theme,typography}.rs", "crate": "forma-design", "role": "DTCG 2025.10 design tokens, composable Theme, icons, and semantic primitives"},
+      {"path": "packages/forma-syntax", "crate": "forma-syntax", "role": "Incremental syntax highlighter for code widgets"},
+      {"path": "recipes", "crate": "non-crate", "role": "8 reusable UI pattern recipes (ai-chat-stream, auth-form, charts, crud-table, dashboard-kpi, markdown, master-detail, settings-shell)"},
+      {"path": "examples/forma-workbench", "crate": "forma-workbench", "role": "Self-hosted Widgetbook component gallery and interactive preview workbench"},
+      {"path": "examples/forma-acceptance-app", "crate": "forma-acceptance-app", "role": "Change approval and fault-handling workbench acceptance app"},
+      {"path": "apps/forma-hmi-twin", "crate": "forma-hmi-twin", "role": "Dual-target industrial HMI and companion console flagship app (standalone)"},
+      {"path": "apps/forma-inspect", "crate": "forma-inspect", "role": "Self-inspectable MCP server and AI agent desktop debugger UI (standalone)"}
+    ],
+    "layout": [
+      {"path": "crates/forma-layout", "crate": "forma-layout", "role": "Zero-copy Taffy Flexbox/Grid/Block layout engine adapter (world, leaf, cache)"},
+      {"path": "crates/forma-design/src/{dlp,environment,resolution,responsive,scroll}.rs", "crate": "forma-design", "role": "Device layout profiles (DLP), responsive breakpoints, token resolution, and scroll helpers"},
+      {"path": "crates/forma-runtime/src/{geometry,modifier}.rs", "crate": "forma-runtime", "role": "Layout geometry primitives and semantic modifier application"},
+      {"path": "bindings/forma-uniffi/src/layout.rs", "crate": "forma-uniffi", "role": "Cross-language layout engine surface via UniFFI (standalone)"}
+    ],
+    "text_ime_i18n": [
+      {"path": "crates/forma-text", "crate": "forma-text", "role": "Parley text shaping, deterministic LRU caches, grapheme editing, and embedded NotoSans/NotoSansSC OFL fonts"},
+      {"path": "crates/forma-runtime/src/engine/{text,selection}.rs", "crate": "forma-runtime", "role": "Text layout integration, caret, and selection engine stages"},
+      {"path": "crates/forma-runtime/src/text_edit.rs", "crate": "forma-runtime", "role": "Editable text buffer and IME composition state integration"},
+      {"path": "crates/forma-platform/src/lib.rs", "crate": "forma-platform", "role": "Shared ImeBridgeState pure-Rust CJK preedit/commit/cancel state machine"},
+      {"path": "crates/forma-platform/src/macos/ffi.rs", "crate": "forma-platform", "role": "AppKit NSTextInputClient IME callbacks and candidate rect bridge"},
+      {"path": "crates/forma-platform/src/win32/{ffi,decode}.rs", "crate": "forma-platform", "role": "Win32 IMM32 composition window and Utf16CharDecoder surrogate pair handling"},
+      {"path": "crates/forma-platform/src/linux/wayland/{state,wire}.rs", "crate": "forma-platform", "role": "Wayland zwp_text_input_v3 IME protocol client and state machine"},
+      {"path": "crates/forma-platform/src/harmonyos/ime_a11y.rs", "crate": "forma-platform", "role": "OHOS OH_InputMethod bridge state and cursor rect validation"},
+      {"path": "crates/forma-platform/src/web/web_surface.rs", "crate": "forma-platform", "role": "DOM CompositionEvent and hidden HtmlInputElement IME bridge"},
+      {"path": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift", "crate": "non-crate", "role": "iOS UITextInput Swift bridge"},
+      {"path": "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java", "crate": "forma-android-e2e", "role": "Android InputConnection Java bridge"},
+      {"path": "crates/forma-cli/src/bake_font.rs", "crate": "forma-cli", "role": "1bpp CJK font baking CLI tool for embedded displays"}
+    ],
+    "interaction_nav": [
+      {"path": "crates/forma-kernel/src/{command,events}.rs", "crate": "forma-kernel", "role": "Core event types, key modifiers, pointer/touch primitives, and command tree contracts"},
+      {"path": "crates/forma-runtime/src/{command,input,motion}.rs", "crate": "forma-runtime", "role": "Command registry, pointer/key/wheel/touch input routing, and motion orchestration"},
+      {"path": "crates/forma-platform/src/android/keymap.rs", "crate": "forma-platform", "role": "Android keycode to NativeKey mapping"},
+      {"path": "crates/forma-platform/src/harmonyos/{keymap,desktop_2in1}.rs", "crate": "forma-platform", "role": "OHOS keycode mapping and pure-Rust UDMF drag-drop DTO"},
+      {"path": "crates/forma-platform/src/ios/keymap.rs", "crate": "forma-platform", "role": "UIKeyboardHIDUsage to NativeKey mapping"},
+      {"path": "crates/forma-platform/src/linux/{keymap,hotplug}.rs", "crate": "forma-platform", "role": "GDK/X11-compatible keysym mapping and evdev device hot-plug listener"},
+      {"path": "crates/forma-platform/src/web/mapping.rs", "crate": "forma-platform", "role": "DOM keyboard/pointer event mapping"},
+      {"path": "crates/forma-ax/src/overlay.rs", "crate": "forma-ax", "role": "Overlay and modal focus/interaction diagnostics"},
+      {"path": "examples/forma-workbench/src/{router,knobs}.rs", "crate": "forma-workbench", "role": "Workbench navigation router and live interactive knobs"},
+      {"path": "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java", "crate": "forma-android-e2e", "role": "Android 15 OnBackInvokedCallback predictive back wiring"}
+    ],
+    "window_os_ux": [
+      {"path": "crates/forma-runtime/src/{bridge,host,platform,present,surface}.rs", "crate": "forma-runtime", "role": "Abstract Surface, PresentTarget, PlatformCapabilities, and window shell contracts"},
+      {"path": "crates/forma-design/src/{meta,platform}.rs", "crate": "forma-design", "role": "Platform metadata and OS visual convention descriptors"},
+      {"path": "crates/forma-platform/src/macos/{mod,bridge,ffi,surface}.rs", "crate": "forma-platform", "role": "macOS NSApplication/NSWindow/NSView/NSVisualEffectView/NSMenu/NSOpenPanel/NSPasteboard host"},
+      {"path": "crates/forma-platform/src/win32/{mod,bridge,decode,ffi,surface}.rs", "crate": "forma-platform", "role": "Win32 CreateWindowExW/DwmSetWindowAttribute/DPI/Clipboard/PopupMenu host"},
+      {"path": "crates/forma-platform/src/linux/{mod,ffi,surface}.rs", "crate": "forma-platform", "role": "Linux GTK4 window host and POSIX fbdev/DRM/KMS FFI"},
+      {"path": "crates/forma-platform/src/linux/wayland/{mod,state,wire}.rs", "crate": "forma-platform", "role": "Wayland xdg_shell window lifecycle, CSD/SSD decoration negotiation, and wl_data_device clipboard"},
+      {"path": "crates/forma-platform/src/harmonyos/{mod,stage,surface,desktop_2in1,continuity,framebuffer}.rs", "crate": "forma-platform", "role": "OHOS surface lifecycle, avoid areas, FHMC continuity codec, and pure-Rust 2in1 titlebar guard"},
+      {"path": "crates/forma-platform/src/ios/{mod,surface}.rs", "crate": "forma-platform", "role": "iOS surface lifecycle, safe area insets, and environment queues"},
+      {"path": "crates/forma-platform/src/android/{mod,lifecycle,surface}.rs", "crate": "forma-platform", "role": "Android surface lifecycle state machine (TERM_WINDOW/INIT_WINDOW guard) and safe insets"},
+      {"path": "crates/forma-platform/src/web/{mod,web_surface}.rs", "crate": "forma-platform", "role": "Web viewport DPR, prefers-color-scheme listener, and surface lifecycle"},
+      {"path": "examples/forma-ios-host/Sources/FormaIosHost/{FormaHostCore,FormaUIKitHost}.swift", "crate": "non-crate", "role": "iOS UIScene/UIWindow/UIView/safeAreaInsets/UITraitCollection host"},
+      {"path": "examples/forma-ohos-host/entry/src/main/ets", "crate": "non-crate", "role": "HarmonyOS UIAbility/WindowStage/getWindowAvoidArea/onContinue ArkTS host"},
+      {"path": "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java", "crate": "forma-android-e2e", "role": "Android Activity WindowInsets handling"},
+      {"path": "examples/forma-window-demo", "crate": "non-crate", "role": "TypeScript window shell demo"}
+    ],
+    "system_hybrid_a11y": [
+      {"path": "crates/forma-kernel/src/{accesskit,env,extension}.rs", "crate": "forma-kernel", "role": "Kernel AccessibilityTree, EnvironmentSignal, and OS extension contracts"},
+      {"path": "crates/forma-runtime/src/{accesskit_wire,hitl,telemetry}.rs", "crate": "forma-runtime", "role": "Binary AccessKit wire codec, HITL safety controls, and runtime telemetry"},
+      {"path": "crates/forma-ax", "crate": "forma-ax", "role": "Embedded MCP accessibility server, compact snapshots, GenUI, transaction journal, and HITL governance"},
+      {"path": "crates/forma-platform/src/common/accesskit_decode.rs", "crate": "forma-platform", "role": "Shared AccessKit wire update decoder"},
+      {"path": "crates/forma-platform/src/web/aria_mirror.rs", "crate": "forma-platform", "role": "Browser DOM/ARIA live mirror (role, aria-label, aria-disabled, aria-checked)"},
+      {"path": "crates/forma-platform/src/harmonyos/ime_a11y.rs", "crate": "forma-platform", "role": "OHOS ArkUI accessibility element projection and reverse action mapping"},
+      {"path": "crates/forma-platform/src/win32/ffi.rs", "crate": "forma-platform", "role": "Hand-rolled Win32 COM IRawElementProviderSimple / UIA provider"},
+      {"path": "crates/forma-platform/src/macos/ffi.rs", "crate": "forma-platform", "role": "AppKit NSAccessibility protocol bridge"},
+      {"path": "crates/forma-cli/src/{attach,audit,inspect,mcp_serve,ohos_intents}.rs", "crate": "forma-cli", "role": "CLI inspection, ergonomics audit, live AX attach, MCP serving, and OHOS intent helper"},
+      {"path": "examples/forma-embedded-demo", "crate": "forma-embedded-demo", "role": "no_std StripRenderer embedded display gallery"},
+      {"path": "examples/forma-embedded-mcu", "crate": "forma-embedded-mcu", "role": "RP2350/ESP32-S3 no_std HMI reference demo (standalone)"},
+      {"path": "examples/forma-embedded-rpi", "crate": "forma-embedded-rpi", "role": "Raspberry Pi DRM/KMS + evdev CJK HMI reference demo (standalone)"}
+    ]
+  },
+  "technical_modules": {
+    "renderer_graphics": [
+      {"path": "crates/forma-render", "crate": "forma-render", "role": "Headless Vello CPU renderer, optional wgpu/vello GPU backend, GpuWindowBackend surface bridge, dual-Kawase blur, and render ladder"},
+      {"path": "packages/forma-render-embedded", "crate": "forma-render-embedded", "role": "Optional no_std low-resource strip/embedded rasterizer and bitmap font renderer"},
+      {"path": "crates/forma-kernel/src/paint.rs", "crate": "forma-kernel", "role": "Kernel paint command and pixel buffer primitives"},
+      {"path": "crates/forma-runtime/src/{paint,render,scene,visual}.rs", "crate": "forma-runtime", "role": "Scene graph recording, paint/render orchestration, and visual effects"},
+      {"path": "crates/forma-runtime/src/engine/paint.rs", "crate": "forma-runtime", "role": "Frame-loop paint phase execution"},
+      {"path": "crates/forma-platform/src/common/blit.rs", "crate": "forma-platform", "role": "Shared safe RGBA row stride copy and blit span helpers"},
+      {"path": "crates/forma-platform/src/android/damage.rs", "crate": "forma-platform", "role": "Android dirty damage rectangle tracking"},
+      {"path": "crates/forma-platform/src/harmonyos/framebuffer.rs", "crate": "forma-platform", "role": "OHOS RGBA stride copy and form-factor capability config"},
+      {"path": "crates/forma-platform/src/linux/fbdev.rs", "crate": "forma-platform", "role": "Zero-unsafe /dev/fb0 pixel conversion and DRM/KMS dumb buffer abstraction"},
+      {"path": "crates/forma-platform/src/web/canvas.rs", "crate": "forma-platform", "role": "Canvas2D ImageData presenter and navigator.gpu probe wrapper"},
+      {"path": "crates/forma-platform/src/ios/ffi.rs", "crate": "forma-platform", "role": "IOSurface-backed CVPixelBuffer allocation and RAII release"}
+    ],
+    "reactive_kernel": [
+      {"path": "crates/forma-kernel", "crate": "forma-kernel", "role": "L0 zero-dependency no_std microkernel: reactive DAG, retained node tree, generation IDs, dirty flags, slot table, error types, determinism"},
+      {"path": "crates/forma-runtime/src/{compute,state_store}.rs", "crate": "forma-runtime", "role": "Runtime reactive compute orchestration and state storage"},
+      {"path": "crates/forma-rust-dsl/src/{app,context,mount}.rs", "crate": "forma-rust-dsl", "role": "Reactive signal context, app lifecycle, and DSL mounting into kernel"},
+      {"path": "packages/forma-ts/src/forma.js", "crate": "non-crate", "role": "Forma-TS JS reactive core (signal/computed/effect)"}
+    ],
+    "scheduler_layout_engine": [
+      {"path": "crates/forma-kernel/src/schedule.rs", "crate": "forma-kernel", "role": "Deterministic frame-loop phase scheduling contracts"},
+      {"path": "crates/forma-runtime/src/reactor", "crate": "forma-runtime", "role": "Event coalescing, timer queue, and waiter reactor"},
+      {"path": "crates/forma-runtime/src/{engine/mod.rs,headless.rs}", "crate": "forma-runtime", "role": "Main frame-loop orchestrator and headless test engine runner"},
+      {"path": "crates/forma-layout", "crate": "forma-layout", "role": "Taffy layout computation passes and caching"},
+      {"path": "crates/forma-platform/src/lib.rs", "crate": "forma-platform", "role": "VsyncScheduler refresh-interval frame pacing abstraction"},
+      {"path": "crates/forma-platform/src/linux/wayland/state.rs", "crate": "forma-platform", "role": "WaylandFramePacer and double-buffer commit tracking"},
+      {"path": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift", "crate": "non-crate", "role": "iOS CADisplayLink frame tick hook"}
+    ],
+    "platform_hal": [
+      {"path": "crates/forma-platform", "crate": "forma-platform", "role": "L3 unified OS shell backends (android, harmonyos, ios, linux GTK4/Wayland/fbdev, macos, web, win32) with safe stub macros"},
+      {"path": "crates/forma-runtime/src/{bridge,host,native,platform,present,surface}.rs", "crate": "forma-runtime", "role": "Platform-agnostic Surface/PresentTarget/NativeEvent abstractions"},
+      {"path": "examples/forma-shell-web-demo", "crate": "forma-shell-web-demo", "role": "WebAssembly wasm32 host shell for Workbench v2"},
+      {"path": "examples/android-e2e", "crate": "forma-android-e2e", "role": "Android SurfaceView/JNI E2E cdylib host shell"},
+      {"path": "examples/forma-ios-host", "crate": "non-crate", "role": "iOS SwiftPM UIKit/Scene/Metal host shell"},
+      {"path": "examples/forma-ohos-host", "crate": "non-crate", "role": "HarmonyOS Stage-model ArkTS/XComponent host shell"}
+    ],
+    "ffi_bindings_ts": [
+      {"path": "crates/forma-runtime-ts", "crate": "forma-runtime-ts", "role": "QuickJS-NG (rquickjs) host runtime, isomorphic handle bridge, FUIC v2 decoding, and hot reload"},
+      {"path": "crates/forma-runtime/src/{accesskit_wire,ir,ir_schema}.rs", "crate": "forma-runtime", "role": "FUIC v2 / FUEV v2 IR schema, codec, and AccessKit binary wire format"},
+      {"path": "packages/forma-ts", "crate": "non-crate", "role": "Forma-TS JS/TS package with generated_ir.js, ir_codec.js, and .d.ts typings"},
+      {"path": "bindings/forma-ohos-napi", "crate": "forma-ohos-napi", "role": "Standalone OHOS C-ABI (capi.rs) bridge over FUIC/FUEV/FHMC; ohos-napi feature currently empty"},
+      {"path": "bindings/forma-uniffi", "crate": "forma-uniffi", "role": "Standalone isolated MPL-2.0 UniFFI bindings generating Kotlin, Python, and Swift APIs"},
+      {"path": "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp", "crate": "non-crate", "role": "C++ OH_NativeXComponent and NAPI glue calling libforma_ohos_napi.so"},
+      {"path": "examples/android-e2e/src/host.rs", "crate": "forma-android-e2e", "role": "Rust JNI bridge exports for Android SurfaceView host"},
+      {"path": "crates/forma-platform/src/web/fuic_host.rs", "crate": "forma-platform", "role": "wasm-bindgen FUIC v2 web host exports"},
+      {"path": "examples/forma-demo-ts", "crate": "non-crate", "role": "TypeScript Forma-TS demo application"}
+    ],
+    "build_test_ci_infra": [
+      {"path": "crates/forma-cli", "crate": "forma-cli", "role": "CLI suite: arch-lint, codegen-ir, test --matrix-dlp, bench, capture, dev, recipe, scaffold, size-report"},
+      {"path": "tests/parity", "crate": "forma-parity", "role": "Dual-frontend (Forma-TS vs Forma-Rust), recipe compilation, and v1 contract freeze parity tests"},
+      {"path": "tests/e2e/e2e.mjs", "crate": "non-crate", "role": "Headless Chrome CDP Web E2E test harness"},
+      {"path": ".github/workflows", "crate": "non-crate", "role": "GitHub Actions CI workflows (ci.yml, e2e-cron.yml, branch-flow.yml)"},
+      {"path": ".github/actions/forma-test/action.yml", "crate": "non-crate", "role": "Reusable composite Action for headless DLP matrix audits"},
+      {"path": "scripts", "crate": "non-crate", "role": "16 build, cross-check, emulator, signing, reproducible-build, and local-ci shell scripts"},
+      {"path": "apps/forma-hmi-twin/hil/test_hmi_twin.py", "crate": "forma-hmi-twin", "role": "Python HIL smoke test for HMI twin"},
+      {"path": "apps/forma-inspect/tests", "crate": "forma-inspect", "role": "E2E test suite for Forma-Inspect"}
+    ]
+  }
+}

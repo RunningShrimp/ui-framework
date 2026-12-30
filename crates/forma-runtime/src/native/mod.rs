@@ -11,4 +11,6 @@
 
 pub mod translate;
 
-pub use translate::{NativeEvent, NativeKey, event_id, input_event, shell_event, window_spec};
+pub use translate::{
+    NativeEvent, NativeKey, event_id, extended_input_event, input_event, shell_event, window_spec,
+};

@@ -155,6 +155,8 @@ pub struct Theme {
     pub anatomy: Anatomy,
     /// 复合控件子部件样式覆写表。
     pub part_overrides: BTreeMap<PartId, PartStyle>,
+    /// Unclamped wide-gamut / HDR colors keyed by canonical flat DTCG path (`SPEC-V4-06-R2`).
+    pub wide_colors: BTreeMap<String, crate::color::WideColor>,
 }
 
 fn is_dark_background(bg: [u8; 4]) -> bool {
@@ -223,6 +225,162 @@ impl Default for Theme {
                 ContrastMode::Standard,
             )
         })
+    }
+}
+
+/// OS appearance snapshot routed into [`ThemeProvider`] (`SPEC-V4-05-R1`, `PC-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeAppearance {
+    /// Light or Dark color scheme.
+    pub scheme: ColorScheme,
+    /// Standard, High, or ForcedColors contrast mode.
+    pub contrast: ContrastMode,
+    /// OS reduced-motion preference (`EI-05`).
+    pub reduced_motion: bool,
+}
+
+impl Default for ThemeAppearance {
+    fn default() -> Self {
+        Self {
+            scheme: ColorScheme::Light,
+            contrast: ContrastMode::Standard,
+            reduced_motion: false,
+        }
+    }
+}
+
+/// Idempotent OS appearance -> [`Theme`] resolver & cache (`no_std + alloc`, flat owned API).
+///
+/// Identical `(platform, appearance)` notifications return `false` without rebuilding [`Theme`]
+/// or incrementing [`Self::recompute_count`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeProvider {
+    platform: Platform,
+    appearance: ThemeAppearance,
+    active_theme: Theme,
+    recompute_count: u64,
+}
+
+impl ThemeProvider {
+    /// Create a provider for `platform` and initial `(scheme, contrast)` (`recompute_count == 1`).
+    #[must_use]
+    pub fn new(platform: Platform, scheme: ColorScheme, contrast: ContrastMode) -> Self {
+        let appearance = ThemeAppearance {
+            scheme,
+            contrast,
+            reduced_motion: false,
+        };
+        let env = AdaptiveEnvironment {
+            color_scheme: scheme,
+            contrast_mode: contrast,
+            reduced_motion: false,
+            ..AdaptiveEnvironment::default()
+        };
+        Self {
+            platform,
+            appearance,
+            active_theme: Theme::for_environment(platform, &env),
+            recompute_count: 1,
+        }
+    }
+
+    /// Create a provider initialized from an [`AdaptiveEnvironment`] (`recompute_count == 1`).
+    #[must_use]
+    pub fn for_environment(platform: Platform, env: &AdaptiveEnvironment) -> Self {
+        Self {
+            platform,
+            appearance: ThemeAppearance {
+                scheme: env.color_scheme,
+                contrast: env.contrast_mode,
+                reduced_motion: env.reduced_motion,
+            },
+            active_theme: Theme::for_environment(platform, env),
+            recompute_count: 1,
+        }
+    }
+
+    fn recompute(&mut self) {
+        let env = AdaptiveEnvironment {
+            color_scheme: self.appearance.scheme,
+            contrast_mode: self.appearance.contrast,
+            reduced_motion: self.appearance.reduced_motion,
+            ..AdaptiveEnvironment::default()
+        };
+        self.active_theme = Theme::for_environment(self.platform, &env);
+        self.recompute_count = self.recompute_count.saturating_add(1);
+    }
+
+    /// Apply a full [`ThemeAppearance`]; returns `true` iff the effective theme changed.
+    pub fn update(&mut self, next: ThemeAppearance) -> bool {
+        if self.appearance == next {
+            return false;
+        }
+        self.appearance = next;
+        self.recompute();
+        true
+    }
+
+    /// Toggle dark/light scheme idempotently; returns `true` iff changed.
+    pub fn set_dark_mode(&mut self, dark: bool) -> bool {
+        let scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        self.update(ThemeAppearance {
+            scheme,
+            ..self.appearance
+        })
+    }
+
+    /// Update contrast mode idempotently; returns `true` iff changed.
+    pub fn set_contrast_mode(&mut self, contrast: ContrastMode) -> bool {
+        self.update(ThemeAppearance {
+            contrast,
+            ..self.appearance
+        })
+    }
+
+    /// Update reduced-motion flag idempotently; returns `true` iff changed.
+    pub fn set_reduced_motion(&mut self, reduced_motion: bool) -> bool {
+        self.update(ThemeAppearance {
+            reduced_motion,
+            ..self.appearance
+        })
+    }
+
+    /// Switch target platform DLP idempotently (e.g. `HarmonyMobile` -> `HarmonyPc`).
+    pub fn set_platform(&mut self, platform: Platform) -> bool {
+        if self.platform == platform {
+            return false;
+        }
+        self.platform = platform;
+        self.recompute();
+        true
+    }
+
+    /// Current resolved theme (flat owned clone, zero `<'a>`).
+    #[must_use]
+    pub fn resolved_theme(&self) -> Theme {
+        self.active_theme.clone()
+    }
+
+    /// Current appearance snapshot (`Copy`).
+    #[must_use]
+    pub const fn appearance(&self) -> ThemeAppearance {
+        self.appearance
+    }
+
+    /// Current platform (`Copy`).
+    #[must_use]
+    pub const fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    /// Number of theme computations performed (starts at `1` after construction).
+    #[must_use]
+    pub const fn recompute_count(&self) -> u64 {
+        self.recompute_count
     }
 }
 
@@ -349,6 +507,7 @@ impl Theme {
             focus_style,
             anatomy: spec.anatomy,
             part_overrides: BTreeMap::new(),
+            wide_colors: spec.wide_colors.clone(),
         }
     }
 
@@ -1040,6 +1199,7 @@ impl Theme {
             idiom_pack: self.id,
             force_focus_ring: false,
             secondary_elevated: false,
+            wide_colors: self.wide_colors,
         };
         let patched = apply_dtcg_json(base, json, false)?;
         let (tokens, extended_colors) = if dark_mode {
@@ -1074,7 +1234,25 @@ impl Theme {
             focus_style,
             anatomy: patched.anatomy,
             part_overrides: self.part_overrides,
+            wide_colors: patched.wide_colors,
         })
+    }
+
+    /// Look up an unclamped wide-gamut / HDR color token by canonical flat DTCG key.
+    #[must_use]
+    pub fn wide_color(&self, key: &str) -> Option<crate::color::WideColor> {
+        self.wide_colors.get(key).copied()
+    }
+
+    /// Insert or replace an unclamped wide-gamut / HDR color token.
+    #[must_use]
+    pub fn with_wide_color(
+        mut self,
+        key: impl Into<String>,
+        color: crate::color::WideColor,
+    ) -> Self {
+        self.wide_colors.insert(key.into(), color);
+        self
     }
 }
 
@@ -1580,5 +1758,85 @@ mod tests {
                 .border,
             None
         );
+    }
+
+    #[test]
+    fn design_preserves_display_p3_floats_in_dtcg_and_theme() {
+        use crate::color::{ColorSpace, WideColor};
+
+        let base_json = r##"{
+            "$id": "p3-theme",
+            "color": {
+                "accent": {
+                    "$type": "color",
+                    "$value": {
+                        "colorSpace": "display-p3",
+                        "components": [1.0, 0.25, 0.0],
+                        "alpha": 0.8
+                    }
+                },
+                "hex_only": {
+                    "$type": "color",
+                    "$value": "#112233"
+                }
+            },
+            "spacing": {
+                "md": { "$type": "dimension", "$value": "16px" }
+            },
+            "shadow": {
+                "sm": {
+                    "$type": "shadow",
+                    "$value": { "offsetX": "0px", "offsetY": "2px", "blur": "4px", "color": "#00000033" }
+                }
+            }
+        }"##;
+        let spec = crate::dtcg::load_dtcg_json(base_json).expect("load p3 dtcg");
+        let expected = WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 1.0,
+            g: 0.25,
+            b: 0.0,
+            alpha: 0.8,
+        };
+        assert_eq!(spec.wide_colors.get("color.accent"), Some(&expected));
+        assert!(!spec.wide_colors.contains_key("color.hex_only"));
+        assert!(!spec.wide_colors.contains_key("spacing.md"));
+        assert!(!spec.wide_colors.contains_key("shadow.sm"));
+
+        let theme = Theme::from_pack_spec(
+            &spec,
+            Platform::MacOS,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert_eq!(theme.wide_color("color.accent"), Some(expected));
+
+        // Partial overlay touching only spacing must preserve prior wide_colors.
+        let overlay_json = r#"{ "spacing": { "md": { "$value": "20px" } } }"#;
+        let patched = theme.with_dtcg_json(overlay_json).expect("patch overlay");
+        assert_eq!(patched.tokens.spacing.md, 20);
+        assert_eq!(patched.wide_color("color.accent"), Some(expected));
+        assert_eq!(patched.wide_color("spacing.md"), None);
+
+        let override_wc = WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 2.0,
+            g: 0.5,
+            b: 0.25,
+            alpha: 1.0,
+        };
+        let manual = patched.with_wide_color("color.hdr", override_wc);
+        assert_eq!(manual.wide_color("color.hdr"), Some(override_wc));
+        assert_eq!(manual.wide_color("color.accent"), Some(expected));
+
+        // Partial overlay redefining a wide-color token to plain hex without repeating `$type`
+        // must evict the stale wide_colors entry so Theme stays consistent with RGBA8 tokens.
+        let hex_override_json = r##"{ "color": { "accent": { "$value": "#112233" } } }"##;
+        let cleared = manual
+            .with_dtcg_json(hex_override_json)
+            .expect("hex override without $type");
+        assert_eq!(cleared.wide_color("color.accent"), None);
+        assert_eq!(cleared.tokens.colors.accent, [0x11, 0x22, 0x33, 0xff]);
+        assert_eq!(cleared.wide_color("color.hdr"), Some(override_wc));
     }
 }

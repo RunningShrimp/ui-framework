@@ -106,7 +106,7 @@ enum Commands {
     Add(recipe::AddArgs),
     /// Run headless semantic + EI-01..08 audit (--matrix-dlp, --scale, --attach, --json)
     Test(TestArgs),
-    /// Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)
+    /// Generate & drift-check Forma-TS FUIC v2 artifacts and widget catalog (--check, --check-widget-catalog, --repo)
     #[command(name = "codegen-ir")]
     CodegenIr(CodegenIrArgs),
     /// Bake a TTF/OTF subset into a standalone no_std BakedBitmapFont Rust file
@@ -189,8 +189,28 @@ struct AuditArgs {
 struct CaptureArgs {
     #[command(flatten)]
     target: TargetArgs,
+    /// Legacy single-backend baseline directory (mutually exclusive with `--backends`).
     #[arg(long = "baseline", value_name = "DIR")]
-    baseline: PathBuf,
+    baseline: Option<PathBuf>,
+    /// Comma-separated backend matrix: cpu,gpu,web,sim.
+    #[arg(long = "backends", value_name = "CSV")]
+    backends: Option<String>,
+    /// Golden root directory for `--backends` mode (defaults to `tests/goldens`).
+    #[arg(
+        long = "goldens-dir",
+        value_name = "DIR",
+        default_value = "tests/goldens"
+    )]
+    goldens_dir: PathBuf,
+    /// Optional comma-separated scene filter for `--backends` mode.
+    #[arg(long = "scenes", value_name = "CSV")]
+    scenes: Option<String>,
+    /// Write/update golden baselines under `--goldens-dir` instead of verifying.
+    #[arg(long = "update")]
+    update: bool,
+    /// Optional prebuilt wasm-bindgen pkg directory for `web` backend (env fallback: `FORMA_WEB_PKG_DIR`).
+    #[arg(long = "web-pkg", value_name = "DIR")]
+    web_pkg: Option<PathBuf>,
     #[arg(long = "overlay", value_name = "CSV")]
     overlay: Option<String>,
     #[arg(long = "check")]
@@ -209,6 +229,12 @@ struct BenchArgs {
     gpu: bool,
     #[arg(long = "json")]
     json: bool,
+    #[arg(long = "check")]
+    check: bool,
+    #[arg(long = "max-p95-ms")]
+    max_p95_ms: Option<f64>,
+    #[arg(long = "variable-height")]
+    variable_height: bool,
 }
 
 #[derive(Args, Debug)]
@@ -255,6 +281,8 @@ struct TestArgs {
 struct CodegenIrArgs {
     #[arg(long = "check")]
     check: bool,
+    #[arg(long = "check-widget-catalog")]
+    check_widget_catalog: bool,
     #[arg(long = "repo", default_value = ".")]
     repo: PathBuf,
 }
@@ -341,22 +369,73 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             };
             Ok((outcome.text, code))
         }
-        Commands::Capture(args) => {
-            let overlays = match args.overlay.as_deref() {
-                Some(raw) => capture::parse_overlay_csv(raw)?,
-                None => Vec::new(),
-            };
-            let mut cfg = capture::CaptureConfig {
-                baseline_dir: args.baseline,
-                check: args.check,
-                overlays,
-                ..capture::CaptureConfig::default()
-            };
-            if let Some(target) = resolve_optional_target(&args.target)? {
-                cfg.target = target;
+        Commands::Capture(args) => match (args.baseline, args.backends) {
+            (Some(_), Some(_)) => Err(CliError::usage(
+                "--baseline and --backends are mutually exclusive",
+            )),
+            (None, None) => Err(CliError::usage("expected either --baseline or --backends")),
+            (Some(baseline_dir), None) => {
+                if args.update {
+                    return Err(CliError::usage(
+                        "--update is only supported with --backends",
+                    ));
+                }
+                if args.scenes.is_some() || args.web_pkg.is_some() {
+                    return Err(CliError::usage(
+                        "--scenes and --web-pkg are only supported with --backends",
+                    ));
+                }
+                let overlays = match args.overlay.as_deref() {
+                    Some(raw) => capture::parse_overlay_csv(raw)?,
+                    None => Vec::new(),
+                };
+                let mut cfg = capture::CaptureConfig {
+                    baseline_dir,
+                    check: args.check,
+                    overlays,
+                    ..capture::CaptureConfig::default()
+                };
+                if let Some(target) = resolve_optional_target(&args.target)? {
+                    cfg.target = target;
+                }
+                capture::run_capture(&cfg)
             }
-            capture::run_capture(&cfg)
-        }
+            (None, Some(backends_raw)) => {
+                if args.update && args.check {
+                    return Err(CliError::usage(
+                        "--update and --check are mutually exclusive",
+                    ));
+                }
+                if !args.update && !args.check {
+                    return Err(CliError::usage(
+                        "--backends requires either --check or --update",
+                    ));
+                }
+                if args.overlay.is_some() {
+                    return Err(CliError::usage(
+                        "--overlay is not supported with --backends",
+                    ));
+                }
+                if resolve_optional_target(&args.target)?.is_some() {
+                    return Err(CliError::usage(
+                        "--target/--story is not supported with --backends",
+                    ));
+                }
+                let backends = capture::parse_backends_csv(&backends_raw)?;
+                let scenes = match args.scenes.as_deref() {
+                    Some(raw) => capture::parse_scenes_csv(raw)?,
+                    None => Vec::new(),
+                };
+                let cfg = capture::BackendCaptureConfig {
+                    backends,
+                    scenes,
+                    goldens_dir: args.goldens_dir,
+                    update: args.update,
+                    web_pkg: args.web_pkg,
+                };
+                capture::run_capture_backends(&cfg)
+            }
+        },
         Commands::Bench(args) => {
             let cfg = bench::BenchConfig {
                 runs: args.runs,
@@ -364,6 +443,9 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                 frames: args.frames,
                 gpu: args.gpu,
                 json: args.json,
+                check: args.check,
+                max_p95_ms: args.max_p95_ms,
+                variable_height: args.variable_height,
             };
             bench::validate(&cfg).map_err(CliError::usage)?;
             let report =
@@ -377,6 +459,10 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             } else {
                 bench::render_text(&report)
             };
+            if let Err(msg) = bench::check_thresholds(&cfg, &report) {
+                eprintln!("forma: {msg}");
+                return Ok((text, EXIT_GATE));
+            }
             Ok((text, EXIT_OK))
         }
         Commands::ArchLint(args) => {
@@ -458,7 +544,15 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             let code = if outcome.passed { EXIT_OK } else { EXIT_GATE };
             Ok((format!("{}\n", outcome.text), code))
         }
-        Commands::CodegenIr(args) => codegen_ir::run_codegen_ir(&args.repo, args.check),
+        Commands::CodegenIr(args) => match (args.check, args.check_widget_catalog) {
+            (false, true) => codegen_ir::run_check_widget_catalog(&args.repo),
+            (true, true) => {
+                let (ir_out, ir_code) = codegen_ir::run_codegen_ir(&args.repo, true)?;
+                let (cat_out, cat_code) = codegen_ir::run_check_widget_catalog(&args.repo)?;
+                Ok((format!("{ir_out}{cat_out}"), ir_code.max(cat_code)))
+            }
+            (check, false) => codegen_ir::run_codegen_ir(&args.repo, check),
+        },
         Commands::BakeFont(args) => bake_font::run_bake_font(&args),
         Commands::ExportOhosIntents(args) => ohos_intents::run_export_ohos_intents(&args),
     }
@@ -613,6 +707,50 @@ mod tests {
                 addr: "127.0.0.1:9345".into(),
                 token_env: "UPSTREAM_APP_TOKEN".into(),
             }
+        );
+    }
+
+    #[test]
+    fn codegen_ir_supports_check_widget_catalog_flag_and_combined_mode() {
+        let help = help_text();
+        assert!(help.contains("codegen-ir"), "{help}");
+
+        let (ir_help, ir_help_code) =
+            run_with_status(&["codegen-ir".into(), "--help".into()]).unwrap();
+        assert_eq!(ir_help_code, EXIT_OK);
+        assert!(ir_help.contains("--check-widget-catalog"), "{ir_help}");
+
+        // Combined mode propagates EXIT_GATE (max) on an empty temp repo without writing files.
+        let dir =
+            std::env::temp_dir().join(format!("forma-cli-catalog-flag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = run_with_status(&[
+            "codegen-ir".into(),
+            "--check".into(),
+            "--check-widget-catalog".into(),
+            "--repo".into(),
+            dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_IO, "{}", err.message);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Combined mode succeeds with EXIT_OK (max(0, 0)) on the aligned workspace root.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (ok_out, ok_code) = run_with_status(&[
+            "codegen-ir".into(),
+            "--check".into(),
+            "--check-widget-catalog".into(),
+            "--repo".into(),
+            repo_root.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(ok_code, EXIT_OK, "{ok_out}");
+        assert!(ok_out.contains("codegen-ir --check OK"), "{ok_out}");
+        assert!(
+            ok_out.contains("codegen-ir --check-widget-catalog OK"),
+            "{ok_out}"
         );
     }
 }

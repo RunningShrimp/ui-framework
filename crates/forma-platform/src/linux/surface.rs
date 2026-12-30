@@ -241,6 +241,8 @@ impl Default for LinuxSurface {
     }
 }
 
+impl crate::shell::OsShell for LinuxSurface {}
+
 impl Surface for LinuxSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         self.ensure_init();
@@ -288,7 +290,36 @@ impl Surface for LinuxSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+        let base = PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+        if cfg!(any(feature = "gtk", feature = "gtk-ffi")) {
+            base | PlatformCapabilities::CURSOR
+        } else {
+            base
+        }
+    }
+
+    fn set_cursor(
+        &mut self,
+        id: WindowId,
+        cursor: forma_kernel::CursorIcon,
+    ) -> Result<(), FormaError> {
+        #[cfg(any(feature = "gtk", feature = "gtk-ffi"))]
+        {
+            let window = self.core.open_handle(id, "Linux")?;
+            let _ = window;
+            if let Some(entry) = self.core.get(id) {
+                entry.handle.set_cursor(cursor);
+            }
+            Ok(())
+        }
+        #[cfg(not(any(feature = "gtk", feature = "gtk-ffi")))]
+        {
+            let _ = (id, cursor);
+            Err(forma_runtime::capability_denied(
+                "cursor",
+                "GTK4 cursor requires gtk or gtk-ffi feature",
+            ))
+        }
     }
 }
 

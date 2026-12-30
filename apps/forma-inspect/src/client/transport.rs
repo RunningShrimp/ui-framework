@@ -443,6 +443,13 @@ impl InspectClient for LoopbackMcpClient {
         parse_telemetry_reply(&raw)
     }
 
+    fn query_profiler(
+        &mut self,
+    ) -> Result<(forma_runtime::ProfilerSnapshot, u64, String), FormaError> {
+        let raw = self.call_tool("forma/query_telemetry", "{}")?;
+        parse_profiler_reply(&raw)
+    }
+
     fn call_tool(&mut self, tool: &str, args_json: &str) -> Result<String, FormaError> {
         self.ensure_initialized()?;
         let arguments: Value =
@@ -658,6 +665,84 @@ pub fn parse_telemetry_reply(raw: &str) -> Result<(f32, f32), FormaError> {
     Ok((frame_ms, rss_mb))
 }
 
+fn non_neg_u64_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<u64, FormaError> {
+    let raw = obj.get(key).ok_or_else(|| FormaError::InvalidOperation {
+        reason: format!("query_telemetry `{ctx}` missing `{key}`"),
+    })?;
+    if let Some(n) = raw.as_u64() {
+        return Ok(n);
+    }
+    let f = raw.as_f64().ok_or_else(|| FormaError::InvalidOperation {
+        reason: format!("query_telemetry `{ctx}.{key}` must be a non-negative integer"),
+    })?;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("query_telemetry `{ctx}.{key}` must be a non-negative integer"),
+        });
+    }
+    if f >= u64::MAX as f64 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("query_telemetry `{ctx}.{key}` exceeds u64 range"),
+        });
+    }
+    Ok(f as u64)
+}
+
+fn non_neg_u32_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<u32, FormaError> {
+    let n = non_neg_u64_field(obj, key, ctx)?;
+    u32::try_from(n).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("query_telemetry `{ctx}.{key}` exceeds u32 range"),
+    })
+}
+
+/// Parse `profiler` (`reactive_eval_count`, `reactive_duration_us`, `render_batches`,
+/// `draw_calls`) and `memory` (`gpu_bytes`, `backend`) from a `forma/query_telemetry` reply.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `gpu_bytes` is `null`/negative/non-integer,
+/// `backend` is missing/empty, or any profiler counter is missing/invalid.
+pub fn parse_profiler_reply(
+    raw: &str,
+) -> Result<(forma_runtime::ProfilerSnapshot, u64, String), FormaError> {
+    let parsed = unwrap_tool_json(raw)?;
+    let memory = parsed
+        .get("memory")
+        .and_then(Value::as_object)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing `memory` object"),
+        })?;
+    let gpu_bytes = non_neg_u64_field(memory, "gpu_bytes", "memory")?;
+    let backend = memory
+        .get("backend")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("query_telemetry `memory.backend` must be a non-empty string"),
+        })?
+        .to_owned();
+    let profiler = parsed
+        .get("profiler")
+        .and_then(Value::as_object)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing `profiler` object"),
+        })?;
+    let snapshot = forma_runtime::ProfilerSnapshot {
+        reactive_eval_count: non_neg_u64_field(profiler, "reactive_eval_count", "profiler")?,
+        reactive_duration_us: non_neg_u64_field(profiler, "reactive_duration_us", "profiler")?,
+        render_batches: non_neg_u32_field(profiler, "render_batches", "profiler")?,
+        draw_calls: non_neg_u32_field(profiler, "draw_calls", "profiler")?,
+    };
+    Ok((snapshot, gpu_bytes, backend))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +836,67 @@ mod tests {
 
         let overflow_f32 = r#"{"frame_ms":1e40,"rss_mb":1.0}"#;
         assert!(parse_telemetry_reply(overflow_f32).is_err());
+    }
+
+    #[test]
+    fn parse_profiler_reply_accepts_valid_and_fails_closed_on_invalid_fields() {
+        let valid = r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":4,"reactive_duration_us":12,"render_batches":3,"draw_calls":9}}"#;
+        let Ok((prof, gpu, backend)) = parse_profiler_reply(valid) else {
+            panic!("expected valid profiler reply to parse");
+        };
+        assert_eq!(gpu, 0);
+        assert_eq!(backend, "cpu");
+        assert_eq!(
+            prof,
+            forma_runtime::ProfilerSnapshot {
+                reactive_eval_count: 4,
+                reactive_duration_us: 12,
+                render_batches: 3,
+                draw_calls: 9,
+            }
+        );
+
+        let wrapped = r#"{"content":[{"type":"text","text":"{\"memory\":{\"gpu_bytes\":1024,\"backend\":\"wgpu_gpu\"},\"profiler\":{\"reactive_eval_count\":1,\"reactive_duration_us\":2,\"render_batches\":3,\"draw_calls\":4}}"}]}"#;
+        let Ok((w_prof, w_gpu, w_backend)) = parse_profiler_reply(wrapped) else {
+            panic!("expected wrapped profiler reply to parse");
+        };
+        assert_eq!(w_gpu, 1024);
+        assert_eq!(w_backend, "wgpu_gpu");
+        assert_eq!(w_prof.draw_calls, 4);
+
+        let invalid_cases = [
+            // Missing memory / profiler objects
+            r#"{"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"}}"#,
+            // Invalid gpu_bytes: null, negative, non-integer, >= u64::MAX (float/overflow)
+            r#"{"memory":{"gpu_bytes":null,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":-1,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":1.5,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":18446744073709551615.0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":1e20,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":18446744073709551616,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            // Missing / empty / whitespace backend
+            r#"{"memory":{"gpu_bytes":0},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":""},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"   "},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            // Missing each profiler counter
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0}}"#,
+            // u32 overflow on render_batches / draw_calls + negative/non-integer counters
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":4294967296,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":4294967296}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":2.5,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":-1,"render_batches":0,"draw_calls":0}}"#,
+        ];
+        for bad in invalid_cases {
+            let err = parse_profiler_reply(bad);
+            assert!(
+                matches!(err, Err(FormaError::InvalidOperation { .. })),
+                "expected InvalidOperation for `{bad}`, got {err:?}"
+            );
+        }
     }
 
     #[test]

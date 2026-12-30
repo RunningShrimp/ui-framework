@@ -231,39 +231,11 @@ pub enum GestureKind {
     Pan,
 }
 
-/// 指针光标形状。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum CursorKind {
-    /// 默认箭头。
-    Default,
-    /// 手型链接指针。
-    Pointer,
-    /// 文本 I 型光标。
-    Text,
-    /// 移动光标。
-    Move,
-    /// 可抓取。
-    Grab,
-    /// 抓取中。
-    Grabbing,
-    /// 禁止操作。
-    NotAllowed,
-    /// 水平缩放。
-    ResizeHorizontal,
-    /// 垂直缩放。
-    ResizeVertical,
-}
+/// 指针光标形状（单源见 [`forma_kernel::CursorIcon`]，ADR-017）。
+pub use forma_kernel::CursorIcon as CursorKind;
 
-/// 无障碍实时播报级别。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum LiveRegion {
-    /// 关闭播报。
-    Off,
-    /// 礼貌排队播报。
-    Polite,
-    /// 立即打断播报。
-    Assertive,
-}
+/// 无障碍实时播报级别（单源见 [`forma_kernel::LiveRegion`]，ADR-017）。
+pub use forma_kernel::LiveRegion;
 
 /// 交互视觉状态选择器。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]

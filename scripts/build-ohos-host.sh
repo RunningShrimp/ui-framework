@@ -222,13 +222,37 @@ export CC_aarch64_unknown_linux_ohos="$WORK_DIR/ohos-clang.sh"
 export CXX_aarch64_unknown_linux_ohos="$CLANGXX"
 export AR_aarch64_unknown_linux_ohos="$LLVM_AR"
 
+cat > "$WORK_DIR/discard-eh.lds" <<'EOF'
+SECTIONS {
+  /DISCARD/ : {
+    *(.eh_frame)
+    *(.eh_frame.*)
+    *(.eh_frame_hdr)
+    *(.gcc_except_table)
+    *(.gcc_except_table.*)
+  }
+} INSERT AFTER .text;
+EOF
+
 echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
+# PENDING-HARDWARE-OHOS: LLD discards unwind sections for release-small (panic = "abort");
+# verify on-device HarmonyOS dlopen smoke alongside Task 4's BufferQueue check.
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
 cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
   --profile release-small --lib --crate-type cdylib \
-  --target aarch64-unknown-linux-ohos
+  --target aarch64-unknown-linux-ohos -- \
+  -C link-arg=-Wl,--no-eh-frame-hdr \
+  -C link-arg=-Wl,-T,"$WORK_DIR/discard-eh.lds"
 cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release-small/libforma_ohos_napi.so" \
   "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
 "$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
+MAX_OHOS_NAPI_SO_BYTES=2500000
+OHOS_NAPI_SO_BYTES=$(wc -c < "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so" | tr -d '[:space:]')
+echo "libforma_ohos_napi.so stripped: ${OHOS_NAPI_SO_BYTES} / ${MAX_OHOS_NAPI_SO_BYTES} B"
+if [[ "$OHOS_NAPI_SO_BYTES" -gt "$MAX_OHOS_NAPI_SO_BYTES" ]]; then
+  echo "ERROR: libforma_ohos_napi.so stripped (${OHOS_NAPI_SO_BYTES} B) > ${MAX_OHOS_NAPI_SO_BYTES} B" >&2
+  exit 1
+fi
 
 echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue) ==="
 "$CLANGXX" --target=aarch64-linux-ohos --sysroot="$SYSROOT" \
@@ -242,6 +266,7 @@ echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue)
 echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
 cat > "$WORK_DIR/EntryAbility.js" <<EOF
 import UIAbility from '@ohos:app.ability.UIAbility';
+import display from '@ohos:display';
 import hilog from '@ohos:hilog';
 import window from '@ohos:window';
 
@@ -275,6 +300,15 @@ function avoidAreaTypeName(areaType) {
     if (areaType === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) return 'navigation';
   }
   return 'system';
+}
+
+function foldStateCode(status) {
+  if (display && display.FoldStatus) {
+    if (status === display.FoldStatus.FOLD_STATUS_EXPANDED) return 1;
+    if (status === display.FoldStatus.FOLD_STATUS_HALF_FOLDED) return 2;
+    if (status === display.FoldStatus.FOLD_STATUS_FOLDED) return 3;
+  }
+  return 0;
 }
 
 export default class EntryAbility extends UIAbility {
@@ -348,6 +382,32 @@ export default class EntryAbility extends UIAbility {
               this.formaHost.onWindowResize(size.width, size.height);
             }
           });
+          if (display && typeof display.isFoldable === 'function' &&
+              this.formaHost && typeof this.formaHost.onFoldPosture === 'function') {
+            const pushFold = (status) => {
+              try {
+                let x = 0, y = 0, w = 0, h = 0;
+                const region = typeof display.getCurrentFoldCreaseRegion === 'function'
+                  ? display.getCurrentFoldCreaseRegion()
+                  : undefined;
+                if (region && region.creaseRects && region.creaseRects.length > 0) {
+                  const first = region.creaseRects[0];
+                  x = first.left || 0;
+                  y = first.top || 0;
+                  w = first.width || 0;
+                  h = first.height || 0;
+                }
+                this.formaHost.onFoldPosture(true, foldStateCode(status), x, y, w, h);
+              } catch (_) {}
+            };
+            try {
+              if (display.isFoldable()) {
+                pushFold(display.getFoldStatus());
+                display.on('foldStatusChange', (status) => pushFold(status));
+                this.foldListenerRegistered = true;
+              }
+            } catch (_) {}
+          }
         } catch (err2) {
           hilog.error(LOG_DOMAIN, LOG_TAG, 'window listener setup failed: %{public}s', String(err2));
         }
@@ -366,6 +426,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy() {
+    if (this.foldListenerRegistered) {
+      try {
+        display.off('foldStatusChange');
+      } catch (_) {}
+      this.foldListenerRegistered = false;
+    }
     if (this.mainWindow) {
       try {
         this.mainWindow.off('avoidAreaChange');

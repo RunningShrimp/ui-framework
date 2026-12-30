@@ -7,6 +7,7 @@
 //! The hand-maintained binary codec lives in `packages/forma-ts/src/ir_codec.js` and
 //! `packages/forma-ts/types/ir_codec.d.ts`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -23,6 +24,7 @@ use forma_runtime::ir_schema::{
     ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS, encode_action_intent,
     encode_risk_tier,
 };
+use forma_rust_dsl::widgets::CORE_WIDGET_META;
 
 use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK};
 
@@ -787,6 +789,1084 @@ pub fn run_codegen_ir(repo_root: &Path, check: bool) -> Result<(String, i32), Cl
     ))
 }
 
+const DSL_LIB_REL: &str = "crates/forma-rust-dsl/src/lib.rs";
+const DSL_VIEW_REL: &str = "crates/forma-rust-dsl/src/view.rs";
+const DSL_PRIMITIVES_REL: &str = "crates/forma-rust-dsl/src/primitives.rs";
+const DSL_WIDGETS_DIR_REL: &str = "crates/forma-rust-dsl/src/widgets";
+const TS_INDEX_REL: &str = "packages/forma-ts/src/index.mjs";
+const TS_FORMA_JS_REL: &str = "packages/forma-ts/src/forma.js";
+const TS_DTS_REL: &str = "packages/forma-ts/types/forma-ts.d.ts";
+
+/// Canonical non-widget runtime exports allowed in `packages/forma-ts/src/index.mjs`.
+const TS_RUNTIME_EXPORTS: &[&str] = &[
+    "Modifier",
+    "agentAction",
+    "app",
+    "attachWebHost",
+    "computed",
+    "createRoot",
+    "customPaint",
+    "defineView",
+    "dispatchActions",
+    "dispatchEvents",
+    "effect",
+    "field",
+    "formSchema",
+    "gesture",
+    "h",
+    "memo",
+    "mount",
+    "restoreSignals",
+    "signal",
+    "snapshotSignals",
+    "transition",
+    "useForm",
+];
+
+/// Internal non-public keys permitted on `globalThis.FormaTS` inside `forma.js` only.
+const TS_INTERNAL_KEYS: &[&str] = &["_lastFlushVisitCount"];
+
+/// Deterministic catalog diff report (`SPEC-V4-05-R2`).
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct WidgetCatalogReport {
+    /// Canonical Rust widgets/constructors (`widgets/*.rs` + `primitives.rs` + `-> View` free fns).
+    pub rust_widgets: BTreeSet<String>,
+    /// Public TS widget exports (`index.mjs` minus `TS_RUNTIME_EXPORTS`).
+    pub ts_widgets: BTreeSet<String>,
+    /// In `rust_widgets` but missing from `ts_widgets`.
+    pub missing_in_ts: Vec<String>,
+    /// In `ts_widgets` but absent from `rust_widgets` (catches aliases, typos, stale exports).
+    pub extra_in_ts: Vec<String>,
+    /// `CORE_WIDGET_META` entries (kebab -> PascalCase) missing from `rust_widgets` or `ts_widgets`.
+    pub core_meta_missing: Vec<String>,
+    /// `widgets/*.rs` or `primitives.rs` `From<T> for View` types missing from `lib.rs` re-exports.
+    pub lib_reexport_missing: Vec<String>,
+    /// Mismatch between `index.mjs` exports and `forma.js` public `FormaTS` keys.
+    pub forma_js_drift: Vec<String>,
+    /// Mismatch between `index.mjs` exports and `types/forma-ts.d.ts` exported functions/classes.
+    pub dts_drift: Vec<String>,
+    /// Duplicate identifiers inside `index.mjs` or `forma.js` (`types/forma-ts.d.ts` overloads are deduplicated).
+    pub duplicate_exports: Vec<String>,
+}
+
+impl WidgetCatalogReport {
+    /// Returns `true` when every catalog and export parity check is clean.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.missing_in_ts.is_empty()
+            && self.extra_in_ts.is_empty()
+            && self.core_meta_missing.is_empty()
+            && self.lib_reexport_missing.is_empty()
+            && self.forma_js_drift.is_empty()
+            && self.dts_drift.is_empty()
+            && self.duplicate_exports.is_empty()
+    }
+}
+
+fn read_repo_file(repo_root: &Path, rel: &str) -> Result<String, CliError> {
+    fs::read_to_string(repo_root.join(rel))
+        .map_err(|err| CliError::new(EXIT_IO, format!("failed to read {rel}: {err}")))
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_ident(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if start >= bytes.len() || !is_ident_start(bytes[start]) {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .map(|s| (s.to_owned(), end))
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_nested_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    i += 2;
+    while i < bytes.len() && depth > 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        i += 1;
+        if b == quote {
+            break;
+        }
+    }
+    i
+}
+
+fn match_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    let mut pos = i;
+    if pos < bytes.len() && bytes[pos] == b'b' {
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'r' {
+        return None;
+    }
+    if i > 0 && is_ident_continue(bytes[i - 1]) {
+        return None;
+    }
+    pos += 1;
+    let mut hashes = 0usize;
+    while pos < bytes.len() && bytes[pos] == b'#' {
+        hashes += 1;
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] == b'"' {
+        Some((hashes, pos + 1))
+    } else {
+        None
+    }
+}
+
+fn skip_raw_string(bytes: &[u8], mut i: usize, hashes: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && i + 1 + matched < bytes.len()
+                && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return i + 1 + hashes;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 2 >= bytes.len() || bytes[i] != b'\'' {
+        return None;
+    }
+    let next = bytes[i + 1];
+    if next == b'\\' {
+        let mut p = i + 2;
+        // Skip the escaped byte itself first so '\'' does not stop at the escaped quote.
+        if p < bytes.len() {
+            p += 1;
+        }
+        while p < bytes.len() && bytes[p] != b'\'' && bytes[p] != b'\n' && p - i <= 12 {
+            p += 1;
+        }
+        if p < bytes.len() && bytes[p] == b'\'' {
+            return Some(p + 1);
+        }
+        return None;
+    }
+    if next != b'\'' && bytes[i + 2] == b'\'' {
+        return Some(i + 3);
+    }
+    None
+}
+
+fn skip_rust_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ws(bytes, i);
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i + 2);
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i = skip_nested_block_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_rust_token_atom(bytes: &[u8], i: usize) -> usize {
+    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        return skip_line_comment(bytes, i + 2);
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        return skip_nested_block_comment(bytes, i);
+    }
+    if let Some((hashes, after_open)) = match_raw_string_start(bytes, i) {
+        return skip_raw_string(bytes, after_open, hashes);
+    }
+    if bytes[i] == b'"' {
+        return skip_quoted_string(bytes, i, b'"');
+    }
+    if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+        return skip_quoted_string(bytes, i + 1, b'"');
+    }
+    if let Some(after_char) = skip_char_literal(bytes, i) {
+        return after_char;
+    }
+    i + 1
+}
+
+fn skip_balanced_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> usize {
+    if open_idx >= bytes.len() || bytes[open_idx] != open {
+        return open_idx;
+    }
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        if b == open {
+            depth += 1;
+            i += 1;
+        } else if b == close {
+            depth -= 1;
+            i += 1;
+        } else {
+            i = skip_rust_token_atom(bytes, i);
+        }
+    }
+    i
+}
+
+fn match_cfg_test_attr(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'#') {
+        return None;
+    }
+    let p = skip_rust_ws_and_comments(bytes, i + 1);
+    if bytes.get(p) != Some(&b'[') {
+        return None;
+    }
+    let close = skip_balanced_delim(bytes, p, b'[', b']');
+    let mut q = skip_rust_ws_and_comments(bytes, p + 1);
+    let (ident, after_cfg) = read_ident(bytes, q)?;
+    if ident != "cfg" {
+        return None;
+    }
+    q = skip_rust_ws_and_comments(bytes, after_cfg);
+    if bytes.get(q) != Some(&b'(') {
+        return None;
+    }
+    q = skip_rust_ws_and_comments(bytes, q + 1);
+    let (arg, after_arg) = read_ident(bytes, q)?;
+    if arg != "test" {
+        return None;
+    }
+    q = skip_rust_ws_and_comments(bytes, after_arg);
+    if bytes.get(q) != Some(&b')') {
+        return None;
+    }
+    q = skip_rust_ws_and_comments(bytes, q + 1);
+    if bytes.get(q) == Some(&b']') && q + 1 == close {
+        Some(close)
+    } else {
+        None
+    }
+}
+
+fn skip_annotated_item(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_rust_ws_and_comments(bytes, i);
+        if bytes.get(i) == Some(&b'#') {
+            let p = skip_rust_ws_and_comments(bytes, i + 1);
+            if bytes.get(p) == Some(&b'[') {
+                i = skip_balanced_delim(bytes, p, b'[', b']');
+                continue;
+            }
+        }
+        break;
+    }
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+        } else if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+        } else if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+        } else if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
+        } else if paren_depth == 0 && bracket_depth == 0 && b == b';' {
+            return i + 1;
+        } else if paren_depth == 0 && bracket_depth == 0 && b == b'{' {
+            return skip_balanced_delim(bytes, i, b'{', b'}');
+        } else {
+            i = skip_rust_token_atom(bytes, i);
+        }
+    }
+    i
+}
+
+/// Strip Rust comments, string/char literals, `macro_rules!` bodies, and every `#[cfg(test)]`
+/// item (including mid-file test blocks without truncating trailing production items).
+fn strip_rust_noise(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i + 2);
+            out.push(' ');
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            i = skip_nested_block_comment(bytes, i);
+            out.push(' ');
+            continue;
+        }
+        if let Some((hashes, after_open)) = match_raw_string_start(bytes, i) {
+            i = skip_raw_string(bytes, after_open, hashes);
+            out.push(' ');
+            continue;
+        }
+        if b == b'"' {
+            i = skip_quoted_string(bytes, i, b'"');
+            out.push(' ');
+            continue;
+        }
+        if b == b'b'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'"'
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        {
+            i = skip_quoted_string(bytes, i + 1, b'"');
+            out.push(' ');
+            continue;
+        }
+        if let Some(after_char) = skip_char_literal(bytes, i) {
+            i = after_char;
+            out.push(' ');
+            continue;
+        }
+        if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+            i = skip_annotated_item(bytes, after_attr);
+            out.push(' ');
+            continue;
+        }
+        if is_ident_start(b)
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && let Some((ident, after_ident)) = read_ident(bytes, i)
+            && ident == "macro_rules"
+        {
+            let p = skip_rust_ws_and_comments(bytes, after_ident);
+            if bytes.get(p) == Some(&b'!') {
+                let name_pos = skip_rust_ws_and_comments(bytes, p + 1);
+                let after_name = read_ident(bytes, name_pos)
+                    .map(|(_, end)| end)
+                    .unwrap_or(name_pos);
+                let body_pos = skip_rust_ws_and_comments(bytes, after_name);
+                i = match bytes.get(body_pos) {
+                    Some(&b'{') => skip_balanced_delim(bytes, body_pos, b'{', b'}'),
+                    Some(&b'(') => {
+                        let end = skip_balanced_delim(bytes, body_pos, b'(', b')');
+                        let semi = skip_rust_ws_and_comments(bytes, end);
+                        if bytes.get(semi) == Some(&b';') {
+                            semi + 1
+                        } else {
+                            end
+                        }
+                    }
+                    Some(&b'[') => {
+                        let end = skip_balanced_delim(bytes, body_pos, b'[', b']');
+                        let semi = skip_rust_ws_and_comments(bytes, end);
+                        if bytes.get(semi) == Some(&b';') {
+                            semi + 1
+                        } else {
+                            end
+                        }
+                    }
+                    _ => after_ident,
+                };
+                out.push(' ');
+                continue;
+            }
+        }
+
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn extract_impl_view_from_macros(cleaned: &str, out: &mut BTreeSet<String>) {
+    let bytes = cleaned.as_bytes();
+    let needle = "impl_view_from";
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(needle.as_bytes())
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && !bytes
+                .get(i + needle.len())
+                .is_some_and(|b| is_ident_continue(*b))
+        {
+            let p = skip_ws(bytes, i + needle.len());
+            if bytes.get(p) == Some(&b'!') {
+                let open_pos = skip_ws(bytes, p + 1);
+                let delim = match bytes.get(open_pos) {
+                    Some(&b'(') => Some((b'(', b')')),
+                    Some(&b'{') => Some((b'{', b'}')),
+                    Some(&b'[') => Some((b'[', b']')),
+                    _ => None,
+                };
+                if let Some((open, close)) = delim {
+                    let end = skip_balanced_delim(bytes, open_pos, open, close);
+                    if end > open_pos + 1 {
+                        let inner = &cleaned[open_pos + 1..end - 1];
+                        for item in inner.split(',') {
+                            let trimmed = item.trim();
+                            if !trimmed.is_empty() {
+                                let ib = trimmed.as_bytes();
+                                if let Some((name, after)) = read_ident(ib, 0)
+                                    && after == ib.len()
+                                {
+                                    out.insert(name);
+                                }
+                            }
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_impl_from_view(cleaned: &str, out: &mut BTreeSet<String>) {
+    let bytes = cleaned.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && is_ident_start(b)
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && let Some((kw, after_kw)) = read_ident(bytes, i)
+        {
+            if kw == "impl" {
+                let mut p = skip_ws(bytes, after_kw);
+                // Skip generic `impl<...> From<T> for View` impls.
+                if bytes.get(p) == Some(&b'<') {
+                    i = after_kw;
+                    continue;
+                }
+                if let Some((trait_name, after_trait)) = read_ident(bytes, p)
+                    && trait_name == "From"
+                {
+                    p = skip_ws(bytes, after_trait);
+                    if bytes.get(p) == Some(&b'<') {
+                        let close = skip_balanced_delim(bytes, p, b'<', b'>');
+                        let ty_raw = cleaned[p + 1..close.saturating_sub(1)].trim();
+                        let ty_bytes = ty_raw.as_bytes();
+                        if let Some((ty_name, after_ty)) = read_ident(ty_bytes, 0)
+                            && after_ty == ty_bytes.len()
+                        {
+                            let for_pos = skip_ws(bytes, close);
+                            if let Some((for_kw, after_for)) = read_ident(bytes, for_pos)
+                                && for_kw == "for"
+                            {
+                                let target_pos = skip_ws(bytes, after_for);
+                                let mut end = target_pos;
+                                while end < bytes.len()
+                                    && (is_ident_continue(bytes[end]) || bytes[end] == b':')
+                                {
+                                    end += 1;
+                                }
+                                let target = &cleaned[target_pos..end];
+                                if target == "View" || target == "crate::view::View" {
+                                    out.insert(ty_name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = after_kw;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn extract_top_level_view_fns(cleaned: &str, out: &mut BTreeSet<String>) {
+    let bytes = cleaned.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && is_ident_start(b)
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && let Some((kw, after_kw)) = read_ident(bytes, i)
+        {
+            if kw == "pub" {
+                let mut p = skip_ws(bytes, after_kw);
+                if bytes.get(p) == Some(&b'(') {
+                    p = skip_ws(bytes, skip_balanced_delim(bytes, p, b'(', b')'));
+                }
+                if let Some((fn_kw, after_fn)) = read_ident(bytes, p)
+                    && fn_kw == "fn"
+                {
+                    let name_pos = skip_ws(bytes, after_fn);
+                    if let Some((fn_name, after_name)) = read_ident(bytes, name_pos) {
+                        let mut sig_end = after_name;
+                        let mut paren = 0usize;
+                        let mut angle = 0usize;
+                        let mut ret_arrow: Option<usize> = None;
+                        while sig_end < bytes.len() {
+                            let c = bytes[sig_end];
+                            if c == b'(' {
+                                paren += 1;
+                            } else if c == b')' {
+                                paren = paren.saturating_sub(1);
+                            } else if c == b'<' {
+                                angle += 1;
+                            } else if c == b'>' {
+                                if sig_end > 0 && bytes[sig_end - 1] == b'-' {
+                                    if paren == 0 && angle == 0 && ret_arrow.is_none() {
+                                        ret_arrow = Some(sig_end + 1);
+                                    }
+                                } else {
+                                    angle = angle.saturating_sub(1);
+                                }
+                            } else if paren == 0 && angle == 0 && (c == b'{' || c == b';') {
+                                break;
+                            }
+                            sig_end += 1;
+                        }
+                        if let Some(ret_start) = ret_arrow {
+                            let raw_ret = cleaned[ret_start..sig_end].trim();
+                            let ret = raw_ret
+                                .split_whitespace()
+                                .take_while(|tok| *tok != "where")
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if ret == "View" || ret == "crate::view::View" {
+                                out.insert(fn_name);
+                            }
+                        }
+                        i = sig_end;
+                        continue;
+                    }
+                }
+            }
+            i = after_kw;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn collect_use_group_names(group: &str, out: &mut BTreeSet<String>) {
+    let bytes = group.as_bytes();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        if !at_end {
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {}
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        let part = group[start..i].trim();
+        if !part.is_empty() {
+            if let Some(open) = part.find('{')
+                && let Some(close) = part.rfind('}')
+                && close > open
+            {
+                collect_use_group_names(&part[open + 1..close], out);
+            } else {
+                let name = if let Some((_, alias)) = part.split_once(" as ") {
+                    alias.trim()
+                } else {
+                    part.rsplit("::").next().unwrap_or(part).trim()
+                };
+                if !name.is_empty() && name != "self" {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+        start = i + 1;
+        i += 1;
+    }
+}
+
+fn extract_lib_reexports(cleaned_lib: &str, module_name: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = cleaned_lib.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_start(bytes[i])
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && let Some((kw, after_kw)) = read_ident(bytes, i)
+        {
+            if kw == "pub" {
+                let p = skip_ws(bytes, after_kw);
+                if let Some((use_kw, after_use)) = read_ident(bytes, p)
+                    && use_kw == "use"
+                {
+                    let mod_pos = skip_ws(bytes, after_use);
+                    if let Some((mod_ident, after_mod)) = read_ident(bytes, mod_pos)
+                        && mod_ident == module_name
+                    {
+                        let sep_pos = skip_ws(bytes, after_mod);
+                        if bytes[sep_pos..].starts_with(b"::") {
+                            let target_pos = skip_ws(bytes, sep_pos + 2);
+                            if bytes.get(target_pos) == Some(&b'{') {
+                                let end = skip_balanced_delim(bytes, target_pos, b'{', b'}');
+                                if end > target_pos + 1 {
+                                    collect_use_group_names(
+                                        &cleaned_lib[target_pos + 1..end - 1],
+                                        &mut out,
+                                    );
+                                }
+                                i = end;
+                                continue;
+                            }
+                            let mut end = target_pos;
+                            while end < bytes.len() && bytes[end] != b';' {
+                                end += 1;
+                            }
+                            collect_use_group_names(&cleaned_lib[target_pos..end], &mut out);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i = after_kw;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn kebab_to_pascal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for part in s.split('-') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            for ch in first.to_uppercase() {
+                out.push(ch);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            i = skip_line_comment(bytes, i + 2);
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            i = skip_nested_block_comment(bytes, i);
+            out.push(' ');
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let end = skip_quoted_string(bytes, i, b);
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_ts_index_exports(src: &str) -> Result<(BTreeSet<String>, Vec<String>), CliError> {
+    let normalized: String = src.lines().collect::<Vec<_>>().join("\n");
+    let cleaned = strip_js_comments(&normalized);
+    let anchor = "export const {";
+    let start = cleaned.find(anchor).ok_or_else(|| {
+        CliError::new(
+            EXIT_GATE,
+            format!("{TS_INDEX_REL}: missing `export const {{ ... }} = FormaTS;`"),
+        )
+    })?;
+    let brace_pos = start + anchor.len() - 1;
+    let bytes = cleaned.as_bytes();
+    let close_end = skip_balanced_delim(bytes, brace_pos, b'{', b'}');
+    let tail = cleaned[close_end..].trim_start();
+    if !tail.starts_with("= FormaTS;") && !tail.starts_with("= FormaTS\n") {
+        return Err(CliError::new(
+            EXIT_GATE,
+            format!("{TS_INDEX_REL}: expected `= FormaTS;` after export destructure"),
+        ));
+    }
+    let inner = &cleaned[brace_pos + 1..close_end.saturating_sub(1)];
+    let mut exports = BTreeSet::new();
+    let mut dupes = Vec::new();
+    for raw in inner.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let name = entry
+            .split(':')
+            .next_back()
+            .unwrap_or(entry)
+            .trim()
+            .to_owned();
+        if !exports.insert(name.clone()) {
+            dupes.push(format!("{TS_INDEX_REL}:{name}"));
+        }
+    }
+    Ok((exports, dupes))
+}
+
+fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), CliError> {
+    let normalized: String = src.lines().collect::<Vec<_>>().join("\n");
+    let cleaned = strip_js_comments(&normalized);
+    let anchor = "const FormaTS = {";
+    let start = cleaned.find(anchor).ok_or_else(|| {
+        CliError::new(
+            EXIT_GATE,
+            format!("{TS_FORMA_JS_REL}: missing `const FormaTS = {{ ... }};`"),
+        )
+    })?;
+    let open_pos = start + anchor.len() - 1;
+    let bytes = cleaned.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open_pos + 1;
+    let mut expecting_key = true;
+    let mut keys = BTreeSet::new();
+    let mut dupes = Vec::new();
+
+    while i < bytes.len() && depth > 0 {
+        if depth == 1 && expecting_key {
+            i = skip_ws(bytes, i);
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'}' {
+                depth = 0;
+                break;
+            }
+            if bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if let Some((ident, after_ident)) = read_ident(bytes, i) {
+                if !keys.insert(ident.clone()) {
+                    dupes.push(format!("{TS_FORMA_JS_REL}:{ident}"));
+                }
+                i = after_ident;
+                expecting_key = false;
+                continue;
+            }
+            return Err(CliError::new(
+                EXIT_GATE,
+                format!("{TS_FORMA_JS_REL}: malformed FormaTS object key near byte {i}"),
+            ));
+        }
+
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_quoted_string(bytes, i, b);
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 1 {
+            expecting_key = true;
+        }
+        i += 1;
+    }
+
+    if depth != 0 {
+        return Err(CliError::new(
+            EXIT_GATE,
+            format!("{TS_FORMA_JS_REL}: unterminated `const FormaTS = {{` block"),
+        ));
+    }
+
+    Ok((keys, dupes))
+}
+
+fn extract_dts_exports(src: &str) -> BTreeSet<String> {
+    let normalized: String = src.lines().collect::<Vec<_>>().join("\n");
+    let cleaned = strip_js_comments(&normalized);
+    let mut out = BTreeSet::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("export function ")
+            .or_else(|| trimmed.strip_prefix("export declare class "));
+        if let Some(after) = rest
+            && let Some((ident, _)) = read_ident(after.as_bytes(), 0)
+        {
+            out.insert(ident);
+        }
+    }
+    out
+}
+
+fn symmetric_diff(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Vec<String> {
+    let mut diff = Vec::new();
+    for item in a.difference(b) {
+        diff.push(format!("missing_on_rhs:{item}"));
+    }
+    for item in b.difference(a) {
+        diff.push(format!("extra_on_rhs:{item}"));
+    }
+    diff
+}
+
+/// Inspect Rust DSL and `packages/forma-ts` under `repo_root` without mutating any file.
+///
+/// Returns `EXIT_IO` (`3`) on filesystem read errors, or `EXIT_GATE` (`1`) on malformed
+/// source structure (missing `export const { ... } = FormaTS;`, `const FormaTS = { ... };`, etc.).
+pub fn check_widget_catalog(repo_root: &Path) -> Result<WidgetCatalogReport, CliError> {
+    let lib_src = read_repo_file(repo_root, DSL_LIB_REL)?;
+    let cleaned_lib = strip_rust_noise(&lib_src);
+    let lib_widget_exports = extract_lib_reexports(&cleaned_lib, "widgets");
+    let lib_primitive_exports = extract_lib_reexports(&cleaned_lib, "primitives");
+
+    let mut rust_widgets = BTreeSet::new();
+    let mut lib_reexport_missing = Vec::new();
+
+    let view_src = read_repo_file(repo_root, DSL_VIEW_REL)?;
+    let cleaned_view = strip_rust_noise(&view_src);
+    extract_top_level_view_fns(&cleaned_view, &mut rust_widgets);
+
+    let primitives_src = read_repo_file(repo_root, DSL_PRIMITIVES_REL)?;
+    let cleaned_primitives = strip_rust_noise(&primitives_src);
+    let mut primitive_types = BTreeSet::new();
+    extract_impl_view_from_macros(&cleaned_primitives, &mut primitive_types);
+    extract_impl_from_view(&cleaned_primitives, &mut primitive_types);
+    for ty in primitive_types {
+        if !lib_primitive_exports.contains(&ty) {
+            lib_reexport_missing.push(format!("primitives::{ty}"));
+        }
+        rust_widgets.insert(ty);
+    }
+
+    let widgets_dir = repo_root.join(DSL_WIDGETS_DIR_REL);
+    let read_dir = fs::read_dir(&widgets_dir).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!("failed to read {DSL_WIDGETS_DIR_REL}: {err}"),
+        )
+    })?;
+    let mut widget_files = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("failed to read entry in {DSL_WIDGETS_DIR_REL}: {err}"),
+            )
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            widget_files.push(path);
+        }
+    }
+    widget_files.sort();
+
+    let mut widget_types = BTreeSet::new();
+    for path in widget_files {
+        let src = fs::read_to_string(&path).map_err(|err| {
+            CliError::new(EXIT_IO, format!("failed to read {}: {err}", path.display()))
+        })?;
+        let cleaned = strip_rust_noise(&src);
+        extract_impl_view_from_macros(&cleaned, &mut widget_types);
+        extract_impl_from_view(&cleaned, &mut widget_types);
+        extract_top_level_view_fns(&cleaned, &mut rust_widgets);
+    }
+    for ty in widget_types {
+        if !lib_widget_exports.contains(&ty) {
+            lib_reexport_missing.push(format!("widgets::{ty}"));
+        }
+        rust_widgets.insert(ty);
+    }
+
+    let index_src = read_repo_file(repo_root, TS_INDEX_REL)?;
+    let (index_exports, mut duplicate_exports) = extract_ts_index_exports(&index_src)?;
+
+    let forma_js_src = read_repo_file(repo_root, TS_FORMA_JS_REL)?;
+    let (forma_keys_all, mut forma_dupes) = extract_forma_js_keys(&forma_js_src)?;
+    duplicate_exports.append(&mut forma_dupes);
+
+    let internal_keys: BTreeSet<String> =
+        TS_INTERNAL_KEYS.iter().map(|s| (*s).to_owned()).collect();
+    let forma_public_keys: BTreeSet<String> =
+        forma_keys_all.difference(&internal_keys).cloned().collect();
+    let forma_js_drift = symmetric_diff(&index_exports, &forma_public_keys);
+
+    let dts_src = read_repo_file(repo_root, TS_DTS_REL)?;
+    let dts_exports = extract_dts_exports(&dts_src);
+    let dts_drift = symmetric_diff(&index_exports, &dts_exports);
+
+    let runtime_exports: BTreeSet<String> =
+        TS_RUNTIME_EXPORTS.iter().map(|s| (*s).to_owned()).collect();
+    let ts_widgets: BTreeSet<String> = index_exports
+        .difference(&runtime_exports)
+        .cloned()
+        .collect();
+
+    let missing_in_ts: Vec<String> = rust_widgets.difference(&ts_widgets).cloned().collect();
+    let extra_in_ts: Vec<String> = ts_widgets.difference(&rust_widgets).cloned().collect();
+
+    let mut core_meta_missing = Vec::new();
+    for meta in CORE_WIDGET_META {
+        let name = kebab_to_pascal(meta.id);
+        if !rust_widgets.contains(&name) {
+            core_meta_missing.push(format!("rust:{name}"));
+        }
+        if !ts_widgets.contains(&name) {
+            core_meta_missing.push(format!("ts:{name}"));
+        }
+    }
+
+    Ok(WidgetCatalogReport {
+        rust_widgets,
+        ts_widgets,
+        missing_in_ts,
+        extra_in_ts,
+        core_meta_missing,
+        lib_reexport_missing,
+        forma_js_drift,
+        dts_drift,
+        duplicate_exports,
+    })
+}
+
+/// Format and execute `--check-widget-catalog`.
+///
+/// Exit `0` when `report.is_clean()`, `1` (`EXIT_GATE`) listing every exact mismatch otherwise,
+/// and `3` (`EXIT_IO`) on I/O failure.
+pub fn run_check_widget_catalog(repo_root: &Path) -> Result<(String, i32), CliError> {
+    let report = check_widget_catalog(repo_root)?;
+    if report.is_clean() {
+        let count = report.rust_widgets.len();
+        return Ok((
+            format!(
+                "codegen-ir --check-widget-catalog OK: {count}/{count} widgets aligned (missing=0, extra=0).\n"
+            ),
+            EXIT_OK,
+        ));
+    }
+
+    let mut out = format!(
+        "codegen-ir --check-widget-catalog FAILED (rust={}, ts={}, missing={}, extra={}):\n",
+        report.rust_widgets.len(),
+        report.ts_widgets.len(),
+        report.missing_in_ts.len(),
+        report.extra_in_ts.len(),
+    );
+    for (label, items) in [
+        ("missing_in_ts", &report.missing_in_ts),
+        ("extra_in_ts", &report.extra_in_ts),
+        ("core_meta_missing", &report.core_meta_missing),
+        ("lib_reexport_missing", &report.lib_reexport_missing),
+        ("forma_js_drift", &report.forma_js_drift),
+        ("dts_drift", &report.dts_drift),
+        ("duplicate_exports", &report.duplicate_exports),
+    ] {
+        if !items.is_empty() {
+            let _ = writeln!(out, "  {label} ({}): {}", items.len(), items.join(", "));
+        }
+    }
+    Ok((out, EXIT_GATE))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -915,5 +1995,181 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_fixture_file(root: &Path, rel: &str, content: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn create_aligned_catalog_fixture(label: &str) -> std::path::PathBuf {
+        let dir = temp_repo_dir(label);
+        let core_widgets = [
+            "Accordion",
+            "AutoForm",
+            "Card",
+            "DataTable",
+            "ModalDialog",
+            "Select",
+            "Tabs",
+            "SampleWidget",
+        ];
+        write_fixture_file(
+            &dir,
+            DSL_LIB_REL,
+            "pub use primitives::{Toggle};\n\
+             pub use widgets::{Accordion, AutoForm, Card, DataTable, ModalDialog, SampleWidget, Select, Tabs};\n",
+        );
+        // Includes mid-file #[cfg(test)] block, lifetime `'a`, escaped quote `'\''`,
+        // generic `->` arrows, raw string, and non-View helper.
+        write_fixture_file(
+            &dir,
+            DSL_VIEW_REL,
+            "pub fn helper<'a>(_s: &'a str) -> u32 { let _ = '\\''; 0 }\n\
+             pub fn arrow_in_generics<F: Fn() -> i32, G: Fn() -> View>(_f: F, _g: G) -> u32 { 0 }\n\
+             #[cfg(test)]\n\
+             mod midfile_tests {\n\
+                 pub fn fake_view() -> View { todo!() }\n\
+                 #[test]\n\
+                 fn ok() { let _ = \"}\"; let _ = '\\''; }\n\
+             }\n\
+             pub fn row() -> View { todo!() }\n\
+             // comment mentioning pub fn fake_comment() -> View {}\n\
+             pub fn after_test_note() -> &'static str { r#\"pub fn fake_raw() -> View {}\"# }\n",
+        );
+        write_fixture_file(
+            &dir,
+            DSL_PRIMITIVES_REL,
+            "impl<T> From<T> for View {}\n\
+             impl From<Toggle> for View {}\n",
+        );
+        write_fixture_file(
+            &dir,
+            "crates/forma-rust-dsl/src/widgets/sample.rs",
+            "macro_rules! fake_gen {\n\
+                 ($t:ident) => { impl From<FakeMacroWidget> for View {} };\n\
+             }\n\
+             /* nested /* block comment */ impl From<CommentedWidget> for View {} */\n\
+             pub fn ensure_state() -> bool { true }\n\
+             impl_view_from!(\n\
+                 Accordion,\n\
+                 AutoForm,\n\
+                 Card,\n\
+                 DataTable,\n\
+                 ModalDialog,\n\
+                 Select,\n\
+                 Tabs,\n\
+                 SampleWidget,\n\
+             );\n",
+        );
+        let mut all_exports: Vec<&str> = Vec::new();
+        all_exports.push("row");
+        all_exports.push("Toggle");
+        all_exports.extend_from_slice(&core_widgets);
+        all_exports.extend_from_slice(TS_RUNTIME_EXPORTS);
+
+        let index_src = format!(
+            "export const {{\n  {},\n}} = FormaTS;\n",
+            all_exports.join(",\n  ")
+        );
+        write_fixture_file(&dir, TS_INDEX_REL, &index_src);
+
+        let mut forma_lines: Vec<String> = all_exports
+            .iter()
+            .map(|name| format!("    {name},"))
+            .collect();
+        forma_lines.push("    _lastFlushVisitCount: function () { return 0; },".to_owned());
+        let forma_js_crlf = format!(
+            "const FormaTS = {{\r\n{}\r\n  }};\r\n",
+            forma_lines.join("\r\n")
+        );
+        write_fixture_file(&dir, TS_FORMA_JS_REL, &forma_js_crlf);
+
+        let mut dts_lines: Vec<String> = all_exports
+            .iter()
+            .map(|name| {
+                if *name == "Modifier" {
+                    "export declare class Modifier {}".to_owned()
+                } else {
+                    format!("export function {name}(): void;")
+                }
+            })
+            .collect();
+        // Deliberate overload duplicate must not trigger duplicate_exports.
+        dts_lines.push("export function row(x: number): void;".to_owned());
+        write_fixture_file(&dir, TS_DTS_REL, &dts_lines.join("\n"));
+
+        dir
+    }
+
+    #[test]
+    fn widget_catalog_check_passes_for_aligned_fixture_with_midfile_cfg_test_crlf_and_dts_overloads()
+     {
+        let dir = create_aligned_catalog_fixture("aligned");
+        let report = check_widget_catalog(&dir).unwrap();
+        assert!(report.is_clean(), "unexpected drift: {report:?}");
+        assert_eq!(report.rust_widgets.len(), 10);
+        let (msg, code) = run_check_widget_catalog(&dir).unwrap();
+        assert_eq!(code, EXIT_OK, "{msg}");
+        assert!(msg.contains("10/10 widgets aligned"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_missing_extra_alias_and_drift() {
+        let dir = create_aligned_catalog_fixture("mismatch");
+        // Drop SampleWidget, replace with lowercase alias sampleWidget, leak _Fake in forma.js,
+        // drop Toggle from lib.rs re-export, and drop Accordion from .d.ts.
+        write_fixture_file(
+            &dir,
+            DSL_LIB_REL,
+            "pub use primitives::{};\n\
+             pub use widgets::{Accordion, AutoForm, Card, DataTable, ModalDialog, SampleWidget, Select, Tabs};\n",
+        );
+        let index_src = fs::read_to_string(dir.join(TS_INDEX_REL))
+            .unwrap()
+            .replace("SampleWidget", "sampleWidget");
+        write_fixture_file(&dir, TS_INDEX_REL, &index_src);
+        let forma_src = fs::read_to_string(dir.join(TS_FORMA_JS_REL))
+            .unwrap()
+            .replace("SampleWidget,", "sampleWidget,\r\n    _FakeWidget,");
+        write_fixture_file(&dir, TS_FORMA_JS_REL, &forma_src);
+        let dts_src = fs::read_to_string(dir.join(TS_DTS_REL))
+            .unwrap()
+            .replace("export function Accordion(): void;\n", "");
+        write_fixture_file(&dir, TS_DTS_REL, &dts_src);
+
+        let report = check_widget_catalog(&dir).unwrap();
+        assert!(!report.is_clean());
+        assert_eq!(report.missing_in_ts, vec!["SampleWidget"]);
+        assert_eq!(report.extra_in_ts, vec!["sampleWidget"]);
+        assert_eq!(report.lib_reexport_missing, vec!["primitives::Toggle"]);
+        assert!(
+            report
+                .forma_js_drift
+                .iter()
+                .any(|s| s.contains("_FakeWidget")),
+            "{:?}",
+            report.forma_js_drift
+        );
+        assert!(
+            report.dts_drift.iter().any(|s| s.contains("Accordion")),
+            "{:?}",
+            report.dts_drift
+        );
+
+        let (msg, code) = run_check_widget_catalog(&dir).unwrap();
+        assert_eq!(code, EXIT_GATE, "{msg}");
+        assert!(msg.contains("missing_in_ts"), "{msg}");
+        assert!(msg.contains("extra_in_ts"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widget_catalog_check_real_repo_reports_zero_diff() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (msg, code) = run_check_widget_catalog(&repo_root).unwrap();
+        assert_eq!(code, EXIT_OK, "{msg}");
     }
 }

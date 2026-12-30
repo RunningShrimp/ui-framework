@@ -20,8 +20,9 @@ use serde_json::json;
 
 use crate::error::FormaFfiError;
 use crate::types::{
-    FfiDragPhase, FfiFrameReport, FfiKey, FfiModifiers, FfiPixelBuffer, FfiPlatform,
-    FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiThemeMode, pack_node_id, unpack_node_id,
+    FfiDragPhase, FfiEdgeInsets, FfiFoldPosture, FfiFrameReport, FfiKey, FfiModifiers,
+    FfiPixelBuffer, FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens,
+    FfiTextGeometrySnapshot, FfiThemeMode, pack_node_id, unpack_node_id,
 };
 
 /// Host-implemented push handler invoked for `FUIC` / `FUEV` events during `FormaSession::tick`.
@@ -194,6 +195,14 @@ enum SessionCmd {
     ExportAxTreeJson {
         reply: Reply<String>,
     },
+    TakeEncodedAxUpdate {
+        reply: Reply<Option<Vec<u8>>>,
+    },
+    DispatchAxAction {
+        node_id: u64,
+        action: crate::types::FfiAxAction,
+        reply: Reply<bool>,
+    },
     HitTest {
         x: f32,
         y: f32,
@@ -202,6 +211,29 @@ enum SessionCmd {
     NodeWorldRect {
         node_id: u64,
         reply: Reply<Option<FfiRect>>,
+    },
+    FocusedTextGeometry {
+        reply: Reply<Option<FfiTextGeometrySnapshot>>,
+    },
+    ClosestTextByteOffset {
+        node_id: u64,
+        x: f32,
+        y: f32,
+        reply: Reply<Option<u32>>,
+    },
+    SafeArea {
+        reply: Reply<FfiEdgeInsets>,
+    },
+    SetSafeArea {
+        insets: FfiEdgeInsets,
+        reply: Reply<()>,
+    },
+    FoldPosture {
+        reply: Reply<FfiFoldPosture>,
+    },
+    SetFoldPosture {
+        posture: FfiFoldPosture,
+        reply: Reply<()>,
     },
     SetActionHandler {
         handler: Option<Arc<dyn FfiActionHandler>>,
@@ -470,6 +502,35 @@ impl ActorState {
             SessionCmd::ExportAxTreeJson { reply } => {
                 let _ = reply.send(self.export_ax_tree_json());
             }
+            SessionCmd::TakeEncodedAxUpdate { reply } => {
+                let _ = reply.send(Ok(self.engine.take_encoded_ax_update()));
+            }
+            SessionCmd::DispatchAxAction {
+                node_id,
+                action,
+                reply,
+            } => {
+                let res = match self.root {
+                    None => Ok(false),
+                    Some(root) => {
+                        let node = unpack_node_id(node_id);
+                        let rt_action = match action {
+                            crate::types::FfiAxAction::Press => forma_runtime::AxAction::Press,
+                            crate::types::FfiAxAction::Focus => forma_runtime::AxAction::Focus,
+                            crate::types::FfiAxAction::ScrollBy { dx, dy } => {
+                                forma_runtime::AxAction::ScrollBy { dx, dy }
+                            }
+                            crate::types::FfiAxAction::SetValue { value } => {
+                                forma_runtime::AxAction::SetValue(value)
+                            }
+                        };
+                        self.engine
+                            .apply_semantic_action(root, node, rt_action)
+                            .map_err(FormaFfiError::from)
+                    }
+                };
+                let _ = reply.send(res);
+            }
             SessionCmd::HitTest { x, y, reply } => {
                 let res = match self.root {
                     None => Ok(None),
@@ -485,6 +546,65 @@ impl ActorState {
                 let id = unpack_node_id(node_id);
                 let rect = self.engine.world_rect(id).map(FfiRect::from);
                 let _ = reply.send(Ok(rect));
+            }
+            SessionCmd::FocusedTextGeometry { reply } => {
+                let snap = self.engine.focused_text_geometry().map(|g| {
+                    let (selection_start_byte, selection_end_byte) = match g.selection {
+                        Some((start, end)) => (u32::try_from(start).ok(), u32::try_from(end).ok()),
+                        None => (None, None),
+                    };
+                    FfiTextGeometrySnapshot {
+                        node_id: pack_node_id(g.node),
+                        text: g.text,
+                        caret_byte_offset: g.caret_byte.and_then(|b| u32::try_from(b).ok()),
+                        caret_rect: g.caret_rect.map(FfiRect::from),
+                        selection_start_byte,
+                        selection_end_byte,
+                        selection_rects: g.selection_rects.into_iter().map(FfiRect::from).collect(),
+                    }
+                });
+                let _ = reply.send(Ok(snap));
+            }
+            SessionCmd::ClosestTextByteOffset {
+                node_id,
+                x,
+                y,
+                reply,
+            } => {
+                let res = if !x.is_finite() || !y.is_finite() {
+                    Err(FormaFfiError::InvalidInput {
+                        message: format!("non-finite text hit-test coordinate: ({x}, {y})"),
+                    })
+                } else {
+                    let id = unpack_node_id(node_id);
+                    Ok(self
+                        .engine
+                        .closest_text_byte_index(id, x, y)
+                        .and_then(|b| u32::try_from(b).ok()))
+                };
+                let _ = reply.send(res);
+            }
+            SessionCmd::SafeArea { reply } => {
+                let _ = reply.send(Ok(self.engine.safe_area().into()));
+            }
+            SessionCmd::SetSafeArea { insets, reply } => {
+                let res = self.engine.set_safe_area(insets.into()).map_err(|e| {
+                    FormaFfiError::InvalidInput {
+                        message: e.to_string(),
+                    }
+                });
+                let _ = reply.send(res);
+            }
+            SessionCmd::FoldPosture { reply } => {
+                let _ = reply.send(Ok(self.engine.fold_posture().into()));
+            }
+            SessionCmd::SetFoldPosture { posture, reply } => {
+                let res = self.engine.set_fold_posture(posture.into()).map_err(|e| {
+                    FormaFfiError::InvalidInput {
+                        message: e.to_string(),
+                    }
+                });
+                let _ = reply.send(res);
             }
             SessionCmd::SetActionHandler { handler, reply } => {
                 self.action_handler = handler;
@@ -769,6 +889,24 @@ impl ActorState {
                     "modal": st.intersects(AxStates::MODAL),
                 },
                 "rect": rect,
+                "live_region": ax.live_region(node).as_u8(),
+                "relations": ax
+                    .relations_of(node)
+                    .into_iter()
+                    .map(|(kind, target)| json!({
+                        "kind": kind.as_u8(),
+                        "target": pack_node_id(target),
+                    }))
+                    .collect::<Vec<_>>(),
+                "agent_actions": ax
+                    .agent_actions(node)
+                    .into_iter()
+                    .map(|act| json!({
+                        "name": act.name,
+                        "description": act.description,
+                        "risk": act.risk.as_u8(),
+                    }))
+                    .collect::<Vec<_>>(),
             }));
         }
         let doc = json!({
@@ -996,6 +1134,24 @@ impl FormaSession {
         self.call(|reply| SessionCmd::ExportAxTreeJson { reply })
     }
 
+    /// Take the latest incremental AccessKit wire v4 update bytes, if any.
+    pub fn take_encoded_ax_update(&self) -> Result<Option<Vec<u8>>, FormaFfiError> {
+        self.call(|reply| SessionCmd::TakeEncodedAxUpdate { reply })
+    }
+
+    /// Dispatch a reverse semantic action targeting a UniFFI `(generation << 32) | index` node ID.
+    pub fn dispatch_ax_action(
+        &self,
+        node_id: u64,
+        action: crate::types::FfiAxAction,
+    ) -> Result<bool, FormaFfiError> {
+        self.call(|reply| SessionCmd::DispatchAxAction {
+            node_id,
+            action,
+            reply,
+        })
+    }
+
     /// Hit-test the scrolled geometry index at `(x, y)`.
     pub fn hit_test(&self, x: f32, y: f32) -> Result<Option<u64>, FormaFfiError> {
         self.call(|reply| SessionCmd::HitTest { x, y, reply })
@@ -1004,6 +1160,52 @@ impl FormaSession {
     /// Query the world-space rectangle for a packed `node_id`.
     pub fn node_world_rect(&self, node_id: u64) -> Result<Option<FfiRect>, FormaFfiError> {
         self.call(|reply| SessionCmd::NodeWorldRect { node_id, reply })
+    }
+
+    /// Return the focused editable node's text geometry snapshot in world coordinates.
+    pub fn focused_text_geometry(&self) -> Result<Option<FfiTextGeometrySnapshot>, FormaFfiError> {
+        self.call(|reply| SessionCmd::FocusedTextGeometry { reply })
+    }
+
+    /// Hit-test a world-space point `(x, y)` inside `node_id`'s text layout and return the nearest
+    /// UTF-8 byte offset (`Err(InvalidInput)` for non-finite coordinates).
+    pub fn closest_text_byte_offset(
+        &self,
+        node_id: u64,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<u32>, FormaFfiError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(FormaFfiError::InvalidInput {
+                message: format!("non-finite text hit-test coordinate: ({x}, {y})"),
+            });
+        }
+        self.call(|reply| SessionCmd::ClosestTextByteOffset {
+            node_id,
+            x,
+            y,
+            reply,
+        })
+    }
+
+    /// Read the active live safe-area insets applied to root layout.
+    pub fn safe_area(&self) -> Result<FfiEdgeInsets, FormaFfiError> {
+        self.call(|reply| SessionCmd::SafeArea { reply })
+    }
+
+    /// Update live safe-area insets (including IME keyboard inset) on root layout.
+    pub fn set_safe_area(&self, insets: FfiEdgeInsets) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetSafeArea { insets, reply })
+    }
+
+    /// Read the active canonicalized foldable posture.
+    pub fn fold_posture(&self) -> Result<FfiFoldPosture, FormaFfiError> {
+        self.call(|reply| SessionCmd::FoldPosture { reply })
+    }
+
+    /// Update foldable posture and optional hinge rect (zero-area normalizes to `None`).
+    pub fn set_fold_posture(&self, posture: FfiFoldPosture) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetFoldPosture { posture, reply })
     }
 
     /// Register or clear a foreign push callback handler for `FUIC` / `FUEV` events.

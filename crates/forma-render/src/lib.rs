@@ -8,8 +8,15 @@
 
 extern crate alloc;
 
+#[cfg(feature = "std")]
+pub mod cache;
+#[cfg(feature = "std")]
+pub use cache::ByteBudgetLru;
+
 #[cfg(feature = "vello-cpu")]
 pub(crate) mod common;
+#[cfg(feature = "vello-cpu")]
+pub mod glyph_atlas;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
 
@@ -24,13 +31,21 @@ pub mod gpu;
 pub mod gpu_window;
 
 #[cfg(feature = "gpu")]
-pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
+pub use gpu::GpuFrameCounters;
+#[cfg(feature = "gpu")]
+pub use gpu_window::{
+    ColorSpacePreference, DeviceRecoveryState, GpuProbeResult, GpuSurfaceSource, GpuWindowBackend,
+    GpuWindowConfig, MAX_RECOVERY_ATTEMPTS, NegotiatedSurfaceFormat, probe_gpu_capabilities,
+};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    use crate::cache::{
+        ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES, DEFAULT_IMAGE_CACHE_BUDGET_BYTES,
+        ImageCacheKey,
+    };
     use crate::common;
     use forma_kernel::{
         BackendKind, FormaError, FrameStats, ImageFit, LuminanceStats, Paint, PixelBuffer,
@@ -46,53 +61,49 @@ mod cpu_backend {
         },
     };
 
-    /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
-    const IMAGE_CACHE_CAP: usize = 16;
-
     #[derive(Debug)]
     struct CachedImage {
-        width: u32,
-        height: u32,
+        #[cfg(test)]
         content_id: u64,
+        #[cfg(test)]
         hash: u64,
         source: ImageSource,
-        last_used: u64,
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct ImageSourceCache {
-        entries: Vec<CachedImage>,
-        tick: u64,
+        cache: ByteBudgetLru<ImageCacheKey, CachedImage>,
+    }
+
+    impl Default for ImageSourceCache {
+        fn default() -> Self {
+            Self {
+                cache: ByteBudgetLru::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES),
+            }
+        }
     }
 
     impl ImageSourceCache {
-        fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
-            self.tick = self.tick.wrapping_add(1);
-            let now = self.tick;
-            if image.content_id != 0
-                && let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.content_id == image.content_id
-                        && e.width == image.width
-                        && e.height == image.height
-                })
-            {
-                entry.last_used = now;
-                return entry.source.clone();
+        #[cfg(test)]
+        fn with_budget(budget_bytes: usize) -> Self {
+            Self {
+                cache: ByteBudgetLru::new(budget_bytes),
             }
+        }
+
+        fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
             let hash = if image.content_id == 0 {
                 common::hash_rgba_bytes(image.width, image.height, &image.rgba)
             } else {
                 0
             };
-            if image.content_id == 0
-                && let Some(entry) = self.entries.iter_mut().find(|e| {
-                    e.content_id == 0
-                        && e.width == image.width
-                        && e.height == image.height
-                        && e.hash == hash
-                })
-            {
-                entry.last_used = now;
+            let key = ImageCacheKey {
+                width: image.width,
+                height: image.height,
+                content_id: image.content_id,
+                hash,
+            };
+            if let Some(entry) = self.cache.get(&key) {
                 return entry.source.clone();
             }
             let img_data = ImageData {
@@ -103,28 +114,22 @@ mod cpu_backend {
                 height: image.height,
             };
             let source = ImageSource::from_peniko_image_data(&img_data);
-            if self.entries.len() >= IMAGE_CACHE_CAP
-                && let Some((lru_idx, _)) = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
-            {
-                self.entries.swap_remove(lru_idx);
-            }
-            self.entries.push(CachedImage {
-                width: image.width,
-                height: image.height,
-                content_id: image.content_id,
-                hash,
-                source: source.clone(),
-                last_used: now,
-            });
+            let _ = self.cache.insert_with_bytes(
+                key,
+                CachedImage {
+                    #[cfg(test)]
+                    content_id: image.content_id,
+                    #[cfg(test)]
+                    hash,
+                    source: source.clone(),
+                },
+                image.rgba.len(),
+            );
             source
         }
     }
 
-    fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
+    pub(crate) fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
         let settings = RenderSettings {
             level: Level::try_detect().unwrap_or_else(Level::baseline),
             num_threads,
@@ -134,9 +139,9 @@ mod cpu_backend {
 
     /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿 `glifo` 图集缓存。
     #[derive(Debug)]
-    struct CachedFont {
-        bytes: Arc<[u8]>,
-        blob: Blob<u8>,
+    pub(crate) struct CachedFont {
+        pub(crate) bytes: Arc<[u8]>,
+        pub(crate) blob: Blob<u8>,
     }
 
     /// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
@@ -148,8 +153,10 @@ mod cpu_backend {
         damage_ctx: Option<RenderContext>,
         damage_pixmap: Option<Pixmap>,
         image_cache: ImageSourceCache,
-        fonts: HashMap<u64, CachedFont>,
+        fonts: ByteBudgetLru<u64, CachedFont>,
         missing_font_count: u64,
+        deterministic_atlas: bool,
+        active_atlas_map: std::collections::BTreeMap<crate::glyph_atlas::GlyphAtlasKey, [u8; 4]>,
     }
 
     /// Vello CPU 无头后端。
@@ -160,11 +167,21 @@ mod cpu_backend {
         pixmap: Pixmap,
         scratch: Mutex<CpuScratch>,
         frames: u64,
+        texture_counters: forma_kernel::ExternalTextureCounters,
     }
 
     impl CpuBackend {
         /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
         pub fn new(width: u16, height: u16) -> Self {
+            Self::with_font_budget_inner(width, height, DEFAULT_FONT_CACHE_BUDGET_BYTES)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_font_budget(width: u16, height: u16, font_budget_bytes: usize) -> Self {
+            Self::with_font_budget_inner(width, height, font_budget_bytes)
+        }
+
+        fn with_font_budget_inner(width: u16, height: u16, font_budget_bytes: usize) -> Self {
             Self {
                 width,
                 height,
@@ -175,11 +192,64 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
-                    fonts: HashMap::new(),
+                    fonts: ByteBudgetLru::new(font_budget_bytes),
                     missing_font_count: 0,
+                    deterministic_atlas: false,
+                    active_atlas_map: std::collections::BTreeMap::new(),
                 }),
                 frames: 0,
+                texture_counters: forma_kernel::ExternalTextureCounters::new(),
             }
+        }
+
+        /// Enable or disable strictly history-independent glyph atlas packing (`SPEC-V4-06-R3`).
+        pub fn set_deterministic_atlas(&mut self, enabled: bool) {
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if enabled && !scratch.deterministic_atlas {
+                // Drop any prior non-deterministic atlas state immediately.
+                scratch.resources = Resources::new();
+                scratch.active_atlas_map.clear();
+            }
+            scratch.deterministic_atlas = enabled;
+        }
+
+        /// Whether strictly history-independent glyph atlas packing is enabled (`SPEC-V4-06-R3`).
+        #[must_use]
+        pub fn deterministic_atlas(&self) -> bool {
+            self.scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deterministic_atlas
+        }
+
+        /// Build an owned snapshot of the active glyph atlas packed in canonical sorted key order.
+        ///
+        /// # Errors
+        /// Returns [`FormaError::InvalidOperation`] if `width`/`height` is zero or the atlas overflows.
+        pub fn glyph_atlas_snapshot(
+            &mut self,
+            width: u16,
+            height: u16,
+        ) -> Result<crate::glyph_atlas::GlyphAtlasSnapshot, FormaError> {
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::glyph_atlas::build_snapshot(
+                &scratch.active_atlas_map,
+                &mut scratch.fonts,
+                width,
+                height,
+            )
+        }
+
+        /// Snapshot of CPU readback / external texture counters (`SPEC-V4-06-AC2`).
+        #[must_use]
+        pub fn external_texture_probe(&self) -> forma_kernel::ExternalTextureProbe {
+            self.texture_counters.snapshot()
         }
 
         /// 注册字体原始字节供 `SceneItem::GlyphRun` 通过 `glifo` 字形图集直接光栅化。
@@ -208,7 +278,10 @@ mod cpu_backend {
                 return Ok(());
             }
             let blob = common::shared_blob(&bytes);
-            scratch.fonts.insert(font_id, CachedFont { bytes, blob });
+            let len = bytes.len();
+            let _ = scratch
+                .fonts
+                .insert_with_bytes(font_id, CachedFont { bytes, blob }, len);
             Ok(())
         }
 
@@ -275,7 +348,7 @@ mod cpu_backend {
             ctx: &mut RenderContext,
             resources: &mut Resources,
             image_cache: &mut ImageSourceCache,
-            fonts: &HashMap<u64, CachedFont>,
+            fonts: &mut ByteBudgetLru<u64, CachedFont>,
             missing_font_count: &mut u64,
             item: &SceneItem,
         ) -> bool {
@@ -460,7 +533,7 @@ mod cpu_backend {
                         || run.glyphs.is_empty()
                         || !run.font_size.is_finite()
                         || run.font_size <= 0.0
-                        || run.rgba[3] == 0
+                        || (!run.is_color && run.rgba[3] == 0)
                     {
                         return false;
                     }
@@ -503,7 +576,9 @@ mod cpu_backend {
                     }
                     true
                 }
-                SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
+                SceneItem::NativeViewSlot(_)
+                | SceneItem::PushLayer { .. }
+                | SceneItem::PopLayer => false,
             }
         }
 
@@ -536,6 +611,32 @@ mod cpu_backend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
             scratch.ctx.reset();
+            let frame_map =
+                crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
+            if scratch.deterministic_atlas {
+                if !frame_map.keys().eq(scratch.active_atlas_map.keys()) {
+                    scratch.resources = Resources::new();
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &frame_map,
+                    );
+                    scratch.active_atlas_map = frame_map;
+                }
+            } else {
+                let unseen: std::collections::BTreeMap<_, _> = frame_map
+                    .into_iter()
+                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
+                    .collect();
+                if !unseen.is_empty() {
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &unseen,
+                    );
+                    scratch.active_atlas_map.extend(unseen);
+                }
+            }
             let mut transform_stack: Vec<Affine> = Vec::new();
             let mut draw_calls = 0u32;
             let mut rendered_any = false;
@@ -593,7 +694,7 @@ mod cpu_backend {
                             &mut scratch.ctx,
                             &mut scratch.resources,
                             &mut scratch.image_cache,
-                            &scratch.fonts,
+                            &mut scratch.fonts,
                             &mut scratch.missing_font_count,
                             other,
                         ) {
@@ -646,10 +747,39 @@ mod cpu_backend {
             if damage_touches_layer_or_blur(&frame.items, &regions) {
                 return self.draw(frame);
             }
+            let frame_map = {
+                let scratch = self
+                    .scratch
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let map = crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
+                if scratch.deterministic_atlas && !map.keys().eq(scratch.active_atlas_map.keys()) {
+                    None
+                } else {
+                    Some(map)
+                }
+            };
+            let Some(frame_map) = frame_map else {
+                return self.draw(frame);
+            };
             let scratch = self
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !scratch.deterministic_atlas {
+                let unseen: std::collections::BTreeMap<_, _> = frame_map
+                    .into_iter()
+                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
+                    .collect();
+                if !unseen.is_empty() {
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &unseen,
+                    );
+                    scratch.active_atlas_map.extend(unseen);
+                }
+            }
             let mut draw_calls = 0u32;
             let mut d_ctx = scratch.damage_ctx.take();
             let mut d_pix = scratch.damage_pixmap.take();
@@ -701,7 +831,7 @@ mod cpu_backend {
                         ctx,
                         &mut scratch.resources,
                         &mut scratch.image_cache,
-                        &scratch.fonts,
+                        &mut scratch.fonts,
                         &mut scratch.missing_font_count,
                         item,
                     ) {
@@ -803,7 +933,7 @@ mod cpu_backend {
         let dst_data = pixmap.data_mut();
         for y in ry0..ry1 {
             for x in rx0..rx1 {
-                let cov = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
+                let cov = common::rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -954,33 +1084,6 @@ mod cpu_backend {
                 a[3] = a[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
             }
         }
-    }
-
-    /// 圆角矩形解析符号距离覆盖率 `[0.0, 1.0]`(带 1px 抗锯齿过渡)。
-    fn rrect_coverage(px: f32, py: f32, rect: Rect, radii: [f32; 4]) -> f32 {
-        let half_w = rect.width * 0.5;
-        let half_h = rect.height * 0.5;
-        let qx = px - (rect.x + half_w);
-        let qy = py - (rect.y + half_h);
-        let max_r = half_w.min(half_h).max(0.0);
-        // 顺时针: [tl, tr, br, bl]。
-        let r = match (qx >= 0.0, qy >= 0.0) {
-            (false, false) => radii[0],
-            (true, false) => radii[1],
-            (true, true) => radii[2],
-            (false, true) => radii[3],
-        };
-        let r = if r.is_finite() {
-            r.clamp(0.0, max_r)
-        } else {
-            0.0
-        };
-        let dx = qx.abs() - (half_w - r);
-        let dy = qy.abs() - (half_h - r);
-        let outside = dx.max(0.0).hypot(dy.max(0.0));
-        let inside = dx.max(dy).min(0.0);
-        let sd = outside + inside - r;
-        (0.5 - sd).clamp(0.0, 1.0)
     }
 
     /// 场景项是否与给定像素区域相交(R-M5:局部重绘的项筛选)。
@@ -1172,6 +1275,7 @@ mod cpu_backend {
                     px[2] = b;
                 }
             }
+            self.texture_counters.record_readback(rgba.len() as u64);
             Ok(PixelBuffer {
                 width,
                 height,
@@ -1225,6 +1329,160 @@ mod cpu_backend {
         Ok(out)
     }
 
+    /// 解码有界 8-bit 非隔行 `RGBA`/`RGB`/`Grayscale` PNG 为 [`PixelBuffer`]（`SPEC-V4-04-R2`）。
+    ///
+    /// 防解压炸弹与畸形载荷（全部校验在分配像素缓冲前完成）。
+    ///
+    /// # Errors
+    /// 超出线长度/像素上限/尺寸上限、隔行、非 8-bit、索引色/`GrayscaleAlpha` 或解码失败时
+    /// 返回 [`FormaError::InvalidOperation`]。
+    #[cfg(feature = "png")]
+    pub fn decode_png(
+        bytes: &[u8],
+        max_wire_bytes: usize,
+        max_dim: u32,
+        max_bytes: usize,
+    ) -> Result<PixelBuffer, FormaError> {
+        if bytes.len() > max_wire_bytes {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "png wire bytes exceed limit ({} > {max_wire_bytes})",
+                    bytes.len()
+                ),
+            });
+        }
+        let limits = png::Limits { bytes: max_bytes };
+        let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
+        // Ignore ancillary text/ICC chunks so clipboard PNG bombs cannot inflate metadata buffers.
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| FormaError::InvalidOperation {
+                reason: format!("png header: {e}"),
+            })?;
+        let info = reader.info();
+        let (width, height) = (info.width, info.height);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("png dimensions out of bounds: {width}x{height} (max {max_dim})"),
+            });
+        }
+        if info.bit_depth != png::BitDepth::Eight {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unsupported png bit depth: {:?}", info.bit_depth),
+            });
+        }
+        if info.interlaced {
+            return Err(FormaError::InvalidOperation {
+                reason: "interlaced png is not supported".to_owned(),
+            });
+        }
+        let color_type = info.color_type;
+        if !matches!(
+            color_type,
+            png::ColorType::Rgba | png::ColorType::Rgb | png::ColorType::Grayscale
+        ) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unsupported png color type: {color_type:?}"),
+            });
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png pixel count overflow".to_owned(),
+            })?;
+        if pixel_count > max_bytes / 4 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("png decoded RGBA exceeds limit ({pixel_count} px)"),
+            });
+        }
+        let rgba_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png RGBA byte length overflow".to_owned(),
+            })?;
+        let scratch_len = reader
+            .output_buffer_size()
+            .filter(|&sz| sz <= max_bytes)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "png output buffer size missing or exceeds limit".to_owned(),
+            })?;
+        let mut scratch = vec![0u8; scratch_len];
+        let out_info =
+            reader
+                .next_frame(&mut scratch)
+                .map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("png data: {e}"),
+                })?;
+        let frame_bytes = out_info.buffer_size();
+        if frame_bytes > scratch.len() {
+            return Err(FormaError::InvalidOperation {
+                reason: "png decoded frame exceeds pre-allocated buffer".to_owned(),
+            });
+        }
+        let src = &scratch[..frame_bytes];
+        let rgba = match color_type {
+            png::ColorType::Rgba => {
+                if src.len() != rgba_len {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png RGBA length mismatch: got {}, expected {rgba_len}",
+                            src.len()
+                        ),
+                    });
+                }
+                src.to_vec()
+            }
+            png::ColorType::Rgb => {
+                let expected =
+                    pixel_count
+                        .checked_mul(3)
+                        .ok_or_else(|| FormaError::InvalidOperation {
+                            reason: "png RGB length overflow".to_owned(),
+                        })?;
+                if src.len() != expected {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png RGB length mismatch: got {}, expected {expected}",
+                            src.len()
+                        ),
+                    });
+                }
+                let mut out = Vec::with_capacity(rgba_len);
+                for px in src.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                if src.len() != pixel_count {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "png grayscale length mismatch: got {}, expected {pixel_count}",
+                            src.len()
+                        ),
+                    });
+                }
+                let mut out = Vec::with_capacity(rgba_len);
+                for &g in src {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            _ => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("unsupported png color type: {color_type:?}"),
+                });
+            }
+        };
+        Ok(PixelBuffer {
+            width,
+            height,
+            rgba,
+        })
+    }
+
     /// 环境变量 opt-in 通道:`FORMA_GPU=1`(或 `true`,大小写不敏感)请求 GPU 后端。
     /// 其余值与未设置均返回 `false`(ADR-011 M4:默认恒 CPU,保产物逐字节确定性)。
     #[must_use]
@@ -1266,7 +1524,7 @@ mod cpu_backend {
         )
     }
 
-    #[cfg(all(test, feature = "gpu"))]
+    #[cfg(all(test, feature = "vello-cpu"))]
     pub(crate) use tests::build_test_colr_font;
 
     #[cfg(all(test, feature = "vello-cpu"))]
@@ -1844,7 +2102,7 @@ mod cpu_backend {
             let first = backend.readback_rgba(None).unwrap();
             assert_eq!(pixel_at(&first, 7, 7), [20, 40, 200, 255]);
             assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                backend.scratch.get_mut().unwrap().image_cache.cache.len(),
                 1
             );
 
@@ -1860,36 +2118,22 @@ mod cpu_backend {
                 "单像素变更必须使图片缓存失效"
             );
             assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                backend.scratch.get_mut().unwrap().image_cache.cache.len(),
                 2
             );
 
-            // 验证 LRU 容量有界(<= IMAGE_CACHE_CAP)。
-            for i in 0..(IMAGE_CACHE_CAP + 8) {
-                let mut img = vec![0u8; 4 * 4 * 4];
+            // 验证字节预算 LRU 容量有界。
+            let image_bytes = 4 * 4 * 4;
+            let cap_images = 16usize;
+            let mut bounded = ImageSourceCache::with_budget(cap_images * image_bytes);
+            for i in 0..(cap_images + 8) {
+                let mut img = vec![0u8; image_bytes];
                 img[0] = (i & 0xFF) as u8;
                 img[3] = 255;
-                let frame = RecordedSceneFrame {
-                    frame_index: i as u64,
-                    items: vec![SceneItem::Image {
-                        rect: Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 4.0,
-                            height: 4.0,
-                        },
-                        image: ImageBuffer::with_id(4, 4, img, 0),
-                        fit: ImageFit::Fill,
-                        radii: [0.0; 4],
-                        clip: None,
-                    }],
-                };
-                backend.submit_frame(&frame).unwrap();
+                let _ = bounded.get_or_insert(&ImageBuffer::with_id(4, 4, img, 0));
             }
-            assert_eq!(
-                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
-                IMAGE_CACHE_CAP
-            );
+            assert_eq!(bounded.cache.len(), cap_images);
+            assert_eq!(bounded.cache.bytes_used(), cap_images * image_bytes);
         }
 
         #[test]
@@ -1900,23 +2144,33 @@ mod cpu_backend {
             let clone = buf.clone();
             let mut cache = ImageSourceCache::default();
             let _first = cache.get_or_insert(&buf);
-            assert_eq!(cache.entries.len(), 1);
-            assert_eq!(cache.entries[0].content_id, buf.content_id);
-            assert_eq!(
-                cache.entries[0].hash, 0,
-                "content_id path skips byte hashing"
-            );
+            assert_eq!(cache.cache.len(), 1);
+            let id_key = ImageCacheKey {
+                width: 2,
+                height: 2,
+                content_id: buf.content_id,
+                hash: 0,
+            };
+            let id_entry = cache.cache.peek(&id_key).expect("content_id entry cached");
+            assert_eq!(id_entry.content_id, buf.content_id);
+            assert_eq!(id_entry.hash, 0, "content_id path skips byte hashing");
             let _second = cache.get_or_insert(&clone);
-            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.cache.len(), 1);
 
-            let zero_id = ImageBuffer::with_id(2, 2, [10u8, 20, 30, 255].repeat(4), 0);
+            let zero_pixels = [10u8, 20, 30, 255].repeat(4);
+            let zero_hash = common::hash_rgba_bytes(2, 2, &zero_pixels);
+            let zero_id = ImageBuffer::with_id(2, 2, zero_pixels, 0);
             let _third = cache.get_or_insert(&zero_id);
-            assert_eq!(cache.entries.len(), 2);
-            assert_eq!(cache.entries[1].content_id, 0);
-            assert_ne!(
-                cache.entries[1].hash, 0,
-                "content_id==0 falls back to byte hash"
-            );
+            assert_eq!(cache.cache.len(), 2);
+            let zero_key = ImageCacheKey {
+                width: 2,
+                height: 2,
+                content_id: 0,
+                hash: zero_hash,
+            };
+            let zero_entry = cache.cache.peek(&zero_key).expect("hash fallback cached");
+            assert_eq!(zero_entry.content_id, 0);
+            assert_ne!(zero_entry.hash, 0, "content_id==0 falls back to byte hash");
         }
 
         #[test]
@@ -2130,10 +2384,13 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
-                    fonts: HashMap::new(),
+                    fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
                     missing_font_count: 0,
+                    deterministic_atlas: false,
+                    active_atlas_map: std::collections::BTreeMap::new(),
                 }),
                 frames: 0,
+                texture_counters: forma_kernel::ExternalTextureCounters::new(),
             };
             parallel.submit_frame(&frame).unwrap();
             let got = parallel.readback_rgba(None).unwrap();
@@ -2633,10 +2890,453 @@ mod cpu_backend {
                 .id();
             assert_ne!(first_id, replaced_id);
         }
+
+        #[test]
+        fn blur_and_font_caches_stay_bounded_over_1000_frames() {
+            use crate::cache::{
+                ByteBudgetLru, DEFAULT_BLUR_POOL_BUDGET_BYTES, rgba8_texture_bytes,
+            };
+
+            let mut blur_pool: ByteBudgetLru<(u32, u32, u32), ()> =
+                ByteBudgetLru::new(DEFAULT_BLUR_POOL_BUDGET_BYTES);
+            let font_budget = 128 * 1024;
+            let mut backend = CpuBackend::with_font_budget(64, 64, font_budget);
+
+            let base_font = build_test_colr_font();
+            let mut padded_16k = base_font.clone();
+            padded_16k.resize(16 * 1024, 0);
+            let font_16k: Arc<[u8]> = Arc::from(padded_16k);
+            let mut padded_160k = base_font;
+            padded_160k.resize(160 * 1024, 0);
+            let font_160k: Arc<[u8]> = Arc::from(padded_160k);
+
+            let mip_sizes = [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)];
+            let mut blur_samples = Vec::with_capacity(1000);
+            let mut font_samples = Vec::with_capacity(1000);
+
+            for frame in 0u32..1000 {
+                // Keep one hot mip key touched every frame to verify LRU retention (no full-pool wipe).
+                let hot_key = (640u32, 360u32, 0u32);
+                if blur_pool.get(&hot_key).is_none() {
+                    let _ = blur_pool.insert_with_bytes(
+                        hot_key,
+                        (),
+                        rgba8_texture_bytes(hot_key.0, hot_key.1),
+                    );
+                }
+
+                let (w, h) = mip_sizes[(frame as usize) % mip_sizes.len()];
+                let level = frame % 3;
+                let key = (w + (frame / 3) % 64, h, level);
+                assert!(blur_pool.insert_with_bytes(key, (), rgba8_texture_bytes(key.0, key.1)));
+
+                if frame % 125 == 0 {
+                    // Oversized 8K texture (> 64 MiB) must be rejected cleanly without clearing pool.
+                    assert!(!blur_pool.insert_with_bytes(
+                        (7680, 4320, 0),
+                        (),
+                        rgba8_texture_bytes(7680, 4320),
+                    ));
+                }
+
+                let font_id = u64::from(frame) + 1;
+                backend
+                    .register_font_bytes(font_id, Arc::clone(&font_16k))
+                    .unwrap();
+                if frame % 100 == 0 {
+                    // Oversized 160 KiB font (> 128 KiB) must skip caching cleanly.
+                    backend
+                        .register_font_bytes(10_000 + u64::from(frame), Arc::clone(&font_160k))
+                        .unwrap();
+                }
+
+                let blur_used = blur_pool.bytes_used();
+                let font_used = backend.scratch.get_mut().unwrap().fonts.bytes_used();
+                assert!(blur_used <= DEFAULT_BLUR_POOL_BUDGET_BYTES);
+                assert!(font_used <= font_budget);
+                blur_samples.push(blur_used);
+                font_samples.push(font_used);
+            }
+
+            let blur_mid_peak = blur_samples[250..500].iter().copied().max().unwrap_or(0);
+            let blur_tail_peak = blur_samples[500..1000].iter().copied().max().unwrap_or(0);
+            assert!(blur_mid_peak >= DEFAULT_BLUR_POOL_BUDGET_BYTES / 2);
+            assert!(
+                (blur_tail_peak as u64) * 100 <= (blur_mid_peak as u64) * 101,
+                "blur tail growth > 1%: mid_peak={blur_mid_peak} tail_peak={blur_tail_peak}"
+            );
+            assert!(
+                blur_pool.peek(&(640, 360, 0)).is_some(),
+                "hot mip must remain cached across LRU evictions (no full-pool wipe)"
+            );
+
+            let font_mid_peak = font_samples[250..500].iter().copied().max().unwrap_or(0);
+            let font_tail_peak = font_samples[500..1000].iter().copied().max().unwrap_or(0);
+            assert!(font_mid_peak >= font_budget / 2);
+            assert!(
+                (font_tail_peak as u64) * 100 <= (font_mid_peak as u64) * 101,
+                "font tail growth > 1%: mid_peak={font_mid_peak} tail_peak={font_tail_peak}"
+            );
+            assert!(
+                backend.scratch.get_mut().unwrap().fonts.len() > 1,
+                "font cache must retain active entries instead of wiping pool"
+            );
+        }
+
+        #[cfg(feature = "png")]
+        #[test]
+        fn decode_png_rejects_bombs_interlaced_indexed_and_non_8bit() {
+            // Valid RGBA8 round-trip.
+            let src = PixelBuffer {
+                width: 2,
+                height: 2,
+                rgba: vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 10, 20, 30, 0],
+            };
+            let encoded = encode_png(&src).unwrap();
+            let decoded = decode_png(&encoded, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded, src);
+
+            // Valid RGB8 expands alpha to 255.
+            let mut rgb_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut rgb_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgb);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[12, 34, 56]).unwrap();
+            }
+            let decoded_rgb = decode_png(&rgb_bytes, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded_rgb.rgba, vec![12, 34, 56, 255]);
+
+            // Valid Grayscale8 expands RGB=g, alpha=255.
+            let mut gray_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut gray_bytes, 1, 1);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[99]).unwrap();
+            }
+            let decoded_gray = decode_png(&gray_bytes, 4096, 64, 1024).unwrap();
+            assert_eq!(decoded_gray.rgba, vec![99, 99, 99, 255]);
+
+            // Reject wire size exceeded.
+            assert!(matches!(
+                decode_png(&encoded, encoded.len() - 1, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            // Reject dim > max_dim (IHDR bomb).
+            assert!(matches!(
+                decode_png(&encoded, 4096, 1, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            // Reject decoded bytes > max_bytes.
+            assert!(matches!(
+                decode_png(&encoded, 4096, 64, 12),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject Indexed color type.
+            let mut idx_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut idx_bytes, 1, 1);
+                enc.set_color(png::ColorType::Indexed);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_palette(vec![255, 0, 0]);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&idx_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject GrayscaleAlpha.
+            let mut ga_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut ga_bytes, 1, 1);
+                enc.set_color(png::ColorType::GrayscaleAlpha);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[128, 255]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&ga_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject 16-bit depth.
+            let mut b16_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut b16_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Sixteen);
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0; 8]).unwrap();
+            }
+            assert!(matches!(
+                decode_png(&b16_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Reject interlaced PNG (Adam7).
+            let mut interlace_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut interlace_bytes, 2, 2);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_source_gamma(png::ScaledFloat::new(1.0 / 2.2));
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[0; 16]).unwrap();
+            }
+            // Flip IHDR interlace byte (offset 8 sig + 4 len + 4 type + 12 = 28) and recompute CRC.
+            interlace_bytes[28] = 1;
+            let ihdr_crc = {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in &interlace_bytes[12..29] {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if (crc & 1) != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            };
+            interlace_bytes[29..33].copy_from_slice(&ihdr_crc.to_be_bytes());
+            assert!(matches!(
+                decode_png(&interlace_bytes, 4096, 64, 1024),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+
+            // Ancillary zTXt chunk is ignored safely (never decompressed) within max_wire_bytes,
+            // while still rejected if it pushes the encoded PNG over max_wire_bytes.
+            let mut ztxt_bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut ztxt_bytes, 1, 1);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.add_ztxt_chunk("bomb".to_owned(), "A".repeat(4096))
+                    .unwrap();
+                let mut w = enc.write_header().unwrap();
+                w.write_image_data(&[1, 2, 3, 255]).unwrap();
+            }
+            let ztxt_decoded = decode_png(&ztxt_bytes, 16 * 1024, 64, 256).unwrap();
+            assert_eq!(ztxt_decoded.rgba, vec![1, 2, 3, 255]);
+            assert!(matches!(
+                decode_png(&ztxt_bytes, ztxt_bytes.len() - 1, 64, 256),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+        }
+
+        fn compute_ssim_rgba(a: &[u8], b: &[u8], width: usize, height: usize) -> f64 {
+            assert_eq!(a.len(), width * height * 4);
+            assert_eq!(b.len(), width * height * 4);
+            let n = (width * height) as f64;
+            let luma = |px: &[u8]| {
+                0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2])
+            };
+            let mut mean_a = 0.0;
+            let mut mean_b = 0.0;
+            for i in 0..(width * height) {
+                mean_a += luma(&a[i * 4..i * 4 + 4]);
+                mean_b += luma(&b[i * 4..i * 4 + 4]);
+            }
+            mean_a /= n;
+            mean_b /= n;
+            let (mut var_a, mut var_b, mut cov) = (0.0, 0.0, 0.0);
+            for i in 0..(width * height) {
+                let da = luma(&a[i * 4..i * 4 + 4]) - mean_a;
+                let db = luma(&b[i * 4..i * 4 + 4]) - mean_b;
+                var_a += da * da;
+                var_b += db * db;
+                cov += da * db;
+            }
+            var_a /= n;
+            var_b /= n;
+            cov /= n;
+            let c1 = (0.01_f64 * 255.0).powi(2);
+            let c2 = (0.03_f64 * 255.0).powi(2);
+            ((2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2))
+                / ((mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2))
+        }
+
+        #[test]
+        fn native_view_rounded_clip_ssim() {
+            use forma_kernel::{
+                ImageBuffer, ImageFit, NativeViewId, NativeViewSlot, RecordedSceneFrame,
+                RenderBackend,
+            };
+
+            let (w, h) = (128u16, 128u16);
+            let (wu, hu) = (usize::from(w), usize::from(h));
+            let mut bg_rgba = vec![0u8; wu * hu * 4];
+            let mut native_rgba = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let i = (y * wu + x) * 4;
+                    let checker = ((x / 8 + y / 8) % 2 == 0) as u8;
+                    bg_rgba[i] = 28 + checker * 24;
+                    bg_rgba[i + 1] = 36 + checker * 20;
+                    bg_rgba[i + 2] = 64 + checker * 32;
+                    bg_rgba[i + 3] = 255;
+
+                    let stripe = ((x / 6) % 2 == 0) as u8;
+                    native_rgba[i] = 220 - stripe * 140;
+                    native_rgba[i + 1] = 60 + stripe * 150;
+                    native_rgba[i + 2] = 40 + (y as u8 / 2);
+                    native_rgba[i + 3] = 255;
+                }
+            }
+            let bg_img = ImageBuffer::new(u32::from(w), u32::from(h), bg_rgba.clone());
+            let slot_rect = Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 88.0,
+                height: 88.0,
+            };
+            // Extract exact 1:1 pixel sub-region corresponding to slot_rect so reference Image
+            // matches composite_native_view_preview without ImageFit::Fill rescaling.
+            let (sx0, sy0, sw, sh) = (20usize, 20usize, 88usize, 88usize);
+            let mut crop_rgba = Vec::with_capacity(sw * sh * 4);
+            for row in sy0..(sy0 + sh) {
+                let start = (row * wu + sx0) * 4;
+                crop_rgba.extend_from_slice(&native_rgba[start..start + sw * 4]);
+            }
+            let nv_img = ImageBuffer::new(sw as u32, sh as u32, crop_rgba);
+            let occ_rect = Rect {
+                x: 52.0,
+                y: 52.0,
+                width: 28.0,
+                height: 20.0,
+            };
+            let occ_color = [18u8, 200, 120, 255];
+
+            for clip_rect in [
+                Some(Rect {
+                    x: 20.0,
+                    y: 20.0,
+                    width: 88.0,
+                    height: 88.0,
+                }),
+                // Half-scrolled-off top edge: flat top clip, rounded bottom corners kept.
+                Some(Rect {
+                    x: 20.0,
+                    y: 64.0,
+                    width: 88.0,
+                    height: 60.0,
+                }),
+            ] {
+                let mut ref_backend = CpuBackend::new(w, h);
+                ref_backend
+                    .submit_frame(&RecordedSceneFrame {
+                        frame_index: 1,
+                        items: vec![
+                            SceneItem::Image {
+                                rect: Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: f32::from(w),
+                                    height: f32::from(h),
+                                },
+                                image: bg_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [0.0; 4],
+                                clip: None,
+                            },
+                            SceneItem::Image {
+                                rect: slot_rect,
+                                image: nv_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [12.0; 4],
+                                clip: clip_rect,
+                            },
+                            SceneItem::Rect {
+                                rect: occ_rect,
+                                rgba: occ_color,
+                                clip: None,
+                            },
+                        ],
+                    })
+                    .unwrap();
+                let ref_px = ref_backend.readback_rgba(None).unwrap();
+
+                let mut base_backend = CpuBackend::new(w, h);
+                base_backend
+                    .submit_frame(&RecordedSceneFrame {
+                        frame_index: 1,
+                        items: vec![
+                            SceneItem::Image {
+                                rect: Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: f32::from(w),
+                                    height: f32::from(h),
+                                },
+                                image: bg_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [0.0; 4],
+                                clip: None,
+                            },
+                            SceneItem::Rect {
+                                rect: occ_rect,
+                                rgba: occ_color,
+                                clip: None,
+                            },
+                        ],
+                    })
+                    .unwrap();
+                let mut dst = base_backend.readback_rgba(None).unwrap().rgba;
+                let slot = NativeViewSlot {
+                    view_id: NativeViewId {
+                        index: 1,
+                        generation: 1,
+                    },
+                    rect: slot_rect,
+                    clip_radius: 12.0,
+                    clip_rect,
+                    z_order: 0,
+                    occluding_rects: vec![occ_rect],
+                };
+                crate::common::composite_native_view_preview(
+                    &mut dst,
+                    u32::from(w),
+                    u32::from(h),
+                    &slot,
+                    &native_rgba,
+                )
+                .unwrap();
+                let ssim = compute_ssim_rgba(&ref_px.rgba, &dst, wu, hu);
+                assert!(
+                    ssim >= 0.99,
+                    "expected native view rounded clip SSIM >= 0.99, got {ssim:.5} for clip={clip_rect:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn video_texture_zero_cpu_readback_cpu_probe() {
+            use forma_kernel::RenderBackend;
+            let mut cpu = CpuBackend::new(16, 16);
+            assert_eq!(cpu.external_texture_probe().read_pixels_calls, 0);
+            let _ = cpu.readback_rgba(None).unwrap();
+            let probe = cpu.external_texture_probe();
+            assert_eq!(probe.read_pixels_calls, 1);
+            assert_eq!(probe.cpu_memcpy_bytes, 16 * 16 * 4);
+        }
     }
 }
 
-#[cfg(all(feature = "vello-cpu", feature = "png"))]
-pub use cpu_backend::encode_png;
+#[cfg(feature = "vello-cpu")]
+pub use common::composite_native_view_preview;
 #[cfg(feature = "vello-cpu")]
 pub use cpu_backend::{CpuBackend, gpu_env_requested, make_backend, make_backend_named};
+#[cfg(all(feature = "vello-cpu", feature = "png"))]
+pub use cpu_backend::{decode_png, encode_png};
+#[cfg(feature = "vello-cpu")]
+pub use glyph_atlas::{
+    GlyphAtlasKey, GlyphAtlasSnapshot, MAX_CACHED_FONT_SIZE, PackedGlyphSlot, SUBPIXEL_BITMAP,
+    SUBPIXEL_COLR,
+};

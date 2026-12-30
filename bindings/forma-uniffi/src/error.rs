@@ -145,7 +145,8 @@ impl From<FormaError> for FormaFfiError {
             FormaError::ReactiveComputeFailed
             | FormaError::TransactionStale { .. }
             | FormaError::ListenerLimitReached { .. }
-            | FormaError::ApprovalQueueFull { .. } => Self::Internal {
+            | FormaError::ApprovalQueueFull { .. }
+            | FormaError::Platform { .. } => Self::Internal {
                 message: err.to_string(),
             },
         }

@@ -9,9 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
 use forma_kernel::{
-    AccessKitTreeUpdate, ColorScheme, CommandTree, ContrastMode, EnvSignalSink, EnvironmentSignal,
-    FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop, OsShellBridge, PickerFuture,
-    Rect, WindowChromeSpec,
+    AccessKitTreeUpdate, ColorScheme, CommandTree, ContrastMode, CursorIcon, EnvSignalSink,
+    EnvironmentSignal, FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop,
+    OsShellBridge, PickerFuture, Rect, WindowChromeSpec,
 };
 use forma_runtime::{Surface, WindowId};
 
@@ -77,7 +77,7 @@ type PickerResultMap = BTreeMap<u64, Vec<String>>;
 pub struct Win32ShellBridge {
     active_window: Mutex<Option<WindowId>>,
     active_hwnd: AtomicIsize,
-    title_requests: Mutex<Vec<String>>,
+    pending_chrome: Mutex<Option<WindowChromeSpec>>,
     backdrops: Mutex<BackdropQueue>,
     menu_requests: Mutex<Vec<CommandTree>>,
     picker_requests: Mutex<PickerRequestQueue>,
@@ -94,8 +94,7 @@ pub struct Win32ShellBridge {
     dark_mode: AtomicBool,
     high_contrast: AtomicBool,
     reduced_motion: AtomicBool,
-    #[cfg(test)]
-    test_clipboard: Mutex<Option<String>>,
+    pending_cursor: Mutex<Option<CursorIcon>>,
 }
 
 impl Default for Win32ShellBridge {
@@ -103,7 +102,7 @@ impl Default for Win32ShellBridge {
         Self {
             active_window: Mutex::default(),
             active_hwnd: AtomicIsize::new(0),
-            title_requests: Mutex::default(),
+            pending_chrome: Mutex::default(),
             backdrops: Mutex::default(),
             menu_requests: Mutex::default(),
             picker_requests: Mutex::default(),
@@ -120,8 +119,7 @@ impl Default for Win32ShellBridge {
             dark_mode: AtomicBool::new(false),
             high_contrast: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(false),
-            #[cfg(test)]
-            test_clipboard: Mutex::default(),
+            pending_cursor: Mutex::default(),
         }
     }
 }
@@ -146,14 +144,22 @@ impl Win32ShellBridge {
         if let Some(id) = target {
             self.active_hwnd
                 .store(surface.handle(id).unwrap_or(0), Ordering::Relaxed);
-            if let Some(title) = self.take_last_title() {
-                let _ = surface.set_title(id, &title);
+            if let Some(spec) = self.take_window_chrome() {
+                let _ = crate::shell::OsShell::apply_window_chrome(surface, id, &spec);
             }
             for (_region, _radius, material) in self.take_backdrops() {
                 let _ = surface.set_backdrop(id, material);
             }
             if let Some(tree) = self.take_last_menu() {
                 let _ = surface.apply_menu(id, &tree);
+            }
+            if let Some(cursor) = self
+                .pending_cursor
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                let _ = surface.set_cursor(id, cursor);
             }
         } else {
             self.active_hwnd.store(0, Ordering::Relaxed);
@@ -236,10 +242,16 @@ impl Win32ShellBridge {
         self.picker_results.lock().ok()?.remove(&request_id)
     }
 
-    /// 取走最后一条挂起的标题同步请求(覆盖式,仅保留最新)。
+    /// 取走最后一条挂起的窗口壳层规格(覆盖式,仅保留最新)。
+    #[must_use]
+    pub fn take_window_chrome(&self) -> Option<WindowChromeSpec> {
+        self.pending_chrome.lock().ok()?.take()
+    }
+
+    /// 取走最后一条挂起的标题同步请求(委托 [`Self::take_window_chrome`])。
     #[must_use]
     pub fn take_last_title(&self) -> Option<String> {
-        self.title_requests.lock().ok()?.pop()
+        self.take_window_chrome().map(|spec| spec.title)
     }
 
     /// 取走最后一条挂起的菜单同步请求(覆盖式,仅保留最新)。
@@ -397,10 +409,9 @@ impl Win32ShellBridge {
 
 impl OsShellBridge for Win32ShellBridge {
     fn sync_window_chrome(&self, spec: &WindowChromeSpec) {
-        // 窗口标题是覆盖式状态:连续同步只保留最后一条。
-        if let Ok(mut q) = self.title_requests.lock() {
-            q.clear();
-            q.push(spec.title.clone());
+        // 窗口壳层是覆盖式状态:连续同步只保留最后一条。
+        if let Ok(mut slot) = self.pending_chrome.lock() {
+            *slot = Some(spec.clone());
         }
     }
 
@@ -449,15 +460,11 @@ impl OsShellBridge for Win32ShellBridge {
         if !self.clipboard_authorized.load(Ordering::Relaxed) {
             return None;
         }
-        #[cfg(test)]
-        {
-            self.test_clipboard.lock().ok().and_then(|g| g.clone())
-        }
-        #[cfg(all(windows, not(test)))]
+        #[cfg(windows)]
         {
             crate::win32::ffi::read_clipboard_text(self.live_active_hwnd())
         }
-        #[cfg(all(not(windows), not(test)))]
+        #[cfg(not(windows))]
         {
             None
         }
@@ -466,18 +473,44 @@ impl OsShellBridge for Win32ShellBridge {
     fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
         let authorized = self.clipboard_authorized.load(Ordering::Relaxed);
         crate::guard_clipboard_write(authorized, text)?;
-        #[cfg(test)]
-        {
-            if let Ok(mut slot) = self.test_clipboard.lock() {
-                *slot = Some(text.to_owned());
-            }
-            Ok(())
-        }
-        #[cfg(all(windows, not(test)))]
+        #[cfg(windows)]
         {
             crate::win32::ffi::write_clipboard_text(self.live_active_hwnd(), text, authorized)
         }
-        #[cfg(all(not(windows), not(test)))]
+        #[cfg(not(windows))]
+        {
+            Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Win32 clipboard requires Windows",
+            ))
+        }
+    }
+
+    fn read_clipboard_payload(&self) -> Option<forma_kernel::ClipboardPayload> {
+        if !self.clipboard_authorized.load(Ordering::Relaxed) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            crate::win32::ffi::read_clipboard_payload(self.live_active_hwnd())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let authorized = self.clipboard_authorized.load(Ordering::Relaxed);
+        crate::guard_clipboard_payload_write(authorized, payload)?;
+        #[cfg(windows)]
+        {
+            crate::win32::ffi::write_clipboard_payload(self.live_active_hwnd(), payload, authorized)
+        }
+        #[cfg(not(windows))]
         {
             Err(forma_runtime::capability_denied(
                 "clipboard",
@@ -521,6 +554,24 @@ impl OsShellBridge for Win32ShellBridge {
             .lock()
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    fn set_cursor(&self, cursor: CursorIcon) -> Result<(), FormaError> {
+        #[cfg(windows)]
+        {
+            if let Ok(mut slot) = self.pending_cursor.lock() {
+                *slot = Some(cursor);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cursor;
+            Err(forma_runtime::capability_denied(
+                "cursor",
+                "Win32 cursor requires Windows",
+            ))
+        }
     }
 }
 
@@ -581,12 +632,8 @@ mod tests {
     #[test]
     fn title_menu_and_backdrop_intents_queue_with_expected_semantics() {
         let bridge = Win32ShellBridge::default();
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "First".to_owned(),
-        });
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "Second".to_owned(),
-        });
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("First"));
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("Second"));
         assert_eq!(bridge.take_last_title().as_deref(), Some("Second"));
         assert_eq!(bridge.take_last_title(), None);
 
@@ -629,15 +676,19 @@ mod tests {
         ));
 
         bridge.set_clipboard_authorized(true);
-        let sample = "Win32 剪贴板 UTF-8";
-        bridge.write_clipboard(sample).unwrap();
-        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
         let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
         assert!(matches!(
             bridge.write_clipboard(&oversized),
             Err(FormaError::InvalidOperation { .. })
         ));
-        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(bridge.read_clipboard(), None);
+            assert!(matches!(
+                bridge.write_clipboard("hello"),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        }
 
         let req = FileDialogRequest {
             title: "Open".to_owned(),

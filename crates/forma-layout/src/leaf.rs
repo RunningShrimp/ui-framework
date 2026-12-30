@@ -9,11 +9,65 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use forma_kernel::NodeId;
 
+/// 叶子文本水平对齐镜像类型(保持 `forma-layout` 零兄弟依赖与 `no_std + alloc`, `ADR-018`)。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LeafTextAlign {
+    /// 逻辑起始对齐。
+    #[default]
+    Start,
+    /// 居中对齐。
+    Center,
+    /// 逻辑末尾对齐。
+    End,
+    /// 两端对齐。
+    Justify,
+}
+
+/// 叶子文本溢出策略镜像类型。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LeafTextOverflow {
+    /// 直接裁剪超出范围的文本。
+    #[default]
+    Clip,
+    /// 溢出时在字素簇边界截断并附加省略号 `'…'`。
+    Ellipsis,
+}
+
+/// 叶子字体族镜像类型。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LeafFontFamily {
+    /// 强制内嵌 Noto Sans(跨平台确定度量首选)。
+    #[default]
+    EmbeddedNotoSans,
+    /// 平台默认 UI 字体。
+    SystemUi,
+    /// 无衬线比例字体栈。
+    SansSerif,
+    /// 衬线字体栈。
+    Serif,
+    /// 等宽字体栈。
+    Monospace,
+    /// 显式具名字体族。
+    Named(String),
+}
+
+/// 叶子文本的段落基础书写方向(L1 DAG 安全镜像,对应 `forma_text::TextDirection`)。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LeafTextDirection {
+    /// 由首个强方向字符自动推断(默认)。
+    #[default]
+    Auto,
+    /// 强制从左到右。
+    Ltr,
+    /// 强制从右到左。
+    Rtl,
+}
+
 /// 叶子文本载荷。
 ///
 /// 全 owned:同帧多次问询同一叶子的派生尺寸时,借用桥内缓冲会与
 /// `measure` 的 `&mut self` 冲突;拷贝一份进测量闭包,桥可自由复用。
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LeafText {
     /// 文本内容。
     pub content: String,
@@ -27,6 +81,22 @@ pub struct LeafText {
     pub spans: Vec<LeafSpan>,
     /// 多行编辑(文本 M8.4:P0 Enter 插入硬换行;单行输入仍触发激活)。
     pub multiline: bool,
+    /// 段落水平对齐。
+    pub align: LeafTextAlign,
+    /// 溢出截断策略。
+    pub overflow: LeafTextOverflow,
+    /// 最大行数;`None` 不限行。
+    pub max_lines: Option<usize>,
+    /// 是否斜体。
+    pub italic: bool,
+    /// 字体族选择。
+    pub font_family: LeafFontFamily,
+    /// 显示设备像素比(默认 `1.0`,测量桥会将返回尺寸除回逻辑 dp)。
+    pub scale_factor: f32,
+    /// 段落基础书写方向(`SPEC-V4-05-R1`)。
+    pub direction: LeafTextDirection,
+    /// 可选 BCP 47 塑形语言标签(`SPEC-V4-05-R1`)。
+    pub locale: Option<String>,
 }
 
 /// 叶子文本的样式覆盖 span(字节偏移,闭开区间)。
@@ -143,6 +213,14 @@ impl LeafTextBridge for MockBridge {
             weight: 400,
             line_height_px: None,
             multiline: false,
+            align: LeafTextAlign::Start,
+            overflow: LeafTextOverflow::Clip,
+            max_lines: None,
+            italic: false,
+            font_family: LeafFontFamily::EmbeddedNotoSans,
+            scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         })
     }
 
@@ -201,6 +279,14 @@ mod tests {
             line_height_px: None,
             spans: Vec::new(),
             multiline: false,
+            align: LeafTextAlign::Start,
+            overflow: LeafTextOverflow::Clip,
+            max_lines: None,
+            italic: false,
+            font_family: LeafFontFamily::EmbeddedNotoSans,
+            scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         };
         let (w, h) = bridge.measure(&leaf, Some(40.0));
         assert!(w <= 40.0 + 0.01);

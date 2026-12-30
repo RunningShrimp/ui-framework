@@ -28,6 +28,7 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         surfaceView = new FormaSurfaceView(this);
+        FormaSurfaceView.nativeOnDisplayDensity(readDisplayDensity());
         surfaceView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
@@ -76,7 +77,11 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        FormaSurfaceView.nativeOnDisplayDensity(readDisplayDensity());
         dispatchEnvironment(newConfig);
+        if (surfaceView != null) {
+            surfaceView.requestApplyInsets();
+        }
     }
 
     @Override
@@ -107,14 +112,24 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
         }
     }
 
+    private float readDisplayDensity() {
+        float density = getResources().getDisplayMetrics().density;
+        return Float.isFinite(density) && density > 0.0f ? density : 1.0f;
+    }
+
+    private static float normalizeInsetDp(float px, float density) {
+        if (!Float.isFinite(px) || !Float.isFinite(density) || density <= 0.0f) {
+            return 0.0f;
+        }
+        float dp = px / density;
+        return Float.isFinite(dp) ? Math.max(0.0f, dp) : 0.0f;
+    }
+
     private void dispatchSafeArea(WindowInsets insets) {
         if (insets == null) {
             return;
         }
-        float density = getResources().getDisplayMetrics().density;
-        if (!Float.isFinite(density) || density <= 0.0f) {
-            density = 1.0f;
-        }
+        float density = readDisplayDensity();
         float topPx;
         float rightPx;
         float bottomPx;
@@ -132,10 +147,10 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
             leftPx = legacyLeft(insets);
         }
         FormaSurfaceView.nativeOnSafeArea(
-                Math.max(0.0f, topPx / density),
-                Math.max(0.0f, rightPx / density),
-                Math.max(0.0f, bottomPx / density),
-                Math.max(0.0f, leftPx / density));
+                normalizeInsetDp(topPx, density),
+                normalizeInsetDp(rightPx, density),
+                normalizeInsetDp(bottomPx, density),
+                normalizeInsetDp(leftPx, density));
     }
 
     @SuppressWarnings("deprecation")
@@ -175,7 +190,17 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
                 hasAccent = false;
             }
         }
-        FormaSurfaceView.nativeOnEnvironment(isDark, false, reducedMotion, hasAccent, accentArgb);
+        boolean highContrast = readHighContrast();
+        FormaSurfaceView.nativeOnEnvironment(isDark, highContrast, reducedMotion, hasAccent, accentArgb);
+    }
+
+    private boolean readHighContrast() {
+        try {
+            return Settings.Secure.getInt(
+                    getContentResolver(), "high_text_contrast_enabled", 0) != 0;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private boolean readReducedMotion() {

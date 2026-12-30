@@ -365,18 +365,19 @@ fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
     };
     let frame_ok = vec![0x33; 4 * 4 * 4];
     for _ in 0..500 {
-        commit_cpu_backup_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
+        record_shm_commit_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
         assert_eq!(shm.pending_damage_len(), 0);
     }
     assert_eq!(shm.commit_count(), 500);
-    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+    assert_eq!(shm.size(), (4, 4));
+    assert_eq!(shm.byte_len(), 4 * 4 * 4);
 
-    let frame_fail = vec![0xEE; 4 * 4 * 4];
-    let err = commit_cpu_backup_after_wire(
+    let frame_fail = vec![0xEE; 8 * 8 * 4];
+    let err = record_shm_commit_after_wire(
         &mut shm,
         &frame_fail,
-        4,
-        4,
+        8,
+        8,
         &[rect],
         Err(FormaError::InvalidOperation {
             reason: "simulated wire failure".to_owned(),
@@ -385,7 +386,8 @@ fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
     assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
     assert_eq!(shm.commit_count(), 500);
     assert_eq!(shm.pending_damage_len(), 0);
-    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+    assert_eq!(shm.size(), (4, 4));
+    assert_eq!(shm.byte_len(), 4 * 4 * 4);
 }
 
 #[test]
@@ -618,6 +620,9 @@ fn wayland_dispatch_error_classification_and_eof_disconnect() {
 
     let (client_sock, server_sock) = UnixStream::pair().unwrap();
     drop(server_sock);
+    // With `wayland-client` `["system", "dlopen"]`, `Connection::from_socket` loads
+    // `libwayland-client.so.0` (`libwayland-client0`) at runtime; present in
+    // `localhost/forma-wayland-vm:trixie` and CI runners, absent in bare `rust:1.99-trixie`.
     let conn = Connection::from_socket(client_sock).unwrap();
     let display_id = conn.display().id();
     assert!(wire::is_fatal_dispatch_error(&DispatchError::BadMessage {
@@ -1360,6 +1365,65 @@ fn key_repeat_caps_stall_burst_and_fast_forwards_without_backlog() {
 }
 
 #[test]
+fn wayland_axis_2d_enter_serial_and_touch_cancel_preserve_multimodal_state() {
+    use forma_kernel::{PointerKind, ScrollDelta, ScrollPhase};
+
+    let win = WindowId(9);
+    let mut seat = WaylandSeatState::new();
+    assert_eq!(seat.pointer_enter_serial(), None);
+
+    seat.set_pointer_enter_serial(42);
+    let _ = seat.on_pointer_enter(win, 10.0, 20.0);
+    assert_eq!(seat.pointer_enter_serial(), Some(42));
+
+    let scroll = seat
+        .on_pointer_axis_2d(-12.5, 4.0, ScrollPhase::Momentum)
+        .expect("horizontal scroll event");
+    assert_eq!(
+        scroll,
+        NativeEvent::Scroll {
+            id: win,
+            x: 10.0,
+            y: 20.0,
+            delta: ScrollDelta {
+                dx: -12.5,
+                dy: 4.0,
+                phase: ScrollPhase::Momentum,
+            },
+            modifiers: forma_kernel::Modifiers::NONE,
+        }
+    );
+
+    let down1 = seat.on_touch_down(win, 1, 12.0, 24.0);
+    let down2 = seat.on_touch_down(win, 2, 30.0, 40.0);
+    assert!(matches!(
+        down1,
+        NativeEvent::Pointer { sample, .. } if sample.pointer_id == 1 && sample.kind == PointerKind::Touch
+    ));
+    assert!(matches!(
+        down2,
+        NativeEvent::Pointer { sample, .. } if sample.pointer_id == 2 && sample.kind == PointerKind::Touch
+    ));
+    let cancelled = seat.on_touch_cancel();
+    assert_eq!(
+        cancelled,
+        vec![
+            NativeEvent::PointerCancel {
+                id: win,
+                pointer_id: 1,
+            },
+            NativeEvent::PointerCancel {
+                id: win,
+                pointer_id: 2,
+            },
+        ]
+    );
+
+    seat.on_pointer_leave(win);
+    assert_eq!(seat.pointer_enter_serial(), None);
+}
+
+#[test]
 fn key_repeat_modifier_keys_never_arm_or_disturb_active_repeat() {
     let win = WindowId(5);
     let mut seat = WaylandSeatState::new();
@@ -1448,4 +1512,569 @@ fn key_repeat_release_leave_and_replacement_key_update_accurately() {
     // Re-entering focus does not resume the cleared repeat.
     let _ = seat.on_keyboard_enter(win);
     assert_eq!(seat.tick_key_repeat(3_000), (Vec::new(), Vec::new()));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
+#[test]
+#[ignore = "requires live WAYLAND_DISPLAY + Vulkan ICD (run in headless weston CI step)"]
+fn wayland_scene_direct_accepts_surface_with_zero_shm_writes() {
+    use forma_kernel::RecordedSceneFrame;
+
+    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+    assert!(
+        !display.is_empty(),
+        "WAYLAND_DISPLAY must be set when running ignored live SceneDirect test"
+    );
+
+    let mut surface = WaylandWindowSurface::connect_display().unwrap();
+    assert!(surface.is_compositor_connected());
+    assert!(
+        surface.supports_scene_direct(),
+        "expected Vulkan/Lavapipe adapter and live Wayland surface for SceneDirect"
+    );
+
+    let mut spec = WindowSpec::new("forma-scene-direct", 320, 240);
+    spec.scale_factor = 1.0;
+    let id = surface.open(&spec).unwrap();
+
+    let scene1 = Arc::new(RecordedSceneFrame {
+        frame_index: 1,
+        items: Vec::new(),
+    });
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::SceneDirect {
+                    scene: scene1,
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 320.0,
+                        height: 240.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.shm_bytes_written(), 0);
+    assert_eq!(surface.wire_frames_committed(), 0);
+
+    surface.resize_window(id, 400, 300, 1).unwrap();
+    let scene2 = Arc::new(RecordedSceneFrame {
+        frame_index: 2,
+        items: Vec::new(),
+    });
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::SceneDirect {
+                    scene: scene2,
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 400.0,
+                        height: 300.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.shm_bytes_written(), 0);
+    assert_eq!(surface.wire_frames_committed(), 0);
+
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+}
+
+#[test]
+fn wayland_scene_direct_denied_without_connection_or_gpu_with_zero_shm_writes() {
+    use forma_kernel::RecordedSceneFrame;
+
+    let mut surface = WaylandWindowSurface::new();
+    assert!(!surface.supports_scene_direct());
+    assert_eq!(surface.shm_bytes_written(), 0);
+
+    let scene = Arc::new(RecordedSceneFrame {
+        frame_index: 1,
+        items: Vec::new(),
+    });
+    assert!(matches!(
+        surface.present_frame(
+            WindowId(1),
+            PresentFrame::SceneDirect {
+                scene,
+                damage: Vec::new(),
+                viewport: Size {
+                    width: 64.0,
+                    height: 64.0,
+                },
+                scale_factor: 1.0,
+            },
+        ),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert_eq!(surface.shm_bytes_written(), 0);
+}
+
+#[test]
+fn wayland_missing_fractional_scale_falls_back_to_integer() {
+    for (has_frac, has_vp) in [(false, false), (true, false), (false, true)] {
+        let mut s = WaylandScaleState::new(has_frac, has_vp);
+        assert!(!s.is_fractional_active());
+        assert_eq!(s.set_preferred_scale(180), ScaleUpdate::Unchanged);
+        assert!(!s.is_fractional_active());
+        assert_eq!(s.physical_size(100, 50, 2), (200, 100));
+        assert_eq!(s.commit_buffer_scale(100, 50, 200, 100, 2), 2);
+    }
+
+    let mut both = WaylandScaleState::new(true, true);
+    assert!(!both.is_fractional_active());
+    assert_eq!(both.physical_size(100, 50, 2), (200, 100));
+    assert_eq!(both.set_preferred_scale(0), ScaleUpdate::Unchanged);
+    assert!(!both.is_fractional_active());
+
+    assert_eq!(both.set_preferred_scale(180), ScaleUpdate::Fractional(1.5));
+    assert!(both.is_fractional_active());
+    assert_eq!(both.set_preferred_scale(180), ScaleUpdate::Unchanged);
+    assert_eq!(both.physical_size(100, 50, 1), (150, 75));
+    assert_eq!(both.commit_buffer_scale(100, 50, 150, 75, 2), 1);
+
+    // Clearing fractional scale after active negotiation resets back to integer fallback.
+    assert_eq!(
+        both.set_preferred_scale(0),
+        ScaleUpdate::ResetToIntegerFallback
+    );
+    assert!(!both.is_fractional_active());
+    assert_eq!(both.physical_size(100, 50, 2), (200, 100));
+    assert_eq!(both.commit_buffer_scale(100, 50, 200, 100, 2), 2);
+
+    // Non-integer physical_dims_from_scale never rounds scale to integer before multiplying.
+    assert_eq!(physical_dims_from_scale(100, 50, 1.5), (150, 75));
+    assert_eq!(physical_dims_from_scale(100, 50, 1.25), (125, 63));
+    assert_eq!(physical_dims_from_scale(100, 50, f32::NAN), (100, 50));
+    assert_eq!(physical_dims_from_scale(100, 50, 0.0), (100, 50));
+    assert_eq!(physical_dims_from_scale(100, 50, -1.5), (100, 50));
+
+    // Production sizing path uses exact `fractional-scale-v1.xml` integer math:
+    // `105 * 140 / 120 = 122.5` must round half-away-from-zero to `123` (f32 round-trip yields `122`).
+    let mut frac_140 = WaylandScaleState::new(true, true);
+    let scale_f32 = match frac_140.set_preferred_scale(140) {
+        ScaleUpdate::Fractional(f) => f,
+        other => panic!("expected Fractional update, got {other:?}"),
+    };
+    assert_eq!(
+        resolve_window_physical_size(frac_140, 105, 105, scale_f32),
+        (123, 123)
+    );
+    assert_eq!(
+        resolve_window_physical_size(WaylandScaleState::default(), 105, 105, 1.5),
+        (158, 158)
+    );
+}
+
+#[test]
+fn wayland_replay_registered_fonts_evicts_poisoned_entry_and_recovers() {
+    let mut fonts: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
+    fonts.insert(1, Arc::from([1u8, 2, 3, 4]));
+    fonts.insert(2, Arc::from([0xDEu8, 0xAD]));
+
+    let mut seen_first = Vec::new();
+    let err = replay_registered_fonts(&mut fonts, |font_id, _bytes| {
+        seen_first.push(font_id);
+        if font_id == 2 {
+            return Err(FormaError::InvalidOperation {
+                reason: "corrupt font".to_owned(),
+            });
+        }
+        Ok(())
+    });
+    assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+    assert_eq!(seen_first, vec![1, 2]);
+    assert!(fonts.contains_key(&1));
+    assert!(!fonts.contains_key(&2));
+
+    // Subsequent replay succeeds cleanly without looping on the evicted font.
+    let mut seen_second = Vec::new();
+    replay_registered_fonts(&mut fonts, |font_id, _bytes| {
+        seen_second.push(font_id);
+        if font_id == 2 {
+            return Err(FormaError::InvalidOperation {
+                reason: "corrupt font".to_owned(),
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen_second, vec![1]);
+}
+
+#[test]
+fn wayland_popup_spec_validation_and_lifo_teardown_order() {
+    let valid_anchor = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 40.0,
+        height: 24.0,
+    };
+    let ok_spec = WaylandPopupSpec {
+        anchor_rect: valid_anchor,
+        width: 120,
+        height: 80,
+        anchor: WaylandPopupAnchor::BottomLeft,
+        gravity: WaylandPopupGravity::BottomRight,
+        offset_x: 0,
+        offset_y: 4,
+        constraint_adjustment: 0,
+        grab: true,
+    };
+    let params = ok_spec.validated_positioner_params().unwrap();
+    assert_eq!(params.width, 120);
+    assert_eq!(params.height, 80);
+    assert_eq!(params.anchor_x, 10);
+    assert_eq!(params.anchor_y, 20);
+    assert_eq!(params.anchor_w, 40);
+    assert_eq!(params.anchor_h, 24);
+
+    let mut zero_w = ok_spec;
+    zero_w.width = 0;
+    assert!(matches!(
+        zero_w.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut zero_h = ok_spec;
+    zero_h.height = 0;
+    assert!(matches!(
+        zero_h.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut nan_anchor = ok_spec;
+    nan_anchor.anchor_rect.x = f32::NAN;
+    assert!(matches!(
+        nan_anchor.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut small_anchor = ok_spec;
+    small_anchor.anchor_rect.width = 0.5;
+    assert!(matches!(
+        small_anchor.validated_positioner_params(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let mut stack = WaylandPopupStack::new();
+    let parent = WindowId(1);
+    let child = WindowId(2);
+    let grandchild = WindowId(3);
+    let sibling = WindowId(4);
+    stack.push(child, parent);
+    stack.push(grandchild, child);
+    stack.push(sibling, parent);
+    assert_eq!(
+        stack.teardown_order_for(parent),
+        vec![sibling, grandchild, child, parent]
+    );
+    assert_eq!(stack.teardown_order_for(child), vec![grandchild, child]);
+    stack.remove(grandchild);
+    assert_eq!(stack.teardown_order_for(child), vec![child]);
+}
+
+#[test]
+fn wayland_csd_move_and_resize_reject_invalid_state() {
+    assert_eq!(WaylandResizeEdge::None as u32, 0);
+    assert_eq!(WaylandResizeEdge::Top as u32, 1);
+    assert_eq!(WaylandResizeEdge::Bottom as u32, 2);
+    assert_eq!(WaylandResizeEdge::Left as u32, 4);
+    assert_eq!(WaylandResizeEdge::TopLeft as u32, 5);
+    assert_eq!(WaylandResizeEdge::BottomLeft as u32, 6);
+    assert_eq!(WaylandResizeEdge::Right as u32, 8);
+    assert_eq!(WaylandResizeEdge::TopRight as u32, 9);
+    assert_eq!(WaylandResizeEdge::BottomRight as u32, 10);
+
+    let mut surface = WaylandWindowSurface::new();
+    assert!(matches!(
+        surface.begin_interactive_move(WindowId(1)),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.begin_interactive_resize(WindowId(1), WaylandResizeEdge::BottomRight),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.begin_interactive_resize(WindowId(1), WaylandResizeEdge::None),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[test]
+fn wayland_clipboard_payload_mimes_and_disconnected_honesty() {
+    use forma_kernel::{ClipboardPayload, ImageBuffer, MAX_CLIPBOARD_IMAGE_WIRE_BYTES};
+
+    let mimes = vec![
+        "text/plain".to_owned(),
+        "text/plain;charset=utf-8".to_owned(),
+        "text/html".to_owned(),
+        "image/bmp".to_owned(),
+        "image/png".to_owned(),
+        "text/uri-list".to_owned(),
+        "application/x-custom".to_owned(),
+    ];
+    let selected = super::state::collect_supported_mimes(&mimes);
+    assert_eq!(selected.len(), 4);
+    assert_eq!(selected[0], "text/plain;charset=utf-8");
+    assert_eq!(selected[1], "text/html");
+    assert_eq!(
+        selected[2],
+        if cfg!(feature = "clipboard-png") {
+            "image/png"
+        } else {
+            "image/bmp"
+        }
+    );
+    assert_eq!(selected[3], "text/uri-list");
+    assert_eq!(
+        super::state::max_wire_for_mime("image/bmp"),
+        MAX_CLIPBOARD_IMAGE_WIRE_BYTES
+    );
+
+    let img = ImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 128]);
+    let payload = ClipboardPayload {
+        plain_text: Some("wl text".to_owned()),
+        html: Some("<i>wl</i>".to_owned()),
+        image_rgba: Some(img.clone()),
+        file_uris: vec!["file:///tmp/wl.txt".to_owned()],
+    };
+    let encoded = super::state::EncodedClipboard::encode(&payload).unwrap();
+    let mut decoded = ClipboardPayload::default();
+    for mime in encoded.offered_mimes() {
+        if mime == "text/plain" || (mime == "image/bmp" && decoded.image_rgba.is_some()) {
+            continue;
+        }
+        let bytes = encoded.bytes_for_mime(mime).unwrap();
+        assert!(super::state::apply_mime_bytes_to_payload(
+            &mut decoded,
+            mime,
+            &bytes
+        ));
+    }
+    // Also verify BMP decoding independently.
+    let mut bmp_only = ClipboardPayload::default();
+    let bmp_bytes = encoded.bmp_bytes.as_ref().unwrap();
+    assert!(super::state::apply_mime_bytes_to_payload(
+        &mut bmp_only,
+        "image/bmp",
+        bmp_bytes
+    ));
+    assert_eq!(
+        bmp_only.image_rgba.as_ref().map(|i| &i.rgba),
+        Some(&img.rgba)
+    );
+    assert_eq!(decoded.plain_text, payload.plain_text);
+    assert_eq!(decoded.html, payload.html);
+    assert_eq!(
+        decoded.image_rgba.as_ref().map(|i| &i.rgba),
+        Some(&img.rgba)
+    );
+    assert_eq!(decoded.file_uris, payload.file_uris);
+
+    // Disconnected WaylandWindowSurface MUST return honest CapabilityDenied (never fake Ok(())).
+    let mut surface = WaylandWindowSurface::new();
+    surface.set_clipboard_authorized(true);
+    assert!(matches!(
+        surface.write_clipboard_payload(&payload),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.read_clipboard_payload(),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+}
+
+#[test]
+fn wayland_drag_drop_event_sequence_delivers_uris() {
+    use forma_kernel::{ClipboardPayload, DragDropEvent};
+
+    let mut dnd = super::state::WaylandDndState::new();
+    let w1 = WindowId(1);
+    let w2 = WindowId(2);
+    dnd.on_enter(w1, vec!["text/uri-list".to_owned()], 12.0, 24.0);
+    dnd.on_motion(36.0, 48.0);
+    let (drop_w, x, y) = dnd.on_drop_begin().unwrap();
+    assert_eq!((drop_w, x, y), (w1, 36.0, 48.0));
+    let uris = vec!["file:///tmp/wl-drop.txt".to_owned()];
+    dnd.finish_drop(
+        drop_w,
+        Some(ClipboardPayload {
+            file_uris: uris.clone(),
+            ..ClipboardPayload::default()
+        }),
+        x,
+        y,
+    );
+    let events = dnd.drain_for_window(w1);
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[0], DragDropEvent::Enter(m, 12.0, 24.0) if m == &vec!["text/uri-list".to_owned()])
+    );
+    assert!(matches!(&events[1], DragDropEvent::Over(36.0, 48.0)));
+    assert!(matches!(&events[2], DragDropEvent::Drop(p, 36.0, 48.0) if p.file_uris == uris));
+    assert!(dnd.drain_for_window(w2).is_empty());
+
+    // Leave transition + window close cleanup.
+    dnd.on_enter(w2, vec!["text/plain".to_owned()], 1.0, 2.0);
+    dnd.on_leave();
+    let leave = dnd.drain_for_window(w2);
+    assert_eq!(leave.len(), 2);
+    assert!(matches!(leave[1], DragDropEvent::Leave));
+    dnd.on_enter(w2, vec!["text/plain".to_owned()], 1.0, 2.0);
+    dnd.remove_window(w2);
+    assert!(dnd.drain_for_window(w2).is_empty());
+}
+
+#[test]
+fn wayland_png_only_offer_respects_clipboard_png_feature() {
+    let png_only = vec!["image/png".to_owned()];
+    let bmp_only = vec!["image/bmp".to_owned()];
+    if cfg!(feature = "clipboard-png") {
+        assert_eq!(
+            super::state::select_preferred_image_mime(&png_only),
+            Some("image/png")
+        );
+        assert_eq!(
+            super::state::collect_supported_mimes(&png_only),
+            vec!["image/png".to_owned()]
+        );
+    } else {
+        assert_eq!(super::state::select_preferred_image_mime(&png_only), None);
+        assert!(super::state::collect_supported_mimes(&png_only).is_empty());
+    }
+    assert_eq!(
+        super::state::select_preferred_image_mime(&bmp_only),
+        Some("image/bmp")
+    );
+}
+
+#[test]
+fn platform_capabilities_never_fake_ok() {
+    use forma_runtime::{PlatformCapabilities, Surface};
+
+    let mut s = WaylandWindowSurface::new();
+    let caps = s.capabilities();
+    assert!(caps.is_empty());
+    assert!(!caps.contains(PlatformCapabilities::FILE_DIALOG));
+    assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
+    crate::shell::assert_all_os_shell_denied(&mut s);
+}
+
+#[test]
+fn wayland_interactive_move_uses_logical_size_at_2x_scale_and_guards_stale_grab() {
+    use forma_kernel::{BackdropKind, Rect, WindowChromeSpec};
+
+    let win_id = WindowId(1);
+    let chrome = (
+        WindowChromeSpec {
+            title: "HiDPI".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        },
+        vec![Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }],
+    );
+
+    // At scale_factor = 2.0, logical window is still 800x600: x=650 MUST remain valid Drag.
+    let grab_right = super::state::WaylandGrabInfo {
+        serial: 77,
+        window_id: win_id,
+        press_x: 650.0,
+        press_y: 20.0,
+    };
+    assert_eq!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_right),
+            true,
+            Some(&chrome),
+        )
+        .unwrap(),
+        77
+    );
+    // Interactive button inside drag region rejects move.
+    let grab_btn = super::state::WaylandGrabInfo {
+        press_x: 50.0,
+        ..grab_right
+    };
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_btn),
+            true,
+            Some(&chrome),
+        )
+        .is_err()
+    );
+    // Mismatched window ID rejects stale grab.
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            WindowId(2),
+            (800, 600),
+            Some(grab_right),
+            true,
+            Some(&chrome),
+        )
+        .is_err()
+    );
+    // Frameless move without WindowChromeSpec rejects.
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_right),
+            true,
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn set_frameless_preserves_core_title_when_chrome_specs_empty() {
+    let from_core = super::resolve_frameless_chrome_spec(None, Some("Forma Docs"), true);
+    assert_eq!(from_core.title, "Forma Docs");
+    assert!(!from_core.decorations);
+
+    let existing = forma_kernel::WindowChromeSpec {
+        title: "Chrome Title".to_owned(),
+        decorations: true,
+        ..forma_kernel::WindowChromeSpec::default()
+    };
+    let preserved = super::resolve_frameless_chrome_spec(Some(&existing), Some("Other"), true);
+    assert_eq!(preserved.title, "Chrome Title");
+    assert!(!preserved.decorations);
+
+    let mut surf = WaylandWindowSurface::new();
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
+    assert!(matches!(
+        surf.set_frameless(WindowId(1), true),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
 }

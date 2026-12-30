@@ -11,8 +11,9 @@ categories = ["gui", "accessibility"]
 keywords = ["formaui", "ui", "dsl", "reactive", "cross-platform"]
 
 [features]
-default = ["cjk-segmentation"]
+default = ["cjk-segmentation", "system-fonts"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
+system-fonts = ["forma-runtime/system-fonts"]
 
 [dependencies]
 forma-design = { version = "0.1.0", path = "../forma-design" }

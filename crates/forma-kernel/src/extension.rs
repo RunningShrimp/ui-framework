@@ -59,6 +59,130 @@ pub struct Size<T> {
     pub height: T,
 }
 
+/// Normalize IEEE `-0.0` to `+0.0` so bitwise/equality checks never see signed-zero noise.
+#[inline]
+fn normalize_signed_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Foldable device posture state aligned with Android `FoldingFeature.State`
+/// and HarmonyOS `display.FoldStatus` (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum FoldState {
+    /// Posture not reported or not applicable (default for non-foldables).
+    #[default]
+    Unknown,
+    /// Unfolded flat (`EXPANDED` / `FLAT`).
+    Flat,
+    /// Partially folded tabletop/book posture (`HALF_FOLDED` / `HALF_OPENED`).
+    HalfOpened,
+    /// Folded shut on outer cover screen (`FOLDED`).
+    Closed,
+}
+
+/// Foldable display posture and optional physical hinge rectangle in logical coordinates
+/// (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct FoldPosture {
+    /// Whether the active device/display exposes a foldable hinge.
+    pub is_foldable: bool,
+    /// Current fold state.
+    pub state: FoldState,
+    /// Optional hinge/crease rectangle in the same coordinate space as root viewport.
+    pub hinge_rect: Option<Rect>,
+}
+
+impl FoldPosture {
+    /// Validate that any supplied `hinge_rect` has finite coordinates and non-negative size.
+    /// Zero-area rectangles (`width == 0.0 || height == 0.0`) are valid and normalize to `None`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any component is non-finite or width/height < 0.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if let Some(r) = self.hinge_rect {
+            let finite =
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+            if !finite || r.width < 0.0 || r.height < 0.0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "fold posture hinge_rect must be finite with non-negative size",
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a copy with `-0.0` normalized to `+0.0` in `hinge_rect`, and zero-area
+    /// `hinge_rect` (`width == 0.0 || height == 0.0`) canonicalized to `None`.
+    #[must_use]
+    pub fn canonicalized(self) -> Self {
+        let hinge_rect = self.hinge_rect.and_then(|r| {
+            let finite =
+                r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+            if !finite || r.width <= 0.0 || r.height <= 0.0 {
+                None
+            } else {
+                Some(Rect {
+                    x: normalize_signed_zero(r.x),
+                    y: normalize_signed_zero(r.y),
+                    width: normalize_signed_zero(r.width),
+                    height: normalize_signed_zero(r.height),
+                })
+            }
+        });
+        Self {
+            is_foldable: self.is_foldable,
+            state: self.state,
+            hinge_rect,
+        }
+    }
+
+    /// Normalize a posture for layout: returns `None` when `!is_foldable`, `state == Closed`,
+    /// `hinge_rect` is `None`, invalid, zero-area (`width <= 0.0 || height <= 0.0`), does not
+    /// strictly intersect `(0, 0, viewport_w, viewport_h)`, or covers the full (or near-full)
+    /// viewport within `0.5` on both axes.
+    #[must_use]
+    pub fn effective_hinge_rect(&self, viewport_w: f32, viewport_h: f32) -> Option<Rect> {
+        if !self.is_foldable
+            || self.state == FoldState::Closed
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || viewport_w <= 0.0
+            || viewport_h <= 0.0
+        {
+            return None;
+        }
+        let r = self.hinge_rect?;
+        let finite =
+            r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite();
+        if !finite || r.width <= 0.0 || r.height <= 0.0 {
+            return None;
+        }
+        let clipped = r.intersect(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport_w,
+            height: viewport_h,
+        })?;
+        // Guard against pathological full- or near-full-viewport creases leaving a sub-0.5px sliver.
+        let full_eps = if viewport_w > 1.0 && viewport_h > 1.0 {
+            0.5
+        } else {
+            0.0
+        };
+        if clipped.width >= viewport_w - full_eps && clipped.height >= viewport_h - full_eps {
+            return None;
+        }
+        Some(Rect {
+            x: normalize_signed_zero(clipped.x),
+            y: normalize_signed_zero(clipped.y),
+            width: normalize_signed_zero(clipped.width),
+            height: normalize_signed_zero(clipped.height),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. RenderBackend
 // ---------------------------------------------------------------------------
@@ -258,6 +382,409 @@ pub struct GlyphRunData {
     pub glyphs: Vec<PositionedGlyph>,
 }
 
+/// Maximum `occluding_rects` permitted per [`NativeViewSlot`] (wire DoS / bounded-memory guard).
+pub const MAX_OCCLUDING_RECTS: usize = 128;
+
+/// Generational handle for a cross-platform embedded native view (WebView / Video / Map; `SPEC-V4-06-R1`).
+///
+/// Field is named `generation` (not `gen`, reserved keyword in Rust 2024), matching [`crate::NodeId`].
+/// Generation `0` is permanently invalid / never allocated by [`NativeViewArena`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct NativeViewId {
+    /// Arena slot index.
+    pub index: u32,
+    /// Slot generation counter (`>= 1` for live handles); incremented on recycle to invalidate stale IDs.
+    pub generation: u32,
+}
+
+/// Hybrid native view compositor slot descriptor (`SPEC-V4-06-R1`).
+///
+/// Intentionally `Clone` (not `Copy`) because `occluding_rects` is an owned `Vec<Rect>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeViewSlot {
+    /// Generational native view identifier.
+    pub view_id: NativeViewId,
+    /// Logical/device-pixel destination bounds in the scene's top-left coordinate space.
+    pub rect: Rect,
+    /// Uniform rounded-corner clip radius anchored to `rect` (clamped to `[0, 0.5 * min(w, h)]`).
+    pub clip_radius: f32,
+    /// Optional ancestor scroll/viewport clip rectangle (`None` = unclipped).
+    /// Disjoint or zero-area `clip_rect` deterministically hides the layer and yields zero clicks.
+    pub clip_rect: Option<Rect>,
+    /// Stacking order across native views (higher value renders and hit-tests in front; ties break by slice order).
+    pub z_order: i32,
+    /// UI overlay rects above this view; clicks inside intercept to UI instead of passing through.
+    pub occluding_rects: Vec<Rect>,
+}
+
+/// Outcome of pure hit-testing across ordered [`NativeViewSlot`]s.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum NativeViewHitResult {
+    /// Unoccluded, unclipped hit inside the returned native view's rounded bounds.
+    NativeView(NativeViewId),
+    /// Hit landed inside a visible slot's `occluding_rects`; UI intercepts (no click-through to lower slots).
+    OccludedByUi,
+    /// Missed all visible slots (including fully scrolled-off or invalid-geometry slots).
+    Miss,
+}
+
+/// Snapshot of external video/texture zero-copy GPU counters (`SPEC-V4-06-AC2`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExternalTextureProbe {
+    /// Number of CPU pixel readback calls (`readPixels` / staging `map_async`).
+    pub read_pixels_calls: u64,
+    /// Total bytes copied through CPU `memcpy` staging paths.
+    pub cpu_memcpy_bytes: u64,
+    /// Number of zero-copy external GPU texture imports bound directly for compositing.
+    pub gpu_imports: u64,
+}
+
+#[cfg(target_has_atomic = "64")]
+#[derive(Debug, Default)]
+struct AtomicCounter(core::sync::atomic::AtomicU64);
+
+#[cfg(target_has_atomic = "64")]
+impl AtomicCounter {
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    fn saturating_add(&self, delta: u64) {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.0.load(Ordering::Relaxed);
+        while let Err(actual) = self.0.compare_exchange_weak(
+            cur,
+            cur.saturating_add(delta),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+
+    fn load(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+#[derive(Debug, Default)]
+struct AtomicCounter(core::sync::atomic::AtomicU32);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl AtomicCounter {
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU32::new(0))
+    }
+
+    fn saturating_add(&self, delta: u64) {
+        use core::sync::atomic::Ordering;
+        let d = u32::try_from(delta).unwrap_or(u32::MAX);
+        let mut cur = self.0.load(Ordering::Relaxed);
+        while let Err(actual) = self.0.compare_exchange_weak(
+            cur,
+            cur.saturating_add(d),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+
+    fn load(&self) -> u64 {
+        u64::from(self.0.load(core::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Atomic counter bank producing [`ExternalTextureProbe`] snapshots (`no_std`, 32-bit saturating safe).
+#[derive(Debug, Default)]
+pub struct ExternalTextureCounters {
+    read_pixels_calls: AtomicCounter,
+    cpu_memcpy_bytes: AtomicCounter,
+    gpu_imports: AtomicCounter,
+}
+
+impl ExternalTextureCounters {
+    /// Construct zero-initialized counters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            read_pixels_calls: AtomicCounter::new(),
+            cpu_memcpy_bytes: AtomicCounter::new(),
+            gpu_imports: AtomicCounter::new(),
+        }
+    }
+
+    /// Record one CPU readback call and its copied byte count (saturating).
+    pub fn record_readback(&self, bytes: u64) {
+        self.read_pixels_calls.saturating_add(1);
+        self.cpu_memcpy_bytes.saturating_add(bytes);
+    }
+
+    /// Record one direct CPU `memcpy` byte transfer (saturating).
+    pub fn record_memcpy(&self, bytes: u64) {
+        self.cpu_memcpy_bytes.saturating_add(bytes);
+    }
+
+    /// Record one zero-copy external GPU texture import (saturating).
+    pub fn record_gpu_import(&self) {
+        self.gpu_imports.saturating_add(1);
+    }
+
+    /// Read a relaxed snapshot (flat owned value).
+    #[must_use]
+    pub fn snapshot(&self) -> ExternalTextureProbe {
+        ExternalTextureProbe {
+            read_pixels_calls: self.read_pixels_calls.load(),
+            cpu_memcpy_bytes: self.cpu_memcpy_bytes.load(),
+            gpu_imports: self.gpu_imports.load(),
+        }
+    }
+}
+
+/// Pure `no_std + alloc` generational slot allocator for [`NativeViewId`]s.
+///
+/// Rejects stale generations and generation-`0` sentinel IDs with [`crate::FormaError::StaleNode`].
+/// When a slot's generation reaches `u32::MAX`, `release` permanently retires that slot (does
+/// **not** push `id.index` back onto `free_list`), so `allocate` never wraps a generation to `0`.
+#[derive(Clone, Debug, Default)]
+pub struct NativeViewArena {
+    slots: Vec<Option<u32>>,
+    generations: Vec<u32>,
+    free_list: Vec<u32>,
+}
+
+impl NativeViewArena {
+    /// Create an empty arena.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            generations: Vec::new(),
+            free_list: Vec::new(),
+        }
+    }
+
+    /// Allocate a fresh [`NativeViewId`] with `generation >= 1`.
+    ///
+    /// # Errors
+    /// Returns [`crate::FormaError::InvalidOperation`] on `u32::MAX` index exhaustion (never wraps).
+    pub fn allocate(&mut self) -> Result<NativeViewId, crate::FormaError> {
+        if let Some(index) = self.free_list.pop() {
+            let idx = index as usize;
+            let next_gen = self.generations[idx].checked_add(1).ok_or_else(|| {
+                crate::FormaError::InvalidOperation {
+                    reason: String::from("native view generation exhausted"),
+                }
+            })?;
+            self.generations[idx] = next_gen;
+            self.slots[idx] = Some(next_gen);
+            return Ok(NativeViewId {
+                index,
+                generation: next_gen,
+            });
+        }
+        let index =
+            u32::try_from(self.slots.len()).map_err(|_| crate::FormaError::InvalidOperation {
+                reason: String::from("native view arena index exhausted"),
+            })?;
+        self.slots.push(Some(1));
+        self.generations.push(1);
+        Ok(NativeViewId {
+            index,
+            generation: 1,
+        })
+    }
+
+    /// Check whether `id` matches the live generation currently occupying `id.index`.
+    #[must_use]
+    pub fn is_live(&self, id: NativeViewId) -> bool {
+        if id.generation == 0 {
+            return false;
+        }
+        self.slots.get(id.index as usize).copied().flatten() == Some(id.generation)
+    }
+
+    /// Release `id` back to the free list (retiring the slot if `generation == u32::MAX`).
+    ///
+    /// # Errors
+    /// Returns [`crate::FormaError::StaleNode`] for stale, retired, `generation == 0`, or freed IDs.
+    pub fn release(&mut self, id: NativeViewId) -> Result<(), crate::FormaError> {
+        if !self.is_live(id) {
+            return Err(crate::FormaError::StaleNode);
+        }
+        let idx = id.index as usize;
+        self.slots[idx] = None;
+        if id.generation < u32::MAX {
+            self.free_list.push(id.index);
+        }
+        Ok(())
+    }
+
+    /// Number of currently live handles.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+}
+
+fn is_finite_non_neg_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width >= 0.0
+        && rect.height >= 0.0
+}
+
+/// Validate a [`NativeViewSlot`] (finite geometry, non-negative size/radius, `generation >= 1`,
+/// `occluding_rects.len() <= MAX_OCCLUDING_RECTS`).
+///
+/// # Errors
+/// Returns [`crate::FormaError::StaleNode`] if `slot.view_id.generation == 0`;
+/// [`crate::FormaError::InvalidOperation`] for non-finite/negative geometry or excess occluders.
+pub fn validate_native_view_slot(slot: &NativeViewSlot) -> Result<(), crate::FormaError> {
+    if slot.view_id.generation == 0 {
+        return Err(crate::FormaError::StaleNode);
+    }
+    if !is_finite_non_neg_rect(slot.rect) {
+        return Err(crate::FormaError::InvalidOperation {
+            reason: String::from("native view rect must be finite with non-negative size"),
+        });
+    }
+    if !slot.clip_radius.is_finite() || slot.clip_radius < 0.0 {
+        return Err(crate::FormaError::InvalidOperation {
+            reason: String::from("native view clip_radius must be finite and non-negative"),
+        });
+    }
+    if let Some(clip) = slot.clip_rect
+        && !is_finite_non_neg_rect(clip)
+    {
+        return Err(crate::FormaError::InvalidOperation {
+            reason: String::from("native view clip_rect must be finite with non-negative size"),
+        });
+    }
+    if slot.occluding_rects.len() > MAX_OCCLUDING_RECTS {
+        return Err(crate::FormaError::InvalidOperation {
+            reason: String::from("native view occluding_rects exceeds MAX_OCCLUDING_RECTS"),
+        });
+    }
+    for occ in &slot.occluding_rects {
+        if !is_finite_non_neg_rect(*occ) {
+            return Err(crate::FormaError::InvalidOperation {
+                reason: String::from("native view occluding rect must be finite and non-negative"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Cross-platform native view host contract (`SPEC-V4-06-R1`, `no_std + alloc` port in L0).
+pub trait HybridSurfaceHost {
+    /// Mount a native surface backing for `slot`.
+    ///
+    /// # Errors
+    /// Returns [`crate::FormaError::InvalidOperation`] for invalid geometry/slot limits,
+    /// [`crate::FormaError::StaleNode`] if `slot.view_id.generation == 0` or already stale, or
+    /// [`crate::FormaError::CapabilityDenied`] when the OS runtime/symbol/main-thread bridge is absent.
+    fn mount(&mut self, slot: &NativeViewSlot) -> Result<(), crate::FormaError>;
+
+    /// Synchronize bounds, rounded corner radius, parent scroll clip, Z-order, and occluding rects.
+    ///
+    /// # Errors
+    /// Returns [`crate::FormaError::StaleNode`] if `slot.view_id` is not mounted or generation-mismatched,
+    /// [`crate::FormaError::InvalidOperation`] for invalid geometry, or [`crate::FormaError::CapabilityDenied`].
+    fn sync_geometry(&mut self, slot: &NativeViewSlot) -> Result<(), crate::FormaError>;
+
+    /// Deterministically detach and release native resources owned by `view_id`.
+    ///
+    /// # Errors
+    /// Returns [`crate::FormaError::StaleNode`] if `view_id` is not live or generation-mismatched.
+    fn unmount(&mut self, view_id: NativeViewId) -> Result<(), crate::FormaError>;
+}
+
+/// Check whether `(x, y)` lies inside `rect` rounded by uniform `radius` (anchored to `rect`).
+#[must_use]
+pub fn is_point_in_rounded_rect(rect: Rect, radius: f32, x: f32, y: f32) -> bool {
+    if !rect_contains_point(rect, x, y) {
+        return false;
+    }
+    if !radius.is_finite() || radius <= 0.0 {
+        return true;
+    }
+    let r = radius.min(0.5 * rect.width.min(rect.height));
+    let r2 = r * r;
+    let cx = if x < rect.x + r {
+        rect.x + r
+    } else if x > rect.x + rect.width - r {
+        rect.x + rect.width - r
+    } else {
+        return true;
+    };
+    let cy = if y < rect.y + r {
+        rect.y + r
+    } else if y > rect.y + rect.height - r {
+        rect.y + rect.height - r
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= r2
+}
+
+/// Hit-test ordered [`NativeViewSlot`]s respecting `clip_rect`, `clip_radius`, Z-order, and `occluding_rects`.
+#[must_use]
+pub fn hit_test_native_views(slots: &[NativeViewSlot], x: f32, y: f32) -> NativeViewHitResult {
+    if !x.is_finite() || !y.is_finite() {
+        return NativeViewHitResult::Miss;
+    }
+    let mut best_key: Option<(i32, usize)> = None;
+    let mut best_res = NativeViewHitResult::Miss;
+    for (idx, slot) in slots.iter().enumerate() {
+        let key = (slot.z_order, idx);
+        if best_key.is_some_and(|b| key <= b) {
+            continue;
+        }
+        if slot.view_id.generation == 0
+            || !is_finite_non_neg_rect(slot.rect)
+            || slot.rect.width <= 0.0
+            || slot.rect.height <= 0.0
+        {
+            continue;
+        }
+        let visible = match slot.clip_rect {
+            Some(c) => {
+                if !is_finite_non_neg_rect(c) || c.width <= 0.0 || c.height <= 0.0 {
+                    continue;
+                }
+                let Some(inter) = slot.rect.intersect(c) else {
+                    continue;
+                };
+                inter
+            }
+            None => slot.rect,
+        };
+        if !rect_contains_point(visible, x, y) {
+            continue;
+        }
+        if !is_point_in_rounded_rect(slot.rect, slot.clip_radius, x, y) {
+            continue;
+        }
+        best_key = Some(key);
+        best_res = if slot
+            .occluding_rects
+            .iter()
+            .any(|occ| rect_contains_point(*occ, x, y))
+        {
+            NativeViewHitResult::OccludedByUi
+        } else {
+            NativeViewHitResult::NativeView(slot.view_id)
+        };
+    }
+    best_res
+}
+
 /// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 / SPEC-V3-01-R1 Paint IR)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneItem {
@@ -353,6 +880,8 @@ pub enum SceneItem {
         /// 层仿射变换。
         transform: Affine2D,
     },
+    /// Embedded native OS surface / external video texture slot (`SPEC-V4-06-R1`).
+    NativeViewSlot(NativeViewSlot),
     /// 弹出合成层(与 [`Self::PushLayer`] 成对使用)。
     PopLayer,
 }
@@ -443,13 +972,6 @@ pub trait RenderBackend: Send + Sync {
 // 2. OsShellBridge
 // ---------------------------------------------------------------------------
 
-/// 窗口装饰规格(M1 占位)。
-#[derive(Clone, Debug)]
-pub struct WindowChromeSpec {
-    /// 窗口标题。
-    pub title: String,
-}
-
 /// 原生合成器背景材质(自适应规范 §6.1 同源词汇子集)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NativeBackdrop {
@@ -459,6 +981,182 @@ pub enum NativeBackdrop {
     Acrylic,
     /// Windows Mica。
     Mica,
+}
+
+/// Native compositor backdrop material vocabulary (`ADR-017` alias of [`NativeBackdrop`]).
+pub type BackdropKind = NativeBackdrop;
+
+/// Window edge or corner hit zone for client-side resize (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ResizeEdge {
+    /// Top border resize handle.
+    Top,
+    /// Bottom border resize handle.
+    Bottom,
+    /// Left border resize handle.
+    Left,
+    /// Right border resize handle.
+    Right,
+    /// Top-left corner resize handle.
+    TopLeft,
+    /// Top-right corner resize handle.
+    TopRight,
+    /// Bottom-left corner resize handle.
+    BottomLeft,
+    /// Bottom-right corner resize handle.
+    BottomRight,
+}
+
+/// Resolved window chrome hit-test zone (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ChromeHitZone {
+    /// Normal app client content (interactive buttons and overlays always win).
+    Client,
+    /// OS window move/drag handle (`HTCAPTION` / `performWindowDragWithEvent:` / `xdg_toplevel::move`).
+    Drag,
+    /// OS window resize handle (`HTTOPLEFT`..`HTBOTTOMRIGHT` / `xdg_toplevel::resize`).
+    Resize(ResizeEdge),
+}
+
+/// Unified desktop window chrome specification (`SPEC-V4-04-R5`).
+///
+/// `Clone, Debug, PartialEq` (intentionally not `Copy` due to `title` and `drag_regions`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowChromeSpec {
+    /// Window title text.
+    pub title: String,
+    /// `true` for OS titlebar/frame; `false` for frameless client-side chrome.
+    pub decorations: bool,
+    /// `true` to extend content under a transparent titlebar (keeps OS controls on macOS).
+    pub transparent_titlebar: bool,
+    /// Logical drag rects (top-left origin, dp). Interactive rects always win over these.
+    pub drag_regions: Vec<Rect>,
+    /// Logical resize border thickness (dp) when `!decorations`.
+    pub resize_border_px: f32,
+    /// Compositor backdrop material (`None` / `Acrylic` / `Mica`).
+    pub backdrop: BackdropKind,
+}
+
+impl Default for WindowChromeSpec {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            decorations: true,
+            transparent_titlebar: false,
+            drag_regions: Vec::new(),
+            resize_border_px: 0.0,
+            backdrop: BackdropKind::None,
+        }
+    }
+}
+
+impl WindowChromeSpec {
+    /// Construct chrome spec with default native decorations and `title`.
+    #[must_use]
+    pub fn with_title(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Resolve chrome hit zone against `window_size` and live `interactive_rects`.
+    #[must_use]
+    pub fn hit_test_chrome(
+        &self,
+        window_size: Size<f32>,
+        point: (f32, f32),
+        interactive_rects: &[Rect],
+    ) -> ChromeHitZone {
+        resolve_chrome_hit_zone(self, window_size, point, interactive_rects)
+    }
+}
+
+/// Finite, positive-area half-open hit check matching `forma_runtime::input::rect_contains`.
+#[must_use]
+pub fn rect_contains_point(rect: Rect, x: f32, y: f32) -> bool {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return false;
+    }
+    x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
+}
+
+/// Resolve window chrome hit-test zone (`SPEC-V4-04-R5`).
+///
+/// Precedence:
+/// 1. Non-finite or out-of-bounds point/window size -> [`ChromeHitZone::Client`].
+/// 2. Any hit inside `interactive_rects` -> [`ChromeHitZone::Client`].
+/// 3. `!spec.decorations && spec.resize_border_px > 0.0` (clamped `<= 0.5 * min(w, h)`) -> [`ChromeHitZone::Resize`].
+/// 4. `(!spec.decorations || spec.transparent_titlebar)` and point in `spec.drag_regions` -> [`ChromeHitZone::Drag`].
+/// 5. Otherwise [`ChromeHitZone::Client`].
+#[must_use]
+pub fn resolve_chrome_hit_zone(
+    spec: &WindowChromeSpec,
+    window_size: Size<f32>,
+    point: (f32, f32),
+    interactive_rects: &[Rect],
+) -> ChromeHitZone {
+    let (x, y) = point;
+    let w = window_size.width;
+    let h = window_size.height;
+    if !w.is_finite()
+        || !h.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || x < 0.0
+        || y < 0.0
+        || x >= w
+        || y >= h
+    {
+        return ChromeHitZone::Client;
+    }
+    if interactive_rects
+        .iter()
+        .any(|rect| rect_contains_point(*rect, x, y))
+    {
+        return ChromeHitZone::Client;
+    }
+    if !spec.decorations && spec.resize_border_px.is_finite() && spec.resize_border_px > 0.0 {
+        let max_border = 0.5 * w.min(h);
+        let border = spec.resize_border_px.min(max_border);
+        let left = x < border;
+        let right = x >= w - border;
+        let top = y < border;
+        let bottom = y >= h - border;
+        let edge = match (top, bottom, left, right) {
+            (true, _, true, _) => Some(ResizeEdge::TopLeft),
+            (true, _, _, true) => Some(ResizeEdge::TopRight),
+            (_, true, true, _) => Some(ResizeEdge::BottomLeft),
+            (_, true, _, true) => Some(ResizeEdge::BottomRight),
+            (true, _, _, _) => Some(ResizeEdge::Top),
+            (_, true, _, _) => Some(ResizeEdge::Bottom),
+            (_, _, true, _) => Some(ResizeEdge::Left),
+            (_, _, _, true) => Some(ResizeEdge::Right),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            return ChromeHitZone::Resize(edge);
+        }
+    }
+    if (!spec.decorations || spec.transparent_titlebar)
+        && spec
+            .drag_regions
+            .iter()
+            .any(|rect| rect_contains_point(*rect, x, y))
+    {
+        return ChromeHitZone::Drag;
+    }
+    ChromeHitZone::Client
 }
 
 /// 菜单命令树(M2,E-M12m):规范 platform-design-languages §3.4「全局菜单栏委托 OS 壳层」
@@ -603,6 +1301,19 @@ pub const MAX_TOUCH_POINTS: usize = 10;
 
 /// 剪贴板文本字节上限（4 MiB，SPEC-V3-02-R3）。
 pub const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+/// 剪贴板/拖放 RGBA8 图片解码后像素字节上限（16 MiB，SPEC-V4-04-R2）。
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// 剪贴板/拖放图片单边像素上限（防图片炸弹 OOM）。
+pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 4096;
+/// 单次剪贴板/拖放最大文件 URI 条目数（对齐 X11 `Xdnd` 上限）。
+pub const MAX_CLIPBOARD_FILE_URIS: usize = 512;
+/// 单条文件 URI 最大 UTF-8 字节数。
+pub const MAX_CLIPBOARD_URI_BYTES: usize = 4096;
+/// 编码容器头开销上限（`CF_HTML` 头部 `4 KiB`、`BMP`/`CF_DIBV5` 头及行对齐 `64 KiB`）。
+/// 线协议读取端放宽至此上限，解码后载荷仍严格执行 `MAX_CLIPBOARD_BYTES` / `MAX_CLIPBOARD_IMAGE_BYTES`。
+pub const MAX_CLIPBOARD_HTML_WIRE_BYTES: usize = MAX_CLIPBOARD_BYTES + 4096;
+/// 图片编码容器头与行对齐开销上限（解码后仍严格执行 [`MAX_CLIPBOARD_IMAGE_BYTES`]）。
+pub const MAX_CLIPBOARD_IMAGE_WIRE_BYTES: usize = MAX_CLIPBOARD_IMAGE_BYTES + 64 * 1024;
 
 /// 校验剪贴板文本长度不超过 [`MAX_CLIPBOARD_BYTES`]。
 ///
@@ -619,6 +1330,173 @@ pub fn validate_clipboard_text(text: &str) -> Result<(), FormaError> {
         });
     }
     Ok(())
+}
+
+fn validate_clipboard_entries(entries: &[String], label: &str) -> Result<(), FormaError> {
+    if entries.len() > MAX_CLIPBOARD_FILE_URIS {
+        return Err(FormaError::InvalidOperation {
+            reason: alloc::format!(
+                "clipboard {label} count exceeds MAX_CLIPBOARD_FILE_URIS ({} > {})",
+                entries.len(),
+                MAX_CLIPBOARD_FILE_URIS
+            ),
+        });
+    }
+    for entry in entries {
+        if entry.is_empty()
+            || entry.len() > MAX_CLIPBOARD_URI_BYTES
+            || entry.chars().any(char::is_control)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!("invalid clipboard {label} entry"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 跨应用富剪贴板与拖放载荷（`no_std + alloc`，零借用生命周期；SPEC-V4-04-R2）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardPayload {
+    /// 可选纯文本内容（UTF-8，`<= MAX_CLIPBOARD_BYTES`）。
+    pub plain_text: Option<String>,
+    /// 可选 HTML 片段（UTF-8，`<= MAX_CLIPBOARD_BYTES`）。
+    pub html: Option<String>,
+    /// 可选非预乘 RGBA8 图片缓冲（`<= MAX_CLIPBOARD_IMAGE_BYTES`，单边 `1..=MAX_CLIPBOARD_IMAGE_DIM`）。
+    pub image_rgba: Option<ImageBuffer>,
+    /// 可选文件 URI 列表（`<= MAX_CLIPBOARD_FILE_URIS`，每条 `1..=MAX_CLIPBOARD_URI_BYTES`）。
+    pub file_uris: Vec<String>,
+}
+
+impl ClipboardPayload {
+    /// 载荷是否不含任何表示。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plain_text.is_none()
+            && self.html.is_none()
+            && self.image_rgba.is_none()
+            && self.file_uris.is_empty()
+    }
+
+    /// 构造仅包含纯文本的剪贴板载荷。
+    #[must_use]
+    pub fn from_plain_text(text: impl Into<String>) -> Self {
+        Self {
+            plain_text: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// 校验字节上限、图片非零宽高/溢出/`rgba.len()`、URI 数量/长度/无控制字符与 NUL。
+    ///
+    /// # Errors
+    /// 任一字段越界或非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        validate_clipboard_payload(self)
+    }
+}
+
+/// 校验富剪贴板载荷全部字段边界与格式约束（`SPEC-V4-04-R2`）。
+///
+/// # Errors
+/// 任一字段越界或非法时返回 [`FormaError::InvalidOperation`]。
+pub fn validate_clipboard_payload(payload: &ClipboardPayload) -> Result<(), FormaError> {
+    if let Some(text) = payload.plain_text.as_deref() {
+        validate_clipboard_text(text)?;
+    }
+    if let Some(html) = payload.html.as_deref()
+        && html.len() > MAX_CLIPBOARD_BYTES
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: alloc::format!(
+                "clipboard HTML exceeds MAX_CLIPBOARD_BYTES ({} > {})",
+                html.len(),
+                MAX_CLIPBOARD_BYTES
+            ),
+        });
+    }
+    if let Some(img) = payload.image_rgba.as_ref() {
+        if img.width == 0
+            || img.height == 0
+            || img.width > MAX_CLIPBOARD_IMAGE_DIM
+            || img.height > MAX_CLIPBOARD_IMAGE_DIM
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!(
+                    "clipboard image dimensions out of bounds: {}x{} (max {MAX_CLIPBOARD_IMAGE_DIM})",
+                    img.width,
+                    img.height
+                ),
+            });
+        }
+        let expected = (img.width as usize)
+            .checked_mul(img.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("clipboard image byte length overflow"),
+            })?;
+        if expected > MAX_CLIPBOARD_IMAGE_BYTES || img.rgba.len() != expected {
+            return Err(FormaError::InvalidOperation {
+                reason: alloc::format!(
+                    "clipboard image byte length invalid: got {}, expected {expected} (max {MAX_CLIPBOARD_IMAGE_BYTES})",
+                    img.rgba.len()
+                ),
+            });
+        }
+    }
+    validate_clipboard_entries(&payload.file_uris, "URI")
+}
+
+/// 跨应用拖放事件（统一 8 端序列：`Enter -> Over* -> (Drop | Leave)`；SPEC-V4-04-R2）。
+///
+/// `Enter(items, x, y)` 中 `items` 在原生 API 可即时读取路径时为 URI 列表（Win32/macOS/模拟器），
+/// 在仅通告类型的协议中为 MIME 列表（X11 `XdndEnter` / Wayland `wl_data_device.enter` / Web `dragenter`）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragDropEvent {
+    /// 拖拽进入窗口客户区。
+    Enter(Vec<String>, f32, f32),
+    /// 拖拽在窗口客户区内移动。
+    Over(f32, f32),
+    /// 载荷投递完成。
+    Drop(ClipboardPayload, f32, f32),
+    /// 拖拽离开窗口客户区或被取消。
+    Leave,
+}
+
+impl DragDropEvent {
+    /// 校验坐标有限性、条目上限/长度/无控制字符及 `Drop` 载荷合法性。
+    ///
+    /// # Errors
+    /// 非有限坐标或载荷非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        match self {
+            Self::Enter(items, x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Enter coordinates must be finite"),
+                    });
+                }
+                validate_clipboard_entries(items, "drag-enter item")
+            }
+            Self::Over(x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Over coordinates must be finite"),
+                    });
+                }
+                Ok(())
+            }
+            Self::Drop(payload, x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("drag-drop Drop coordinates must be finite"),
+                    });
+                }
+                payload.validate()
+            }
+            Self::Leave => Ok(()),
+        }
+    }
 }
 
 /// 多指触控单点快照（最多 [`MAX_TOUCH_POINTS`] 点有界数组，无堆分配）。
@@ -830,12 +1708,30 @@ pub trait OsShellBridge: Send + Sync {
             reason: String::from("clipboard not supported on this platform"),
         })
     }
+    /// 读取系统富剪贴板载荷(`SPEC-V4-04-R2`);默认回退纯文本 [`Self::read_clipboard`]。
+    fn read_clipboard_payload(&self) -> Option<ClipboardPayload> {
+        self.read_clipboard().map(ClipboardPayload::from_plain_text)
+    }
+    /// 写入系统富剪贴板载荷(`SPEC-V4-04-R2`);不支持的平台默认返回 [`FormaError::CapabilityDenied`]。
+    fn write_clipboard_payload(&mut self, _payload: &ClipboardPayload) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("clipboard"),
+            reason: String::from("rich clipboard payload not supported on this platform"),
+        })
+    }
     /// 打开原生文件对话框并返回选中的规范路径列表（SPEC-V3-02-R3）；
     /// 未授权或不支持的平台默认返回 [`FormaError::CapabilityDenied`]。
     fn open_file_dialog(&mut self, _req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
         Err(FormaError::CapabilityDenied {
             extension: String::from("file_dialog"),
             reason: String::from("file dialog capability denied on this platform"),
+        })
+    }
+    /// Sync native OS cursor icon (`SPEC-V4-04-R1`); unsupported platforms return `CapabilityDenied`.
+    fn set_cursor(&self, _cursor: crate::events::CursorIcon) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("cursor"),
+            reason: String::from("cursor icon not supported on this platform"),
         })
     }
 }
@@ -1168,7 +2064,7 @@ pub struct ResolvedMaterial {
 // ---------------------------------------------------------------------------
 
 /// 工具风险分级(规范 §5.2 / §6.3)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum RiskTier {
     /// 纯观测,允许 Agent 自主高频调用(受速率与 Token 预算约束)。
     ReadOnly,
@@ -1183,6 +2079,27 @@ impl RiskTier {
     #[must_use]
     pub const fn requires_hitl(&self) -> bool {
         matches!(self, Self::Destructive)
+    }
+
+    /// 稳定线格式判别值(`ReadOnly=0`, `ReversibleMutation=1`, `Destructive=2`)。
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::ReversibleMutation => 1,
+            Self::Destructive => 2,
+        }
+    }
+
+    /// 解码线格式判别值;越界返回 `None`。
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ReadOnly),
+            1 => Some(Self::ReversibleMutation),
+            2 => Some(Self::Destructive),
+            _ => None,
+        }
     }
 }
 
@@ -1531,5 +2448,381 @@ mod tests {
             bridge.open_file_dialog(&req),
             Err(FormaError::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn clipboard_payload_validation_checks_text_html_image_and_uris() {
+        let ok_text = "a".repeat(MAX_CLIPBOARD_BYTES);
+        let ok_img = ImageBuffer::new(2, 2, alloc::vec![255u8; 16]);
+        let ok_uris: Vec<String> = (0..MAX_CLIPBOARD_FILE_URIS)
+            .map(|i| alloc::format!("file:///tmp/f{i}.txt"))
+            .collect();
+        let valid = ClipboardPayload {
+            plain_text: Some(ok_text.clone()),
+            html: Some(ok_text),
+            image_rgba: Some(ok_img.clone()),
+            file_uris: ok_uris.clone(),
+        };
+        assert!(!valid.is_empty());
+        assert!(validate_clipboard_payload(&valid).is_ok());
+
+        let too_big_text = ClipboardPayload {
+            plain_text: Some("x".repeat(MAX_CLIPBOARD_BYTES + 1)),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            too_big_text.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let too_big_html = ClipboardPayload {
+            html: Some("h".repeat(MAX_CLIPBOARD_BYTES + 1)),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            too_big_html.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let zero_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(0, 4, alloc::vec![])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            zero_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let dim_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(
+                MAX_CLIPBOARD_IMAGE_DIM + 1,
+                1,
+                alloc::vec![0u8; 4],
+            )),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            dim_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let mismatch_img = ClipboardPayload {
+            image_rgba: Some(ImageBuffer::new(2, 2, alloc::vec![0u8; 12])),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            mismatch_img.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let mut too_many_uris = ok_uris;
+        too_many_uris.push(String::from("file:///tmp/overflow.txt"));
+        assert!(matches!(
+            (ClipboardPayload {
+                file_uris: too_many_uris,
+                ..ClipboardPayload::default()
+            })
+            .validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let bad_uri_ctrl = ClipboardPayload {
+            file_uris: alloc::vec![String::from("file:///tmp/a\0b.txt")],
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            bad_uri_ctrl.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let bad_enter = DragDropEvent::Enter(
+            alloc::vec![String::from("file:///tmp/a.txt")],
+            f32::NAN,
+            10.0,
+        );
+        assert!(matches!(
+            bad_enter.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let bad_over = DragDropEvent::Over(1.0, f32::INFINITY);
+        assert!(matches!(
+            bad_over.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let good_drop = DragDropEvent::Drop(ClipboardPayload::from_plain_text("ok"), 10.0, 20.0);
+        assert!(good_drop.validate().is_ok());
+        assert!(DragDropEvent::Leave.validate().is_ok());
+        assert!(ClipboardPayload::default().is_empty());
+        assert_eq!(MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_BYTES + 4096);
+        assert_eq!(
+            MAX_CLIPBOARD_IMAGE_WIRE_BYTES,
+            MAX_CLIPBOARD_IMAGE_BYTES + 64 * 1024
+        );
+    }
+
+    #[test]
+    fn fold_posture_validate_and_effective_hinge_rect_rules() {
+        let valid_zero = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: -0.0,
+                y: 0.0,
+                width: -0.0,
+                height: 800.0,
+            }),
+        };
+        assert!(valid_zero.validate().is_ok());
+        assert_eq!(valid_zero.canonicalized().hinge_rect, None);
+        assert_eq!(valid_zero.effective_hinge_rect(800.0, 800.0), None);
+
+        let valid_hinge = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 390.0,
+                y: -0.0,
+                width: 20.0,
+                height: 800.0,
+            }),
+        };
+        let eff = valid_hinge.effective_hinge_rect(800.0, 800.0).unwrap();
+        assert_eq!(eff.x, 390.0);
+        assert_eq!(eff.y.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(eff.width, 20.0);
+        assert_eq!(eff.height, 800.0);
+
+        // Non-foldable or Closed ignores hinge rect.
+        let closed = FoldPosture {
+            state: FoldState::Closed,
+            ..valid_hinge
+        };
+        assert_eq!(closed.effective_hinge_rect(800.0, 800.0), None);
+        let non_foldable = FoldPosture {
+            is_foldable: false,
+            ..valid_hinge
+        };
+        assert_eq!(non_foldable.effective_hinge_rect(800.0, 800.0), None);
+
+        // Near-full-viewport degenerate hinge within 0.5px on both axes returns None.
+        let near_full = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 799.6,
+            }),
+        };
+        assert_eq!(near_full.effective_hinge_rect(800.0, 800.0), None);
+
+        // Negative width or non-finite coords fail validate() and return None.
+        for bad in [
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: -1.0,
+                height: 10.0,
+            },
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: f32::INFINITY,
+            },
+        ] {
+            let p = FoldPosture {
+                is_foldable: true,
+                state: FoldState::HalfOpened,
+                hinge_rect: Some(bad),
+            };
+            assert!(matches!(
+                p.validate(),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+            assert_eq!(p.effective_hinge_rect(800.0, 800.0), None);
+        }
+
+        // Disjoint hinge returns None.
+        let disjoint = FoldPosture {
+            is_foldable: true,
+            state: FoldState::HalfOpened,
+            hinge_rect: Some(Rect {
+                x: 900.0,
+                y: 0.0,
+                width: 20.0,
+                height: 800.0,
+            }),
+        };
+        assert_eq!(disjoint.effective_hinge_rect(800.0, 800.0), None);
+    }
+
+    #[test]
+    fn native_view_occluding_hit_test_and_clipped_off_view() {
+        let low = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 0,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            clip_radius: 12.0,
+            clip_rect: None,
+            z_order: 0,
+            occluding_rects: Vec::new(),
+        };
+        let high = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 1,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 120.0,
+                height: 120.0,
+            },
+            clip_radius: 16.0,
+            clip_rect: Some(Rect {
+                x: 20.0,
+                y: 60.0,
+                width: 120.0,
+                height: 100.0,
+            }),
+            z_order: 10,
+            occluding_rects: alloc::vec![Rect {
+                x: 60.0,
+                y: 80.0,
+                width: 40.0,
+                height: 30.0,
+            }],
+        };
+        // Occluded point on higher slot must not leak through to lower slot.
+        assert_eq!(
+            hit_test_native_views(&[low.clone(), high.clone()], 75.0, 90.0),
+            NativeViewHitResult::OccludedByUi
+        );
+        // Unoccluded visible region on higher slot hits high.
+        assert_eq!(
+            hit_test_native_views(&[low.clone(), high.clone()], 50.0, 90.0),
+            NativeViewHitResult::NativeView(high.view_id)
+        );
+        // Top-clipped edge of high (y=30 < clip.y=60) falls through to low.
+        assert_eq!(
+            hit_test_native_views(&[low.clone(), high.clone()], 50.0, 30.0),
+            NativeViewHitResult::NativeView(low.view_id)
+        );
+        // Bottom-left rounded corner (anchored to slot.rect, not clip_rect) is cut off.
+        assert_eq!(
+            hit_test_native_views(core::slice::from_ref(&high), 21.0, 139.0),
+            NativeViewHitResult::Miss
+        );
+        // Fully clipped/scrolled-off view intercepts zero clicks.
+        let scrolled_off = NativeViewSlot {
+            clip_rect: Some(Rect {
+                x: 500.0,
+                y: 500.0,
+                width: 100.0,
+                height: 100.0,
+            }),
+            ..high.clone()
+        };
+        assert_eq!(
+            hit_test_native_views(&[scrolled_off], 50.0, 90.0),
+            NativeViewHitResult::Miss
+        );
+        // Equal z_order tie breaks by later slice index.
+        let tie_b = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 1,
+            },
+            z_order: 0,
+            ..low.clone()
+        };
+        assert_eq!(
+            hit_test_native_views(&[low, tie_b], 100.0, 100.0),
+            NativeViewHitResult::NativeView(NativeViewId {
+                index: 2,
+                generation: 1,
+            })
+        );
+        // Non-finite coordinates and zero-area rects miss cleanly.
+        assert_eq!(
+            hit_test_native_views(core::slice::from_ref(&high), f32::NAN, 90.0),
+            NativeViewHitResult::Miss
+        );
+        assert_eq!(
+            hit_test_native_views(&[high], 50.0, f32::INFINITY),
+            NativeViewHitResult::Miss
+        );
+    }
+
+    #[test]
+    fn native_view_arena_rejects_stale_zero_and_retires_saturated_slot() {
+        let mut arena = NativeViewArena::new();
+        assert_eq!(arena.live_count(), 0);
+        let zero = NativeViewId {
+            index: 0,
+            generation: 0,
+        };
+        assert!(!arena.is_live(zero));
+        assert!(matches!(arena.release(zero), Err(FormaError::StaleNode)));
+
+        let id1 = arena.allocate().unwrap();
+        assert_eq!(id1.generation, 1);
+        assert!(arena.is_live(id1));
+        assert_eq!(arena.live_count(), 1);
+        arena.release(id1).unwrap();
+        assert!(!arena.is_live(id1));
+        assert_eq!(arena.live_count(), 0);
+        assert!(matches!(arena.release(id1), Err(FormaError::StaleNode)));
+
+        let id2 = arena.allocate().unwrap();
+        assert_eq!(id2.index, id1.index);
+        assert_eq!(id2.generation, 2);
+        assert!(!arena.is_live(id1));
+        assert!(arena.is_live(id2));
+
+        // Simulate saturated generation u32::MAX: releasing retires slot instead of wrapping to 0.
+        arena.generations[id2.index as usize] = u32::MAX;
+        arena.slots[id2.index as usize] = Some(u32::MAX);
+        let saturated = NativeViewId {
+            index: id2.index,
+            generation: u32::MAX,
+        };
+        arena.release(saturated).unwrap();
+        let fresh = arena.allocate().unwrap();
+        assert_ne!(fresh.index, saturated.index);
+        assert_eq!(fresh.generation, 1);
+    }
+
+    #[test]
+    fn video_texture_zero_cpu_readback_counters() {
+        let counters = ExternalTextureCounters::new();
+        counters.record_gpu_import();
+        counters.record_gpu_import();
+        let probe = counters.snapshot();
+        assert_eq!(probe.gpu_imports, 2);
+        assert_eq!(probe.read_pixels_calls, 0);
+        assert_eq!(probe.cpu_memcpy_bytes, 0);
+
+        counters.record_readback(4096);
+        counters.record_memcpy(1024);
+        let after = counters.snapshot();
+        assert_eq!(after.read_pixels_calls, 1);
+        assert_eq!(after.cpu_memcpy_bytes, 5120);
+        assert_eq!(after.gpu_imports, 2);
     }
 }

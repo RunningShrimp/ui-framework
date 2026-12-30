@@ -4,13 +4,15 @@
 //! 纯映射逻辑可在任意宿主测试,`wasm32` 下额外提供 [`sync_aria_dom`]
 //! 原地增量修补隐藏容器。
 
-use forma_kernel::{AccessibilityTree, AxStates, NodeId, Role};
+use forma_kernel::{AccessibilityTree, AxRelation, AxStates, LiveRegion, NodeId, RiskTier, Role};
 
 /// 单条 ARIA 语义镜像节点。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AriaMirrorNode {
-    /// 内核节点 ID 字符串(`index:generation`)。
+    /// 内核节点 ID 字符串(`index:generation`,写入 `data-forma-id`)。
     pub id: String,
+    /// DOM 元素唯一 `id` 属性(`forma-ax-{index}-{generation}`,供 ARIA IDREF 引用)。
+    pub dom_id: String,
     /// ARIA `role` 属性值。
     pub role: &'static str,
     /// ARIA `aria-label` 可读名称。
@@ -21,6 +23,54 @@ pub struct AriaMirrorNode {
     pub disabled: bool,
     /// 复选/开关/单选的选中状态(`None` 表示不适用)。
     pub checked: Option<bool>,
+    /// 实时播报策略(`aria-live`)。
+    pub live_region: LiveRegion,
+    /// `aria-labelledby` 引用的目标 `dom_id`。
+    pub labelled_by: Option<String>,
+    /// `aria-controls` 引用的目标 `dom_id`。
+    pub controls: Option<String>,
+    /// `aria-describedby` 引用的目标 `dom_id`。
+    pub described_by: Option<String>,
+    /// `aria-errormessage` 引用的目标 `dom_id`。
+    pub error_message: Option<String>,
+    /// Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
+}
+
+fn node_dom_id(node_id: NodeId) -> String {
+    format!("forma-ax-{}-{}", node_id.index, node_id.generation)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn format_agent_actions_csv(actions: &[(String, String, RiskTier)]) -> String {
+    let mut tokens: Vec<String> = actions
+        .iter()
+        .map(|(name, _, risk)| {
+            let tier = match risk {
+                RiskTier::ReadOnly => "read_only",
+                RiskTier::ReversibleMutation => "reversible",
+                RiskTier::Destructive => "destructive",
+            };
+            format!("{name}:{tier}")
+        })
+        .collect();
+    tokens.sort();
+    tokens.join(",")
+}
+
+/// Parses `"index:generation"` from `data-forma-id` and validates the target node is still live.
+#[must_use]
+pub fn resolve_aria_action(
+    node_id_str: &str,
+    tree: &AccessibilityTree,
+    action: forma_runtime::AxAction,
+) -> Option<(NodeId, forma_runtime::AxAction)> {
+    let (idx_s, gen_s) = node_id_str.split_once(':')?;
+    let node = NodeId {
+        index: idx_s.parse::<u32>().ok()?,
+        generation: gen_s.parse::<u32>().ok()?,
+    };
+    tree.is_registered(node).then_some((node, action))
 }
 
 /// 将内核 [`Role`] 映射为标准 ARIA 角色字符串。
@@ -64,13 +114,38 @@ pub fn build_aria_mirror(tree: &AccessibilityTree, focus: Option<NodeId>) -> Vec
     for (node_id, entry) in tree.entries() {
         let checked = matches!(entry.role, Role::Checkbox | Role::Radio | Role::Switch)
             .then_some(entry.states.intersects(AxStates::CHECKED));
+        let mut labelled_by = None;
+        let mut controls = None;
+        let mut described_by = None;
+        let mut error_message = None;
+        for (rel, target) in tree.relations_of(node_id) {
+            let target_dom = node_dom_id(target);
+            match rel {
+                AxRelation::LabelledBy => labelled_by = Some(target_dom),
+                AxRelation::Controls => controls = Some(target_dom),
+                AxRelation::DescribedBy => described_by = Some(target_dom),
+                AxRelation::ErrorMessage => error_message = Some(target_dom),
+            }
+        }
+        let agent_actions = tree
+            .agent_actions(node_id)
+            .into_iter()
+            .map(|a| (a.name, a.description, a.risk))
+            .collect();
         nodes.push(AriaMirrorNode {
             id: format!("{}:{}", node_id.index, node_id.generation),
+            dom_id: node_dom_id(node_id),
             role: role_to_aria(entry.role),
             label: entry.name.clone(),
             focused: focus == Some(node_id) || entry.states.intersects(AxStates::FOCUSED),
             disabled: entry.states.intersects(AxStates::DISABLED),
             checked,
+            live_region: tree.live_region(node_id),
+            labelled_by,
+            controls,
+            described_by,
+            error_message,
+            agent_actions,
         });
     }
     nodes
@@ -79,6 +154,7 @@ pub fn build_aria_mirror(tree: &AccessibilityTree, focus: Option<NodeId>) -> Vec
 /// 将单条镜像节点属性幂等写入 DOM 元素,并清理已失效的可选属性。
 #[cfg(target_arch = "wasm32")]
 fn apply_aria_attributes(el: &web_sys::Element, node: &AriaMirrorNode) {
+    let _ = el.set_attribute("id", &node.dom_id);
     let _ = el.set_attribute("data-forma-id", &node.id);
     let _ = el.set_attribute("role", node.role);
     let _ = el.set_attribute("aria-label", &node.label);
@@ -91,6 +167,37 @@ fn apply_aria_attributes(el: &web_sys::Element, node: &AriaMirrorNode) {
         let _ = el.set_attribute("aria-checked", if checked { "true" } else { "false" });
     } else {
         let _ = el.remove_attribute("aria-checked");
+    }
+    match node.live_region {
+        LiveRegion::Off => {
+            let _ = el.remove_attribute("aria-live");
+        }
+        LiveRegion::Polite => {
+            let _ = el.set_attribute("aria-live", "polite");
+        }
+        LiveRegion::Assertive => {
+            let _ = el.set_attribute("aria-live", "assertive");
+        }
+    }
+    for (attr, val) in [
+        ("aria-labelledby", node.labelled_by.as_deref()),
+        ("aria-controls", node.controls.as_deref()),
+        ("aria-describedby", node.described_by.as_deref()),
+        ("aria-errormessage", node.error_message.as_deref()),
+    ] {
+        if let Some(idref) = val {
+            let _ = el.set_attribute(attr, idref);
+        } else {
+            let _ = el.remove_attribute(attr);
+        }
+    }
+    if node.agent_actions.is_empty() {
+        let _ = el.remove_attribute("data-forma-agent-actions");
+    } else {
+        let _ = el.set_attribute(
+            "data-forma-agent-actions",
+            &format_agent_actions_csv(&node.agent_actions),
+        );
     }
     if node.focused {
         let _ = el.set_attribute("tabindex", "0");
@@ -196,5 +303,88 @@ mod tests {
     fn role_to_aria_maps_text_to_valid_wai_aria_role() {
         assert_eq!(role_to_aria(Role::Text), "paragraph");
         assert_ne!(role_to_aria(Role::Text), "text");
+    }
+
+    #[test]
+    fn aria_mirror_propagates_live_relations_agent_actions_and_validates_reverse_action() {
+        let mut tree = AccessibilityTree::default();
+        let btn = NodeId {
+            index: 1,
+            generation: 2,
+        };
+        let lbl = NodeId {
+            index: 2,
+            generation: 2,
+        };
+        let ctrl = NodeId {
+            index: 3,
+            generation: 2,
+        };
+        let desc = NodeId {
+            index: 4,
+            generation: 2,
+        };
+        let err = NodeId {
+            index: 5,
+            generation: 2,
+        };
+        for (id, role, name) in [
+            (btn, Role::Button, "Submit"),
+            (lbl, Role::Text, "Title"),
+            (ctrl, Role::TabPanel, "Panel"),
+            (desc, Role::Text, "Hint"),
+            (err, Role::Text, "Err"),
+        ] {
+            tree.register(id, role, name).unwrap();
+        }
+        tree.set_live_region(btn, Some(LiveRegion::Assertive));
+        tree.set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::Controls, Some(ctrl))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        tree.set_agent_actions(
+            btn,
+            vec![
+                forma_kernel::AxAgentAction {
+                    name: String::from("zeta"),
+                    description: String::from("z"),
+                    risk: RiskTier::Destructive,
+                },
+                forma_kernel::AxAgentAction {
+                    name: String::from("alpha"),
+                    description: String::from("a"),
+                    risk: RiskTier::ReadOnly,
+                },
+            ],
+        );
+
+        let mirror = build_aria_mirror(&tree, Some(btn));
+        let m_btn = mirror.iter().find(|n| n.id == "1:2").unwrap();
+        assert_eq!(m_btn.dom_id, "forma-ax-1-2");
+        assert_eq!(m_btn.live_region, LiveRegion::Assertive);
+        assert_eq!(m_btn.labelled_by.as_deref(), Some("forma-ax-2-2"));
+        assert_eq!(m_btn.controls.as_deref(), Some("forma-ax-3-2"));
+        assert_eq!(m_btn.described_by.as_deref(), Some("forma-ax-4-2"));
+        assert_eq!(m_btn.error_message.as_deref(), Some("forma-ax-5-2"));
+        assert_eq!(
+            format_agent_actions_csv(&m_btn.agent_actions),
+            "alpha:read_only,zeta:destructive"
+        );
+        assert_eq!(
+            resolve_aria_action("1:2", &tree, forma_runtime::AxAction::Press),
+            Some((btn, forma_runtime::AxAction::Press))
+        );
+        assert_eq!(
+            resolve_aria_action("99:2", &tree, forma_runtime::AxAction::Press),
+            None
+        );
+        assert_eq!(
+            resolve_aria_action("1:99", &tree, forma_runtime::AxAction::Press),
+            None
+        );
     }
 }

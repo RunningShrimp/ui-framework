@@ -7,9 +7,16 @@ description = "Self-hosted FormaUI multi-platform Widgetbook workbench (SPEC-04-
 publish = false
 
 [features]
-default = ["ts", "cpu", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["ts", "cpu", "png", "system-fonts", "full-showcase", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 cpu = ["forma-platform/cpu"]
 gpu = ["forma-platform/gpu", "forma-render/gpu"]
+png = ["forma-render/png"]
+system-fonts = [
+    "forma-platform/system-fonts",
+    "forma-runtime/system-fonts",
+    "forma-text/system-fonts",
+]
+full-showcase = ["dep:forma-syntax"]
 ts = ["dep:forma-runtime-ts"]
 gtk = ["forma-platform/gtk"]
 linux-wayland = ["forma-platform/linux-wayland"]
@@ -30,16 +37,31 @@ embedded-cjk-font = [
     "forma-text/embedded-cjk-font",
 ]
 
+[[bin]]
+name = "forma-workbench"
+path = "src/main.rs"
+required-features = ["png"]
+
+[[example]]
+name = "wave10_gallery"
+path = "examples/wave10_gallery.rs"
+required-features = ["png", "full-showcase"]
+
+[[test]]
+name = "spec04_workbench"
+path = "tests/spec04_workbench.rs"
+required-features = ["png", "full-showcase"]
+
 [dependencies]
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-layout = { path = "../../crates/forma-layout" }
 forma-platform = { path = "../../crates/forma-platform", default-features = false }
-forma-render = { path = "../../crates/forma-render" }
+forma-render = { path = "../../crates/forma-render", default-features = false, features = ["vello-cpu"] }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
 forma-runtime-ts = { path = "../../crates/forma-runtime-ts", optional = true }
-forma-syntax = { path = "../../packages/forma-syntax" }
+forma-syntax = { path = "../../packages/forma-syntax", optional = true }
 forma-text = { path = "../../crates/forma-text", default-features = false }
 serde_json = "1"
 

@@ -1,7 +1,66 @@
 #if canImport(UIKit)
+import FormaUniFFI
 import Foundation
 import QuartzCore
 import UIKit
+
+private func simAppendU16(_ out: inout [UInt8], _ value: UInt16) {
+    withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
+}
+
+private func simAppendU32(_ out: inout [UInt8], _ value: UInt32) {
+    withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
+}
+
+private func simAppendF32(_ out: inout [UInt8], _ value: Float) {
+    simAppendU32(&out, value.bitPattern)
+}
+
+private func simAppendStr(_ out: inout [UInt8], _ text: String) {
+    let utf8 = Array(text.utf8)
+    simAppendU32(&out, UInt32(utf8.count))
+    out.append(contentsOf: utf8)
+}
+
+private func makeSimFuicTextInputBatch(text: String = "Hi", label: String = "Name") -> Data {
+    var body: [UInt8] = []
+    let commandCount: UInt32 = 7
+
+    // 1. CreateNode(id=1, View, key="root")
+    body.append(0x01); simAppendU32(&body, 1); body.append(0); body.append(1); simAppendStr(&body, "root")
+    // 2. SetModifiers(id=1, Replace, 5 ops: Width, Height, Padding, Direction=Column, AxRole=Generic)
+    body.append(0x02); simAppendU32(&body, 1); body.append(0); simAppendU32(&body, 5)
+    body.append(0x01); body.append(0); simAppendF32(&body, 320)
+    body.append(0x02); body.append(0); simAppendF32(&body, 160)
+    body.append(0x06); simAppendF32(&body, 16); simAppendF32(&body, 16); simAppendF32(&body, 16); simAppendF32(&body, 16)
+    body.append(0x09); body.append(1)
+    body.append(contentsOf: [0x50, 0])
+
+    // 3. CreateNode(id=2, Input, key="name-input")
+    body.append(0x01); simAppendU32(&body, 2); body.append(3); body.append(1); simAppendStr(&body, "name-input")
+    // 4. SetModifiers(id=2, Replace, 7 ops: Width, Height, Bg, Fg, AxRole=TextInput, AxName, Focusable)
+    body.append(0x02); simAppendU32(&body, 2); body.append(0); simAppendU32(&body, 7)
+    body.append(0x01); body.append(0); simAppendF32(&body, 240)
+    body.append(0x02); body.append(0); simAppendF32(&body, 40)
+    body.append(contentsOf: [0x10, 0, 255, 255, 255, 255])
+    body.append(contentsOf: [0x11, 0, 17, 24, 39, 255])
+    body.append(contentsOf: [0x50, 2])
+    body.append(0x51); simAppendStr(&body, label)
+    body.append(contentsOf: [0x55, 1])
+
+    // 5. SetText(id=2, text, Body=3, multiline=false)
+    body.append(0x03); simAppendU32(&body, 2); simAppendStr(&body, text); simAppendU16(&body, 3); body.append(0)
+    // 6. InsertChild(parent=1, child=2, index=nil)
+    body.append(0x04); simAppendU32(&body, 1); simAppendU32(&body, 2); body.append(0)
+    // 7. Commit(root=1)
+    body.append(0x0A); simAppendU32(&body, 1)
+
+    var out: [UInt8] = Array("FUIC".utf8)
+    out.append(contentsOf: [2, 0])
+    simAppendU32(&out, commandCount)
+    out.append(contentsOf: body)
+    return Data(out)
+}
 
 @MainActor
 private func runProbe() {
@@ -246,6 +305,137 @@ private func runProbe() {
         }
         expect(button.accessibilityActivate(), "custom onAccessibilityActivate returns true")
         expect(callbackNodeId == 101, "custom onAccessibilityActivate receives node 101")
+    }
+
+    // 5b. UITextInput geometry pre-sync, post-sync, multi-line selection, NaN closestPosition, ProMotion 120Hz, IosSurface bridge
+    let preCaret = view.caretRect(for: view.beginningOfDocument)
+    let preFirst = view.firstRect(for: FormaTextRange(startOffset: 0, endOffset: 2))
+    expect(preCaret != .zero && preCaret.width > 0 && preCaret.height > 0, "pre-sync caretRect is non-zero")
+    expect(preFirst != .zero && preFirst.width > 0 && preFirst.height > 0, "pre-sync firstRect is non-zero")
+    expect(
+        view.selectionRects(for: FormaTextRange(startOffset: 0, endOffset: 0)).isEmpty,
+        "pre-sync empty selectionRects returns []"
+    )
+    expect(
+        view.selectionRects(for: FormaTextRange(startOffset: 0, endOffset: 2)).count == 1,
+        "pre-sync non-empty selectionRects returns safe default rect"
+    )
+
+    let line1 = FormaTextRectEntry(
+        rect: FormaRect(x: 12, y: 24, width: 100, height: 22),
+        utf16Start: 0,
+        utf16End: 5,
+        containsStart: true,
+        containsEnd: false,
+        isRightToLeft: false
+    )
+    let line2 = FormaTextRectEntry(
+        rect: FormaRect(x: 12, y: 46, width: 64, height: 22),
+        utf16Start: 5,
+        utf16End: 10,
+        containsStart: false,
+        containsEnd: true,
+        isRightToLeft: false
+    )
+    let syncedSnap = FormaTextGeometrySnapshot(
+        nodeId: 77,
+        text: "Hello\ntest",
+        caretUtf16Offset: 2,
+        caretRect: FormaRect(x: 34, y: 24, width: 2, height: 22),
+        selectionUtf16Range: NSRange(location: 1, length: 7),
+        selectionRects: [line1, line2],
+        glyphRects: [
+            FormaTextGlyphBounds(utf16Start: 0, utf16End: 1, rect: FormaRect(x: 12, y: 24, width: 10, height: 22)),
+            FormaTextGlyphBounds(utf16Start: 1, utf16End: 2, rect: FormaRect(x: 22, y: 24, width: 10, height: 22)),
+        ]
+    )
+    do {
+        try registry.updateTextGeometry(sceneId: sceneId, snapshot: syncedSnap)
+        passedChecks += 1
+    } catch {
+        expect(false, "updateTextGeometry failed: \(error)")
+        return
+    }
+    let postCaret = view.caretRect(for: FormaTextPosition(offset: 2))
+    expect(postCaret == CGRect(x: 34, y: 24, width: 2, height: 22), "post-sync caretRect matches synced geometry")
+    let postRange = FormaTextRange(startOffset: 1, endOffset: 8)
+    let postFirst = view.firstRect(for: postRange)
+    expect(postFirst == CGRect(x: 12, y: 24, width: 100, height: 22), "post-sync firstRect matches line 1")
+    let postSel = view.selectionRects(for: postRange)
+    expect(postSel.count == 2, "multi-line selectionRects returns both lines")
+    expect(
+        postSel.first?.containsStart == true && postSel.last?.containsEnd == true,
+        "multi-line selectionRects preserves start/end markers"
+    )
+    expect(view.closestPosition(to: CGPoint(x: CGFloat.nan, y: 24)) == nil, "closestPosition returns nil for NaN")
+    if let hitPos = view.closestPosition(to: CGPoint(x: 25, y: 30)) as? FormaTextPosition {
+        expect(hitPos.offset == 1, "closestPosition resolves finite glyph hit offset")
+    } else {
+        expect(false, "closestPosition returned nil for finite glyph hit")
+    }
+    if let clampedPos = view.closestPosition(
+        to: CGPoint(x: 25, y: 30),
+        within: FormaTextRange(startOffset: 3, endOffset: 6)
+    ) as? FormaTextPosition {
+        expect(clampedPos.offset == 3, "closestPosition(to:within:) clamps offset into range")
+    } else {
+        expect(false, "closestPosition(to:within:) returned nil")
+    }
+
+    let range = FormaDisplayLinkPacer.preferredFrameRateRange
+    expect(range.minimum == 60 && range.maximum == 120 && range.preferred == 120, "ProMotion range is 60..=120/120")
+    let dummyLink = CADisplayLink(target: view, selector: #selector(UIView.setNeedsDisplay as (UIView) -> () -> Void))
+    FormaMetalView.applyPreferredFrameRateRange(to: dummyLink)
+    expect(
+        dummyLink.preferredFrameRateRange.maximum == 120 && dummyLink.preferredFrameRateRange.preferred == 120,
+        "CADisplayLink applies 120Hz preferredFrameRateRange"
+    )
+    dummyLink.invalidate()
+
+    do {
+        let bridge = try FormaUniffiBridge(width: 390, height: 844, platform: .ios)
+        expect(try bridge.iosSurface.platformSupported(), "FormaIosSurfaceBridge reports platformSupported == true on iOS Simulator")
+        expect(try bridge.iosSurface.capabilitiesBits() != 0, "FormaIosSurfaceBridge reports non-zero capabilities on iOS Simulator")
+        _ = try bridge.applyFuic(makeSimFuicTextInputBatch(text: "Hi", label: "Name"))
+        _ = try bridge.tick()
+        try bridge.session.dispatchKey(
+            key: .tab,
+            pressed: true,
+            modifiers: FfiModifiers(shift: false, ctrl: false, alt: false, meta: false)
+        )
+        _ = try bridge.tick()
+        try bridge.syncInto(registry: registry, sceneId: sceneId)
+        view.uniffiBridge = bridge
+
+        if let liveSession = registry.scene(id: sceneId),
+           let liveAx = liveSession.axNodes.first(where: { $0.role == .textField }),
+           let liveGeom = liveSession.textGeometry {
+            expect(liveAx.label == "Name" && liveAx.focused, "live Rust AX JSON decodes focused TextInput")
+            expect(liveGeom.text == "Hi", "live Rust text geometry preserves text content")
+            let liveCaret = view.caretRect(for: view.beginningOfDocument)
+            let liveFirst = view.firstRect(for: FormaTextRange(startOffset: 0, endOffset: 2))
+            expect(liveCaret != .zero && liveCaret.width > 0 && liveCaret.height > 0, "live synced caretRect is non-zero")
+            expect(liveFirst != .zero && liveFirst.width > 0 && liveFirst.height > 0, "live synced firstRect is non-zero")
+            expect(
+                view.closestPosition(to: CGPoint(x: CGFloat.nan, y: liveCaret.midY)) == nil,
+                "live uniffiBridge closestPosition returns nil for NaN"
+            )
+            if let liveHit = view.closestPosition(to: CGPoint(x: liveCaret.minX, y: liveCaret.midY)) as? FormaTextPosition {
+                expect(
+                    liveHit.offset >= 0 && liveHit.offset <= liveGeom.text.utf16.count,
+                    "live uniffiBridge closestPosition resolves valid finite UTF-16 offset"
+                )
+            } else {
+                expect(false, "live uniffiBridge closestPosition returned nil for finite caret point")
+            }
+        } else {
+            expect(false, "live syncInto missing focused textField AX node or textGeometry")
+        }
+        view.uniffiBridge = nil
+        passedChecks += 1
+    } catch {
+        expect(false, "FormaUniffiBridge simulator check failed: \(error)")
+        return
     }
 
     // 6. Teardown

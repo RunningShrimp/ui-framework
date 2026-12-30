@@ -91,6 +91,13 @@ pub enum FormaError {
         /// 失败原因(人类可读,不参与匹配)。
         reason: alloc::string::String,
     },
+    /// 操作系统原生 API 错误(保留原始平台错误码,如 Win32 `CommDlgExtendedError`)。
+    Platform {
+        /// 平台错误码(如 `FNERR_BUFFERTOOSMALL = 0x3003`)。
+        code: u32,
+        /// 人类可读诊断信息。
+        message: alloc::string::String,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -153,6 +160,9 @@ impl fmt::Display for FormaError {
                 node.index, node.generation
             ),
             Self::InvalidOperation { reason } => write!(f, "invalid operation: {reason}"),
+            Self::Platform { code, message } => {
+                write!(f, "platform error (0x{code:04x}): {message}")
+            }
             Self::ApprovalQueueFull { limit } => {
                 write!(f, "HITL pending approval queue full (limit={limit})")
             }

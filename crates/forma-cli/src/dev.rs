@@ -1,22 +1,26 @@
-//! `forma dev`: zero-dependency mtime watcher for Rust rebuild/restart and workbench launch (`SPEC-V2-05` §3.2.1).
+//! `forma dev`: zero-dependency mtime watcher for stateful hot reload, Rust rebuild/restart, and workbench launch (`SPEC-V2-05` §3.2.1, `SPEC-V4-05-R4`).
 //!
 //! - Uses stdlib `std::fs::metadata().modified()` polling (default `200 ms`, zero new deps).
 //! - Rust source changes trigger incremental `cargo build` and restart preserving `--attach-port`.
-//! - Forma-TS / DTCG token changes are reported honestly (no live `hot_reload.*` RPC server exists yet).
+//! - `.js`/`.mjs`/JS-compatible `.ts`/`.tsx` and DTCG `.json` changes dispatch `dev/reload_script`
+//!   over the existing `forma attach` IPC transport (production `TsRuntime` executes JS only;
+//!   `.ts`/`.tsx` syntax errors emit a JS-only diagnostic hint, and `.fuic` binary IR is skipped).
 //! - `--workbench` spawns the outer `forma-workbench` binary (`cargo run -p forma-workbench`)
 //!   without linking it into `forma-cli`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, SystemTime};
 
 use clap::{Args, Parser};
+use serde_json::{Map, Value, json};
 
-use crate::attach::{self, AttachTarget, DEFAULT_ATTACH_TOKEN_ENV};
-use crate::{CliError, EXIT_IO, EXIT_OK, EXIT_USAGE};
+use crate::attach::{self, AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, ProtocolSession};
+use crate::{CliError, EXIT_IO, EXIT_OK, EXIT_SECURITY, EXIT_USAGE};
 
 /// CLI arguments for `forma dev` (`clap` derive).
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -54,6 +58,25 @@ pub struct DevArgs {
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
 /// Maximum directory recursion depth for the mtime watcher (guards against deep trees).
 pub const MAX_WATCH_DEPTH: usize = 32;
+/// JSON-RPC 2.0 method name for stateful hot reload (`SPEC-V4-05-R4`).
+pub const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
+/// Maximum inline JS/TS bundle size accepted per reload (512 KiB; matches `forma-runtime-ts`).
+pub const MAX_RELOAD_BUNDLE_BYTES: usize = 512 * 1024;
+/// Maximum inline DTCG 2025.10 JSON override accepted per reload (128 KiB; matches `forma-runtime-ts`).
+pub const MAX_RELOAD_DTCG_BYTES: usize = 128 * 1024;
+/// Read/write timeout applied to `dev/reload_script` RPCs (matches `LiveAxBridge::REPLY_WAIT_TIMEOUT`).
+pub const DEV_RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result emitted by [`run_dev_with_events`] for structured logging and deterministic tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevReloadEvent {
+    /// Changed file path label sent to the host (script path when script + tokens are batched).
+    pub path: PathBuf,
+    /// Classified change kind (`TsScript` or `Tokens`).
+    pub kind: ChangeKind,
+    /// RPC result JSON on transport success, or error message when dispatch/validation failed.
+    pub outcome: Result<Value, String>,
+}
 
 /// Configuration for `forma dev`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,11 +369,428 @@ fn rebuild_and_restart(cfg: &DevConfig, child: &mut ManagedChild) -> Result<(), 
     Ok(())
 }
 
-/// Run the `forma dev` loop (or delegate to `forma-workbench` when `--workbench` is set).
+/// Safely read a watched file bounded to `max_bytes`, rejecting symlinks, traversal escapes
+/// outside `watch_roots`, and (on Unix) post-stat symlink swaps without `libc`/`unsafe`.
 ///
-/// `managed_child` tracks restarted Rust app binaries (preserving `FORMA_ATTACH_PORT`) and is
-/// killed/reaped automatically on drop.
-pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
+/// Note: Windows relies on `symlink_metadata`, `canonicalize`, and bounded read (no Unix `dev`/`ino`).
+pub fn read_watched_file_bounded(
+    path: &Path,
+    watch_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<String, CliError> {
+    read_watched_file_opt(path, watch_roots, max_bytes)?.ok_or_else(|| {
+        CliError::new(
+            EXIT_IO,
+            format!("watched file disappeared: {}", path.display()),
+        )
+    })
+}
+
+fn read_watched_file_opt(
+    path: &Path,
+    watch_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Option<String>, CliError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!("stat {}: {err}", path.display()),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "refusing to read symlink or non-regular file {}",
+                path.display()
+            ),
+        ));
+    }
+    let canon = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!("canonicalize {}: {err}", path.display()),
+            ));
+        }
+    };
+    if !watch_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "refusing to read {} outside configured watch roots",
+                path.display()
+            ),
+        ));
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!("open {}: {err}", path.display()),
+            ));
+        }
+    };
+    let file_meta = file
+        .metadata()
+        .map_err(|err| CliError::new(EXIT_IO, format!("fstat {}: {err}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != file_meta.dev() || meta.ino() != file_meta.ino() {
+            return Err(CliError::new(
+                EXIT_SECURITY,
+                format!("refusing to read {} after path swap", path.display()),
+            ));
+        }
+    }
+    if file_meta.len() > max_bytes as u64 {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "watched file {} exceeds {max_bytes} byte limit",
+                path.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| CliError::new(EXIT_IO, format!("read {}: {err}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "watched file {} exceeds {max_bytes} byte limit",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| CliError::new(EXIT_IO, format!("read UTF-8 {}: {err}", path.display())))
+}
+
+/// Send a single `dev/reload_script` RPC to `target` over `attach::ProtocolSession`
+/// using [`DEV_RELOAD_TIMEOUT`] (`5s`), verifying the encoded JSON request fits within
+/// [`attach::MAX_PROTOCOL_LINE_BYTES`] (`1 MiB`).
+pub fn send_reload_script(
+    target: &AttachTarget,
+    bundle: Option<&str>,
+    dtcg_json: Option<&str>,
+    path_label: Option<&str>,
+) -> Result<Value, CliError> {
+    if bundle.is_none() && dtcg_json.is_none() {
+        return Err(CliError::usage(
+            "dev/reload_script requires at least one of bundle or dtcg_json",
+        ));
+    }
+    if let Some(b) = bundle
+        && b.len() > MAX_RELOAD_BUNDLE_BYTES
+    {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("bundle exceeds {MAX_RELOAD_BUNDLE_BYTES} byte limit"),
+        ));
+    }
+    if let Some(d) = dtcg_json
+        && d.len() > MAX_RELOAD_DTCG_BYTES
+    {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("dtcg_json exceeds {MAX_RELOAD_DTCG_BYTES} byte limit"),
+        ));
+    }
+    let mut params_obj = Map::new();
+    if let Some(b) = bundle {
+        params_obj.insert("bundle".to_owned(), Value::String(b.to_owned()));
+    }
+    if let Some(d) = dtcg_json {
+        params_obj.insert("dtcg_json".to_owned(), Value::String(d.to_owned()));
+    }
+    if let Some(p) = path_label {
+        params_obj.insert("path".to_owned(), Value::String(p.to_owned()));
+    }
+    let params = Value::Object(params_obj);
+    // Use `u64::MAX` for the preflight envelope check so actual session IDs never push past 1 MiB.
+    let probe = json!({
+        "jsonrpc": "2.0",
+        "id": u64::MAX,
+        "method": METHOD_DEV_RELOAD_SCRIPT,
+        "params": &params,
+    });
+    let probe_len = serde_json::to_vec(&probe)
+        .map_err(|err| CliError::usage(format!("encode dev/reload_script request: {err}")))?
+        .len()
+        .saturating_add(1);
+    if probe_len > attach::MAX_PROTOCOL_LINE_BYTES {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "encoded dev/reload_script request ({probe_len} bytes) exceeds {} byte limit",
+                attach::MAX_PROTOCOL_LINE_BYTES
+            ),
+        ));
+    }
+    let mut session = ProtocolSession::connect_with_timeout(target, DEV_RELOAD_TIMEOUT)?;
+    session.send_request(METHOD_DEV_RELOAD_SCRIPT, params)
+}
+
+fn canonical_watch_roots(watch_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    watch_dirs
+        .iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .collect()
+}
+
+fn is_fuic_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fuic"))
+}
+
+fn emit_reload_event(event_tx: Option<&SyncSender<DevReloadEvent>>, event: DevReloadEvent) {
+    if let Some(tx) = event_tx {
+        let _ = tx.send(event);
+    }
+}
+
+fn log_reload_outcome(path: &Path, outcome: &Result<Value, String>) {
+    match outcome {
+        Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+            eprintln!(
+                "forma dev: reloaded {} in {}ms (pid={}, restored={}, skipped={}, tokens_applied={})",
+                path.display(),
+                val.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+                val.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                val.get("restored").and_then(Value::as_u64).unwrap_or(0),
+                val.get("skipped").and_then(Value::as_u64).unwrap_or(0),
+                val.get("tokens_applied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+        }
+        Ok(val) => {
+            let err_obj = val.get("error");
+            let stage = err_obj
+                .and_then(|e| e.get("stage"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let message = err_obj
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("reload rejected");
+            let stack = err_obj
+                .and_then(|e| e.get("stack"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            eprintln!(
+                "forma dev: hot-reload error for {} [stage={stage}] in {}ms (pid={} kept alive): {message}",
+                path.display(),
+                val.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0),
+                val.get("pid").and_then(Value::as_u64).unwrap_or(0),
+            );
+            if !stack.is_empty() {
+                eprintln!("{stack}");
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "forma dev: hot-reload failed for {} (continuing watch): {err}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn dispatch_single_reload(
+    target: &AttachTarget,
+    path: PathBuf,
+    kind: ChangeKind,
+    bundle: Option<&str>,
+    dtcg_json: Option<&str>,
+    event_tx: Option<&SyncSender<DevReloadEvent>>,
+) {
+    let label = path.display().to_string();
+    let outcome =
+        send_reload_script(target, bundle, dtcg_json, Some(&label)).map_err(|e| e.message);
+    log_reload_outcome(&path, &outcome);
+    emit_reload_event(
+        event_tx,
+        DevReloadEvent {
+            path,
+            kind,
+            outcome,
+        },
+    );
+}
+
+fn dispatch_dev_changes(
+    cfg: &DevConfig,
+    changes: &[FileChange],
+    managed_child: &mut ManagedChild,
+    event_tx: Option<&SyncSender<DevReloadEvent>>,
+) {
+    if changes.iter().any(|c| c.kind == ChangeKind::RustSource) {
+        if let Err(err) = rebuild_and_restart(cfg, managed_child) {
+            eprintln!(
+                "forma dev: rust rebuild failed (continuing watch): {}",
+                err.message
+            );
+        }
+        return;
+    }
+
+    let mut text_scripts = Vec::new();
+    let mut token_files = Vec::new();
+    for change in changes {
+        match change.kind {
+            ChangeKind::TsScript if is_fuic_path(&change.path) => {
+                eprintln!(
+                    "forma dev: skipping binary FUIC v2 IR {} (not JS source; rebuild or supply JS bundle)",
+                    change.path.display()
+                );
+            }
+            ChangeKind::TsScript => text_scripts.push(change.path.clone()),
+            ChangeKind::Tokens => token_files.push(change.path.clone()),
+            ChangeKind::RustSource => {}
+        }
+    }
+    if text_scripts.is_empty() && token_files.is_empty() {
+        return;
+    }
+    let Some(ref target) = cfg.attach else {
+        for path in text_scripts.iter().chain(token_files.iter()) {
+            eprintln!(
+                "forma dev: detected change {} (no --attach/--attach-port configured)",
+                path.display()
+            );
+        }
+        return;
+    };
+
+    let watch_roots = canonical_watch_roots(&cfg.watch_dirs);
+    let mut ready_scripts: Vec<(PathBuf, String)> = Vec::new();
+    for path in text_scripts {
+        match read_watched_file_opt(&path, &watch_roots, MAX_RELOAD_BUNDLE_BYTES) {
+            Ok(Some(content)) => ready_scripts.push((path, content)),
+            Ok(None) => {
+                eprintln!("forma dev: skipping vanished file {}", path.display());
+            }
+            Err(err) => {
+                let outcome = Err(err.message);
+                log_reload_outcome(&path, &outcome);
+                emit_reload_event(
+                    event_tx,
+                    DevReloadEvent {
+                        path,
+                        kind: ChangeKind::TsScript,
+                        outcome,
+                    },
+                );
+            }
+        }
+    }
+    let mut ready_tokens: Vec<(PathBuf, String)> = Vec::new();
+    for path in token_files {
+        match read_watched_file_opt(&path, &watch_roots, MAX_RELOAD_DTCG_BYTES) {
+            Ok(Some(content)) => ready_tokens.push((path, content)),
+            Ok(None) => {
+                eprintln!("forma dev: skipping vanished file {}", path.display());
+            }
+            Err(err) => {
+                let outcome = Err(err.message);
+                log_reload_outcome(&path, &outcome);
+                emit_reload_event(
+                    event_tx,
+                    DevReloadEvent {
+                        path,
+                        kind: ChangeKind::Tokens,
+                        outcome,
+                    },
+                );
+            }
+        }
+    }
+
+    if !ready_scripts.is_empty() && !ready_tokens.is_empty() {
+        let Some((last_script_path, last_script)) = ready_scripts.pop() else {
+            return;
+        };
+        let Some((_last_tok_path, last_tok)) = ready_tokens.pop() else {
+            return;
+        };
+        for (tok_path, tok_json) in ready_tokens {
+            dispatch_single_reload(
+                target,
+                tok_path,
+                ChangeKind::Tokens,
+                None,
+                Some(&tok_json),
+                event_tx,
+            );
+        }
+        for (script_path, script) in ready_scripts {
+            dispatch_single_reload(
+                target,
+                script_path,
+                ChangeKind::TsScript,
+                Some(&script),
+                None,
+                event_tx,
+            );
+        }
+        dispatch_single_reload(
+            target,
+            last_script_path,
+            ChangeKind::TsScript,
+            Some(&last_script),
+            Some(&last_tok),
+            event_tx,
+        );
+    } else {
+        for (tok_path, tok_json) in ready_tokens {
+            dispatch_single_reload(
+                target,
+                tok_path,
+                ChangeKind::Tokens,
+                None,
+                Some(&tok_json),
+                event_tx,
+            );
+        }
+        for (script_path, script) in ready_scripts {
+            dispatch_single_reload(
+                target,
+                script_path,
+                ChangeKind::TsScript,
+                Some(&script),
+                None,
+                event_tx,
+            );
+        }
+    }
+}
+
+/// Run the `forma dev` watcher until `stop_rx` receives or disconnects.
+///
+/// Handles `cfg.workbench == true` early (before canonicalizing watch dirs or signaling
+/// `ready_tx`), signals `ready_tx` (ignoring `Disconnected`) after capturing the baseline
+/// [`MtimeSnapshot`], and sends each dispatched hot-reload result to `event_tx` when provided.
+pub fn run_dev_with_events(
+    cfg: &DevConfig,
+    stop_rx: &Receiver<()>,
+    ready_tx: Option<&SyncSender<()>>,
+    event_tx: Option<&SyncSender<DevReloadEvent>>,
+) -> Result<(String, i32), CliError> {
     validate(cfg).map_err(CliError::usage)?;
     if cfg.workbench {
         let code = spawn_workbench(cfg)?;
@@ -360,34 +800,30 @@ pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
     let mut snapshot = MtimeSnapshot::capture(&cfg.watch_dirs);
     let mut managed_child = ManagedChild(None);
     let interval = Duration::from_millis(cfg.poll_interval_ms);
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
 
     loop {
-        thread::sleep(interval);
+        match stop_rx.recv_timeout(interval) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok((String::new(), EXIT_OK)),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
         let changes = poll_changes(&mut snapshot, &cfg.watch_dirs);
         if changes.is_empty() {
             continue;
         }
-        let mut needs_rust_rebuild = false;
-        for change in changes {
-            match change.kind {
-                ChangeKind::TsScript | ChangeKind::Tokens => {
-                    eprintln!(
-                        "forma dev: detected change {} (no live hot-reload RPC available; rebuild/restart required)",
-                        change.path.display()
-                    );
-                }
-                ChangeKind::RustSource => {
-                    needs_rust_rebuild = true;
-                }
-            }
-        }
-        if needs_rust_rebuild && let Err(err) = rebuild_and_restart(cfg, &mut managed_child) {
-            eprintln!(
-                "forma dev: rust rebuild failed (continuing watch): {}",
-                err.message
-            );
-        }
+        dispatch_dev_changes(cfg, &changes, &mut managed_child, event_tx);
     }
+}
+
+/// Run the `forma dev` loop (or delegate to `forma-workbench` when `--workbench` is set).
+///
+/// `managed_child` tracks restarted Rust app binaries (preserving `FORMA_ATTACH_PORT`) and is
+/// killed/reaped automatically on drop.
+pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
+    let (_tx, rx) = mpsc::channel();
+    run_dev_with_events(cfg, &rx, None, None)
 }
 
 /// Format a brief startup line for tests and CLI output.
@@ -451,7 +887,7 @@ mod tests {
         assert!(poll_changes(&mut snap, std::slice::from_ref(&dir)).is_empty());
 
         // Sleep briefly to guarantee filesystem mtime advances across coarse clocks.
-        thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
         let start = SystemTime::now();
         while fs::metadata(&ts_path).unwrap().modified().unwrap() <= snap.entries[&ts_path]
             && start.elapsed().unwrap() < Duration::from_secs(2)
@@ -459,7 +895,7 @@ mod tests {
             fs::write(&ts_path, "export const count = 2;\n").unwrap();
             fs::write(&tok_path, "{\"$id\":\"brand\",\"v\":2}\n").unwrap();
             fs::write(&rs_path, "fn main() { let _ = 1; }\n").unwrap();
-            thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(15));
         }
 
         let changes = poll_changes(&mut snap, std::slice::from_ref(&dir));
@@ -557,5 +993,58 @@ mod tests {
             "{argv:?}"
         );
         assert!(parse_args(&["--mcp".into()]).is_err());
+    }
+
+    #[test]
+    fn read_watched_file_bounded_blocks_symlink_escape_and_oversize() {
+        let dir = temp_dir("bounded-root");
+        let outside = temp_dir("bounded-out");
+        let root = fs::canonicalize(&dir).unwrap();
+        let valid = dir.join("app.js");
+        fs::write(&valid, "console.log('ok');").unwrap();
+        assert_eq!(
+            read_watched_file_bounded(&valid, std::slice::from_ref(&root), 1024).unwrap(),
+            "console.log('ok');"
+        );
+
+        let big = dir.join("big.js");
+        fs::write(&big, "a".repeat(MAX_RELOAD_BUNDLE_BYTES + 1)).unwrap();
+        let big_err =
+            read_watched_file_bounded(&big, std::slice::from_ref(&root), MAX_RELOAD_BUNDLE_BYTES)
+                .unwrap_err();
+        assert_eq!(big_err.code, crate::EXIT_SECURITY, "{big_err:?}");
+
+        #[cfg(unix)]
+        {
+            let secret = outside.join("secret.js");
+            fs::write(&secret, "secret").unwrap();
+            let link = dir.join("escape.js");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let link_err =
+                read_watched_file_bounded(&link, std::slice::from_ref(&root), 1024).unwrap_err();
+            assert_eq!(link_err.code, crate::EXIT_SECURITY, "{link_err:?}");
+        }
+
+        // Escaped JSON envelope exceeding MAX_PROTOCOL_LINE_BYTES (1 MiB) is rejected pre-IPC.
+        let escaped_bundle = "\n".repeat(MAX_RELOAD_BUNDLE_BYTES);
+        let target = AttachTarget::LoopbackTcp {
+            addr: "127.0.0.1:1".to_owned(),
+            token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
+        };
+        let oversized_rpc = send_reload_script(
+            &target,
+            Some(&escaped_bundle),
+            Some(&"\n".repeat(MAX_RELOAD_DTCG_BYTES)),
+            Some("app.js"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            oversized_rpc.code,
+            crate::EXIT_SECURITY,
+            "{oversized_rpc:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside);
     }
 }

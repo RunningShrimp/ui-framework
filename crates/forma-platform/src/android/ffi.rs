@@ -25,6 +25,44 @@ pub type AInputQueue = c_void;
 /// 不透明句柄:`AInputEvent`。
 pub type AInputEvent = c_void;
 
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __system_property_get(
+        name: *const core::ffi::c_char,
+        value: *mut core::ffi::c_char,
+    ) -> core::ffi::c_int;
+}
+
+/// 读取 Android 系统属性 `persist.sys.locale` / `ro.product.locale`（零 `libc` 依赖）。
+#[cfg(target_os = "android")]
+pub(crate) fn query_system_locale() -> Option<String> {
+    const PROP_VALUE_MAX: usize = 92;
+    for prop in [c"persist.sys.locale", c"ro.product.locale"] {
+        let mut buf = [0u8; PROP_VALUE_MAX];
+        // SAFETY: `prop` is a static NUL-terminated C string and `buf` holds `PROP_VALUE_MAX`
+        // (92) writable bytes as required by Android Bionic `__system_property_get`.
+        let len = unsafe {
+            __system_property_get(
+                prop.as_ptr().cast::<core::ffi::c_char>(),
+                buf.as_mut_ptr().cast::<core::ffi::c_char>(),
+            )
+        };
+        if len > 0 && (len as usize) < PROP_VALUE_MAX {
+            if let Ok(s) = std::str::from_utf8(&buf[..len as usize]) {
+                if !s.is_empty() {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn query_system_locale() -> Option<String> {
+    None
+}
+
 /// NDK `ARect`(供 `ANativeWindow_lock` 的 `in_out_dirty` 使用)。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,11 +224,10 @@ pub(crate) fn drain_input_queue(
                 event = ptr::null_mut();
                 continue;
             }
-            let translated = translate_event(event.cast_const(), id, map_key);
-            let handled = i32::from(translated.is_some());
-            if let Some(native) = translated {
-                out.push(native);
-            }
+            let mut translated = Vec::new();
+            translate_events(event.cast_const(), id, map_key, &mut translated);
+            let handled = i32::from(!translated.is_empty());
+            out.extend(translated);
             unsafe { AInputQueue_finishEvent(q, event, handled) };
         }
         event = ptr::null_mut();
@@ -345,39 +382,117 @@ pub(crate) fn blit_rows(
     Ok(())
 }
 
-/// 把一个 `AInputEvent` 翻译为 `Option<NativeEvent>`(未知按键返回 `None`)。
-fn translate_event(
+/// Translates an `AInputEvent` into one or more lossless multimodal `NativeEvent`s.
+fn translate_events(
     event: *const AInputEvent,
     id: WindowId,
     map_key: fn(i32) -> Option<forma_runtime::native::NativeKey>,
-) -> Option<NativeEvent> {
+    out: &mut Vec<NativeEvent>,
+) {
     if event.is_null() {
-        return None;
+        return;
     }
-    // SAFETY: `event` 由 `AInputQueue_getEvent` 返回且未 `finishEvent`。
+    // SAFETY: `event` originates from `AInputQueue_getEvent` before `finishEvent`; every
+    // pointer index passed to `AMotionEvent_get*` is bounds-checked against `pointer_count`.
     unsafe {
         let event_type = AInputEvent_getType(event);
         if event_type == AINPUT_EVENT_TYPE_MOTION {
-            let action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-            let x = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, 0);
-            let y = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0);
+            let raw_action = AMotionEvent_getAction(event);
+            let action = raw_action & AMOTION_EVENT_ACTION_MASK;
+            let count = AMotionEvent_getPointerCount(event);
+            if count == 0 {
+                return;
+            }
+            let push_sample = |idx: usize, ev_type: forma_kernel::EventType, out: &mut Vec<_>| {
+                let pointer_id = AMotionEvent_getPointerId(event, idx).max(0) as u32;
+                let tool = AMotionEvent_getToolType(event, idx);
+                let kind = match tool {
+                    AINPUT_TOOL_TYPE_STYLUS | AINPUT_TOOL_TYPE_ERASER => {
+                        forma_kernel::PointerKind::Pen
+                    }
+                    AINPUT_TOOL_TYPE_MOUSE => forma_kernel::PointerKind::Mouse,
+                    _ => forma_kernel::PointerKind::Touch,
+                };
+                let tilt_rad = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_TILT, idx);
+                let orient_rad =
+                    AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_ORIENTATION, idx);
+                let tilt_deg = tilt_rad.to_degrees();
+                let sample = forma_kernel::PointerSample {
+                    pointer_id,
+                    kind,
+                    button: if ev_type == forma_kernel::EventType::PointerMove {
+                        None
+                    } else {
+                        Some(forma_kernel::MouseButton::Primary)
+                    },
+                    buttons_mask: if ev_type == forma_kernel::EventType::PointerUp {
+                        0
+                    } else {
+                        0x01
+                    },
+                    x: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, idx),
+                    y: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, idx),
+                    pressure: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_PRESSURE, idx),
+                    tilt_x: tilt_deg * orient_rad.sin(),
+                    tilt_y: tilt_deg * orient_rad.cos(),
+                    twist: orient_rad.to_degrees(),
+                }
+                .sanitized();
+                out.push(NativeEvent::Pointer {
+                    id,
+                    event_type: ev_type,
+                    sample,
+                    modifiers: forma_kernel::Modifiers::NONE,
+                });
+            };
             match action {
-                AMOTION_EVENT_ACTION_DOWN => Some(NativeEvent::PointerPressed { id, x, y }),
-                AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved { id, x, y }),
-                AMOTION_EVENT_ACTION_UP => Some(NativeEvent::PointerReleased { id, x, y }),
-                _ => None,
+                AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
+                    let idx = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    if idx < count {
+                        push_sample(idx, forma_kernel::EventType::PointerDown, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP => {
+                    let idx = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    if idx < count {
+                        push_sample(idx, forma_kernel::EventType::PointerUp, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_MOVE => {
+                    for idx in 0..count {
+                        push_sample(idx, forma_kernel::EventType::PointerMove, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_CANCEL => {
+                    for idx in 0..count {
+                        let pointer_id = AMotionEvent_getPointerId(event, idx).max(0) as u32;
+                        out.push(NativeEvent::PointerCancel { id, pointer_id });
+                    }
+                }
+                _ => {}
             }
         } else if event_type == AINPUT_EVENT_TYPE_KEY {
             let action = AKeyEvent_getAction(event);
-            if action == AKEY_EVENT_ACTION_DOWN {
-                let key = map_key(AKeyEvent_getKeyCode(event))?;
-                let shift = AKeyEvent_getMetaState(event) & 1 != 0;
-                Some(NativeEvent::KeyPressed { id, key, shift })
-            } else {
-                None
+            if action == AKEY_EVENT_ACTION_DOWN
+                && let Some(key) = map_key(AKeyEvent_getKeyCode(event))
+            {
+                let meta = AKeyEvent_getMetaState(event);
+                out.push(NativeEvent::Key {
+                    id,
+                    key,
+                    pressed: true,
+                    modifiers: forma_kernel::Modifiers {
+                        shift: (meta & 1) != 0,
+                        alt: (meta & 2) != 0,
+                        ctrl: (meta & 0x1000) != 0,
+                        meta: (meta & 0x1_0000) != 0,
+                    },
+                });
             }
-        } else {
-            None
         }
     }
 }
@@ -402,10 +517,32 @@ pub const AMOTION_EVENT_ACTION_DOWN: c_int = 0;
 pub const AMOTION_EVENT_ACTION_UP: c_int = 1;
 /// `AMOTION_EVENT_ACTION_MOVE`。
 pub const AMOTION_EVENT_ACTION_MOVE: c_int = 2;
+/// `AMOTION_EVENT_ACTION_CANCEL`。
+pub const AMOTION_EVENT_ACTION_CANCEL: c_int = 3;
+/// `AMOTION_EVENT_ACTION_POINTER_DOWN`。
+pub const AMOTION_EVENT_ACTION_POINTER_DOWN: c_int = 5;
+/// `AMOTION_EVENT_ACTION_POINTER_UP`。
+pub const AMOTION_EVENT_ACTION_POINTER_UP: c_int = 6;
+/// `AMOTION_EVENT_ACTION_POINTER_INDEX_MASK`。
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_MASK: c_int = 0xFF00;
+/// `AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT`。
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT: c_int = 8;
 /// `AMOTION_EVENT_AXIS_X`。
 pub const AMOTION_EVENT_AXIS_X: c_int = 0;
 /// `AMOTION_EVENT_AXIS_Y`。
 pub const AMOTION_EVENT_AXIS_Y: c_int = 1;
+/// `AMOTION_EVENT_AXIS_PRESSURE`。
+pub const AMOTION_EVENT_AXIS_PRESSURE: c_int = 2;
+/// `AMOTION_EVENT_AXIS_ORIENTATION`。
+pub const AMOTION_EVENT_AXIS_ORIENTATION: c_int = 8;
+/// `AMOTION_EVENT_AXIS_TILT`。
+pub const AMOTION_EVENT_AXIS_TILT: c_int = 25;
+/// `AMOTION_TOOL_TYPE_STYLUS`。
+pub const AINPUT_TOOL_TYPE_STYLUS: c_int = 2;
+/// `AMOTION_TOOL_TYPE_MOUSE`。
+pub const AINPUT_TOOL_TYPE_MOUSE: c_int = 3;
+/// `AMOTION_TOOL_TYPE_ERASER`。
+pub const AINPUT_TOOL_TYPE_ERASER: c_int = 4;
 /// `AKEY_EVENT_ACTION_DOWN`。
 pub const AKEY_EVENT_ACTION_DOWN: c_int = 0;
 
@@ -471,9 +608,15 @@ unsafe extern "C" {
     );
     /// 事件类型(KEY/MOTION)。
     pub fn AInputEvent_getType(event: *const AInputEvent) -> c_int;
-    /// 动作掩码后的动作(DOWN/UP/MOVE)。
+    /// 动作掩码后的动作(DOWN/UP/MOVE/CANCEL/POINTER_DOWN/POINTER_UP)。
     pub fn AMotionEvent_getAction(event: *const AInputEvent) -> c_int;
-    /// 轴值(取 X/Y 坐标)。
+    /// 当前事件携带的活跃指针数量。
+    pub fn AMotionEvent_getPointerCount(event: *const AInputEvent) -> usize;
+    /// 指定索引的稳定指针 ID。
+    pub fn AMotionEvent_getPointerId(event: *const AInputEvent, pointer_index: usize) -> c_int;
+    /// 指定索引的输入工具类型(手指/手写笔/鼠标/橡皮擦)。
+    pub fn AMotionEvent_getToolType(event: *const AInputEvent, pointer_index: usize) -> c_int;
+    /// 轴值(取 X/Y/PRESSURE/ORIENTATION/TILT)。
     pub fn AMotionEvent_getAxisValue(
         event: *const AInputEvent,
         axis: c_int,
@@ -489,6 +632,114 @@ unsafe extern "C" {
     pub fn ANativeWindow_getWidth(window: *const ANativeWindow) -> c_int;
     /// 窗口像素高。
     pub fn ANativeWindow_getHeight(window: *const ANativeWindow) -> c_int;
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy loader (`AHardwareBuffer` / `ASurfaceTransaction`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "android")]
+mod hybrid_ffi {
+    use core::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 1;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        if core::mem::size_of::<T>() != core::mem::size_of::<*mut c_void>() {
+            return None;
+        }
+        // SAFETY: Caller passes a valid `dlopen` handle and NUL-terminated symbol name.
+        let sym = unsafe { dlsym(handle, name.as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: Checked `size_of::<T>() == size_of::<*mut c_void>()` and non-null symbol pointer.
+        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&sym) })
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct AndroidHybridApi {
+        pub ahb_acquire: unsafe extern "C" fn(*mut c_void),
+        pub ahb_release: unsafe extern "C" fn(*mut c_void),
+        pub tx_create: unsafe extern "C" fn() -> *mut c_void,
+        pub tx_delete: unsafe extern "C" fn(*mut c_void),
+        pub tx_apply: unsafe extern "C" fn(*mut c_void),
+    }
+
+    /// RAII wrapper ensuring `AHardwareBuffer_release` pairs with acquire on `Drop`.
+    pub(crate) struct OwnedHardwareBuffer {
+        raw: *mut c_void,
+        release: unsafe extern "C" fn(*mut c_void),
+    }
+
+    impl Drop for OwnedHardwareBuffer {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` holds an acquired `AHardwareBuffer` ref released exactly once on drop.
+                unsafe { (self.release)(self.raw) };
+                self.raw = core::ptr::null_mut();
+            }
+        }
+    }
+
+    static ANDROID_HYBRID_API: OnceLock<Option<AndroidHybridApi>> = OnceLock::new();
+
+    pub(crate) fn api() -> Option<&'static AndroidHybridApi> {
+        ANDROID_HYBRID_API
+            .get_or_init(|| {
+                // SAFETY: Static NUL-terminated shared library name and valid `RTLD_LAZY` flag.
+                let handle = unsafe { dlopen(c"libandroid.so".as_ptr(), RTLD_LAZY) };
+                if handle.is_null() {
+                    return None;
+                }
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
+                let ahb_acquire = unsafe { load_sym(handle, c"AHardwareBuffer_acquire") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
+                let ahb_release = unsafe { load_sym(handle, c"AHardwareBuffer_release") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
+                let tx_create = unsafe { load_sym(handle, c"ASurfaceTransaction_create") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
+                let tx_delete = unsafe { load_sym(handle, c"ASurfaceTransaction_delete") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
+                let tx_apply = unsafe { load_sym(handle, c"ASurfaceTransaction_apply") };
+                if let (
+                    Some(ahb_acquire),
+                    Some(ahb_release),
+                    Some(tx_create),
+                    Some(tx_delete),
+                    Some(tx_apply),
+                ) = (ahb_acquire, ahb_release, tx_create, tx_delete, tx_apply)
+                {
+                    // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+                    Some(AndroidHybridApi {
+                        ahb_acquire,
+                        ahb_release,
+                        tx_create,
+                        tx_delete,
+                        tx_apply,
+                    })
+                } else {
+                    // SAFETY: Close uncached handle when any required symbol is missing.
+                    unsafe {
+                        let _ = dlclose(handle);
+                    }
+                    None
+                }
+            })
+            .as_ref()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_hybrid_symbols_available() -> bool {
+    hybrid_ffi::api().is_some()
 }
 
 #[cfg(test)]

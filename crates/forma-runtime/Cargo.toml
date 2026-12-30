@@ -11,7 +11,9 @@ categories = ["gui", "accessibility"]
 keywords = ["formaui", "ui", "runtime", "frame-loop", "cross-platform"]
 
 [features]
-default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+# 透传 forma-text 的系统字体发现;wasm/ohos 宿主可 `default-features = false` 关闭。
+system-fonts = ["forma-text/system-fonts"]
 # 透传 forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-text/cjk-segmentation"]
 # 透传 forma-text 的内嵌 Noto Sans 拉丁字体(~607 KiB)。

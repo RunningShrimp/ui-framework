@@ -5,32 +5,43 @@
 
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use forma_kernel::{
-    CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
-    PixelBuffer, PointerButton,
+    ClipboardPayload, CommandItem, CommandTree, CursorIcon, DragDropEvent, FileDialogRequest,
+    FilePickerRequest, FormaError, ImageBuffer, KeyModifiers, MAX_CLIPBOARD_BYTES,
+    MAX_CLIPBOARD_FILE_URIS, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_IMAGE_DIM,
+    MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES, PixelBuffer, PointerButton,
+    PointerKind, ScrollPhase,
 };
-use forma_runtime::{AxAction, ImeCursorRect, ImeEvent};
+use forma_runtime::{AxAction, ImeCursorRect, ImeEvent, ImeHitTestSnapshot};
 use objc2::AllocAnyThread;
+use objc2::ClassType;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSTextInputClient,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage,
+    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
+    NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
+    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
+    NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
-    NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDate, NSDefaultRunLoopMode,
+    NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
+    NSUInteger, NSURL,
 };
 use objc2_quartz_core::CAMetalLayer;
 
@@ -62,6 +73,10 @@ pub(crate) enum MacImeDispatch {
     CompositionEnded(String),
     CompositionCancelled,
     TextInput(String),
+    Command {
+        key: forma_runtime::native::NativeKey,
+        modifiers: KeyModifiers,
+    },
 }
 
 thread_local! {
@@ -70,12 +85,85 @@ thread_local! {
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
     static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
+    static MAC_IME_HIT_TESTS: RefCell<BTreeMap<u64, ImeHitTestSnapshot>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DISPATCHES: RefCell<Vec<(u64, MacImeDispatch)>> = const { RefCell::new(Vec::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
     static IME_CONSUMED_KEYDOWN: Cell<bool> = const { Cell::new(false) };
+    static MAC_DRAG_DROP_EVENTS: RefCell<BTreeMap<u64, VecDeque<DragDropEvent>>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CFStringGetLength(the_string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut core::ffi::c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
+    fn CFRelease(cf: *const c_void);
+}
+
+const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+/// 读取 macOS `CFLocaleCopyPreferredLanguages()` 首项为 UTF-8 字符串。
+pub(crate) fn query_system_locale() -> Option<String> {
+    // SAFETY: CoreFoundation `CFLocaleCopyPreferredLanguages` follows the Create/Copy rule and
+    // returns either null or a CFArray owned by the caller that must be released once.
+    let arr = unsafe { CFLocaleCopyPreferredLanguages() };
+    if arr.is_null() {
+        return None;
+    }
+    let result = (|| {
+        // SAFETY: `arr` is a non-null CFArray returned by `CFLocaleCopyPreferredLanguages`.
+        let count = unsafe { CFArrayGetCount(arr) };
+        if count <= 0 {
+            return None;
+        }
+        // SAFETY: `0 < count` guarantees index 0 is in bounds; elements are CFString instances.
+        let elem = unsafe { CFArrayGetValueAtIndex(arr, 0) };
+        if elem.is_null() {
+            return None;
+        }
+        // SAFETY: `elem` is a non-null CFString owned by `arr` for the duration of this call.
+        let len = unsafe { CFStringGetLength(elem) };
+        if len < 0 {
+            return None;
+        }
+        // SAFETY: `elem` is valid and `len >= 0`.
+        let max_len = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CFSTRING_ENCODING_UTF8) };
+        if max_len < 0 {
+            return None;
+        }
+        let cap = usize::try_from(max_len).ok()?.checked_add(1)?;
+        let cap_isize = isize::try_from(cap).ok()?;
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `buf` provides `cap_isize` writable bytes for the NUL-terminated UTF-8 output.
+        let ok = unsafe {
+            CFStringGetCString(
+                elem,
+                buf.as_mut_ptr().cast::<core::ffi::c_char>(),
+                cap_isize,
+                K_CFSTRING_ENCODING_UTF8,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        std::str::from_utf8(&buf[..nul]).ok().map(str::to_owned)
+    })();
+    // SAFETY: Matches the single owning reference returned by `CFLocaleCopyPreferredLanguages`.
+    unsafe { CFRelease(arr) };
+    result
+}
 
 /// 分配进程级唯一的 macOS 窗口 ID（避免多 `MacSurface` 实例共享线程局部表时冲突）。
 pub(crate) fn alloc_window_id() -> u64 {
@@ -403,8 +491,15 @@ define_class!(
         }
 
         #[unsafe(method(doCommandBySelector:))]
-        unsafe fn do_command_by_selector(&self, _selector: Sel) {
-            // No-op avoids AppKit's default NSBeep() for unhandled editing selectors.
+        unsafe fn do_command_by_selector(&self, selector: Sel) {
+            let name = selector.name().to_string_lossy();
+            if let Some((key, modifiers)) = map_ime_selector_to_command(&name) {
+                record_ime_dispatch(
+                    self.ivars().window_id.get(),
+                    MacImeDispatch::Command { key, modifiers },
+                    None,
+                );
+            }
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
@@ -496,8 +591,88 @@ define_class!(
         }
 
         #[unsafe(method(characterIndexForPoint:))]
-        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
-            0
+        fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return NSNotFound as NSUInteger;
+            }
+            let win_pt = if let Some(window) = self.window() {
+                window.convertPointFromScreen(point)
+            } else {
+                point
+            };
+            let local = self.convertPoint_fromView(win_pt, None);
+            let view_h = self.bounds().size.height;
+            if !local.x.is_finite() || !local.y.is_finite() || !view_h.is_finite() {
+                return NSNotFound as NSUInteger;
+            }
+            let view_x = local.x as f32;
+            let view_y = (view_h - local.y) as f32;
+            let window_id = self.ivars().window_id.get();
+            if let Some(idx) = MAC_IME_HIT_TESTS.with(|tables| {
+                tables
+                    .try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&window_id).and_then(|s| s.hit_test(view_x, view_y)))
+            }) {
+                return idx as NSUInteger;
+            }
+            // Detached-probe fallback when no ImeHitTestSnapshot has been pushed yet.
+            let preedit = MAC_IME_STATES.with(|states| {
+                states
+                    .try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&window_id).map(|s| s.preedit().to_owned()))
+                    .unwrap_or_default()
+            });
+            let caret = ime_cursor_rect_for_window(window_id);
+            fallback_utf16_index_for_x(&preedit, caret, f64::from(view_x)) as NSUInteger
+        }
+    }
+
+    unsafe impl NSObjectProtocol for FormaContentView {}
+
+    unsafe impl NSDraggingDestination for FormaContentView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let pb = sender.draggingPasteboard();
+            let items = read_pasteboard_drag_items(&pb);
+            let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+            push_mac_drag_drop_event(
+                self.ivars().window_id.get(),
+                DragDropEvent::Enter(items, x, y),
+            );
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+            push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Over(x, y));
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Leave);
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let pb = sender.draggingPasteboard();
+            if let Some(payload) = read_pasteboard_payload_from(&pb)
+                && !payload.is_empty()
+                && payload.validate().is_ok()
+            {
+                let (x, y) = drag_point_to_top_left(self, sender.draggingLocation());
+                push_mac_drag_drop_event(
+                    self.ivars().window_id.get(),
+                    DragDropEvent::Drop(payload, x, y),
+                );
+                true
+            } else {
+                push_mac_drag_drop_event(self.ivars().window_id.get(), DragDropEvent::Leave);
+                false
+            }
         }
     }
 );
@@ -508,8 +683,67 @@ impl FormaContentView {
             window_id: Cell::new(window_id),
         });
         // SAFETY: NSView designated initializer initWithFrame:; ivars are initialized above on main thread.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // SAFETY: AppKit global pasteboard type constants are immutable static references.
+        let drag_types = unsafe {
+            NSArray::from_slice(&[
+                NSPasteboardTypeString,
+                NSPasteboardTypeHTML,
+                NSPasteboardTypePNG,
+                NSPasteboardTypeTIFF,
+                NSPasteboardTypeFileURL,
+            ])
+        };
+        view.registerForDraggedTypes(&drag_types);
+        view
     }
+}
+
+fn drag_point_to_top_left(view: &NSView, win_pt: NSPoint) -> (f32, f32) {
+    let local = view.convertPoint_fromView(win_pt, None);
+    let h = view.bounds().size.height;
+    let x = if local.x.is_finite() {
+        local.x as f32
+    } else {
+        0.0
+    };
+    let y_raw = h - local.y;
+    let y = if y_raw.is_finite() { y_raw as f32 } else { 0.0 };
+    (x, y)
+}
+
+fn push_mac_drag_drop_event(window_id: u64, event: DragDropEvent) {
+    if event.validate().is_err() {
+        return;
+    }
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        if let Ok(mut guard) = map.try_borrow_mut() {
+            let queue = guard.entry(window_id).or_default();
+            if queue.len() >= crate::common::drag_drop::MAX_DRAG_DROP_QUEUE {
+                let _ = queue.pop_front();
+            }
+            queue.push_back(event);
+        }
+    });
+}
+
+/// 排空指定窗口的 `NSDraggingDestination` 原始拖放事件。
+pub(crate) fn take_drag_drop_events_for_window(window_id: u64) -> Vec<DragDropEvent> {
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        map.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.get_mut(&window_id).map(|q| q.drain(..).collect()))
+            .unwrap_or_default()
+    })
+}
+
+/// 清理已关闭窗口在 `MAC_DRAG_DROP_EVENTS` 中的残留队列。
+pub(crate) fn clear_drag_drop_events_for_window(window_id: u64) {
+    MAC_DRAG_DROP_EVENTS.with(|map| {
+        if let Ok(mut guard) = map.try_borrow_mut() {
+            guard.remove(&window_id);
+        }
+    });
 }
 
 /// 更新 macOS IME 全局回退候选窗光标矩形。
@@ -526,7 +760,109 @@ pub(crate) fn set_ime_cursor_rect_for_window(window_id: u64, rect: ImeCursorRect
     });
 }
 
-/// 清理已关闭窗口在 `MAC_IME_STATES` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
+/// 更新指定窗口的 macOS IME 命中测试快照(`characterIndexForPoint:`)。
+pub(crate) fn set_ime_hit_test_for_window(window_id: u64, snapshot: Option<ImeHitTestSnapshot>) {
+    MAC_IME_HIT_TESTS.with(|tables| {
+        if let Ok(mut map) = tables.try_borrow_mut() {
+            match snapshot {
+                Some(snap) => {
+                    map.insert(window_id, snap);
+                }
+                None => {
+                    map.remove(&window_id);
+                }
+            }
+        }
+    });
+}
+
+fn is_wide_ime_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    )
+}
+
+fn fallback_utf16_index_for_x(preedit: &str, caret: ImeCursorRect, view_x: f64) -> usize {
+    if preedit.is_empty() || !caret.height.is_finite() || caret.height <= 0.0 || !view_x.is_finite()
+    {
+        return 0;
+    }
+    let h = f64::from(caret.height);
+    let mut cursor_x = if caret.x.is_finite() {
+        f64::from(caret.x)
+    } else {
+        0.0
+    };
+    let mut utf16_offset = 0usize;
+    let mut best_offset = 0usize;
+    let mut best_dist = (view_x - cursor_x).abs();
+    for ch in preedit.chars() {
+        let step = if is_wide_ime_char(ch) { h } else { h * 0.55 };
+        cursor_x += step;
+        utf16_offset = utf16_offset.saturating_add(ch.len_utf16());
+        let dist = (view_x - cursor_x).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_offset = utf16_offset;
+        }
+    }
+    best_offset
+}
+
+/// 将 AppKit `doCommandBySelector:` 选择器名映射为 `(NativeKey, KeyModifiers)`。
+pub(crate) fn map_ime_selector_to_command(
+    selector_name: &str,
+) -> Option<(forma_runtime::native::NativeKey, KeyModifiers)> {
+    use forma_runtime::native::NativeKey as K;
+    let none = KeyModifiers::default();
+    let shift = KeyModifiers::from_bits(KeyModifiers::SHIFT);
+    let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
+    let alt_shift = KeyModifiers::from_bits(KeyModifiers::ALT | KeyModifiers::SHIFT);
+    Some(match selector_name {
+        "deleteBackward:" => (K::Backspace, none),
+        "deleteForward:" => (K::Delete, none),
+        "deleteWordBackward:" => (K::Backspace, alt),
+        "deleteWordForward:" => (K::Delete, alt),
+        "moveLeft:" => (K::ArrowLeft, none),
+        "moveRight:" => (K::ArrowRight, none),
+        "moveUp:" => (K::ArrowUp, none),
+        "moveDown:" => (K::ArrowDown, none),
+        "moveWordLeft:" => (K::ArrowLeft, alt),
+        "moveWordRight:" => (K::ArrowRight, alt),
+        "moveLeftAndModifySelection:" => (K::ArrowLeft, shift),
+        "moveRightAndModifySelection:" => (K::ArrowRight, shift),
+        "moveUpAndModifySelection:" => (K::ArrowUp, shift),
+        "moveDownAndModifySelection:" => (K::ArrowDown, shift),
+        "moveWordLeftAndModifySelection:" => (K::ArrowLeft, alt_shift),
+        "moveWordRightAndModifySelection:" => (K::ArrowRight, alt_shift),
+        "moveToBeginningOfLine:" | "moveToLeftEndOfLine:" => (K::Home, none),
+        "moveToEndOfLine:" | "moveToRightEndOfLine:" => (K::End, none),
+        "moveToBeginningOfLineAndModifySelection:" | "moveToLeftEndOfLineAndModifySelection:" => {
+            (K::Home, shift)
+        }
+        "moveToEndOfLineAndModifySelection:" | "moveToRightEndOfLineAndModifySelection:" => {
+            (K::End, shift)
+        }
+        "insertNewline:" | "insertNewlineIgnoringFieldEditor:" => (K::Enter, none),
+        "insertTab:" => (K::Tab, none),
+        "insertBacktab:" => (K::Tab, shift),
+        "cancelOperation:" => (K::Escape, none),
+        _ => return None,
+    })
+}
+
+/// 清理已关闭窗口在 `MAC_IME_STATES`、`MAC_IME_HIT_TESTS` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
 /// 仅当 `clear_default_rect` 为 `true` 且所有窗口状态均已清空时，才清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
 pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: bool) {
     let is_empty = MAC_IME_STATES.with(|states| {
@@ -535,6 +871,11 @@ pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: boo
         };
         map.remove(&window_id);
         map.is_empty()
+    });
+    MAC_IME_HIT_TESTS.with(|tables| {
+        if let Ok(mut map) = tables.try_borrow_mut() {
+            map.remove(&window_id);
+        }
     });
     MAC_IME_DISPATCHES.with(|q| {
         if let Ok(mut v) = q.try_borrow_mut() {
@@ -730,8 +1071,37 @@ pub fn ime_probe_first_rect(view: &NSView, loc: usize, len: usize) -> ([f64; 4],
     )
 }
 
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `characterIndexForPoint:`。
+#[doc(hidden)]
+pub fn ime_probe_character_index_for_point(view: &NSView, screen_x: f64, screen_y: f64) -> usize {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let point = NSPoint::new(screen_x, screen_y);
+    // SAFETY: `view` conforms to `NSTextInputClient` (asserted above) and `point` is a valid `NSPoint`.
+    let idx: NSUInteger = unsafe { msg_send![view, characterIndexForPoint: point] };
+    idx as usize
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `doCommandBySelector:`。
+#[doc(hidden)]
+pub fn ime_probe_do_command_by_selector(view: &NSView, selector_name: &str) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let Ok(cstr) = std::ffi::CString::new(selector_name) else {
+        return;
+    };
+    let selector = Sel::register(&cstr);
+    // SAFETY: `view` conforms to `NSTextInputClient` (asserted above) and `selector` is registered.
+    unsafe {
+        let _: () = msg_send![view, doCommandBySelector: selector];
+    }
+}
+
 /// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`，仅限主线程）。
-#[allow(dead_code)]
 pub(crate) fn read_pasteboard_text(_mtm: MainThreadMarker) -> Option<String> {
     let pasteboard = NSPasteboard::generalPasteboard();
     // SAFETY: NSPasteboardTypeString is an immutable AppKit global string constant.
@@ -743,7 +1113,6 @@ pub(crate) fn read_pasteboard_text(_mtm: MainThreadMarker) -> Option<String> {
 }
 
 /// 写入系统剪贴板纯文本（强制 `<= 4 MiB` 校验，仅限主线程）。
-#[allow(dead_code)]
 pub(crate) fn write_pasteboard_text(_mtm: MainThreadMarker, text: &str) -> Result<(), FormaError> {
     crate::guard_clipboard_write(true, text)?;
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -757,6 +1126,484 @@ pub(crate) fn write_pasteboard_text(_mtm: MainThreadMarker, text: &str) -> Resul
             reason: "NSPasteboard setString failed".to_owned(),
         })
     }
+}
+
+/// 严格校验 `NSBitmapImageRep` 并解码为非预乘 RGBA8 [`ImageBuffer`]。
+fn decode_bitmap_rep(rep: &NSBitmapImageRep) -> Option<ImageBuffer> {
+    if rep.isPlanar() {
+        return None;
+    }
+    if rep.bitsPerSample() != 8 {
+        return None;
+    }
+    let fmt = rep.bitmapFormat();
+    if fmt.contains(NSBitmapFormat::FloatingPointSamples) {
+        return None;
+    }
+    let samples = usize::try_from(rep.samplesPerPixel()).ok()?;
+    if samples != 3 && samples != 4 {
+        return None;
+    }
+    let width = u32::try_from(rep.pixelsWide()).ok()?;
+    let height = u32::try_from(rep.pixelsHigh()).ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_CLIPBOARD_IMAGE_DIM
+        || height > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return None;
+    }
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba_len > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let bytes_per_row = usize::try_from(rep.bytesPerRow()).ok()?;
+    let min_row = (width as usize).checked_mul(samples)?;
+    if bytes_per_row < min_row {
+        return None;
+    }
+    let total_src = bytes_per_row.checked_mul(height as usize)?;
+    let ptr = rep.bitmapData();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is owned by `rep` (alive for this function) and `bytes_per_row * height`
+    // is overflow-checked against `rep`'s reported pixel dimensions and row stride.
+    let src = unsafe { core::slice::from_raw_parts(ptr, total_src) };
+    let alpha_first = fmt.contains(NSBitmapFormat::AlphaFirst);
+    let nonpremul = fmt.contains(NSBitmapFormat::AlphaNonpremultiplied);
+    let unpremul = |c: u8, a: u8| -> u8 {
+        if a == 0 {
+            0
+        } else {
+            ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+        }
+    };
+
+    let mut rgba = Vec::with_capacity(rgba_len);
+    for y in 0..(height as usize) {
+        let row = &src[y * bytes_per_row..y * bytes_per_row + min_row];
+        if samples == 3 {
+            for px in row.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        } else {
+            for px in row.as_chunks::<4>().0 {
+                let (mut r, mut g, mut b, a) = if alpha_first {
+                    (px[1], px[2], px[3], px[0])
+                } else {
+                    (px[0], px[1], px[2], px[3])
+                };
+                if !nonpremul && a < 255 {
+                    r = unpremul(r, a);
+                    g = unpremul(g, a);
+                    b = unpremul(b, a);
+                }
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    Some(ImageBuffer::new(width, height, rgba))
+}
+
+fn read_pasteboard_file_uris(pb: &NSPasteboard) -> Vec<String> {
+    // SAFETY: `NSPasteboardURLReadingFileURLsOnlyKey` is an immutable AppKit constant.
+    let key: &NSPasteboardReadingOptionKey = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
+    let flag = NSNumber::numberWithBool(true);
+    let flag_obj: &AnyObject = flag.as_ref();
+    let options: Retained<NSDictionary<NSPasteboardReadingOptionKey, AnyObject>> =
+        NSDictionary::from_slices(&[key], &[flag_obj]);
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY: `NSURL` implements `NSPasteboardReading` and `options` maps the documented key to `NSNumber`.
+    let Some(objs) = (unsafe { pb.readObjectsForClasses_options(&classes, Some(&options)) }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for obj in objs.iter() {
+        if out.len() >= MAX_CLIPBOARD_FILE_URIS {
+            break;
+        }
+        let Some(url) = obj.downcast_ref::<NSURL>() else {
+            continue;
+        };
+        if !url.isFileURL() {
+            continue;
+        }
+        if let Some(abs) = url.absoluteString() {
+            let s = abs.to_string();
+            if !s.is_empty()
+                && s.len() <= MAX_CLIPBOARD_URI_BYTES
+                && !s.chars().any(char::is_control)
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn read_pasteboard_drag_items(pb: &NSPasteboard) -> Vec<String> {
+    let uris = read_pasteboard_file_uris(pb);
+    if !uris.is_empty() {
+        return uris;
+    }
+    let mut mimes = Vec::new();
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    unsafe {
+        if pb.dataForType(NSPasteboardTypeString).is_some() {
+            mimes.push("text/plain".to_owned());
+        }
+        if pb.dataForType(NSPasteboardTypeHTML).is_some() {
+            mimes.push("text/html".to_owned());
+        }
+        if pb.dataForType(NSPasteboardTypePNG).is_some() {
+            mimes.push("image/png".to_owned());
+        } else if pb.dataForType(NSPasteboardTypeTIFF).is_some() {
+            mimes.push("image/tiff".to_owned());
+        }
+    }
+    mimes
+}
+
+fn read_pasteboard_payload_from(pb: &NSPasteboard) -> Option<ClipboardPayload> {
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    let (string_type, html_type, png_type, tiff_type) = unsafe {
+        (
+            NSPasteboardTypeString,
+            NSPasteboardTypeHTML,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+        )
+    };
+    let plain_text = pb
+        .stringForType(string_type)
+        .map(|s| s.to_string())
+        .filter(|s| s.len() <= MAX_CLIPBOARD_BYTES);
+    let html = pb
+        .stringForType(html_type)
+        .map(|s| s.to_string())
+        .or_else(|| {
+            pb.dataForType(html_type).and_then(|d| {
+                // SAFETY: `d` is owned locally and `to_vec()` copies immediately.
+                let bytes = unsafe { d.as_bytes_unchecked() };
+                (bytes.len() <= MAX_CLIPBOARD_BYTES)
+                    .then(|| std::str::from_utf8(bytes).ok().map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .filter(|s| s.len() <= MAX_CLIPBOARD_BYTES);
+    let image_rgba = pb
+        .dataForType(png_type)
+        .or_else(|| pb.dataForType(tiff_type))
+        .and_then(|data| {
+            let len = data.len();
+            if len == 0 || len > MAX_CLIPBOARD_IMAGE_WIRE_BYTES {
+                return None;
+            }
+            let rep = NSBitmapImageRep::imageRepWithData(&data)?;
+            decode_bitmap_rep(&rep)
+        });
+    let file_uris = read_pasteboard_file_uris(pb);
+    let payload = ClipboardPayload {
+        plain_text,
+        html,
+        image_rgba,
+        file_uris,
+    };
+    (!payload.is_empty()).then_some(payload)
+}
+
+fn encode_image_to_png_data(img: &ImageBuffer) -> Result<Retained<NSData>, FormaError> {
+    let mut raw = img.rgba.to_vec();
+    let row_bytes = (img.width as usize)
+        .checked_mul(4)
+        .and_then(|v| isize::try_from(v).ok())
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "macOS pasteboard image row stride overflow".to_owned(),
+        })?;
+    let mut planes = [raw.as_mut_ptr()];
+    // SAFETY: `planes` points to `raw` (valid for the duration of `representationUsingType_properties`),
+    // dimensions match `img.rgba.len() == width * height * 4`, and `color_space_name` is an AppKit static constant.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            planes.as_mut_ptr(),
+            img.width as isize,
+            img.height as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat::AlphaNonpremultiplied,
+            row_bytes,
+            32,
+        )
+    }
+    .ok_or_else(|| FormaError::InvalidOperation {
+        reason: "NSBitmapImageRep allocation failed".to_owned(),
+    })?;
+    let empty_props = NSDictionary::new();
+    // SAFETY: `empty_props` is a valid empty dictionary matching `representationUsingType:properties:`.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props) }
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "NSBitmapImageRep PNG encoding failed".to_owned(),
+            })?;
+    Ok(data)
+}
+
+fn write_pasteboard_payload_to(
+    pb: &NSPasteboard,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(true, payload)?;
+    let png_data = match payload.image_rgba.as_ref() {
+        Some(img) => Some(encode_image_to_png_data(img)?),
+        None => None,
+    };
+    let mut file_url_strings = Vec::with_capacity(payload.file_uris.len());
+    for uri in &payload.file_uris {
+        let local_path = crate::common::clipboard_codec::file_uri_to_local_path(uri, false)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unsupported non-file URI for macOS pasteboard: {uri}"),
+            })?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&local_path));
+        if !url.isFileURL() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("constructed NSURL is not a file URL: {uri}"),
+            });
+        }
+        let abs = url
+            .absoluteString()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("NSURL absoluteString missing for: {uri}"),
+            })?;
+        file_url_strings.push(abs);
+    }
+
+    // SAFETY: AppKit global pasteboard type constants are immutable static references.
+    let (string_type, html_type, png_type, file_url_type) = unsafe {
+        (
+            NSPasteboardTypeString,
+            NSPasteboardTypeHTML,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeFileURL,
+        )
+    };
+    let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+    let has_primary = payload.plain_text.is_some()
+        || payload.html.is_some()
+        || png_data.is_some()
+        || !file_url_strings.is_empty();
+    if has_primary {
+        let primary = NSPasteboardItem::new();
+        if let Some(text) = payload.plain_text.as_deref()
+            && !primary.setString_forType(&NSString::from_str(text), string_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (plain_text) failed".to_owned(),
+            });
+        }
+        if let Some(html) = payload.html.as_deref()
+            && !primary.setString_forType(&NSString::from_str(html), html_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (html) failed".to_owned(),
+            });
+        }
+        if let Some(data) = png_data.as_ref()
+            && !primary.setData_forType(data, png_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setData (png) failed".to_owned(),
+            });
+        }
+        if let Some(first_url) = file_url_strings.first()
+            && !primary.setString_forType(first_url, file_url_type)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (file_url) failed".to_owned(),
+            });
+        }
+        items.push(ProtocolObject::from_retained(primary));
+    }
+    for extra_url in file_url_strings.iter().skip(1) {
+        let item = NSPasteboardItem::new();
+        if !item.setString_forType(extra_url, file_url_type) {
+            return Err(FormaError::InvalidOperation {
+                reason: "NSPasteboardItem setString (extra file_url) failed".to_owned(),
+            });
+        }
+        items.push(ProtocolObject::from_retained(item));
+    }
+
+    let _ = pb.clearContents();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&ProtocolObject<dyn NSPasteboardWriting>> =
+        items.iter().map(|i| i.as_ref()).collect();
+    let arr = NSArray::from_slice(&refs);
+    if pb.writeObjects(&arr) {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: "NSPasteboard writeObjects failed".to_owned(),
+        })
+    }
+}
+
+/// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`，仅限主线程）。
+pub(crate) fn read_pasteboard_payload(_mtm: MainThreadMarker) -> Option<ClipboardPayload> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    read_pasteboard_payload_from(&pasteboard)
+}
+
+/// 写入系统富剪贴板载荷（先校验与编码再清空，仅限主线程）。
+pub(crate) fn write_pasteboard_payload(
+    _mtm: MainThreadMarker,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    write_pasteboard_payload_to(&pasteboard, payload)
+}
+
+struct TestDraggingInfoIvars {
+    pasteboard: Retained<NSPasteboard>,
+    location: Cell<NSPoint>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TestDraggingInfoIvars]
+    #[name = "FormaTestDraggingInfo"]
+    struct FormaTestDraggingInfo;
+
+    impl FormaTestDraggingInfo {
+        #[unsafe(method(draggingPasteboard))]
+        fn dragging_pasteboard(&self) -> *mut NSPasteboard {
+            Retained::autorelease_return(self.ivars().pasteboard.clone())
+        }
+
+        #[unsafe(method(draggingLocation))]
+        fn dragging_location(&self) -> NSPoint {
+            self.ivars().location.get()
+        }
+
+        #[unsafe(method(draggingSourceOperationMask))]
+        fn dragging_source_operation_mask(&self) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+impl FormaTestDraggingInfo {
+    fn new(
+        mtm: MainThreadMarker,
+        pasteboard: Retained<NSPasteboard>,
+        location: NSPoint,
+    ) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(TestDraggingInfoIvars {
+            pasteboard,
+            location: Cell::new(location),
+        });
+        // SAFETY: NSObject designated initializer `init`; ivars initialized above on main thread.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 在独立 `NSPasteboard::pasteboardWithUniqueName()` 上验证富载荷读写。
+#[doc(hidden)]
+pub fn pasteboard_probe_roundtrip_unique(
+    _mtm: MainThreadMarker,
+    payload: &ClipboardPayload,
+    extra_non_file_url: Option<&str>,
+) -> Result<Option<ClipboardPayload>, FormaError> {
+    let pb = NSPasteboard::pasteboardWithUniqueName();
+    write_pasteboard_payload_to(&pb, payload)?;
+    if let Some(non_file) = extra_non_file_url {
+        let item = NSPasteboardItem::new();
+        // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit constant.
+        let file_url_type = unsafe { NSPasteboardTypeFileURL };
+        let _ = item.setString_forType(&NSString::from_str(non_file), file_url_type);
+        let obj: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        let _ = pb.writeObjects(&NSArray::from_slice(&[obj.as_ref()]));
+    }
+    Ok(read_pasteboard_payload_from(&pb))
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 验证 `NSBitmapImageRep` 拒收 planar 并正确解预乘。
+#[doc(hidden)]
+pub fn pasteboard_probe_decode_bitmap_rep(
+    _mtm: MainThreadMarker,
+    planar: bool,
+) -> Option<ImageBuffer> {
+    let mut plane0 = [128u8, 0, 0, 128];
+    let mut plane1 = [0u8];
+    let mut plane2 = [0u8];
+    let mut plane3 = [128u8];
+    let mut planes = if planar {
+        vec![
+            plane0.as_mut_ptr(),
+            plane1.as_mut_ptr(),
+            plane2.as_mut_ptr(),
+            plane3.as_mut_ptr(),
+        ]
+    } else {
+        vec![plane0.as_mut_ptr()]
+    };
+    let row_bytes = if planar { 1 } else { 4 };
+    let bpp = if planar { 8 } else { 32 };
+    // SAFETY: `planes` pointers remain valid for the lifetime of `rep` inside this call.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            planes.as_mut_ptr(),
+            1,
+            1,
+            8,
+            4,
+            true,
+            planar,
+            NSDeviceRGBColorSpace,
+            NSBitmapFormat(0), // premultiplied RGBA
+            row_bytes,
+            bpp,
+        )
+    }?;
+    decode_bitmap_rep(&rep)
+}
+
+/// 仅供 `tests/macos_main_thread.rs` 通过真实 Objective-C `NSDraggingDestination` 选择子喂入拖放序列。
+#[doc(hidden)]
+pub fn dnd_probe_feed_sequence(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    payload: &ClipboardPayload,
+    x: f64,
+    y: f64,
+    drop_it: bool,
+) -> Result<bool, FormaError> {
+    let pb = NSPasteboard::pasteboardWithUniqueName();
+    write_pasteboard_payload_to(&pb, payload)?;
+    let sender = FormaTestDraggingInfo::new(mtm, pb, NSPoint { x, y });
+    // SAFETY: dispatches real `NSDraggingDestination` selectors on `FormaContentView`.
+    let dropped = unsafe {
+        let _: NSDragOperation = msg_send![view, draggingEntered: &*sender];
+        let _: NSDragOperation = msg_send![view, draggingUpdated: &*sender];
+        if drop_it {
+            msg_send![view, performDragOperation: &*sender]
+        } else {
+            let _: () = msg_send![view, draggingExited: &*sender];
+            false
+        }
+    };
+    Ok(dropped)
 }
 
 define_class!(
@@ -811,6 +1658,29 @@ pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> 
     run_open_panel_dialog(mtm, &dialog_req)
 }
 
+fn filter_dialog_paths_by_extensions(paths: Vec<String>, extensions: &[String]) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|path| {
+            std::fs::canonicalize(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path)
+        })
+        .filter(|path| {
+            extensions.is_empty()
+                || std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        extensions
+                            .iter()
+                            .map(|allowed| allowed.trim_start_matches('.'))
+                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                    })
+        })
+        .collect()
+}
+
 /// 弹一次带标题与扩展名过滤的原生 `NSOpenPanel`（取消/失败返回空表）。
 pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogRequest) -> Vec<String> {
     let panel = NSOpenPanel::openPanel(mtm);
@@ -823,26 +1693,141 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
         return Vec::new();
     }
     let urls = panel.URLs();
-    urls.iter()
+    let paths: Vec<String> = urls
+        .iter()
         .filter_map(|url| url.path().map(|path| path.to_string()))
-        .map(|path| {
-            std::fs::canonicalize(&path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(path)
-        })
-        .filter(|path| {
-            req.extensions.is_empty()
-                || std::path::Path::new(path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        req.extensions
-                            .iter()
-                            .map(|allowed| allowed.trim_start_matches('.'))
-                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                    })
-        })
-        .collect()
+        .collect();
+    filter_dialog_paths_by_extensions(paths, &req.extensions)
+}
+
+/// Present a modal `NSSavePanel` on the main thread, reusing post-modal extension filtering
+/// (avoids deprecated `setAllowedFileTypes:`).
+pub(crate) fn run_save_panel_dialog(
+    mtm: MainThreadMarker,
+    spec: &crate::shell::SaveFileDialogSpec,
+) -> Option<String> {
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(&spec.title)));
+    if let Some(name) = spec.default_name.as_deref()
+        && !name.is_empty()
+    {
+        panel.setNameFieldStringValue(&NSString::from_str(name));
+    }
+    if let Some(dir) = spec.default_dir.as_deref()
+        && !dir.is_empty()
+    {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(dir));
+        panel.setDirectoryURL(Some(&url));
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    let url = panel.URL()?;
+    let path = url.path()?.to_string();
+    filter_dialog_paths_by_extensions(vec![path], &spec.extensions)
+        .into_iter()
+        .next()
+}
+
+/// Apply bidirectional window chrome flags (always disables `isMovableByWindowBackground`).
+pub(crate) fn apply_window_chrome_flags(window: &NSWindow, spec: &forma_kernel::WindowChromeSpec) {
+    let mut style = window.styleMask();
+    if !spec.decorations {
+        style |= NSWindowStyleMask::FullSizeContentView;
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    } else if spec.transparent_titlebar {
+        style |= NSWindowStyleMask::FullSizeContentView;
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+    } else {
+        style.remove(NSWindowStyleMask::FullSizeContentView);
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(false);
+        window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+    }
+    window.setMovableByWindowBackground(false);
+}
+
+/// Trigger native macOS window drag for `event` (caller suppresses `PointerDown`).
+pub(crate) fn perform_window_drag(window: &NSWindow, event: &NSEvent) {
+    window.performWindowDragWithEvent(event);
+}
+
+/// Create a borderless floating `NSPanel` popup owned by `Retained<NSWindow>` (safe Drop).
+pub(crate) fn create_popup_panel(
+    mtm: MainThreadMarker,
+    window_id: u64,
+    width: f32,
+    height: f32,
+    x: f64,
+    y: f64,
+) -> Result<NativeWindowParts, FormaError> {
+    if width < 1.0 || height < 1.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "popup dimensions must be >= 1".to_owned(),
+        });
+    }
+    let rect = NSRect {
+        origin: NSPoint { x, y },
+        size: NSSize {
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+    };
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
+        mtm.alloc::<NSPanel>(),
+        rect,
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setFloatingPanel(true);
+    // SAFETY: `Retained` exclusively owns `panel`; disabling auto-release prevents double-free on close.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    let content_frame = NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: rect.size,
+    };
+    let content_view = FormaContentView::new(mtm, window_id, content_frame);
+    let container: Retained<NSView> = Retained::into_super(content_view);
+    let view = NSImageView::new(mtm);
+    view.setImageScaling(NSImageScaling::ScaleNone);
+    view.setFrame(content_frame);
+    container.addSubview(&view);
+    panel.setContentView(Some(&container));
+    panel.orderFrontRegardless();
+    let window: Retained<NSWindow> = Retained::into_super(panel);
+    Ok((window, container, view))
+}
+
+/// Create an `NSStatusItem` on the system menu bar (main-thread only).
+pub(crate) fn create_status_item(
+    mtm: MainThreadMarker,
+    spec: &crate::shell::TraySpec,
+) -> Result<Retained<NSStatusItem>, FormaError> {
+    const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
+    let bar = NSStatusBar::systemStatusBar();
+    let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
+    if let Some(button) = item.button(mtm) {
+        if let Some(title) = spec.title.as_deref() {
+            let as_button: &NSButton = &button;
+            as_button.setTitle(&NSString::from_str(title));
+        }
+        if !spec.tooltip.is_empty() {
+            button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));
+        }
+    }
+    Ok(item)
+}
+
+/// Remove an `NSStatusItem` from the system menu bar (caller guarantees `MainThreadMarker`).
+pub(crate) fn remove_status_item(_mtm: MainThreadMarker, item: &NSStatusItem) {
+    let bar = NSStatusBar::systemStatusBar();
+    bar.removeStatusItem(item);
 }
 
 /// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为
@@ -1069,18 +2054,17 @@ pub(crate) fn set_rounded(view: &NSView, radius: f32) {
     }
 }
 
-// M5b 集成前仅测试消费(MacSurface 分派在 M5b 下一切片接线),dead_code 在此显式留痕。
-#[allow(dead_code)]
-/// 造 CAMetalLayer(GPU M5b §5):像素格式交 wgpu 协商,这里只定 drawable 尺寸。
-pub(crate) fn make_metal_layer(width: f64, height: f64) -> Retained<CAMetalLayer> {
+/// Creates a `CAMetalLayer` sized to `(width, height)` for `tests/macos_main_thread.rs`.
+#[doc(hidden)]
+pub fn make_metal_layer(width: f64, height: f64) -> Retained<CAMetalLayer> {
     let layer = CAMetalLayer::new();
     layer.setDrawableSize(CGSize::new(width, height));
     layer
 }
 
-#[allow(dead_code)]
-/// 把金属层挂到视图(与 [`set_rounded`] 同型:setLayer + wantsLayer)。
-pub(crate) fn attach_layer(view: &NSView, layer: &CAMetalLayer) {
+/// Attaches `layer` to `view` (`setLayer` + `wantsLayer`) for `tests/macos_main_thread.rs`.
+#[doc(hidden)]
+pub fn attach_layer(view: &NSView, layer: &CAMetalLayer) {
     view.setLayer(Some(layer));
     view.setWantsLayer(true);
 }
@@ -1105,6 +2089,64 @@ pub(crate) fn attach_gpu_window(
     // `MacWindow` 将 `gpu_backend` 声明在 `gpu_layer` 之前,且 `close()` 先清空 `gpu_backend`,
     // 确保层寿命严格覆盖 `wgpu::Surface`。
     unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+}
+
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[repr(C)]
+struct CGColorSpace {
+    _private: [u8; 0],
+}
+
+// SAFETY: Matches CoreGraphics' opaque `struct CGColorSpace` (`^{CGColorSpace=}`) so `objc2`
+// runtime signature verification succeeds for `-[CAMetalLayer setColorspace:]`.
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+unsafe impl objc2::encode::RefEncode for CGColorSpace {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColorSpace", &[]));
+}
+
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceExtendedLinearDisplayP3: *const c_void;
+    static kCGColorSpaceDisplayP3: *const c_void;
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const CGColorSpace;
+    fn CGColorSpaceRelease(space: *const CGColorSpace);
+}
+
+/// Configures `CAMetalLayer` EDR flag and CoreGraphics colorspace to match the negotiated
+/// swapchain [`forma_render::ColorSpacePreference`] (`SPEC-V4-06-R2`).
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(crate) fn configure_metal_layer_color_space(
+    layer: &CAMetalLayer,
+    color_space: forma_render::ColorSpacePreference,
+) {
+    let wants_edr = matches!(
+        color_space,
+        forma_render::ColorSpacePreference::HdrExtendedLinear
+    );
+    layer.setWantsExtendedDynamicRangeContent(wants_edr);
+    // SAFETY: CoreGraphics global color space name constants are valid static CFStringRefs;
+    // `CGColorSpaceCreateWithName` returns an owned CGColorSpaceRef or null, released once below.
+    unsafe {
+        let name = match color_space {
+            forma_render::ColorSpacePreference::HdrExtendedLinear => {
+                kCGColorSpaceExtendedLinearDisplayP3
+            }
+            forma_render::ColorSpacePreference::DisplayP3 => kCGColorSpaceDisplayP3,
+            forma_render::ColorSpacePreference::SdrSrgb => kCGColorSpaceSRGB,
+        };
+        if name.is_null() {
+            return;
+        }
+        let cs_ptr = CGColorSpaceCreateWithName(name);
+        if !cs_ptr.is_null() {
+            // SAFETY: `layer` is a live `CAMetalLayer` on the main thread; `setColorspace:` retains `cs_ptr`.
+            let _: () = msg_send![layer, setColorspace: cs_ptr];
+            CGColorSpaceRelease(cs_ptr);
+        }
+    }
 }
 
 /// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。
@@ -1329,8 +2371,164 @@ pub(crate) fn event_point(event: &NSEvent) -> (f32, f32) {
     (p.x as f32, p.y as f32)
 }
 
-pub(crate) fn event_scroll_y(event: &NSEvent) -> f32 {
-    event.scrollingDeltaY() as f32
+pub(crate) fn event_scroll_x(event: &NSEvent) -> f32 {
+    -(event.scrollingDeltaX() as f32)
+}
+
+pub(crate) fn event_scroll_y_canonical(event: &NSEvent) -> f32 {
+    -(event.scrollingDeltaY() as f32)
+}
+
+pub(crate) fn event_scroll_phase(event: &NSEvent) -> ScrollPhase {
+    let momentum = event.momentumPhase();
+    if momentum != NSEventPhase::None {
+        return ScrollPhase::Momentum;
+    }
+    let phase = event.phase();
+    if phase.contains(NSEventPhase::Began) {
+        ScrollPhase::Begin
+    } else if phase.contains(NSEventPhase::Ended) || phase.contains(NSEventPhase::Cancelled) {
+        ScrollPhase::End
+    } else {
+        ScrollPhase::Update
+    }
+}
+
+fn is_mouse_event_type(ty: NSEventType) -> bool {
+    matches!(
+        ty,
+        NSEventType::LeftMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDown
+            | NSEventType::RightMouseUp
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDown
+            | NSEventType::OtherMouseUp
+            | NSEventType::OtherMouseDragged
+            | NSEventType::MouseMoved
+    )
+}
+
+fn is_tablet_point_event(event: &NSEvent) -> bool {
+    let ty = event.r#type();
+    ty == NSEventType::TabletPoint
+        || (is_mouse_event_type(ty) && event.subtype() == NSEventSubtype::TabletPoint)
+}
+
+pub(crate) fn event_pressure(event: &NSEvent) -> f32 {
+    // AppKit forbids querying `pressure()` on `MouseMoved` and non-button/non-tablet events.
+    if matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown
+            | NSEventType::LeftMouseUp
+            | NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDown
+            | NSEventType::RightMouseUp
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDown
+            | NSEventType::OtherMouseUp
+            | NSEventType::OtherMouseDragged
+            | NSEventType::TabletPoint
+            | NSEventType::Pressure
+    ) {
+        event.pressure()
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn event_tilt(event: &NSEvent) -> (f32, f32) {
+    // AppKit raises NSInternalInconsistencyException if `tilt()` is called off a TabletPoint event.
+    if is_tablet_point_event(event) {
+        let t = event.tilt();
+        ((t.x as f32) * 90.0, (t.y as f32) * 90.0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+pub(crate) fn event_rotation(event: &NSEvent) -> f32 {
+    // AppKit raises NSInternalInconsistencyException if `rotation()` is called off a TabletPoint event.
+    if is_tablet_point_event(event) {
+        event.rotation()
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn event_pointer_kind(event: &NSEvent) -> PointerKind {
+    let ty = event.r#type();
+    if is_tablet_point_event(event)
+        || ty == NSEventType::TabletProximity
+        || (is_mouse_event_type(ty) && event.subtype() == NSEventSubtype::TabletProximity)
+    {
+        PointerKind::Pen
+    } else {
+        PointerKind::Mouse
+    }
+}
+
+pub(crate) fn event_buttons_mask() -> u16 {
+    NSEvent::pressedMouseButtons() as u16
+}
+
+/// Builds a real AppKit mouse `NSEvent` without pulling in `NSGraphicsContext` feature (test-only).
+pub(crate) fn make_mouse_event_for_test(
+    event_type: NSEventType,
+    x: f64,
+    y: f64,
+    pressure: f32,
+) -> Option<Retained<NSEvent>> {
+    let cls = objc2::class!(NSEvent);
+    let loc = NSPoint::new(x, y);
+    let flags = NSEventModifierFlags::empty();
+    let null_ctx: Option<&AnyObject> = None;
+    let event_num: isize = if event_type == NSEventType::MouseMoved {
+        0
+    } else {
+        1
+    };
+    let click_count: isize = if event_type == NSEventType::MouseMoved {
+        0
+    } else {
+        1
+    };
+    // SAFETY: `+[NSEvent mouseEventWithType:...]` accepts a nil `NSGraphicsContext*` and returns
+    // an autoreleased `NSEvent*` or nil.
+    unsafe {
+        msg_send![
+            cls,
+            mouseEventWithType: event_type,
+            location: loc,
+            modifierFlags: flags,
+            timestamp: 0.0f64,
+            windowNumber: 0isize,
+            context: null_ctx,
+            eventNumber: event_num,
+            clickCount: click_count,
+            pressure: pressure
+        ]
+    }
+}
+
+/// Applies the platform `NSCursor` on the main thread (`SPEC-V4-04-R1`).
+pub(crate) fn set_cursor(_mtm: MainThreadMarker, cursor: CursorIcon) {
+    let ns_cursor = match cursor {
+        CursorIcon::Default => NSCursor::arrowCursor(),
+        CursorIcon::Pointer => NSCursor::pointingHandCursor(),
+        CursorIcon::Text => NSCursor::IBeamCursor(),
+        CursorIcon::Move => NSCursor::crosshairCursor(),
+        CursorIcon::Grab => NSCursor::openHandCursor(),
+        CursorIcon::Grabbing => NSCursor::closedHandCursor(),
+        CursorIcon::NotAllowed => NSCursor::operationNotAllowedCursor(),
+        // `columnResizeCursor`/`rowResizeCursor` require macOS 15+; keep legacy selectors for older targets.
+        #[allow(deprecated)]
+        CursorIcon::ResizeHorizontal => NSCursor::resizeLeftRightCursor(),
+        #[allow(deprecated)]
+        CursorIcon::ResizeVertical => NSCursor::resizeUpDownCursor(),
+    };
+    ns_cursor.set();
 }
 
 pub(crate) fn event_key_chars(event: &NSEvent) -> Option<String> {
@@ -1440,6 +2638,7 @@ pub(crate) fn configure_ax_element(
     focused: bool,
     selected: bool,
     value: Option<&str>,
+    help: Option<&str>,
     identifier: &str,
 ) {
     use objc2_app_kit::NSAccessibility;
@@ -1467,7 +2666,37 @@ pub(crate) fn configure_ax_element(
             el.setAccessibilityValue(Some(val_obj));
         }
     }
+    if let Some(help_text) = help
+        && !help_text.is_empty()
+    {
+        el.setAccessibilityHelp(Some(&NSString::from_str(help_text)));
+    }
     el.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+}
+
+/// Posts a VoiceOver live-region announcement (`Medium=50` for polite, `High=90` for assertive).
+pub(crate) fn post_ax_announcement(container: &NSView, text: &str, priority: isize) {
+    use objc2_app_kit::{
+        NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+        NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+    };
+    use objc2_foundation::{NSDictionary, NSNumber};
+    let msg = NSString::from_str(text);
+    let prio = NSNumber::new_isize(priority);
+    // SAFETY: AppKit notification keys and constant are immutable globals; `container` is a live
+    // `NSView` on the main thread and `user_info` holds valid ObjC values.
+    unsafe {
+        let keys = [NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey];
+        let msg_obj: &AnyObject = msg.as_ref();
+        let prio_obj: &AnyObject = prio.as_ref();
+        let user_info = NSDictionary::from_slices(&keys, &[msg_obj, prio_obj]);
+        let target: &AnyObject = container.as_ref();
+        NSAccessibilityPostNotificationWithUserInfo(
+            target,
+            NSAccessibilityAnnouncementRequestedNotification,
+            Some(&user_info),
+        );
+    }
 }
 
 /// 发布 VoiceOver 焦点变更通知（`focused` 为 `None` 时投递到容器视图）。
@@ -1525,6 +2754,143 @@ pub(crate) fn window_set_title(window: &NSWindow, title: &str) {
     window.setAcceptsMouseMovedEvents(true);
 }
 
+/// Executes the VoiceOver AX element configuration, `accessibilityPerformPress` selector
+/// forwarding, and weak-ref parent-cycle deallocation check on the main thread
+/// (for `tests/macos_main_thread.rs`; SPEC-V4-01-R1).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if any AX property, action dispatch,
+/// or deallocation invariant fails.
+#[doc(hidden)]
+pub fn ax_probe_voiceover_and_parent_cycle(mtm: MainThreadMarker) -> Result<(), FormaError> {
+    use objc2::rc::{Weak, autoreleasepool};
+    use objc2_app_kit::NSAccessibility;
+
+    let fail = |reason: &str| FormaError::InvalidOperation {
+        reason: reason.to_owned(),
+    };
+    let _ = take_ax_actions();
+    let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
+        autoreleasepool(|_| -> Result<_, FormaError> {
+            let container = NSView::new(mtm);
+            let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
+            let el = FormaAxElement::new(mtm, 42);
+            configure_ax_element(
+                &el,
+                &container,
+                "AXButton",
+                "Save",
+                frame,
+                false,
+                true,
+                true,
+                Some("ready"),
+                None,
+                "forma-ax-42",
+            );
+
+            let parent = el
+                .accessibilityParent()
+                .ok_or_else(|| fail("parent not set"))?;
+            if !core::ptr::eq(
+                Retained::as_ptr(&parent).cast::<NSView>(),
+                Retained::as_ptr(&container),
+            ) {
+                return Err(fail("accessibilityParent did not point to container"));
+            }
+            drop(parent);
+            if el.isAccessibilityEnabled() {
+                return Err(fail("expected disabled AX element"));
+            }
+            if !el.isAccessibilityFocused() {
+                return Err(fail("expected focused AX element"));
+            }
+            if !el.isAccessibilitySelected() {
+                return Err(fail("expected selected AX element"));
+            }
+            let value = el
+                .accessibilityValue()
+                .ok_or_else(|| fail("value not set"))?
+                .downcast::<NSString>()
+                .map_err(|_| fail("value was not NSString"))?;
+            if value.to_string() != "ready" {
+                return Err(fail("unexpected accessibilityValue"));
+            }
+            let ident = el
+                .accessibilityIdentifier()
+                .ok_or_else(|| fail("identifier not set"))?;
+            if ident.to_string() != "forma-ax-42" {
+                return Err(fail("unexpected accessibilityIdentifier"));
+            }
+
+            // Empty value leaves accessibilityValue unset.
+            let empty_el = FormaAxElement::new(mtm, 43);
+            configure_ax_element(
+                &empty_el,
+                &container,
+                "AXButton",
+                "Empty",
+                frame,
+                true,
+                false,
+                false,
+                Some(""),
+                None,
+                "forma-ax-43",
+            );
+            if empty_el.accessibilityValue().is_some() {
+                return Err(fail("empty value must leave accessibilityValue unset"));
+            }
+
+            // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
+            // SAFETY: selector matches FormaAxElement's registered method.
+            let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
+            if !pressed {
+                return Err(fail("accessibilityPerformPress returned false"));
+            }
+            if take_ax_actions() != vec![(42, forma_runtime::AxAction::Press)] {
+                return Err(fail("AX press action was not recorded"));
+            }
+
+            let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
+            let weak_container = Weak::from_retained(&container);
+            let weak_child = Weak::from_retained(&base);
+
+            set_accessibility_children(&container, &[base]);
+            post_ax_layout_changed(&container);
+            let children = container
+                .accessibilityChildren()
+                .ok_or_else(|| fail("children not attached"))?;
+            if children.len() != 1 {
+                return Err(fail("expected 1 accessibility child"));
+            }
+            drop(children);
+            post_ax_focus_changed(&container, weak_child.load().as_deref());
+            post_ax_focus_changed(&container, None);
+
+            set_accessibility_children(&container, &[]);
+            if !container
+                .accessibilityChildren()
+                .is_none_or(|c| c.is_empty())
+            {
+                return Err(fail("accessibilityChildren did not clear"));
+            }
+            Ok((weak_container, weak_child))
+        })?;
+
+    if weak_child.load().is_some() {
+        return Err(fail(
+            "AX child must deallocate cleanly after clearing children",
+        ));
+    }
+    if weak_container.load().is_some() {
+        return Err(fail(
+            "Container view must deallocate cleanly without parent retain cycle",
+        ));
+    }
+    Ok(())
+}
+
 /// 读取 NSWorkspace 无障碍偏好快照(E-M12l §2.1):三开关同步读取,主线程调用。
 pub(crate) fn read_accessibility_snapshot(
     _mtm: objc2::MainThreadMarker,
@@ -1538,25 +2904,471 @@ pub(crate) fn read_accessibility_snapshot(
     }
 }
 
+// ---------------------------------------------------------------------------
+// CoreVideo CVDisplayLink (SPEC-V4-01-R4)
+// ---------------------------------------------------------------------------
+
+type CVDisplayLink = c_void;
+type CVReturn = i32;
+type CVOptionFlags = u64;
+
+const K_CVRETURN_SUCCESS: CVReturn = 0;
+const K_CVTIME_IS_INDEFINITE: i32 = 1 << 0;
+const K_CVTIMESTAMP_HOST_TIME_VALID: u64 = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CVTime {
+    pub(crate) time_value: i64,
+    pub(crate) time_scale: i32,
+    pub(crate) flags: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CVSMPTETime {
+    subframes: i16,
+    subframe_divisor: i16,
+    counter: u32,
+    kind: u32,
+    flags: u32,
+    hours: i16,
+    minutes: i16,
+    seconds: i16,
+    frames: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CVTimeStamp {
+    version: u32,
+    video_time_scale: i32,
+    video_time: i64,
+    host_time: u64,
+    rate_scalar: f64,
+    video_refresh_period: i64,
+    smpte_time: CVSMPTETime,
+    flags: u64,
+    reserved: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CVTime>() == 16);
+    assert!(core::mem::size_of::<CVSMPTETime>() == 24);
+    assert!(core::mem::size_of::<CVTimeStamp>() == 80);
+};
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+type CVDisplayLinkOutputCallback = Option<
+    unsafe extern "C" fn(
+        display_link: *mut CVDisplayLink,
+        in_now: *const CVTimeStamp,
+        in_output_time: *const CVTimeStamp,
+        flags_in: CVOptionFlags,
+        flags_out: *mut CVOptionFlags,
+        display_link_context: *mut c_void,
+    ) -> CVReturn,
+>;
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVDisplayLinkCreateWithActiveCGDisplays(
+        display_link_out: *mut *mut CVDisplayLink,
+    ) -> CVReturn;
+    fn CVDisplayLinkSetOutputCallback(
+        display_link: *mut CVDisplayLink,
+        callback: CVDisplayLinkOutputCallback,
+        user_info: *mut c_void,
+    ) -> CVReturn;
+    fn CVDisplayLinkStart(display_link: *mut CVDisplayLink) -> CVReturn;
+    fn CVDisplayLinkStop(display_link: *mut CVDisplayLink) -> CVReturn;
+    fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(display_link: *mut CVDisplayLink) -> CVTime;
+    fn CVDisplayLinkRelease(display_link: *mut CVDisplayLink);
+}
+
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn mach_absolute_time() -> u64;
+}
+
+pub(crate) fn cv_time_period_ns(time: CVTime) -> Option<u64> {
+    if (time.flags & K_CVTIME_IS_INDEFINITE) != 0 || time.time_value <= 0 || time.time_scale <= 0 {
+        return None;
+    }
+    let period =
+        (time.time_value as u128).saturating_mul(1_000_000_000u128) / (time.time_scale as u128);
+    let period_ns = u64::try_from(period).ok()?;
+    (crate::MIN_VSYNC_PERIOD_NS..=crate::MAX_VSYNC_PERIOD_NS)
+        .contains(&period_ns)
+        .then_some(period_ns)
+}
+
+struct MacVsyncShared {
+    timebase_numer: u32,
+    timebase_denom: u32,
+    tick_requested: AtomicBool,
+    // 0 = empty; non-zero = captured monotonic timestamp in ns (clamped .max(1)).
+    pending_tick_ns: AtomicU64,
+}
+
+struct OwnedDisplayLink {
+    link: *mut CVDisplayLink,
+    context_ptr: *const MacVsyncShared,
+    shared: Arc<MacVsyncShared>,
+    started: bool,
+}
+
+// SAFETY: `CVDisplayLink` is CoreFoundation ref-counted and supports stop/release/period queries
+// from non-callback threads; `shared` is `Arc<MacVsyncShared>` containing only immutable timebase
+// integers and atomics. Access is serialized by `DISPLAY_LINKS` and unique ownership on Drop.
+unsafe impl Send for OwnedDisplayLink {}
+
+impl Drop for OwnedDisplayLink {
+    fn drop(&mut self) {
+        if self.started {
+            // SAFETY: `self.link` is valid and started; CoreVideo waits for any in-flight callback
+            // before `CVDisplayLinkStop` returns.
+            unsafe {
+                let _ = CVDisplayLinkStop(self.link);
+            }
+            self.started = false;
+        }
+        // SAFETY: Callback is stopped above; detach before releasing the display link.
+        unsafe {
+            let _ = CVDisplayLinkSetOutputCallback(self.link, None, core::ptr::null_mut());
+            CVDisplayLinkRelease(self.link);
+        }
+        // SAFETY: Reclaim the raw Arc reference only after Stop -> SetOutputCallback(None) ->
+        // Release, guaranteeing the realtime CoreVideo thread can no longer dereference it.
+        drop(unsafe { Arc::from_raw(self.context_ptr) });
+    }
+}
+
+static DISPLAY_LINKS: OnceLock<Mutex<BTreeMap<u64, OwnedDisplayLink>>> = OnceLock::new();
+static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn display_links() -> &'static Mutex<BTreeMap<u64, OwnedDisplayLink>> {
+    DISPLAY_LINKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" fn display_link_callback(
+    _display_link: *mut CVDisplayLink,
+    _in_now: *const CVTimeStamp,
+    in_output_time: *const CVTimeStamp,
+    _flags_in: CVOptionFlags,
+    _flags_out: *mut CVOptionFlags,
+    display_link_context: *mut c_void,
+) -> CVReturn {
+    if display_link_context.is_null() {
+        return K_CVRETURN_SUCCESS;
+    }
+    // SAFETY: `display_link_context` points to the live `MacVsyncShared` kept alive by the Arc
+    // reclaimed only after `CVDisplayLinkStop` + `SetOutputCallback(None)` + `Release`.
+    let shared = unsafe { &*display_link_context.cast::<MacVsyncShared>() };
+    if !shared.tick_requested.swap(false, Ordering::AcqRel) {
+        return K_CVRETURN_SUCCESS;
+    }
+    let host_ticks = if !in_output_time.is_null() {
+        // SAFETY: `in_output_time` was checked non-null and is provided by CoreVideo for the call.
+        let output = unsafe { &*in_output_time };
+        if (output.flags & K_CVTIMESTAMP_HOST_TIME_VALID) != 0 {
+            output.host_time
+        } else {
+            // SAFETY: `mach_absolute_time` takes no pointers and is safe on realtime threads.
+            unsafe { mach_absolute_time() }
+        }
+    } else {
+        // SAFETY: `mach_absolute_time` takes no pointers and is safe on realtime threads.
+        unsafe { mach_absolute_time() }
+    };
+    // Avoid `OnceLock` and clock-domain mixing inside the realtime CoreVideo callback.
+    let ns = (u128::from(host_ticks).saturating_mul(u128::from(shared.timebase_numer))
+        / u128::from(shared.timebase_denom))
+    .min(u128::from(u64::MAX)) as u64;
+    shared.pending_tick_ns.store(ns.max(1), Ordering::Release);
+    K_CVRETURN_SUCCESS
+}
+
+fn cv_display_link_create() -> u64 {
+    let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `tb` is a valid stack `MachTimebaseInfo` out-parameter.
+    if unsafe { mach_timebase_info(&raw mut tb) } != 0 || tb.denom == 0 || tb.numer == 0 {
+        return 0;
+    }
+    let mut link: *mut CVDisplayLink = core::ptr::null_mut();
+    // SAFETY: `link` is a valid stack out-parameter for CoreVideo.
+    if unsafe { CVDisplayLinkCreateWithActiveCGDisplays(&raw mut link) } != K_CVRETURN_SUCCESS
+        || link.is_null()
+    {
+        return 0;
+    }
+    let shared = Arc::new(MacVsyncShared {
+        timebase_numer: tb.numer,
+        timebase_denom: tb.denom,
+        tick_requested: AtomicBool::new(false),
+        pending_tick_ns: AtomicU64::new(0),
+    });
+    let context_ptr = Arc::into_raw(Arc::clone(&shared));
+    // SAFETY: `link` is valid, `display_link_callback` matches `CVDisplayLinkOutputCallback`,
+    // and `context_ptr` stays alive until after Stop/detach/Release.
+    let cb_rc = unsafe {
+        CVDisplayLinkSetOutputCallback(
+            link,
+            Some(display_link_callback),
+            context_ptr.cast_mut().cast::<c_void>(),
+        )
+    };
+    if cb_rc != K_CVRETURN_SUCCESS {
+        // SAFETY: Callback attachment failed so CoreVideo cannot invoke it; reclaim both cleanly.
+        drop(unsafe { Arc::from_raw(context_ptr) });
+        unsafe { CVDisplayLinkRelease(link) };
+        return 0;
+    }
+    let mut owned = OwnedDisplayLink {
+        link,
+        context_ptr,
+        shared,
+        started: false,
+    };
+    // SAFETY: `owned.link` is initialized with its callback and timebase before starting.
+    if unsafe { CVDisplayLinkStart(owned.link) } != K_CVRETURN_SUCCESS {
+        return 0;
+    }
+    owned.started = true;
+    let id = NEXT_DISPLAY_LINK_ID.fetch_add(1, Ordering::Relaxed);
+    let mut table = display_links()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.insert(id, owned);
+    id
+}
+
+fn cv_display_link_destroy(handle: u64) {
+    // Drop the registry MutexGuard BEFORE running OwnedDisplayLink::drop so CVDisplayLinkStop
+    // cannot deadlock on any callback synchronization.
+    let removed = {
+        let mut table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.remove(&handle)
+    };
+    drop(removed);
+}
+
+fn cv_display_link_get_period_ns(handle: u64) -> Option<u64> {
+    let table = display_links()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let owned = table.get(&handle)?;
+    // SAFETY: `owned.link` is live while `table` mutex is held.
+    let period = unsafe { CVDisplayLinkGetNominalOutputVideoRefreshPeriod(owned.link) };
+    cv_time_period_ns(period)
+}
+
+fn cv_display_link_request_frame(handle: u64) -> i32 {
+    let shared = {
+        let table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.shared))
+    };
+    let Some(shared) = shared else {
+        return -1;
+    };
+    shared.tick_requested.store(true, Ordering::Release);
+    K_CVRETURN_SUCCESS
+}
+
+fn cv_display_link_take_frame_ns(handle: u64) -> Option<u64> {
+    let shared = {
+        let table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.shared))
+    }?;
+    let raw = shared.pending_tick_ns.swap(0, Ordering::AcqRel);
+    (raw != 0).then_some(raw)
+}
+
+/// 构造绑定真实 `CVDisplayLink` 的 [`crate::macos::MacVsyncFfi`] 函数表。
+pub(crate) fn cv_display_link_ffi() -> crate::macos::MacVsyncFfi {
+    crate::macos::MacVsyncFfi {
+        create: cv_display_link_create,
+        destroy: cv_display_link_destroy,
+        get_period_ns: cv_display_link_get_period_ns,
+        request_frame: cv_display_link_request_frame,
+        take_frame_ns: cv_display_link_take_frame_ns,
+        now_ns: crate::monotonic_now_ns,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy framework loader (`WKWebView` / `IOSurface`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+const RTLD_LAZY: std::ffi::c_int = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> std::ffi::c_int;
+}
+
+struct MacHybridFrameworks {
+    _webkit_loaded: bool,
+    _iosurface_loaded: bool,
+}
+
+static MAC_HYBRID_FRAMEWORKS: OnceLock<Option<MacHybridFrameworks>> = OnceLock::new();
+
+fn ensure_mac_hybrid_frameworks() -> Option<&'static MacHybridFrameworks> {
+    MAC_HYBRID_FRAMEWORKS
+        .get_or_init(|| {
+            // SAFETY: Static NUL-terminated framework paths with valid `RTLD_LAZY` flag.
+            let webkit = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
+                    RTLD_LAZY,
+                )
+            };
+            if webkit.is_null() {
+                return None;
+            }
+            // SAFETY: Static NUL-terminated framework path with valid `RTLD_LAZY` flag.
+            let iosurface = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/IOSurface.framework/IOSurface".as_ptr(),
+                    RTLD_LAZY,
+                )
+            };
+            if iosurface.is_null() {
+                // SAFETY: `webkit` is a valid non-null handle returned by `dlopen` above and is not cached.
+                unsafe {
+                    let _ = dlclose(webkit);
+                }
+                return None;
+            }
+            // Intentionally keep both framework handles open for process lifetime so Objective-C classes stay valid.
+            Some(MacHybridFrameworks {
+                _webkit_loaded: true,
+                _iosurface_loaded: true,
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn mac_hybrid_frameworks_available() -> bool {
+    ensure_mac_hybrid_frameworks().is_some()
+}
+
+/// Owned Objective-C container & content layer references (no raw leaked pointers).
+#[derive(Debug)]
+pub(crate) struct MacHybridLayer {
+    container_layer: Retained<AnyObject>,
+    content_layer: Retained<AnyObject>,
+}
+
+impl Drop for MacHybridLayer {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
+            unsafe {
+                let _: () = msg_send![&*self.content_layer, removeFromSuperlayer];
+                let _: () = msg_send![&*self.container_layer, removeFromSuperlayer];
+            }
+        }
+    }
+}
+
+fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(r.x), f64::from(r.y)),
+        NSSize::new(f64::from(r.width), f64::from(r.height)),
+    )
+}
+
+pub(crate) fn mac_hybrid_mount(
+    _geom: &crate::macos::hybrid::MacHybridGeometry,
+) -> Result<MacHybridLayer, FormaError> {
+    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView/CALayer mount requires AppKit main thread",
+        )
+    })?;
+    if ensure_mac_hybrid_frameworks().is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WebKit.framework or IOSurface.framework unavailable",
+        ));
+    }
+    if objc2::runtime::AnyClass::get(c"CALayer").is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "CALayer class unavailable",
+        ));
+    }
+    if objc2::runtime::AnyClass::get(c"WKWebView").is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView class unavailable",
+        ));
+    }
+    // Fail closed honestly until a real parent NSView/CALayer attachment and WKWebView/IOSurface backing are wired.
+    Err(forma_runtime::capability_denied(
+        "hybrid.macos",
+        "PENDING-HARDWARE-MACOS-WEBKIT: attaching live WKWebView/IOSurface to parent NSView layer not yet wired",
+    ))
+}
+
+pub(crate) fn mac_hybrid_sync(
+    layer: &mut MacHybridLayer,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+) -> Result<(), FormaError> {
+    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView/CALayer sync requires AppKit main thread",
+        )
+    })?;
+    let visible = ns_rect_from_forma(geom.visible_frame);
+    let content = ns_rect_from_forma(geom.content_frame);
+    // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
+    unsafe {
+        let _: () = msg_send![&*layer.container_layer, setFrame: visible];
+        let _: () = msg_send![&*layer.container_layer, setZPosition: f64::from(geom.z_position)];
+        let _: () = msg_send![&*layer.container_layer, setHidden: geom.hidden];
+        let _: () = msg_send![&*layer.content_layer, setFrame: content];
+        let _: () =
+            msg_send![&*layer.content_layer, setCornerRadius: f64::from(geom.corner_radius)];
+        let _: () = msg_send![&*layer.content_layer, setMasksToBounds: geom.corner_radius > 0.0];
+    }
+    Ok(())
+}
+
+pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
+    // `MacHybridLayer::drop` detaches both layers on the main thread before releasing.
+    drop(layer);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        Cell, FormaAxElement, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
-        NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
-        configure_ax_element, handle_insert_text, handle_set_marked_text, handle_unmark_text,
-        image_size_points, ime_caret_to_appkit_local, ime_cursor_rect_for_window,
-        ime_has_marked_text, ime_marked_range, ime_selected_range, parse_shortcut,
-        post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
-        set_accessibility_children, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
-        should_route_keydown_to_ime, take_ax_actions, take_ime_events, take_mac_ime_dispatches,
-        utf16_len,
+        CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers, MAC_IME_DEFAULT_RECT,
+        MacImeDispatch, NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor,
+        clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
+        handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
+        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
+        parse_shortcut, resolve_scale_factor, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
+        should_route_keydown_to_ime, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
     use forma_runtime::ImeEvent;
-    use objc2::MainThreadMarker;
-    use objc2::rc::{Retained, Weak, autoreleasepool};
-    use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
-    use objc2_foundation::{NSNotFound, NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::NSNotFound;
 
     #[test]
     fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
@@ -1650,108 +3462,6 @@ mod tests {
         assert_eq!(resolve_scale_factor(0.0, 2.0), 2.0);
         assert_eq!(resolve_scale_factor(f32::NAN, 1.5), 1.5);
         assert_eq!(resolve_scale_factor(-1.0, 0.0), 1.0);
-    }
-
-    #[test]
-    fn configure_ax_element_sets_voiceover_properties_and_breaks_parent_cycle() {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let _ = take_ax_actions();
-        let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
-            autoreleasepool(|_| {
-                let container = NSView::new(mtm);
-                let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
-                let el = FormaAxElement::new(mtm, 42);
-                configure_ax_element(
-                    &el,
-                    &container,
-                    "AXButton",
-                    "Save",
-                    frame,
-                    false,
-                    true,
-                    true,
-                    Some("ready"),
-                    "forma-ax-42",
-                );
-
-                let parent = el.accessibilityParent().expect("parent set");
-                assert!(core::ptr::eq(
-                    Retained::as_ptr(&parent).cast::<NSView>(),
-                    Retained::as_ptr(&container)
-                ));
-                drop(parent);
-                assert!(!el.isAccessibilityEnabled());
-                assert!(el.isAccessibilityFocused());
-                assert!(el.isAccessibilitySelected());
-                let value = el
-                    .accessibilityValue()
-                    .expect("value set")
-                    .downcast::<NSString>()
-                    .expect("NSString value");
-                assert_eq!(value.to_string(), "ready");
-                assert_eq!(
-                    el.accessibilityIdentifier().expect("id set").to_string(),
-                    "forma-ax-42"
-                );
-
-                // Empty value leaves accessibilityValue unset.
-                let empty_el = FormaAxElement::new(mtm, 43);
-                configure_ax_element(
-                    &empty_el,
-                    &container,
-                    "AXButton",
-                    "Empty",
-                    frame,
-                    true,
-                    false,
-                    false,
-                    Some(""),
-                    "forma-ax-43",
-                );
-                assert!(empty_el.accessibilityValue().is_none());
-
-                // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
-                // SAFETY: selector matches FormaAxElement's registered method.
-                let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
-                assert!(pressed);
-                assert_eq!(
-                    take_ax_actions(),
-                    vec![(42, forma_runtime::AxAction::Press)]
-                );
-
-                let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
-                let weak_container = Weak::from_retained(&container);
-                let weak_child = Weak::from_retained(&base);
-
-                set_accessibility_children(&container, &[base]);
-                post_ax_layout_changed(&container);
-                let children = container
-                    .accessibilityChildren()
-                    .expect("children attached");
-                assert_eq!(children.len(), 1);
-                drop(children);
-                post_ax_focus_changed(&container, weak_child.load().as_deref());
-                post_ax_focus_changed(&container, None);
-
-                set_accessibility_children(&container, &[]);
-                assert!(
-                    container
-                        .accessibilityChildren()
-                        .is_none_or(|c| c.is_empty())
-                );
-                (weak_container, weak_child)
-            });
-
-        assert!(
-            weak_child.load().is_none(),
-            "AX child must deallocate cleanly after clearing children"
-        );
-        assert!(
-            weak_container.load().is_none(),
-            "Container view must deallocate cleanly without parent retain cycle"
-        );
     }
 
     #[test]
@@ -1983,5 +3693,54 @@ mod tests {
         assert!(should_route_keydown_to_ime(false, none, 0));
         assert!(should_route_keydown_to_ime(false, shift, 0));
         assert!(should_route_keydown_to_ime(false, alt, 0));
+    }
+
+    #[test]
+    fn cv_time_period_ns_validates_indefinite_and_120hz() {
+        assert_eq!(
+            cv_time_period_ns(CVTime {
+                time_value: 1,
+                time_scale: 120,
+                flags: 0,
+            }),
+            Some(8_333_333)
+        );
+        assert_eq!(
+            cv_time_period_ns(CVTime {
+                time_value: 1001,
+                time_scale: 60_000,
+                flags: 0,
+            }),
+            Some(16_683_333)
+        );
+        for bad in [
+            CVTime {
+                time_value: 1,
+                time_scale: 120,
+                flags: K_CVTIME_IS_INDEFINITE,
+            },
+            CVTime {
+                time_value: 0,
+                time_scale: 120,
+                flags: 0,
+            },
+            CVTime {
+                time_value: 1,
+                time_scale: 0,
+                flags: 0,
+            },
+            CVTime {
+                time_value: -1,
+                time_scale: 120,
+                flags: 0,
+            },
+            CVTime {
+                time_value: 1,
+                time_scale: -120,
+                flags: 0,
+            },
+        ] {
+            assert_eq!(cv_time_period_ns(bad), None);
+        }
     }
 }

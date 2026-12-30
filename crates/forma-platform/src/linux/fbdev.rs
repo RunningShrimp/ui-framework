@@ -345,6 +345,8 @@ impl FbdevSurface {
     }
 }
 
+impl crate::shell::OsShell for FbdevSurface {}
+
 impl Surface for FbdevSurface {
     fn open(&mut self, _spec: &WindowSpec) -> Result<WindowId, FormaError> {
         self.open = true;

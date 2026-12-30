@@ -1,0 +1,171 @@
+{
+  "schema_version": "1.0",
+  "canonical_platforms": [
+    "Windows",
+    "Linux",
+    "macOS",
+    "HarmonyOS-PC",
+    "HarmonyOS-Mobile",
+    "Web",
+    "Android",
+    "iOS"
+  ],
+  "tags": {
+    "widget_catalog_state": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Core widget catalog, stateful/controlled components, and state binding."
+    },
+    "layout_solver_flex_grid": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Flex/grid/intrinsic layout solver algorithm and multi-pass stability."
+    },
+    "virtual_scroll_large_list": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T2_core_engine_sched", "T4_perf_mem_binary"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Virtual scrolling, item recycling, and large-list memory/CPU efficiency."
+    },
+    "theme_dark_mode_tokens": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T2_core_engine_sched", "T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Design tokens, theming, and OS dark/light mode following (native API required for T3)."
+    },
+    "text_shaping_complex_scripts": {
+      "required_by_func": ["F2_text_ime_i18n"],
+      "required_by_tech": ["T1_render_graphics", "T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Complex script shaping (CJK/RTL/BiDi/Emoji/font fallback); shaper/font symbols required in Tech."
+    },
+    "glyph_atlas_subpixel_render": {
+      "required_by_func": ["F2_text_ime_i18n"],
+      "required_by_tech": ["T1_render_graphics", "T4_perf_mem_binary"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Glyph atlas packing, subpixel/HiDPI rendering, and atlas eviction/memory lifecycle."
+    },
+    "rich_text_editing_selection": {
+      "required_by_func": ["F2_text_ime_i18n"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Rich text editing, caret, selection, multiline spans, and undo/redo."
+    },
+    "ime_composition_preedit": {
+      "required_by_func": ["F2_text_ime_i18n"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "OS IME composition, preedit string, and candidate window anchoring."
+    },
+    "i18n_l10n_locale": {
+      "required_by_func": ["F2_text_ime_i18n"],
+      "required_by_tech": ["T2_core_engine_sched", "T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Internationalization, localization, RTL mirroring, and OS locale query (native API required for T3)."
+    },
+    "input_multimodal_pointer_key": {
+      "required_by_func": ["F3_interaction_nav"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Multimodal input (mouse, keyboard, touch, trackpad, stylus/pen)."
+    },
+    "clipboard_drag_drop": {
+      "required_by_func": ["F3_interaction_nav"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "OS clipboard read/write and drag-and-drop data transfer."
+    },
+    "focus_navigation_routing": {
+      "required_by_func": ["F3_interaction_nav"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Focus traversal, tab order, keyboard shortcuts, and view routing/navigation."
+    },
+    "animation_vsync_interrupt": {
+      "required_by_func": ["F3_interaction_nav"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Animations, spring/tween curves, gesture interruption, and VSync/120Hz scheduling."
+    },
+    "multi_window_lifecycle": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T1_render_graphics", "T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Multi-window creation, independent surfaces/swapchains, and lifecycle management."
+    },
+    "frameless_titlebar_backdrop": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T1_render_graphics", "T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Frameless windows, custom titlebar fusion, and blur/mica/vibrancy backdrop compositing."
+    },
+    "heterogeneous_dpi_scaling": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T1_render_graphics", "T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Per-monitor/fractional heterogeneous DPI scaling and dynamic resize."
+    },
+    "os_shell_tray_menu_hotkey": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "System tray/status bar, native menus, and global hotkeys."
+    },
+    "mobile_safe_area_foldable": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Mobile safe areas, cutouts, IME keyboard insets, and foldable posture handling."
+    },
+    "hybrid_native_view_embed": {
+      "required_by_func": ["F5_hybrid_a11y_sys"],
+      "required_by_tech": ["T1_render_graphics", "T3_platform_hal_ffi", "T4_perf_mem_binary"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Native view/WebView/video embedding, Z-order compositing, clipping, and input passthrough."
+    },
+    "system_dialogs_notif_perm_deeplink": {
+      "required_by_func": ["F5_hybrid_a11y_sys"],
+      "required_by_tech": ["T3_platform_hal_ffi"],
+      "requires_os_native_api_in_tech": true,
+      "description": "System file dialogs, notifications, runtime permissions, and deep links."
+    },
+    "a11y_semantic_tree_ai": {
+      "required_by_func": ["F5_hybrid_a11y_sys"],
+      "required_by_tech": ["T2_core_engine_sched", "T3_platform_hal_ffi", "T5_devex_test_ci"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Accessibility bridges, semantic tree invariants, and AI semantic exposure (native API required for T3)."
+    },
+    "gpu_backend_fallback_rendergraph": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T1_render_graphics", "T4_perf_mem_binary", "T5_devex_test_ci"],
+      "requires_os_native_api_in_tech": true,
+      "description": "Multi-backend GPU pipelines, software fallback, RenderGraph/dirty-rect culling, HDR/wide gamut, and pixel checks (native API required for T1)."
+    },
+    "reactive_engine_threading_sync": {
+      "required_by_func": ["F3_interaction_nav"],
+      "required_by_tech": ["T2_core_engine_sched"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Fine-grained reactive kernel complexity, diamond glitch-free, cycle guard, threading, and locking."
+    },
+    "surface_loss_hal_ffi": {
+      "required_by_func": ["F4_window_os_ux"],
+      "required_by_tech": ["T3_platform_hal_ffi", "T5_devex_test_ci"],
+      "requires_os_native_api_in_tech": true,
+      "description": "8-platform HAL authenticity, Wayland/X11 & HarmonyOS PC/Mobile splits, surface/context loss recovery, and FFI bridge safety."
+    },
+    "perf_memory_zerocopy_footprint": {
+      "required_by_func": ["F1_widgets_layout"],
+      "required_by_tech": ["T4_perf_mem_binary"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Memory/handle leak prevention, zero-copy GPU path, binary size, cold start, and WASM overhead."
+    },
+    "devex_hotreload_inspector_ci": {
+      "required_by_func": ["F5_hybrid_a11y_sys"],
+      "required_by_tech": ["T5_devex_test_ci"],
+      "requires_os_native_api_in_tech": false,
+      "description": "Stateful hot reload, Inspector/perf probes, cross-platform conformance tests, pixel regression, and real CI gates."
+    }
+  }
+}

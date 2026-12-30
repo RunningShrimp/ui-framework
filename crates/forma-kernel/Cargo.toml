@@ -13,6 +13,8 @@ keywords = ["formaui", "ui", "no-std", "reactive", "scene-graph"]
 [features]
 default = ["std"]
 std = []
+# Opt-in read-only kernel diagnostic counters (SPEC-V4-01-R3).
+diagnostics = []
 
 # M1 红线:零外部依赖(规范 §2.2)
 [dependencies]

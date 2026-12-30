@@ -1,8 +1,11 @@
 //! Sound C-ABI bridge over [`crate`] for HarmonyOS `OH_NativeXComponent`.
 //!
 //! Isolated in its own module so `src/lib.rs` remains strictly `#![deny(unsafe_code)]`.
-//! Every exported function wraps execution in [`std::panic::catch_unwind`], checks pointers,
-//! lengths, and integer conversions strictly, and returns negative status codes on error.
+//! Every exported function wraps execution in [`std::panic::catch_unwind`] so panics map to
+//! `ERR_PANIC` (`-6`) in unwinding builds (`debug` / `cargo test`); `release` and `release-small`
+//! profiles enable `panic = "abort"` (matching the workspace root's release-small profile) and therefore abort on panic.
+//! All functions check pointers, lengths, and integer conversions strictly, returning negative
+//! status codes on error.
 
 #![allow(unsafe_code)]
 
@@ -19,6 +22,8 @@ const ERR_RUNTIME: i32 = -4;
 const ERR_OVERFLOW: i32 = -5;
 const ERR_PANIC: i32 = -6;
 const ERR_INVALID_UTF8: i32 = -7;
+
+const FORMA_OHOS_ABI_VERSION: u32 = 2;
 
 const MAX_AVOID_AREA_JSON_LEN: usize = 4096;
 const MAX_TEXT_INPUT_LEN: usize = 4096;
@@ -71,6 +76,12 @@ fn copy_to_out_buf(src: &[u8], out_buf: *mut u8, out_cap: usize) -> Result<i64, 
         }
     }
     Ok(written)
+}
+
+/// Return the stable `forma-ohos-napi` C-ABI version for `dlopen`/`dlsym` handshake (`SPEC-V4-01-R2`).
+#[unsafe(no_mangle)]
+pub extern "C" fn forma_ohos_abi_version() -> u32 {
+    FORMA_OHOS_ABI_VERSION
 }
 
 /// Create a new FormaUI HarmonyOS session and return its positive session ID (`< 0` on error).
@@ -273,6 +284,60 @@ pub unsafe extern "C" fn forma_ohos_session_on_composition(
         match result {
             Ok(true) => 1,
             Ok(false) => 0,
+            Err(_) => ERR_RUNTIME,
+        }
+    })
+}
+
+/// Update foldable display posture and optional hinge rect in logical coordinates.
+///
+/// `is_foldable`: `0` or `1`; `state`: `0=Unknown`, `1=Flat`, `2=HalfOpened`, `3=Closed`.
+/// Zero-area rectangles (`width == 0.0 || height == 0.0`) normalize to `hinge_rect: None`.
+///
+/// # Safety
+/// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn forma_ohos_session_on_fold_posture(
+    session_id: u32,
+    is_foldable: u8,
+    state: u8,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> i32 {
+    catch_i32(|| {
+        let Some(foldable) = decode_bool_flag(is_foldable) else {
+            return ERR_INVALID_ARG;
+        };
+        let fold_state = match state {
+            0 => forma_kernel::FoldState::Unknown,
+            1 => forma_kernel::FoldState::Flat,
+            2 => forma_kernel::FoldState::HalfOpened,
+            3 => forma_kernel::FoldState::Closed,
+            _ => return ERR_INVALID_ARG,
+        };
+        let finite = x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite();
+        if !finite || width < 0.0 || height < 0.0 {
+            return ERR_INVALID_ARG;
+        }
+        let hinge_rect = if width == 0.0 || height == 0.0 {
+            None
+        } else {
+            Some(forma_kernel::Rect {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        let posture = forma_kernel::FoldPosture {
+            is_foldable: foldable,
+            state: fold_state,
+            hinge_rect,
+        };
+        match crate::on_fold_posture(session_id, posture) {
+            Ok(()) => 0,
             Err(_) => ERR_RUNTIME,
         }
     })
@@ -787,6 +852,46 @@ mod tests {
                 forma_ohos_session_on_composition(sid, 0, ptr::null(), 0),
                 ERR_RUNTIME
             );
+        }
+    }
+
+    #[test]
+    fn capi_exports_abi_version_two() {
+        assert_eq!(forma_ohos_abi_version(), 2);
+        assert_eq!(forma_ohos_abi_version(), FORMA_OHOS_ABI_VERSION);
+    }
+
+    #[test]
+    fn capi_on_fold_posture_validates_args() {
+        // SAFETY: Test owns its thread-local host session and passes valid scalar args.
+        unsafe {
+            let sid = forma_ohos_session_create(390, 844, 0xCAFE) as u32;
+            assert!(sid > 0);
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 2, 0, 0.0, 0.0, 0.0, 0.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 1, 9, 0.0, 0.0, 0.0, 0.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 1, 2, f32::NAN, 0.0, 10.0, 10.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 1, 2, 0.0, 0.0, -1.0, 10.0),
+                ERR_INVALID_ARG
+            );
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 1, 2, 195.0, 0.0, 0.0, 844.0),
+                0
+            );
+            assert_eq!(
+                forma_ohos_session_on_fold_posture(sid, 1, 2, 190.0, 0.0, 10.0, 844.0),
+                0
+            );
+            assert_eq!(forma_ohos_session_close(sid), 0);
         }
     }
 }

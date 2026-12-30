@@ -1,0 +1,1696 @@
+{
+  "schema_version": "1.0",
+  "reconciliation_stats": {
+    "shared_tag_platform_pairs_checked": 208,
+    "fake_greens_count": 28,
+    "idle_capabilities_count": 54,
+    "platform_cliffs_count": 11,
+    "l3_l4_claims_checked": 15,
+    "l3_l4_upheld": 3,
+    "l3_l4_downgraded_l2": 12,
+    "l3_l4_downgraded_fakegreen": 0
+  },
+  "l3_l4_falsification_audit": [
+    {
+      "domain_id": "F3_interaction_nav",
+      "item_id": "F3-10",
+      "platform": "Windows",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "ReactiveGraph diamond/cycle/guard/rollback and EventCoalescer tests genuinely pass in Windows CI, but: (1) UnifiedHostLoop::step_once hardcodes elapsed_in_frame_ns=0 at host.rs:212 so frame budget exhaustion is never tracked in loop execution; (2) UnifiedHostLoop has zero call sites in examples/ or apps/ (only unit tests in host.rs); (3) ReactiveGraph is single-threaded Rc<GraphCore> (reactive.rs:724) with no batch() API and no live windowed rapid-input stress E2E."
+    },
+    {
+      "domain_id": "F3_interaction_nav",
+      "item_id": "F3-10",
+      "platform": "Linux",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "ReactiveGraph core invariants and EventCoalescer unit tests pass on ubuntu-latest, but UnifiedHostLoop::step_once hardcodes elapsed_in_frame_ns=0 (host.rs:212) and is never instantiated in any app/example; ReactiveGraph is single-threaded Rc<GraphCore> (reactive.rs:724) without batch(); X11 is absent and there is zero live Wayland compositor rapid-input stress E2E."
+    },
+    {
+      "domain_id": "F3_interaction_nav",
+      "item_id": "F3-10",
+      "platform": "macOS",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "ReactiveGraph core invariants and EventCoalescer unit tests pass on macos-latest, but UnifiedHostLoop::step_once hardcodes elapsed_in_frame_ns=0 (host.rs:212) and is never instantiated in any app/example; ReactiveGraph is single-threaded Rc<GraphCore> (reactive.rs:724) without batch() and lacks live AppKit rapid-input stutter E2E."
+    },
+    {
+      "domain_id": "F5_hybrid_a11y_sys",
+      "item_id": "F5-08",
+      "platform": "Windows",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-cli/src/attach.rs:810-816",
+      "code_snippet": "#[cfg(not(unix))]\n    fn connect_unix(_path: &Path, _token: Option<String>) -> Result<Self, CliError> {\n        Err(CliError::new(\n            EXIT_USAGE,\n            \"unix:// attach targets are not supported on this platform\",\n        ))\n    }",
+      "reason": "Pure-Rust Role+AccessibleName enforcement, @eN compact snapshots, 11 MCP tools, A2UI sandbox, and SHA-256 audit chain are genuine, but: (1) scripts/e2e-governance-smoke.sh:13-17 only exercises initialize, tools/list, and read-only forma/inspect_tree (zero HITL proof, mutation, rollback, A2UI, or LiveAxBridge E2E); (2) attach.rs:811-816 rejects unix:// targets on Windows with no named-pipe equivalent; (3) win32/ffi.rs:440-455 uia_get_pattern_provider ignores _pattern_id and returns null provider."
+    },
+    {
+      "domain_id": "F5_hybrid_a11y_sys",
+      "item_id": "F5-08",
+      "platform": "Linux",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:607-624",
+      "code_snippet": "pub fn handle_atspi_action(\n        &mut self,\n        node_id: u64,\n        action_index: i32,\n        live_nodes: &[u64],\n    ) -> bool {\n        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {\n            return false;\n        };\n        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {\n            retu",
+      "reason": "Pure-Rust AI-agent governance stack and LiveAxBridge Unix socket are real, but: (1) scripts/e2e-governance-smoke.sh:13-17 only calls read-only forma/inspect_tree (no HITL/mutating/A2UI/LiveAxBridge E2E); (2) cross-track T3-12 on Linux is L1 — zero AT-SPI2 DBus transport exists (only pure-Rust action queue at linux/wayland/mod.rs:607-624 and linux/surface.rs:90-108), and X11 is absent."
+    },
+    {
+      "domain_id": "F5_hybrid_a11y_sys",
+      "item_id": "F5-08",
+      "platform": "macOS",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-platform/src/macos/surface.rs:1599-1607",
+      "code_snippet": "fn apply_accesskit_sets_voiceover_hierarchy_notifications_and_clears_on_close() {\n        use forma_kernel::{AccessKitTreeUpdate, AxStates};\n        use forma_runtime::{Surface, WindowSpec};\n        use objc2_app_kit::NSAccessibility;\n\n        let Some(mtm) = MainThreadMarker::new() else {\n            return;\n        };\n        let mut surface = super::MacSurface::new(mtm);",
+      "reason": "Pure-Rust AI-agent governance stack and LiveAxBridge Unix socket are real, but: (1) scripts/e2e-governance-smoke.sh:13-17 only exercises read-only forma/inspect_tree (no HITL/mutating/A2UI/LiveAxBridge E2E); (2) macOS VoiceOver verification tests (macos/surface.rs:1558,1604 and macos/ffi.rs:1657) silently early-return when MainThreadMarker::new() is None on default libtest worker threads during cargo test --workspace."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-03",
+      "platform": "Windows",
+      "original_level": "L3",
+      "verdict": "UPHELD",
+      "file_line": "crates/forma-layout/src/world.rs:108-140",
+      "code_snippet": "/// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。\n    ///\n    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。\n    pub fn compute_with_scale(\n        &mut self,\n        root: NodeId,\n        available_w: f32,\n        available_h: f32,\n        scale_factor: f32,\n    ) -> Result<(), FormaError> {\n        self.tree.flags(root)?;\n        self.broken.set(fa",
+      "reason": "Verified genuine zero-copy no_std Taffy 0.9 Flexbox/Grid/Block adapter directly over NodeArena with dirty-subtree CacheTree invalidation (world.rs:365-391), DPR-aligned round_layout_scaled (world.rs:446-508), non-finite/negative guards, stale-handle error propagation, and MAX_LAYOUT_PASSES=4 / LAYOUT_HYSTERESIS_DP=4.0 thrash fuse (schedule.rs:169-185). All 23 unit tests (14 world.rs + 1 cache.rs + 2 leaf.rs + 6 schedule.rs) plus live FrameEngine/parity tests execute on windows-latest in PR-blocking ci.yml:45."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-03",
+      "platform": "Linux",
+      "original_level": "L3",
+      "verdict": "UPHELD",
+      "file_line": "crates/forma-layout/src/world.rs:108-140",
+      "code_snippet": "/// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。\n    ///\n    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。\n    pub fn compute_with_scale(\n        &mut self,\n        root: NodeId,\n        available_w: f32,\n        available_h: f32,\n        scale_factor: f32,\n    ) -> Result<(), FormaError> {\n        self.tree.flags(root)?;\n        self.broken.set(fa",
+      "reason": "Identical zero-copy no_std Taffy 0.9 layout engine directly wired into FrameEngine and verified by all 23 targeted unit tests (world.rs/cache.rs/leaf.rs/schedule.rs) plus parity tests running on ubuntu-latest in PR-blocking ci.yml:45. Pure algorithmic core is display-server independent (X11 absence does not degrade layout solver behavior)."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-03",
+      "platform": "macOS",
+      "original_level": "L3",
+      "verdict": "UPHELD",
+      "file_line": "crates/forma-layout/src/world.rs:108-140",
+      "code_snippet": "/// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。\n    ///\n    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。\n    pub fn compute_with_scale(\n        &mut self,\n        root: NodeId,\n        available_w: f32,\n        available_h: f32,\n        scale_factor: f32,\n    ) -> Result<(), FormaError> {\n        self.tree.flags(root)?;\n        self.broken.set(fa",
+      "reason": "Identical zero-copy no_std Taffy 0.9 layout engine directly wired into FrameEngine and verified by all 23 targeted unit tests (world.rs/cache.rs/leaf.rs/schedule.rs) plus parity tests running on macos-latest in PR-blocking ci.yml:45."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-04",
+      "platform": "Windows",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "FrameScheduler P0-P7, tick_with_inputs unwind guard, 6-phase Reactor, TimerHeap, EventCoalescer, and CondvarWaiter all have real implementations and 23 passing unit tests. However: (1) UnifiedHostLoop and CondvarWaiter have ZERO production call sites in examples/ or apps/ (only unit tests in host.rs, compute.rs, waiter.rs) — not wired into Win32 MsgWaitForMultipleObjects/WndProc; (2) host.rs:212 hardcodes elapsed_in_frame_ns=0; (3) timer.rs:99 calls prune_top() on cancel (amortized O(log N), contradicting O(1) lazy cancel doc)."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-04",
+      "platform": "Linux",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "FrameScheduler P0-P7, unwind guard, Reactor, TimerHeap, EventCoalescer, and CondvarWaiter are real and pass 23 unit tests on ubuntu-latest, but UnifiedHostLoop and CondvarWaiter have ZERO production call sites in examples/ or apps/ (not wired into Wayland epoll/poll), host.rs:212 hardcodes elapsed_in_frame_ns=0, and timer.rs:99 calls prune_top() on cancel rather than strict O(1) lazy cancel."
+    },
+    {
+      "domain_id": "T2_core_engine_sched",
+      "item_id": "T2-04",
+      "platform": "macOS",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "reason": "FrameScheduler P0-P7, unwind guard, Reactor, TimerHeap, EventCoalescer, and CondvarWaiter are real and pass 23 unit tests on macos-latest, but UnifiedHostLoop and CondvarWaiter have ZERO production call sites in examples/ or apps/ (not wired into NSRunLoop), host.rs:212 hardcodes elapsed_in_frame_ns=0, and timer.rs:99 calls prune_top() on cancel rather than strict O(1) lazy cancel."
+    },
+    {
+      "domain_id": "T5_devex_test_ci",
+      "item_id": "T5-03",
+      "platform": "Windows",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-platform/src/win32/bridge.rs:452-456",
+      "code_snippet": "#[cfg(test)]\n        {\n            self.test_clipboard.lock().ok().and_then(|g| g.clone())\n        }\n        #[cfg(all(windows, not(test)))]",
+      "reason": "PR-blocking windows-latest CI runs fmt, clippy, cargo test --workspace, arch-lint, codegen-ir --check, 40 real parity/contract-freeze tests, reproducible-build.sh, and e2e-governance-smoke.sh with zero #[ignore]/continue-on-error. Downgraded from L3 because: (1) ci.yml:133-140 skips GPU check & GPU tests completely on Windows; (2) win32/bridge.rs:452-474 replaces OpenClipboard with an in-memory test_clipboard mock under #[cfg(test)]; (3) e2e-governance-smoke.sh only tests read-only inspect_tree; (4) --matrix-dlp action.yml is unwired in ci.yml; (5) Web E2E is cron-only."
+    },
+    {
+      "domain_id": "T5_devex_test_ci",
+      "item_id": "T5-03",
+      "platform": "Linux",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-render/src/gpu.rs:1062-1065",
+      "code_snippet": "if !super::gpu_available() {\n            eprintln!(\"SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect\");\n            return;\n        }",
+      "reason": "PR-blocking ubuntu-latest CI runs strong workspace/parity/arch-lint/standalone/forma-ts gates with zero #[ignore]/continue-on-error. Downgraded from L3 because: (1) 12 tests in gpu.rs and 2 in gpu_window.rs silently print 'SKIPPED (no GPU adapter)' and return PASS in ci.yml:140; (2) ci.yml never compiles or tests linux gtk-ffi (only cross-check.sh attempts it via podman, which skips when absent); (3) --matrix-dlp action.yml is unwired; (4) e2e-cron.yml (Chrome CDP) is cron-only; (5) check-android.sh exits 0 on missing NDK and is cargo-check-only."
+    },
+    {
+      "domain_id": "T5_devex_test_ci",
+      "item_id": "T5-03",
+      "platform": "macOS",
+      "original_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "file_line": "crates/forma-platform/src/macos/surface.rs:1604-1606",
+      "code_snippet": "let Some(mtm) = MainThreadMarker::new() else {\n            return;\n        };",
+      "reason": "PR-blocking macos-latest CI runs workspace, parity, reproducible-build, governance smoke, no_std, wasm32 build-only, and swift tests. Downgraded from L3 because: (1) 7 macOS unit tests (macos/surface.rs:1237,1344,1558,1604,1709; macos/ffi.rs:1657; macos/bridge.rs:679) silently early-return when MainThreadMarker::new() is None on libtest worker threads; (2) macos/bridge.rs:344-366 replaces NSPasteboard with test_clipboard mock under #[cfg(test)]; (3) gpu.rs/gpu_window.rs silently skip if adapter absent; (4) --matrix-dlp action.yml is unwired; (5) e2e-cron.yml is cron-only."
+    }
+  ],
+  "fake_greens": [
+    {
+      "id": "FG-01",
+      "cross_ref_tag": "system_dialogs_notif_perm_deeplink",
+      "platform": "Web",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "func_tech_mismatch",
+      "severity": "critical",
+      "file_line": "examples/forma-shell-web-demo/src/web.rs:99-114",
+      "code_snippet": "let current_hash = read_window_hash();\n        if !current_hash.is_empty() && current_hash != \"#\" && current_hash != self.last_hash {\n            if let Ok(mut restored) =\n                WorkbenchApp::from_router_hash(&current_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)\n            {\n                let _ = restored.set_safe_area(SafeAreaInsets::zero());\n                self.app =",
+      "summary": "【严格假绿】F5-05 将 Web 深链评为 L2，但 T3-11 为 L0：forma-platform/src/web 没有任何 Notification/showOpenFilePicker/History API 封装，仅在单个 demo (web.rs:99-114) 里硬编码解析 location.hash 恢复 WorkbenchApp。"
+    },
+    {
+      "id": "FG-02",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "Linux",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L3",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "critical",
+      "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:607-624",
+      "code_snippet": "pub fn handle_atspi_action(\n        &mut self,\n        node_id: u64,\n        action_index: i32,\n        live_nodes: &[u64],\n    ) -> bool {\n        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {\n            return false;\n        };\n        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {\n            retu",
+      "summary": "F5-08 在 Linux 评为 L3，但对应 T3-12 仅为 L1：linux/wayland 与 linux/surface 仅有纯 Rust AT-SPI2 动作过滤队列，零 DBus/AT-SPI2 协议连接，Orca 等读屏器无法读取语义树；且 X11 完全缺失。"
+    },
+    {
+      "id": "FG-03",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "Windows",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L3",
+      "tech_level": "L2",
+      "defect_type": "dead_param",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/win32/ffi.rs:440-455",
+      "code_snippet": "unsafe extern \"system\" fn uia_get_pattern_provider(\n    this: *mut core::ffi::c_void,\n    _pattern_id: UIA_PATTERN_ID,\n    p_ret_val: *mut *mut core::ffi::c_void,\n) -> HRESULT {\n    if p_ret_val.is_null() {\n        return E_POINTER;\n    }\n    // SAFETY: p_ret_val was checked non-null.\n    unsafe {\n        *p_ret_val = null_mut();\n    }\n    if this.is_null() {\n        return E_P",
+      "summary": "Windows UIA 提供器 uia_get_pattern_provider 忽略 _pattern_id 并恒返回 null_mut()+S_OK（无 Invoke/Value/Toggle/SelectionItem 模式），读屏器无法触发 UIA 交互动作；且 attach.rs:811-816 在 Windows 拒绝 unix:// 实时挂载。"
+    },
+    {
+      "id": "FG-04",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "macOS",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L3",
+      "tech_level": "L2",
+      "defect_type": "mock_test",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/macos/surface.rs:1599-1607",
+      "code_snippet": "fn apply_accesskit_sets_voiceover_hierarchy_notifications_and_clears_on_close() {\n        use forma_kernel::{AccessKitTreeUpdate, AxStates};\n        use forma_runtime::{Surface, WindowSpec};\n        use objc2_app_kit::NSAccessibility;\n\n        let Some(mtm) = MainThreadMarker::new() else {\n            return;\n        };\n        let mut surface = super::MacSurface::new(mtm);",
+      "summary": "macOS VoiceOver 核心单测（macos/surface.rs:1558,1604；macos/ffi.rs:1657）在 cargo test 默认工作线程上遇到 MainThreadMarker::new()==None 时静默 return 假通过，CI 未实际执行 VoiceOver 断言。"
+    },
+    {
+      "id": "FG-05",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "Android",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "build_only_disguise",
+      "severity": "high",
+      "file_line": "scripts/check-android.sh:15-24",
+      "code_snippet": "if [[ -z \"$NDK\" || ! -d \"$NDK\" ]]; then\n  echo \"check-android: SKIP —— 未检测到 NDK(设置 ANDROID_NDK_HOME 后重跑)。\"\n  echo \"check-android: 纯 Rust 层已由 scripts/cross-check.sh 覆盖($TARGET)。\"\n  if rustup target list --installed | grep -qx \"$TARGET\"; then\n    echo \"check-android: 目标 std 已安装:$TARGET\"\n  else\n    echo \"check-android: 提示未安装目标 std:rustup target add $TARGET\"\n  fi\n  exit 0\nfi",
+      "summary": "F5-06 Android 评为 L2（依赖 examples/android-e2e JNI Java 宿主），但 T5-02/T5-03 Android 仅 L1：CI 仅运行 check-android.sh 的 cargo check -q（只构建不测试），且无 NDK 时静默 exit 0 跳过。"
+    },
+    {
+      "id": "FG-06",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "Web",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "build_only_disguise",
+      "severity": "medium",
+      "file_line": ".github/workflows/e2e-cron.yml:10-15",
+      "code_snippet": "on:\n  schedule:\n    # 每日 03:00 UTC(北京时间 11:00),错开 push 门禁。\n    - cron: \"0 3 * * *\"\n  workflow_dispatch:",
+      "summary": "F5-06/F5-08 Web 评为 L2，但 T5-02 仅 L1：PR 阻塞 CI 仅对 wasm32 做 cargo build（ci.yml:148），真正验证 ARIA DOM 镜像的 Chrome CDP E2E 只在 e2e-cron.yml 定时运行（03:00 UTC）。"
+    },
+    {
+      "id": "FG-07",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "Linux",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "critical",
+      "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:821-829",
+      "code_snippet": "PresentFrame::SceneDirect { .. } => {\n                // Zero-unsafe blocker: `GpuWindowBackend::attach` is `unsafe fn`, and\n                // pure-Rust `wayland-client 0.31` (without `client_system`) does not expose\n                // `display_ptr`/`ObjectId::as_ptr` needed by `GpuSurfaceSource::WaylandSurface`.\n                return Err(forma_runtime::capability_denied(",
+      "summary": "F1-09 Linux 评为 L2，但 T1-01/T4-03/T4-04/T5-06 均仅 L1：WaylandWindowSurface 的 PresentFrame::SceneDirect 因零 unsafe 限制恒返回 CapabilityDenied，纯 Rust wayland-client 0.31 未暴露 raw display/surface 指针，GPU 渲染在 Linux Wayland 上不可达。"
+    },
+    {
+      "id": "FG-08",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "Windows",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "mock_test",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/win32/surface.rs:652-662",
+      "code_snippet": "fn size(&self, window: WindowId) -> Option<Size<f32>> {\n        self.core.size(window)\n    }\n\n    #[cfg(feature = \"gpu\")]\n    fn supports_scene_direct(&self) -> bool {\n        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {\n            compositor_materials: true,\n            gpu_available: true,\n            ..Default::default()\n        });",
+      "summary": "F1-08/F1-09 Windows 评为 L2，但 T5-06=L0：Win32Surface::supports_scene_direct 硬编码 gpu_available: true 与 compositor_materials: true 使 ladder::decide 沦为永真假探测；且 ci.yml:133-140 在 Windows 完全跳过 GPU check/test。"
+    },
+    {
+      "id": "FG-09",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "macOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "mock_test",
+      "severity": "high",
+      "file_line": "crates/forma-render/src/gpu.rs:1062-1065",
+      "code_snippet": "if !super::gpu_available() {\n            eprintln!(\"SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect\");\n            return;\n        }",
+      "summary": "F1-08/F1-09 macOS 评为 L2，但 T1-07(HDR/P3)=L0、T5-04=L1：gpu.rs（12 处）与 gpu_window.rs（2 处）在无 GPU 适配器时打印 SKIPPED 并静默通过，且 macos/surface.rs:1344 blit_gpu_dispatch_presents_once_and_stays_cached 在非主线程静默 return。"
+    },
+    {
+      "id": "FG-10",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "silent_fallback",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+      "code_snippet": "pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), FormaError> {\n    if native_window_ptr == 0 {\n        return Err(FormaError::InvalidOperation {\n            reason: \"VK_OHOS_SURFACE 探测收到空 native_window 句柄\".to_owned(),\n        });\n    }\n    Err(FormaError::InvalidOperation {\n        reason: \"VK_OHOS_SURFACE 交换链尚待设备 Vulkan 驱动接线,自动回退 OH_NativeWindow CP",
+      "summary": "F4-08 鸿蒙手机评为 L2，但 T3-02/T5-05=L1、T5-06=L0：probe_vulkan_ohos_surface 恒返回 Err 强制回退 CPU 路径，harmonyos/surface.rs:528-534 拒绝 SceneDirect，且无 OHOS 真机/CI 自动化验证。"
+    },
+    {
+      "id": "FG-11",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "Android",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "mock_test",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/android/surface.rs:368-378",
+      "code_snippet": "fn supports_scene_direct(&self) -> bool {\n        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {\n            compositor_materials: true,\n            gpu_available: true,\n            ..Default::default()\n        });\n        matches!(\n            decision.level,\n            forma_render::ladder::RenderLevel::FullGpu\n                | forma_rende",
+      "summary": "F4-08 Android 评为 L2，但 T3-02/T5-05=L1、T5-06=L0：AndroidSurface::supports_scene_direct 硬编码 gpu_available: true 与 compositor_materials: true 未做真实适配器探测，且 CI 无设备/模拟器测试。"
+    },
+    {
+      "id": "FG-12",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "Linux",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "build_only_disguise",
+      "severity": "medium",
+      "file_line": ".github/workflows/ci.yml:91-95",
+      "code_snippet": "run: |\n          cargo clippy -p forma-platform --features \"linux-wayland,fbdev\" --all-targets -- -D warnings\n          cargo test -p forma-platform --features \"linux-wayland,fbdev\"\n\n      - name: workbench linux-wayland check",
+      "summary": "F4-08 Linux 评为 L2，但 T5-06=L1：ci.yml 仅跑 pure-Rust linux-wayland/fbdev 单元测，从未在 CI 中编译或测试 linux gtk-ffi 后端，也无合成器断连/失面真机 E2E。"
+    },
+    {
+      "id": "FG-13",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "Windows",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "build_only_disguise",
+      "severity": "medium",
+      "file_line": ".github/workflows/ci.yml:133-140",
+      "code_snippet": "# wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.\n      - name: gpu check (forma-render)\n        if: runner.os != 'Windows'\n        run: cargo check -p forma-render --features gpu\n\n      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.\n      - name: gpu test (forma-render)",
+      "summary": "F4-08 Windows 评为 L2，但 T5-06=L0：ci.yml:133-140 通过 if: runner.os != 'Windows' 完全跳过 GPU 表面丢失/重建相关检查与测试。"
+    },
+    {
+      "id": "FG-14",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "iOS",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "build_only_disguise",
+      "severity": "medium",
+      "file_line": ".github/workflows/ci.yml:142-144",
+      "code_snippet": "run: cargo test -p forma-render --features gpu -- --nocapture\n\n      - name: wasm32 web",
+      "summary": "F4-08 iOS 评为 L2，但 T5-05=L1、T5-06=L0：CI 仅跑宿主 Swift 包单测（swift test --package-path examples/forma-ios-host）与 cross-check.sh cargo check，无 iOS 模拟器/真机 Metal 失面恢复测试。"
+    },
+    {
+      "id": "FG-15",
+      "cross_ref_tag": "animation_vsync_interrupt",
+      "platform": "Windows",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/win32/surface.rs:590-615",
+      "code_snippet": "self.core.drain_events()\n    }\n\n    fn close(&mut self, id: WindowId) -> Result<(), FormaError> {\n        if let Some(window) = self.core.close_window_checked(id, \"Win32\")? {\n            let hwnd = window.handle;\n            // Drop GPU surface before DestroyWindow tears down the HWND.\n            #[cfg(feature = \"gpu\")]\n            {\n                self.gpu_backends.remove(&i",
+      "summary": "F3-08 Windows 评为 L2，但 T2-05=L1：win32 后端零 DwmFlush/IDXGISwapChain WaitableObject VSync 驱动，动画无法按显示器刷新率（含 120Hz）锁相。"
+    },
+    {
+      "id": "FG-16",
+      "cross_ref_tag": "animation_vsync_interrupt",
+      "platform": "macOS",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/macos/surface.rs:750-765",
+      "code_snippet": "0\n        }\n    }\n\n    /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。\n    fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {\n        let window = self\n            .windows\n            .get_mut(&id.0)\n            .filter(|w| w.open)\n            .ok_or_else(|| FormaError::InvalidOperation {\n                reason: \"窗口未打开或已关闭\".to_owned(),",
+      "summary": "F3-08 macOS 评为 L2，但 T2-05=L1：forma-platform/src/macos 零 CVDisplayLink/CADisplayLink 接线（CADisplayLink 仅存在于 examples/forma-ios-host Swift 宿主）。"
+    },
+    {
+      "id": "FG-17",
+      "cross_ref_tag": "animation_vsync_interrupt",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "missing_native_api",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/harmonyos/surface.rs:520-535",
+      "code_snippet": "fn present_frame(\n        &mut self,\n        window: WindowId,\n        frame: PresentFrame,\n    ) -> Result<PresentOutcome, FormaError> {\n        let (pixels, damage) = match frame {\n            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),\n            PresentFrame::SceneDirect { .. } => {\n                return Err(FormaError::CapabilityDenied {",
+      "summary": "F3-08 鸿蒙 PC 评为 L2，但 T2-05=L0：零 OH_NativeVSync_RequestFrame 接线，无 120Hz VSync 节拍支持。"
+    },
+    {
+      "id": "FG-18",
+      "cross_ref_tag": "animation_vsync_interrupt",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "missing_native_api",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/harmonyos/surface.rs:520-535",
+      "code_snippet": "fn present_frame(\n        &mut self,\n        window: WindowId,\n        frame: PresentFrame,\n    ) -> Result<PresentOutcome, FormaError> {\n        let (pixels, damage) = match frame {\n            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),\n            PresentFrame::SceneDirect { .. } => {\n                return Err(FormaError::CapabilityDenied {",
+      "summary": "F3-08 鸿蒙手机评为 L2，但 T2-05=L0：零 OH_NativeVSync_RequestFrame 接线，无 120Hz VSync 节拍支持。"
+    },
+    {
+      "id": "FG-19",
+      "cross_ref_tag": "reactive_engine_threading_sync",
+      "platform": "Web",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "medium",
+      "file_line": "crates/forma-runtime/src/host.rs:208-216",
+      "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+      "summary": "F3-10 Web 评为 L2，但 T2-02=L1：wasm32 无 Web Worker/多线程 ComputePool，且 UnifiedHostLoop::step_once 传入 elapsed_in_frame_ns=0 未追踪帧预算。"
+    },
+    {
+      "id": "FG-20",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "Linux",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "high",
+      "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:821-829",
+      "code_snippet": "PresentFrame::SceneDirect { .. } => {\n                // Zero-unsafe blocker: `GpuWindowBackend::attach` is `unsafe fn`, and\n                // pure-Rust `wayland-client 0.31` (without `client_system`) does not expose\n                // `display_ptr`/`ObjectId::as_ptr` needed by `GpuSurfaceSource::WaylandSurface`.\n                return Err(forma_runtime::capability_denied(",
+      "summary": "F1-10 Linux 评为 L2，但 T4-03=L1、T4-06=L0：Wayland 无法走 GPU SceneDirect 零拷贝路径，只能做 CPU wl_shm 整帧/脏区拷贝，且无独立渲染基准。"
+    },
+    {
+      "id": "FG-21",
+      "cross_ref_tag": "heterogeneous_dpi_scaling",
+      "platform": "Web",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "silent_fallback",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/web/canvas.rs:235-254",
+      "code_snippet": "pub struct WebGpuCanvasTarget {\n    webgpu_detected: bool,\n    active_backend: crate::web::WebRenderBackendKind,\n    fallback: CanvasTarget,\n}\n\nimpl WebGpuCanvasTarget {\n    /// 绑定画布并探测 WebGPU 可用性；当前始终回退 Canvas2D 以保证零白屏与零未捕获 Promise 异常。\n    ///\n    /// # Errors\n    /// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。\n    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {\n        let",
+      "summary": "F4-05 Web 评为 L2，但 T1-08=L1：WebGpuCanvasTarget 探测到 navigator.gpu 后仍恒将 active_backend 设为 Canvas2d，高 DPI 下仅做 Canvas2D drawImage 缩放 blit。"
+    },
+    {
+      "id": "FG-22",
+      "cross_ref_tag": "glyph_atlas_subpixel_render",
+      "platform": "Web",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "missing_native_api",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/web/canvas.rs:245-254",
+      "code_snippet": "/// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。\n    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {\n        let webgpu_detected = probe_webgpu_available();\n        let fallback = CanvasTarget::attach(canvas_id)?;\n        Ok(Self {\n            webgpu_detected,\n            // Honest status until real wgpu WebGPU surface/pipeline rendering is wired (pending-hardware).",
+      "summary": "F2-07 Web 评为 L2，但 T4-08=L1：Web 目标无 GPU 字形图集上传管线，仅靠 CPU 软光栅输出 ImageData 至 Canvas2D。"
+    },
+    {
+      "id": "FG-23",
+      "cross_ref_tag": "clipboard_drag_drop",
+      "platform": "macOS",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L2",
+      "defect_type": "mock_test",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/macos/bridge.rs:344-366",
+      "code_snippet": "#[cfg(test)]\n        {\n            self.test_clipboard.lock().ok().and_then(|g| g.clone())\n        }\n        #[cfg(not(test))]\n        {\n            let mtm = objc2::MainThreadMarker::new()?;\n            crate::macos::ffi::read_pasteboard_text(mtm)\n        }\n    }\n\n    fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {\n        let authorized = self",
+      "summary": "Spot-check L2：macos/bridge.rs 在 #[cfg(test)] 下用内存 Mutex test_clipboard 替换真实 NSPasteboard 读写，CI 单测未验证原生剪贴板 FFI。"
+    },
+    {
+      "id": "FG-24",
+      "cross_ref_tag": "clipboard_drag_drop",
+      "platform": "Windows",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L2",
+      "defect_type": "mock_test",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/win32/bridge.rs:452-474",
+      "code_snippet": "#[cfg(test)]\n        {\n            self.test_clipboard.lock().ok().and_then(|g| g.clone())\n        }\n        #[cfg(all(windows, not(test)))]\n        {\n            crate::win32::ffi::read_clipboard_text(self.live_active_hwnd())\n        }\n        #[cfg(all(not(windows), not(test)))]\n        {\n            None\n        }\n    }\n\n    fn write_clipboard(&mut self, text: &str) -> Resul",
+      "summary": "Spot-check L2：win32/bridge.rs 在 #[cfg(test)] 下用内存 Mutex test_clipboard 替换真实 OpenClipboard 读写，CI 单测未验证原生剪贴板 FFI。"
+    },
+    {
+      "id": "FG-25",
+      "cross_ref_tag": "devex_hotreload_inspector_ci",
+      "platform": "Windows",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L0",
+      "defect_type": "build_only_disguise",
+      "severity": "medium",
+      "file_line": ".github/workflows/ci.yml:133-140",
+      "code_snippet": "# wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.\n      - name: gpu check (forma-render)\n        if: runner.os != 'Windows'\n        run: cargo check -p forma-render --features gpu\n\n      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.\n      - name: gpu test (forma-render)",
+      "summary": "F5-09/F5-10 Windows 评为 L2，但 T5-04=L1、T5-06=L0：Windows CI 完全跳过 GPU 测试，attach.rs:811-816 拒绝 unix:// 目标，--matrix-dlp 未接入 PR 阻塞门禁。"
+    },
+    {
+      "id": "FG-26",
+      "cross_ref_tag": "devex_hotreload_inspector_ci",
+      "platform": "Linux",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "mock_test",
+      "severity": "medium",
+      "file_line": "crates/forma-render/src/gpu.rs:1062-1065",
+      "code_snippet": "if !super::gpu_available() {\n            eprintln!(\"SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect\");\n            return;\n        }",
+      "summary": "F5-09/F5-10 Linux 评为 L2，但 T5-04=L1、T5-06=L1：Linux CI 未跑 gtk-ffi 编译/测试，GPU 单测在无适配器时打印 SKIPPED 静默通过，e2e-cron.yml 仅定时触发。"
+    },
+    {
+      "id": "FG-27",
+      "cross_ref_tag": "devex_hotreload_inspector_ci",
+      "platform": "macOS",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L2",
+      "tech_level": "L1",
+      "defect_type": "mock_test",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/macos/surface.rs:1236-1240",
+      "code_snippet": "fn attach_layer_becomes_view_layer() {\n        let Some(mtm) = MainThreadMarker::new() else {\n            return;\n        };\n        let layer = ffi::make_metal_layer(64.0, 48.0);",
+      "summary": "F5-09/F5-10 macOS 评为 L2，但 T5-04=L1：7 个 macOS 平台单测在 libtest 工作线程上静默 return 假通过；e2e-governance-smoke.sh 仅测只读 inspect_tree；--matrix-dlp 未接入 ci.yml。"
+    },
+    {
+      "id": "FG-28",
+      "cross_ref_tag": "system_dialogs_notif_perm_deeplink",
+      "platform": "Windows",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L2",
+      "tech_level": "L2",
+      "defect_type": "silent_fallback",
+      "severity": "medium",
+      "file_line": "crates/forma-platform/src/win32/ffi.rs:1562-1567",
+      "code_snippet": "let ok = unsafe { GetOpenFileNameW(&mut ofn) };\n    if ok == 0 {\n        return Ok(Vec::new());\n    }\n    let parts: Vec<String> = buf\n        .split(|&u| u == 0)",
+      "summary": "Spot-check L2：win32/ffi.rs open_file_dialog 在 GetOpenFileNameW 返回 0 时未检查 CommDlgExtendedError()，将系统对话框错误静默吞为 Ok(Vec::new())（伪装成用户取消）。"
+    }
+  ],
+  "idle_capabilities": [
+    {
+      "id": "IC-01",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/accesskit.rs:332-415",
+      "missing_upper_layer": "将 forma-kernel AccessibilityTree / forma-ax @eN 快照与平台桥（OHOS/iOS 宿主 API 或 DBus）导出到上层 DSL/SDK 语义配置与设备端读屏验收入口。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-13 已达 L2，但上层 F5_hybrid_a11y_sys/F5-06 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-02",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/accesskit.rs:332-415",
+      "missing_upper_layer": "将 forma-kernel AccessibilityTree / forma-ax @eN 快照与平台桥（OHOS/iOS 宿主 API 或 DBus）导出到上层 DSL/SDK 语义配置与设备端读屏验收入口。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-13 已达 L2，但上层 F5_hybrid_a11y_sys/F5-06 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-03",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "platform": "iOS",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/accesskit.rs:332-415",
+      "missing_upper_layer": "将 forma-kernel AccessibilityTree / forma-ax @eN 快照与平台桥（OHOS/iOS 宿主 API 或 DBus）导出到上层 DSL/SDK 语义配置与设备端读屏验收入口。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-13 已达 L2，但上层 F5_hybrid_a11y_sys/F5-06 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-04",
+      "cross_ref_tag": "devex_hotreload_inspector_ci",
+      "platform": "Web",
+      "func_domain": "F5_hybrid_a11y_sys",
+      "tech_domain": "T5_devex_test_ci",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": ".github/workflows/ci.yml:56-59",
+      "missing_upper_layer": "为 Web 目标补齐 `forma dev` 热重载客户端、检查器连接器与 PR 阻塞级 Chrome CDP/ARIA 冒烟入口（当前仅 e2e-cron.yml）。",
+      "estimated_effort": "medium",
+      "summary": "Web 平台底层 T5_devex_test_ci/T5-03 已达 L2，但上层 F5_hybrid_a11y_sys/F5-09 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-05",
+      "cross_ref_tag": "focus_navigation_routing",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/events.rs:412-490",
+      "missing_upper_layer": "在移动/触屏 DSL 与宿主绑定中暴露 FocusScope/FocusTrap/方向键与 Tab 序列路由 API 并接入真机键盘/外接设备。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-09 已达 L2，但上层 F3_interaction_nav/F3-06 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-06",
+      "cross_ref_tag": "focus_navigation_routing",
+      "platform": "iOS",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/events.rs:412-490",
+      "missing_upper_layer": "在移动/触屏 DSL 与宿主绑定中暴露 FocusScope/FocusTrap/方向键与 Tab 序列路由 API 并接入真机键盘/外接设备。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-09 已达 L2，但上层 F3_interaction_nav/F3-06 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-07",
+      "cross_ref_tag": "frameless_titlebar_backdrop",
+      "platform": "Linux",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/src/linux/wayland/wire.rs:31",
+      "missing_upper_layer": "在 Linux Wayland 顶层组件 DSL 中暴露 zxdg_toplevel_decoration_v1 无边框切换、拖拽区与客户端装饰按钮 API。",
+      "estimated_effort": "medium",
+      "summary": "Linux 平台底层 T3_platform_hal_ffi/T3-03 已达 L2，但上层 F4_window_os_ux/F4-03 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-08",
+      "cross_ref_tag": "glyph_atlas_subpixel_render",
+      "platform": "Android",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/src/spec.rs:7",
+      "missing_upper_layer": "为移动端/鸿蒙上层 DSL 开放字体亚像素/抗锯齿/图集预热配置并接入 GPU/Canvas 端到端字形渲染验收。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T4_perf_mem_binary/T4-08 已达 L2，但上层 F2_text_ime_i18n/F2-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-09",
+      "cross_ref_tag": "glyph_atlas_subpixel_render",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/src/spec.rs:7",
+      "missing_upper_layer": "为移动端/鸿蒙上层 DSL 开放字体亚像素/抗锯齿/图集预热配置并接入 GPU/Canvas 端到端字形渲染验收。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T4_perf_mem_binary/T4-08 已达 L2，但上层 F2_text_ime_i18n/F2-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-10",
+      "cross_ref_tag": "glyph_atlas_subpixel_render",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/src/spec.rs:7",
+      "missing_upper_layer": "为移动端/鸿蒙上层 DSL 开放字体亚像素/抗锯齿/图集预热配置并接入 GPU/Canvas 端到端字形渲染验收。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T4_perf_mem_binary/T4-08 已达 L2，但上层 F2_text_ime_i18n/F2-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-11",
+      "cross_ref_tag": "glyph_atlas_subpixel_render",
+      "platform": "iOS",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/src/spec.rs:7",
+      "missing_upper_layer": "为移动端/鸿蒙上层 DSL 开放字体亚像素/抗锯齿/图集预热配置并接入 GPU/Canvas 端到端字形渲染验收。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T4_perf_mem_binary/T4-08 已达 L2，但上层 F2_text_ime_i18n/F2-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-12",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-render/src/gpu_window.rs:509-525",
+      "missing_upper_layer": "补齐 Android/iOS/Web/HarmonyOS-Mobile 宿主对 RenderLadder 降级策略与 RenderGraph 离屏池的上层组件/诊断暴露（含真实适配器探测）。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T1_render_graphics/T1-01 已达 L2，但上层 F1_widgets_layout/F1-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-13",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/src/harmonyos/framebuffer.rs:31-38",
+      "missing_upper_layer": "补齐 Android/iOS/Web/HarmonyOS-Mobile 宿主对 RenderLadder 降级策略与 RenderGraph 离屏池的上层组件/诊断暴露（含真实适配器探测）。",
+      "estimated_effort": "medium",
+      "summary": "HarmonyOS-Mobile 平台底层 T1_render_graphics/T1-02 已达 L2，但上层 F1_widgets_layout/F1-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-14",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "Web",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-render/src/lib.rs:173",
+      "missing_upper_layer": "补齐 Android/iOS/Web/HarmonyOS-Mobile 宿主对 RenderLadder 降级策略与 RenderGraph 离屏池的上层组件/诊断暴露（含真实适配器探测）。",
+      "estimated_effort": "medium",
+      "summary": "Web 平台底层 T1_render_graphics/T1-02 已达 L2，但上层 F1_widgets_layout/F1-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-15",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-render/src/gpu_window.rs:443-456",
+      "missing_upper_layer": "补齐 Android/iOS/Web/HarmonyOS-Mobile 宿主对 RenderLadder 降级策略与 RenderGraph 离屏池的上层组件/诊断暴露（含真实适配器探测）。",
+      "estimated_effort": "medium",
+      "summary": "iOS 平台底层 T1_render_graphics/T1-01 已达 L2，但上层 F1_widgets_layout/F1-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-16",
+      "cross_ref_tag": "heterogeneous_dpi_scaling",
+      "platform": "Android",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/src/android/surface.rs:270-285",
+      "missing_upper_layer": "在 Android 上层窗口 API 与 Activity 绑定中接线 display density/scale_factor 变更回调并暴露给 DSL 布局刷新。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T1_render_graphics/T1-08 已达 L2，但上层 F4_window_os_ux/F4-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-17",
+      "cross_ref_tag": "ime_composition_preedit",
+      "platform": "Android",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:138-163",
+      "missing_upper_layer": "在 forma-platform Android/iOS crate 及上层文本输入组件暴露统一的 IME preedit/候选框光标矩形/提交事件回调。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T3_platform_hal_ffi/T3-09 已达 L2，但上层 F2_text_ime_i18n/F2-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-18",
+      "cross_ref_tag": "ime_composition_preedit",
+      "platform": "iOS",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95",
+      "missing_upper_layer": "在 forma-platform Android/iOS crate 及上层文本输入组件暴露统一的 IME preedit/候选框光标矩形/提交事件回调。",
+      "estimated_effort": "medium",
+      "summary": "iOS 平台底层 T3_platform_hal_ffi/T3-09 已达 L2，但上层 F2_text_ime_i18n/F2-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-19",
+      "cross_ref_tag": "input_multimodal_pointer_key",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738",
+      "missing_upper_layer": "在上层手势与输入 DSL 中接入鸿蒙手机与 iOS 宿主已实现的 touch/axis/pointer/key 事件映射。",
+      "estimated_effort": "medium",
+      "summary": "HarmonyOS-Mobile 平台底层 T3_platform_hal_ffi/T3-07 已达 L2，但上层 F3_interaction_nav/F3-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-20",
+      "cross_ref_tag": "input_multimodal_pointer_key",
+      "platform": "iOS",
+      "func_domain": "F3_interaction_nav",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:267-310",
+      "missing_upper_layer": "在上层手势与输入 DSL 中接入鸿蒙手机与 iOS 宿主已实现的 touch/axis/pointer/key 事件映射。",
+      "estimated_effort": "medium",
+      "summary": "iOS 平台底层 T3_platform_hal_ffi/T3-07 已达 L2，但上层 F3_interaction_nav/F3-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-21",
+      "cross_ref_tag": "layout_solver_flex_grid",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-layout/src/world.rs:209-390",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 宿主示例与移动端组件套件中直接暴露 Taffy 0.9 Flex/Grid 容器 DSL 与真机回归用例。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T2_core_engine_sched/T2-03 已达 L2，但上层 F1_widgets_layout/F1-04 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-22",
+      "cross_ref_tag": "layout_solver_flex_grid",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-layout/src/world.rs:209-390",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 宿主示例与移动端组件套件中直接暴露 Taffy 0.9 Flex/Grid 容器 DSL 与真机回归用例。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-03 已达 L2，但上层 F1_widgets_layout/F1-04 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-23",
+      "cross_ref_tag": "layout_solver_flex_grid",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-layout/src/world.rs:209-390",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 宿主示例与移动端组件套件中直接暴露 Taffy 0.9 Flex/Grid 容器 DSL 与真机回归用例。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-03 已达 L2，但上层 F1_widgets_layout/F1-04 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-24",
+      "cross_ref_tag": "layout_solver_flex_grid",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-layout/src/world.rs:209-390",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 宿主示例与移动端组件套件中直接暴露 Taffy 0.9 Flex/Grid 容器 DSL 与真机回归用例。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-03 已达 L2，但上层 F1_widgets_layout/F1-04 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-25",
+      "cross_ref_tag": "multi_window_lifecycle",
+      "platform": "Android",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/src/android/surface.rs:270-285",
+      "missing_upper_layer": "在 Android/iOS 上层应用 API 暴露多 Scene/多窗口创建、焦点切换与销毁生命周期回调。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T1_render_graphics/T1-08 已达 L2，但上层 F4_window_os_ux/F4-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-26",
+      "cross_ref_tag": "multi_window_lifecycle",
+      "platform": "iOS",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/src/ios/surface.rs:63-68",
+      "missing_upper_layer": "在 Android/iOS 上层应用 API 暴露多 Scene/多窗口创建、焦点切换与销毁生命周期回调。",
+      "estimated_effort": "medium",
+      "summary": "iOS 平台底层 T1_render_graphics/T1-08 已达 L2，但上层 F4_window_os_ux/F4-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-27",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/id.rs:8-14",
+      "missing_upper_layer": "在非桌面端（Web/Android/iOS/HarmonyOS）暴露帧耗/内存水位/零拷贝路径诊断仪表盘与 CI 体积/性能门禁。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T4_perf_mem_binary/T4-01 已达 L2，但上层 F1_widgets_layout/F1-10 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-28",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/id.rs:8-14",
+      "missing_upper_layer": "在非桌面端（Web/Android/iOS/HarmonyOS）暴露帧耗/内存水位/零拷贝路径诊断仪表盘与 CI 体积/性能门禁。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T4_perf_mem_binary/T4-01 已达 L2，但上层 F1_widgets_layout/F1-10 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-29",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/id.rs:8-14",
+      "missing_upper_layer": "在非桌面端（Web/Android/iOS/HarmonyOS）暴露帧耗/内存水位/零拷贝路径诊断仪表盘与 CI 体积/性能门禁。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T4_perf_mem_binary/T4-01 已达 L2，但上层 F1_widgets_layout/F1-10 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-30",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "Web",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/id.rs:8-14",
+      "missing_upper_layer": "在非桌面端（Web/Android/iOS/HarmonyOS）暴露帧耗/内存水位/零拷贝路径诊断仪表盘与 CI 体积/性能门禁。",
+      "estimated_effort": "low",
+      "summary": "Web 平台底层 T4_perf_mem_binary/T4-01 已达 L2，但上层 F1_widgets_layout/F1-10 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-31",
+      "cross_ref_tag": "perf_memory_zerocopy_footprint",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-kernel/src/id.rs:8-14",
+      "missing_upper_layer": "在非桌面端（Web/Android/iOS/HarmonyOS）暴露帧耗/内存水位/零拷贝路径诊断仪表盘与 CI 体积/性能门禁。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T4_perf_mem_binary/T4-01 已达 L2，但上层 F1_widgets_layout/F1-10 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-32",
+      "cross_ref_tag": "rich_text_editing_selection",
+      "platform": "Android",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-runtime/src/text_edit.rs:314-380",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层输入框组件暴露 forma-runtime text_edit 已实现的选区、光标、撤消/重做与富文本 span 绑定。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T2_core_engine_sched/T2-10 已达 L2，但上层 F2_text_ime_i18n/F2-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-33",
+      "cross_ref_tag": "rich_text_editing_selection",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-runtime/src/text_edit.rs:314-380",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层输入框组件暴露 forma-runtime text_edit 已实现的选区、光标、撤消/重做与富文本 span 绑定。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-10 已达 L2，但上层 F2_text_ime_i18n/F2-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-34",
+      "cross_ref_tag": "rich_text_editing_selection",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-runtime/src/text_edit.rs:314-380",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层输入框组件暴露 forma-runtime text_edit 已实现的选区、光标、撤消/重做与富文本 span 绑定。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-10 已达 L2，但上层 F2_text_ime_i18n/F2-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-35",
+      "cross_ref_tag": "rich_text_editing_selection",
+      "platform": "iOS",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-runtime/src/text_edit.rs:314-380",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层输入框组件暴露 forma-runtime text_edit 已实现的选区、光标、撤消/重做与富文本 span 绑定。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-10 已达 L2，但上层 F2_text_ime_i18n/F2-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-36",
+      "cross_ref_tag": "surface_loss_hal_ffi",
+      "platform": "Web",
+      "func_domain": "F4_window_os_ux",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-platform/Cargo.toml:78-105",
+      "missing_upper_layer": "在 Web 上层宿主 API 暴露 webglcontextlost/Canvas 重建恢复回调与用户可见降级状态提示。",
+      "estimated_effort": "medium",
+      "summary": "Web 平台底层 T3_platform_hal_ffi/T3-16 已达 L2，但上层 F4_window_os_ux/F4-08 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-37",
+      "cross_ref_tag": "text_shaping_complex_scripts",
+      "platform": "Android",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/Cargo.toml:14-27",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层 Text 组件暴露 forma-text 已实现的 BiDi/复杂脚本整形/Emoji 与字体回退属性。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T1_render_graphics/T1-05 已达 L2，但上层 F2_text_ime_i18n/F2-03 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-38",
+      "cross_ref_tag": "text_shaping_complex_scripts",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/Cargo.toml:1-31",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层 Text 组件暴露 forma-text 已实现的 BiDi/复杂脚本整形/Emoji 与字体回退属性。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-11 已达 L2，但上层 F2_text_ime_i18n/F2-03 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-39",
+      "cross_ref_tag": "text_shaping_complex_scripts",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/Cargo.toml:1-31",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层 Text 组件暴露 forma-text 已实现的 BiDi/复杂脚本整形/Emoji 与字体回退属性。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-11 已达 L2，但上层 F2_text_ime_i18n/F2-03 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-40",
+      "cross_ref_tag": "text_shaping_complex_scripts",
+      "platform": "iOS",
+      "func_domain": "F2_text_ime_i18n",
+      "tech_domain": "T1_render_graphics",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-text/Cargo.toml:14-27",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS 上层 Text 组件暴露 forma-text 已实现的 BiDi/复杂脚本整形/Emoji 与字体回退属性。",
+      "estimated_effort": "medium",
+      "summary": "iOS 平台底层 T1_render_graphics/T1-05 已达 L2，但上层 F2_text_ime_i18n/F2-03 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-41",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T3_platform_hal_ffi",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:78-82",
+      "missing_upper_layer": "将 forma-design W3C DTCG 深色/高对比令牌与平台外观事件（Linux Portal Settings、HarmonyOS ConfigurationUpdate、Android/iOS trait）统一绑定到上层 ThemeProvider。",
+      "estimated_effort": "medium",
+      "summary": "Android 平台底层 T3_platform_hal_ffi/T3-13 已达 L2，但上层 F1_widgets_layout/F1-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-42",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-design/src/theme.rs:65-80",
+      "missing_upper_layer": "将 forma-design W3C DTCG 深色/高对比令牌与平台外观事件（Linux Portal Settings、HarmonyOS ConfigurationUpdate、Android/iOS trait）统一绑定到上层 ThemeProvider。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-14 已达 L2，但上层 F1_widgets_layout/F1-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-43",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-design/src/theme.rs:65-80",
+      "missing_upper_layer": "将 forma-design W3C DTCG 深色/高对比令牌与平台外观事件（Linux Portal Settings、HarmonyOS ConfigurationUpdate、Android/iOS trait）统一绑定到上层 ThemeProvider。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-14 已达 L2，但上层 F1_widgets_layout/F1-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-44",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "platform": "Linux",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-design/src/theme.rs:35-130",
+      "missing_upper_layer": "将 forma-design W3C DTCG 深色/高对比令牌与平台外观事件（Linux Portal Settings、HarmonyOS ConfigurationUpdate、Android/iOS trait）统一绑定到上层 ThemeProvider。",
+      "estimated_effort": "low",
+      "summary": "Linux 平台底层 T2_core_engine_sched/T2-14 已达 L2，但上层 F1_widgets_layout/F1-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-45",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-design/src/theme.rs:230-310",
+      "missing_upper_layer": "将 forma-design W3C DTCG 深色/高对比令牌与平台外观事件（Linux Portal Settings、HarmonyOS ConfigurationUpdate、Android/iOS trait）统一绑定到上层 ThemeProvider。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-14 已达 L2，但上层 F1_widgets_layout/F1-07 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-46",
+      "cross_ref_tag": "virtual_scroll_large_list",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/primitives.rs:194-315",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS/Web 组件库暴露虚拟滚动 List/LazyList DSL 包装器与大列表回收行为测试。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T4_perf_mem_binary/T4-07 已达 L2，但上层 F1_widgets_layout/F1-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-47",
+      "cross_ref_tag": "virtual_scroll_large_list",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/primitives.rs:194-315",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS/Web 组件库暴露虚拟滚动 List/LazyList DSL 包装器与大列表回收行为测试。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T4_perf_mem_binary/T4-07 已达 L2，但上层 F1_widgets_layout/F1-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-48",
+      "cross_ref_tag": "virtual_scroll_large_list",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/primitives.rs:194-315",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS/Web 组件库暴露虚拟滚动 List/LazyList DSL 包装器与大列表回收行为测试。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T4_perf_mem_binary/T4-07 已达 L2，但上层 F1_widgets_layout/F1-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-49",
+      "cross_ref_tag": "virtual_scroll_large_list",
+      "platform": "Web",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/primitives.rs:194-315",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS/Web 组件库暴露虚拟滚动 List/LazyList DSL 包装器与大列表回收行为测试。",
+      "estimated_effort": "low",
+      "summary": "Web 平台底层 T4_perf_mem_binary/T4-07 已达 L2，但上层 F1_widgets_layout/F1-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-50",
+      "cross_ref_tag": "virtual_scroll_large_list",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T4_perf_mem_binary",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/primitives.rs:194-315",
+      "missing_upper_layer": "在 Android/iOS/HarmonyOS/Web 组件库暴露虚拟滚动 List/LazyList DSL 包装器与大列表回收行为测试。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T4_perf_mem_binary/T4-07 已达 L2，但上层 F1_widgets_layout/F1-05 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-51",
+      "cross_ref_tag": "widget_catalog_state",
+      "platform": "Android",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/widgets/mod.rs:1-40",
+      "missing_upper_layer": "将 forma-rust-dsl 已有核心控件目录与受控状态绑定暴露至 Android/iOS/HarmonyOS 宿主演示包与跨端契约测试。",
+      "estimated_effort": "low",
+      "summary": "Android 平台底层 T2_core_engine_sched/T2-07 已达 L2，但上层 F1_widgets_layout/F1-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-52",
+      "cross_ref_tag": "widget_catalog_state",
+      "platform": "HarmonyOS-Mobile",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/widgets/mod.rs:1-40",
+      "missing_upper_layer": "将 forma-rust-dsl 已有核心控件目录与受控状态绑定暴露至 Android/iOS/HarmonyOS 宿主演示包与跨端契约测试。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-Mobile 平台底层 T2_core_engine_sched/T2-07 已达 L2，但上层 F1_widgets_layout/F1-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-53",
+      "cross_ref_tag": "widget_catalog_state",
+      "platform": "HarmonyOS-PC",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/widgets/mod.rs:1-40",
+      "missing_upper_layer": "将 forma-rust-dsl 已有核心控件目录与受控状态绑定暴露至 Android/iOS/HarmonyOS 宿主演示包与跨端契约测试。",
+      "estimated_effort": "low",
+      "summary": "HarmonyOS-PC 平台底层 T2_core_engine_sched/T2-07 已达 L2，但上层 F1_widgets_layout/F1-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    },
+    {
+      "id": "IC-54",
+      "cross_ref_tag": "widget_catalog_state",
+      "platform": "iOS",
+      "func_domain": "F1_widgets_layout",
+      "tech_domain": "T2_core_engine_sched",
+      "func_level": "L1",
+      "tech_level": "L2",
+      "tech_file_line": "crates/forma-rust-dsl/src/widgets/mod.rs:1-40",
+      "missing_upper_layer": "将 forma-rust-dsl 已有核心控件目录与受控状态绑定暴露至 Android/iOS/HarmonyOS 宿主演示包与跨端契约测试。",
+      "estimated_effort": "low",
+      "summary": "iOS 平台底层 T2_core_engine_sched/T2-07 已达 L2，但上层 F1_widgets_layout/F1-01 仅 L1，补齐上层 API/绑定/端到端用例即可低成本解锁。"
+    }
+  ],
+  "platform_cliffs": [
+    {
+      "id": "PC-01",
+      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
+      "interface_or_trait": "Surface + PresentTarget (PresentFrame::SceneDirect)",
+      "strong_platforms": [
+        "macOS",
+        "Windows"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/linux/wayland/mod.rs:821-829",
+        "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+        "crates/forma-platform/src/harmonyos/surface.rs:528-534",
+        "crates/forma-platform/src/web/canvas.rs:235-254",
+        "crates/forma-render/src/gpu_window.rs:480-508"
+      ],
+      "summary": "Linux Wayland 因纯 Rust wayland-client 0.31 未暴露 raw handle 导致 SceneDirect 恒返回 CapabilityDenied（退回 wl_shm）；Linux X11 完全缺失（L0）；鸿蒙 PC/手机 probe_vulkan_ohos_surface 恒 Err 退回 CPU；Web 仅探测 navigator.gpu 恒回退 Canvas2D。"
+    },
+    {
+      "id": "PC-02",
+      "cross_ref_tag": "a11y_semantic_tree_ai",
+      "interface_or_trait": "OsShellBridge::push_accesskit_update / Native A11y Provider",
+      "strong_platforms": [
+        "macOS",
+        "Windows",
+        "Web",
+        "Android"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "iOS"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/linux/wayland/mod.rs:607-624",
+        "crates/forma-platform/src/linux/surface.rs:90-108",
+        "crates/forma-platform/src/win32/ffi.rs:440-455",
+        "bindings/forma-ohos-napi/src/capi.rs:427-435",
+        "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:71-89"
+      ],
+      "summary": "Linux Wayland 只有纯 Rust AT-SPI2 动作过滤队列（零 DBus 连接），Linux X11 完全缺失（L0）；鸿蒙 C-API 仅暴露 forma_ohos_session_ax_count 计数而非完整无障碍节点树（PC 无实现）；iOS VoiceOver 仅在 examples/forma-ios-host Swift 宿主实现，不在 forma-platform crate 内。"
+    },
+    {
+      "id": "PC-03",
+      "cross_ref_tag": "os_shell_tray_menu_hotkey",
+      "interface_or_trait": "OsShellBridge::sync_command_tree / native tray, menu & hotkey",
+      "strong_platforms": [
+        "macOS",
+        "Windows"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/win32/mod.rs:107-118",
+        "crates/forma-platform/Cargo.toml:45-76"
+      ],
+      "summary": "原生托盘/菜单/全局热键仅 macOS/Windows 达 L2；Linux（Wayland 与 X11）、HarmonyOS-PC（桌面 2in1 平台）、Web/Android/iOS 全为 L0。"
+    },
+    {
+      "id": "PC-04",
+      "cross_ref_tag": "clipboard_drag_drop",
+      "interface_or_trait": "OsShellBridge::read_clipboard / write_clipboard / DnD",
+      "strong_platforms": [
+        "macOS",
+        "Windows",
+        "Linux(Wayland)"
+      ],
+      "shrunken_platforms": [
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/macos/bridge.rs:344-366",
+        "crates/forma-platform/src/win32/bridge.rs:452-474",
+        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-40"
+      ],
+      "summary": "桌面端 macOS/Windows/Linux(Wayland) 为 L2（但 macOS/Windows 单测被 test_clipboard mock 替换）；Linux(X11)、HarmonyOS-Mobile、Android、iOS 为 L0，HarmonyOS-PC 仅 UDMF 纯安全载荷解析（L1），Web 仅 L1/L0。"
+    },
+    {
+      "id": "PC-05",
+      "cross_ref_tag": "system_dialogs_notif_perm_deeplink",
+      "interface_or_trait": "OsShellBridge::open_file_dialog / notifications / deep links",
+      "strong_platforms": [
+        "macOS",
+        "Windows"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/linux/wayland/mod.rs:598-604",
+        "crates/forma-platform/src/win32/ffi.rs:1562-1567",
+        "examples/forma-shell-web-demo/src/web.rs:99-114"
+      ],
+      "summary": "仅 macOS（NSOpenPanel）与 Windows（GetOpenFileNameW，但吞掉错误）达 L2；Linux Wayland open_file_dialog 恒返回 CapabilityDenied（等待 XDG Portal DBus）；Linux X11/Android/iOS/Web(Tech) 全 L0，鸿蒙 PC/手机仅 L0/L1。"
+    },
+    {
+      "id": "PC-06",
+      "cross_ref_tag": "mobile_safe_area_foldable",
+      "interface_or_trait": "HarmonyAvoidArea / WindowInsetsCompat / safeAreaInsets",
+      "strong_platforms": [
+        "HarmonyOS-Mobile",
+        "Android",
+        "iOS"
+      ],
+      "shrunken_platforms": [
+        "HarmonyOS-PC",
+        "Windows",
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "Web"
+      ],
+      "evidence": [
+        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:58-77",
+        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-40",
+        "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:47-55"
+      ],
+      "summary": "鸿蒙出现明显内部断层：HarmonyOS-Mobile（避让区/折叠态/onContinue/配置切换，L2）显著强于 HarmonyOS-PC（无窗口 decor/菜单/托盘/快捷键真实原生 FFI，仅纯安全 5 步链与 UDMF 模型，L1/L0）。"
+    },
+    {
+      "id": "PC-07",
+      "cross_ref_tag": "theme_dark_mode_tokens",
+      "interface_or_trait": "System ColorScheme / ReducedMotion / HighContrast Signals",
+      "strong_platforms": [
+        "macOS",
+        "Windows",
+        "Web",
+        "Android",
+        "iOS",
+        "HarmonyOS-Mobile"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC"
+      ],
+      "evidence": [
+        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:49-57",
+        "crates/forma-platform/src/linux/wayland/mod.rs:786-800",
+        "crates/forma-platform/src/linux/surface.rs:285-296"
+      ],
+      "summary": "Linux Wayland 与 X11 均无 XDG Desktop Portal Settings 监听（T3-13=L0），鸿蒙 PC 未验证桌面主题事件闭环（L1），而其余 5 端均为 L2。"
+    },
+    {
+      "id": "PC-08",
+      "cross_ref_tag": "ime_composition_preedit",
+      "interface_or_trait": "IME Preedit / Candidate Caret Rect / Commit",
+      "strong_platforms": [
+        "macOS",
+        "Windows",
+        "Linux(Wayland)",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "shrunken_platforms": [
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/harmonyos/ffi.rs:380-425",
+        "crates/forma-platform/src/macos/ffi.rs:406-411",
+        "crates/forma-platform/src/macos/ffi.rs:498-501"
+      ],
+      "summary": "Linux Wayland 接有 zwp_text_input_v3，但 X11 完全缺失（XOpenIM/XCreateIC 零实现）；HarmonyOS-PC 无真实输入法原生链路（T3-09=L0），HarmonyOS-Mobile 仅 L1。"
+    },
+    {
+      "id": "PC-09",
+      "cross_ref_tag": "input_multimodal_pointer_key",
+      "interface_or_trait": "Surface Event Pump (Pointer/Touch/Wheel/Key)",
+      "strong_platforms": [
+        "macOS",
+        "Windows",
+        "Linux(Wayland)",
+        "Web",
+        "Android",
+        "iOS",
+        "HarmonyOS-Mobile"
+      ],
+      "shrunken_platforms": [
+        "Linux(X11)",
+        "HarmonyOS-PC"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/linux/wayland/wire.rs:725-880",
+        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-40"
+      ],
+      "summary": "Linux 出现 Wayland vs X11 断层（Wayland wl_seat/wl_pointer/wl_keyboard 真实实现 vs X11 完全缺失 L0）；鸿蒙出现 Mobile vs PC 断层（Mobile NAPI 触控/按键 L2 vs PC 鼠标/滚轮/键鼠组合 T3-07=L0）。"
+    },
+    {
+      "id": "PC-10",
+      "cross_ref_tag": "frameless_titlebar_backdrop",
+      "interface_or_trait": "NativeBackdrop / Custom Titlebar Drag Region",
+      "strong_platforms": [
+        "macOS",
+        "Windows"
+      ],
+      "shrunken_platforms": [
+        "Linux(Wayland)",
+        "Linux(X11)",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "evidence": [
+        "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-40",
+        "crates/forma-platform/src/win32/mod.rs:63-80"
+      ],
+      "summary": "原生无边框/毛玻璃材质仅 macOS/Windows 达 L2；Linux Wayland 仅 zxdg_toplevel_decoration_v1 协商（T1-06=L1，F4-04=L0）；Linux X11 完全缺失；HarmonyOS-PC 仅有纯安全 5 步状态机而无真实窗口 decor FFI（L1）。"
+    },
+    {
+      "id": "PC-11",
+      "cross_ref_tag": "animation_vsync_interrupt",
+      "interface_or_trait": "OS VSync / High-Refresh Display Link",
+      "strong_platforms": [
+        "iOS",
+        "Android",
+        "Web",
+        "Linux(Wayland)"
+      ],
+      "shrunken_platforms": [
+        "macOS",
+        "Windows",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Linux(X11)"
+      ],
+      "evidence": [
+        "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:220-230",
+        "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:83-98",
+        "crates/forma-platform/src/linux/wayland/state.rs:1145-1200"
+      ],
+      "summary": "反直觉断层：桌面 macOS（无 CVDisplayLink/CADisplayLink）、Windows（无 DwmFlush）、鸿蒙 PC/手机（无 OH_NativeVSync）均未接入原生 VSync（T2-05=L1/L0），而 iOS/Android/Web/Linux(Wayland) 宿主已接 display link / frame callback。"
+    }
+  ],
+  "anti_cheat_findings": [
+    {
+      "category": "todo_unimplemented",
+      "count": 2,
+      "examples": [
+        {
+          "file_line": "crates/forma-kernel/src/extension.rs:1396-1407",
+          "code_snippet": "fn submit_frame(\n                &mut self,\n                _frame: &RecordedSceneFrame,\n            ) -> Result<FrameStats, crate::FormaError> {\n                unimplemented!()\n            }\n            fn readback_rgba(\n                &mut self,\n                _region: Option<Rect>,\n            ) -> Result<PixelBuffer, crate::FormaError> {\n                unimplemented!()",
+          "impact": "仅存在于 #[cfg(test)] 测试桩 CpuLike 中；生产库代码零 todo!()/unimplemented!()。"
+        }
+      ]
+    },
+    {
+      "category": "empty_stub",
+      "count": 9,
+      "examples": [
+        {
+          "file_line": "crates/forma-platform/src/win32/mod.rs:122",
+          "code_snippet": "pub fn update_ime_caret_rect(&mut self, _rect: ImeCursorRect) {}",
+          "impact": "非 Windows 目标 cfg 空壳 no-op（其余方法正确返回 CapabilityDenied，且有 platform_capabilities_never_fake_ok 单测保护）。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/macos/ffi.rs:406-408",
+          "code_snippet": "unsafe fn do_command_by_selector(&self, _selector: Sel) {\n            // No-op avoids AppKit's default NSBeep() for unhandled editing selectors.\n        }",
+          "impact": "NSTextInputClient doCommandBySelector 有意 no-op（避免默认 NSBeep），但编辑命令（方向键/退格/撤销选择器）未通过此入口路由。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:598-604",
+          "code_snippet": "pub fn open_file_dialog(&self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {\n        crate::guard_file_dialog(self.file_dialog_authorized, req)?;\n        Err(forma_runtime::capability_denied(\n            \"file_dialog\",\n            \"XDG desktop portal transport pending-hardware\",\n        ))\n    }",
+          "impact": "Wayland open_file_dialog 恒返回 CapabilityDenied（XDG Portal DBus 未接线）。"
+        }
+      ]
+    },
+    {
+      "category": "dead_param",
+      "count": 4,
+      "examples": [
+        {
+          "file_line": "crates/forma-platform/src/win32/ffi.rs:440-455",
+          "code_snippet": "unsafe extern \"system\" fn uia_get_pattern_provider(\n    this: *mut core::ffi::c_void,\n    _pattern_id: UIA_PATTERN_ID,\n    p_ret_val: *mut *mut core::ffi::c_void,\n) -> HRESULT {\n    if p_ret_val.is_null() {\n        return E_POINTER;\n    }\n    // SAFETY: p_ret_val was checked non-null.\n    unsafe {\n        *p_ret_val = null_mut();\n    }\n    if this.is_null() {\n        return E_P",
+          "impact": "uia_get_pattern_provider 忽略 _pattern_id 并恒返回 null_mut() + S_OK，导致 Windows UIA 缺失 Invoke/Value/Toggle/SelectionItem 等交互模式。"
+        },
+        {
+          "file_line": "crates/forma-runtime/src/input.rs:289-291",
+          "code_snippet": "pub fn set_viewport(&mut self, _width: f32, height: f32) {\n        self.viewport_h = height.max(0.0);\n    }",
+          "impact": "GestureArena::set_viewport 丢弃 _width，左右边缘手势无法基于真实视口宽度判定。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/web/web_surface.rs:630-633",
+          "code_snippet": "fn close(&mut self, _id: WindowId) -> Result<(), FormaError> {\n        self.open.set(false);\n        Ok(())\n    }",
+          "impact": "WebSurface::close 忽略 _id，仅支持单窗口布尔位关闭。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/macos/ffi.rs:498-501",
+          "code_snippet": "#[unsafe(method(characterIndexForPoint:))]\n        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {\n            0\n        }",
+          "impact": "characterIndexForPoint 忽略 _point 恒返回 0，影响 macOS IME 鼠标点击定位候选字。"
+        }
+      ]
+    },
+    {
+      "category": "silent_fallback",
+      "count": 12,
+      "examples": [
+        {
+          "file_line": "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+          "code_snippet": "pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), FormaError> {\n    if native_window_ptr == 0 {\n        return Err(FormaError::InvalidOperation {\n            reason: \"VK_OHOS_SURFACE 探测收到空 native_window 句柄\".to_owned(),\n        });\n    }\n    Err(FormaError::InvalidOperation {\n        reason: \"VK_OHOS_SURFACE 交换链尚待设备 Vulkan 驱动接线,自动回退 OH_NativeWindow CP",
+          "impact": "VK_OHOS_SURFACE 探测恒返回 Err，强制回退 OH_NativeWindow CPU 拷贝路径。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:821-829",
+          "code_snippet": "PresentFrame::SceneDirect { .. } => {\n                // Zero-unsafe blocker: `GpuWindowBackend::attach` is `unsafe fn`, and\n                // pure-Rust `wayland-client 0.31` (without `client_system`) does not expose\n                // `display_ptr`/`ObjectId::as_ptr` needed by `GpuSurfaceSource::WaylandSurface`.\n                return Err(forma_runtime::capability_denied(",
+          "impact": "Wayland PresentFrame::SceneDirect 恒返回 CapabilityDenied，退回 wl_shm CPU 呈现。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/web/canvas.rs:245-254",
+          "code_snippet": "/// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。\n    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {\n        let webgpu_detected = probe_webgpu_available();\n        let fallback = CanvasTarget::attach(canvas_id)?;\n        Ok(Self {\n            webgpu_detected,\n            // Honest status until real wgpu WebGPU surface/pipeline rendering is wired (pending-hardware).",
+          "impact": "WebGpuCanvasTarget 探测 navigator.gpu 后仍恒将 active_backend 置为 Canvas2d。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/win32/ffi.rs:1562-1567",
+          "code_snippet": "let ok = unsafe { GetOpenFileNameW(&mut ofn) };\n    if ok == 0 {\n        return Ok(Vec::new());\n    }\n    let parts: Vec<String> = buf\n        .split(|&u| u == 0)",
+          "impact": "GetOpenFileNameW 返回 0 未检查 CommDlgExtendedError()，将失败静默吞为 Ok(Vec::new())。"
+        },
+        {
+          "file_line": "crates/forma-runtime/src/host.rs:208-216",
+          "code_snippet": "let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {\n            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0\n        });\n        self.last_tick_ns = Some(now_ns);\n        let vsync_deadline_ns = self\n            .config\n            .vsync_interval_ns\n            .map(|interval| now_ns.saturating_add(interval));\n        let reactor_stats = self.reactor.run_once(now_n",
+          "impact": "UnifiedHostLoop::step_once 恒传 elapsed_in_frame_ns=0 给 Reactor::run_once，未扣除实际帧耗时。"
+        }
+      ]
+    },
+    {
+      "category": "mock_or_ignore_test",
+      "count": 28,
+      "examples": [
+        {
+          "file_line": "crates/forma-render/src/gpu.rs:1062-1065",
+          "code_snippet": "if !super::gpu_available() {\n            eprintln!(\"SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect\");\n            return;\n        }",
+          "impact": "gpu.rs 共 12 处、gpu_window.rs 共 2 处 GPU 单测在无适配器时打印 SKIPPED 并静默 return PASS，导致 CI 绿灯掩盖 GPU 零执行。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/macos/surface.rs:1604-1606",
+          "code_snippet": "let Some(mtm) = MainThreadMarker::new() else {\n            return;\n        };",
+          "impact": "7 个 macOS 平台单测（surface.rs:1237,1344,1558,1604,1709; ffi.rs:1657; bridge.rs:679）在 libtest 工作线程遇到 MainThreadMarker::new()==None 时静默 return 假通过。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/macos/bridge.rs:344-366",
+          "code_snippet": "#[cfg(test)]\n        {\n            self.test_clipboard.lock().ok().and_then(|g| g.clone())\n        }\n        #[cfg(not(test))]\n        {\n            let mtm = objc2::MainThreadMarker::new()?;\n            crate::macos::ffi::read_pasteboard_text(mtm)\n        }\n    }\n\n    fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {\n        let authorized = self",
+          "impact": "macOS/Win32 剪贴板在 #[cfg(test)] 下替换为内存 test_clipboard mock，跳过真实 NSPasteboard/OpenClipboard。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/win32/surface.rs:652-662",
+          "code_snippet": "fn size(&self, window: WindowId) -> Option<Size<f32>> {\n        self.core.size(window)\n    }\n\n    #[cfg(feature = \"gpu\")]\n    fn supports_scene_direct(&self) -> bool {\n        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {\n            compositor_materials: true,\n            gpu_available: true,\n            ..Default::default()\n        });",
+          "impact": "Win32 与 Android（android/surface.rs:368-378）的 supports_scene_direct 硬编码 gpu_available: true 与 compositor_materials: true，使降级阶梯判断恒为真。"
+        }
+      ]
+    },
+    {
+      "category": "ci_build_only_disguise",
+      "count": 5,
+      "examples": [
+        {
+          "file_line": ".github/workflows/ci.yml:133-140",
+          "code_snippet": "# wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.\n      - name: gpu check (forma-render)\n        if: runner.os != 'Windows'\n        run: cargo check -p forma-render --features gpu\n\n      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.\n      - name: gpu test (forma-render)",
+          "impact": "Windows CI 完全跳过 gpu check 与 gpu test。"
+        },
+        {
+          "file_line": ".github/workflows/ci.yml:146-149",
+          "code_snippet": "run: |\n          rustup target add wasm32-unknown-unknown\n          cargo build -p forma-platform --target wasm32-unknown-unknown",
+          "impact": "PR 阻塞 CI 的 wasm32 仅做 cargo build（零 wasm 运行测试）。"
+        },
+        {
+          "file_line": ".github/workflows/e2e-cron.yml:10-15",
+          "code_snippet": "on:\n  schedule:\n    # 每日 03:00 UTC(北京时间 11:00),错开 push 门禁。\n    - cron: \"0 3 * * *\"\n  workflow_dispatch:",
+          "impact": "Web Chrome CDP E2E 仅每日定时运行（cron），不阻塞 PR。"
+        },
+        {
+          "file_line": "scripts/check-android.sh:15-24",
+          "code_snippet": "if [[ -z \"$NDK\" || ! -d \"$NDK\" ]]; then\n  echo \"check-android: SKIP —— 未检测到 NDK(设置 ANDROID_NDK_HOME 后重跑)。\"\n  echo \"check-android: 纯 Rust 层已由 scripts/cross-check.sh 覆盖($TARGET)。\"\n  if rustup target list --installed | grep -qx \"$TARGET\"; then\n    echo \"check-android: 目标 std 已安装:$TARGET\"\n  else\n    echo \"check-android: 提示未安装目标 std:rustup target add $TARGET\"\n  fi\n  exit 0\nfi",
+          "impact": "无 NDK 时 exit 0 跳过；有 NDK 也仅执行 cargo check -q（build-only）。"
+        },
+        {
+          "file_line": "scripts/cross-check.sh:91-104",
+          "code_snippet": "# target 与 registry 用命名卷:直写 mac 目录(virtiofs)曾把 rustc 拖到近乎停摆\n  # (33 分钟仅 14s CPU);卷内(VM 原生存储)编译正常,且 registry 跨次复用。\n  podman run --rm -v \"$PWD:/work\" \\\n    -v forma-cc-registry:/usr/local/cargo/registry \\\n    -v forma-cc-target:/target \\\n    -e CARGO_TARGET_DIR=/target \\\n    -w /work docker.io/library/rust:1.99-trixie \\\n    cargo check -q -p \"${LINUX_EXTRA[0]}\" --features gtk-ffi",
+          "impact": "cross-check.sh 仅为 cargo check -q（windows-gnu/android/ios/ohos），且 podman 缺席时跳过 Linux gtk-ffi；ci.yml 从未直接跑 gtk-ffi。"
+        }
+      ]
+    },
+    {
+      "category": "dto_only",
+      "count": 3,
+      "examples": [
+        {
+          "file_line": "bindings/forma-ohos-napi/src/capi.rs:427-432",
+          "code_snippet": "pub unsafe extern \"C\" fn forma_ohos_session_ax_count(session_id: u32) -> i64 {\n    catch_i64(|| match crate::accessibility_node_count(session_id) {\n        Ok(count) => i64::try_from(count).unwrap_or_else(|_| i64::from(ERR_OVERFLOW)),\n        Err(_) => i64::from(ERR_RUNTIME),\n    })\n}",
+          "impact": "OHOS C-API 仅导出 forma_ohos_session_ax_count 数量查询，未导出节点角色/名称/焦点/反向动作绑定。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-40",
+          "code_snippet": "//! PC `2in1` 沉浸式 5 步标题栏守卫与 UDMF 拖拽载荷桥(`SPEC-V3-03-R3`)。\n//!\n//! 强制顺序:\n//! 1. `setWindowDecorVisible(false)` ([`TitlebarStep::DecorHidden`])\n//! 2. `setWindowDecorHeight(h)` ([`TitlebarStep::DecorHeightSet`])\n//! 3. 上报 `TitlebarAvoidRect` ([`TitlebarStep::AvoidRectReported`])\n//! 4. 绑定标题栏拖拽热区 ([`TitlebarStep::DragRegionBound`])\n//! 5. 内容顶部应用安全 padding ([`TitlebarStep::SafePaddi",
+          "impact": "HarmonyOS-PC 沉浸式标题栏 5 步链与 UDMF 载荷目前仅为纯安全状态机/DTO 校验，未接线真实 OH_WindowManager / OH_UdmfData 原生 FFI。"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/surface.rs:90-108",
+          "code_snippet": "pub fn handle_atspi_action(\n        &mut self,\n        node_id: u64,\n        action_index: i32,\n        live_nodes: &[u64],\n    ) -> bool {\n        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {\n            return false;\n        };\n        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {\n            retu",
+          "impact": "Linux handle_atspi_action 仅为纯内存动作索引队列，零 AT-SPI2 DBus 协议栈。"
+        }
+      ]
+    }
+  ]
+}

@@ -1,10 +1,11 @@
-//! 非阻塞回环 HTTP / Unix Domain Socket MCP 实时桥(`LiveAxBridge`):供任意运行中 FormaUI 应用挂载。
+//! 非阻塞回环 HTTP / Unix Domain Socket / Windows Named Pipe MCP 实时桥(`LiveAxBridge`):供任意运行中 FormaUI 应用挂载。
 //!
 //! 复用 [`crate::http`] 的请求解析、SSE 编码与 K8 守卫(`Host` / `Origin` / 常量时间 `Bearer`)
 //! 以及 [`GovernedSession::handle_request`] 的治理分发,零新增外部依赖。
 //!
-//! Unix-only [`LiveAxConfig`] 实例(无 TCP 监听器)应使用 [`LiveAxBridge::tcp_addr`] 与
-//! [`LiveAxBridge::unix_socket_path`] 查询绑定端点;[`LiveAxBridge::local_addr`] 仅在 TCP
+//! 仅绑定 Unix socket 或 Windows named pipe(`pipe://`)的 [`LiveAxConfig`] 实例应使用
+//! [`LiveAxBridge::tcp_addr`]、[`LiveAxBridge::unix_socket_path`] 与
+//! [`LiveAxBridge::named_pipe_name`] 查询绑定端点;[`LiveAxBridge::local_addr`] 仅在 TCP
 //! 已绑定时返回真实地址。
 
 use std::io::{Read, Write};
@@ -50,6 +51,10 @@ const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(2);
 const REPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll slice while waiting for an RPC reply so shutdown exits promptly.
 const REPLY_POLL_SLICE: Duration = Duration::from_millis(50);
+/// Method name matched for opt-in `forma dev` hot-reload routing (`SPEC-V4-05-R4`).
+const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
+/// Bounded queue depth for pending hot-reload RPCs.
+const MAX_PENDING_DEV_RELOADS: usize = 4;
 
 /// Configuration for [`LiveAxBridge::from_config`].
 #[derive(Clone, Debug)]
@@ -58,6 +63,8 @@ pub struct LiveAxConfig {
     pub tcp_addr: Option<SocketAddr>,
     /// Optional Unix domain socket path (`0600` permissions enforced on Unix).
     pub unix_socket: Option<PathBuf>,
+    /// Optional local Windows named-pipe endpoint (`\\.\pipe\forma-ax-<id>`).
+    pub named_pipe: Option<String>,
     /// Required non-empty Bearer authentication token.
     pub bearer_token: String,
     /// Session risk profile (`ReadOnly` or `Sandbox`).
@@ -119,6 +126,8 @@ enum ClientStream {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    #[cfg(windows)]
+    NamedPipe(forma_platform::win32::NamedPipeStream),
 }
 
 impl ClientStream {
@@ -126,27 +135,33 @@ impl ClientStream {
         matches!(self, Self::Tcp(_))
     }
 
-    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+    fn set_nonblocking(&mut self, nonblocking: bool) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_nonblocking(nonblocking),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_nonblocking(nonblocking),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_nonblocking(nonblocking),
         }
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_read_timeout(timeout),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_read_timeout(timeout),
         }
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
             #[cfg(unix)]
             Self::Unix(stream) => stream.set_write_timeout(timeout),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.set_write_timeout(timeout),
         }
     }
 
@@ -155,6 +170,8 @@ impl ClientStream {
             Self::Tcp(stream) => stream.shutdown(how),
             #[cfg(unix)]
             Self::Unix(stream) => stream.shutdown(how),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.shutdown(),
         }
     }
 }
@@ -165,6 +182,8 @@ impl Read for ClientStream {
             Self::Tcp(stream) => stream.read(buf),
             #[cfg(unix)]
             Self::Unix(stream) => stream.read(buf),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.read(buf),
         }
     }
 }
@@ -175,6 +194,8 @@ impl Write for ClientStream {
             Self::Tcp(stream) => stream.write(buf),
             #[cfg(unix)]
             Self::Unix(stream) => stream.write(buf),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.write(buf),
         }
     }
 
@@ -183,6 +204,8 @@ impl Write for ClientStream {
             Self::Tcp(stream) => stream.flush(),
             #[cfg(unix)]
             Self::Unix(stream) => stream.flush(),
+            #[cfg(windows)]
+            Self::NamedPipe(stream) => stream.flush(),
         }
     }
 }
@@ -204,6 +227,12 @@ enum PendingItem {
     },
 }
 
+struct PendingDevReload {
+    id: serde_json::Value,
+    params: serde_json::Value,
+    reply_tx: SyncSender<Vec<u8>>,
+}
+
 struct InFlightGuard(Arc<AtomicUsize>);
 
 impl Drop for InFlightGuard {
@@ -216,16 +245,20 @@ impl Drop for InFlightGuard {
 struct ReaderCtx {
     bearer_token: Arc<str>,
     expected_host: Arc<str>,
+    profile: SessionProfile,
+    dev_reload_enabled: Arc<AtomicBool>,
+    dev_tx: SyncSender<PendingDevReload>,
     tx: SyncSender<PendingItem>,
     async_signal: Arc<Mutex<Option<AsyncSignal>>>,
     shutdown: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
 }
 
-/// 实时应用挂载的非阻塞回环 HTTP / Unix Domain Socket MCP 桥。
+/// 实时应用挂载的非阻塞回环 HTTP / Unix Domain Socket / Windows Named Pipe MCP 桥。
 pub struct LiveAxBridge {
     local_addr: Option<SocketAddr>,
     unix_socket_path: Option<PathBuf>,
+    named_pipe_name: Option<String>,
     #[cfg(unix)]
     unix_socket_id: Option<UnixSocketIdentity>,
     session: GovernedSession,
@@ -237,6 +270,9 @@ pub struct LiveAxBridge {
     async_signal: Arc<Mutex<Option<AsyncSignal>>>,
     rx: Receiver<PendingItem>,
     peeked: Option<PendingItem>,
+    dev_reload_enabled: Arc<AtomicBool>,
+    dev_rx: Receiver<PendingDevReload>,
+    dev_peeked: Option<PendingDevReload>,
     shutdown: Arc<AtomicBool>,
     listener_thread: Option<JoinHandle<()>>,
 }
@@ -281,17 +317,19 @@ impl LiveAxBridge {
         Self::from_config(LiveAxConfig {
             tcp_addr: Some(addr),
             unix_socket: None,
+            named_pipe: None,
             bearer_token: bearer_token.into(),
             profile,
         })
     }
 
     /// Construct a [`LiveAxBridge`] from [`LiveAxConfig`] supporting loopback TCP,
-    /// `0600` Unix domain sockets, or both.
+    /// `0600` Unix domain sockets, local Windows named pipes (`pipe://`), or any combination.
     ///
     /// # Errors
     ///
-    /// - Non-loopback TCP address or unsafe Unix socket mode returns [`FormaError::CapabilityDenied`];
+    /// - Non-loopback TCP address, unsafe Unix socket mode, or non-local Windows pipe name
+    ///   returns [`FormaError::CapabilityDenied`];
     /// - Missing listeners, empty Bearer token, or OS bind errors return [`FormaError::InvalidOperation`].
     pub fn from_config(cfg: LiveAxConfig) -> Result<Self, FormaError> {
         if cfg.bearer_token.trim().is_empty() {
@@ -299,9 +337,11 @@ impl LiveAxBridge {
                 reason: "LiveAxBridge requires non-empty bearer token".into(),
             });
         }
-        if cfg.tcp_addr.is_none() && cfg.unix_socket.is_none() {
+        if cfg.tcp_addr.is_none() && cfg.unix_socket.is_none() && cfg.named_pipe.is_none() {
             return Err(FormaError::InvalidOperation {
-                reason: "LiveAxBridge requires at least one of tcp_addr or unix_socket".into(),
+                reason:
+                    "LiveAxBridge requires at least one of tcp_addr, unix_socket, or named_pipe"
+                        .into(),
             });
         }
 
@@ -355,15 +395,41 @@ impl LiveAxBridge {
             None
         };
 
+        #[cfg(windows)]
+        let (pipe_listener, named_pipe_name) = match cfg.named_pipe {
+            Some(name) => {
+                let listener = forma_platform::win32::NamedPipeListener::bind(&name)?;
+                let bound_name = listener.pipe_name();
+                (Some(listener), Some(bound_name))
+            }
+            None => (None, None),
+        };
+
+        #[cfg(not(windows))]
+        let named_pipe_name: Option<String> = {
+            if cfg.named_pipe.is_some() {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: "Windows named pipes are not supported on this platform".into(),
+                });
+            }
+            None
+        };
+
         let expected_host: Arc<str> = local_addr
             .map_or_else(String::new, |addr| addr.to_string())
             .into();
         let (tx, rx) = mpsc::sync_channel::<PendingItem>(MAX_PENDING_REQUESTS);
+        let (dev_tx, dev_rx) = mpsc::sync_channel::<PendingDevReload>(MAX_PENDING_DEV_RELOADS);
+        let dev_reload_enabled = Arc::new(AtomicBool::new(false));
         let async_signal: Arc<Mutex<Option<AsyncSignal>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let reader_ctx = ReaderCtx {
             bearer_token: cfg.bearer_token.into(),
             expected_host,
+            profile: cfg.profile,
+            dev_reload_enabled: Arc::clone(&dev_reload_enabled),
+            dev_tx,
             tx,
             async_signal: Arc::clone(&async_signal),
             shutdown: Arc::clone(&shutdown),
@@ -377,6 +443,8 @@ impl LiveAxBridge {
                     tcp_listener,
                     #[cfg(unix)]
                     unix_listener,
+                    #[cfg(windows)]
+                    pipe_listener,
                     reader_ctx,
                 );
             }) {
@@ -400,6 +468,7 @@ impl LiveAxBridge {
         Ok(Self {
             local_addr,
             unix_socket_path,
+            named_pipe_name,
             #[cfg(unix)]
             unix_socket_id,
             session,
@@ -411,9 +480,66 @@ impl LiveAxBridge {
             async_signal,
             rx,
             peeked: None,
+            dev_reload_enabled,
+            dev_rx,
+            dev_peeked: None,
             shutdown,
             listener_thread: Some(listener_thread),
         })
+    }
+
+    /// Opt into routing `dev/reload_script` RPCs to [`Self::poll_dev_reload`].
+    ///
+    /// # Security
+    ///
+    /// Dev-mode only: any caller holding `FORMA_ATTACH_TOKEN` (the bridge Bearer token) can
+    /// execute arbitrary QuickJS code inside the host's `TsRuntime` sandbox, and
+    /// `dev/reload_script` bypasses `GovernanceGate` and `AuditJournal`. Even when enabled,
+    /// bridges configured with [`SessionProfile::ReadOnly`] fail closed with `-32604`.
+    #[must_use]
+    pub fn with_dev_reload(self) -> Self {
+        self.dev_reload_enabled.store(true, Ordering::Release);
+        self
+    }
+
+    /// Drain up to `MAX_PENDING_DEV_RELOADS` queued `dev/reload_script` RPCs on the UI owner
+    /// thread without holding an [`AxContext`] borrow on `FrameEngine` / `TsRuntime`.
+    pub fn poll_dev_reload<F>(&mut self, mut handler: F) -> usize
+    where
+        F: FnMut(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>,
+    {
+        let mut served = 0usize;
+        for _ in 0..MAX_PENDING_DEV_RELOADS {
+            let item = self
+                .dev_peeked
+                .take()
+                .or_else(|| self.dev_rx.try_recv().ok());
+            let Some(item) = item else {
+                break;
+            };
+            let reply = if !self.session.server().is_initialized() {
+                jsonrpc_error_response(item.id, -32002, "server not initialized")
+            } else if self.session.profile() == Some(SessionProfile::ReadOnly) {
+                jsonrpc_error_response(
+                    item.id,
+                    -32604,
+                    "dev/reload_script blocked by session profile (readonly)",
+                )
+            } else {
+                match handler(&item.params) {
+                    Ok(result) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": item.id,
+                        "result": result,
+                    })
+                    .to_string(),
+                    Err((code, message)) => jsonrpc_error_response(item.id, code, &message),
+                }
+            };
+            let _ = item.reply_tx.try_send(reply.into_bytes());
+            served += 1;
+        }
+        served
     }
 
     /// Attach a lock-free [`AsyncSignal`] fired when an authenticated request is queued.
@@ -434,8 +560,9 @@ impl LiveAxBridge {
 
     /// 返回实际监听的回环地址(支持端口 `0` 自动分配)。
     ///
-    /// Note: only valid when a TCP listener is bound. For Unix-only [`LiveAxConfig`] instances,
-    /// prefer [`Self::tcp_addr`] and [`Self::unix_socket_path`].
+    /// Note: only valid when a TCP listener is bound. For Unix-only or Windows named-pipe-only
+    /// [`LiveAxConfig`] instances, prefer [`Self::tcp_addr`], [`Self::unix_socket_path`], and
+    /// [`Self::named_pipe_name`].
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -454,6 +581,12 @@ impl LiveAxBridge {
         self.unix_socket_path.clone()
     }
 
+    /// Return the bound Windows named-pipe endpoint name, if a pipe listener is active.
+    #[must_use]
+    pub fn named_pipe_name(&self) -> Option<String> {
+        self.named_pipe_name.clone()
+    }
+
     /// Non-blocking readiness check: peeks one queued authenticated request without needing
     /// an [`AxContext`], and triggers [`AsyncSignal::send`] if attached.
     pub fn poll_wakeup(&mut self) -> bool {
@@ -462,7 +595,12 @@ impl LiveAxBridge {
         {
             self.peeked = Some(item);
         }
-        let ready = self.peeked.is_some();
+        if self.dev_peeked.is_none()
+            && let Ok(item) = self.dev_rx.try_recv()
+        {
+            self.dev_peeked = Some(item);
+        }
+        let ready = self.peeked.is_some() || self.dev_peeked.is_some();
         if ready {
             notify_signal(&self.async_signal);
         }
@@ -615,6 +753,7 @@ fn try_acquire_reader(in_flight: &Arc<AtomicUsize>) -> Option<InFlightGuard> {
 fn accept_loop(
     tcp_listener: Option<TcpListener>,
     #[cfg(unix)] unix_listener: Option<std::os::unix::net::UnixListener>,
+    #[cfg(windows)] mut pipe_listener: Option<forma_platform::win32::NamedPipeListener>,
     ctx: ReaderCtx,
 ) {
     while !ctx.shutdown.load(Ordering::Acquire) {
@@ -631,6 +770,13 @@ fn accept_loop(
         {
             accepted = true;
             dispatch_reader(ClientStream::Unix(stream), ctx.clone());
+        }
+        #[cfg(windows)]
+        if let Some(listener) = pipe_listener.as_mut()
+            && let Ok(Some(stream)) = listener.try_accept()
+        {
+            accepted = true;
+            dispatch_reader(ClientStream::NamedPipe(stream), ctx.clone());
         }
         if !accepted {
             std::thread::sleep(LISTENER_IDLE_SLEEP);
@@ -819,6 +965,15 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
         );
         return;
     }
+    if ctx.dev_reload_enabled.load(Ordering::Acquire)
+        && lines.len() == 1
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&lines[0])
+        && let Some(obj) = val.as_object()
+        && obj.get("method").and_then(serde_json::Value::as_str) == Some(METHOD_DEV_RELOAD_SCRIPT)
+    {
+        handle_dev_reload_request(&mut stream, obj, &ctx);
+        return;
+    }
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
     if ctx
         .tx
@@ -833,19 +988,82 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
         return;
     }
     notify_signal(&ctx.async_signal);
+    await_reply(&mut stream, &reply_rx, &ctx.shutdown);
+}
+
+fn jsonrpc_error_response(id: serde_json::Value, code: i64, message: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+    .to_string()
+}
+
+fn handle_dev_reload_request(
+    stream: &mut ClientStream,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    ctx: &ReaderCtx,
+) {
+    if ctx.profile == SessionProfile::ReadOnly {
+        let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let body = jsonrpc_error_response(
+            id,
+            -32604,
+            "dev/reload_script blocked by session profile (readonly)",
+        );
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    }
+    let Some(id) = obj.get("id").filter(|v| !v.is_null()).cloned() else {
+        let body = jsonrpc_error_response(
+            serde_json::Value::Null,
+            -32600,
+            "invalid request: dev/reload_script requires non-null id",
+        );
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    };
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if ctx
+        .dev_tx
+        .try_send(PendingDevReload {
+            id,
+            params,
+            reply_tx,
+        })
+        .is_err()
+    {
+        send_reply(
+            stream,
+            "503 Service Unavailable",
+            br#"{"error":"dev reload queue full"}"#,
+        );
+        return;
+    }
+    notify_signal(&ctx.async_signal);
+    await_reply(stream, &reply_rx, &ctx.shutdown);
+}
+
+fn await_reply(stream: &mut ClientStream, reply_rx: &Receiver<Vec<u8>>, shutdown: &AtomicBool) {
     let reply_deadline = std::time::Instant::now() + REPLY_WAIT_TIMEOUT;
     loop {
         match reply_rx.recv_timeout(REPLY_POLL_SLICE) {
             Ok(bytes) => {
-                send_reply(&mut stream, "200 OK", &bytes);
+                send_reply(stream, "200 OK", &bytes);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if ctx.shutdown.load(Ordering::Acquire)
-                    || std::time::Instant::now() >= reply_deadline
-                {
+                if shutdown.load(Ordering::Acquire) || std::time::Instant::now() >= reply_deadline {
                     send_reply(
-                        &mut stream,
+                        stream,
                         "503 Service Unavailable",
                         br#"{"error":"bridge unavailable"}"#,
                     );
@@ -854,7 +1072,7 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 send_reply(
-                    &mut stream,
+                    stream,
                     "503 Service Unavailable",
                     br#"{"error":"bridge unavailable"}"#,
                 );
@@ -1533,6 +1751,7 @@ mod tests {
         let cfg = LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sock_path.clone()),
+            named_pipe: None,
             bearer_token: "unix-token".into(),
             profile: SessionProfile::ReadOnly,
         };
@@ -1598,6 +1817,7 @@ mod tests {
             LiveAxBridge::from_config(LiveAxConfig {
                 tcp_addr: None,
                 unix_socket: Some(loose_dir.join("ax.sock")),
+                named_pipe: None,
                 bearer_token: "unix-token".into(),
                 profile: SessionProfile::ReadOnly,
             }),
@@ -1613,6 +1833,7 @@ mod tests {
             LiveAxBridge::from_config(LiveAxConfig {
                 tcp_addr: None,
                 unix_socket: Some(sym_dir.join("ax.sock")),
+                named_pipe: None,
                 bearer_token: "unix-token".into(),
                 profile: SessionProfile::ReadOnly,
             }),
@@ -2008,6 +2229,7 @@ mod tests {
         let bridge = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sock_path.clone()),
+            named_pipe: None,
             bearer_token: "inode-token".into(),
             profile: SessionProfile::ReadOnly,
         })
@@ -2044,6 +2266,7 @@ mod tests {
         let err = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sym.join("nested").join("ax.sock")),
+            named_pipe: None,
             bearer_token: "anc-token".into(),
             profile: SessionProfile::ReadOnly,
         });
@@ -2085,6 +2308,7 @@ mod tests {
         let err = LiveAxBridge::from_config(LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(missing_dir.join("ax.sock")),
+            named_pipe: None,
             bearer_token: "ww-token".into(),
             profile: SessionProfile::ReadOnly,
         });
@@ -2094,5 +2318,160 @@ mod tests {
             "must not create socket directory under world-writable non-sticky ancestor"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_ax_bridge_dev_reload_requires_opt_in_sandbox_and_init() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+
+        // 1. Default bridge (no with_dev_reload) returns -32601.
+        let mut default_bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap();
+        let d_addr = default_bridge.local_addr();
+        let d_host = format!("127.0.0.1:{}", d_addr.port());
+        let c1 = thread::spawn(move || {
+            let init = send_http(
+                d_addr,
+                &d_host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                d_addr,
+                &d_host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":""}}"#,
+            );
+            (init, reload)
+        });
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !c1.is_finished() && std::time::Instant::now() < deadline {
+            let _ = default_bridge.poll_once(&mut ctx).unwrap();
+            thread::yield_now();
+        }
+        let (_, d_reload) = c1.join().unwrap();
+        assert!(d_reload.contains("-32601"), "{d_reload}");
+
+        // 2. ReadOnly bridge even with with_dev_reload returns -32604.
+        let ro_bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap()
+        .with_dev_reload();
+        let ro_addr = ro_bridge.local_addr();
+        let ro_host = format!("127.0.0.1:{}", ro_addr.port());
+        let ro_resp = send_http(
+            ro_addr,
+            &ro_host,
+            Some("tok"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+        );
+        assert!(ro_resp.contains("-32604"), "{ro_resp}");
+        drop(ro_bridge);
+
+        // 3. Opt-in Sandbox bridge enforces auth, init, non-null id, batch block, and poll_wakeup peek.
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload();
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let c3 = thread::spawn(move || {
+            let bad_auth = send_http(
+                addr,
+                &host,
+                Some("wrong"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let missing_id = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let null_id = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":null,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let uninit = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let init = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#,
+            );
+            let batch = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"dev/reload_script\",\"params\":{\"bundle\":\"1\"}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{}}",
+            );
+            let ok = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":6,"method":"dev/reload_script","params":{"bundle":"ok"}}"#,
+            );
+            (bad_auth, missing_id, null_id, uninit, init, batch, ok)
+        });
+
+        let mut woke_on_dev = false;
+        let mut served = 0usize;
+        let mut handler_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !c3.is_finished() && std::time::Instant::now() < deadline {
+            if bridge.poll_wakeup() {
+                woke_on_dev = true;
+            }
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            served += bridge.poll_dev_reload(|params| {
+                handler_calls += 1;
+                assert_eq!(params["bundle"], "ok");
+                Ok(serde_json::json!({ "ok": true }))
+            });
+            thread::yield_now();
+        }
+        let (bad_auth, missing_id, null_id, uninit, init, batch, ok) = c3.join().unwrap();
+        assert!(bad_auth.starts_with("HTTP/1.1 401"), "{bad_auth}");
+        assert!(missing_id.contains("-32600"), "{missing_id}");
+        assert!(null_id.contains("-32600"), "{null_id}");
+        assert!(uninit.contains("-32002"), "{uninit}");
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(batch.contains("-32601"), "{batch}");
+        assert!(ok.contains("\"ok\":true"), "{ok}");
+        assert!(woke_on_dev);
+        assert_eq!(served, 2);
+        assert_eq!(handler_calls, 1);
     }
 }

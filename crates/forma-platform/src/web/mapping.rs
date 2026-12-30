@@ -6,9 +6,87 @@
 //! 规范锚点:core-engine §4.1 P0(输入源)、EI-07(输入来源 HITL 分流)。
 
 use forma_kernel::{
-    EventType, InputSource, Key, KeyModifiers, PointerButton, TouchBatch, TouchPoint,
+    CursorIcon, EventType, InputSource, Key, KeyModifiers, Modifiers, MouseButton, PointerButton,
+    PointerKind, PointerSample, ScrollDelta, ScrollPhase, TouchBatch, TouchPoint,
 };
 use forma_runtime::{EngineInput, Point};
+
+/// Maps cross-platform [`CursorIcon`] to its CSS `cursor` property keyword.
+#[must_use]
+pub const fn cursor_to_css(cursor: CursorIcon) -> &'static str {
+    match cursor {
+        CursorIcon::Default => "default",
+        CursorIcon::Pointer => "pointer",
+        CursorIcon::Text => "text",
+        CursorIcon::Move => "move",
+        CursorIcon::Grab => "grab",
+        CursorIcon::Grabbing => "grabbing",
+        CursorIcon::NotAllowed => "not-allowed",
+        CursorIcon::ResizeHorizontal => "ew-resize",
+        CursorIcon::ResizeVertical => "ns-resize",
+    }
+}
+
+/// Maps DOM modifier booleans to structured [`Modifiers`].
+#[must_use]
+pub const fn modifiers(shift: bool, ctrl: bool, alt: bool, meta: bool) -> Modifiers {
+    Modifiers {
+        shift,
+        ctrl,
+        alt,
+        meta,
+    }
+}
+
+/// Maps DOM `WheelEvent` deltas into canonical [`ScrollDelta`] (`+dx` right, `+dy` down).
+#[must_use]
+pub const fn scroll_delta(dx: f64, dy: f64, phase: ScrollPhase) -> ScrollDelta {
+    ScrollDelta {
+        dx: dx as f32,
+        dy: dy as f32,
+        phase,
+    }
+}
+
+/// Builds a sanitized multimodal [`PointerSample`] from unpacked DOM `PointerEvent` fields.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn pointer_sample(
+    pointer_id: u32,
+    kind: PointerKind,
+    button: Option<MouseButton>,
+    buttons_mask: u16,
+    x: f64,
+    y: f64,
+    pressure: f32,
+    tilt_x: f32,
+    tilt_y: f32,
+    twist: f32,
+) -> PointerSample {
+    PointerSample {
+        pointer_id,
+        kind,
+        button,
+        buttons_mask,
+        x: x as f32,
+        y: y as f32,
+        pressure,
+        tilt_x,
+        tilt_y,
+        twist,
+    }
+    .sanitized()
+}
+
+/// Maps DOM `PointerEvent.pointerType` string to [`PointerKind`].
+#[must_use]
+pub fn pointer_kind_from_dom(pointer_type: &str) -> PointerKind {
+    match pointer_type {
+        "touch" => PointerKind::Touch,
+        "pen" => PointerKind::Pen,
+        _ => PointerKind::Mouse,
+    }
+}
 
 /// 将 DOM `MouseEvent.button` 编号映射为跨端 [`PointerButton`]。
 #[must_use]
@@ -149,5 +227,47 @@ mod tests {
             })
             .collect();
         assert_eq!(touch_batch(&pts).len(), 10);
+    }
+
+    #[test]
+    fn multimodal_mapping_helpers_preserve_pointer_scroll_modifiers_and_css_cursor() {
+        let sample = pointer_sample(
+            2,
+            pointer_kind_from_dom("pen"),
+            Some(MouseButton::Secondary),
+            0x03,
+            12.5,
+            24.0,
+            0.73,
+            -18.0,
+            24.5,
+            90.0,
+        );
+        assert_eq!(sample.pointer_id, 2);
+        assert_eq!(sample.kind, PointerKind::Pen);
+        assert_eq!(sample.button, Some(MouseButton::Secondary));
+        assert_eq!(sample.buttons_mask, 0x03);
+        assert_eq!(sample.pressure, 0.73);
+        assert_eq!(sample.tilt_x, -18.0);
+        assert_eq!(sample.tilt_y, 24.5);
+        assert_eq!(sample.twist, 90.0);
+
+        let delta = scroll_delta(-12.5, 4.0, ScrollPhase::Momentum);
+        assert_eq!(delta.dx, -12.5);
+        assert_eq!(delta.dy, 4.0);
+        assert_eq!(delta.phase, ScrollPhase::Momentum);
+
+        let mods = modifiers(true, true, true, true);
+        assert!(mods.shift && mods.ctrl && mods.alt && mods.meta);
+
+        assert_eq!(cursor_to_css(CursorIcon::Default), "default");
+        assert_eq!(cursor_to_css(CursorIcon::Pointer), "pointer");
+        assert_eq!(cursor_to_css(CursorIcon::Text), "text");
+        assert_eq!(cursor_to_css(CursorIcon::Move), "move");
+        assert_eq!(cursor_to_css(CursorIcon::Grab), "grab");
+        assert_eq!(cursor_to_css(CursorIcon::Grabbing), "grabbing");
+        assert_eq!(cursor_to_css(CursorIcon::NotAllowed), "not-allowed");
+        assert_eq!(cursor_to_css(CursorIcon::ResizeHorizontal), "ew-resize");
+        assert_eq!(cursor_to_css(CursorIcon::ResizeVertical), "ns-resize");
     }
 }

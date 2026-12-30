@@ -44,6 +44,10 @@ pub struct AndroidSurface {
     #[cfg(all(target_os = "android", feature = "gpu"))]
     gpu_backends: BTreeMap<u64, (forma_render::GpuWindowBackend, (u16, u16))>,
     #[cfg(all(target_os = "android", feature = "gpu"))]
+    gpu_fallback_cpu: bool,
+    #[cfg(all(target_os = "android", feature = "gpu"))]
+    consecutive_gpu_failures: u8,
+    #[cfg(all(target_os = "android", feature = "gpu"))]
     registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     core: SurfaceCore<OpaqueWindowHandle>,
     looper: Option<ffi::LooperHandle>,
@@ -51,6 +55,7 @@ pub struct AndroidSurface {
     pending_window: Option<OpaqueWindowHandle>,
     rgba: Vec<u8>,
     bridge: AndroidBridgeState,
+    drag_tracker: crate::common::drag_drop::DragDropTracker,
 }
 
 impl std::fmt::Debug for AndroidSurface {
@@ -69,6 +74,10 @@ impl AndroidSurface {
             #[cfg(all(target_os = "android", feature = "gpu"))]
             gpu_backends: BTreeMap::new(),
             #[cfg(all(target_os = "android", feature = "gpu"))]
+            gpu_fallback_cpu: false,
+            #[cfg(all(target_os = "android", feature = "gpu"))]
+            consecutive_gpu_failures: 0,
+            #[cfg(all(target_os = "android", feature = "gpu"))]
             registered_fonts: BTreeMap::new(),
             core: SurfaceCore::new(),
             looper: ffi::LooperHandle::prepare(),
@@ -76,7 +85,63 @@ impl AndroidSurface {
             pending_window: None,
             rgba: Vec::new(),
             bridge: AndroidBridgeState::new(),
+            drag_tracker: crate::common::drag_drop::DragDropTracker::new(),
         }
+    }
+
+    /// 读取 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 写入 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 发起 Android 拖放（NDK 无 `startDragAndDrop`，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn start_drag_drop(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "drag_drop",
+            "Android NDK lacks startDragAndDrop (`PENDING-HARDWARE-ANDROID`)",
+        ))
+    }
+
+    /// 供未来 Kotlin/JNI 宿主桥投递校验后的跨应用拖放事件。
+    ///
+    /// # Errors
+    /// 事件坐标非有限或载荷非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn push_drag_drop_event(
+        &mut self,
+        event: forma_kernel::DragDropEvent,
+    ) -> Result<(), FormaError> {
+        self.drag_tracker.push(event)
+    }
+
+    /// 排空待消费跨应用拖放事件。
+    pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+        self.drag_tracker.drain()
     }
 
     /// 挂接宿主提供的安全不透明 `ANativeWindow` 句柄(获取引用计数的独占持有权)。
@@ -213,6 +278,23 @@ impl AndroidSurface {
         self.bridge.safe_area()
     }
 
+    /// 更新折叠屏姿态与铰链矩形。
+    ///
+    /// # Errors
+    /// 若 `hinge_rect` 非有限或宽/高为负，则返回 [`FormaError::InvalidOperation`]。
+    pub fn set_fold_posture(
+        &mut self,
+        posture: forma_kernel::FoldPosture,
+    ) -> Result<(), FormaError> {
+        self.bridge.set_fold_posture(posture)
+    }
+
+    /// 读取最近一次合法折叠屏姿态。
+    #[must_use]
+    pub const fn fold_posture(&self) -> forma_kernel::FoldPosture {
+        self.bridge.fold_posture()
+    }
+
     /// 推入一条环境偏好 / Material You 动态强调色事件(有界 FIFO,上限 256)。
     pub fn push_environment_event(&mut self, event: AndroidEnvironmentEvent) {
         self.bridge.push_environment_event(event);
@@ -288,6 +370,8 @@ impl Default for AndroidSurface {
         Self::new()
     }
 }
+
+impl crate::shell::OsShell for AndroidSurface {}
 
 impl Surface for AndroidSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
@@ -366,16 +450,10 @@ impl PresentTarget for AndroidSurface {
 
     #[cfg(all(target_os = "android", feature = "gpu"))]
     fn supports_scene_direct(&self) -> bool {
-        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
-            compositor_materials: true,
-            gpu_available: true,
-            ..Default::default()
-        });
-        matches!(
-            decision.level,
-            forma_render::ladder::RenderLevel::FullGpu
-                | forma_render::ladder::RenderLevel::VelloGpuFallback
-        ) && self.core.first_id().is_some_and(|id| self.core.is_open(id))
+        crate::common::scene_direct_supported(
+            self.core.first_id().is_some_and(|id| self.core.is_open(id)),
+            self.gpu_fallback_cpu,
+        )
     }
 
     #[cfg(all(target_os = "android", feature = "gpu"))]
@@ -443,26 +521,45 @@ impl PresentTarget for AndroidSurface {
                         }
                         (target.handle, pw, ph)
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("Android GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if !self.gpu_backends.contains_key(&window.0) {
-                        let mut backend = ffi::attach_gpu_window(handle, width, height)?;
+                        let mut backend = match ffi::attach_gpu_window(handle, width, height) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
                         self.gpu_backends
                             .insert(window.0, (backend, (width, height)));
                     }
-                    let result = if let Some((backend, stored_size)) =
+                    let (result, exhausted) = if let Some((backend, stored_size)) =
                         self.gpu_backends.get_mut(&window.0)
                     {
                         if *stored_size != (width, height) {
                             backend.resize(width, height);
                             *stored_size = (width, height);
                         }
-                        if damage.is_empty() {
+                        let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
-                        }
+                        };
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (res, exhausted)
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: String::from("render-gpu-window"),
@@ -471,6 +568,13 @@ impl PresentTarget for AndroidSurface {
                     };
                     if result.is_err() {
                         self.gpu_backends.remove(&window.0);
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {
@@ -622,6 +726,15 @@ mod tests {
                 },
             ),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CURSOR)
+        );
+        assert!(matches!(
+            surface.set_cursor(unknown, forma_kernel::CursorIcon::Pointer),
+            Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
         ));
     }
 }

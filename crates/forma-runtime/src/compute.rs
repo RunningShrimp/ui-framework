@@ -5,13 +5,20 @@
 //! 严禁从工作线程直接变更 `FrameEngine` 或响应式 `Signal`。
 
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::sync::Condvar;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+use std::thread;
+use std::thread::JoinHandle;
 #[cfg(test)]
 use std::time::Instant;
 
 use crate::engine::monotonic_now_ns;
+use crate::platform::capability_denied;
 
 use forma_kernel::FormaError;
 
@@ -139,9 +146,15 @@ pub struct CommitReport {
     pub elapsed_ns: u64,
 }
 
+const COMPUTE_POOL_EXTENSION: &str = "compute-pool";
+const WORKER_SPAWN_UNAVAILABLE: &str = "worker-spawn-unavailable";
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type CancelHook = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type JobTask = Box<dyn FnOnce(&CancellationToken) + Send + 'static>;
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 struct QueuedJob {
     token: CancellationToken,
     run: JobTask,
@@ -150,16 +163,28 @@ struct QueuedJob {
 
 #[derive(Default)]
 struct PoolQueues {
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     interactive: VecDeque<QueuedJob>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     normal: VecDeque<QueuedJob>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     background: VecDeque<QueuedJob>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     shutdown: bool,
 }
 
 impl PoolQueues {
     fn len(&self) -> usize {
-        self.interactive.len() + self.normal.len() + self.background.len()
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            0
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            self.interactive.len() + self.normal.len() + self.background.len()
+        }
     }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     fn pop_highest(&mut self) -> Option<QueuedJob> {
         self.interactive
             .pop_front()
@@ -170,6 +195,7 @@ impl PoolQueues {
 
 struct PoolShared {
     queues: Mutex<PoolQueues>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     cond: Condvar,
 }
 
@@ -183,35 +209,71 @@ fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct ComputePool {
     shared: Arc<PoolShared>,
     queue_capacity: usize,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     next_id: AtomicU64,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl ComputePool {
-    /// 创建计算线程池(`worker_count` 钳制至 `1..=16`,`queue_capacity` 至少为 `1`)。
-    #[must_use]
-    pub fn new(worker_count: usize, queue_capacity: usize) -> Self {
-        let count = worker_count.clamp(1, 16);
+    /// 创建计算线程池(`worker_count` 必须为 `1..=16`,超出 `16` 时钳制至 `16`;
+    /// `queue_capacity` 至少为 `1`)。
+    ///
+    /// # Errors
+    /// 当 `worker_count == 0`、目标为无 `atomics` 的 `wasm32`,或工作线程创建失败时
+    /// 返回 [`FormaError::CapabilityDenied`]。
+    pub fn new(worker_count: usize, queue_capacity: usize) -> Result<Self, FormaError> {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let _ = (worker_count, queue_capacity);
+            Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                "worker-spawn-unavailable: wasm-threads-unavailable",
+            ))
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        Self::build_with_spawner(worker_count, queue_capacity, |idx, shared| {
+            thread::Builder::new()
+                .name(format!("forma-compute-{idx}"))
+                .spawn(move || worker_loop(shared))
+        })
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    fn build_with_spawner(
+        worker_count: usize,
+        queue_capacity: usize,
+        mut spawn: impl FnMut(usize, Arc<PoolShared>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self, FormaError> {
+        if worker_count == 0 {
+            return Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                WORKER_SPAWN_UNAVAILABLE,
+            ));
+        }
+        let count = worker_count.min(16);
         let shared = Arc::new(PoolShared {
             queues: Mutex::new(PoolQueues::default()),
             cond: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(count);
-        for idx in 0..count {
-            let s = Arc::clone(&shared);
-            if let Ok(h) = thread::Builder::new()
-                .name(format!("forma-compute-{idx}"))
-                .spawn(move || worker_loop(s))
-            {
-                workers.push(h);
-            }
-        }
-        Self {
+        // Dropping `pool` on any spawn failure sets `shutdown = true`, wakes, and joins all started workers.
+        let mut pool = Self {
             shared,
             queue_capacity: queue_capacity.max(1),
             next_id: AtomicU64::new(1),
-            workers,
+            workers: Vec::with_capacity(count),
+        };
+        for idx in 0..count {
+            match spawn(idx, Arc::clone(&pool.shared)) {
+                Ok(handle) => pool.workers.push(handle),
+                Err(err) => {
+                    return Err(capability_denied(
+                        COMPUTE_POOL_EXTENSION,
+                        format!("{WORKER_SPAWN_UNAVAILABLE}: {err}"),
+                    ));
+                }
+            }
         }
+        Ok(pool)
     }
 
     /// 实际启动的工作线程数。
@@ -232,10 +294,12 @@ impl ComputePool {
         lock_unpoison(&self.shared.queues).len()
     }
 
-    /// 尝试提交计算任务;队列已满或正在关闭时返回 [`FormaError::InvalidOperation`]。
+    /// 尝试提交计算任务;工作线程不可用时返回 [`FormaError::CapabilityDenied`],
+    /// 队列已满或正在关闭时返回 [`FormaError::InvalidOperation`]。
     ///
     /// # Errors
-    /// 队列达到容量上限或正在关闭时返回错误。
+    /// 当工作线程池为空或目标平台不支持工作线程时返回 [`FormaError::CapabilityDenied`];
+    /// 当队列达到容量上限或正在关闭时返回 [`FormaError::InvalidOperation`]。
     pub fn try_submit(
         &self,
         priority: TaskPriority,
@@ -252,45 +316,66 @@ impl ComputePool {
         task: impl FnOnce(JobId, &CancellationToken) + Send + 'static,
         on_cancel: Option<Box<dyn FnOnce(JobId) + Send + 'static>>,
     ) -> Result<JobHandle, FormaError> {
-        let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
-        let token = CancellationToken::new();
-        let job = QueuedJob {
-            token: token.clone(),
-            run: Box::new(move |tok| task(id, tok)),
-            on_cancel: on_cancel.map(|f| -> CancelHook { Box::new(move || f(id)) }),
-        };
-        let mut queues = lock_unpoison(&self.shared.queues);
-        if queues.shutdown {
-            return Err(FormaError::InvalidOperation {
-                reason: "compute pool is shutting down".into(),
-            });
+        if self.workers.is_empty() {
+            return Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                WORKER_SPAWN_UNAVAILABLE,
+            ));
         }
-        if queues.len() >= self.queue_capacity {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("compute queue full (capacity={})", self.queue_capacity),
-            });
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let _ = (priority, epoch, task, on_cancel);
+            Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                "worker-spawn-unavailable: wasm-threads-unavailable",
+            ))
         }
-        match priority {
-            TaskPriority::Interactive => queues.interactive.push_back(job),
-            TaskPriority::Normal => queues.normal.push_back(job),
-            TaskPriority::Background => queues.background.push_back(job),
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
+            let token = CancellationToken::new();
+            let job = QueuedJob {
+                token: token.clone(),
+                run: Box::new(move |tok| task(id, tok)),
+                on_cancel: on_cancel.map(|f| -> CancelHook { Box::new(move || f(id)) }),
+            };
+            let mut queues = lock_unpoison(&self.shared.queues);
+            if queues.shutdown {
+                return Err(FormaError::InvalidOperation {
+                    reason: "compute pool is shutting down".into(),
+                });
+            }
+            if queues.len() >= self.queue_capacity {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("compute queue full (capacity={})", self.queue_capacity),
+                });
+            }
+            match priority {
+                TaskPriority::Interactive => queues.interactive.push_back(job),
+                TaskPriority::Normal => queues.normal.push_back(job),
+                TaskPriority::Background => queues.background.push_back(job),
+            }
+            drop(queues);
+            self.shared.cond.notify_one();
+            Ok(JobHandle { id, epoch, token })
         }
-        drop(queues);
-        self.shared.cond.notify_one();
-        Ok(JobHandle { id, epoch, token })
     }
 }
 
 impl Drop for ComputePool {
     fn drop(&mut self) {
-        lock_unpoison(&self.shared.queues).shutdown = true;
-        self.shared.cond.notify_all();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            lock_unpoison(&self.shared.queues).shutdown = true;
+            self.shared.cond.notify_all();
+            for handle in self.workers.drain(..) {
+                let _ = handle.join();
+            }
         }
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 fn worker_loop(shared: Arc<PoolShared>) {
     loop {
         let job = {
@@ -616,7 +701,7 @@ mod tests {
 
     #[test]
     fn dispatches_interactive_before_background_on_single_worker() {
-        let pool = ComputePool::new(1, 8);
+        let pool = ComputePool::new(1, 8).unwrap();
         // Declared after `pool` so unwinding releases the worker before `pool` joins.
         let (gate, release) = TestGate::new();
         let gate = Arc::new(gate);
@@ -643,7 +728,7 @@ mod tests {
 
     #[test]
     fn enforces_bounded_queue_backpressure() {
-        let pool = ComputePool::new(1, 2);
+        let pool = ComputePool::new(1, 2).unwrap();
         // Declared after `pool` so unwinding releases the worker before `pool` joins.
         let (gate, release) = TestGate::new();
         let gate = Arc::new(gate);
@@ -667,7 +752,7 @@ mod tests {
 
     #[test]
     fn advance_epoch_cancels_old_jobs_and_discards_stale_results() {
-        let pool = ComputePool::new(2, 8);
+        let pool = ComputePool::new(2, 8).unwrap();
         let mut bridge = ComputeBridge::<u32>::new(None);
         let old = bridge
             .submit_on(&pool, TaskPriority::Normal, |tok, _| {
@@ -746,7 +831,7 @@ mod tests {
         let signal = reactor.create_async_signal(move || {
             hits.fetch_add(1, Ordering::Relaxed);
         });
-        let pool = ComputePool::new(1, 4);
+        let pool = ComputePool::new(1, 4).unwrap();
         let mut bridge = ComputeBridge::<&'static str>::new(Some(signal));
         bridge
             .submit_on(&pool, TaskPriority::Interactive, |_, _| {
@@ -776,7 +861,7 @@ mod tests {
 
     #[test]
     fn drain_budgeted_removes_completed_handles_without_advance_epoch() {
-        let pool = ComputePool::new(1, 4);
+        let pool = ComputePool::new(1, 4).unwrap();
         let mut bridge = ComputeBridge::<u32>::new(None);
         let h1 = bridge
             .submit_on(&pool, TaskPriority::Interactive, |_, progress| {
@@ -811,7 +896,7 @@ mod tests {
 
     #[test]
     fn worker_pool_survives_panicking_job() {
-        let pool = ComputePool::new(1, 4);
+        let pool = ComputePool::new(1, 4).unwrap();
         let mut bridge = ComputeBridge::<u32>::new(None);
         let _ = bridge
             .submit_on(&pool, TaskPriority::Interactive, |_, _| {
@@ -879,5 +964,84 @@ mod tests {
         });
         assert_eq!((report.committed, report.dropped_stale), (0, 1));
         assert!(values.is_empty());
+    }
+
+    #[test]
+    fn compute_pool_zero_workers_returns_capability_denied() {
+        let err = match ComputePool::new(0, 8) {
+            Ok(_) => panic!("expected zero-worker ComputePool::new to fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied {
+                ref extension,
+                ref reason
+            } if extension == "compute-pool" && reason.contains("worker-spawn-unavailable")
+        ));
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    #[test]
+    fn compute_pool_spawn_failure_returns_capability_denied_and_joins_started_workers() {
+        let started = Arc::new(AtomicBool::new(false));
+        let joined = Arc::new(AtomicBool::new(false));
+        let err = match ComputePool::build_with_spawner(3, 8, |idx, shared| {
+            if idx == 0 {
+                let s = Arc::clone(&started);
+                let j = Arc::clone(&joined);
+                return thread::Builder::new()
+                    .name("forma-compute-test-0".into())
+                    .spawn(move || {
+                        s.store(true, Ordering::Release);
+                        let mut queues = lock_unpoison(&shared.queues);
+                        while !queues.shutdown {
+                            queues = shared
+                                .cond
+                                .wait(queues)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        j.store(true, Ordering::Release);
+                    });
+            }
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "boom"))
+        }) {
+            Ok(_) => panic!("expected partial spawn failure to fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied {
+                ref extension,
+                ref reason
+            } if extension == "compute-pool" && reason.contains("worker-spawn-unavailable")
+        ));
+        assert!(started.load(Ordering::Acquire) || joined.load(Ordering::Acquire));
+        assert!(joined.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn compute_pool_try_submit_rejects_empty_workers() {
+        let pool = ComputePool {
+            shared: Arc::new(PoolShared {
+                queues: Mutex::new(PoolQueues::default()),
+                #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+                cond: Condvar::new(),
+            }),
+            queue_capacity: 8,
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            next_id: AtomicU64::new(1),
+            workers: Vec::new(),
+        };
+        let err = pool
+            .try_submit(TaskPriority::Normal, 0, |_| {})
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied {
+                ref extension,
+                ref reason
+            } if extension == "compute-pool" && reason.contains("worker-spawn-unavailable")
+        ));
     }
 }

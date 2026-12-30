@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use forma_kernel::{
-    AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
-    NativeBackdrop, NodeId, PointerButton, Role, TouchBatch, TouchPoint,
+    AxRelation, AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
+    LiveRegion, NativeBackdrop, NodeId, PointerButton, RiskTier, Role, TouchBatch, TouchPoint,
 };
 use forma_runtime::AxAction;
 #[cfg(any(windows, test))]
@@ -23,8 +23,165 @@ pub const MAX_ENV_EVENT_QUEUE: usize = 256;
 /// Win32 UIA 反向语义动作队列容量上限(FIFO,队满丢弃最旧)。
 pub const MAX_AX_ACTION_QUEUE: usize = 256;
 
+/// Win32 `FNERR_BUFFERTOOSMALL` (`0x3003`).
+pub const FNERR_BUFFERTOOSMALL_CODE: u32 = 0x3003;
+/// Win32 `FNERR_INVALIDFILENAME` (`0x3002`).
+pub const FNERR_INVALIDFILENAME_CODE: u32 = 0x3002;
+/// Win32 `FNERR_SUBCLASSFAILURE` (`0x3001`).
+pub const FNERR_SUBCLASSFAILURE_CODE: u32 = 0x3001;
+/// Win32 `CDERR_DIALOGFAILURE` (`0xFFFF`).
+pub const CDERR_DIALOGFAILURE_CODE: u32 = 0xFFFF;
+
+/// UIA `UIA_InvokePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_INVOKE_PATTERN_ID: i32 = 10000;
+/// UIA `UIA_ValuePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_VALUE_PATTERN_ID: i32 = 10002;
+/// UIA `UIA_SelectionItemPatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_SELECTION_ITEM_PATTERN_ID: i32 = 10010;
+/// UIA `UIA_TogglePatternId` (compile-time asserted against `windows-sys` in `ffi.rs`).
+pub const UIA_TOGGLE_PATTERN_ID: i32 = 10015;
+
+/// UIA `ToggleState_Off` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_OFF: i32 = 0;
+/// UIA `ToggleState_On` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_ON: i32 = 1;
+/// UIA `ToggleState_Indeterminate` (compile-time asserted in `ffi.rs`).
+pub const TOGGLE_STATE_INDETERMINATE: i32 = 2;
+
+/// Maximum UTF-16 code units read from `IValueProvider::SetValue(PCWSTR)`.
+#[cfg(any(windows, test))]
+pub const MAX_UIA_VALUE_UNITS: usize = 65_536;
+
+/// Supported Win32 UI Automation control pattern kinds (`SPEC-V4-02-R3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiaPatternKind {
+    /// `IInvokeProvider` (`UIA_InvokePatternId`).
+    Invoke,
+    /// `IValueProvider` (`UIA_ValuePatternId`).
+    Value,
+    /// `IToggleProvider` (`UIA_TogglePatternId`).
+    Toggle,
+    /// `ISelectionItemProvider` (`UIA_SelectionItemPatternId`).
+    SelectionItem,
+}
+
+/// Formats a Win32 `CommDlgExtendedError()` code into a concise diagnostic message.
+#[must_use]
+pub const fn format_commdlg_error(code: u32) -> &'static str {
+    match code {
+        FNERR_BUFFERTOOSMALL_CODE => "FNERR_BUFFERTOOSMALL: file dialog buffer too small",
+        FNERR_INVALIDFILENAME_CODE => "FNERR_INVALIDFILENAME: invalid file name",
+        FNERR_SUBCLASSFAILURE_CODE => "FNERR_SUBCLASSFAILURE: subclass failure",
+        CDERR_DIALOGFAILURE_CODE => "CDERR_DIALOGFAILURE: dialog creation failed",
+        0x0001 => "CDERR_STRUCTSIZE: invalid OPENFILENAMEW struct size",
+        0x0002 => "CDERR_INITIALIZATION: dialog initialization failed",
+        0x0009 => "CDERR_MEMALLOCFAILURE: memory allocation failed",
+        0x000A => "CDERR_MEMLOCKFAILURE: memory lock failed",
+        _ => "GetOpenFileNameW failed",
+    }
+}
+
+/// Maps `(GetOpenFileNameW return, CommDlgExtendedError(), parsed_paths)`:
+/// - `ok != 0` -> `Ok(paths)`
+/// - `ok == 0 && commdlg_err == 0` -> `Ok(Vec::new())` (user cancelled)
+/// - `ok == 0 && commdlg_err != 0` -> `Err(FormaError::Platform { code, message })`
+///
+/// # Errors
+/// Returns [`FormaError::Platform`] when `ok == 0` and `commdlg_err != 0`.
+pub fn map_open_file_dialog_result(
+    ok: i32,
+    commdlg_err: u32,
+    paths: Vec<String>,
+) -> Result<Vec<String>, FormaError> {
+    if ok != 0 {
+        return Ok(paths);
+    }
+    if commdlg_err == 0 {
+        return Ok(Vec::new());
+    }
+    Err(FormaError::Platform {
+        code: commdlg_err,
+        message: format_commdlg_error(commdlg_err).to_owned(),
+    })
+}
+
+/// Classifies a Win32 `UIA_PATTERN_ID` into one of the four implemented provider patterns.
+#[must_use]
+pub const fn classify_uia_pattern_id(pattern_id: i32) -> Option<UiaPatternKind> {
+    match pattern_id {
+        UIA_INVOKE_PATTERN_ID => Some(UiaPatternKind::Invoke),
+        UIA_VALUE_PATTERN_ID => Some(UiaPatternKind::Value),
+        UIA_TOGGLE_PATTERN_ID => Some(UiaPatternKind::Toggle),
+        UIA_SELECTION_ITEM_PATTERN_ID => Some(UiaPatternKind::SelectionItem),
+        _ => None,
+    }
+}
+
+/// Maps `AxStates` bitflags to Win32 UIA `ToggleState` (`INDETERMINATE` > `CHECKED` > `OFF`).
+#[must_use]
+pub const fn uia_toggle_state_from_ax_states(states: u16) -> i32 {
+    if (states & AxStates::INDETERMINATE.bits()) != 0 {
+        TOGGLE_STATE_INDETERMINATE
+    } else if (states & AxStates::CHECKED.bits()) != 0 {
+        TOGGLE_STATE_ON
+    } else {
+        TOGGLE_STATE_OFF
+    }
+}
+
+/// Returns `true` when `AxStates::SELECTED` is set.
+#[must_use]
+pub const fn uia_is_selected_from_ax_states(states: u16) -> bool {
+    (states & AxStates::SELECTED.bits()) != 0
+}
+
+/// Returns `true` when `AxStates::READONLY` is set.
+#[must_use]
+pub const fn uia_is_read_only_from_ax_states(states: u16) -> bool {
+    (states & AxStates::READONLY.bits()) != 0
+}
+
+/// Decodes a bounded UTF-16 slice up to the first NUL or `max_units`.
+#[must_use]
+pub fn decode_bounded_utf16_z(units: &[u16], max_units: usize) -> String {
+    let limit = units.len().min(max_units);
+    let end = units[..limit].iter().position(|&u| u == 0).unwrap_or(limit);
+    String::from_utf16_lossy(&units[..end])
+}
+
 /// UIA `UIA_WindowControlTypeId` 常量值(与 `windows-sys` 编译期断言一致)。
 pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50032;
+
+/// Maps `LiveRegion` to Windows UIA `LiveSetting` (`Off=0`, `Polite=1`, `Assertive=2`).
+#[must_use]
+pub const fn uia_live_setting(live: LiveRegion) -> i32 {
+    match live {
+        LiveRegion::Off => 0,
+        LiveRegion::Polite => 1,
+        LiveRegion::Assertive => 2,
+    }
+}
+
+/// Formats agent-action metadata for `UIA_FullDescriptionPropertyId` (metadata only, never executes).
+#[must_use]
+pub fn format_uia_full_description(agent_actions: &[(String, String, RiskTier)]) -> String {
+    agent_actions
+        .iter()
+        .map(|(name, desc, risk)| {
+            let tier = match risk {
+                RiskTier::ReadOnly => "read_only",
+                RiskTier::ReversibleMutation => "reversible",
+                RiskTier::Destructive => "destructive",
+            };
+            if desc.is_empty() {
+                format!("{name} ({tier})")
+            } else {
+                format!("{name}: {desc} ({tier})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
 
 /// 映射后的 Win32 UI Automation 元素快照。
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +206,12 @@ pub struct Win32AxElement {
     pub intent: u8,
     /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑像素)。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
 /// 将 `forma_kernel::Role as u8` 映射为 UIA `UIA_*ControlTypeId` 常量。
@@ -135,15 +298,15 @@ impl Win32HostAxState {
         }
     }
 
-    /// 解码并增量应用一条 AccessKit v3 语义更新载荷。
+    /// 解码并增量应用一条 AccessKit v4 语义更新载荷。
     ///
     /// # Errors
-    /// 载荷版本不符、截断、非法 UTF-8 或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
+    /// 载荷版本不符、截断、非法 UTF-8、越界判别值或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
     /// 且不修改既有状态。
     pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<AxUpdateDelta, FormaError> {
         let Some(decoded) = decode_tree_update(bytes) else {
             return Err(FormaError::InvalidOperation {
-                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+                reason: "AccessKit v4 语义更新载荷非法".to_owned(),
             });
         };
         let prev_elements = self.elements.clone();
@@ -163,6 +326,9 @@ impl Win32HostAxState {
                 checked: (node.states & AxStates::CHECKED.bits()) != 0,
                 intent: node.intent,
                 rect: node.rect,
+                live_region: node.live_region,
+                relations: node.relations_tuples(),
+                agent_actions: node.agent_action_tuples(),
             },
             |el| el.id,
         );
@@ -366,6 +532,206 @@ pub fn physical_to_logical(px: i32, dpi: u32) -> f32 {
     px as f32 / scale_from_dpi(dpi)
 }
 
+/// Convert physical Win32 client coordinates `(x, y)` to logical dp using [`scale_from_dpi`].
+#[must_use]
+pub fn logical_point_from_physical(x: i32, y: i32, dpi: u32) -> (f32, f32) {
+    (physical_to_logical(x, dpi), physical_to_logical(y, dpi))
+}
+
+/// Convert physical Win32 client size `(w, h)` to logical dp using [`scale_from_dpi`].
+#[must_use]
+pub fn logical_size_from_physical(w: i32, h: i32, dpi: u32) -> forma_kernel::Size<f32> {
+    let scale = scale_from_dpi(dpi);
+    forma_kernel::Size {
+        width: w.max(0) as f32 / scale,
+        height: h.max(0) as f32 / scale,
+    }
+}
+
+/// Decision returned by [`classify_win32_nchittest`] for `WM_NCHITTEST`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Win32NcHitResult {
+    /// Defer to `DefWindowProcW` (preserves native caption, min/max/close buttons, and frame).
+    DefWindowProc,
+    /// Return `HTCLIENT`.
+    Client,
+    /// Return `HTCAPTION`.
+    Caption,
+    /// Return the corresponding `HTTOP*`/`HTBOTTOM*`/`HTLEFT`/`HTRIGHT` resize code.
+    Resize(forma_kernel::ResizeEdge),
+}
+
+/// Classify a Win32 `WM_NCHITTEST` hit in logical client coordinates.
+///
+/// When `spec.decorations` is `true`, non-client points outside `[0, w) × [0, h)` (such as the
+/// native caption bar, min/max/close buttons, and outer frame) always defer to `DefWindowProcW`.
+/// Inside the client area with `transparent_titlebar: true`, only `Drag` (`HTCAPTION`) or
+/// interactive rects overlapping `spec.drag_regions` (`HTCLIENT`) are intercepted.
+#[must_use]
+pub fn classify_win32_nchittest(
+    spec: &forma_kernel::WindowChromeSpec,
+    window_size: forma_kernel::Size<f32>,
+    logical_pt: (f32, f32),
+    interactive_rects: &[forma_kernel::Rect],
+) -> Win32NcHitResult {
+    if spec.decorations {
+        if !spec.transparent_titlebar {
+            return Win32NcHitResult::DefWindowProc;
+        }
+        let (x, y) = logical_pt;
+        let w = window_size.width;
+        let h = window_size.height;
+        if !w.is_finite()
+            || !h.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || x < 0.0
+            || y < 0.0
+            || x >= w
+            || y >= h
+        {
+            return Win32NcHitResult::DefWindowProc;
+        }
+        let in_drag_region = spec
+            .drag_regions
+            .iter()
+            .any(|rect| forma_kernel::rect_contains_point(*rect, x, y));
+        return match forma_kernel::resolve_chrome_hit_zone(
+            spec,
+            window_size,
+            logical_pt,
+            interactive_rects,
+        ) {
+            forma_kernel::ChromeHitZone::Drag => Win32NcHitResult::Caption,
+            forma_kernel::ChromeHitZone::Client if in_drag_region => Win32NcHitResult::Client,
+            _ => Win32NcHitResult::DefWindowProc,
+        };
+    }
+    match forma_kernel::resolve_chrome_hit_zone(spec, window_size, logical_pt, interactive_rects) {
+        forma_kernel::ChromeHitZone::Client => Win32NcHitResult::Client,
+        forma_kernel::ChromeHitZone::Drag => Win32NcHitResult::Caption,
+        forma_kernel::ChromeHitZone::Resize(edge) => Win32NcHitResult::Resize(edge),
+    }
+}
+
+/// Compute Win32 capabilities based on active tray presence so `NOTIFICATIONS` is never faked.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn win32_shell_capabilities(
+    has_tray_item: bool,
+    gpu_enabled: bool,
+) -> forma_runtime::PlatformCapabilities {
+    use forma_runtime::PlatformCapabilities;
+
+    let mut caps = PlatformCapabilities::PRESENT_PIXELS
+        | PlatformCapabilities::MULTI_WINDOW
+        | PlatformCapabilities::IME
+        | PlatformCapabilities::CLIPBOARD
+        | PlatformCapabilities::NATIVE_MENU
+        | PlatformCapabilities::ACCESSIBILITY
+        | PlatformCapabilities::CURSOR
+        | PlatformCapabilities::WINDOW_CHROME
+        | PlatformCapabilities::NATIVE_POPUP
+        | PlatformCapabilities::FILE_DIALOG
+        | PlatformCapabilities::GLOBAL_HOTKEY
+        | PlatformCapabilities::SYSTEM_TRAY;
+    if has_tray_item {
+        caps |= PlatformCapabilities::NOTIFICATIONS;
+    }
+    if gpu_enabled {
+        caps |= PlatformCapabilities::GPU_SURFACE;
+    }
+    caps
+}
+
+/// Format Win32 balloon notification body text (includes optional non-empty subtitle).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn format_win32_balloon_body(subtitle: Option<&str>, body: &str) -> String {
+    match subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) if body.is_empty() => sub.to_owned(),
+        Some(sub) => format!("{sub}\n{body}"),
+        None => body.to_owned(),
+    }
+}
+
+/// Compute physical Win32 popup origin/size from logical anchor coordinates and DPI.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn scale_win32_popup_geometry(
+    anchor_x: f32,
+    anchor_y_bottom: f32,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> (i32, i32, u32, u32) {
+    let scale = scale_from_dpi(dpi);
+    let phys_x = (f64::from(anchor_x) * f64::from(scale)).round();
+    let phys_y = (f64::from(anchor_y_bottom) * f64::from(scale)).round();
+    let x = phys_x.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let y = phys_y.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    (
+        x,
+        y,
+        logical_to_physical(width.max(1), dpi),
+        logical_to_physical(height.max(1), dpi),
+    )
+}
+
+/// Parse an ASCII global hotkey descriptor (e.g. `"Ctrl+Alt+K"`) into Win32 `(modifiers, vk)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn parse_win32_hotkey(shortcut: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    let mut parts: Vec<&str> = shortcut.split('+').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let key = parts.pop()?;
+    let mut mods = 0u32;
+    for tok in parts {
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" | "option" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" | "cmd" => mods |= MOD_WIN,
+            _ => return None,
+        }
+    }
+    if mods == 0 {
+        return None;
+    }
+    let vk = if key.len() == 1 {
+        let b = key.as_bytes()[0].to_ascii_uppercase();
+        if b.is_ascii_alphanumeric() {
+            u32::from(b)
+        } else {
+            return None;
+        }
+    } else if let Some(rest) = key.strip_prefix('F').or_else(|| key.strip_prefix('f')) {
+        let n: u32 = rest.parse().ok()?;
+        if (1..=12).contains(&n) {
+            0x70 + (n - 1)
+        } else {
+            return None;
+        }
+    } else {
+        match key.to_ascii_lowercase().as_str() {
+            "space" => 0x20,
+            "enter" | "return" => 0x0D,
+            "escape" | "esc" => 0x1B,
+            "tab" => 0x09,
+            _ => return None,
+        }
+    };
+    Some((mods, vk))
+}
+
 /// 解析 `ImmGetCompositionStringW` 返回的字节长度。
 ///
 /// `bytes < 0` 表示无数据或错误(`None`);`bytes == 0` 返回 `Some(0)` 以表示空预编辑串,
@@ -530,11 +896,161 @@ pub(crate) fn ime_caret_point(rect: ImeCursorRect) -> Option<(i32, i32)> {
     Some((x, y))
 }
 
+/// Decodes NUL-terminated UTF-16 clipboard code units while enforcing
+/// [`forma_kernel::MAX_CLIPBOARD_BYTES`] on both code-unit count and final UTF-8 byte length.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn decode_clipboard_utf16_units(units: &[u16]) -> Option<String> {
+    let bounded = &units[..units.len().min(forma_kernel::MAX_CLIPBOARD_BYTES + 1)];
+    let end = bounded
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(bounded.len());
+    if end > forma_kernel::MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&bounded[..end]);
+    (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
+}
+
 /// 判断消息泵产出的事件是否应保留(`Close` 在窗口句柄移出表后仍须投递)。
 #[cfg(any(windows, test))]
 #[must_use]
 pub(crate) const fn should_keep_pumped_event(is_close: bool, window_live: bool) -> bool {
     is_close || window_live
+}
+
+/// 可注入的 Win32 DWM VSync 后端函数表（零裸指针，`SPEC-V4-01-R4`）。
+#[derive(Clone, Copy, Debug)]
+pub struct Win32VsyncFfi {
+    /// 查询显示刷新率（Hz，如 `DwmGetCompositionTimingInfo`）；不可用时返回 `None`。
+    pub query_refresh_hz: fn() -> Option<f32>,
+    /// 执行一次同步阻塞 `DwmFlush` 并返回完成单调时间戳（ns）；失败时返回 `None`。
+    pub flush_and_timestamp_ns: fn() -> Option<u64>,
+    /// 读取回退节拍用的单调时钟（ns）。
+    pub now_ns: fn() -> u64,
+}
+
+/// Win32 VSync 驱动：基于 `DwmFlush` / `DwmGetCompositionTimingInfo`，并在显示句柄不可用
+/// 或运行期失败时回退到单调 [`crate::VsyncScheduler`]（`SPEC-V4-01-R4`）。
+///
+/// 注意：`DwmFlush` 会同步阻塞至下一 DWM 合成周期；`Win32Surface::new()` 不会调用它。
+#[derive(Debug)]
+pub struct Win32VsyncDriver {
+    ffi: Option<Win32VsyncFfi>,
+    pacer: crate::VsyncPacer,
+    pending_tick_ns: Option<u64>,
+}
+
+impl Default for Win32VsyncDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32VsyncDriver {
+    /// 构造默认 Win32 VSync 驱动：Windows 上绑定 DWM，非 Windows 宿主返回诊断回退驱动。
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self::with_ffi(crate::win32::ffi::dwm_vsync_ffi())
+        }
+        #[cfg(not(windows))]
+        {
+            Self::monotonic_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::DisplayHandleUnavailable,
+            )
+        }
+    }
+
+    /// 使用可注入后端函数表构造驱动；刷新率不可用或非法时保留 `ffi` 以供回退读取 `now_ns`。
+    #[must_use]
+    pub fn with_ffi(ffi: Win32VsyncFfi) -> Self {
+        let period = (ffi.query_refresh_hz)()
+            .and_then(crate::VsyncPacer::sanitize_refresh_hz)
+            .and_then(|hz| crate::VsyncPacer::period_ns_from_hz(hz).map(|ns| (ns, hz)));
+        let pacer = match period {
+            Some((period_ns, hz)) => crate::VsyncPacer::new_native(period_ns, hz),
+            None => crate::VsyncPacer::new_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::NativePeriodUnavailable,
+            ),
+        };
+        Self {
+            ffi: Some(ffi),
+            pacer,
+            pending_tick_ns: None,
+        }
+    }
+
+    /// 构造显式单调回退驱动并记录诊断原因（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub fn monotonic_fallback(refresh_hz: f32, reason: crate::VsyncFallbackReason) -> Self {
+        Self {
+            ffi: None,
+            pacer: crate::VsyncPacer::new_fallback(refresh_hz, reason),
+            pending_tick_ns: None,
+        }
+    }
+
+    /// 返回当前活动节拍源。
+    #[must_use]
+    pub const fn source(&self) -> crate::VsyncSource {
+        self.pacer.source()
+    }
+
+    /// 返回进入回退态的诊断原因；原生模式下为 `None`。
+    #[must_use]
+    pub const fn fallback_reason(&self) -> Option<crate::VsyncFallbackReason> {
+        self.pacer.fallback_reason()
+    }
+
+    /// 返回目标帧周期（纳秒）。
+    #[must_use]
+    pub const fn period_ns(&self) -> u64 {
+        self.pacer.period_ns()
+    }
+
+    fn now_ns(&self) -> u64 {
+        match self.ffi {
+            Some(ffi) => (ffi.now_ns)(),
+            None => crate::monotonic_now_ns(),
+        }
+    }
+}
+
+impl crate::VsyncDriver for Win32VsyncDriver {
+    fn poll_tick_ns(&mut self) -> Option<u64> {
+        if let Some(ts) = self.pending_tick_ns.take() {
+            self.pacer.mark_native_tick(ts);
+            return Some(ts);
+        }
+        if self.pacer.source() == crate::VsyncSource::MonotonicFallback {
+            return self.pacer.advance_fallback(self.now_ns());
+        }
+        None
+    }
+
+    fn target_refresh_hz(&self) -> f32 {
+        self.pacer.refresh_hz()
+    }
+
+    fn request_next_tick(&mut self) {
+        if self.pacer.source() == crate::VsyncSource::Native
+            && let Some(ffi) = self.ffi
+        {
+            if let Some(ts) = (ffi.flush_and_timestamp_ns)() {
+                self.pending_tick_ns = Some(ts);
+                return;
+            }
+            self.pending_tick_ns = None;
+            self.pacer
+                .enter_fallback(crate::VsyncFallbackReason::NativeRequestFailed);
+        }
+        self.pacer.request_fallback_tick();
+    }
 }
 
 #[cfg(test)]
@@ -807,11 +1323,22 @@ mod tests {
         )
         .unwrap();
         tree.register(n2, Role::TextInput, "Search").unwrap();
+        tree.set_live_region(n1, Some(LiveRegion::Assertive));
+        tree.set_relation(n1, AxRelation::LabelledBy, Some(n2))
+            .unwrap();
+        tree.set_agent_actions(
+            n1,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("save"),
+                description: String::from("Save doc"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         tree.set_focus(Some(n2)).unwrap();
         let initial = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
 
         let mut state = Win32HostAxState::new();
-        let delta = state.apply_accesskit(&initial).expect("valid v3");
+        let delta = state.apply_accesskit(&initial).expect("valid v4");
         assert!(delta.layout_changed);
         assert!(delta.focus_changed);
         assert_eq!(state.focus(), Some(packed2));
@@ -827,6 +1354,23 @@ mod tests {
             .unwrap();
         assert_eq!(btn.control_type_id, 50000);
         assert_eq!(btn.rect, Some([4.0, 8.0, 80.0, 32.0]));
+        assert_eq!(btn.live_region, LiveRegion::Assertive);
+        assert_eq!(uia_live_setting(btn.live_region), 2);
+        assert_eq!(uia_live_setting(LiveRegion::Polite), 1);
+        assert_eq!(uia_live_setting(LiveRegion::Off), 0);
+        assert_eq!(btn.relations, vec![(AxRelation::LabelledBy, packed2)]);
+        assert_eq!(
+            btn.agent_actions,
+            vec![(
+                String::from("save"),
+                String::from("Save doc"),
+                RiskTier::ReversibleMutation
+            )]
+        );
+        assert_eq!(
+            format_uia_full_description(&btn.agent_actions),
+            "save: Save doc (reversible)"
+        );
 
         // Corrupt payload must return Err without mutating existing state.
         assert!(matches!(
@@ -948,5 +1492,363 @@ mod tests {
         ] {
             assert_eq!(ime_caret_point(bad), None);
         }
+    }
+
+    #[test]
+    fn clipboard_utf16_codec_handles_cjk_emoji_nul_and_4mib_limits() {
+        assert_eq!(decode_clipboard_utf16_units(&[]), Some(String::new()));
+        let with_nul: Vec<u16> = "ok\0ignored".encode_utf16().collect();
+        assert_eq!(
+            decode_clipboard_utf16_units(&with_nul),
+            Some(String::from("ok"))
+        );
+        let emoji: Vec<u16> = "😀中文".encode_utf16().collect();
+        assert_eq!(
+            decode_clipboard_utf16_units(&emoji),
+            Some(String::from("😀中文"))
+        );
+        // Unpaired surrogate decodes lossily to U+FFFD.
+        assert_eq!(
+            decode_clipboard_utf16_units(&[0xD83D]),
+            Some(String::from("\u{FFFD}"))
+        );
+        let exact_ascii = vec![u16::from(b'a'); forma_kernel::MAX_CLIPBOARD_BYTES];
+        assert_eq!(
+            decode_clipboard_utf16_units(&exact_ascii).map(|s| s.len()),
+            Some(forma_kernel::MAX_CLIPBOARD_BYTES)
+        );
+        let over_ascii = vec![u16::from(b'a'); forma_kernel::MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(decode_clipboard_utf16_units(&over_ascii), None);
+        // 1,500,000 BMP CJK units are below MAX_CLIPBOARD_BYTES units but 4,500,000 UTF-8 bytes (> 4 MiB).
+        let over_utf8 = vec!['中' as u16; 1_500_000];
+        assert_eq!(decode_clipboard_utf16_units(&over_utf8), None);
+    }
+
+    #[test]
+    fn vsync_driver_120hz_period_within_5_percent() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::{VsyncDriver, VsyncFallbackReason, VsyncPacer, VsyncSource};
+
+        const TARGET_PERIOD_NS: u64 = 8_333_333;
+        const MIN_PERIOD_NS: u64 = 7_916_666;
+        const MAX_PERIOD_NS: u64 = 8_750_000;
+
+        static REFRESH_BITS: AtomicU64 = AtomicU64::new(0);
+        static FLUSH_OK: AtomicBool = AtomicBool::new(true);
+        static NEXT_TICK_NS: AtomicU64 = AtomicU64::new(0);
+        static MOCK_NOW_NS: AtomicU64 = AtomicU64::new(0);
+
+        fn set_refresh(hz: Option<f32>) {
+            let bits = hz.map_or(u64::MAX, |v| u64::from(v.to_bits()));
+            REFRESH_BITS.store(bits, Ordering::SeqCst);
+        }
+
+        fn mock_ffi() -> Win32VsyncFfi {
+            Win32VsyncFfi {
+                query_refresh_hz: || {
+                    let bits = REFRESH_BITS.load(Ordering::SeqCst);
+                    (bits != u64::MAX).then(|| f32::from_bits(bits as u32))
+                },
+                flush_and_timestamp_ns: || {
+                    if !FLUSH_OK.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    Some(NEXT_TICK_NS.fetch_add(TARGET_PERIOD_NS, Ordering::SeqCst))
+                },
+                now_ns: || MOCK_NOW_NS.load(Ordering::SeqCst),
+            }
+        }
+
+        set_refresh(Some(120.0));
+        FLUSH_OK.store(true, Ordering::SeqCst);
+        NEXT_TICK_NS.store(10_000_000_000_000, Ordering::SeqCst);
+        MOCK_NOW_NS.store(0, Ordering::SeqCst);
+
+        let mut driver = Win32VsyncDriver::with_ffi(mock_ffi());
+        assert_eq!(driver.source(), VsyncSource::Native);
+        assert_eq!(driver.fallback_reason(), None);
+        assert!((driver.target_refresh_hz() - 120.0).abs() <= 0.1);
+        assert!((MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&driver.period_ns()));
+
+        let mut ticks = Vec::new();
+        for _ in 0..4 {
+            driver.request_next_tick();
+            ticks.push(driver.poll_tick_ns().expect("native 120Hz tick"));
+        }
+        for pair in ticks.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(
+                (MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&delta),
+                "win32 delta {delta} outside ±5%"
+            );
+        }
+
+        // DwmFlush failure latches MonotonicFallback(NativeRequestFailed) and resets clock domain.
+        FLUSH_OK.store(false, Ordering::SeqCst);
+        MOCK_NOW_NS.store(1_000, Ordering::SeqCst);
+        driver.request_next_tick();
+        assert_eq!(driver.source(), VsyncSource::MonotonicFallback);
+        assert_eq!(
+            driver.fallback_reason(),
+            Some(VsyncFallbackReason::NativeRequestFailed)
+        );
+        assert_eq!(driver.poll_tick_ns(), Some(1_000));
+
+        // Unavailable refresh rate enters MonotonicFallback while retaining ffi.now_ns.
+        for bad_hz in [
+            None,
+            Some(0.0),
+            Some(-60.0),
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+        ] {
+            set_refresh(bad_hz);
+            MOCK_NOW_NS.store(0, Ordering::SeqCst);
+            let mut fb = Win32VsyncDriver::with_ffi(mock_ffi());
+            assert_eq!(fb.source(), VsyncSource::MonotonicFallback);
+            assert_eq!(
+                fb.fallback_reason(),
+                Some(VsyncFallbackReason::NativePeriodUnavailable)
+            );
+            assert!((fb.target_refresh_hz() - 60.0).abs() <= 0.01);
+            fb.request_next_tick();
+            assert_eq!(fb.poll_tick_ns(), Some(0));
+            fb.request_next_tick();
+            MOCK_NOW_NS.store(8_000_000, Ordering::SeqCst);
+            assert_eq!(fb.poll_tick_ns(), None);
+            MOCK_NOW_NS.store(16_666_667, Ordering::SeqCst);
+            assert_eq!(fb.poll_tick_ns(), Some(16_666_667));
+        }
+
+        let mut pacer =
+            VsyncPacer::new_fallback(120.0, VsyncFallbackReason::DisplayHandleUnavailable);
+        pacer.request_fallback_tick();
+        assert_eq!(pacer.advance_fallback(0), Some(0));
+        pacer.request_fallback_tick();
+        assert_eq!(pacer.advance_fallback(4_000_000), None);
+        assert_eq!(pacer.advance_fallback(8_333_333), Some(8_333_333));
+    }
+
+    #[test]
+    fn win32_file_dialog_distinguishes_cancel_from_commdlg_error() {
+        assert_eq!(
+            map_open_file_dialog_result(1, 0, vec![r"C:\a.txt".to_owned()]).unwrap(),
+            vec![r"C:\a.txt".to_owned()]
+        );
+        assert_eq!(
+            map_open_file_dialog_result(0, 0, Vec::new()).unwrap(),
+            Vec::<String>::new()
+        );
+        let err = map_open_file_dialog_result(0, FNERR_BUFFERTOOSMALL_CODE, Vec::new())
+            .expect_err("0x3003 must return Platform error");
+        assert!(matches!(
+            err,
+            FormaError::Platform {
+                code: 0x3003,
+                ref message,
+            } if message.contains("FNERR_BUFFERTOOSMALL")
+        ));
+        let unknown = map_open_file_dialog_result(0, 0x9999, Vec::new())
+            .expect_err("unknown non-zero code must return Platform error");
+        assert!(matches!(
+            unknown,
+            FormaError::Platform {
+                code: 0x9999,
+                ref message,
+            } if message == "GetOpenFileNameW failed"
+        ));
+    }
+
+    #[test]
+    fn uia_pattern_classification_and_state_mapping() {
+        assert_eq!(
+            classify_uia_pattern_id(UIA_INVOKE_PATTERN_ID),
+            Some(UiaPatternKind::Invoke)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_VALUE_PATTERN_ID),
+            Some(UiaPatternKind::Value)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_TOGGLE_PATTERN_ID),
+            Some(UiaPatternKind::Toggle)
+        );
+        assert_eq!(
+            classify_uia_pattern_id(UIA_SELECTION_ITEM_PATTERN_ID),
+            Some(UiaPatternKind::SelectionItem)
+        );
+        assert_eq!(classify_uia_pattern_id(99_999), None);
+
+        assert_eq!(uia_toggle_state_from_ax_states(0), TOGGLE_STATE_OFF);
+        assert_eq!(
+            uia_toggle_state_from_ax_states(AxStates::CHECKED.bits()),
+            TOGGLE_STATE_ON
+        );
+        assert_eq!(
+            uia_toggle_state_from_ax_states(
+                AxStates::CHECKED.bits() | AxStates::INDETERMINATE.bits()
+            ),
+            TOGGLE_STATE_INDETERMINATE
+        );
+        assert!(uia_is_selected_from_ax_states(AxStates::SELECTED.bits()));
+        assert!(!uia_is_selected_from_ax_states(0));
+        assert!(uia_is_read_only_from_ax_states(AxStates::READONLY.bits()));
+        assert!(!uia_is_read_only_from_ax_states(0));
+
+        let with_nul: Vec<u16> = "hi\0ignored".encode_utf16().collect();
+        assert_eq!(decode_bounded_utf16_z(&with_nul, 16), "hi");
+        let long: Vec<u16> = "abcdef".encode_utf16().collect();
+        assert_eq!(decode_bounded_utf16_z(&long, 3), "abc");
+    }
+
+    #[test]
+    fn win32_chrome_nchittest_dpi_scaling_helper() {
+        use forma_kernel::{
+            BackdropKind, ChromeHitZone, Rect, ResizeEdge, WindowChromeSpec,
+            resolve_chrome_hit_zone,
+        };
+
+        let spec = WindowChromeSpec {
+            title: "DPI".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        };
+        let interactive = [Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }];
+        for (dpi, expected_scale) in [(96u32, 1.0f32), (120, 1.25), (144, 1.5), (192, 2.0)] {
+            assert!((scale_from_dpi(dpi) - expected_scale).abs() < 1e-6);
+            let phys_w = (800.0 * expected_scale) as i32;
+            let phys_h = (600.0 * expected_scale) as i32;
+            let size = logical_size_from_physical(phys_w, phys_h, dpi);
+            // Physical point inside logical interactive button (50, 20) -> Client.
+            let btn_pt = logical_point_from_physical(
+                (50.0 * expected_scale) as i32,
+                (20.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, btn_pt, &interactive),
+                ChromeHitZone::Client
+            );
+            // Physical point inside logical drag region (300, 20) -> Drag.
+            let drag_pt = logical_point_from_physical(
+                (300.0 * expected_scale) as i32,
+                (20.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, drag_pt, &interactive),
+                ChromeHitZone::Drag
+            );
+            // Physical point in corner resize border (2, 2) -> Resize(TopLeft).
+            let edge_pt = logical_point_from_physical(
+                (2.0 * expected_scale) as i32,
+                (2.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, edge_pt, &interactive),
+                ChromeHitZone::Resize(ResizeEdge::TopLeft)
+            );
+        }
+        assert_eq!(
+            parse_win32_hotkey("Ctrl+Alt+K"),
+            Some((0x0002 | 0x0001, b'K' as u32))
+        );
+        assert_eq!(parse_win32_hotkey("Invalid"), None);
+    }
+
+    #[test]
+    fn win32_nchittest_preserves_native_frame_when_decorated_transparent() {
+        use forma_kernel::{BackdropKind, Rect, ResizeEdge, WindowChromeSpec};
+        use forma_runtime::PlatformCapabilities;
+
+        let decorated_transparent = WindowChromeSpec {
+            title: "DecoTrans".to_owned(),
+            decorations: true,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        };
+        let interactive = [Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }];
+        let size = forma_kernel::Size {
+            width: 800.0,
+            height: 600.0,
+        };
+
+        // Native caption bar above client area (y < 0) and outer resize frame (x >= width / x < 0)
+        // MUST fall through to DefWindowProcW so native min/max/close & frame resize keep working.
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (760.0, -18.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (-3.0, 200.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (802.0, 300.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        // Inside client drag strip -> Caption; interactive button overlapping drag -> Client;
+        // ordinary client content outside drag_regions -> DefWindowProc.
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (300.0, 20.0), &interactive),
+            Win32NcHitResult::Caption
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (50.0, 20.0), &interactive),
+            Win32NcHitResult::Client
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (300.0, 200.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        // Frameless keeps client-side resize handles.
+        let frameless = WindowChromeSpec {
+            decorations: false,
+            ..decorated_transparent
+        };
+        assert_eq!(
+            classify_win32_nchittest(&frameless, size, (2.0, 2.0), &interactive),
+            Win32NcHitResult::Resize(ResizeEdge::TopLeft)
+        );
+        // Honest NOTIFICATIONS capability bit matches active tray state.
+        assert!(
+            !win32_shell_capabilities(false, false).contains(PlatformCapabilities::NOTIFICATIONS)
+        );
+        assert!(
+            win32_shell_capabilities(true, false).contains(PlatformCapabilities::NOTIFICATIONS)
+        );
+        assert_eq!(format_win32_balloon_body(Some("Sub"), "Body"), "Sub\nBody");
+        assert_eq!(format_win32_balloon_body(None, "Body"), "Body");
+        assert_eq!(
+            scale_win32_popup_geometry(100.0, 40.0, 200, 120, 144),
+            (150, 60, 300, 180)
+        );
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wave 27B4: Reproducible Web < 1.5 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
+# Wave 38 WP5 (SPEC-V4-03-R4): Reproducible Web <= 1.2 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
 #
 # Preconditions: wasm32-unknown-unknown Rust target, wasm-bindgen, wasm-opt (PATH or Homebrew),
 # python3, node >= 22, npm, and Chrome/Chromium (CHROME_BIN or standard path).
@@ -9,7 +9,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-MAX_GZ_BYTES=1572864 # 1.5 MiB
+MAX_GZ_BYTES=1258291 # 1.2 MiB (SPEC-V4-03-R4: wasm-opt -O1 wasm + JS glue gzip-9)
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-e2e.XXXXXX")
 SERVER_PID=""
@@ -18,18 +18,69 @@ CHROME_PID=""
 step() { echo "[web-e2e] $*"; }
 die() { echo "[web-e2e] FAIL: $*" >&2; exit 1; }
 
-cleanup() {
+stop_chrome() {
   if [[ -n "$CHROME_PID" ]]; then
     kill "$CHROME_PID" >/dev/null 2>&1 || true
     wait "$CHROME_PID" 2>/dev/null || true
     CHROME_PID=""
   fi
+}
+
+cleanup() {
+  local status=$?
+  stop_chrome
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
   fi
+  if [[ "$status" -ne 0 && -f "$WORK/chrome.log" ]]; then
+    echo "--- chrome.log ---" >&2
+    tail -n 60 "$WORK/chrome.log" >&2 || true
+  fi
   rm -rf "$WORK"
+}
+
+alloc_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+wait_for_url() {
+  local url="$1"
+  local label="$2"
+  python3 - "$url" "$label" <<'PY'
+import sys, time, urllib.request
+url, label = sys.argv[1], sys.argv[2]
+for _ in range(100):
+    try:
+        with urllib.request.urlopen(url, timeout=1) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        time.sleep(0.1)
+sys.stderr.write(f"timed out waiting for {label}: {url}\n")
+sys.exit(1)
+PY
+}
+
+launch_chrome() {
+  local profile_dir="$1"
+  local cdp_port="$2"
+  shift 2
+  mkdir -p "$profile_dir"
+  "$CHROME" \
+    --headless=new \
+    --no-sandbox \
+    --no-first-run \
+    --no-default-browser-check \
+    --disable-background-networking \
+    --user-data-dir="$profile_dir" \
+    --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port="$cdp_port" \
+    "$@" \
+    about:blank >"$WORK/chrome.log" 2>&1 &
+  CHROME_PID=$!
+  wait_for_url "http://127.0.0.1:${cdp_port}/json/version" "Chrome CDP (${cdp_port})"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -70,22 +121,37 @@ command -v npm >/dev/null 2>&1 || die "npm not found"
 
 cd "$REPO_ROOT"
 
-# ── 1. Build wasm32 release-small, run wasm-bindgen & wasm-opt -Oz ──
-step "1/5 build forma-shell-web-demo (wasm32-unknown-unknown, release-small)"
+# ── 1. Verify reachable wasm32 graph excludes png & forma-syntax, then build release-small ──
+step "1/5 check wasm32 reachable graph excludes png & forma-syntax, build forma-shell-web-demo (release-small)"
+# Use `cargo tree -p` (per-package feature resolution matching `cargo build -p`); workspace
+# `cargo metadata` unifies `forma-workbench`'s desktop default features (`png`, `full-showcase`).
+REACHABLE_TREE=$(cargo tree --locked -p forma-shell-web-demo --target wasm32-unknown-unknown -e normal,build --prefix none --format '{p}' | sort -u)
+for forbidden in png forma-syntax; do
+  if printf '%s\n' "$REACHABLE_TREE" | grep -q "^${forbidden} v"; then
+    die "forbidden crate reachable in wasm32 graph: $forbidden"
+  fi
+done
+REACHABLE_CRATES=$(printf '%s\n' "$REACHABLE_TREE" | wc -l | tr -d ' ')
+step "graph check PASS: png and forma-syntax excluded (${REACHABLE_CRATES} reachable wasm32 crates)"
 cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
 
 RAW_WASM_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
 [[ -f "$RAW_WASM_IN" ]] || die "built wasm missing: $RAW_WASM_IN"
 
-step "2/5 wasm-bindgen + wasm-opt -Oz + gzip -9 budget (< $MAX_GZ_BYTES bytes / 1.5 MiB)"
+step "2/5 wasm-bindgen + wasm-opt -O1 + gzip -9 budget (<= $MAX_GZ_BYTES bytes / 1.2 MiB)"
 mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
 
 BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
+BG_JS="$WORK/pkg/forma_shell_web_demo.js"
 OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
 [[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
+[[ -f "$BG_JS" ]] || die "wasm-bindgen JS glue missing: $BG_JS"
 
-"$WASM_OPT" -Oz \
+"$WASM_OPT" -O1 \
+  --low-memory-unused \
+  --strip-debug \
+  --strip-producers \
   --enable-bulk-memory-opt \
   --enable-nontrapping-float-to-int \
   --enable-sign-ext \
@@ -95,19 +161,21 @@ OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
   -o "$OPT_WASM" \
   "$BG_WASM"
 
-RAW_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
+RAW_IN_BYTES=$(wc -c < "$RAW_WASM_IN" | tr -d ' ')
+RAW_IN_GZ9=$(gzip -9 -c "$RAW_WASM_IN" | wc -c | tr -d ' ')
+BG_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
+BG_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
 OPT_BYTES=$(wc -c < "$OPT_WASM" | tr -d ' ')
-RAW_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
 OPT_GZ9=$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d ' ')
-RAW_HEADROOM=$((MAX_GZ_BYTES - RAW_GZ9))
-OPT_HEADROOM=$((MAX_GZ_BYTES - OPT_GZ9))
+JS_BYTES=$(wc -c < "$BG_JS" | tr -d ' ')
+JS_GZ9=$(gzip -9 -c "$BG_JS" | wc -c | tr -d ' ')
+TOTAL_GZ9=$((OPT_GZ9 + JS_GZ9))
+CONCAT_GZ9=$(gzip -9 -c "$OPT_WASM" "$BG_JS" | wc -c | tr -d ' ')
+OPT_HEADROOM=$((MAX_GZ_BYTES - TOTAL_GZ9))
 
-step "wasm sizes: raw=${RAW_BYTES} B (gz9=${RAW_GZ9} B, headroom=${RAW_HEADROOM} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B, headroom=${OPT_HEADROOM} B)"
-if (( RAW_GZ9 >= MAX_GZ_BYTES )); then
-  die "raw_gz9 ($RAW_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
-fi
-if (( OPT_GZ9 >= MAX_GZ_BYTES )); then
-  die "opt_gz9 ($OPT_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
+step "wasm sizes: raw_in=${RAW_IN_BYTES} B (gz9=${RAW_IN_GZ9} B); bindgen=${BG_BYTES} B (gz9=${BG_GZ9} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B); js=${JS_BYTES} B (gz9=${JS_GZ9} B); total_gz9=${TOTAL_GZ9} B; concat_gz9=${CONCAT_GZ9} B; headroom=${OPT_HEADROOM} B (limit=${MAX_GZ_BYTES} B)"
+if (( TOTAL_GZ9 > MAX_GZ_BYTES )); then
+  die "total_gz9 (opt_wasm + js = $TOTAL_GZ9) > $MAX_GZ_BYTES (1.2 MiB)"
 fi
 
 # Serve the optimized artifact to Chrome.
@@ -115,60 +183,30 @@ cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
 cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
 
-# ── 2. Start local static server + headless Chrome on ephemeral localhost ports ──
-step "3/5 launch static server & headless Chrome"
-read -r HTTP_PORT CDP_PORT < <(python3 -c '
-import socket
-s1 = socket.socket(); s1.bind(("127.0.0.1", 0))
-s2 = socket.socket(); s2.bind(("127.0.0.1", 0))
-print(s1.getsockname()[1], s2.getsockname()[1])
-s1.close(); s2.close()
-')
+# ── 2. Start local static server + headless Chrome Pass 1 (WebGPU/WebGL2, DPR=1) ──
+step "3/5 launch static server & headless Chrome pass 1 (webgpu,webgl2 @ DPR=1)"
+HTTP_PORT=$(alloc_port)
+CDP_PORT=$(alloc_port)
 
 python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
 SERVER_PID=$!
+wait_for_url "http://127.0.0.1:${HTTP_PORT}/index.html" "static server"
 
-"$CHROME" \
-  --headless=new \
-  --disable-gpu \
-  --no-sandbox \
-  --no-first-run \
-  --no-default-browser-check \
-  --disable-background-networking \
-  --user-data-dir="$WORK/chrome-profile" \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port="$CDP_PORT" \
-  about:blank >/dev/null 2>&1 &
-CHROME_PID=$!
+GPU_CHROME_FLAGS=()
+if [[ "$(uname -s)" == "Linux" ]]; then
+  GPU_CHROME_FLAGS=(--disable-gpu --enable-unsafe-swiftshader --use-gl=angle --use-angle=swiftshader-webgl)
+fi
+launch_chrome "$WORK/chrome-profile" "$CDP_PORT" ${GPU_CHROME_FLAGS[@]+"${GPU_CHROME_FLAGS[@]}"}
 
-python3 - "$HTTP_PORT" "$CDP_PORT" <<'PY'
-import sys, time, urllib.request
-http_port, cdp_port = sys.argv[1], sys.argv[2]
-for url, label in [
-    (f"http://127.0.0.1:{http_port}/index.html", "static server"),
-    (f"http://127.0.0.1:{cdp_port}/json/version", "Chrome CDP"),
-]:
-    ok = False
-    for _ in range(100):
-        try:
-            with urllib.request.urlopen(url, timeout=1) as resp:
-                if resp.status == 200:
-                    ok = True
-                    break
-        except Exception:
-            time.sleep(0.1)
-    if not ok:
-        sys.stderr.write(f"timed out waiting for {label}: {url}\n")
-        sys.exit(1)
-PY
-
-# ── 3. Run existing CDP E2E + extra font/hash/console assertions ──
-step "4/5 run tests/e2e/e2e.mjs + CDP hardening/hash/console checks"
+# ── 3. Run existing CDP E2E (Pass 1) + extra font/hash/console assertions ──
+step "4/5 run tests/e2e/e2e.mjs pass 1 (EXPECT_BACKEND=webgpu,webgl2, E2E_DPR=1) + CDP hardening/hash/console checks"
 E2E_OUT=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
   CDP_PORT="$CDP_PORT" \
+  E2E_DPR=1 \
+  EXPECT_BACKEND="webgpu,webgl2" \
   node "$REPO_ROOT/tests/e2e/e2e.mjs")
 echo "$E2E_OUT"
-echo "$E2E_OUT" | grep -q "E2E PASS" || die "tests/e2e/e2e.mjs did not print E2E PASS"
+echo "$E2E_OUT" | grep -q "E2E PASS" || die "pass 1 tests/e2e/e2e.mjs did not print E2E PASS"
 
 HTTP_PORT="$HTTP_PORT" CDP_PORT="$CDP_PORT" node --input-type=module <<'JS'
 const httpPort = Number(process.env.HTTP_PORT);
@@ -339,6 +377,21 @@ try {
   ws?.close();
 }
 JS
+
+stop_chrome
+
+# ── 3b. Pass 2: forced Canvas2d fallback at E2E_DPR=2 (fresh profile & CDP port) ──
+step "4b/5 run tests/e2e/e2e.mjs pass 2 (EXPECT_BACKEND=canvas2d, E2E_DPR=2)"
+CDP_PORT_2=$(alloc_port)
+launch_chrome "$WORK/chrome-profile-2" "$CDP_PORT_2" --disable-gpu --disable-webgl --disable-webgl2
+E2E_OUT_2=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
+  CDP_PORT="$CDP_PORT_2" \
+  E2E_DPR=2 \
+  EXPECT_BACKEND="canvas2d" \
+  node "$REPO_ROOT/tests/e2e/e2e.mjs")
+echo "$E2E_OUT_2"
+echo "$E2E_OUT_2" | grep -q "E2E PASS" || die "pass 2 tests/e2e/e2e.mjs did not print E2E PASS"
+stop_chrome
 
 # ── 4. Run packages/forma-ts tests ──
 step "5/5 npm --prefix packages/forma-ts test"

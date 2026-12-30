@@ -16,7 +16,7 @@ use forma_kernel::accesskit::{AccessibilityTree, AxEntry, AxStates, Role};
 use forma_kernel::events::ActionIntent;
 use forma_kernel::id::NodeId;
 use forma_kernel::tree::NodeArena;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// 单快照默认节点上限(L516:默认 `150` 节点)。
 pub const MAX_COMPACT_NODES: u32 = 150;
@@ -74,6 +74,12 @@ pub struct CompactEntry {
     pub hit_rect: Option<[i32; 4]>,
     /// 是否可聚焦:交互角色且未禁用。
     pub focusable: bool,
+    /// 实时播报策略(`SPEC-V4-06-R4`;非 `Off` 时渲染)。
+    pub live_region: forma_kernel::LiveRegion,
+    /// 出向语义关系(解析为本快照内的 `@eK`;未发布目标省略)。
+    pub relations: Vec<(forma_kernel::AxRelation, u32)>,
+    /// 节点 Agent 工具动作摘要(`(name, risk)`;非空时渲染)。
+    pub agent_actions: Vec<(String, forma_kernel::RiskTier)>,
 }
 
 /// 一次投影输出:全量快照 + 相对上一快照的增量(首轮 `None`)。
@@ -113,10 +119,32 @@ pub struct CompactDiff {
     pub changed: Vec<CompactEntry>,
 }
 
+/// Maximum removed-node history entries retained for `since_gen` delta queries.
+pub const MAX_REMOVED_GEN_HISTORY: usize = 256;
+
+/// Incremental semantic delta relative to a caller-supplied `since_gen`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GenDelta {
+    /// Current projector generation counter.
+    pub current_gen: u64,
+    /// Generation requested by the caller.
+    pub since_gen: u64,
+    /// `true` when `since_gen` is in the future or evicted from removal history.
+    pub reset_required: bool,
+    /// Live entries whose latest mutation generation is strictly greater than `since_gen`.
+    pub nodes: Vec<CompactEntry>,
+    /// Removed entries whose removal generation is strictly greater than `since_gen`.
+    pub removed: Vec<(NodeId, Role, String)>,
+}
+
 /// @eN 紧凑投影器:维护上一快照,P7 轮次默认产出增量 Diff。
 #[derive(Clone, Debug, Default)]
 pub struct CompactProjector {
     last: Option<CompactSnapshot>,
+    current_gen: u64,
+    min_retained_gen: u64,
+    node_gens: BTreeMap<NodeId, u64>,
+    removed_history: VecDeque<(u64, NodeId, Role, String)>,
 }
 
 pub use forma_kernel::is_anchor;
@@ -210,6 +238,35 @@ fn format_entry_body(entry: &CompactEntry) -> String {
             line.push_str(": true");
         }
     }
+    match entry.live_region {
+        forma_kernel::LiveRegion::Off => {}
+        forma_kernel::LiveRegion::Polite => line.push_str(", live: polite"),
+        forma_kernel::LiveRegion::Assertive => line.push_str(", live: assertive"),
+    }
+    for &(rel, target_eid) in &entry.relations {
+        let key = match rel {
+            forma_kernel::AxRelation::DescribedBy => "described_by",
+            forma_kernel::AxRelation::ErrorMessage => "error_message",
+            forma_kernel::AxRelation::LabelledBy => "labelled_by",
+            forma_kernel::AxRelation::Controls => "controls",
+        };
+        line.push_str(&format!(", {key}: \"@e{target_eid}\""));
+    }
+    if !entry.agent_actions.is_empty() {
+        let tokens: Vec<String> = entry
+            .agent_actions
+            .iter()
+            .map(|(name, risk)| {
+                let tier = match risk {
+                    forma_kernel::RiskTier::ReadOnly => "read_only",
+                    forma_kernel::RiskTier::ReversibleMutation => "reversible",
+                    forma_kernel::RiskTier::Destructive => "destructive",
+                };
+                format!("{name}:{tier}")
+            })
+            .collect();
+        line.push_str(&format!(", actions: [{}]", tokens.join(", ")));
+    }
     line.push_str(" }");
     line
 }
@@ -220,7 +277,7 @@ fn format_entry(entry: &CompactEntry) -> String {
 }
 
 /// 确定性 token 估算:总字符数除以 [`CHARS_PER_TOKEN`] 上取整。
-fn estimate_tokens(text: &str) -> u32 {
+pub(crate) fn estimate_tokens(text: &str) -> u32 {
     let chars = text.chars().count() as u32;
     chars.div_ceil(CHARS_PER_TOKEN as u32)
 }
@@ -444,6 +501,22 @@ fn project(
                 .filter(|target| valid_ref(*target))
                 .collect();
             let selected_more = kept.len().saturating_sub(MAX_SELECTED_REFS) as u32;
+            let relations: Vec<(forma_kernel::AxRelation, u32)> = tree
+                .relations_of(slot.node)
+                .into_iter()
+                .filter_map(|(kind, target_node)| {
+                    eid_of
+                        .get(&target_node)
+                        .copied()
+                        .filter(|&target_eid| valid_ref(target_eid))
+                        .map(|target_eid| (kind, target_eid))
+                })
+                .collect();
+            let agent_actions: Vec<(String, forma_kernel::RiskTier)> = tree
+                .agent_actions(slot.node)
+                .into_iter()
+                .map(|a| (a.name, a.risk))
+                .collect();
             let candidate = CompactEntry {
                 eid: slot.eid,
                 node: slot.node,
@@ -460,6 +533,9 @@ fn project(
                 hit_rect: rects[index],
                 focusable: slot.role.is_interactive()
                     && !slot.states.intersects(AxStates::DISABLED),
+                live_region: tree.live_region(slot.node),
+                relations,
+                agent_actions,
             };
             let ordinal = snapshot.selected + 1;
             let line = format_entry(&candidate);
@@ -556,9 +632,88 @@ impl CompactProjector {
         self.finish(render_compact_from(arena, tree, root, rect_of))
     }
 
+    /// Current semantic snapshot generation (`0` before any non-empty snapshot).
+    #[must_use]
+    pub fn current_gen(&self) -> u64 {
+        self.current_gen
+    }
+
+    /// Return entries added, modified, or removed strictly after `since_gen`.
+    #[must_use]
+    pub fn delta_since(&self, since_gen: u64) -> GenDelta {
+        if since_gen > self.current_gen || (since_gen > 0 && since_gen < self.min_retained_gen) {
+            return GenDelta {
+                current_gen: self.current_gen,
+                since_gen,
+                reset_required: true,
+                nodes: Vec::new(),
+                removed: Vec::new(),
+            };
+        }
+        let nodes = self
+            .last
+            .as_ref()
+            .map(|snap| {
+                snap.nodes
+                    .iter()
+                    .filter(|entry| {
+                        self.node_gens
+                            .get(&entry.node)
+                            .is_some_and(|&g| g > since_gen)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let removed = if since_gen > 0 {
+            self.removed_history
+                .iter()
+                .filter(|(g, ..)| *g > since_gen)
+                .map(|(_, node, role, name)| (*node, *role, name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        GenDelta {
+            current_gen: self.current_gen,
+            since_gen,
+            reset_required: false,
+            nodes,
+            removed,
+        }
+    }
+
     /// 记录本轮快照并产出相对上一轮的增量。
     fn finish(&mut self, current: CompactSnapshot) -> Projection {
         let diff = self.last.as_ref().map(|last| render_diff(last, &current));
+        match &diff {
+            None => {
+                if !current.nodes.is_empty() {
+                    self.current_gen = 1;
+                    for entry in &current.nodes {
+                        self.node_gens.insert(entry.node, 1);
+                    }
+                }
+            }
+            Some(d) if !d.added.is_empty() || !d.changed.is_empty() || !d.removed.is_empty() => {
+                self.current_gen = self.current_gen.saturating_add(1);
+                let g = self.current_gen;
+                for entry in d.added.iter().chain(d.changed.iter()) {
+                    self.node_gens.insert(entry.node, g);
+                }
+                for (node, role, name) in &d.removed {
+                    self.node_gens.remove(node);
+                    self.removed_history
+                        .push_back((g, *node, *role, name.clone()));
+                }
+                while self.removed_history.len() > MAX_REMOVED_GEN_HISTORY {
+                    if let Some((evicted_gen, ..)) = self.removed_history.pop_front() {
+                        self.min_retained_gen = self.min_retained_gen.max(evicted_gen);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
         self.last = Some(current.clone());
         Projection {
             snapshot: current,
@@ -1345,5 +1500,69 @@ mod tests {
 
         assert!(text.contains("count: 1"), "{text}");
         assert!(!text.contains("selected: \""), "{text}");
+    }
+
+    #[test]
+    fn renders_live_region_relations_actions_and_omits_unpublished_targets() {
+        use forma_kernel::{AxAgentAction, AxRelation, LiveRegion, RiskTier};
+
+        let mut fx = Fixture::new();
+        let lbl = fx.node(None, Some((Role::Heading, "标题")));
+        let desc = fx.node(None, Some((Role::Heading, "说明")));
+        let err = fx.node(None, Some((Role::Heading, "错误")));
+        let ctrl = fx.node(None, Some((Role::TabPanel, "面板")));
+        let hidden_target = fx.node(None, Some((Role::Text, "非锚点文本")));
+        let btn = fx.node(None, Some((Role::Button, "保存")));
+
+        fx.tree.set_live_region(btn, Some(LiveRegion::Polite));
+        fx.tree.set_live_region(err, Some(LiveRegion::Assertive));
+        fx.tree
+            .set_relation(btn, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::Controls, Some(ctrl))
+            .unwrap();
+        // Text is not a compact anchor, so this relation target must be omitted cleanly.
+        fx.tree
+            .set_relation(lbl, AxRelation::DescribedBy, Some(hidden_target))
+            .unwrap();
+        fx.tree.set_agent_actions(
+            btn,
+            vec![
+                AxAgentAction {
+                    name: "export".into(),
+                    description: "导出".into(),
+                    risk: RiskTier::ReadOnly,
+                },
+                AxAgentAction {
+                    name: "purge".into(),
+                    description: "清空".into(),
+                    risk: RiskTier::Destructive,
+                },
+            ],
+        );
+
+        let text = render_compact_from(&fx.arena, &fx.tree, None, |_| None).render();
+        let btn_line = text.lines().find(|l| l.contains("\"保存\"")).expect("btn");
+        let err_line = text.lines().find(|l| l.contains("\"错误\"")).expect("err");
+        let lbl_line = text.lines().find(|l| l.contains("\"标题\"")).expect("lbl");
+
+        assert!(btn_line.contains("live: polite"), "{btn_line}");
+        assert!(err_line.contains("live: assertive"), "{err_line}");
+        assert!(btn_line.contains("described_by: \"@e2\""), "{btn_line}");
+        assert!(btn_line.contains("error_message: \"@e3\""), "{btn_line}");
+        assert!(btn_line.contains("labelled_by: \"@e1\""), "{btn_line}");
+        assert!(btn_line.contains("controls: \"@e4\""), "{btn_line}");
+        assert!(
+            btn_line.contains("actions: [export:read_only, purge:destructive]"),
+            "{btn_line}"
+        );
+        assert!(!lbl_line.contains("described_by:"), "{lbl_line}");
     }
 }
