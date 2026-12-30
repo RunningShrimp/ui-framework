@@ -1470,6 +1470,17 @@ impl FrameEngine {
         })
     }
 
+    /// 对当前焦点文本节点执行词级删除(`Ctrl/Alt + Backspace/Delete`,单撤销步)。
+    pub fn delete_word_to_focus(&mut self, forward: bool) -> bool {
+        self.with_focused_editor(|s, n| {
+            let ok = s.editor.delete_word(&mut s.scene, n, forward);
+            if ok {
+                s.scene.mark_geometry_dirty();
+            }
+            ok
+        })
+    }
+
     /// 按世界坐标拖拽选择文本(`extend == false` 设定锚点与光标;`true` 扩展选区)。
     pub fn drag_select_text(
         &mut self,

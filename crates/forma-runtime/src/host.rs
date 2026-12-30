@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use forma_kernel::{
     AccessKitTreeUpdate, CommandId, CursorIcon, EventType, FormaError, InputSource, Key,
-    MouseButton, NodeId, OsShellBridge, PointerSample, ReactiveContext, ReactiveGraph, Rect,
-    ScrollDelta, ScrollPhase, VirtualClock, WindowChromeSpec,
+    KeyModifiers, MouseButton, NodeId, OsShellBridge, PointerSample, ReactiveContext,
+    ReactiveGraph, Rect, ScrollDelta, ScrollPhase, VirtualClock, WindowChromeSpec,
 };
 use forma_layout::{Point, Size};
 
@@ -383,26 +383,42 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                     pressed,
                 } => {
                     if let Some(win) = self.windows.get_mut(wid) {
-                        // Skip text insertion for Space/Enter so apply_key_action does not double-trigger alongside insert_text.
-                        if *pressed
-                            && !matches!(key, Some(Key::Space | Key::Enter))
-                            && let Some(text) = text
-                        {
-                            let _ = win.engine.insert_text_to_focus(text);
-                            win.dirty = true;
-                        }
-                        if let Some(key) = key {
-                            let mods = forma_kernel::Modifiers::from(*modifiers);
+                        let km: KeyModifiers = forma_kernel::Modifiers::from(*modifiers).into();
+                        let is_shortcut = (km.contains(KeyModifiers::CTRL)
+                            || km.contains(KeyModifiers::META))
+                            && !km.contains(KeyModifiers::ALT);
+                        if is_shortcut && let Some(text) = text {
                             pending_extended.entry(*wid).or_default().push(
                                 ExtendedEngineInput::Key {
-                                    key: Some(*key),
-                                    key_name: None,
-                                    modifiers: mods.into(),
+                                    key: *key,
+                                    key_name: Some(text.clone()),
+                                    modifiers: km,
                                     pressed: *pressed,
                                     source: InputSource::Human,
                                 },
                             );
                             win.dirty = true;
+                        } else {
+                            // Skip text insertion for Space/Enter so apply_key_action does not double-trigger alongside insert_text.
+                            if *pressed
+                                && !matches!(key, Some(Key::Space | Key::Enter))
+                                && let Some(text) = text
+                            {
+                                let _ = win.engine.insert_text_to_focus(text);
+                                win.dirty = true;
+                            }
+                            if let Some(key) = key {
+                                pending_extended.entry(*wid).or_default().push(
+                                    ExtendedEngineInput::Key {
+                                        key: Some(*key),
+                                        key_name: None,
+                                        modifiers: km,
+                                        pressed: *pressed,
+                                        source: InputSource::Human,
+                                    },
+                                );
+                                win.dirty = true;
+                            }
                         }
                     }
                 }
@@ -510,7 +526,6 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
         }
 
         let mut frames_ticked = 0usize;
-        let bridge = self.bridge.clone();
         for (&id, win) in &mut self.windows {
             if win.engine.motion_active()
                 && dt_seconds > 0.0
@@ -520,15 +535,22 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             }
             if !win.dirty {
                 sync_cursor(
-                    bridge.as_ref(),
+                    self.bridge.as_ref(),
                     &mut self.surface,
                     id,
                     &mut win.last_cursor,
                     &win.engine,
                 );
+                sync_clipboard_write(self.bridge.as_mut(), &mut win.engine);
                 continue;
             }
             let extended = pending_extended.remove(&id).unwrap_or_default();
+            if extended.iter().any(is_paste_shortcut)
+                && let Some(bridge_ref) = self.bridge.as_ref()
+                && let Some(payload) = bridge_ref.read_clipboard_payload()
+            {
+                win.engine.set_text_clipboard(payload);
+            }
             let tick =
                 win.engine
                     .tick_with_extended_inputs(&win.graph, win.root, &[], &extended)?;
@@ -561,21 +583,22 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 )?;
             }
 
+            sync_clipboard_write(self.bridge.as_mut(), &mut win.engine);
             sync_cursor(
-                bridge.as_ref(),
+                self.bridge.as_ref(),
                 &mut self.surface,
                 id,
                 &mut win.last_cursor,
                 &win.engine,
             );
-            push_ime_caret_rect(bridge.as_ref(), &mut win.last_ime, &win.engine);
+            push_ime_caret_rect(self.bridge.as_ref(), &mut win.last_ime, &win.engine);
             push_ime_hit_test(
                 &mut self.surface,
                 id,
                 &mut win.last_ime_hit_test_key,
                 &mut win.engine,
             );
-            push_accesskit_update(bridge.as_ref(), &mut win.engine);
+            push_accesskit_update(self.bridge.as_ref(), &mut win.engine);
         }
 
         // 延迟关闭窗口:本轮帧循环结束后再移除与回收表面(含未附着窗口)。
@@ -716,6 +739,36 @@ fn scaled_physical_dim(logical: f32, scale: f32) -> u32 {
     } else {
         scaled.round().clamp(0.0, u32::MAX as f32) as u32
     }
+}
+
+fn is_paste_shortcut(input: &ExtendedEngineInput) -> bool {
+    matches!(
+        input,
+        ExtendedEngineInput::Key {
+            key_name: Some(name),
+            modifiers,
+            pressed: true,
+            source: InputSource::Human,
+            ..
+        } if name.eq_ignore_ascii_case("v")
+            && (modifiers.contains(KeyModifiers::CTRL) || modifiers.contains(KeyModifiers::META))
+            && !modifiers.contains(KeyModifiers::ALT)
+            && !modifiers.contains(KeyModifiers::SHIFT)
+    )
+}
+
+fn sync_clipboard_write(bridge: Option<&mut Arc<dyn OsShellBridge>>, engine: &mut FrameEngine) {
+    let Some(bridge_arc) = bridge else {
+        return;
+    };
+    let Some(bridge_mut) = Arc::get_mut(bridge_arc) else {
+        return;
+    };
+    let Some(payload) = engine.drain_pending_clipboard_write() else {
+        return;
+    };
+    // Gracefully fall back on CapabilityDenied or transient OS clipboard failures.
+    let _ = bridge_mut.write_clipboard_payload(&payload);
 }
 
 fn sync_cursor(
@@ -1883,5 +1936,218 @@ mod tests {
         );
         host.step_once().unwrap();
         assert_eq!(clicks.get(), 0, "canceled pointer must not emit Click");
+    }
+
+    struct ClipboardRecordingBridge {
+        stored: Arc<std::sync::Mutex<Option<forma_kernel::ClipboardPayload>>>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+        writes: Arc<std::sync::Mutex<Vec<forma_kernel::ClipboardPayload>>>,
+        fail_write: bool,
+    }
+
+    impl OsShellBridge for ClipboardRecordingBridge {
+        fn sync_window_chrome(&self, _spec: &WindowChromeSpec) {}
+        fn attach_compositor_backdrop(
+            &self,
+            _region: Rect,
+            _radius: f32,
+            _material: forma_kernel::NativeBackdrop,
+        ) -> bool {
+            false
+        }
+        fn sync_global_menu_bar(&self, _commands: &forma_kernel::CommandTree) {}
+        fn open_native_file_picker(
+            &self,
+            _req: forma_kernel::FilePickerRequest,
+        ) -> forma_kernel::PickerFuture {
+            forma_kernel::PickerFuture { request_id: 0 }
+        }
+        fn update_ime_caret_rect(&self, _rect: Rect) {}
+        fn push_accesskit_update(&self, _update: &AccessKitTreeUpdate) {}
+        fn subscribe_environment_signals(&self, _sink: forma_kernel::EnvSignalSink) {}
+        fn read_clipboard_payload(&self) -> Option<forma_kernel::ClipboardPayload> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stored.lock().unwrap().clone()
+        }
+        fn write_clipboard_payload(
+            &mut self,
+            payload: &forma_kernel::ClipboardPayload,
+        ) -> Result<(), FormaError> {
+            if self.fail_write {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("clipboard"),
+                    reason: String::from("denied in test"),
+                });
+            }
+            self.writes.lock().unwrap().push(payload.clone());
+            *self.stored.lock().unwrap() = Some(payload.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn host_loop_syncs_os_clipboard_payload_roundtrip_and_handles_denied_write() {
+        use forma_layout::Dimension;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let stored = Arc::new(Mutex::new(None));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default()).unwrap();
+        host.set_bridge(Arc::new(ClipboardRecordingBridge {
+            stored: Arc::clone(&stored),
+            reads: Arc::clone(&reads),
+            writes: Arc::clone(&writes),
+            fail_write: false,
+        }));
+        let win = host
+            .open_window(&WindowSpec::new("clip-sync", 240, 120))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 240.0,
+            height: 120.0,
+        });
+        let root = engine.create_node();
+        let input = engine.create_node();
+        engine.insert_child(root, input, InsertPos::Append).unwrap();
+        for (node, w, h) in [(root, 240.0, 120.0), (input, 200.0, 60.0)] {
+            engine
+                .set_style(
+                    node,
+                    forma_layout::Style {
+                        size: Size {
+                            width: Dimension::length(w),
+                            height: Dimension::length(h),
+                        },
+                        ..forma_layout::Style::default()
+                    },
+                )
+                .unwrap();
+        }
+        engine
+            .register_ax(input, Role::TextInput, "Editor")
+            .unwrap();
+        engine.set_leaf_rich_text(
+            input,
+            "Hello <world>",
+            14.0,
+            400,
+            None,
+            vec![forma_layout::LeafSpan::plain(0, 5, 700, 14.0)],
+        );
+        engine.set_focus(Some(input)).unwrap();
+        host.attach_window(
+            win,
+            engine,
+            root,
+            ReactiveGraph::new(),
+            Box::new(SceneDirectTarget {
+                window: win,
+                size: Size {
+                    width: 240.0,
+                    height: 120.0,
+                },
+                presented: Rc::new(Cell::new(0)),
+            }),
+        )
+        .unwrap();
+        host.step_once().unwrap();
+
+        let ctrl = Modifiers::CTRL;
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: None,
+                text: Some(String::from("a")),
+                modifiers: ctrl,
+                pressed: true,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: None,
+                text: Some(String::from("c")),
+                modifiers: ctrl,
+                pressed: true,
+            },
+        );
+        host.step_once().unwrap();
+        {
+            let recorded = writes.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "Ctrl+C must drain into OS clipboard");
+            assert_eq!(recorded[0].plain_text.as_deref(), Some("Hello <world>"));
+            assert!(
+                recorded[0]
+                    .html
+                    .as_deref()
+                    .is_some_and(|h| h.contains("&lt;world&gt;"))
+            );
+        }
+
+        // External OS clipboard update is read before Ctrl+V paste.
+        *stored.lock().unwrap() = Some(forma_kernel::ClipboardPayload::from_plain_text(
+            "OS-CLIPBOARD",
+        ));
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: Some(Key::End),
+                text: None,
+                modifiers: Modifiers::NONE,
+                pressed: true,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: None,
+                text: Some(String::from("v")),
+                modifiers: ctrl,
+                pressed: true,
+            },
+        );
+        host.step_once().unwrap();
+        assert!(reads.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            host.windows
+                .get(&win)
+                .unwrap()
+                .engine
+                .leaf_text(input)
+                .map(|l| l.content.as_str()),
+            Some("Hello <world>OS-CLIPBOARD")
+        );
+
+        // CapabilityDenied on write fails gracefully without aborting step_once.
+        host.set_bridge(Arc::new(ClipboardRecordingBridge {
+            stored: Arc::clone(&stored),
+            reads: Arc::clone(&reads),
+            writes: Arc::clone(&writes),
+            fail_write: true,
+        }));
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: None,
+                text: Some(String::from("a")),
+                modifiers: ctrl,
+                pressed: true,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: None,
+                text: Some(String::from("c")),
+                modifiers: ctrl,
+                pressed: true,
+            },
+        );
+        assert!(host.step_once().is_ok());
+        assert_eq!(writes.lock().unwrap().len(), 1);
     }
 }

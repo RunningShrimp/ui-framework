@@ -1531,12 +1531,18 @@ impl FrameEngine {
                             };
                         }
                         if !consumed_by_text
-                            && let Some(k @ (Key::ArrowLeft | Key::ArrowRight)) = resolved_key
                             && (modifiers.contains(KeyModifiers::CTRL)
                                 || modifiers.contains(KeyModifiers::ALT))
+                            && !modifiers.contains(KeyModifiers::META)
                         {
-                            consumed_by_text =
-                                self.apply_word_key_to_focus(matches!(k, Key::ArrowRight), shift);
+                            consumed_by_text = match resolved_key {
+                                Some(k @ (Key::ArrowLeft | Key::ArrowRight)) => self
+                                    .apply_word_key_to_focus(matches!(k, Key::ArrowRight), shift),
+                                Some(k @ (Key::Backspace | Key::Delete)) => {
+                                    self.delete_word_to_focus(matches!(k, Key::Delete))
+                                }
+                                _ => false,
+                            };
                         }
                     }
                     if !consumed_by_text && let Some(k) = resolved_key {

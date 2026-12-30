@@ -7308,3 +7308,142 @@ fn text_editor_shortcuts_and_incremental_undo_roundtrip() {
         "drag selection must suppress Click"
     );
 }
+
+#[test]
+fn text_editor_word_delete_shortcuts_support_undo_and_redo() {
+    use forma_kernel::KeyModifiers;
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 160.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(160.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            input,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(80.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(input, Role::TextInput, "Editor")
+        .unwrap();
+    engine.set_leaf_text(input, "alpha beta gamma", 16.0, 400, None);
+    engine.set_focus(Some(input)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
+    let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
+    let send = |eng: &mut FrameEngine, key: Key, mods: KeyModifiers| {
+        eng.tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Key {
+                key: Some(key),
+                key_name: None,
+                modifiers: mods,
+                pressed: true,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    };
+
+    // Alt+Backspace (macOS deleteWordBackward:) deletes whole word and undoes cleanly.
+    engine.set_text_caret(input, "alpha beta gamma".len());
+    send(&mut engine, Key::Backspace, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta gamma")
+    );
+    assert!(engine.redo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Ctrl+Backspace deletes another word as a separate undo step (not coalesced across redo).
+    send(&mut engine, Key::Backspace, ctrl);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Alt+Delete (macOS deleteWordForward:) and Ctrl+Delete delete forward word and undo.
+    engine.set_text_caret(input, 0);
+    send(&mut engine, Key::Delete, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some(" beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+    send(&mut engine, Key::Delete, ctrl);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some(" beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Sequential plain Backspace followed by Alt+Backspace remain separate undo steps.
+    engine.set_leaf_text(input, "one two", 16.0, 400, None);
+    engine.set_text_caret(input, 7);
+    assert!(engine.backspace(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one tw")
+    );
+    send(&mut engine, Key::Backspace, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one tw")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one two")
+    );
+}

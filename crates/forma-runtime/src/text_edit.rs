@@ -876,6 +876,41 @@ impl TextEditorService {
         )
     }
 
+    /// 词级删除(`Ctrl/Alt + Backspace` / `Ctrl/Alt + Delete`,记录独立可逆 `EditOp`)。
+    pub(crate) fn delete_word(
+        &mut self,
+        scene: &mut SceneGraph,
+        node: NodeId,
+        forward: bool,
+    ) -> bool {
+        let kind = if forward {
+            EditKind::Delete
+        } else {
+            EditKind::Backspace
+        };
+        self.last_edit.remove(node);
+        let ok = self.apply_edit_splice(
+            scene,
+            node,
+            kind,
+            true,
+            |content, caret, selection| match selection {
+                Some(range) => Some(range),
+                None if forward => {
+                    let next = forma_text::editing::next_word_boundary(content, caret);
+                    (next != caret).then_some((caret, next))
+                }
+                None => {
+                    let prev = forma_text::editing::prev_word_boundary(content, caret);
+                    (prev != caret).then_some((prev, caret))
+                }
+            },
+            "",
+        );
+        self.last_edit.remove(node);
+        ok
+    }
+
     fn apply_caret_and_selection(
         &mut self,
         node: NodeId,
