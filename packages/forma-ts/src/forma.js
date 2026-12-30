@@ -3304,11 +3304,12 @@
 
   function SegmentedControl(props) {
     const p = props || {};
+    const containerProps = Object.assign({}, p, { selected: undefined });
     return widgetItemsBar(
       "TabList",
       "SegmentedControl",
       p.options,
-      p,
+      containerProps,
       { direction: "row", align: "center", gap: 4 },
       function (opt, i) {
         const label = String(opt == null ? "" : opt) || ("Option " + (i + 1));
@@ -3370,7 +3371,10 @@
     return widgetActionControl(
       "ComboBox",
       name,
-      Object.assign({}, p, { axStates: mergeAxStates(p.axStates, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0) }),
+      Object.assign({}, p, {
+        selected: undefined,
+        axStates: mergeAxStates(p.axStates, IR.AX_STATE.HAS_POPUP | (isOpen ? IR.AX_STATE.EXPANDED : 0), 0),
+      }),
       { direction: "column" },
       kids.concat(restArgs(arguments, 1))
     );
@@ -3449,11 +3453,12 @@
 
   function Tabs(props) {
     const p = props || {};
+    const containerProps = Object.assign({}, p, { selected: undefined });
     return widgetItemsBar(
       "TabList",
       "Tabs",
       p.labels,
-      p,
+      containerProps,
       { direction: "row", align: "center", gap: 4 },
       function (lbl, i) {
         const label = String(lbl == null ? "" : lbl) || ("Tab " + (i + 1));

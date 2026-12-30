@@ -874,3 +874,77 @@ test("merge_ax_states_fails_closed_on_reserved_bits", () => {
   assert.throws(() => FormaTS.ModalDialog({ title: "M", open: false, axStates: 0x8000 }), RangeError);
   assert.throws(() => FormaTS.Card({ name: "C", axStates: -1 }), RangeError);
 });
+
+test("numeric_selected_does_not_leak_to_container_ax_states", () => {
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+
+  const cases = [
+    {
+      name: "SegmentedControl",
+      vnode: FormaTS.SegmentedControl({ name: "Mode", options: ["Day", "Week"], selected: 1 }),
+      containerRole: IR.ROLE.TabList,
+      childRole: IR.ROLE.Tab,
+      activeName: "Week",
+      inactiveName: "Day",
+    },
+    {
+      name: "Select",
+      vnode: FormaTS.Select({ name: "Country", options: ["CN", "US"], selected: 1, open: true }),
+      containerRole: IR.ROLE.ComboBox,
+      childRole: IR.ROLE.MenuItem,
+      activeName: "US",
+      inactiveName: "CN",
+    },
+    {
+      name: "Tabs",
+      vnode: FormaTS.Tabs({ name: "NavTabs", labels: ["A", "B"], selected: 1 }),
+      containerRole: IR.ROLE.TabList,
+      childRole: IR.ROLE.Tab,
+      activeName: "B",
+      inactiveName: "A",
+    },
+  ];
+
+  for (const c of cases) {
+    batches.length = 0;
+    mount(c.vnode);
+    const nodes = decodeFuicModifierOps(batches[0]);
+    const container = nodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === c.containerRole));
+    assert.ok(container, `${c.name}: missing container node`);
+    const containerAx = container.ops.find((o) => o.tag === IR.MODIFIER_OP.AxStates);
+    assert.equal(
+      containerAx ? (containerAx.set & IR.AX_STATE.SELECTED) : 0,
+      0,
+      `${c.name}: numeric selected leaked AX_STATE.SELECTED onto container`,
+    );
+
+    const activeChild = nodes.find((n) =>
+      n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === c.childRole)
+      && n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxName && o.value === c.activeName)
+    );
+    assert.ok(activeChild, `${c.name}: missing active child ${c.activeName}`);
+    const activeAx = activeChild.ops.find((o) => o.tag === IR.MODIFIER_OP.AxStates);
+    assert.ok(
+      activeAx && (activeAx.set & IR.AX_STATE.SELECTED) !== 0,
+      `${c.name}: active child ${c.activeName} missing AX_STATE.SELECTED`,
+    );
+
+    const inactiveChild = nodes.find((n) =>
+      n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === c.childRole)
+      && n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxName && o.value === c.inactiveName)
+    );
+    assert.ok(inactiveChild, `${c.name}: missing inactive child ${c.inactiveName}`);
+    const inactiveAx = inactiveChild.ops.find((o) => o.tag === IR.MODIFIER_OP.AxStates);
+    assert.equal(
+      inactiveAx ? (inactiveAx.set & IR.AX_STATE.SELECTED) : 0,
+      0,
+      `${c.name}: inactive child ${c.inactiveName} should not carry AX_STATE.SELECTED`,
+    );
+  }
+});

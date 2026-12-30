@@ -424,7 +424,9 @@ export function formSchema(spec: Partial<FormSchema>): FormSchema;
 export function useForm(schema: FormSchema, initialValues?: Record<string, unknown>): FormController;
 export function AutoForm(formOrSchema: FormController | FormSchema, props?: VNodeProps & { onSubmit?: (values: Record<string, unknown>) => void }): VNode;
 
-export interface WidgetProps extends VNodeProps {
+export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
+  selected?: boolean | number;
+  value?: string | number;
   title?: string;
   message?: string;
   description?: string;

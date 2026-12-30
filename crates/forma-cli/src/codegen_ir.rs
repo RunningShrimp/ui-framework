@@ -986,6 +986,10 @@ fn skip_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
     let next = bytes[i + 1];
     if next == b'\\' {
         let mut p = i + 2;
+        // Skip the escaped byte itself first so '\'' does not stop at the escaped quote.
+        if p < bytes.len() {
+            p += 1;
+        }
         while p < bytes.len() && bytes[p] != b'\'' && bytes[p] != b'\n' && p - i <= 12 {
             p += 1;
         }
@@ -1388,13 +1392,10 @@ fn extract_top_level_view_fns(cleaned: &str, out: &mut BTreeSet<String>) {
                             } else if c == b'<' {
                                 angle += 1;
                             } else if c == b'>' {
-                                if sig_end > 0
-                                    && bytes[sig_end - 1] == b'-'
-                                    && paren == 0
-                                    && angle == 0
-                                    && ret_arrow.is_none()
-                                {
-                                    ret_arrow = Some(sig_end + 1);
+                                if sig_end > 0 && bytes[sig_end - 1] == b'-' {
+                                    if paren == 0 && angle == 0 && ret_arrow.is_none() {
+                                        ret_arrow = Some(sig_end + 1);
+                                    }
                                 } else {
                                     angle = angle.saturating_sub(1);
                                 }
@@ -2020,16 +2021,18 @@ mod tests {
             "pub use primitives::{Toggle};\n\
              pub use widgets::{Accordion, AutoForm, Card, DataTable, ModalDialog, SampleWidget, Select, Tabs};\n",
         );
-        // Includes mid-file #[cfg(test)] block, lifetime `'a`, raw string, and non-View helper.
+        // Includes mid-file #[cfg(test)] block, lifetime `'a`, escaped quote `'\''`,
+        // generic `->` arrows, raw string, and non-View helper.
         write_fixture_file(
             &dir,
             DSL_VIEW_REL,
-            "pub fn helper<'a>(_s: &'a str) -> u32 { 0 }\n\
+            "pub fn helper<'a>(_s: &'a str) -> u32 { let _ = '\\''; 0 }\n\
+             pub fn arrow_in_generics<F: Fn() -> i32, G: Fn() -> View>(_f: F, _g: G) -> u32 { 0 }\n\
              #[cfg(test)]\n\
              mod midfile_tests {\n\
                  pub fn fake_view() -> View { todo!() }\n\
                  #[test]\n\
-                 fn ok() { let _ = \"}\"; }\n\
+                 fn ok() { let _ = \"}\"; let _ = '\\''; }\n\
              }\n\
              pub fn row() -> View { todo!() }\n\
              // comment mentioning pub fn fake_comment() -> View {}\n\
