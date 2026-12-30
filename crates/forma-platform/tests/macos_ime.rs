@@ -153,9 +153,64 @@ mod imp {
         surface.close(id).expect("close window");
     }
 
+    fn multi_window_ids_and_caret_rect_are_isolated() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface_a = MacSurface::new(mtm);
+        let mut surface_b = MacSurface::new(mtm);
+
+        let id_a = open_window(&mut surface_a, "mac-ime-a");
+        let id_b = open_window(&mut surface_b, "mac-ime-b");
+        assert_ne!(
+            id_a, id_b,
+            "two MacSurface instances must allocate distinct WindowIds"
+        );
+
+        let (container_a, window_a) = {
+            let w = surface_a.window_state(id_a).expect("window a state");
+            (w.container.clone(), w.window.clone())
+        };
+        let (container_b, window_b) = {
+            let w = surface_b.window_state(id_b).expect("window b state");
+            (w.container.clone(), w.window.clone())
+        };
+
+        surface_a.update_ime_caret_rect(ImeCursorRect {
+            x: 48.0,
+            y: 72.0,
+            width: 3.0,
+            height: 22.0,
+        });
+
+        let screen_a = window_a.convertRectToScreen(container_a.bounds());
+        let ([ax, ay, aw, ah], _) = ime_probe_first_rect(&container_a, 0, 0);
+        let expected_ax = screen_a.origin.x + 48.0;
+        let expected_ay = screen_a.origin.y + (screen_a.size.height - 72.0 - 22.0);
+        assert!((ax - expected_ax).abs() < 0.5);
+        assert!((ay - expected_ay).abs() < 0.5);
+        assert!((aw - 3.0).abs() < 0.5);
+        assert!((ah - 22.0).abs() < 0.5);
+
+        // Window A's caret rect must not bleed into Window B via MAC_IME_DEFAULT_RECT.
+        let screen_b = window_b.convertRectToScreen(container_b.bounds());
+        let ([bx, by, bw, bh], _) = ime_probe_first_rect(&container_b, 0, 0);
+        assert!((bx - screen_b.origin.x).abs() < 0.5);
+        assert!((by - (screen_b.origin.y + screen_b.size.height)).abs() < 0.5);
+        assert!((bw - 0.0).abs() < 0.5);
+        assert!((bh - 0.0).abs() < 0.5);
+
+        surface_a.close(id_a).expect("close window a");
+        surface_b.close(id_b).expect("close window b");
+
+        // After all windows close, no stale caret rect remains.
+        let ([_, _, closed_w, closed_h], _) = ime_probe_first_rect(&container_a, 0, 0);
+        assert!((closed_w - 0.0).abs() < 0.5);
+        assert!((closed_h - 0.0).abs() < 0.5);
+    }
+
     pub fn run() {
         ime_nstextinputclient_roundtrip();
-        println!("macos_ime tests: 1/1 passed");
+        multi_window_ids_and_caret_rect_are_isolated();
+        println!("macos_ime tests: 2/2 passed");
     }
 }
 

@@ -647,6 +647,9 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     if surface.protocol_state().text_input_v3 {
         expected_caps |= PlatformCapabilities::IME;
     }
+    if surface.protocol_state().data_device_manager {
+        expected_caps |= PlatformCapabilities::CLIPBOARD;
+    }
     assert_eq!(surface.capabilities(), expected_caps);
 
     let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
@@ -717,6 +720,14 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     assert_eq!(surface.wire_frames_committed(), 3);
 
     surface.set_title(id, "forma-live-wl-renamed").unwrap();
+    if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
+        surface.set_clipboard_authorized(true);
+        surface.write_clipboard("forma-wl-clip").unwrap();
+        let synced = surface.sync_clipboard();
+        if let Some(text) = synced {
+            assert_eq!(text, "forma-wl-clip");
+        }
+    }
     let _ = surface.poll();
     let _ = surface.take_native_events();
     surface.close(id).unwrap();
@@ -942,6 +953,13 @@ fn wl_output_hotplug_and_unplug_recompute_window_scales_safely() {
     assert_eq!(tracker.on_surface_enter(win, 20), Some(3));
     assert_eq!(tracker.unregister_output(20), vec![(win, 1)]);
     assert_eq!(tracker.effective_scale(win), 1);
+
+    // Late wl_output.scale arriving after GlobalRemove must not re-insert a phantom entry.
+    let after_unplug = tracker.clone();
+    assert_eq!(tracker.set_output_scale(20, 4), Vec::new());
+    assert_eq!(tracker, after_unplug);
+    assert_eq!(tracker.set_output_scale(999, 2), Vec::new());
+    assert_eq!(tracker, after_unplug);
 }
 
 #[test]
@@ -1153,4 +1171,81 @@ fn zwp_text_input_v3_leave_cancels_composition_and_clamps_cursors_and_rect() {
         });
         assert_eq!(ime.cursor_rect_i32(), None);
     }
+}
+
+#[test]
+fn clipboard_mime_selection_prefers_utf8_and_rejects_binary_or_empty() {
+    assert_eq!(select_preferred_text_mime(&[]), None);
+    assert_eq!(
+        select_preferred_text_mime(&["image/png".to_owned(), "application/pdf".to_owned()]),
+        None
+    );
+    assert_eq!(
+        select_preferred_text_mime(&["text/plain".to_owned()]),
+        Some("text/plain")
+    );
+    assert_eq!(
+        select_preferred_text_mime(&["text/plain".to_owned(), "UTF8_STRING".to_owned()]),
+        Some("UTF8_STRING")
+    );
+    assert_eq!(
+        select_preferred_text_mime(&[
+            "image/png".to_owned(),
+            "text/plain".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ]),
+        Some("text/plain;charset=utf-8")
+    );
+}
+
+#[test]
+fn decode_clipboard_bytes_validates_utf8_and_max_size() {
+    assert_eq!(decode_clipboard_bytes(b""), Some(String::new()));
+    assert_eq!(
+        decode_clipboard_bytes("你好 Wayland".as_bytes()),
+        Some("你好 Wayland".to_owned())
+    );
+    assert_eq!(decode_clipboard_bytes(&[0xFF, 0xFE, 0xFD]), None);
+
+    let exact = vec![b'a'; forma_kernel::MAX_CLIPBOARD_BYTES];
+    assert_eq!(
+        decode_clipboard_bytes(&exact).map(|s| s.len()),
+        Some(forma_kernel::MAX_CLIPBOARD_BYTES)
+    );
+    let oversized = vec![b'a'; forma_kernel::MAX_CLIPBOARD_BYTES + 1];
+    assert_eq!(decode_clipboard_bytes(&oversized), None);
+}
+
+#[test]
+fn wayland_clipboard_state_enforces_bounds_and_tracks_serial() {
+    let mut state = WaylandClipboardState::new();
+    assert_eq!(state.last_input_serial(), 0);
+    assert_eq!(state.outgoing_text(), None);
+    assert_eq!(state.cached_selection(), None);
+
+    state.set_last_input_serial(42);
+    assert_eq!(state.last_input_serial(), 42);
+
+    assert!(state.set_outgoing_text(Some("copy".to_owned())));
+    assert_eq!(state.outgoing_text(), Some("copy"));
+    let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+    assert!(!state.set_outgoing_text(Some(oversized.clone())));
+    assert_eq!(state.outgoing_text(), Some("copy"));
+    assert!(state.set_outgoing_text(None));
+    assert_eq!(state.outgoing_text(), None);
+
+    assert!(state.set_cached_selection(Some("paste".to_owned())));
+    assert_eq!(state.cached_selection(), Some("paste"));
+    assert!(!state.set_cached_selection(Some(oversized)));
+    assert_eq!(state.cached_selection(), Some("paste"));
+    assert!(state.set_cached_selection(None));
+    assert_eq!(state.cached_selection(), None);
+
+    let mut surface = WaylandWindowSurface::new();
+    surface.write_clipboard("cached").unwrap();
+    surface.set_clipboard_authorized(false);
+    assert_eq!(surface.sync_clipboard(), None);
+    surface.set_clipboard_authorized(true);
+    assert_eq!(surface.sync_clipboard().as_deref(), Some("cached"));
 }

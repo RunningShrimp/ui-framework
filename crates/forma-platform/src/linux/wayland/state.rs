@@ -967,6 +967,10 @@ impl WaylandOutputTracker {
     /// Records a `wl_output.scale` event and returns every window whose effective integer
     /// scale changed.
     pub(super) fn set_output_scale(&mut self, name: u32, factor: i32) -> Vec<(WindowId, u32)> {
+        // Ignore late wl_output.scale arriving after GlobalRemove to avoid phantom entries.
+        if !self.outputs.contains_key(&name) {
+            return Vec::new();
+        }
         let clamped = u32::try_from(factor).unwrap_or(1).max(1);
         self.outputs.insert(name, clamped);
         let affected: Vec<u64> = self
@@ -1290,5 +1294,112 @@ impl WaylandTextInputState {
     #[must_use]
     pub(super) const fn last_serial(&self) -> u32 {
         self.last_serial
+    }
+}
+
+/// Upper bound on MIME types tracked per incoming `wl_data_offer`.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "linux-wayland")),
+    allow(dead_code)
+)]
+pub(super) const MAX_CLIPBOARD_MIMES: usize = 64;
+
+/// Selects the preferred UTF-8 text MIME type advertised by a `wl_data_offer`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn select_preferred_text_mime(mimes: &[String]) -> Option<&'static str> {
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+        .into_iter()
+        .find(|&candidate| mimes.iter().any(|m| m == candidate))
+}
+
+/// Enforces [`forma_kernel::MAX_CLIPBOARD_BYTES`] and decodes UTF-8 clipboard bytes.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn decode_clipboard_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// Bounded Wayland `wl_data_device` clipboard state (zero `unsafe`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandClipboardState {
+    last_input_serial: u32,
+    outgoing_text: Option<String>,
+    cached_selection: Option<String>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandClipboardState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            last_input_serial: 0,
+            outgoing_text: None,
+            cached_selection: None,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn last_input_serial(&self) -> u32 {
+        self.last_input_serial
+    }
+
+    pub(super) fn set_last_input_serial(&mut self, serial: u32) {
+        self.last_input_serial = serial;
+    }
+
+    #[must_use]
+    pub(super) fn outgoing_text(&self) -> Option<&str> {
+        self.outgoing_text.as_deref()
+    }
+
+    pub(super) fn set_outgoing_text(&mut self, text: Option<String>) -> bool {
+        match text {
+            Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
+                self.outgoing_text = Some(s);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.outgoing_text = None;
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn cached_selection(&self) -> Option<&str> {
+        self.cached_selection.as_deref()
+    }
+
+    pub(super) fn set_cached_selection(&mut self, text: Option<String>) -> bool {
+        match text {
+            Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
+                self.cached_selection = Some(s);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.cached_selection = None;
+                true
+            }
+        }
     }
 }

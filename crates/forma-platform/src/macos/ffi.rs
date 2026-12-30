@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use forma_kernel::{
     CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
@@ -72,6 +73,13 @@ thread_local! {
     static MAC_IME_DISPATCHES: RefCell<Vec<(u64, MacImeDispatch)>> = const { RefCell::new(Vec::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
     static IME_CONSUMED_KEYDOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 分配进程级唯一的 macOS 窗口 ID（避免多 `MacSurface` 实例共享线程局部表时冲突）。
+pub(crate) fn alloc_window_id() -> u64 {
+    NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) struct FormaAxElementIvars {
@@ -330,8 +338,9 @@ fn handle_unmark_text(window_id: u64) {
 }
 
 /// 判断 `keyDown:` 是否应交给 AppKit `interpretKeyEvents:` 处理：
-/// 活跃组合态优先交给输入法；非组合态下 `Cmd`/`Ctrl` 快捷键与 `Space` (`keyCode == 49`)
-/// 直通 `MacSurface::translate`，保留快捷键与 `NativeKey::Space` 激活语义。
+/// 活跃组合态优先交给输入法；非组合态下 `Cmd`/`Ctrl` 快捷键与未按 `Option` 的
+/// `Space` (`keyCode == 49`) 直通 `MacSurface::translate`，保留快捷键与
+/// `NativeKey::Space` 激活语义，同时允许 `Option+Space` 经输入法输出 NBSP (`\u{a0}`)。
 pub(crate) fn should_route_keydown_to_ime(
     has_marked_text: bool,
     mods: KeyModifiers,
@@ -343,7 +352,7 @@ pub(crate) fn should_route_keydown_to_ime(
     if mods.contains(KeyModifiers::META) || mods.contains(KeyModifiers::CTRL) {
         return false;
     }
-    key_code != 49
+    key_code != 49 || mods.contains(KeyModifiers::ALT)
 }
 
 pub(crate) struct FormaContentViewIvars {
@@ -517,13 +526,24 @@ pub(crate) fn set_ime_cursor_rect_for_window(window_id: u64, rect: ImeCursorRect
     });
 }
 
-/// 清理已关闭窗口在 `MAC_IME_STATES` 中的组合与光标状态。
+/// 清理已关闭窗口在 `MAC_IME_STATES` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
+/// 当所有窗口状态均已清空时，同时清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
 pub(crate) fn clear_ime_state_for_window(window_id: u64) {
-    MAC_IME_STATES.with(|states| {
-        if let Ok(mut map) = states.try_borrow_mut() {
-            map.remove(&window_id);
+    let became_empty = MAC_IME_STATES.with(|states| {
+        let Ok(mut map) = states.try_borrow_mut() else {
+            return false;
+        };
+        map.remove(&window_id);
+        map.is_empty()
+    });
+    MAC_IME_DISPATCHES.with(|q| {
+        if let Ok(mut v) = q.try_borrow_mut() {
+            v.retain(|(wid, _)| *wid != window_id);
         }
     });
+    if became_empty {
+        MAC_IME_DEFAULT_RECT.with(|slot| slot.set(None));
+    }
 }
 
 /// 清除最近一次 `keyDown:` 的 IME 消费标记。
@@ -1522,13 +1542,15 @@ pub(crate) fn read_accessibility_snapshot(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        FormaAxElement, ImeCursorRect, KeyModifiers, MacImeDispatch, NSEventModifierFlags,
-        clamp_utf16_cursor, clear_ime_state_for_window, configure_ax_element, handle_insert_text,
-        handle_set_marked_text, handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
-        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
-        parse_shortcut, post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
-        set_accessibility_children, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
-        take_ax_actions, take_ime_events, take_mac_ime_dispatches, utf16_len,
+        Cell, FormaAxElement, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
+        NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
+        configure_ax_element, handle_insert_text, handle_set_marked_text, handle_unmark_text,
+        image_size_points, ime_caret_to_appkit_local, ime_cursor_rect_for_window,
+        ime_has_marked_text, ime_marked_range, ime_selected_range, parse_shortcut,
+        post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
+        set_accessibility_children, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
+        should_route_keydown_to_ime, take_ax_actions, take_ime_events, take_mac_ime_dispatches,
+        utf16_len,
     };
     use forma_runtime::ImeEvent;
     use objc2::MainThreadMarker;
@@ -1869,25 +1891,92 @@ mod tests {
     }
 
     #[test]
+    fn alloc_window_id_returns_distinct_ids_and_clear_purges_dispatches_and_default_rect() {
+        let id_a = alloc_window_id();
+        let id_b = alloc_window_id();
+        let id_c = alloc_window_id();
+        assert!(id_a > 0);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_b, id_c);
+        assert_ne!(id_a, id_c);
+
+        let _ = take_mac_ime_dispatches();
+        let _ = take_ime_events();
+        let fallback = ImeCursorRect {
+            x: 5.0,
+            y: 6.0,
+            width: 7.0,
+            height: 8.0,
+        };
+        let rect_b = ImeCursorRect {
+            x: 20.0,
+            y: 30.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        set_ime_cursor_rect(fallback);
+        handle_set_marked_text(id_a, "你", 1);
+        handle_set_marked_text(id_b, "好", 1);
+        set_ime_cursor_rect_for_window(id_b, rect_b);
+
+        // Closing window A purges only window A's dispatches while window B keeps its rect and dispatches.
+        clear_ime_state_for_window(id_a);
+        assert!(!ime_has_marked_text(id_a));
+        assert!(ime_has_marked_text(id_b));
+        assert_eq!(ime_cursor_rect_for_window(id_b), rect_b);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), Some(fallback));
+        let remaining = take_mac_ime_dispatches();
+        assert!(!remaining.is_empty());
+        assert!(remaining.iter().all(|(wid, _)| *wid == id_b));
+
+        // Closing the last remaining window clears MAC_IME_DEFAULT_RECT.
+        clear_ime_state_for_window(id_b);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), None);
+        assert_eq!(
+            ime_cursor_rect_for_window(id_b),
+            ImeCursorRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }
+        );
+        let _ = take_ime_events();
+    }
+
+    #[test]
     fn should_route_keydown_to_ime_preserves_shortcuts_and_non_composing_space() {
         let none = KeyModifiers::default();
         let meta = KeyModifiers::from_bits(KeyModifiers::META);
         let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
         let shift = KeyModifiers::from_bits(KeyModifiers::SHIFT);
+        let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
 
         // Active composition always routes to IME, including Space and Cmd/Ctrl.
         assert!(should_route_keydown_to_ime(true, none, 49));
         assert!(should_route_keydown_to_ime(true, meta, 0));
         assert!(should_route_keydown_to_ime(true, ctrl, 0));
 
-        // Outside composition, Cmd/Ctrl shortcuts and Space bypass interpretKeyEvents:.
+        // Outside composition, Cmd/Ctrl shortcuts and plain/Shift Space bypass interpretKeyEvents:.
         assert!(!should_route_keydown_to_ime(false, meta, 1));
         assert!(!should_route_keydown_to_ime(false, ctrl, 40));
+        assert!(!should_route_keydown_to_ime(
+            false,
+            KeyModifiers::from_bits(KeyModifiers::META | KeyModifiers::ALT),
+            49
+        ));
+        assert!(!should_route_keydown_to_ime(
+            false,
+            KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::ALT),
+            49
+        ));
         assert!(!should_route_keydown_to_ime(false, none, 49));
         assert!(!should_route_keydown_to_ime(false, shift, 49));
 
-        // Regular keys (including Shift/Alt letters) route to IME.
+        // Option+Space routes to IME (NBSP \u{a0}), as do regular keys (including Shift/Alt letters).
+        assert!(should_route_keydown_to_ime(false, alt, 49));
         assert!(should_route_keydown_to_ime(false, none, 0));
         assert!(should_route_keydown_to_ime(false, shift, 0));
+        assert!(should_route_keydown_to_ime(false, alt, 0));
     }
 }

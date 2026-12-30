@@ -169,7 +169,7 @@ impl Win32UiaSnapshot {
         }
     }
 
-    fn apply_ax_state(&mut self, ax_state: &Win32HostAxState) {
+    fn apply_ax_state(&mut self, ax_state: &Win32HostAxState, window_focused: bool) {
         if let Some(el) = ax_state.focused_element() {
             let has_name = !el.name.is_empty();
             self.has_focused_name = has_name;
@@ -182,7 +182,8 @@ impl Win32UiaSnapshot {
             self.automation_id = format!("forma-ax-{}", el.id);
             self.is_enabled = el.enabled;
             self.is_keyboard_focusable = el.enabled;
-            self.has_keyboard_focus = el.enabled;
+            // Only the focused HWND reports UIA keyboard focus for the shared AX focus node.
+            self.has_keyboard_focus = window_focused && el.enabled;
         } else {
             self.has_focused_name = false;
             self.name = self.window_title.clone();
@@ -521,12 +522,17 @@ unsafe extern "system" fn uia_get_host_raw_element_provider(
 }
 
 /// 同步指定窗口的 UIA 快照并在窗口存活时按需发送 UIA 焦点/布局事件。
-pub(crate) fn sync_uia_snapshot(hwnd: isize, ax_state: &Win32HostAxState, delta: AxUpdateDelta) {
+pub(crate) fn sync_uia_snapshot(
+    hwnd: isize,
+    ax_state: &Win32HostAxState,
+    delta: AxUpdateDelta,
+    window_focused: bool,
+) {
     let Some(snapshot) = uia_snapshot_for(hwnd) else {
         return;
     };
     if let Ok(mut guard) = snapshot.lock() {
-        guard.apply_ax_state(ax_state);
+        guard.apply_ax_state(ax_state, window_focused);
     }
     if is_hwnd_live(hwnd) && (delta.focus_changed || delta.layout_changed) {
         let provider = UiaProviderGuard(new_uia_provider_with_snapshot(snapshot));
@@ -2013,7 +2019,7 @@ mod tests {
         let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
         let mut ax = Win32HostAxState::new();
         ax.apply_accesskit(&bytes).unwrap();
-        snapshot.lock().unwrap().apply_ax_state(&ax);
+        snapshot.lock().unwrap().apply_ax_state(&ax, true);
 
         assert_eq!(
             unsafe { uia_get_property_value(raw, UIA_NamePropertyId, &mut var) },
@@ -2055,13 +2061,41 @@ mod tests {
             assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_TRUE);
         }
 
-        // Disabled focused element reports FALSE for enabled/focusable/has-focus.
+        // Unfocused window still exposes focused AX metadata, but HasKeyboardFocus is FALSE.
+        snapshot.lock().unwrap().apply_ax_state(&ax, false);
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_NamePropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(
+                read_bstr(var.Anonymous.Anonymous.Anonymous.bstrVal),
+                "Submit"
+            );
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+        for (prop_id, expected) in [
+            (UIA_IsEnabledPropertyId, VARIANT_TRUE),
+            (UIA_IsKeyboardFocusablePropertyId, VARIANT_TRUE),
+            (UIA_HasKeyboardFocusPropertyId, VARIANT_FALSE),
+        ] {
+            assert_eq!(
+                unsafe { uia_get_property_value(raw, prop_id, &mut var) },
+                S_OK
+            );
+            unsafe {
+                assert_eq!(var.Anonymous.Anonymous.vt, VT_BOOL);
+                assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, expected);
+            }
+        }
+
+        // Disabled focused element reports FALSE for enabled/focusable/has-focus even if focused.
         tree.update_states(n1, forma_kernel::AxStates::DISABLED)
             .unwrap();
         let disabled_bytes =
             forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
         ax.apply_accesskit(&disabled_bytes).unwrap();
-        snapshot.lock().unwrap().apply_ax_state(&ax);
+        snapshot.lock().unwrap().apply_ax_state(&ax, true);
         for prop_id in [
             UIA_IsEnabledPropertyId,
             UIA_IsKeyboardFocusablePropertyId,
@@ -2163,16 +2197,26 @@ mod tests {
         tree.register(btn, Role::Button, "Submit Order").unwrap();
         tree.set_focus(Some(btn)).unwrap();
         let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        // Drain initial ShowWindow events, then focus w1 and unfocus w2 explicitly.
+        surface.pump_os();
+        unsafe {
+            let _ = SendMessageW(hwnd1 as HWND, WM_SETFOCUS, 0, 0);
+            let _ = SendMessageW(hwnd2 as HWND, WM_KILLFOCUS, 0, 0);
+        }
+        surface.pump_os();
+
         surface.apply_accesskit(&bytes).expect("apply_accesskit");
 
-        for (hwnd, snap) in [(hwnd1, &snap1), (hwnd2, &snap2)] {
+        for (hwnd, snap, expected_focus) in [(hwnd1, &snap1, true), (hwnd2, &snap2, false)] {
             let guard = snap.lock().unwrap();
             assert_eq!(guard.hwnd, hwnd);
             assert_eq!(guard.name, "Submit Order");
             assert_eq!(guard.control_type_id, UIA_ButtonControlTypeId);
+            assert_eq!(guard.has_keyboard_focus, expected_focus);
         }
 
-        // Newly opened window inherits existing AX snapshot without a second apply_accesskit call.
+        // Newly opened unfocused window inherits existing AX metadata without claiming focus.
         let w3 = surface
             .open(&WindowSpec::new("UIA Window 3", 320, 240))
             .expect("open w3");
@@ -2183,7 +2227,17 @@ mod tests {
             assert_eq!(guard.hwnd, hwnd3);
             assert_eq!(guard.name, "Submit Order");
             assert_eq!(guard.control_type_id, UIA_ButtonControlTypeId);
+            assert!(!guard.has_keyboard_focus);
         }
+
+        // Real-time WM_KILLFOCUS / WM_SETFOCUS updates per-window has_keyboard_focus.
+        unsafe {
+            let _ = SendMessageW(hwnd1 as HWND, WM_KILLFOCUS, 0, 0);
+            let _ = SendMessageW(hwnd2 as HWND, WM_SETFOCUS, 0, 0);
+        }
+        surface.pump_os();
+        assert!(!snap1.lock().unwrap().has_keyboard_focus);
+        assert!(snap2.lock().unwrap().has_keyboard_focus);
 
         // SAFETY: hwnd1 is a live window owned by `surface` on the current thread.
         let res =

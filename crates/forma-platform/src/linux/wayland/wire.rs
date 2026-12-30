@@ -2,23 +2,28 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use forma_kernel::{FormaError, Rect};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{ImeCursorRect, ImeEvent, ShellEvent, WindowId};
-use wayland_client::backend::WaylandError;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
 };
@@ -28,10 +33,11 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::state::{
-    DoubleBufferTracker, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue, WaylandConfigureState,
-    WaylandDecorationState, WaylandOutputTracker, WaylandSeatState, WaylandTextInputState,
-    clip_damage_rect, is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
-    validate_xdg_runtime_dir,
+    DoubleBufferTracker, MAX_CLIPBOARD_MIMES, MAX_RETIRED_SHM_POOLS, RetiredPoolQueue,
+    WaylandClipboardState, WaylandConfigureState, WaylandDecorationState, WaylandOutputTracker,
+    WaylandSeatState, WaylandTextInputState, clip_damage_rect, decode_clipboard_bytes,
+    is_fatal_wayland_io_kind, resolve_commit_buffer_scale, rgba_to_argb8888_into,
+    select_preferred_text_mime, validate_xdg_runtime_dir,
 };
 use super::{WaylandDecorationMode, WaylandProtocolState};
 
@@ -363,10 +369,14 @@ pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
     pub(super) output_tracker: WaylandOutputTracker,
     pub(super) text_input_state: WaylandTextInputState,
+    pub(super) clipboard_state: WaylandClipboardState,
+    offer_mimes: HashMap<ObjectId, Vec<String>>,
+    current_selection_offer: Option<(wl_data_offer::WlDataOffer, &'static str)>,
+    active_data_source: Option<wl_data_source::WlDataSource>,
     outputs: BTreeMap<u32, wl_output::WlOutput>,
-    output_object_to_name: HashMap<wayland_client::backend::ObjectId, u32>,
+    output_object_to_name: HashMap<ObjectId, u32>,
     pub(super) decoration_mode: WaylandDecorationMode,
-    pub(super) surface_to_window: HashMap<wayland_client::backend::ObjectId, WindowId>,
+    pub(super) surface_to_window: HashMap<ObjectId, WindowId>,
     pub(super) windows: BTreeMap<u64, WireWindow>,
     pub(super) shell_events: Vec<ShellEvent>,
     pub(super) native_events: Vec<NativeEvent>,
@@ -383,6 +393,10 @@ impl DispatchState {
             seat_state: WaylandSeatState::new(),
             output_tracker: WaylandOutputTracker::new(),
             text_input_state: WaylandTextInputState::new(),
+            clipboard_state: WaylandClipboardState::new(),
+            offer_mimes: HashMap::new(),
+            current_selection_offer: None,
+            active_data_source: None,
             outputs: BTreeMap::new(),
             output_object_to_name: HashMap::new(),
             decoration_mode: WaylandDecorationMode::Unknown,
@@ -676,11 +690,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
     ) {
         match event {
             wl_pointer::Event::Enter {
+                serial,
                 surface,
                 surface_x,
                 surface_y,
                 ..
             } => {
+                state.clipboard_state.set_last_input_serial(serial);
                 if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
                     let ev = state
                         .seat_state
@@ -703,10 +719,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 }
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: WEnum::Value(btn_state),
                 ..
             } => {
+                state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
                 if let Some(ev) = state.seat_state.on_pointer_button(button, pressed) {
                     state.native_events.push(ev);
@@ -737,7 +755,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.clipboard_state.set_last_input_serial(serial);
                 if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
                     let ev = state.seat_state.on_keyboard_enter(win_id);
                     state.shell_events.push(ev);
@@ -764,10 +785,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
                 state.seat_state.on_keyboard_repeat_info(rate, delay);
             }
             wl_keyboard::Event::Key {
+                serial,
                 key,
                 state: WEnum::Value(key_state),
                 ..
             } => {
+                state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(key_state, wl_keyboard::KeyState::Pressed);
                 let (native, shell) = state.seat_state.on_keyboard_key(key, pressed);
                 if let Some(ev) = native {
@@ -775,6 +798,116 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for DispatchState {
                 }
                 if let Some(ev) = shell {
                     state.shell_events.push(ev);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_data_device_manager::WlDataDeviceManager,
+        _event: wl_data_device_manager::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for DispatchState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Some(mimes) = state.offer_mimes.get_mut(&proxy.id())
+            && mimes.len() < MAX_CLIPBOARD_MIMES
+            && !mimes.contains(&mime_type)
+        {
+            mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                // Keep offer_mimes bounded if a peer introduces offers without Selection.
+                if state.offer_mimes.len() >= MAX_CLIPBOARD_MIMES {
+                    state.offer_mimes.clear();
+                }
+                state.offer_mimes.insert(id.id(), Vec::new());
+            }
+            wl_data_device::Event::Selection { id } => {
+                if let Some((prev, _)) = state.current_selection_offer.take() {
+                    prev.destroy();
+                }
+                let _ = state.clipboard_state.set_cached_selection(None);
+                if let Some(offer) = id {
+                    let mimes = state.offer_mimes.remove(&offer.id()).unwrap_or_default();
+                    state.offer_mimes.clear();
+                    if let Some(mime) = select_preferred_text_mime(&mimes) {
+                        state.current_selection_offer = Some((offer, mime));
+                    } else {
+                        offer.destroy();
+                    }
+                } else {
+                    state.offer_mimes.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(DispatchState, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for DispatchState {
+    fn event(
+        state: &mut Self,
+        proxy: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                if select_preferred_text_mime(&[mime_type]).is_some()
+                    && let Some(text) = state.clipboard_state.outgoing_text()
+                {
+                    let mut file = File::from(fd);
+                    let _ = file.write_all(text.as_bytes());
+                }
+            }
+            wl_data_source::Event::Cancelled => {
+                // Guard against late Cancelled from a previously replaced data source.
+                if state
+                    .active_data_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == proxy.id())
+                {
+                    if let Some(src) = state.active_data_source.take() {
+                        src.destroy();
+                    }
+                    let _ = state.clipboard_state.set_outgoing_text(None);
                 }
             }
             _ => {}
@@ -932,6 +1065,8 @@ pub(super) struct WaylandClient {
     wm_base: xdg_wm_base::XdgWmBase,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
     _seat: Option<wl_seat::WlSeat>,
     disconnected: bool,
     pub(super) state: DispatchState,
@@ -1001,6 +1136,12 @@ impl WaylandClient {
         if let (Some(seat_proxy), Some(mgr)) = (seat.as_ref(), text_input_manager.as_ref()) {
             state.text_input = Some(mgr.get_text_input(seat_proxy, &qh, ()));
         }
+        let data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager> =
+            globals.bind(&qh, 1..=3, ()).ok();
+        let data_device = match (seat.as_ref(), data_device_manager.as_ref()) {
+            (Some(seat_proxy), Some(mgr)) => Some(mgr.get_data_device(seat_proxy, &qh, ())),
+            _ => None,
+        };
         let output_globals: Vec<(u32, u32)> = globals.contents().with_list(|list| {
             list.iter()
                 .filter(|g| g.interface == "wl_output" && g.version >= 1)
@@ -1020,9 +1161,7 @@ impl WaylandClient {
         };
 
         let has_text_input = text_input_manager.is_some();
-        let has_data_device = globals
-            .contents()
-            .with_list(|list| list.iter().any(|g| g.interface == "wl_data_device_manager"));
+        let has_data_device = data_device_manager.is_some();
 
         queue.roundtrip(&mut state).map_err(|err| {
             forma_runtime::capability_denied(
@@ -1053,6 +1192,8 @@ impl WaylandClient {
                 wm_base,
                 decoration_manager,
                 text_input_manager,
+                data_device_manager,
+                data_device,
                 _seat: seat,
                 disconnected: false,
                 state,
@@ -1141,6 +1282,81 @@ impl WaylandClient {
             text_input.set_cursor_rectangle(x, y, w, h);
             text_input.commit();
             let _ = self.conn.flush();
+        }
+    }
+
+    pub(super) fn read_clipboard(&mut self) -> Option<String> {
+        let _ = self.dispatch_nonblocking();
+        if self.disconnected {
+            return None;
+        }
+        // Return local text directly when we own the selection to avoid single-thread self-deadlock.
+        if self.state.active_data_source.is_some() {
+            return self
+                .state
+                .clipboard_state
+                .outgoing_text()
+                .map(str::to_owned);
+        }
+        let Some((offer, mime)) = self.state.current_selection_offer.as_ref() else {
+            let _ = self.state.clipboard_state.set_cached_selection(None);
+            return None;
+        };
+        let (reader, writer) = std::io::pipe().ok()?;
+        offer.receive((*mime).to_owned(), writer.as_fd());
+        drop(writer);
+        let _ = self.conn.flush();
+        let limit = forma_kernel::MAX_CLIPBOARD_BYTES.saturating_add(1) as u64;
+        let (tx, rx) = mpsc::channel();
+        let decoded = if std::thread::Builder::new()
+            .name("forma-wl-clip".to_owned())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let res = reader.take(limit).read_to_end(&mut buf);
+                let _ = tx.send(res.ok().map(|_| buf));
+            })
+            .is_ok()
+        {
+            rx.recv_timeout(Duration::from_millis(250))
+                .ok()
+                .flatten()
+                .and_then(|buf| decode_clipboard_bytes(&buf))
+        } else {
+            None
+        };
+        let _ = self
+            .state
+            .clipboard_state
+            .set_cached_selection(decoded.clone());
+        decoded
+    }
+
+    pub(super) fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
+        crate::guard_clipboard_write(true, text)?;
+        if let (Some(mgr), Some(data_device)) =
+            (self.data_device_manager.as_ref(), self.data_device.as_ref())
+        {
+            let source = mgr.create_data_source(&self.qh, ());
+            source.offer("text/plain;charset=utf-8".to_owned());
+            source.offer("text/plain".to_owned());
+            data_device.set_selection(
+                Some(&source),
+                self.state.clipboard_state.last_input_serial(),
+            );
+            if let Some(prev) = self.state.active_data_source.replace(source) {
+                prev.destroy();
+            }
+            let _ = self
+                .state
+                .clipboard_state
+                .set_outgoing_text(Some(text.to_owned()));
+            let _ = self.conn.flush();
+            Ok(())
+        } else {
+            Err(forma_runtime::capability_denied(
+                "clipboard",
+                "wl_data_device_manager unavailable",
+            ))
         }
     }
 
@@ -1407,7 +1623,19 @@ impl Drop for WaylandClient {
                 win.destroy();
             }
         }
-        // Destroy text-input proxies before seat input objects, outputs, and globals.
+        // Destroy clipboard and text-input proxies before seat input objects, outputs, and globals.
+        if let Some((offer, _)) = self.state.current_selection_offer.take() {
+            offer.destroy();
+        }
+        if let Some(source) = self.state.active_data_source.take() {
+            source.destroy();
+        }
+        if let Some(data_device) = self.data_device.take()
+            && data_device.version() >= 2
+        {
+            data_device.release();
+        }
+        let _ = self.data_device_manager.take();
         if let Some(text_input) = self.state.text_input.take() {
             text_input.destroy();
         }

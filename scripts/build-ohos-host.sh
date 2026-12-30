@@ -224,15 +224,15 @@ export AR_aarch64_unknown_linux_ohos="$LLVM_AR"
 
 echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
 cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
-  --release --lib --crate-type cdylib \
+  --profile release-small --lib --crate-type cdylib \
   --target aarch64-unknown-linux-ohos
-cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release/libforma_ohos_napi.so" \
+cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release-small/libforma_ohos_napi.so" \
   "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
 "$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
 
 echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue) ==="
 "$CLANGXX" --target=aarch64-linux-ohos --sysroot="$SYSROOT" \
-  -std=c++17 -shared -fPIC -O2 -Wall -Wextra -Werror \
+  -std=c++17 -shared -fPIC -Os -ffunction-sections -fdata-sections -Wl,--gc-sections -Wall -Wextra -Werror \
   -static-libstdc++ \
   -o "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so" \
   "$HOST_DIR/entry/src/main/cpp/forma_xcomponent_napi.cpp" \

@@ -222,11 +222,12 @@ impl Win32Surface {
             .map(|(id, _)| *id)
             .or_else(|| self.first_open_window().map(|id| id.0));
         for (&win_id, &hwnd) in &self.open_windows {
+            let win_focused = self.core.get(WindowId(win_id)).is_some_and(|w| w.focused);
             let win_delta = AxUpdateDelta {
                 layout_changed: delta.layout_changed,
                 focus_changed: delta.focus_changed && focus_target == Some(win_id),
             };
-            ffi::sync_uia_snapshot(hwnd, &self.ax_state, win_delta);
+            ffi::sync_uia_snapshot(hwnd, &self.ax_state, win_delta, win_focused);
         }
         Ok(())
     }
@@ -379,6 +380,16 @@ impl Win32Surface {
             }
             ffi::RawKind::Focus { focused } => {
                 window.focused = focused;
+                let hwnd = window.handle;
+                ffi::sync_uia_snapshot(
+                    hwnd,
+                    &self.ax_state,
+                    AxUpdateDelta {
+                        layout_changed: false,
+                        focus_changed: focused && self.ax_state.focus().is_some(),
+                    },
+                    focused,
+                );
                 shell_event = Some(ShellEvent::FocusChanged { id, focused });
             }
             ffi::RawKind::Redraw => shell_event = Some(ShellEvent::RedrawRequested { id }),
@@ -535,9 +546,15 @@ impl Surface for Win32Surface {
         })?;
         if let Some(window) = self.core.get(id) {
             self.open_windows.insert(id.0, window.handle);
+            let win_focused = window.focused;
             ffi::show(window.handle);
             if !self.ax_state.elements().is_empty() || self.ax_state.focus().is_some() {
-                ffi::sync_uia_snapshot(window.handle, &self.ax_state, AxUpdateDelta::default());
+                ffi::sync_uia_snapshot(
+                    window.handle,
+                    &self.ax_state,
+                    AxUpdateDelta::default(),
+                    win_focused,
+                );
             }
         }
         Ok(id)

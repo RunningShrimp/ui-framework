@@ -68,7 +68,6 @@ pub struct MacSurface {
     /// 本表面是否通过 `apply_menu` 接管过应用主菜单(`Drop` 时仅在此情况下清空)。
     menu_installed: bool,
     windows: BTreeMap<u64, MacWindow>,
-    next_id: u64,
     pending_shell: VecDeque<ShellEvent>,
     pending_native: Vec<NativeEvent>,
     active: Option<WindowId>,
@@ -260,7 +259,6 @@ impl MacSurface {
             menu_target,
             menu_installed: false,
             windows: BTreeMap::new(),
-            next_id: 1,
             pending_shell: VecDeque::new(),
             pending_native: Vec::new(),
             active: None,
@@ -280,10 +278,11 @@ impl MacSurface {
 
     /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
     pub fn update_ime_caret_rect(&self, rect: ImeCursorRect) {
-        if let Some(id) = self.active {
-            ffi::set_ime_cursor_rect_for_window(id.0, rect);
+        if let Some(active_id) = self.active {
+            ffi::set_ime_cursor_rect_for_window(active_id.0, rect);
+        } else {
+            ffi::set_ime_cursor_rect(rect);
         }
-        ffi::set_ime_cursor_rect(rect);
     }
 
     /// 排空来自 `FormaContentView` (`NSTextInputClient`) 的挂起 IME 与文本输入事件。
@@ -818,7 +817,7 @@ impl Drop for MacSurface {
 
 impl Surface for MacSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let id = self.next_id;
+        let id = ffi::alloc_window_id();
         let (window, container, view) = ffi::make_window(
             self.mtm,
             id,
@@ -826,7 +825,6 @@ impl Surface for MacSurface {
             spec.width as f32,
             spec.height as f32,
         )?;
-        self.next_id += 1;
         let scale =
             ffi::resolve_scale_factor(ffi::window_backing_scale_raw(&window), spec.scale_factor);
         #[cfg(any(feature = "cpu", feature = "gpu"))]

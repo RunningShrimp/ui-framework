@@ -201,8 +201,11 @@ impl HarmonyosSurface {
         }
     }
 
-    /// 宿主投递触控/指针按下事件。
+    /// 宿主投递触控/指针按下事件。非有限坐标(`NaN`/`Inf`)直接丢弃。
     pub fn push_touch_down(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerPressed { id, x, y });
     }
@@ -210,7 +213,7 @@ impl HarmonyosSurface {
     /// 宿主投递带按键身份的鼠标/指针事件(`Primary`/`Secondary`/`Middle`/`Back`/`Forward`)。
     ///
     /// 仅主键同时映射至基础 [`NativeEvent`],次键等通过 [`Self::take_pointer_button_events`]
-    /// 保持完整身份避免误触发左键点击。
+    /// 保持完整身份避免误触发左键点击。非有限坐标(`NaN`/`Inf`)直接丢弃。
     pub fn push_pointer_button(
         &mut self,
         id: WindowId,
@@ -219,6 +222,9 @@ impl HarmonyosSurface {
         y: f32,
         pressed: bool,
     ) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.last_pointer_button = Some(button);
         push_bounded(
             &mut self.pending_pointer_buttons,
@@ -234,14 +240,20 @@ impl HarmonyosSurface {
         }
     }
 
-    /// 宿主投递触控/指针移动或悬停事件。
+    /// 宿主投递触控/指针移动或悬停事件。非有限坐标(`NaN`/`Inf`)直接丢弃。
     pub fn push_pointer_moved(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerMoved { id, x, y });
     }
 
-    /// 宿主投递触控/指针抬起事件。
+    /// 宿主投递触控/指针抬起事件。非有限坐标(`NaN`/`Inf`)直接丢弃。
     pub fn push_touch_up(&mut self, id: WindowId, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.core
             .push_native(NativeEvent::PointerReleased { id, x, y });
     }
@@ -961,5 +973,75 @@ mod tests {
         surface.push_wheel(id, 1.0, 1.0, f32::NEG_INFINITY);
         assert!(surface.take_wheel_2d_events().is_empty());
         assert!(surface.take_native_events().is_empty());
+    }
+
+    #[test]
+    fn harmonyos_pointer_and_touch_events_drop_non_finite_coordinates() {
+        let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+        let id = WindowId(11);
+        let non_finite_coords = [
+            (f32::NAN, 1.0),
+            (1.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+            (1.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 1.0),
+            (1.0, f32::NEG_INFINITY),
+            (f32::NAN, f32::INFINITY),
+        ];
+
+        for (x, y) in non_finite_coords {
+            surface.push_touch_down(id, x, y);
+            surface.push_pointer_button(id, PointerButton::Primary, x, y, true);
+            surface.push_pointer_button(id, PointerButton::Primary, x, y, false);
+            surface.push_pointer_button(id, PointerButton::Secondary, x, y, true);
+            surface.push_pointer_moved(id, x, y);
+            surface.push_touch_up(id, x, y);
+        }
+        assert_eq!(surface.last_pointer_button(), None);
+        assert!(surface.take_pointer_button_events().is_empty());
+        assert!(surface.take_native_events().is_empty());
+
+        // Seed last_pointer_button with a finite event and confirm later non-finite inputs leave it intact.
+        surface.push_pointer_button(id, PointerButton::Secondary, 10.0, 20.0, true);
+        for (x, y) in non_finite_coords {
+            surface.push_pointer_button(id, PointerButton::Primary, x, y, true);
+        }
+        assert_eq!(
+            surface.last_pointer_button(),
+            Some(PointerButton::Secondary)
+        );
+        assert_eq!(
+            surface.take_pointer_button_events(),
+            vec![(id, PointerButton::Secondary, 10.0, 20.0, true)]
+        );
+        assert!(surface.take_native_events().is_empty());
+
+        surface.push_touch_down(id, 1.5, 2.5);
+        surface.push_pointer_button(id, PointerButton::Primary, 3.5, 4.5, true);
+        surface.push_pointer_moved(id, 5.5, 6.5);
+        surface.push_touch_up(id, 7.5, 8.5);
+        surface.push_pointer_button(id, PointerButton::Primary, 9.5, 10.5, false);
+        assert_eq!(surface.last_pointer_button(), Some(PointerButton::Primary));
+        assert_eq!(
+            surface.take_pointer_button_events(),
+            vec![
+                (id, PointerButton::Primary, 3.5, 4.5, true),
+                (id, PointerButton::Primary, 9.5, 10.5, false),
+            ]
+        );
+        assert_eq!(
+            surface.take_native_events(),
+            vec![
+                NativeEvent::PointerPressed { id, x: 1.5, y: 2.5 },
+                NativeEvent::PointerPressed { id, x: 3.5, y: 4.5 },
+                NativeEvent::PointerMoved { id, x: 5.5, y: 6.5 },
+                NativeEvent::PointerReleased { id, x: 7.5, y: 8.5 },
+                NativeEvent::PointerReleased {
+                    id,
+                    x: 9.5,
+                    y: 10.5,
+                },
+            ]
+        );
     }
 }

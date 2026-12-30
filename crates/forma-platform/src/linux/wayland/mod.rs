@@ -557,12 +557,31 @@ impl WaylandWindowSurface {
             .flatten()
     }
 
+    /// 从 Wayland `wl_data_device` 同步当前选区到缓存并返回文本（受授权开关保护）。
+    pub fn sync_clipboard(&mut self) -> Option<String> {
+        if !self.clipboard_authorized {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            self.clipboard = wire.read_clipboard();
+            if wire.is_disconnected() {
+                self.disconnect_wire();
+            }
+        }
+        self.clipboard.clone()
+    }
+
     /// 写入剪贴板文本（强制授权与 `<= 4 MiB` 上限校验）。
     ///
     /// # Errors
     /// 未授权或载荷超限时返回 [`FormaError`]。
     pub fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
         crate::guard_clipboard_write(self.clipboard_authorized, text)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.write_clipboard(text)?;
+        }
         self.clipboard = Some(text.to_owned());
         Ok(())
     }
@@ -770,6 +789,9 @@ impl Surface for WaylandWindowSurface {
                 PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
             if self.protocol.text_input_v3 {
                 caps |= PlatformCapabilities::IME;
+            }
+            if self.protocol.data_device_manager {
+                caps |= PlatformCapabilities::CLIPBOARD;
             }
             caps
         } else {
