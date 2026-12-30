@@ -285,6 +285,10 @@ pub struct WaylandWindowSurface {
     file_dialog_authorized: bool,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     pending_ime_events: Vec<ImeEvent>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState,
 }
 
 impl Default for WaylandWindowSurface {
@@ -314,6 +318,12 @@ impl WaylandWindowSurface {
             file_dialog_authorized: false,
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            #[cfg(feature = "linux-atspi")]
+            atspi_bridge: None,
+            #[cfg(feature = "linux-atspi")]
+            atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState::new(
+                crate::linux::atspi_dbus::DEFAULT_ATSPI_APP_NAME,
+            ),
         }
     }
 
@@ -620,9 +630,101 @@ impl WaylandWindowSurface {
         true
     }
 
+    /// 连接默认环境变量指定的 AT-SPI2 D-Bus 总线（`AT_SPI_BUS_ADDRESS` 或 `DBUS_SESSION_BUS_ADDRESS`）。
+    ///
+    /// # Errors
+    /// 未启用 `linux-atspi`、非 Unix 目标、环境变量缺失或 D-Bus 握手失败时返回 [`FormaError`]。
+    pub fn connect_atspi(&mut self) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_from_env(
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            Err(forma_runtime::capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// 连接显式指定的 AT-SPI2 D-Bus 地址（如 `unix:path=/tmp/dbus-xxx`）。
+    ///
+    /// # Errors
+    /// 未启用 `linux-atspi`、非 Unix 目标、地址不受支持或 D-Bus 握手失败时返回 [`FormaError`]。
+    pub fn connect_atspi_with(&mut self, address: &str) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_address(
+                address,
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = address;
+            Err(forma_runtime::capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// AT-SPI2 D-Bus 桥接当前是否已连接且工作线程存活。
+    #[must_use]
+    pub fn is_atspi_connected(&self) -> bool {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_bridge
+                .as_ref()
+                .is_some_and(crate::linux::atspi_dbus::AtSpiDbusBridge::is_connected)
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            false
+        }
+    }
+
+    /// 解码并增量合并 AccessKit v3 语义树更新，供 AT-SPI2 D-Bus 导出。
+    ///
+    /// # Errors
+    /// 未启用 `linux-atspi` 返回 [`FormaError::CapabilityDenied`]；载荷非法返回
+    /// [`FormaError::InvalidOperation`]。
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_tree.apply_accesskit(bytes)?;
+            if let Some(bridge) = self.atspi_bridge.as_ref() {
+                bridge.apply_accesskit(bytes)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = bytes;
+            Err(forma_runtime::capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
     /// 排空已确认有效的 AT-SPI2 反向语义动作。
     #[must_use]
     pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        #[cfg(feature = "linux-atspi")]
+        if let Some(bridge) = self.atspi_bridge.as_ref() {
+            self.pending_ax_actions
+                .extend(bridge.take_semantic_actions());
+        }
         core::mem::take(&mut self.pending_ax_actions)
     }
 
@@ -792,6 +894,9 @@ impl Surface for WaylandWindowSurface {
             }
             if self.protocol.data_device_manager && self.protocol.seat {
                 caps |= PlatformCapabilities::CLIPBOARD;
+            }
+            if self.is_atspi_connected() {
+                caps |= PlatformCapabilities::ACCESSIBILITY;
             }
             caps
         } else {

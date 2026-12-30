@@ -11,11 +11,13 @@
 //! 非 Linux 或未启用 feature 时编译为空壳,签名与目标 OS 保持一致,未实现能力返回
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
 
+pub mod atspi_dbus;
 pub mod fbdev;
 pub mod hotplug;
 pub mod keymap;
 pub mod wayland;
 
+pub use atspi_dbus::{AtSpiBridgeConfig, AtSpiDbusBridge};
 pub use wayland::{WaylandProtocolState, WaylandShmBuffer, WaylandWindowSurface};
 
 #[cfg(all(
