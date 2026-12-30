@@ -242,11 +242,17 @@ mod tests {
 
         // Off-main-thread / non-macOS host must fail closed with CapabilityDenied.
         let mut host = MacHybridSurfaceHost::new(600.0);
-        if cfg!(target_os = "macos") && objc2::MainThreadMarker::new().is_none() {
+        #[cfg(target_os = "macos")]
+        if objc2::MainThreadMarker::new().is_none() {
             assert!(matches!(
                 host.mount(&scrolled_off),
                 Err(FormaError::CapabilityDenied { .. })
             ));
         }
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            host.mount(&scrolled_off),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }
