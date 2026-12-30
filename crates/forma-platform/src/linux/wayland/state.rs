@@ -884,7 +884,10 @@ impl WaylandSeatState {
 pub(super) const DEFAULT_FRAME_CALLBACK_TIMEOUT_NS: u64 = 100_000_000;
 
 /// Computes saturated physical pixel dimensions `(logical_w * scale, logical_h * scale)`.
-#[cfg(test)]
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
 #[must_use]
 pub(super) const fn apply_scale_to_buffer_dims(
     logical_w: u32,
@@ -1777,7 +1780,6 @@ impl WaylandScaleState {
     }
 
     /// 计算物理像素尺寸：分数缩放启用时按 `fractional-scale-v1.xml` 执行整数 half-away-from-zero 舍入。
-    #[cfg(test)]
     #[must_use]
     pub(super) fn physical_size(
         self,
@@ -1814,6 +1816,30 @@ impl WaylandScaleState {
         }
         resolve_commit_buffer_scale(logical_w, logical_h, buf_w, buf_h, integer_fallback)
     }
+}
+
+/// 生产尺寸计算入口：启用分数缩放时直接使用精确 `preferred_scale_120` 整数舍入，
+/// 避免 `scale_120 as f32 / 120.0` 浮点往返偏差（如 `105 * 140 / 120` 须得 `123` 而非 `122`）。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn resolve_window_physical_size(
+    scale_state: WaylandScaleState,
+    logical_w: u32,
+    logical_h: u32,
+    fallback_scale: f32,
+) -> (u32, u32) {
+    if scale_state.is_fractional_active() {
+        let int_fallback = if fallback_scale.is_finite() && fallback_scale > 0.0 {
+            fallback_scale.round().max(1.0) as u32
+        } else {
+            1
+        };
+        return scale_state.physical_size(logical_w, logical_h, int_fallback);
+    }
+    physical_dims_from_scale(logical_w, logical_h, fallback_scale)
 }
 
 /// 维护 `xdg_popup` 父子层级并生成严格逆序（LIFO）销毁列表，避免触发 `not_the_topmost_popup`。

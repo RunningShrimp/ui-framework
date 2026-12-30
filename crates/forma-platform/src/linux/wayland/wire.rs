@@ -381,7 +381,7 @@ pub(super) struct WireWindow {
     role: WireWindowRole,
     viewport: Option<wp_viewport::WpViewport>,
     fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
-    scale_state: WaylandScaleState,
+    pub(super) scale_state: WaylandScaleState,
     applied_viewport_dst: Option<(i32, i32)>,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     frame_callback_pending: bool,
@@ -1685,6 +1685,14 @@ impl WaylandClient {
 
     pub(super) fn popup_teardown_order(&self, id: WindowId) -> Vec<WindowId> {
         self.state.popup_stack.teardown_order_for(id)
+    }
+
+    pub(super) fn scale_state_for_window(&self, id: WindowId) -> WaylandScaleState {
+        self.state
+            .windows
+            .get(&id.0)
+            .map(|win| win.scale_state)
+            .unwrap_or_default()
     }
 
     pub(super) fn begin_interactive_move(&mut self, window_id: WindowId) -> Result<(), FormaError> {

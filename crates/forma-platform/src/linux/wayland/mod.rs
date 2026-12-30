@@ -73,6 +73,34 @@ fn scene_direct_present_outcome(
     }
 }
 
+/// 在懒附着 GPU 后端时回放已缓存字体；若某条字体被后端拒绝，则将其从缓存驱逐，
+/// 防止后续 `SceneDirect` 帧无限陷入 attach -> fail -> drop 循环。
+#[cfg(any(
+    all(target_os = "linux", feature = "linux-wayland", feature = "gpu"),
+    test
+))]
+fn replay_registered_fonts(
+    registered_fonts: &mut BTreeMap<u64, std::sync::Arc<[u8]>>,
+    mut register: impl FnMut(u64, std::sync::Arc<[u8]>) -> Result<(), FormaError>,
+) -> Result<(), FormaError> {
+    let mut failing_id = None;
+    let mut first_err = None;
+    for (&font_id, bytes) in registered_fonts.iter() {
+        if let Err(err) = register(font_id, std::sync::Arc::clone(bytes)) {
+            failing_id = Some(font_id);
+            first_err = Some(err);
+            break;
+        }
+    }
+    if let Some(bad_id) = failing_id {
+        registered_fonts.remove(&bad_id);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Wayland 窗口装饰协商模式（`zxdg_decoration_manager_v1`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WaylandDecorationMode {
@@ -468,8 +496,17 @@ impl WaylandWindowSurface {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("Wayland popup parent window {parent:?} not open"),
                 })?;
-            let (phys_w, phys_h) =
-                state::physical_dims_from_scale(spec.width, spec.height, parent_scale);
+            let parent_scale_state = self
+                .wire
+                .as_ref()
+                .map(|w| w.scale_state_for_window(parent))
+                .unwrap_or_default();
+            let (phys_w, phys_h) = state::resolve_window_physical_size(
+                parent_scale_state,
+                spec.width,
+                spec.height,
+                parent_scale,
+            );
             let mut win_spec = WindowSpec::new("", spec.width, spec.height);
             win_spec.scale_factor = parent_scale;
             let placeholder = WaylandShmBuffer::default();
@@ -641,8 +678,18 @@ impl WaylandWindowSurface {
                         entry.width = width;
                         entry.height = height;
                         entry.scale_factor = scale_factor;
-                        let (phys_w, phys_h) =
-                            state::physical_dims_from_scale(width, height, scale_factor);
+                        let scale_state = wire
+                            .state
+                            .windows
+                            .get(&id.0)
+                            .map(|w| w.scale_state)
+                            .unwrap_or_default();
+                        let (phys_w, phys_h) = state::resolve_window_physical_size(
+                            scale_state,
+                            width,
+                            height,
+                            scale_factor,
+                        );
                         let _ = entry.handle.resize(phys_w, phys_h);
                         self.protocol.logical_width = width;
                         self.protocol.logical_height = height;
@@ -652,7 +699,14 @@ impl WaylandWindowSurface {
                 ShellEvent::ScaleChanged { id, scale_factor } => {
                     if let Some(entry) = self.core.get_mut(id) {
                         entry.scale_factor = scale_factor;
-                        let (phys_w, phys_h) = state::physical_dims_from_scale(
+                        let scale_state = wire
+                            .state
+                            .windows
+                            .get(&id.0)
+                            .map(|w| w.scale_state)
+                            .unwrap_or_default();
+                        let (phys_w, phys_h) = state::resolve_window_physical_size(
+                            scale_state,
                             entry.width,
                             entry.height,
                             scale_factor,
@@ -1138,6 +1192,11 @@ impl PresentTarget for WaylandWindowSurface {
                     reason: "font_id must be non-zero".to_owned(),
                 });
             }
+            if bytes.is_empty() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "font bytes must not be empty".to_owned(),
+                });
+            }
             for (backend, _) in self.gpu_backends.values_mut() {
                 backend.register_font_bytes(font_id, Arc::clone(&bytes))?;
             }
@@ -1193,13 +1252,24 @@ impl PresentTarget for WaylandWindowSurface {
                     } else {
                         entry.height.max(1)
                     };
+                    let has_explicit_scale_override = scale_factor.is_finite()
+                        && scale_factor > 0.0
+                        && (scale_factor - entry.scale_factor).abs() > f32::EPSILON;
                     let eff_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
                         scale_factor
                     } else {
                         entry.scale_factor
                     };
+                    let scale_state = if has_explicit_scale_override {
+                        state::WaylandScaleState::default()
+                    } else {
+                        self.wire
+                            .as_ref()
+                            .map(|w| w.scale_state_for_window(window))
+                            .unwrap_or_default()
+                    };
                     let (phys_w_u32, phys_h_u32) =
-                        state::physical_dims_from_scale(lw, lh, eff_scale);
+                        state::resolve_window_physical_size(scale_state, lw, lh, eff_scale);
                     let pw = phys_w_u32.min(u32::from(u16::MAX)) as u16;
                     let ph = phys_h_u32.min(u32::from(u16::MAX)) as u16;
                     if pw == 0 || ph == 0 {
@@ -1248,9 +1318,9 @@ impl PresentTarget for WaylandWindowSurface {
                             }
                         };
                         // Do not penalize `consecutive_gpu_failures` on font registration failure.
-                        for (&font_id, bytes) in &self.registered_fonts {
-                            backend.register_font_bytes(font_id, Arc::clone(bytes))?;
-                        }
+                        replay_registered_fonts(&mut self.registered_fonts, |font_id, bytes| {
+                            backend.register_font_bytes(font_id, bytes)
+                        })?;
                         self.gpu_backends.insert(window.0, (backend, (pw, ph)));
                     }
                     let (outcome, exhausted) = if let Some((backend, stored_dims)) =

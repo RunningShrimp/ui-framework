@@ -620,6 +620,9 @@ fn wayland_dispatch_error_classification_and_eof_disconnect() {
 
     let (client_sock, server_sock) = UnixStream::pair().unwrap();
     drop(server_sock);
+    // With `wayland-client` `["system", "dlopen"]`, `Connection::from_socket` loads
+    // `libwayland-client.so.0` (`libwayland-client0`) at runtime; present in
+    // `localhost/forma-wayland-vm:trixie` and CI runners, absent in bare `rust:1.99-trixie`.
     let conn = Connection::from_socket(client_sock).unwrap();
     let display_id = conn.display().id();
     assert!(wire::is_fatal_dispatch_error(&DispatchError::BadMessage {
@@ -1596,6 +1599,58 @@ fn wayland_missing_fractional_scale_falls_back_to_integer() {
     assert_eq!(physical_dims_from_scale(100, 50, f32::NAN), (100, 50));
     assert_eq!(physical_dims_from_scale(100, 50, 0.0), (100, 50));
     assert_eq!(physical_dims_from_scale(100, 50, -1.5), (100, 50));
+
+    // Production sizing path uses exact `fractional-scale-v1.xml` integer math:
+    // `105 * 140 / 120 = 122.5` must round half-away-from-zero to `123` (f32 round-trip yields `122`).
+    let mut frac_140 = WaylandScaleState::new(true, true);
+    let scale_f32 = match frac_140.set_preferred_scale(140) {
+        ScaleUpdate::Fractional(f) => f,
+        other => panic!("expected Fractional update, got {other:?}"),
+    };
+    assert_eq!(
+        resolve_window_physical_size(frac_140, 105, 105, scale_f32),
+        (123, 123)
+    );
+    assert_eq!(
+        resolve_window_physical_size(WaylandScaleState::default(), 105, 105, 1.5),
+        (158, 158)
+    );
+}
+
+#[test]
+fn wayland_replay_registered_fonts_evicts_poisoned_entry_and_recovers() {
+    let mut fonts: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
+    fonts.insert(1, Arc::from([1u8, 2, 3, 4]));
+    fonts.insert(2, Arc::from([0xDEu8, 0xAD]));
+
+    let mut seen_first = Vec::new();
+    let err = replay_registered_fonts(&mut fonts, |font_id, _bytes| {
+        seen_first.push(font_id);
+        if font_id == 2 {
+            return Err(FormaError::InvalidOperation {
+                reason: "corrupt font".to_owned(),
+            });
+        }
+        Ok(())
+    });
+    assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+    assert_eq!(seen_first, vec![1, 2]);
+    assert!(fonts.contains_key(&1));
+    assert!(!fonts.contains_key(&2));
+
+    // Subsequent replay succeeds cleanly without looping on the evicted font.
+    let mut seen_second = Vec::new();
+    replay_registered_fonts(&mut fonts, |font_id, _bytes| {
+        seen_second.push(font_id);
+        if font_id == 2 {
+            return Err(FormaError::InvalidOperation {
+                reason: "corrupt font".to_owned(),
+            });
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen_second, vec![1]);
 }
 
 #[test]
