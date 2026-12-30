@@ -307,60 +307,33 @@ impl FbdevSurface {
         height: u16,
         rgba: &[u8],
     ) -> Result<(), FormaError> {
-        if width == 0 || height == 0 {
+        let Some(src_stride) = validate_strip_rgba(
+            x,
+            y,
+            width,
+            height,
+            self.geometry.width,
+            self.geometry.height,
+            rgba,
+            "fbdev",
+        )?
+        else {
             return Ok(());
-        }
-        let dst_x = usize::from(x);
-        let dst_y = usize::from(y);
-        let w = usize::from(width);
-        let h = usize::from(height);
-        let end_x = dst_x
-            .checked_add(w)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "fbdev 条带 X 坐标溢出".to_owned(),
-            })?;
-        let end_y = dst_y
-            .checked_add(h)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "fbdev 条带 Y 坐标溢出".to_owned(),
-            })?;
-        if end_x > self.geometry.width as usize || end_y > self.geometry.height as usize {
-            return Err(FormaError::InvalidOperation {
-                reason: format!(
-                    "fbdev 条带 ({x},{y} {width}x{height}) 超出视口 {}x{}",
-                    self.geometry.width, self.geometry.height
-                ),
-            });
-        }
-        let src_stride = w
-            .checked_mul(4)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "fbdev 条带 stride 溢出".to_owned(),
-            })?;
-        let expected = src_stride
-            .checked_mul(h)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "fbdev 条带大小溢出".to_owned(),
-            })?;
-        if rgba.len() < expected {
-            return Err(FormaError::InvalidOperation {
-                reason: "fbdev 条带 RGBA 缓冲长度不足".to_owned(),
-            });
-        }
+        };
         let geom = self.geometry;
         let dst = self.backing.as_mut_slice();
         blit_rows(
             dst,
             geom.stride_bytes,
-            dst_x,
-            dst_y,
+            usize::from(x),
+            usize::from(y),
             geom.layout,
             rgba,
             src_stride,
             0,
             0,
-            w,
-            h,
+            usize::from(width),
+            usize::from(height),
         )
     }
 
@@ -646,6 +619,68 @@ fn validate_geometry(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn validate_strip_rgba(
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    viewport_w: u32,
+    viewport_h: u32,
+    rgba: &[u8],
+    target: &str,
+) -> Result<Option<usize>, FormaError> {
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let dst_x = usize::from(x);
+    let dst_y = usize::from(y);
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let end_x = dst_x
+        .checked_add(w)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("{target} 条带 X 坐标溢出"),
+        })?;
+    let end_y = dst_y
+        .checked_add(h)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("{target} 条带 Y 坐标溢出"),
+        })?;
+    let vp_w = usize::try_from(viewport_w).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("{target} 视口宽度溢出"),
+    })?;
+    let vp_h = usize::try_from(viewport_h).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("{target} 视口高度溢出"),
+    })?;
+    if end_x > vp_w || end_y > vp_h {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "{target} 条带 ({x},{y} {width}x{height}) 超出视口 {viewport_w}x{viewport_h}"
+            ),
+        });
+    }
+    let src_stride = w
+        .checked_mul(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("{target} 条带 stride 溢出"),
+        })?;
+    let expected = src_stride
+        .checked_mul(h)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("{target} 条带大小溢出"),
+        })?;
+    if rgba.len() < expected {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "{target} 条带 RGBA 缓冲长度不足: expected>={expected}, actual={}",
+                rgba.len()
+            ),
+        });
+    }
+    Ok(Some(src_stride))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blit_rows(
     dst: &mut [u8],
     dst_stride: usize,
@@ -852,6 +887,22 @@ pub trait DrmDriverOps {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), DrmDriverError>;
+    /// Converts and writes an RGBA8 strip into backbuffer slot `0` or `1`.
+    ///
+    /// Default returns [`DrmDriverError::Io`] (`ENOSYS`) so drivers that have not opted into
+    /// strip streaming fail honestly instead of silently dropping pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn write_backbuffer_rgba_strip(
+        &mut self,
+        _slot: usize,
+        _x: u16,
+        _y: u16,
+        _width: u16,
+        _height: u16,
+        _rgba: &[u8],
+    ) -> Result<(), DrmDriverError> {
+        Err(DrmDriverError::Io(38))
+    }
 }
 
 /// Probed DRM/KMS runtime capability snapshot (`SPEC-V3-04-R1`).
@@ -927,6 +978,8 @@ pub struct DrmKmsPipeline {
     fb_ids: [u32; 2],
     pitch_bytes: usize,
     front_slot: usize,
+    pending_flip_slot: Option<usize>,
+    backbuffer_dirty: bool,
     flip_mode: DrmFlipMode,
     frame_seq: u64,
 }
@@ -977,6 +1030,8 @@ impl DrmKmsPipeline {
             fb_ids,
             pitch_bytes,
             front_slot: 0,
+            pending_flip_slot: None,
+            backbuffer_dirty: false,
             flip_mode,
             frame_seq: 0,
         })
@@ -1020,6 +1075,47 @@ impl DrmKmsPipeline {
         Ok(DrmFlipMode::LegacyPageFlip)
     }
 
+    fn drain_pending_flip(&mut self) -> Result<Option<u64>, FormaError> {
+        let Some(pending_slot) = self.pending_flip_slot else {
+            return Ok(None);
+        };
+        // Do not overwrite either buffer while an earlier page flip is still awaiting VBlank.
+        let vblank_seq =
+            self.driver
+                .wait_vblank(100)
+                .map_err(|err| FormaError::InvalidOperation {
+                    reason: format!("等待挂起 DRM VBlank 失败: {err:?}"),
+                })?;
+        self.front_slot = pending_slot;
+        self.pending_flip_slot = None;
+        Ok(Some(vblank_seq))
+    }
+
+    fn flip_backbuffer(&mut self, back_slot: usize) -> Result<u64, FormaError> {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let commit = DrmAtomicCommit {
+            crtc_id: self.mode.crtc_id,
+            plane_id: self.mode.plane_id,
+            connector_id: self.mode.connector_id,
+            fb_id: self.fb_ids[back_slot],
+            fb_prop_id: self.mode.fb_prop_id,
+            flags: 0,
+            user_data: self.frame_seq,
+        };
+        let _ = self.submit_flip(&commit)?;
+        self.pending_flip_slot = Some(back_slot);
+        self.backbuffer_dirty = false;
+        let vblank_seq =
+            self.driver
+                .wait_vblank(100)
+                .map_err(|err| FormaError::InvalidOperation {
+                    reason: format!("等待 DRM VBlank 失败: {err:?}"),
+                })?;
+        self.front_slot = back_slot;
+        self.pending_flip_slot = None;
+        Ok(vblank_seq)
+    }
+
     /// Writes an RGBA8 frame into the backbuffer, flips (atomic -> legacy fallback), and waits for VBlank.
     ///
     /// # Errors
@@ -1038,31 +1134,82 @@ impl DrmKmsPipeline {
                 ),
             });
         }
+        let _ = self.drain_pending_flip()?;
         let back_slot = 1 - self.front_slot;
         self.driver
             .write_backbuffer_rgba(back_slot, width, height, rgba)
             .map_err(|err| FormaError::InvalidOperation {
                 reason: format!("写入 DRM 后备缓冲失败: {err:?}"),
             })?;
-        self.frame_seq = self.frame_seq.wrapping_add(1);
-        let commit = DrmAtomicCommit {
-            crtc_id: self.mode.crtc_id,
-            plane_id: self.mode.plane_id,
-            connector_id: self.mode.connector_id,
-            fb_id: self.fb_ids[back_slot],
-            fb_prop_id: self.mode.fb_prop_id,
-            flags: 0,
-            user_data: self.frame_seq,
-        };
-        let _ = self.submit_flip(&commit)?;
-        let vblank_seq =
-            self.driver
-                .wait_vblank(100)
-                .map_err(|err| FormaError::InvalidOperation {
-                    reason: format!("等待 DRM VBlank 失败: {err:?}"),
-                })?;
-        self.front_slot = back_slot;
-        Ok(vblank_seq)
+        self.flip_backbuffer(back_slot)
+    }
+
+    /// Writes an RGBA8 strip directly into the DRM backbuffer without a full-frame heap buffer.
+    ///
+    /// Call [`Self::flush_frame`] after all strips of the frame have been written to flip pages.
+    ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// [`Self::flush_frame`], because `flush_frame()` flips directly without copying or clearing
+    /// stale pixels from frame `N - 2`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on out-of-bounds strip, overflow, short buffer, or driver error.
+    pub fn present_rgba_strip(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) -> Result<(), FormaError> {
+        if validate_strip_rgba(
+            x,
+            y,
+            width,
+            height,
+            self.mode.width,
+            self.mode.height,
+            rgba,
+            "DRM",
+        )?
+        .is_none()
+        {
+            return Ok(());
+        }
+        let _ = self.drain_pending_flip()?;
+        let back_slot = 1 - self.front_slot;
+        self.driver
+            .write_backbuffer_rgba_strip(back_slot, x, y, width, height, rgba)
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("写入 DRM 条带后备缓冲失败: {err:?}"),
+            })?;
+        self.backbuffer_dirty = true;
+        Ok(())
+    }
+
+    /// Submits a page flip for strips written via [`Self::present_rgba_strip`] and waits for VBlank.
+    ///
+    /// Drains any previously pending flip first. Returns `Ok(0)` if no strips were written.
+    ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// `flush_frame()`, because it flips directly without copying or clearing stale pixels from
+    /// frame `N - 2`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if page flip submission or VBlank wait fails.
+    pub fn flush_frame(&mut self) -> Result<u64, FormaError> {
+        if let Some(seq) = self.drain_pending_flip()?
+            && !self.backbuffer_dirty
+        {
+            return Ok(seq);
+        }
+        if !self.backbuffer_dirty {
+            return Ok(0);
+        }
+        let back_slot = 1 - self.front_slot;
+        self.flip_backbuffer(back_slot)
     }
 }
 
@@ -1151,6 +1298,41 @@ impl DrmDriverOps for LinuxDrmDriver {
             0,
             width as usize,
             height as usize,
+        )
+        .map_err(|_| DrmDriverError::Io(22))
+    }
+
+    fn write_backbuffer_rgba_strip(
+        &mut self,
+        slot: usize,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) -> Result<(), DrmDriverError> {
+        let Some(buffers) = self.buffers.as_mut() else {
+            return Err(DrmDriverError::Unavailable);
+        };
+        let Some(buf) = buffers.get_mut(slot) else {
+            return Err(DrmDriverError::Io(22));
+        };
+        let pitch = buf.pitch();
+        let src_stride = usize::from(width)
+            .checked_mul(4)
+            .ok_or(DrmDriverError::Io(22))?;
+        blit_rows(
+            buf.as_mut_slice(),
+            pitch,
+            usize::from(x),
+            usize::from(y),
+            FbPixelLayout::Xrgb8888,
+            rgba,
+            src_stride,
+            0,
+            0,
+            usize::from(width),
+            usize::from(height),
         )
         .map_err(|_| DrmDriverError::Io(22))
     }
@@ -1252,6 +1434,44 @@ impl EmbeddedDisplayBackend {
                 fb.present_region(&frame, None)?;
                 Ok(0)
             }
+        }
+    }
+
+    /// Streams an RGBA8 strip directly into the active display backbuffer without a full-frame heap buffer.
+    ///
+    /// For DRM/KMS, call [`Self::flush_frame`] after all strips of a frame have been written.
+    ///
+    /// # Double-Buffer Contract
+    /// Callers using DRM strip streaming **must** overwrite the full viewport before calling
+    /// [`Self::flush_frame`], because `flush_frame()` flips directly without copying or clearing
+    /// stale pixels from frame `N - 2`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on out-of-bounds strip, overflow, short buffer, or driver error.
+    pub fn present_rgba_strip(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) -> Result<(), FormaError> {
+        match self {
+            Self::DrmKms(pipeline) => pipeline.present_rgba_strip(x, y, width, height, rgba),
+            Self::Fbdev(fb) => fb.present_rgba_strip(x, y, width, height, rgba),
+        }
+    }
+
+    /// Completes a strip-streamed frame, flipping DRM/KMS page buffers and waiting for VBlank.
+    ///
+    /// Returns `Ok(0)` for direct `Fbdev` surfaces because strips are written straight into the surface.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if DRM/KMS flip submission or VBlank wait fails.
+    pub fn flush_frame(&mut self) -> Result<u64, FormaError> {
+        match self {
+            Self::DrmKms(pipeline) => pipeline.flush_frame(),
+            Self::Fbdev(_) => Ok(0),
         }
     }
 }
@@ -1620,6 +1840,98 @@ mod tests {
     }
 
     #[test]
+    fn drm_kms_preserves_pending_flip_slot_across_vblank_timeout() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        struct FlakyVblankDrm {
+            wait_outcomes: Vec<Result<u64, DrmDriverError>>,
+            writes: Arc<Mutex<Vec<usize>>>,
+            flips: Arc<Mutex<Vec<u32>>>,
+        }
+        impl DrmDriverOps for FlakyVblankDrm {
+            fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+                Ok(DrmMode {
+                    width: 2,
+                    height: 1,
+                    refresh_hz: 60,
+                    connector_id: 1,
+                    crtc_id: 2,
+                    plane_id: 0,
+                    fb_prop_id: 0,
+                })
+            }
+            fn supports_atomic(&self) -> bool {
+                false
+            }
+            fn create_dumb_pair(
+                &mut self,
+                _w: u32,
+                _h: u32,
+                _bpp: u32,
+            ) -> Result<([u32; 2], usize), DrmDriverError> {
+                Ok(([10, 20], 8))
+            }
+            fn set_crtc(&mut self, _crtc: u32, _conn: u32, _fb: u32) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn submit_atomic_flip(
+                &mut self,
+                _commit: &DrmAtomicCommit,
+            ) -> Result<(), DrmDriverError> {
+                Err(DrmDriverError::AtomicUnsupported)
+            }
+            fn submit_legacy_page_flip(
+                &mut self,
+                _crtc: u32,
+                fb_id: u32,
+                _user_data: u64,
+            ) -> Result<(), DrmDriverError> {
+                self.flips.lock().unwrap().push(fb_id);
+                Ok(())
+            }
+            fn wait_vblank(&mut self, _timeout_ms: u32) -> Result<u64, DrmDriverError> {
+                self.wait_outcomes.remove(0)
+            }
+            fn write_backbuffer_rgba(
+                &mut self,
+                slot: usize,
+                _w: u32,
+                _h: u32,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                self.writes.lock().unwrap().push(slot);
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let flips = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe = DrmKmsPipeline::new(Box::new(FlakyVblankDrm {
+            wait_outcomes: vec![
+                Err(DrmDriverError::Retry), // frame 1 flip queued to slot 1, wait times out
+                Err(DrmDriverError::Retry), // frame 2 blocked draining pending flip
+                Ok(1),                      // frame 3 drains slot 1 -> front=1, writes slot 0
+                Ok(2),                      // frame 3 flip to slot 0 completes
+            ],
+            writes: Arc::clone(&writes),
+            flips: Arc::clone(&flips),
+        }))
+        .unwrap();
+        let rgba = vec![0u8; 2 * 4];
+        assert!(pipe.present_rgba(2, 1, &rgba).is_err());
+        assert_eq!(*writes.lock().unwrap(), vec![1]);
+        assert_eq!(*flips.lock().unwrap(), vec![20]);
+        // Retry while VBlank still pending must not overwrite slot 1.
+        assert!(pipe.present_rgba(2, 1, &rgba).is_err());
+        assert_eq!(*writes.lock().unwrap(), vec![1]);
+        // Once VBlank resolves, slot 1 becomes front and next write targets slot 0.
+        assert_eq!(pipe.present_rgba(2, 1, &rgba).unwrap(), 2);
+        assert_eq!(*writes.lock().unwrap(), vec![1, 0]);
+        assert_eq!(*flips.lock().unwrap(), vec![20, 10]);
+    }
+
+    #[test]
     fn embedded_display_backend_reports_dimensions_for_drm_and_fbdev() {
         struct ModeOnlyDrm {
             width: u32,
@@ -1706,5 +2018,216 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fb_backend.dimensions(), (320, 240));
+    }
+
+    #[test]
+    fn present_rgba_strip_rejects_bounds_overflow_and_short_buffer_and_places_partial_strip() {
+        // 4x3 XRGB8888 with padded stride = 24B (16B active + 8B pad).
+        let mut fb = FbdevSurface::from_memory(4, 3, 24, FbPixelLayout::Xrgb8888).unwrap();
+        // Zero-area strip is a harmless no-op.
+        fb.present_rgba_strip(0, 0, 0, 2, &[]).unwrap();
+        fb.present_rgba_strip(0, 0, 2, 0, &[]).unwrap();
+
+        // Out-of-bounds, u16 coordinate overflow, and truncated RGBA buffer must all fail.
+        let strip_2x2 = [
+            10, 20, 30, 255, 40, 50, 60, 255, // row 0
+            70, 80, 90, 255, 100, 110, 120, 255, // row 1
+        ];
+        assert!(matches!(
+            fb.present_rgba_strip(3, 0, 2, 1, &strip_2x2[..8]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            fb.present_rgba_strip(0, 2, 1, 2, &strip_2x2[..8]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            fb.present_rgba_strip(u16::MAX, 0, 2, 1, &strip_2x2[..8]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            fb.present_rgba_strip(0, u16::MAX, 1, 2, &strip_2x2[..8]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            fb.present_rgba_strip(0, 0, 2, 2, &strip_2x2[..15]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            fb.present_rgba_strip(0, 0, 2, 2, &strip_2x2[..12]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // Partial 2x2 strip placed at (1, 1) must leave neighbors and stride padding zeroed.
+        fb.present_rgba_strip(1, 1, 2, 2, &strip_2x2).unwrap();
+        let mem = fb.memory().unwrap();
+        assert_eq!(&mem[0..24], &[0u8; 24]);
+        // Row 1: x=0 zero, x=1 (30,20,10,FF), x=2 (60,50,40,FF), x=3 zero, pad zero.
+        assert_eq!(&mem[24..28], &[0, 0, 0, 0]);
+        assert_eq!(&mem[28..32], &[30, 20, 10, 0xFF]);
+        assert_eq!(&mem[32..36], &[60, 50, 40, 0xFF]);
+        assert_eq!(&mem[36..48], &[0u8; 12]);
+        // Row 2: x=0 zero, x=1 (90,80,70,FF), x=2 (120,110,100,FF), x=3 zero, pad zero.
+        assert_eq!(&mem[48..52], &[0, 0, 0, 0]);
+        assert_eq!(&mem[52..56], &[90, 80, 70, 0xFF]);
+        assert_eq!(&mem[56..60], &[120, 110, 100, 0xFF]);
+        assert_eq!(&mem[60..72], &[0u8; 12]);
+    }
+
+    #[test]
+    fn drm_backend_streams_multiple_strips_into_single_backbuffer_before_flush() {
+        use std::sync::{Arc, Mutex};
+
+        type StripWriteLog = Arc<Mutex<Vec<(usize, u16, u16, u16, u16)>>>;
+
+        struct StripStubDrm {
+            writes: StripWriteLog,
+            flips: Arc<Mutex<Vec<u32>>>,
+            vblank_seq: u64,
+            enable_strip: bool,
+        }
+        impl DrmDriverOps for StripStubDrm {
+            fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+                Ok(DrmMode {
+                    width: 4,
+                    height: 4,
+                    refresh_hz: 60,
+                    connector_id: 1,
+                    crtc_id: 2,
+                    plane_id: 0,
+                    fb_prop_id: 0,
+                })
+            }
+            fn supports_atomic(&self) -> bool {
+                false
+            }
+            fn create_dumb_pair(
+                &mut self,
+                width: u32,
+                _height: u32,
+                _bpp: u32,
+            ) -> Result<([u32; 2], usize), DrmDriverError> {
+                Ok(([10, 20], (width * 4) as usize))
+            }
+            fn submit_atomic_flip(
+                &mut self,
+                _commit: &DrmAtomicCommit,
+            ) -> Result<(), DrmDriverError> {
+                Err(DrmDriverError::AtomicUnsupported)
+            }
+            fn submit_legacy_page_flip(
+                &mut self,
+                _crtc_id: u32,
+                fb_id: u32,
+                _user_data: u64,
+            ) -> Result<(), DrmDriverError> {
+                self.flips.lock().unwrap().push(fb_id);
+                Ok(())
+            }
+            fn wait_vblank(&mut self, _timeout_ms: u32) -> Result<u64, DrmDriverError> {
+                self.vblank_seq += 1;
+                Ok(self.vblank_seq)
+            }
+            fn write_backbuffer_rgba(
+                &mut self,
+                _slot: usize,
+                _w: u32,
+                _h: u32,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn write_backbuffer_rgba_strip(
+                &mut self,
+                slot: usize,
+                x: u16,
+                y: u16,
+                width: u16,
+                height: u16,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                if !self.enable_strip {
+                    return Err(DrmDriverError::Io(38));
+                }
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((slot, x, y, width, height));
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let flips = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = EmbeddedDisplayBackend::open_with_probes(
+            |_| {
+                Ok(Box::new(StripStubDrm {
+                    writes: Arc::clone(&writes),
+                    flips: Arc::clone(&flips),
+                    vblank_seq: 0,
+                    enable_strip: true,
+                }))
+            },
+            |_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "unused".into(),
+                })
+            },
+        )
+        .unwrap();
+
+        // Flush with no written strips is a no-op.
+        assert_eq!(backend.flush_frame().unwrap(), 0);
+        assert!(flips.lock().unwrap().is_empty());
+
+        let strip = vec![255u8; 4 * 2 * 4];
+        // Invalid strip rejected before touching driver.
+        assert!(matches!(
+            backend.present_rgba_strip(0, 3, 4, 2, &strip),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            backend.present_rgba_strip(0, 0, 4, 2, &strip[..strip.len() - 1]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(writes.lock().unwrap().is_empty());
+
+        // Two strips of frame 1 target slot 1 with zero flips until flush_frame().
+        backend.present_rgba_strip(0, 0, 4, 2, &strip).unwrap();
+        backend.present_rgba_strip(0, 2, 4, 2, &strip).unwrap();
+        assert!(flips.lock().unwrap().is_empty());
+        assert_eq!(backend.flush_frame().unwrap(), 1);
+        assert_eq!(*flips.lock().unwrap(), vec![20]);
+
+        // Frame 2 writes to slot 0 after slot 1 becomes front.
+        backend.present_rgba_strip(0, 0, 4, 2, &strip).unwrap();
+        assert_eq!(backend.flush_frame().unwrap(), 2);
+        assert_eq!(*flips.lock().unwrap(), vec![20, 10]);
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(1, 0, 0, 4, 2), (1, 0, 2, 4, 2), (0, 0, 0, 4, 2)]
+        );
+
+        // Driver without strip support fails honestly instead of dropping pixels.
+        let mut unsupported = EmbeddedDisplayBackend::open_with_probes(
+            |_| {
+                Ok(Box::new(StripStubDrm {
+                    writes: Arc::new(Mutex::new(Vec::new())),
+                    flips: Arc::new(Mutex::new(Vec::new())),
+                    vblank_seq: 0,
+                    enable_strip: false,
+                }))
+            },
+            |_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "unused".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            unsupported.present_rgba_strip(0, 0, 4, 2, &strip),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }

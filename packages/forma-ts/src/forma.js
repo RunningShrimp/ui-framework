@@ -1493,6 +1493,49 @@
       lastError: function () {
         return lastErrorMessage;
       },
+      requestApproval: function (name) {
+        if (typeof wasmHost.request_approval === "function") {
+          try {
+            const rc = wasmHost.request_approval(String(name));
+            if (typeof rc === "number" && Number.isInteger(rc) && rc >= 0) {
+              lastErrorMessage = "";
+              return rc;
+            }
+            if (typeof rc === "number" && Number.isInteger(rc) && rc < 0) {
+              if (!lastErrorMessage) {
+                lastErrorMessage = "HITL approval request failed with code " + String(rc);
+              }
+              return -1;
+            }
+            lastErrorMessage = "HITL approval host returned invalid request id: " + String(rc);
+            return -1;
+          } catch (err) {
+            lastErrorMessage =
+              String((err && err.message) || err) || "HITL approval request failed";
+            return -1;
+          }
+        }
+        lastErrorMessage = "HITL approval host unavailable for action '" + String(name) + "'";
+        return -1;
+      },
+      pendingApprovals: function () {
+        if (typeof wasmHost.pending_approvals === "function") {
+          try {
+            const count = wasmHost.pending_approvals();
+            if (typeof count === "number" && Number.isInteger(count) && count >= 0) {
+              lastErrorMessage = "";
+              return count;
+            }
+            lastErrorMessage = "HITL pending_approvals returned invalid count: " + String(count);
+            return 0;
+          } catch (err) {
+            lastErrorMessage =
+              String((err && err.message) || err) || "HITL pending_approvals failed";
+            return 0;
+          }
+        }
+        return 0;
+      },
       dispatchEvents: dispatchEvents,
       dispatchActions: dispatchEvents,
     };
@@ -1545,12 +1588,9 @@
     }
 
     function approve(id) {
-      const rc = global.forma.confirmApproval(id);
-      if (rc < 0) throw new Error(global.forma.lastError());
-      const entry = pending.get(id);
-      pending.delete(id);
-      if (!entry) throw new Error("no pending action for request " + id);
-      return entry.action.run(entry.payload);
+      throw new Error(
+        "HITL approval request " + id + " must be confirmed by the Rust host, not from JS"
+      );
     }
 
     return { meta, invokeFromUser, invokeFromAgent, approve };

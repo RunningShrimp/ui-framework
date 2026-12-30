@@ -11,9 +11,13 @@ use forma_runtime::{EngineInput, FrameEngine, HitlLedger};
 use forma_rust_dsl::mount::{bind, mount, sync_semantics};
 use forma_rust_dsl::prelude::View;
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::HitlApprovalCard;`.
-use super::HitlApprovalCard;
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::HitlApprovalCard;
 
 #[test]
 fn hitl_approval_card_blocks_agent_allows_human() {

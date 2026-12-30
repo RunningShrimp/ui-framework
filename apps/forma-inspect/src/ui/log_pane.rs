@@ -6,18 +6,30 @@ use forma_rust_dsl::{
     LogViewer, RichSpan, Text, View,
 };
 use forma_syntax::SyntaxTheme;
-use serde_json::Value;
 
 use crate::domain::{ProtocolLogLevel, filter_tool_calls};
 use crate::ui::{InspectAppState, ToolCallCard, ToolStatus};
 
+#[cfg(feature = "mcp")]
+pub use forma_ax::genui::{
+    A2uiSandboxReport, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH, MAX_GENUI_NODES,
+    TRUST_CATALOG, validate_a2ui_jsonl,
+};
+
 /// Maximum nodes permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 pub const MAX_GENUI_NODES: usize = 150;
 /// Maximum nesting depth permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 pub const MAX_GENUI_DEPTH: usize = 16;
+/// Maximum total payload size in bytes permitted inside an A2UI 1.0 sandbox payload (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
+pub const MAX_GENUI_BYTES: usize = 64 * 1024;
 /// Diagnostic code emitted when an A2UI destructive action requires HITL gating (`EI-07`).
+#[cfg(not(feature = "mcp"))]
 pub const DIAG_EI07_HITL_GATED: &str = "DIAG_EI07_HITL_GATED";
 /// Component allowlist for zero-iframe A2UI 1.0 sandbox preview.
+#[cfg(not(feature = "mcp"))]
 pub const TRUST_CATALOG: &[&str] = &[
     "Column",
     "Row",
@@ -29,9 +41,10 @@ pub const TRUST_CATALOG: &[&str] = &[
 ];
 
 /// Validation summary emitted by the A2UI 1.0 JSONL sandbox (`FI-FD6`).
+#[cfg(not(feature = "mcp"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A2uiSandboxReport {
-    /// Accepted component count (`<= MAX_GENUI_NODES`).
+    /// Accepted component count (`<= MAX_GENUI_NODES`), counting nested nodes.
     pub accepted_nodes: usize,
     /// Diagnostic messages (rejections and `DIAG_EI07_HITL_GATED` warnings).
     pub diagnostics: Vec<String>,
@@ -39,77 +52,14 @@ pub struct A2uiSandboxReport {
     pub preview_labels: Vec<String>,
 }
 
-/// Validate A2UI 1.0 JSONL lines against [`TRUST_CATALOG`], node/depth limits, and `EI-07`.
+/// Fail-closed stub when built without the `mcp` feature (which supplies `forma_ax::genui`).
+#[cfg(not(feature = "mcp"))]
 #[must_use]
-pub fn validate_a2ui_jsonl(source: &str) -> A2uiSandboxReport {
-    let mut accepted_nodes = 0usize;
-    let mut diagnostics = Vec::new();
-    let mut preview_labels = Vec::new();
-
-    for (idx, raw) in source.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if accepted_nodes >= MAX_GENUI_NODES {
-            diagnostics.push(format!(
-                "line {line_no}: exceeded MAX_GENUI_NODES={MAX_GENUI_NODES}"
-            ));
-            break;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            diagnostics.push(format!("line {line_no}: malformed JSONL isolated"));
-            continue;
-        };
-        let depth = measure_depth(&value);
-        if depth > MAX_GENUI_DEPTH {
-            diagnostics.push(format!(
-                "line {line_no}: depth {depth} > MAX_GENUI_DEPTH={MAX_GENUI_DEPTH}"
-            ));
-            continue;
-        }
-        let comp = value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown");
-        if !TRUST_CATALOG.contains(&comp) {
-            diagnostics.push(format!(
-                "line {line_no}: component `{comp}` blocked by TrustCatalog"
-            ));
-            continue;
-        }
-        if value
-            .get("destructive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            diagnostics.push(format!(
-                "line {line_no}: {DIAG_EI07_HITL_GATED} destructive `{comp}` routed through HITL"
-            ));
-        }
-        let label = value
-            .get("title")
-            .or_else(|| value.get("text"))
-            .or_else(|| value.get("label"))
-            .and_then(Value::as_str)
-            .unwrap_or(comp);
-        preview_labels.push(format!("{comp}: {label}"));
-        accepted_nodes += 1;
-    }
-
+pub fn validate_a2ui_jsonl(_source: &str) -> A2uiSandboxReport {
     A2uiSandboxReport {
-        accepted_nodes,
-        diagnostics,
-        preview_labels,
-    }
-}
-
-fn measure_depth(val: &Value) -> usize {
-    match val {
-        Value::Array(items) => 1 + items.iter().map(measure_depth).max().unwrap_or(0),
-        Value::Object(map) => 1 + map.values().map(measure_depth).max().unwrap_or(0),
-        _ => 1,
+        accepted_nodes: 0,
+        diagnostics: vec![String::from("A2UI sandbox validation requires mcp feature")],
+        preview_labels: Vec::new(),
     }
 }
 
@@ -260,4 +210,135 @@ pub fn build_a2ui_pane(state: &InspectAppState) -> View {
         card = card.push(Badge::new(diag.clone()).tone(tone));
     }
     card.into()
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a2ui_blocks_nested_disallowed_children_and_counts_tree_nodes() {
+        let nested_bad = r#"{"type":"Card","children":[{"type":"Column","children":[{"type":"Script","src":"evil"}]}]}"#;
+        let bad_report = validate_a2ui_jsonl(nested_bad);
+        assert_eq!(bad_report.accepted_nodes, 0);
+        assert!(bad_report.preview_labels.is_empty());
+        assert!(
+            bad_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("TrustCatalog"))
+        );
+
+        let nested_ok = r#"{"type":"Card","title":"Summary","children":[{"type":"Text","text":"Ongoing"},{"type":"Badge","label":"Loading data"}]}"#;
+        let ok_report = validate_a2ui_jsonl(nested_ok);
+        assert_eq!(ok_report.accepted_nodes, 3);
+        assert_eq!(ok_report.preview_labels.len(), 3);
+        assert!(ok_report.diagnostics.is_empty());
+
+        let nested_in_prop = r#"{"type":"Card","props":{"footer":{"type":"Iframe"}}}"#;
+        let prop_report = validate_a2ui_jsonl(nested_in_prop);
+        assert_eq!(prop_report.accepted_nodes, 0);
+        assert!(
+            prop_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("TrustCatalog"))
+        );
+    }
+
+    #[test]
+    fn a2ui_blocks_xss_schemes_and_event_handlers_case_insensitively() {
+        for payload in [
+            r#"{"type":"Text","text":"<ScRiPt>alert(1)</script>"}"#,
+            r#"{"type":"Text","text":"<IFRAME src=x>"}"#,
+            r#"{"type":"Button","label":"Go","href":"JaVa\tScRiPt:alert(1)"}"#,
+            r#"{"type":"Text","text":"DATA:text/html,boom"}"#,
+            r#"{"type":"Button","label":"Click","onClick":"run()"}"#,
+            r#"{"type":"Card","props":{"ONERROR":"boom"}}"#,
+            r#"{"type":"Text","text":"<img onError = alert(1)>"}"#,
+        ] {
+            let report = validate_a2ui_jsonl(payload);
+            assert_eq!(
+                report.accepted_nodes, 0,
+                "expected payload to be rejected: {payload}"
+            );
+            assert!(
+                report.preview_labels.is_empty(),
+                "rejected payload leaked preview label: {payload}"
+            );
+            assert!(
+                !report.diagnostics.is_empty(),
+                "expected diagnostic for payload: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn a2ui_blocks_destructive_items_instead_of_accepting_them() {
+        let top = r#"{"type":"Button","label":"Delete","destructive":true}"#;
+        let top_report = validate_a2ui_jsonl(top);
+        assert_eq!(top_report.accepted_nodes, 0);
+        assert!(top_report.preview_labels.is_empty());
+        assert!(
+            top_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(DIAG_EI07_HITL_GATED))
+        );
+
+        let nested =
+            r#"{"type":"Card","children":[{"type":"Button","label":"Wipe","destructive":true}]}"#;
+        let nested_report = validate_a2ui_jsonl(nested);
+        assert_eq!(nested_report.accepted_nodes, 0);
+        assert!(nested_report.preview_labels.is_empty());
+        assert!(
+            nested_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(DIAG_EI07_HITL_GATED))
+        );
+    }
+
+    #[test]
+    fn a2ui_enforces_byte_node_and_depth_caps() {
+        let huge = format!(
+            "{{\"type\":\"Text\",\"text\":\"{}\"}}",
+            "x".repeat(MAX_GENUI_BYTES + 1)
+        );
+        let huge_report = validate_a2ui_jsonl(&huge);
+        assert_eq!(huge_report.accepted_nodes, 0);
+        assert!(
+            huge_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("MAX_GENUI_BYTES"))
+        );
+
+        let children = (0..MAX_GENUI_NODES)
+            .map(|i| format!("{{\"type\":\"Text\",\"text\":\"n{i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let too_many = format!("{{\"type\":\"Column\",\"children\":[{children}]}}");
+        let node_report = validate_a2ui_jsonl(&too_many);
+        assert_eq!(node_report.accepted_nodes, 0);
+        assert!(
+            node_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("MAX_GENUI_NODES"))
+        );
+
+        let mut deep = String::from(r#"{"type":"Text","text":"leaf"}"#);
+        for _ in 0..MAX_GENUI_DEPTH {
+            deep = format!(r#"{{"type":"Column","children":[{deep}]}}"#);
+        }
+        let depth_report = validate_a2ui_jsonl(&deep);
+        assert_eq!(depth_report.accepted_nodes, 0);
+        assert!(
+            depth_report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("MAX_GENUI_DEPTH"))
+        );
+    }
 }

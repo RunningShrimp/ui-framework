@@ -1,9 +1,12 @@
+[workspace]
+
 [package]
 name = "forma-uniffi"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+publish = false
 description = "FormaUI unified multi-language UniFFI binding and cross-language layout engine (ADR-019)"
 repository = "https://github.com/RunningShrimp/ui-framework"
 readme = "../../README.md"
@@ -32,5 +35,10 @@ forma-design = { version = "0.1.0", path = "../../crates/forma-design" }
 forma-runtime = { version = "0.1.0", path = "../../crates/forma-runtime" }
 serde_json = "1"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

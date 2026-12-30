@@ -10,9 +10,13 @@ use forma_layout::Size;
 use forma_runtime::{CustomPaint, FrameEngine};
 use forma_rust_dsl::prelude::{Element, View, mount, sync_mounted};
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::*;`.
-use super::{
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::{
     BarChart, DonutChart, DonutSegment, Gauge, LevelMeter, LineChart, LineSeries,
     RealtimeSparkline, Sparkline, WaveformView,
 };

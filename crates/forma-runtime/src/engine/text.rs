@@ -11,6 +11,9 @@ use forma_layout::{LeafSpan, Size, Style};
 
 use super::FrameEngine;
 use crate::bridge::{text_spans_at_scale, text_style_at_scale};
+use crate::modifier::{
+    CursorKind, LiveRegion, ModifierOp, ModifierTransition, RadiusSpec, VisualStateSelector,
+};
 use crate::paint::CustomPaint;
 use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
 use crate::visual::NodeTokenInfo;
@@ -23,6 +26,12 @@ impl FrameEngine {
     /// 创建节点。
     pub fn create_node(&mut self) -> NodeId {
         self.scene.create_node()
+    }
+
+    /// 在允许树结构变更的相位内创建节点(P3–P7 返回 `GuardViolation`)。
+    pub fn try_create_node(&mut self) -> Result<NodeId, FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        Ok(self.scene.create_node())
     }
 
     /// 插入子节点。
@@ -47,6 +56,10 @@ impl FrameEngine {
         self.scheduler.check_tree_mutation()?;
         let collected = self.scene.collect_subtree(root)?;
         let count = collected.len();
+        let mut removed = NodeTable::new();
+        for &node in &collected {
+            removed.insert(node, ());
+        }
         let mut protected_removed = false;
         let current_focus = self.ax.focus();
         for &node in &collected {
@@ -55,8 +68,14 @@ impl FrameEngine {
             self.editor.remove_node(node);
             self.state_store.remove_all_for_node(node);
             self.cache.remove_node(node);
-            self.geometry.remove_node(node);
             self.command_handlers.remove(node);
+            self.cursors.remove(node);
+            self.focusables.remove(node);
+            self.focus_orders.remove(node);
+            self.ax_live_regions.remove(node);
+            self.node_transitions.remove(node);
+            self.when_states.remove(node);
+            self.agent_actions.remove(node);
             let _ = self.ax.unregister(node);
             self.bus.remove_node_listeners(node);
             self.input.clear_if_captured(node);
@@ -67,6 +86,7 @@ impl FrameEngine {
                 protected_removed = true;
             }
         }
+        self.geometry.remove_nodes(&collected, &removed);
         if protected_removed {
             self.bus.disarm_approval_shield();
             if !self.protected_nodes.is_empty() {
@@ -75,17 +95,20 @@ impl FrameEngine {
         }
         if self
             .last_layout_root
-            .is_some_and(|r| collected.contains(&r))
+            .is_some_and(|r| removed.get(r).is_some())
         {
             self.last_layout_root = None;
         }
         if self
             .last_geometry_root
-            .is_some_and(|r| collected.contains(&r))
+            .is_some_and(|r| removed.get(r).is_some())
         {
             self.last_geometry_root = None;
         }
-        if self.last_scene_root.is_some_and(|r| collected.contains(&r)) {
+        if self
+            .last_scene_root
+            .is_some_and(|r| removed.get(r).is_some())
+        {
             self.last_scene_root = None;
             self.has_valid_scene = false;
             self.last_scene = None;
@@ -93,13 +116,13 @@ impl FrameEngine {
         let top_trap_removed = self
             .focus_trap_stack
             .last()
-            .is_some_and(|(trap, _)| collected.contains(trap));
-        let focus_cleared_by_unmount = current_focus.is_some_and(|f| collected.contains(&f));
+            .is_some_and(|(trap, _)| removed.get(*trap).is_some());
+        let focus_cleared_by_unmount = current_focus.is_some_and(|f| removed.get(f).is_some());
         let mut restored_focus: Option<NodeId> = None;
         if top_trap_removed {
             // 连续卸载栈顶焦点陷阱时,取最外层被弹出陷阱保存的打开前焦点。
             while let Some((trap, saved)) = self.focus_trap_stack.last().copied() {
-                if collected.contains(&trap) {
+                if removed.get(trap).is_some() {
                     self.focus_trap_stack.pop();
                     restored_focus = saved;
                 } else {
@@ -108,22 +131,31 @@ impl FrameEngine {
             }
         }
         self.focus_trap_stack
-            .retain(|(trap, _)| !collected.contains(trap));
+            .retain(|(trap, _)| removed.get(*trap).is_none());
         if top_trap_removed
             && (focus_cleared_by_unmount || self.ax.focus().is_none())
             && let Some(saved) = restored_focus
-            && !collected.contains(&saved)
+            && removed.get(saved).is_none()
             && self.ax.is_registered(saved)
         {
             let _ = self.ax.set_focus(Some(saved));
         }
-        self.overlay_stack
-            .retain(|entry| !collected.contains(&entry.node));
+        self.overlay_stack.retain_mut(|entry| {
+            if removed.get(entry.node).is_some() {
+                return false;
+            }
+            if entry.anchor.is_some_and(|a| removed.get(a).is_some()) {
+                entry.anchor = None;
+            }
+            true
+        });
         self.trapped_overlay_nodes
-            .retain(|node, _| !collected.contains(&node));
-        // 清理已卸载节点的积压手势结果,防止调用方拿到悬垂 NodeId。
+            .retain(|node, _| removed.get(node).is_none());
+        // 清理已卸载节点的积压手势结果与指针按键事件,防止调用方拿到悬垂 NodeId。
         self.pending_gesture_outcomes
-            .retain(|outcome| !collected.contains(&outcome.node()));
+            .retain(|outcome| removed.get(outcome.node()).is_none());
+        self.pending_pointer_buttons
+            .retain(|(hit, _, _, _)| hit.is_none_or(|n| removed.get(n).is_none()));
         self.scene.remove_subtree_nodes(root, &collected)?;
         Ok(count)
     }
@@ -182,6 +214,293 @@ impl FrameEngine {
         intent: Option<ActionIntent>,
     ) -> Result<(), FormaError> {
         self.scene.set_action_intent(node, intent)
+    }
+
+    /// 设置节点自身不透明度(`[0.0, 1.0]`;非有限值忽略,`1.0` 移除稀疏项)。
+    pub fn set_opacity(&mut self, node: NodeId, opacity: f32) {
+        if self.visual.set_opacity(node, opacity) {
+            self.scene.mark_geometry_dirty();
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点自身不透明度(默认 `1.0`)。
+    #[must_use]
+    pub fn opacity(&self, node: NodeId) -> f32 {
+        self.visual.node_opacity(node)
+    }
+
+    /// 设置或清除节点同父绘制层级(`z_index`,未设置视为 `0`)。
+    pub fn set_z_index(&mut self, node: NodeId, z_index: Option<i16>) {
+        let changed = match z_index {
+            Some(z) => self.scene.z_indices.insert(node, z) != Some(z),
+            None => self.scene.z_indices.remove(node).is_some(),
+        };
+        if changed {
+            self.scene.mark_geometry_dirty();
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点显式绘制层级(`z_index`)。
+    #[must_use]
+    pub fn z_index(&self, node: NodeId) -> Option<i16> {
+        self.scene.z_indices.get(node).copied()
+    }
+
+    /// 设置或清除节点行宽字符上限(`EI-03`,布局阶段钳制 `max_size.width`)。
+    pub fn set_content_clamp_ch(&mut self, node: NodeId, max_ch: Option<u16>) {
+        let changed = match max_ch {
+            Some(ch) => self.scene.content_clamps.insert(node, ch) != Some(ch),
+            None => self.scene.content_clamps.remove(node).is_some(),
+        };
+        if changed {
+            self.scene.mark_layout_node_dirty(node);
+        }
+    }
+
+    /// 查询节点行宽字符上限(`content_clamp_ch`)。
+    #[must_use]
+    pub fn content_clamp_ch(&self, node: NodeId) -> Option<u16> {
+        self.scene.content_clamps.get(node).copied()
+    }
+
+    /// 设置或清除节点指针光标形状。
+    pub fn set_cursor(&mut self, node: NodeId, cursor: Option<CursorKind>) {
+        match cursor {
+            Some(c) => {
+                self.cursors.insert(node, c);
+            }
+            None => {
+                self.cursors.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点自身显式光标形状。
+    #[must_use]
+    pub fn cursor(&self, node: NodeId) -> Option<CursorKind> {
+        self.cursors.get(node).copied()
+    }
+
+    /// 沿节点向祖先链解析生效光标形状(未声明时回退 [`CursorKind::Default`])。
+    #[must_use]
+    pub fn effective_cursor(&self, node: NodeId) -> CursorKind {
+        let mut cursor = Some(node);
+        while let Some(cur) = cursor {
+            if let Some(kind) = self.cursors.get(cur).copied() {
+                return kind;
+            }
+            cursor = self.scene.tree.parent(cur).ok().flatten();
+        }
+        CursorKind::Default
+    }
+
+    /// 设置或清除节点显式可聚焦覆盖(`None` 回退至 `Role::is_interactive()`)。
+    pub fn set_focusable(&mut self, node: NodeId, focusable: Option<bool>) {
+        match focusable {
+            Some(flag) => {
+                self.focusables.insert(node, flag);
+            }
+            None => {
+                self.focusables.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点显式可聚焦覆盖。
+    #[must_use]
+    pub fn focusable(&self, node: NodeId) -> Option<bool> {
+        self.focusables.get(node).copied()
+    }
+
+    /// 设置或清除节点 Tab 焦点顺序权重(升序排列,未设置视为 `0`)。
+    pub fn set_focus_order(&mut self, node: NodeId, order: Option<i16>) {
+        match order {
+            Some(weight) => {
+                self.focus_orders.insert(node, weight);
+            }
+            None => {
+                self.focus_orders.remove(node);
+            }
+        }
+    }
+
+    /// 查询节点 Tab 焦点顺序权重。
+    #[must_use]
+    pub fn focus_order(&self, node: NodeId) -> Option<i16> {
+        self.focus_orders.get(node).copied()
+    }
+
+    /// 设置或清除节点无障碍实时播报策略(`ax_live`)。
+    pub fn set_ax_live(&mut self, node: NodeId, live: Option<LiveRegion>) {
+        let changed = match live {
+            Some(region) => self.ax_live_regions.insert(node, region) != Some(region),
+            None => self.ax_live_regions.remove(node).is_some(),
+        };
+        if changed {
+            let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+        }
+    }
+
+    /// 查询节点无障碍实时播报策略。
+    #[must_use]
+    pub fn ax_live(&self, node: NodeId) -> Option<LiveRegion> {
+        self.ax_live_regions.get(node).copied()
+    }
+
+    /// 查询全部已配置 `ax_live` 的 `(NodeId, LiveRegion)` 列表(无借用生命周期)。
+    #[must_use]
+    pub fn ax_live_entries(&self) -> Vec<(NodeId, LiveRegion)> {
+        let mut out = Vec::with_capacity(self.ax_live_regions.len());
+        self.ax_live_regions
+            .for_each(|node, &region| out.push((node, region)));
+        out
+    }
+
+    /// 设置节点声明式过渡列表(空列表自动移除稀疏项)。
+    pub fn set_transitions(&mut self, node: NodeId, transitions: Vec<ModifierTransition>) {
+        if transitions.is_empty() {
+            self.node_transitions.remove(node);
+        } else {
+            self.node_transitions.insert(node, transitions);
+        }
+    }
+
+    /// 查询节点声明式过渡列表(owned 副本)。
+    #[must_use]
+    pub fn transitions(&self, node: NodeId) -> Vec<ModifierTransition> {
+        self.node_transitions.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 设置节点条件视觉状态覆盖列表(空列表自动移除稀疏项)。
+    pub fn set_when_state(
+        &mut self,
+        node: NodeId,
+        rules: Vec<(VisualStateSelector, Vec<ModifierOp>)>,
+    ) {
+        if rules.is_empty() {
+            if self.when_states.remove(node).is_some() {
+                self.scene.mark_paint_dirty();
+            }
+        } else {
+            self.when_states.insert(node, rules);
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点条件视觉状态覆盖列表(owned 副本)。
+    #[must_use]
+    pub fn when_state(&self, node: NodeId) -> Vec<(VisualStateSelector, Vec<ModifierOp>)> {
+        self.when_states.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 返回节点当前由无障碍/焦点状态推导出的活跃视觉状态选择器。
+    ///
+    /// 当前仅实时跟踪 `Focused`、`Disabled`、`Selected`、`Checked`；
+    /// `Hovered`、`Pressed`、`Error` 暂不由 `FrameEngine` 维护，通过
+    /// `UiCommandExecutor::unapplied_modifiers` 报告 `"when_state"`。
+    #[must_use]
+    pub fn active_visual_states(&self, node: NodeId) -> Vec<VisualStateSelector> {
+        let mut active = Vec::new();
+        if self.ax.focus() == Some(node) {
+            active.push(VisualStateSelector::Focused);
+        }
+        if let Ok(states) = self.ax.states(node) {
+            if states.intersects(AxStates::DISABLED) {
+                active.push(VisualStateSelector::Disabled);
+            }
+            if states.intersects(AxStates::SELECTED) {
+                active.push(VisualStateSelector::Selected);
+            }
+            if states.intersects(AxStates::CHECKED) {
+                active.push(VisualStateSelector::Checked);
+            }
+        }
+        active
+    }
+
+    /// 按声明序解析节点在指定活跃视觉状态集合下命中的修饰操作。
+    #[must_use]
+    pub fn resolve_when_state_ops(
+        &self,
+        node: NodeId,
+        active: &[VisualStateSelector],
+    ) -> Vec<ModifierOp> {
+        let Some(rules) = self.when_states.get(node) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (selector, ops) in rules {
+            if active.contains(selector) {
+                out.extend(ops.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// 判断节点 `when_state` 规则中是否包含当前 `FrameEngine` 尚未实时支持的选择器或操作。
+    ///
+    /// 必须与 `engine/paint.rs::record_node_items` 实时消费集合保持一致。
+    #[must_use]
+    pub(crate) fn when_state_has_unbacked(
+        rules: &[(VisualStateSelector, Vec<ModifierOp>)],
+    ) -> bool {
+        rules.iter().any(|(selector, ops)| {
+            let backed_selector = matches!(
+                selector,
+                VisualStateSelector::Focused
+                    | VisualStateSelector::Disabled
+                    | VisualStateSelector::Selected
+                    | VisualStateSelector::Checked
+            );
+            !backed_selector
+                || ops.iter().any(|op| {
+                    !matches!(op, ModifierOp::Opacity(v) if v.is_finite())
+                        && !matches!(
+                            op,
+                            ModifierOp::Background(_)
+                                | ModifierOp::Foreground(_)
+                                | ModifierOp::Border(_)
+                                | ModifierOp::CornerRadius(RadiusSpec::Explicit(_))
+                                | ModifierOp::Shadow(_)
+                        )
+                })
+        })
+    }
+
+    /// 设置节点 Agent 工具动作列表(空列表自动移除稀疏项)。
+    pub fn set_agent_actions(
+        &mut self,
+        node: NodeId,
+        actions: Vec<(String, String, forma_kernel::RiskTier)>,
+    ) {
+        if actions.is_empty() {
+            if self.agent_actions.remove(node).is_some() {
+                let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+            }
+        } else {
+            self.agent_actions.insert(node, actions);
+            let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
+        }
+    }
+
+    /// 查询节点 Agent 工具动作列表(owned 副本)。
+    #[must_use]
+    pub fn agent_actions(&self, node: NodeId) -> Vec<(String, String, forma_kernel::RiskTier)> {
+        self.agent_actions.get(node).cloned().unwrap_or_default()
+    }
+
+    /// 查询全部已配置 Agent 工具动作的扁平列表(无借用生命周期)。
+    #[must_use]
+    pub fn agent_action_entries(&self) -> Vec<(NodeId, String, String, forma_kernel::RiskTier)> {
+        let mut out = Vec::new();
+        self.agent_actions.for_each(|node, list| {
+            for (name, description, risk) in list {
+                out.push((node, name.clone(), description.clone(), *risk));
+            }
+        });
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -672,10 +991,55 @@ impl FrameEngine {
         (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
     }
 
+    /// 动态注册字体字节(如 Web/按需加载字体),并失效字形/布局/绘制缓存以在下一帧生效。
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.text.register_font_data(data);
+        self.editor.glyph_keys.clear();
+        self.editor.glyph_runs.clear();
+        self.editor.text_backgrounds.clear();
+        self.editor.text_underlines.clear();
+        self.editor.registered_font_ids.clear();
+        self.cache.clear();
+        self.scene.mark_structure_dirty();
+    }
+
     /// 返回渲染后端字体字节注册失败累计次数（诊断面，不静默吞错）。
     #[must_use]
     pub const fn font_register_failures(&self) -> u64 {
         self.editor.font_register_failures
+    }
+
+    /// 将当前引擎已知且已录制场景引用的字体字节同步至 [`PresentTarget`]
+    /// （供 `PresentFrame::SceneDirect` 后端在渲染 `SceneItem::GlyphRun` 前完成注册）。
+    ///
+    /// # Errors
+    /// 目标后端拒绝注册任一字体字节时返回 [`FormaError`]。
+    pub fn sync_fonts_to_target(
+        &self,
+        target: &mut dyn crate::present::PresentTarget,
+    ) -> Result<(), FormaError> {
+        let mut ids: Vec<u64> = Vec::new();
+        for &font_id in &self.editor.registered_font_ids {
+            if font_id != 0 && !ids.contains(&font_id) {
+                ids.push(font_id);
+            }
+        }
+        if let Some(scene) = self.last_scene.as_deref() {
+            for item in &scene.items {
+                if let forma_kernel::SceneItem::GlyphRun { run, .. } = item
+                    && run.font_id != 0
+                    && !ids.contains(&run.font_id)
+                {
+                    ids.push(run.font_id);
+                }
+            }
+        }
+        for font_id in ids {
+            if let Some(bytes) = self.text.font_bytes(font_id) {
+                target.register_font_bytes(font_id, bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
@@ -695,9 +1059,6 @@ impl FrameEngine {
             .retain(|n, _| active.get(n).is_some());
         self.editor
             .glyph_runs
-            .retain(|n, _| active.get(n).is_some());
-        self.editor
-            .glyph_colors
             .retain(|n, _| active.get(n).is_some());
         self.editor
             .text_backgrounds
@@ -751,7 +1112,6 @@ impl FrameEngine {
             } else {
                 self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
                 self.editor.glyph_runs.remove(node);
-                self.editor.glyph_colors.remove(node);
                 self.editor.text_backgrounds.remove(node);
                 self.editor.text_underlines.remove(node);
                 let shaped = self.text.shape_glyph_runs(
@@ -967,5 +1327,101 @@ impl FrameEngine {
         let node = self.focused_text_target()?;
         let rect = self.editor.caret_rects.get(node).copied()?;
         Some((node, rect))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use forma_kernel::FramePhase;
+
+    use super::*;
+
+    #[test]
+    fn try_create_node_rejects_p3_through_p7_and_allows_other_phases() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 100.0,
+        });
+        let initial_node = engine.try_create_node().unwrap();
+        assert!(engine.tree().flags(initial_node).is_ok());
+
+        for guarded in [
+            FramePhase::LayoutTextCoPass,
+            FramePhase::ErgonomicGeometryGuard,
+            FramePhase::IncrementalPaintScene,
+            FramePhase::GpuSubmitHeadless,
+            FramePhase::SemanticSyncTelemetry,
+        ] {
+            let mut phase_engine = FrameEngine::new(Size {
+                width: 100.0,
+                height: 100.0,
+            });
+            phase_engine.begin_frame_guard().unwrap();
+            for phase in [
+                FramePhase::ReactiveFlush,
+                FramePhase::TreeAdaptiveResolve,
+                FramePhase::LayoutTextCoPass,
+                FramePhase::ErgonomicGeometryGuard,
+                FramePhase::IncrementalPaintScene,
+                FramePhase::GpuSubmitHeadless,
+                FramePhase::SemanticSyncTelemetry,
+            ] {
+                phase_engine.advance_phase_guard(phase).unwrap();
+                if phase == guarded {
+                    break;
+                }
+            }
+            assert_eq!(
+                phase_engine.try_create_node(),
+                Err(FormaError::GuardViolation(guarded))
+            );
+            phase_engine.end_frame_guard();
+            assert!(phase_engine.try_create_node().is_ok());
+        }
+    }
+
+    #[test]
+    fn register_font_data_marks_layout_and_paint_dirty_and_tolerates_empty_invalid_and_valid_bytes()
+    {
+        let mut engine = FrameEngine::new(Size {
+            width: 120.0,
+            height: 60.0,
+        });
+        let graph = forma_kernel::ReactiveGraph::new();
+        let root = engine.create_node();
+        engine.set_leaf_text(root, "Hi", 14.0, 400, None);
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Empty bytes: must not panic and must invalidate layout/paint/glyph caches.
+        engine.register_font_data(Vec::new());
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.geometry_dirty);
+        assert!(engine.scene.paint_dirty);
+        assert!(engine.editor.glyph_keys.is_empty());
+
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Invalid font bytes: must not panic and must invalidate layout/paint.
+        engine.register_font_data(b"not-a-valid-font".to_vec());
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.paint_dirty);
+
+        let _ = engine.tick(&graph, root).unwrap();
+        assert!(!engine.scene.full_layout_dirty);
+        assert!(!engine.scene.paint_dirty);
+
+        // Valid embedded TTF bytes: must not panic and must invalidate layout/paint.
+        let valid_ttf = include_bytes!("../../../forma-text/assets/NotoSans-Regular.ttf").to_vec();
+        engine.register_font_data(valid_ttf);
+        assert!(engine.scene.full_layout_dirty);
+        assert!(engine.scene.geometry_dirty);
+        assert!(engine.scene.paint_dirty);
+        assert!(engine.editor.glyph_runs.is_empty());
+        assert!(engine.tick(&graph, root).is_ok());
     }
 }

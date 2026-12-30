@@ -7,7 +7,11 @@
 
 use std::collections::BTreeMap;
 
-use forma_ax::audit::{EI_STATUS_TABLE, EiState, audit};
+use forma_ax::audit::{DEFAULT_MIN_TARGET_PX, EI_STATUS_TABLE, EiState, audit, audit_with};
+use forma_ax::genui::{
+    A2uiCompiler, DIAG_EI07_HITL_GATED, TOOL_GENUI_DESTRUCTIVE, TrustCatalog, genui_payload_digest,
+    validate_a2ui_jsonl,
+};
 use forma_ax::{
     AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, MAX_BATCH_PATCHES,
     MAX_COMPACT_NODES, MAX_COMPACT_TOKENS, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS,
@@ -16,13 +20,14 @@ use forma_ax::{
     TOOL_SET_ADAPTIVE_ENV, is_anchor,
 };
 use forma_design::{
-    ComponentMeta, ControlSkinSpec, IconId, IconRegistry, TextRole, Theme, builtin_specs,
-    embedded_hmi_pack, load_dtcg_json,
+    ComponentMeta, ControlSkinSpec, IconId, IconRegistry, PackSpec, TextRole, Theme, builtin_specs,
+    embedded_hmi_pack, load_dtcg_json, pack_spec,
 };
 use forma_kernel::{
-    AxStates, COLOR_ROLE_COUNT, CheckpointId, ColorRole, DirtyFlags, FormaError, FramePhase,
-    ImageBuffer, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, MAX_REACTIVE_DEPTH, NodeId, NodeStateKey,
-    NodeTable, ReactiveGraph, RiskTier, Role, SurfaceRole,
+    ActionIntent, AdaptiveEnvironment, AxStates, COLOR_ROLE_COUNT, CheckpointId, ColorRole,
+    DirtyFlags, FormaError, FramePhase, ImageBuffer, InputSource, InsertPos, LAYOUT_HYSTERESIS_DP,
+    MAX_LAYOUT_PASSES, MAX_REACTIVE_DEPTH, NodeId, NodeStateKey, NodeTable, ReactiveGraph,
+    RiskTier, Role, SurfaceRole,
 };
 use forma_runtime::ir_schema::{
     ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_EVENT_TAGS,
@@ -260,7 +265,7 @@ fn v1_contract_freeze_forma_kernel_forma_error_variants() {
 
 #[test]
 fn v1_contract_freeze_forma_design_theme_packs_text_roles_and_icons() {
-    let packs = builtin_specs();
+    let packs: Vec<PackSpec> = builtin_specs();
     let ids: Vec<&str> = packs.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -278,6 +283,9 @@ fn v1_contract_freeze_forma_design_theme_packs_text_roles_and_icons() {
             "web-adaptive",
         ]
     );
+    let default_pack: Option<PackSpec> = pack_spec("default");
+    assert_eq!(default_pack.expect("default spec").id, "default");
+    assert!(pack_spec("unknown-pack").is_none());
     assert_eq!(embedded_hmi_pack().id, "embedded-hmi");
 
     // Exhaustive match pins all 7 TextRole variants.
@@ -688,5 +696,252 @@ fn v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes() {
     assert_eq!(
         decode_events(&evt_bytes).expect("decode_events round-trip"),
         events
+    );
+}
+
+#[test]
+fn v1_contract_freeze_hitl_bound_and_genui_a2ui_surface() {
+    assert_eq!(TOOL_GENUI_DESTRUCTIVE, "forma/genui_destructive");
+    assert_eq!(DIAG_EI07_HITL_GATED, "DIAG_EI07_HITL_GATED");
+
+    // HitlLedger::confirm_bound + redeem_bound contract.
+    let mut hitl = HitlLedger::new();
+    let req_wrong = hitl
+        .request_approval(TOOL_GENUI_DESTRUCTIVE)
+        .expect("request approval");
+    assert!(matches!(
+        hitl.confirm_bound(
+            req_wrong,
+            InputSource::Agent,
+            Some("delete".into()),
+            Some("sha256:aaa".into()),
+            Some(2_000),
+        ),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+    let wrong_proof = hitl
+        .confirm_bound(
+            req_wrong,
+            InputSource::Human,
+            Some("delete".into()),
+            Some("sha256:aaa".into()),
+            Some(2_000),
+        )
+        .expect("human confirm_bound");
+    assert!(matches!(
+        hitl.redeem_bound(
+            &wrong_proof,
+            TOOL_GENUI_DESTRUCTIVE,
+            Some("delete"),
+            Some("sha256:bbb"),
+            1_000,
+        ),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+    // Failed digest check consumes the single-use proof.
+    assert!(matches!(
+        hitl.redeem_bound(
+            &wrong_proof,
+            TOOL_GENUI_DESTRUCTIVE,
+            Some("delete"),
+            Some("sha256:aaa"),
+            1_000,
+        ),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+
+    let req_exp = hitl
+        .request_approval(TOOL_GENUI_DESTRUCTIVE)
+        .expect("request expiry approval");
+    let exp_proof = hitl
+        .confirm_bound(req_exp, InputSource::Human, None, None, Some(1_000))
+        .expect("confirm expiry");
+    assert!(matches!(
+        hitl.redeem_bound(&exp_proof, TOOL_GENUI_DESTRUCTIVE, None, None, 1_000),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+
+    // forma_ax::genui A2UI 1.0 TrustCatalog + payload-bound compilation contract.
+    let catalog = TrustCatalog::default_a2ui();
+    assert!(catalog.allows_component("Button"));
+    assert!(!catalog.allows_component("Script"));
+    assert!(!catalog.allows_prop("onclick"));
+    assert!(catalog.allows_scheme("https"));
+    assert!(!catalog.allows_scheme("javascript"));
+
+    let safe_report = validate_a2ui_jsonl(r#"{"type":"Button","label":"Open docs"}"#);
+    assert_eq!(safe_report.accepted_nodes, 1);
+    assert!(safe_report.diagnostics.is_empty());
+
+    let src = r#"{"type":"Button","label":"Purge workspace","destructive":true}"#;
+    let other_src = r#"{"type":"Button","label":"Other action","destructive":true}"#;
+    let report = validate_a2ui_jsonl(src);
+    assert_eq!(
+        report.accepted_nodes, 0,
+        "destructive node must be blocked pending HITL in validate_a2ui_jsonl"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains(DIAG_EI07_HITL_GATED)),
+        "expected DIAG_EI07_HITL_GATED in {:?}",
+        report.diagnostics
+    );
+
+    let compiler = A2uiCompiler::new(catalog);
+    assert!(matches!(
+        compiler.compile_jsonl_at(src, &mut hitl, None, 1_000),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+
+    let req_other = hitl
+        .request_approval(TOOL_GENUI_DESTRUCTIVE)
+        .expect("request wrong payload proof");
+    let other_proof = hitl
+        .confirm_bound(
+            req_other,
+            InputSource::Human,
+            None,
+            Some(genui_payload_digest(other_src)),
+            Some(5_000),
+        )
+        .expect("confirm wrong payload proof");
+    assert!(matches!(
+        compiler.compile_jsonl_at(src, &mut hitl, Some(&other_proof), 1_000),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+
+    let req_ok = hitl
+        .request_approval(TOOL_GENUI_DESTRUCTIVE)
+        .expect("request valid payload proof");
+    let ok_proof = hitl
+        .confirm_bound(
+            req_ok,
+            InputSource::Human,
+            None,
+            Some(genui_payload_digest(src)),
+            Some(5_000),
+        )
+        .expect("confirm valid payload proof");
+    let compiled = compiler
+        .compile_jsonl_at(src, &mut hitl, Some(&ok_proof), 1_000)
+        .expect("payload-bound A2UI compile must succeed");
+    assert_eq!(compiled.node_count, 1);
+    assert!(compiled.root.is_some());
+    assert!(!compiled.commands.is_empty());
+    // Single-use proof cannot be replayed.
+    assert!(matches!(
+        compiler.compile_jsonl_at(src, &mut hitl, Some(&ok_proof), 1_000),
+        Err(FormaError::HitlApprovalRequired { .. })
+    ));
+}
+
+#[test]
+fn v1_contract_freeze_live_ei05_and_ei07_via_audit_with() {
+    let mut engine = FrameEngine::new(Size {
+        width: 480.0,
+        height: 360.0,
+    });
+    let root = engine.create_node();
+    let non_interactive = engine.create_node();
+    let unregistered = engine.create_node();
+    let unfocusable_intent = engine.create_node();
+    let unfocusable_action = engine.create_node();
+    let valid_btn = engine.create_node();
+
+    for node in [
+        non_interactive,
+        unregistered,
+        unfocusable_intent,
+        unfocusable_action,
+        valid_btn,
+    ] {
+        engine
+            .insert_child(root, node, InsertPos::Append)
+            .expect("insert child");
+    }
+
+    engine
+        .register_ax(root, Role::Generic, "Root")
+        .expect("register root");
+    engine
+        .register_ax(non_interactive, Role::Text, "Danger label")
+        .expect("register text");
+    engine
+        .register_ax(unfocusable_intent, Role::Button, "Hidden delete")
+        .expect("register unfocusable intent");
+    engine
+        .register_ax(unfocusable_action, Role::Button, "Hidden wipe")
+        .expect("register unfocusable action");
+    engine
+        .register_ax(valid_btn, Role::Button, "Delete item")
+        .expect("register valid button");
+
+    let _ = engine.set_action_intent(non_interactive, Some(ActionIntent::Destructive));
+    let _ = engine.set_action_intent(unregistered, Some(ActionIntent::Destructive));
+    let _ = engine.set_action_intent(unfocusable_intent, Some(ActionIntent::Destructive));
+    engine.set_focusable(unfocusable_intent, Some(false));
+    engine.set_focusable(unfocusable_action, Some(false));
+    engine.set_agent_actions(
+        unfocusable_action,
+        vec![(
+            String::from("wipe"),
+            String::from("Wipe data"),
+            RiskTier::Destructive,
+        )],
+    );
+    let _ = engine.set_action_intent(valid_btn, Some(ActionIntent::Destructive));
+
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).expect("initial tick");
+
+    // EI-05: motion is allowed until reduced_motion is enabled, which clears and suppresses motion.
+    engine.begin_scroll_fling(root, 400.0);
+    assert!(engine.motion_active());
+    assert!(
+        audit_with(&engine, DEFAULT_MIN_TARGET_PX)
+            .violations
+            .iter()
+            .all(|v| v.invariant != "EI-05")
+    );
+    engine
+        .set_adaptive_environment(AdaptiveEnvironment {
+            reduced_motion: true,
+            ..engine.adaptive_environment()
+        })
+        .expect("enable reduced_motion");
+    assert!(!engine.motion_active());
+    engine.begin_scroll_fling(root, 400.0);
+    engine.begin_enter_transition(valid_btn);
+    assert!(!engine.motion_active());
+
+    let report = audit_with(&engine, DEFAULT_MIN_TARGET_PX);
+    assert!(
+        report.violations.iter().all(|v| v.invariant != "EI-05"),
+        "reduced_motion must suppress motion without EI-05 violation: {report:?}"
+    );
+
+    // EI-07: invalid destructive nodes must be flagged; valid focusable named button passes.
+    for invalid in [
+        non_interactive,
+        unregistered,
+        unfocusable_intent,
+        unfocusable_action,
+    ] {
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "EI-07" && v.node == invalid),
+            "expected EI-07 violation for {invalid:?}: {report:?}"
+        );
+    }
+    assert!(
+        report
+            .violations
+            .iter()
+            .all(|v| !(v.invariant == "EI-07" && v.node == valid_btn)),
+        "valid destructive button must pass EI-07: {report:?}"
     );
 }

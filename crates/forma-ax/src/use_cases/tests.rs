@@ -1030,3 +1030,52 @@ fn capture_request_parses_all_five_overlay_layers() {
         "expected CapabilityDenied, got {err:?}"
     );
 }
+
+#[test]
+fn inspect_tree_interactive_only_updates_selected_count_and_diff() {
+    let mut engine = FrameEngine::new(viewport());
+    let (root, btn) = sample_tree(&mut engine);
+    engine.register_ax(root, Role::Heading, "Title").unwrap();
+    engine.register_ax(btn, Role::Button, "Action").unwrap();
+    let graph = ReactiveGraph::new();
+    let _owner = graph.owner();
+    let mut hitl = HitlLedger::new();
+    let mut actions = NullActions;
+    let mut server = AxServer::new();
+    let mut ctx = AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+    let payload = map(&[("interactive_only", PayloadValue::Bool(true))]);
+    let out = server.call(&mut ctx, TOOL_INSPECT_TREE, &payload).unwrap();
+    assert_eq!(num_of(&out, "node_count"), 1.0);
+    let text = str_field(&out, "untrusted_text");
+    assert!(
+        text.contains("共 1/2 节点"),
+        "selected count must match filtered interactive nodes: {text}"
+    );
+    assert!(text.contains("Action"), "{text}");
+    assert!(!text.contains("Title"), "{text}");
+
+    // Changing only the heading should produce no diff lines when interactive_only is set.
+    ctx.engine
+        .register_ax(root, Role::Heading, "Updated Title")
+        .unwrap();
+    let diff_payload = map(&[
+        ("interactive_only", PayloadValue::Bool(true)),
+        ("diff", PayloadValue::Bool(true)),
+    ]);
+    let out2 = server
+        .call(&mut ctx, TOOL_INSPECT_TREE, &diff_payload)
+        .unwrap();
+    let PayloadValue::Map(m2) = out2 else {
+        panic!("object expected");
+    };
+    assert_eq!(m2.get("diff"), Some(&PayloadValue::Bool(false)));
+    let text2 = str(&m2, "untrusted_text");
+    assert!(text2.contains("共 1/2 节点"), "{text2}");
+    assert!(!text2.contains("Updated Title"), "{text2}");
+}

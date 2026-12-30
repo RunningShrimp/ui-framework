@@ -4,9 +4,10 @@
 name = "forma-embedded-rpi"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 description = "FormaUI Raspberry Pi DRM/KMS + evdev hot-plug + CJK HMI_CJK_16 reference demo"
+publish = false
 
 [lib]
 name = "hmi_cjk_16"
@@ -17,6 +18,7 @@ name = "forma-embedded-rpi"
 path = "src/main.rs"
 
 [dependencies]
+forma-design = { path = "../../crates/forma-design", default-features = false }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-platform = { path = "../../crates/forma-platform", features = ["fbdev"] }
 forma-render-embedded = { path = "../../packages/forma-render-embedded" }

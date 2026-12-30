@@ -589,13 +589,38 @@ fn evidence_manifest_zero_placeholders() {
             .as_str()
             .unwrap_or_else(|| panic!("missing status in {}", manifest_path.display()));
         let is_ga = status == "GA";
+        let is_historical_snapshot = status == "historical-stage6c-snapshot";
         // ios/manifest.json records a descriptive Preview qualifier string.
         let is_preview = status == "Preview" || status.starts_with("Preview (");
         assert!(
-            is_ga || is_preview,
+            is_ga || is_historical_snapshot || is_preview,
             "unexpected status {status:?} in {}",
             manifest_path.display()
         );
+        if let Some(superseded_by) = manifest.get("superseded_by") {
+            let rel_path = superseded_by.as_str().unwrap_or_else(|| {
+                panic!(
+                    "superseded_by must be a string in {}",
+                    manifest_path.display()
+                )
+            });
+            assert!(
+                !rel_path.trim().is_empty() && !Path::new(rel_path).is_absolute(),
+                "invalid superseded_by {rel_path:?} in {}",
+                manifest_path.display()
+            );
+            let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join(rel_path);
+            assert!(
+                target.is_file(),
+                "superseded_by target missing: {} (from {})",
+                target.display(),
+                manifest_path.display()
+            );
+        }
+        let check_artifacts = is_ga || is_historical_snapshot;
 
         if let Some(files) = manifest["files"].as_object() {
             for (name, meta) in files {
@@ -611,13 +636,13 @@ fn evidence_manifest_zero_placeholders() {
                     let _: serde_json::Value = serde_json::from_str(&body)
                         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", file_path.display()));
                 }
-                if is_ga {
+                if check_artifacts {
                     let disk_meta = std::fs::metadata(&file_path).unwrap_or_else(|e| {
-                        panic!("missing GA artifact {}: {e}", file_path.display())
+                        panic!("missing artifact {}: {e}", file_path.display())
                     });
                     assert!(
                         disk_meta.len() > 0,
-                        "empty GA artifact {}",
+                        "empty artifact {}",
                         file_path.display()
                     );
                     if let Some(expected_bytes) = meta["bytes"].as_u64() {
@@ -630,12 +655,12 @@ fn evidence_manifest_zero_placeholders() {
                     }
                 }
             }
-        } else if is_ga {
-            panic!("GA manifest {} missing files map", manifest_path.display());
+        } else if check_artifacts {
+            panic!("manifest {} missing files map", manifest_path.display());
         }
 
         let perf_path = dir.join(manifest["perf_file"].as_str().unwrap_or("perf-runs.json"));
-        if is_ga && perf_path.exists() {
+        if check_artifacts && perf_path.exists() {
             let perf_raw = std::fs::read_to_string(&perf_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", perf_path.display()));
             assert!(
@@ -682,24 +707,24 @@ fn is_non_blank_frame(rgba: &[u8]) -> bool {
         .is_some_and(|first| pixels.iter().any(|p| p != first))
 }
 
-#[test]
-fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
-    let interactive_roles = [
-        "Button",
-        "TextInput",
-        "Switch",
-        "Checkbox",
-        "Radio",
-        "Link",
-        "Slider",
-        "Tab",
-        "ComboBox",
-        "MenuItem",
-    ];
-    let mut app_desktop = WorkbenchApp::new(1120, 700).expect("init desktop workbench");
-    let mut app_mobile = WorkbenchApp::new(402, 874).expect("init mobile workbench");
+const INTERACTIVE_AX_ROLES: &[&str] = &[
+    "Button",
+    "TextInput",
+    "Switch",
+    "Checkbox",
+    "Radio",
+    "Link",
+    "Slider",
+    "Tab",
+    "ComboBox",
+    "MenuItem",
+];
 
-    let ids: Vec<String> = app_desktop
+fn assert_all_stories_mount_with_ax(platform: Platform, width: u32, height: u32) {
+    let safe = SafeAreaInsets::for_platform(platform);
+    let mut app = WorkbenchApp::new_for_platform(platform, width, height, safe)
+        .unwrap_or_else(|e| panic!("init workbench for {platform:?}: {e}"));
+    let ids: Vec<String> = app
         .catalog()
         .entries()
         .iter()
@@ -708,50 +733,35 @@ fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
     assert_eq!(ids.len(), 31, "expected 31 stories in catalog, got {ids:?}");
 
     for id in &ids {
-        app_desktop
-            .select_case(id)
-            .unwrap_or_else(|e| panic!("desktop select {id}: {e}"));
-        let d_frame = app_desktop
+        app.select_case(id)
+            .unwrap_or_else(|e| panic!("failed to select `{id}` on {platform:?}: {e}"));
+        let frame = app
             .render_frame()
-            .unwrap_or_else(|e| panic!("desktop render {id}: {e}"));
+            .unwrap_or_else(|e| panic!("failed to render `{id}` on {platform:?}: {e}"));
+        assert_eq!(frame.width, width);
+        assert_eq!(frame.height, height);
         assert!(
-            is_non_blank_frame(&d_frame.rgba),
-            "desktop frame blank for {id}"
+            is_non_blank_frame(&frame.rgba),
+            "blank frame rendered for `{id}` on {platform:?}"
         );
-        let d_ax = app_desktop.preview().ax_snapshot_json();
-        for node in d_ax["nodes"].as_array().expect("desktop nodes array") {
+        let ax = app.preview().ax_snapshot_json();
+        for node in ax["nodes"].as_array().expect("ax nodes array") {
             let role = node["role"].as_str().unwrap_or("");
-            let name = node["name"].as_str().unwrap_or("");
-            if interactive_roles.contains(&role) {
+            if INTERACTIVE_AX_ROLES.contains(&role) {
+                let name = node["name"].as_str().unwrap_or("");
                 assert!(
                     !name.trim().is_empty(),
-                    "empty interactive AX name on desktop for story {id}, role {role}"
-                );
-            }
-        }
-
-        app_mobile
-            .select_case(id)
-            .unwrap_or_else(|e| panic!("mobile select {id}: {e}"));
-        let m_frame = app_mobile
-            .render_frame()
-            .unwrap_or_else(|e| panic!("mobile render {id}: {e}"));
-        assert!(
-            is_non_blank_frame(&m_frame.rgba),
-            "mobile frame blank for {id}"
-        );
-        let m_ax = app_mobile.preview().ax_snapshot_json();
-        for node in m_ax["nodes"].as_array().expect("mobile nodes array") {
-            let role = node["role"].as_str().unwrap_or("");
-            let name = node["name"].as_str().unwrap_or("");
-            if interactive_roles.contains(&role) {
-                assert!(
-                    !name.trim().is_empty(),
-                    "empty interactive AX name on mobile for story {id}, role {role}"
+                    "empty interactive AX name on `{id}` ({platform:?}) role={role}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
+    assert_all_stories_mount_with_ax(Platform::MacOS, 1120, 700);
+    assert_all_stories_mount_with_ax(Platform::Ios, 402, 874);
 }
 
 #[test]
@@ -1013,7 +1023,7 @@ fn wave8c_ide_kanban_markdown_and_agent_stories_are_interactive() {
 
 #[test]
 fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
-    let entries: Vec<String> = {
+    {
         let app = WorkbenchApp::new(1120, 700).expect("init workbench");
         assert_eq!(app.catalog().entries().len(), 31, "expected 31 stories");
         let rust_count = app
@@ -1030,57 +1040,10 @@ fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
             .count();
         assert_eq!(rust_count, 28, "expected 28 Rust stories");
         assert_eq!(ts_count, 3, "expected 3 Forma-TS stories");
-        app.catalog()
-            .entries()
-            .iter()
-            .map(|e| e.id.clone())
-            .collect()
-    };
-
-    let interactive_roles = [
-        "Button",
-        "TextInput",
-        "Switch",
-        "Checkbox",
-        "Radio",
-        "Link",
-        "Slider",
-        "Tab",
-        "MenuItem",
-        "ComboBox",
-    ];
-
-    for (plat, w, h) in [(Platform::MacOS, 1120, 700), (Platform::Ios, 402, 874)] {
-        let safe = SafeAreaInsets::for_platform(plat);
-        let mut app = WorkbenchApp::new_for_platform(plat, w, h, safe).expect("init app");
-        for id in &entries {
-            app.select_case(id).unwrap_or_else(|e| {
-                panic!("failed to select `{id}` on {plat:?}: {e}");
-            });
-            let frame = app.render_frame().unwrap_or_else(|e| {
-                panic!("failed to render `{id}` on {plat:?}: {e}");
-            });
-            assert_eq!(frame.width, w);
-            assert_eq!(frame.height, h);
-            assert!(
-                is_non_blank_frame(&frame.rgba),
-                "blank frame rendered for `{id}` on {plat:?}"
-            );
-
-            let ax = app.preview().ax_snapshot_json();
-            let nodes = ax["nodes"].as_array().expect("ax nodes");
-            for node in nodes {
-                let role = node["role"].as_str().unwrap_or("");
-                if interactive_roles.contains(&role) {
-                    let name = node["name"].as_str().unwrap_or("");
-                    assert!(
-                        !name.trim().is_empty(),
-                        "empty interactive AX name on `{id}` ({plat:?}) role={role}"
-                    );
-                }
-            }
-        }
     }
+
+    assert_all_stories_mount_with_ax(Platform::MacOS, 1120, 700);
+    assert_all_stories_mount_with_ax(Platform::Ios, 402, 874);
 
     // Spot-check Wave 8D interactive semantics & knobs.
     let mut app = WorkbenchApp::new(1120, 700).expect("init desktop");

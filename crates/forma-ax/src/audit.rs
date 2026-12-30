@@ -1,4 +1,4 @@
-//! 人体工学审计(`audit_ergonomics` M1):EI-01/02/03/04/08 的确定性检查。
+//! 人体工学审计(`audit_ergonomics` M1):EI-01/02/03/04/05/07/08 的确定性检查。
 //!
 //! 规范锚点:platform-design-languages §5.1 红线表;core-engine §2.2(L6 工具)、
 //! §4.1 P4;ai-native §2.3(工具族 1)。只读 `FrameEngine` 既有状态,不改帧循环。
@@ -206,12 +206,12 @@ impl EiState {
     }
 }
 
-/// EI-05/06/07 覆盖状态表(E8 编译期固定;EI-01…04/08 仍按违例判定)。
+/// EI-05/06/07 覆盖状态表(E8 编译期固定;EI-01…05/07/08 违例判定见 [`audit_with`])。
 pub const EI_STATUS_TABLE: &[EiStatus] = &[
     EiStatus {
         invariant: "EI-05",
         state: EiState::Implemented,
-        evidence: "engine reduced_motion clears fades/scroll_inertia and skips enter/fling (reduced_motion_skips_enter_and_fling); MotionPhysicsTable::validate enforces effects springs zeta>=1.0 (PHASE-10-VERIFY-E8-M1 §5.1)",
+        evidence: "audit_with flags reduced_motion && motion_active; engine reduced_motion clears fades/scroll_inertia and skips enter/fling (reduced_motion_skips_enter_and_fling); MotionPhysicsTable::validate enforces effects springs zeta>=1.0 (PHASE-10-VERIFY-E8-M1 §5.1)",
     },
     EiStatus {
         invariant: "EI-06",
@@ -221,9 +221,13 @@ pub const EI_STATUS_TABLE: &[EiStatus] = &[
     EiStatus {
         invariant: "EI-07",
         state: EiState::Implemented,
-        evidence: "CommandRegistry::invoke_with_ledger (HitlLedger::redeem), Modifier EI-07 shortcut guard, and AutoForm destructive confirm",
+        evidence: "audit_with flags ActionIntent::Destructive and RiskTier::Destructive AgentAction nodes missing interactive Role, non-empty AccessibleName, or with focusable=false; CommandRegistry::invoke_with_ledger (HitlLedger::redeem), A2uiCompiler payload-bound HITL gate (HitlLedger::redeem_bound), Modifier EI-07 shortcut guard, and AutoForm destructive confirm",
     },
 ];
+
+fn missing_accessible_name(role: Role, name: &str) -> bool {
+    role.is_interactive() && name.trim().is_empty()
+}
 
 /// 按指定最小目标尺寸审计(`Coarse` 触控传 44)。
 #[must_use]
@@ -237,8 +241,8 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     let mut interactive: Vec<(NodeId, Rect)> = Vec::new();
     for (node, entry) in engine.ax().entries() {
         report.checked += 1;
-        // EI-08:交互角色必须有非空可访问名(注册期已强制,此处兜底)。
-        if entry.name.is_empty() && entry.role.is_interactive() {
+        // EI-08:交互角色必须有非空可访问名(注册期已强制,此处兜底含纯空白)。
+        if missing_accessible_name(entry.role, &entry.name) {
             report.violations.push(ErgonomicsViolation {
                 invariant: "EI-08",
                 node,
@@ -380,6 +384,37 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
         }
     }
 
+    // EI-05: reduced_motion 开启时不得仍有未静止动效。
+    check_ei05(
+        engine.adaptive_environment().reduced_motion,
+        engine.motion_active(),
+        &mut report,
+    );
+
+    // EI-07: Destructive 意图节点必须具备交互角色、非空可访问名且未被设为不可聚焦。
+    for (node, intent) in engine.action_intent_entries() {
+        if intent.is_destructive() && !destructive_node_valid(engine, node) {
+            report.violations.push(ErgonomicsViolation {
+                invariant: "EI-07",
+                node,
+                message: "ActionIntent::Destructive node must be focusable and registered with an interactive Role and non-empty AccessibleName".to_owned(),
+            });
+        }
+    }
+
+    // EI-07: Destructive AgentAction 绑定节点同样须满足交互角色、非空可访问名且可聚焦。
+    for (node, action_name, _description, risk) in engine.agent_action_entries() {
+        if risk.requires_hitl() && !destructive_node_valid(engine, node) {
+            report.violations.push(ErgonomicsViolation {
+                invariant: "EI-07",
+                node,
+                message: format!(
+                    "AgentAction `{action_name}` with RiskTier::Destructive must be focusable and registered with an interactive Role and non-empty AccessibleName"
+                ),
+            });
+        }
+    }
+
     // EI-08:手势绑定缺少键盘/无障碍动作替代。
     for node in engine.gestures_missing_a11y_fallback() {
         report.violations.push(ErgonomicsViolation {
@@ -391,6 +426,27 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     }
 
     report
+}
+
+fn destructive_node_valid(engine: &FrameEngine, node: NodeId) -> bool {
+    engine.focusable(node) != Some(false)
+        && engine
+            .ax()
+            .entry(node)
+            .is_some_and(|entry| entry.role.is_interactive() && !entry.name.trim().is_empty())
+}
+
+fn check_ei05(reduced_motion: bool, motion_active: bool, report: &mut ErgonomicsReport) {
+    if reduced_motion && motion_active {
+        report.violations.push(ErgonomicsViolation {
+            invariant: "EI-05",
+            node: NodeId {
+                index: 0,
+                generation: 0,
+            },
+            message: "reduced_motion is enabled while motion/inertia is still active; snap or clear active transitions and scroll inertia".to_owned(),
+        });
+    }
 }
 
 /// 节点矩形(逻辑像素)。
@@ -797,5 +853,257 @@ mod tests {
                 .any(|v| v.invariant == "EI-08" && v.node == drag_node),
             "drag node without GestureA11yFallback must violate EI-08: {report:?}"
         );
+    }
+
+    #[test]
+    fn audit_flags_whitespace_only_accessible_name_as_ei08() {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let btn = engine.create_node();
+        engine
+            .insert_child(root, btn, forma_kernel::InsertPos::Append)
+            .unwrap();
+        let _ = engine.set_style(
+            btn,
+            Style {
+                size: Size {
+                    width: Dimension::length(40.0),
+                    height: Dimension::length(40.0),
+                },
+                ..Style::default()
+            },
+        );
+        assert!(missing_accessible_name(Role::Button, ""));
+        assert!(missing_accessible_name(Role::Button, "   \t\n"));
+        assert!(!missing_accessible_name(Role::Button, "Save"));
+        assert!(!missing_accessible_name(Role::Generic, "   "));
+        assert!(matches!(
+            engine.register_ax(btn, Role::Button, "   \t\n"),
+            Err(forma_kernel::FormaError::MissingAccessibleName { .. })
+        ));
+    }
+
+    #[test]
+    fn audit_flags_ei05_when_reduced_motion_and_motion_active() {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        engine.register_ax(root, Role::Generic, "Root").unwrap();
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        // Start scroll inertia while motion is allowed; flipping reduced_motion clears it cleanly.
+        engine.begin_scroll_fling(root, 400.0);
+        assert!(engine.motion_active());
+        assert!(
+            audit(&engine)
+                .violations
+                .iter()
+                .all(|v| v.invariant != "EI-05")
+        );
+        engine
+            .set_adaptive_environment(forma_kernel::AdaptiveEnvironment {
+                reduced_motion: true,
+                ..engine.adaptive_environment()
+            })
+            .unwrap();
+        assert!(!engine.motion_active());
+        assert!(
+            audit(&engine)
+                .violations
+                .iter()
+                .all(|v| v.invariant != "EI-05")
+        );
+
+        // Verify the EI-05 guard itself flags any invariant breach where both flags are true.
+        let mut report = ErgonomicsReport::default();
+        check_ei05(true, true, &mut report);
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].invariant, "EI-05");
+        let mut clean = ErgonomicsReport::default();
+        check_ei05(true, false, &mut clean);
+        check_ei05(false, true, &mut clean);
+        assert!(clean.violations.is_empty());
+    }
+
+    #[test]
+    fn audit_flags_ei07_for_destructive_node_without_interactive_role_or_name() {
+        use forma_kernel::ActionIntent;
+
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let non_interactive = engine.create_node();
+        let unregistered = engine.create_node();
+        let valid_btn = engine.create_node();
+        engine
+            .insert_child(root, non_interactive, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine
+            .insert_child(root, unregistered, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine
+            .insert_child(root, valid_btn, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.register_ax(root, Role::Generic, "Root").unwrap();
+        engine
+            .register_ax(non_interactive, Role::Text, "Danger label")
+            .unwrap();
+        engine
+            .register_ax(valid_btn, Role::Button, "Delete account")
+            .unwrap();
+        let _ = engine.set_action_intent(non_interactive, Some(ActionIntent::Destructive));
+        let _ = engine.set_action_intent(unregistered, Some(ActionIntent::Destructive));
+        let _ = engine.set_action_intent(valid_btn, Some(ActionIntent::Destructive));
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        let report = audit(&engine);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "EI-07" && v.node == non_interactive),
+            "non-interactive destructive node must violate EI-07: {report:?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "EI-07" && v.node == unregistered),
+            "unregistered destructive node must violate EI-07: {report:?}"
+        );
+        assert!(
+            report
+                .violations
+                .iter()
+                .all(|v| !(v.invariant == "EI-07" && v.node == valid_btn)),
+            "interactive named destructive button must pass EI-07: {report:?}"
+        );
+    }
+
+    #[test]
+    fn audit_flags_ei07_for_unfocusable_destructive_intent_and_agent_actions() {
+        use forma_kernel::{ActionIntent, RiskTier};
+
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let unfocusable_intent = engine.create_node();
+        let action_no_role = engine.create_node();
+        let action_unregistered = engine.create_node();
+        let action_unfocusable = engine.create_node();
+        let action_valid = engine.create_node();
+        let action_readonly = engine.create_node();
+
+        for node in [
+            unfocusable_intent,
+            action_no_role,
+            action_unregistered,
+            action_unfocusable,
+            action_valid,
+            action_readonly,
+        ] {
+            engine
+                .insert_child(root, node, forma_kernel::InsertPos::Append)
+                .unwrap();
+        }
+        engine.register_ax(root, Role::Generic, "Root").unwrap();
+        engine
+            .register_ax(unfocusable_intent, Role::Button, "Hidden delete")
+            .unwrap();
+        let _ = engine.set_action_intent(unfocusable_intent, Some(ActionIntent::Destructive));
+        engine.set_focusable(unfocusable_intent, Some(false));
+
+        engine
+            .register_ax(action_no_role, Role::Text, "Danger text")
+            .unwrap();
+        engine.set_agent_actions(
+            action_no_role,
+            vec![(
+                String::from("wipe"),
+                String::from("Wipe data"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine.set_agent_actions(
+            action_unregistered,
+            vec![(
+                String::from("drop"),
+                String::from("Drop table"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_unfocusable, Role::Button, "Purge logs")
+            .unwrap();
+        engine.set_focusable(action_unfocusable, Some(false));
+        engine.set_agent_actions(
+            action_unfocusable,
+            vec![(
+                String::from("purge"),
+                String::from("Purge logs"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_valid, Role::Button, "Reset workspace")
+            .unwrap();
+        engine.set_agent_actions(
+            action_valid,
+            vec![(
+                String::from("reset"),
+                String::from("Reset workspace"),
+                RiskTier::Destructive,
+            )],
+        );
+        engine
+            .register_ax(action_readonly, Role::Text, "Read status")
+            .unwrap();
+        engine.set_agent_actions(
+            action_readonly,
+            vec![(
+                String::from("read"),
+                String::from("Read status"),
+                RiskTier::ReadOnly,
+            )],
+        );
+
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        let report = audit(&engine);
+        for expected in [
+            unfocusable_intent,
+            action_no_role,
+            action_unregistered,
+            action_unfocusable,
+        ] {
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.invariant == "EI-07" && v.node == expected),
+                "expected EI-07 violation for node {expected:?}: {report:?}"
+            );
+        }
+        for clean in [action_valid, action_readonly] {
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .all(|v| !(v.invariant == "EI-07" && v.node == clean)),
+                "unexpected EI-07 violation for node {clean:?}: {report:?}"
+            );
+        }
     }
 }

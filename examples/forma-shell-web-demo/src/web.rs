@@ -11,10 +11,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use forma_design::{Platform, SafeAreaInsets};
-use forma_kernel::FormaError;
-use forma_platform::web::{CanvasTarget, WebSurface};
+use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, FormaError};
+use forma_platform::web::{CanvasTarget, WebEnvironmentEvent, WebSurface};
 use forma_runtime::{PresentFrame, PresentTarget, ShellEvent, WindowId};
-use forma_workbench::WorkbenchApp;
+use forma_workbench::{ThemeMode, WorkbenchApp};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 
@@ -35,6 +35,7 @@ struct Demo {
     backing_w: u32,
     backing_h: u32,
     last_hash: String,
+    prefers_dark: bool,
     search_query: String,
     preedit: String,
     dirty: bool,
@@ -45,14 +46,72 @@ struct Demo {
 }
 
 impl Demo {
-    /// 单帧:消费 IME/壳事件 → 消费指针/键盘输入 → 必要时重绘呈现并同步 ARIA / URL hash。
+    /// 单帧:消费 IME/壳事件 → 消费环境/辅助队列 → 同步 hash → 消费指针/键盘输入 → 按需重绘并同步 ARIA / URL hash。
     fn frame(&mut self) -> Result<(), FormaError> {
+        sync_monotonic_clock();
         let t0 = now_ms();
         self.frames = self.frames.saturating_add(1);
 
         let events = self.surface.take_events();
         let mut search_changed = false;
         let mut state_changed = false;
+
+        for env_event in self.surface.take_environment_events() {
+            match env_event {
+                WebEnvironmentEvent::ColorSchemeChanged(scheme) => {
+                    self.prefers_dark = matches!(scheme, ColorScheme::Dark);
+                    let current = self.app.preview().addons().theme;
+                    let target = if self.prefers_dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    };
+                    if current != ThemeMode::HighContrast && current != target {
+                        self.app.set_theme(target)?;
+                        state_changed = true;
+                    }
+                }
+                WebEnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
+                    let current = self.app.preview().addons().theme;
+                    if matches!(mode, ContrastMode::High | ContrastMode::ForcedColors) {
+                        if current != ThemeMode::HighContrast {
+                            self.app.set_theme(ThemeMode::HighContrast)?;
+                            state_changed = true;
+                        }
+                    } else if current == ThemeMode::HighContrast {
+                        let target = if self.prefers_dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                        self.app.set_theme(target)?;
+                        state_changed = true;
+                    }
+                }
+                WebEnvironmentEvent::Signal(_) => {}
+            }
+        }
+        // Drain bounded side queues every frame so 256-slot FIFOs stay serviced.
+        let _ = self.surface.take_pointer_button_events();
+        let _ = self.surface.take_key_modifier_events();
+        let _ = self.surface.take_touch_batches();
+
+        let current_hash = read_window_hash();
+        if !current_hash.is_empty() && current_hash != "#" && current_hash != self.last_hash {
+            if let Ok(mut restored) =
+                WorkbenchApp::from_router_hash(&current_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+            {
+                let _ = restored.set_safe_area(SafeAreaInsets::zero());
+                self.app = restored;
+                self.last_hash = self.app.router_hash();
+                if self.last_hash != current_hash {
+                    replace_window_hash(&self.last_hash);
+                }
+                state_changed = true;
+            } else {
+                self.last_hash = current_hash;
+            }
+        }
 
         for event in events {
             match event {
@@ -149,12 +208,13 @@ pub fn start() -> Result<(), JsValue> {
 }
 
 fn start_impl() -> Result<(), JsValue> {
+    sync_monotonic_clock();
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
     let document = window
         .document()
         .ok_or_else(|| JsValue::from_str("no document"))?;
 
-    let surface = WebSurface::attach("stage").map_err(err)?;
+    let mut surface = WebSurface::attach("stage").map_err(err)?;
     let target = CanvasTarget::attach("forma-logical-buffer")?;
     target.set_backing_size(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
 
@@ -179,11 +239,20 @@ fn start_impl() -> Result<(), JsValue> {
         .map_err(|_| JsValue::from_str("stage context is not CanvasRenderingContext2d"))?;
 
     let initial_hash = read_window_hash();
-    let app = if !initial_hash.is_empty() && initial_hash != "#" {
+    let has_explicit_hash = !initial_hash.is_empty() && initial_hash != "#";
+    let mut prefers_dark = false;
+    let app = if has_explicit_hash {
         match WorkbenchApp::from_router_hash(&initial_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT) {
             Ok(mut restored) => {
                 // Keep Web platform semantics when restoring a generic hash.
                 let _ = restored.set_safe_area(SafeAreaInsets::zero());
+                // Preserve explicitly restored hash theme over initial matchMedia snapshot,
+                // while still capturing OS dark preference for HighContrast recovery.
+                for env_event in surface.take_environment_events() {
+                    if let WebEnvironmentEvent::ColorSchemeChanged(scheme) = env_event {
+                        prefers_dark = matches!(scheme, ColorScheme::Dark);
+                    }
+                }
                 restored
             }
             Err(_) => WorkbenchApp::new_for_platform(
@@ -217,6 +286,7 @@ fn start_impl() -> Result<(), JsValue> {
         backing_w: backing_w.max(1),
         backing_h: backing_h.max(1),
         last_hash,
+        prefers_dark,
         search_query: String::new(),
         preedit: String::new(),
         dirty: true,
@@ -236,6 +306,20 @@ fn start_impl() -> Result<(), JsValue> {
 pub fn tick() -> Result<(), JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => demo.borrow_mut().frame().map_err(err),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 动态注册外部字体字节到 Workbench 壳层与隔离预览引擎,并标记下一帧重绘。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn register_font_bytes(bytes: &[u8]) -> Result<(), JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => {
+            let mut demo = demo.borrow_mut();
+            demo.app.register_font_bytes(bytes.to_vec()).map_err(err)?;
+            demo.dirty = true;
+            Ok(())
+        }
         None => Err(JsValue::from_str("demo 未初始化")),
     })
 }
@@ -372,6 +456,19 @@ fn now_ms() -> f64 {
         .and_then(|w| w.performance())
         .map(|p| p.now())
         .unwrap_or(0.0)
+}
+
+fn sync_monotonic_clock() {
+    let ms = now_ms();
+    if ms.is_finite() && ms >= 0.0 {
+        let ns = ms * 1_000_000.0;
+        let clamped = if ns >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            ns as u64
+        };
+        forma_runtime::set_monotonic_clock_ns(clamped);
+    }
 }
 
 fn json_escape(input: &str) -> String {

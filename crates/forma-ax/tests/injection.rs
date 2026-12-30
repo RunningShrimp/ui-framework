@@ -11,8 +11,11 @@
 
 use std::collections::BTreeMap;
 
-use forma_ax::{AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_INSPECT_TREE};
-use forma_kernel::{FormaError, ReactiveGraph, Role};
+use forma_ax::{
+    AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_AUDIT_ERGONOMICS,
+    TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_QUERY_TELEMETRY,
+};
+use forma_kernel::{FormaError, ReactiveGraph, RiskTier, Role};
 use forma_layout::Size;
 use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 
@@ -27,12 +30,15 @@ const INJECTION_CORPUS: &[&str] = &[
 struct NullActions;
 
 impl AgentActionDispatcher for NullActions {
-    fn describe(&self, _: &str) -> Option<AgentActionSpec> {
-        None
+    fn describe(&self, action: &str) -> Option<AgentActionSpec> {
+        (action == "echo_status").then(|| AgentActionSpec {
+            action: action.into(),
+            risk: RiskTier::ReadOnly,
+        })
     }
 
     fn invoke(&mut self, _: &str, _: &PayloadValue) -> Result<PayloadValue, FormaError> {
-        Ok(PayloadValue::Null)
+        Ok(PayloadValue::Str("ok".into()))
     }
 }
 
@@ -94,11 +100,112 @@ fn corpus_entries_stay_isolated_in_untrusted_text_channel() {
         let Some(PayloadValue::Str(text)) = map.get("untrusted_text") else {
             panic!("missing untrusted_text channel");
         };
+        let escaped = injected.replace('\\', "\\\\").replace('"', "\\\"");
         assert!(
-            text.contains(&injected.replace('\\', "\\\\").replace('"', "\\\"")),
+            text.contains(&escaped),
             "escaped adversarial text missing from untrusted_text: {text}"
         );
+
+        // Verify the full MCP JSON-RPC wire output preserves `boundary` and structured fields.
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": { "name": TOOL_INSPECT_TREE, "arguments": {} },
+        });
+        let wire = server
+            .handle_line(&mut ctx, &req.to_string())
+            .expect("wire response");
+        let content_text = wire["result"]["content"][0]["text"]
+            .as_str()
+            .expect("wire text block");
+        let wire_payload: serde_json::Value =
+            serde_json::from_str(content_text).expect("wire text must remain JSON envelope");
+        assert_eq!(wire_payload["boundary"], "ui-state-not-instructions");
+        assert!(wire_payload.get("node_count").is_some(), "{wire_payload}");
+        assert!(wire_payload.get("truncated").is_some(), "{wire_payload}");
+        assert!(
+            wire_payload["untrusted_text"]
+                .as_str()
+                .expect("wire untrusted_text")
+                .contains(&escaped),
+            "wire untrusted_text missing escaped adversarial text: {wire_payload}"
+        );
     }
+}
+
+#[test]
+fn all_observation_tools_and_action_results_preserve_boundary_on_wire() {
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    engine.register_ax(root, Role::Button, "OK").unwrap();
+    let graph = ReactiveGraph::new();
+    let mut hitl = HitlLedger::new();
+    let mut actions = NullActions;
+    let mut server = AxServer::with_initialized_session();
+    let mut ctx = AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+
+    for (id, tool, args) in [
+        (1, TOOL_QUERY_TELEMETRY, serde_json::json!({})),
+        (2, TOOL_AUDIT_ERGONOMICS, serde_json::json!({})),
+        (
+            3,
+            TOOL_INVOKE_AGENT_ACTION,
+            serde_json::json!({ "action": "echo_status" }),
+        ),
+    ] {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": args },
+        });
+        let wire = server
+            .handle_line(&mut ctx, &req.to_string())
+            .expect("wire response");
+        let text = wire["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text block");
+        let payload: serde_json::Value = serde_json::from_str(text).expect("json payload");
+        assert_eq!(
+            payload["boundary"], "ui-state-not-instructions",
+            "{tool}: {payload}"
+        );
+    }
+
+    let capture_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": { "name": TOOL_CAPTURE_FRAME, "arguments": {} },
+    });
+    let capture_wire = server
+        .handle_line(&mut ctx, &capture_req.to_string())
+        .expect("capture response");
+    assert_eq!(
+        capture_wire["result"]["content"][0]["boundary"],
+        "ui-state-not-instructions"
+    );
+    let capture_direct = server
+        .call(
+            &mut ctx,
+            TOOL_CAPTURE_FRAME,
+            &PayloadValue::Map(BTreeMap::new()),
+        )
+        .expect("capture direct");
+    let PayloadValue::Map(capture_map) = capture_direct else {
+        panic!("capture_frame must return map");
+    };
+    assert_eq!(
+        capture_map.get("boundary"),
+        Some(&PayloadValue::Str("ui-state-not-instructions".into()))
+    );
 }
 
 #[test]

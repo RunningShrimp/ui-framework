@@ -425,3 +425,59 @@ fn rgb565_320x240_10row_strip_fits_8kib_and_exceeds_30fps() {
         "expected >= 30.0 FPS across 60 full 320x240 RGB565 frames, got {fps:.2} FPS ({elapsed_secs:.3}s)"
     );
 }
+
+#[test]
+fn blend_px_uses_straight_alpha_when_dst_is_translucent() {
+    let mut transparent = [0u8, 0, 0, 0];
+    super::raster_ops::blend_px(&mut transparent, 0, [255, 0, 0, 128], 1.0);
+    assert_eq!(transparent, [255, 0, 0, 128]);
+
+    let mut half_blue = [0u8, 0, 255, 128];
+    super::raster_ops::blend_px(&mut half_blue, 0, [255, 0, 0, 128], 1.0);
+    assert!(
+        half_blue[0] > 160 && half_blue[0] < 180,
+        "expected straight-alpha red ~170, got {half_blue:?}"
+    );
+    assert!(
+        half_blue[2] > 75 && half_blue[2] < 95,
+        "expected straight-alpha blue ~85, got {half_blue:?}"
+    );
+    assert!(half_blue[3] > 185 && half_blue[3] < 200);
+}
+
+#[test]
+fn framebuffer_sink_flush_strip_clamps_to_row_stride() {
+    let mut sink = FramebufferSink::new(4, 2, PixelFormat::Rgba8888);
+    let wide_strip = [99u8; 4 * 4];
+    sink.flush_strip(3, 0, 4, 1, &wide_strip).unwrap();
+    // Row 0 col 3 written; row 1 col 0 must remain untouched.
+    assert_eq!(&sink.data()[12..16], &[99, 99, 99, 99]);
+    assert_eq!(&sink.data()[16..20], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn strip_renderer_trims_scratch_and_culls_off_strip_path() {
+    let mut renderer = StripRenderer::new(StripConfig {
+        width: 32,
+        height: 32,
+        strip_height: 8,
+        format: PixelFormat::Rgba8888,
+    });
+    let mut sink = FramebufferSink::new(32, 32, PixelFormat::Rgba8888);
+    let mut path = Path::new();
+    path.move_to(2.0, 20.0);
+    path.line_to(18.0, 20.0);
+    path.line_to(10.0, 30.0);
+    path.close();
+    let items = vec![SceneItem::Path {
+        path,
+        rgba: [255, 128, 0, 255],
+        clip: None,
+    }];
+    renderer
+        .render_items(&items, [0, 0, 0, 255], None, &mut sink)
+        .unwrap();
+    let rgba = sink.decode_rgba();
+    assert_eq!(px_at(&rgba, 32, 10, 4), [0, 0, 0, 255]);
+    assert_eq!(px_at(&rgba, 32, 10, 24), [255, 128, 0, 255]);
+}

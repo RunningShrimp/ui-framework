@@ -176,8 +176,6 @@ pub(crate) struct TextEditorService {
     pub(crate) registered_font_ids: Vec<u64>,
     /// `backend.register_font_bytes` 失败累计次数（诊断计数，避免静默吞错）。
     pub(crate) font_register_failures: u64,
-    /// 富文本字形前景色覆盖(兼容 `TableCounts` 与既有卸载断言;已并入 `glyph_runs`)。
-    pub(crate) glyph_colors: NodeTable<Vec<Option<[u8; 4]>>>,
     /// 富文本 Span 背景高亮矩形(节点 → 世界坐标矩形与 RGBA8)。
     pub(crate) text_backgrounds: NodeTable<Vec<(Rect, [u8; 4])>>,
     /// 富文本 Span 下划线矩形(节点 → 世界坐标矩形与 RGBA8)。
@@ -202,7 +200,6 @@ impl TextEditorService {
         self.composition.remove(node);
         self.glyph_keys.remove(node);
         self.glyph_runs.remove(node);
-        self.glyph_colors.remove(node);
         self.text_backgrounds.remove(node);
         self.text_underlines.remove(node);
     }

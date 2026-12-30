@@ -35,6 +35,25 @@ use std::path::Path;
 use forma_kernel::FormaError;
 use forma_rust_dsl::widgets::CORE_WIDGET_META;
 
+impl WorkbenchApp {
+    /// Register dynamically loaded font bytes on both the workbench shell and isolated preview
+    /// engines, marking caches dirty and refreshing both so the font takes effect on the next frame.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `data` is empty, or propagates render/sync errors.
+    pub fn register_font_bytes(&mut self, data: Vec<u8>) -> Result<(), FormaError> {
+        if data.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("font bytes must not be empty"),
+            });
+        }
+        self.shell_engine.register_font_data(data.clone());
+        self.preview.register_font_data(data);
+        self.preview.render()?;
+        self.sync_shell()
+    }
+}
+
 /// Export deterministic `llms-api.md` and per-component `components/<id>/SKILL.md` files
 /// directly from [`CORE_WIDGET_META`] (`SPEC-V2-05-R5`).
 ///

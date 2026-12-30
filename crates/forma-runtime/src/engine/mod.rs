@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -19,17 +21,20 @@ use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
     FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
     LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome,
-    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, TouchBatch,
-    VirtualClock, run_layout_passes,
+    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier, SurfaceRole,
+    TouchBatch, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
-    LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
+    Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
 };
 use forma_text::{CacheStats, TextEngine};
 
 use crate::bridge::TextBridgeAdapter;
 use crate::geometry::GeometryIndex;
 use crate::input::{GestureOutcome, InputRouter};
+use crate::modifier::{
+    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
+};
 use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -59,6 +64,9 @@ const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
 /// 脏矩形上限:超过则退化为整视口重绘(避免宿主端逐项开销失控)。
 const MAX_DAMAGE_RECTS: usize = 32;
+
+/// `content_clamp_ch` 换算像素宽度的保守字符均宽系数(em)。
+const CH_WIDTH_EM: f32 = 0.6;
 
 /// 浮层类别(ADR-021:G3 Overlay Portal 栈)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -276,8 +284,26 @@ pub struct TableCounts {
     pub shadows: usize,
     /// `custom_paint` 自定义绘制表条目数。
     pub custom_paint: usize,
-    /// `glyph_colors` 富文本字形前景色表条目数。
-    pub glyph_colors: usize,
+    /// `visual.opacity` 节点不透明度表条目数。
+    pub opacity: usize,
+    /// `scene.z_indices` 节点层级表条目数。
+    pub z_indices: usize,
+    /// `scene.content_clamps` 节点行宽上限表条目数。
+    pub content_clamps: usize,
+    /// `cursors` 节点光标形状表条目数。
+    pub cursors: usize,
+    /// `focusables` 节点显式可聚焦覆盖表条目数。
+    pub focusables: usize,
+    /// `focus_orders` 节点焦点顺序权重表条目数。
+    pub focus_orders: usize,
+    /// `ax_live_regions` 无障碍实时播报策略表条目数。
+    pub ax_live_regions: usize,
+    /// `node_transitions` 节点声明式过渡表条目数。
+    pub node_transitions: usize,
+    /// `when_states` 节点条件视觉状态覆盖表条目数。
+    pub when_states: usize,
+    /// `agent_actions` 节点 Agent 工具动作表条目数。
+    pub agent_actions: usize,
     /// `text_backgrounds` 富文本背景高亮表条目数。
     pub text_backgrounds: usize,
     /// `text_underlines` 富文本下划线表条目数。
@@ -301,10 +327,42 @@ pub struct TableCounts {
 /// 观测时钟:回纳秒(AX-M18 详设 §2.1;与仿真时钟 [`VirtualClock`] 无关)。
 pub type TelemetryClock = fn() -> u64;
 
+#[cfg(target_arch = "wasm32")]
+static WASM_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static WASM_MONOTONIC_SET: AtomicBool = AtomicBool::new(false);
+
+/// 设置 `wasm32` 单调观测时钟(纳秒);只接受单调推进(`fetch_max`)以防回退。
+///
+/// 未设置时 [`monotonic_now_ns`] 每次递增 `1_000` ns;设置后每次读取递增 `1` ns,
+/// 确保同一帧内连续采样的耗时差值仍严格单调非零。
+#[cfg(target_arch = "wasm32")]
+pub fn set_monotonic_clock_ns(ns: u64) {
+    WASM_MONOTONIC_NS.fetch_max(ns, Ordering::Release);
+    WASM_MONOTONIC_SET.store(true, Ordering::Release);
+}
+
 pub(crate) fn monotonic_now_ns() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
-        0
+        let step = if WASM_MONOTONIC_SET.load(Ordering::Acquire) {
+            1
+        } else {
+            1_000
+        };
+        let mut cur = WASM_MONOTONIC_NS.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(step);
+            match WASM_MONOTONIC_NS.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -359,6 +417,13 @@ pub struct FrameEngine {
     overlay_stack: Vec<OverlayEntry>,
     trapped_overlay_nodes: NodeTable<()>,
     command_handlers: NodeTable<Vec<CommandId>>,
+    cursors: NodeTable<CursorKind>,
+    focusables: NodeTable<bool>,
+    focus_orders: NodeTable<i16>,
+    ax_live_regions: NodeTable<LiveRegion>,
+    node_transitions: NodeTable<Vec<ModifierTransition>>,
+    when_states: NodeTable<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
+    agent_actions: NodeTable<Vec<(String, String, RiskTier)>>,
     shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
@@ -410,6 +475,13 @@ impl FrameEngine {
             overlay_stack: Vec::new(),
             trapped_overlay_nodes: NodeTable::new(),
             command_handlers: NodeTable::new(),
+            cursors: NodeTable::new(),
+            focusables: NodeTable::new(),
+            focus_orders: NodeTable::new(),
+            ax_live_regions: NodeTable::new(),
+            node_transitions: NodeTable::new(),
+            when_states: NodeTable::new(),
+            agent_actions: NodeTable::new(),
             shortcut_bindings: Vec::new(),
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),
@@ -660,15 +732,21 @@ impl FrameEngine {
     pub fn drain_triggered_shortcuts(&mut self) -> Vec<CommandId> {
         std::mem::take(&mut self.triggered_shortcuts)
     }
-    /// 记录完整 4 位修饰键并匹配快捷键绑定(用于 `dispatch_key_v2`)。
-    pub fn dispatch_key_v2(
+    /// 记录完整 4 位修饰键并匹配快捷键绑定。
+    ///
+    /// 仅 [`InputSource::Human`] 可触发快捷键命令:`FrameEngine` 不持有
+    /// `CommandRegistry` 的 `RiskTier` 元数据,非人类合成按键不得借快捷键绕过 HITL 闸门。
+    pub fn dispatch_key_modifiers(
         &mut self,
         key_name: &str,
         modifiers: KeyModifiers,
         pressed: bool,
         source: InputSource,
     ) -> Option<CommandId> {
-        let _ = source;
+        match source {
+            InputSource::Human => {}
+            InputSource::Agent | InputSource::System => return None,
+        }
         self.last_key_modifiers = modifiers;
         if !pressed {
             return None;
@@ -752,7 +830,7 @@ impl FrameEngine {
                 } => {
                     self.last_key_modifiers = *modifiers;
                     if let Some(name) = key_name.as_deref() {
-                        let _ = self.dispatch_key_v2(name, *modifiers, *pressed, *source);
+                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
                     }
                     let resolved_key =
                         (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
@@ -1260,6 +1338,33 @@ impl FrameEngine {
         let mut layout_passes = 0u32;
         let mut settle_round = 0u32;
         if relayout {
+            let clamped_styles = (!self.scene.content_clamps.is_empty()).then(|| {
+                let mut out = StyleTable::new();
+                self.scene.styles.for_each(|node, style| {
+                    out.insert(node, style.clone());
+                });
+                let text_scale = self.visual.adaptive_env.text_scale;
+                self.scene.content_clamps.for_each(|node, &max_ch| {
+                    let font_size = self
+                        .scene
+                        .leaf_texts
+                        .get(node)
+                        .map_or(16.0, |l| l.font_size);
+                    let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
+                    if let Some(style) = out.get_mut(node) {
+                        let next_max = match style.max_size.width.into_option() {
+                            Some(existing) if existing.is_finite() => existing.min(limit),
+                            _ => limit,
+                        };
+                        style.max_size.width = Dimension::length(next_max);
+                    } else {
+                        let mut style = Style::default();
+                        style.max_size.width = Dimension::length(limit);
+                        out.insert(node, style);
+                    }
+                });
+                out
+            });
             let mut prev_sizes: NodeTable<(f32, f32)> = NodeTable::new();
             if !full_relayout {
                 self.cache.for_each_final_layout(|id, layout| {
@@ -1268,6 +1373,7 @@ impl FrameEngine {
             }
             let mut round_dirty: Option<Vec<NodeId>> = (!full_relayout).then_some(dirty_nodes);
             loop {
+                let active_styles = clamped_styles.as_ref().unwrap_or(&self.scene.styles);
                 layout_passes += run_layout_passes(|_round| {
                     let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
                         .with_text_scale(self.visual.adaptive_env.text_scale);
@@ -1275,7 +1381,7 @@ impl FrameEngine {
                         &self.scene.tree,
                         root,
                         self.viewport,
-                        &self.scene.styles,
+                        active_styles,
                         &mut self.cache,
                         Some(&mut bridge),
                         round_dirty.as_deref(),

@@ -304,7 +304,7 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             };
             Ok((String::new(), code))
         }
-        Commands::Attach(args) => attach::run(&attach::config_from_args(args)),
+        Commands::Attach(args) => attach::run(&attach::config_from_args(args)?),
         Commands::Inspect(args) => {
             let mut cfg = inspect::InspectConfig {
                 diff: args.diff,

@@ -9,7 +9,10 @@ tests/e2e/out/
 !.forma/check-baseline.json
 !.forma/ratchet-baseline.json
 !.forma/snapshot-a11y-baseline.json
-.well-known/
+.well-known/*
+!.well-known/skills/
+.well-known/skills/*
+!.well-known/skills/index.json
 
 # 审查/初始化工具运行态(不入库)
 .mimosa/

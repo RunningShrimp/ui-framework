@@ -3,7 +3,7 @@
 > **阶段**：Stage 7A-2（源码审计 · Release 基准实测 · SOTA 对标 · 分阶段路线图）  
 > **日期**：2026-12-27  
 > **关联决策**：[ADR-020](../adr/ADR-020-RENDER-ENGINE-PERFORMANCE-ARCHITECTURE.md) · [ADR-011](../adr/ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)  
-> **原始基线日志**：`/Users/rs/.gemini/antigravity/brain/b41b3d04-8369-45a1-ba74-3713eb28945e/scratch/render-prof/baseline.txt`
+> **原始基线日志**：`<scratch>/render-prof/baseline.txt`（本地临时剖析产出，未入库）
 
 ---
 
@@ -30,7 +30,7 @@ CARGO_TARGET_DIR=/tmp/forma-perf-target \
 # 2) 独立剖析套件 render-prof（预热 5 帧，采样 20–40 帧）
 CARGO_TARGET_DIR=/tmp/forma-perf-target \
   cargo run --release --manifest-path \
-  /Users/rs/.gemini/antigravity/brain/b41b3d04-8369-45a1-ba74-3713eb28945e/scratch/render-prof/Cargo.toml
+  <scratch>/render-prof/Cargo.toml
 ```
 
 > 说明：Stage 7B-2 落地 Phase R1 后，必须复用**同一份** `render-prof` harness 做严格同口径 Before / After 对拍。
@@ -233,7 +233,7 @@ flowchart LR
 
 > **阶段**：Stage 7B-2（`forma-render` Phase R1 零风险热路径优化落地与同口径 Release 复测）  
 > **测试环境**：`Apple M4`（10 核）/ 24 GiB / `Apple M4 / Metal` / Rust `1.99.1` `--release`（`CARGO_TARGET_DIR=/tmp/forma-perf-target`）  
-> **原始日志**：[baseline.txt](file:///Users/rs/.gemini/antigravity/brain/b41b3d04-8369-45a1-ba74-3713eb28945e/scratch/render-prof/baseline.txt) vs [after_r1.txt](file:///Users/rs/.gemini/antigravity/brain/b41b3d04-8369-45a1-ba74-3713eb28945e/scratch/render-prof/after_r1.txt)
+> **原始日志**：`<scratch>/render-prof/baseline.txt` vs `<scratch>/render-prof/after_r1.txt`（本地临时剖析产出，未入库）
 
 ### 6.1 本轮已落地改动（仅触及 `crates/forma-render`）
 

@@ -1,8 +1,12 @@
 # 验收证据包（§8.4 / SPEC-04-R4）
 
+> [!WARNING]
+> **历史归档快照（已被诚实成熟度审计取代）**
+> 本目录 8 端 Stage 6C（Wave 6 `7ce1ce9`）`manifest.json` 均为**已归档历史快照**（`"status": "historical-stage6c-snapshot"`），不代表当前生产就绪度，已被 [`docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md`](../../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md) 及后续 Wave 24–26 审计与收敛计划取代（`"superseded_by": "docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md"`）。下方表格及各端历史产物、字节数、SHA-256 与备注原样保留供追溯。
+
 统一发布签收单与诚实分级状态见 [`../RELEASE-SIGN-OFF.md`](../RELEASE-SIGN-OFF.md)。
 
-## 8 端已验证证据目录（Wave 6 `forma-workbench` v2，commit `7ce1ce93633ce0b414bc9506edac24d9b1791890`，8/8 `GA`）
+## 8 端历史快照证据目录（Stage 6C / Wave 6 `forma-workbench` v2，commit `7ce1ce93633ce0b414bc9506edac24d9b1791890`，已归档）
 
 所有 8 个平台运行同一份真实生产级 `forma-workbench` v2（12 stories、10 addons、W3C DTCG 2025.10 JSON、Command Palette、宿主 DLP 驱动 chrome、Desktop 3-col / Tablet 2-col / Mobile SafeArea + 4-tab 底部导航）。每个 `manifest.json` 均通过零占位符、文件字节数与 SHA-256 校验。
 

@@ -1,6 +1,7 @@
 {
   "platform": "harmonyos-mobile",
-  "status": "GA",
+  "status": "historical-stage6c-snapshot",
+  "superseded_by": "docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md",
   "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
   "os_version": "OpenHarmony-7.0.0.130 (HarmonyOS 7.0.0 API 26, emulator Mate 90 Pro / PHEMU-FD00)",
   "kernel": "Linux localhost 5.10.210 #1 SMP Mon Nov 16 16:34:50 CST 2026 aarch64 Toybox",

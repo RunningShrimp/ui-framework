@@ -366,6 +366,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             if win.target.supports_scene_direct()
                 && let Some(scene) = win.engine.last_recorded_scene()
             {
+                win.engine.sync_fonts_to_target(win.target.as_mut())?;
                 let viewport = win.engine.viewport();
                 let _ = win.target.present_frame(
                     id,
@@ -729,11 +730,12 @@ mod tests {
             .hitl_ledger_mut()
             .confirm(req_other, InputSource::Human)
             .unwrap();
+        let other_serial = other_proof.serial();
         assert!(matches!(
-            host.invoke_command(&id, &rctx, agent_ctx(Some(other_proof.clone()))),
+            host.invoke_command(&id, &rctx, agent_ctx(Some(other_proof))),
             Err(FormaError::HitlApprovalRequired { .. })
         ));
-        assert!(host.hitl_ledger_mut().is_outstanding(other_proof.serial()));
+        assert!(host.hitl_ledger_mut().is_outstanding(other_serial));
         assert_eq!(runs.get(), 0);
         // 3. Valid proof succeeds exactly once; replay MUST fail without re-executing handler!
         let req = host
@@ -744,13 +746,17 @@ mod tests {
             .hitl_ledger_mut()
             .confirm(req, InputSource::Human)
             .unwrap();
+        let proof_ledger = proof.ledger_id();
+        let proof_serial = proof.serial();
         assert!(
-            host.invoke_command(&id, &rctx, agent_ctx(Some(proof.clone())))
+            host.invoke_command(&id, &rctx, agent_ctx(Some(proof)))
                 .is_ok()
         );
         assert_eq!(runs.get(), 1);
+        let replayed =
+            HitlApprovalProof::new(proof_ledger, proof_serial, String::from("workspace.delete"));
         let replay = host
-            .invoke_command(&id, &rctx, agent_ctx(Some(proof)))
+            .invoke_command(&id, &rctx, agent_ctx(Some(replayed)))
             .unwrap_err();
         assert!(matches!(replay, FormaError::HitlApprovalRequired { .. }));
         assert_eq!(
@@ -1096,5 +1102,85 @@ mod tests {
         let r2 = host.step_once().unwrap();
         assert!(r2.exited);
         assert!(!host.surface.is_open(w2));
+    }
+
+    #[test]
+    fn unified_host_loop_syncs_fonts_before_scene_direct() {
+        struct FontRecordingTarget {
+            window: WindowId,
+            size: Size<f32>,
+            registered: Rc<Cell<usize>>,
+            seen_at_present: Rc<Cell<usize>>,
+        }
+
+        impl PresentTarget for FontRecordingTarget {
+            fn size(&self, window: WindowId) -> Option<Size<f32>> {
+                (window == self.window).then_some(self.size)
+            }
+
+            fn supports_scene_direct(&self) -> bool {
+                true
+            }
+
+            fn register_font_bytes(
+                &mut self,
+                _font_id: u64,
+                _bytes: Arc<[u8]>,
+            ) -> Result<(), FormaError> {
+                self.registered.set(self.registered.get() + 1);
+                Ok(())
+            }
+
+            fn present_frame(
+                &mut self,
+                window: WindowId,
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                assert_eq!(window, self.window);
+                assert!(matches!(frame, PresentFrame::SceneDirect { .. }));
+                self.seen_at_present.set(self.registered.get());
+                Ok(PresentOutcome::PresentedFull)
+            }
+        }
+
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+        let win = host
+            .open_window(&WindowSpec::new("fonts", 160, 60))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 160.0,
+            height: 60.0,
+        });
+        let root = engine.create_node();
+        engine.register_ax(root, Role::Text, "Label").unwrap();
+        engine.set_leaf_text(root, "Hello Forma", 14.0, 400, None);
+        engine.bind_ink_color_role(root, Some(forma_kernel::ColorRole::Text));
+        let graph = ReactiveGraph::new();
+        let registered = Rc::new(Cell::new(0usize));
+        let seen_at_present = Rc::new(Cell::new(0usize));
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(FontRecordingTarget {
+                window: win,
+                size: Size {
+                    width: 160.0,
+                    height: 60.0,
+                },
+                registered: Rc::clone(&registered),
+                seen_at_present: Rc::clone(&seen_at_present),
+            }),
+        )
+        .unwrap();
+
+        let report = host.step_once().unwrap();
+        assert_eq!(report.frames_ticked, 1);
+        assert!(
+            seen_at_present.get() > 0,
+            "expected registered fonts to be synced before SceneDirect present_frame"
+        );
     }
 }

@@ -3,7 +3,7 @@
 
 本报告由 `scripts/init-existing.sh` 对**已存在**的目标目录做确定性、只读探索后机械渲染。它只记录可追溯到文件、命令与日期的事实；探索结论只是事实，不等于用户答案，不得代替四轮问卷或八道 Gate（含 G1.5 / G3.5 / G5.5）的人工确认。
 
-- 目标目录：/Users/rs/Desktop/project/ui-framework
+- 目标目录：<repo-root>
 - 生成时间：2026-12-13T02:39:04Z（UTC）
 - 生成方式：确定性探测（不联网、不修改任何已有文件、不写业务代码）
 - 合并策略：merge 而非 overwrite；已有同名文件不覆盖
@@ -235,7 +235,7 @@ docs/design/PHASE-3-AX-M20A-ROLE-STRING-ALIGNMENT.md
 
 ## 五、git 仓库状态与历史
 
-是否 git 仓库: 是（工作树根: /Users/rs/Desktop/project/ui-framework）
+是否 git 仓库: 是（工作树根: <repo-root>）
 工作树状态（git status --short）:
 ?? .mimosa/
 ?? .v2c/

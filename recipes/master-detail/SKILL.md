@@ -14,4 +14,4 @@ Bind `{prefix}:select:{idx}` to `MasterDetailState::select` and `{prefix}:back` 
 
 ## Running Behavior Tests After Ejection
 
-`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `#[path = "mod.rs"]` with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;` with `use <your_crate>::features::{{SLICE}} as recipe;`) so the standalone integration test resolves your ejected module.

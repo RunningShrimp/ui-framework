@@ -1,17 +1,16 @@
 //! GPU 窗口呈现后端(ADR-011 M5)。
 //!
 //! 与离屏 [`super::gpu::GpuBackend`] 的差异:输出目标是平台的
-//! `wgpu::Surface`(macOS = CAMetalLayer),呈现走
-//! 「offscreen `render_to_texture` → `copy_texture_to_texture` → `present()`」
+//! `wgpu::Surface`(macOS = CAMetalLayer,Windows/Wayland/Android = `wgpu::rwh`),呈现走
+//! 「offscreen `render_to_texture` → `copy_texture_to_texture`(Rgba8Unorm) 或
+//! WGSL 全屏三角 blit(Bgra8Unorm) → `present()`」
 //! (vello 0.9 无 `render_to_surface`,ADR-011「M5 补充」段已记录)。
 //!
-//! unsafe 纪律:全模块仅 `attach_apple` 的 `create_surface_unsafe` 与
-//! `create_pipeline_cache_if_supported` 的 `create_pipeline_cache` 两处受控 `unsafe`
-//! (`attach` / `attach_with_config` 为公开 `unsafe` 入口，其余代码保持安全)。
+//! unsafe 纪律:全模块仅 `attach` 内的 `create_surface_unsafe` 一处受控 `unsafe`
+//! (`attach` 为公开 `unsafe` 入口，其余代码保持安全)。
 
 // ADR-011「M5 补充」:本文件是 ADR-008 ffi 破例的受控扩展,
-// 受控 unsafe 调用点见 `attach` / `attach_with_config` / `attach_apple` /
-// `create_pipeline_cache_if_supported`;其余代码保持安全。
+// 全模块仅 `attach` 的 `create_surface_unsafe` 单点受控 unsafe。
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
@@ -106,190 +105,444 @@ impl GpuSurfaceSource {
     }
 }
 
-/// GPU 窗口管线配置（SPEC-V3-01-R3）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GpuWindowConfig {
-    /// 非 `wasm32` 目标上的 `wgpu::PipelineCache` 持久化路径。
-    #[cfg(not(target_arch = "wasm32"))]
-    pub pipeline_cache_path: Option<std::path::PathBuf>,
-    /// 是否启用可选 `vello_hybrid` 后端评估开关（当前离线基线保留默认 `vello`）。
-    pub enable_vello_hybrid: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_MAGIC: &[u8; 4] = b"FPC1";
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_VERSION: u32 = 1;
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_HEADER_LEN: usize = 16;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// 安全加载并校验 `wgpu::PipelineCache` 文件；损坏/截断/版本不匹配时自动删除并返回 `None`。
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn load_pipeline_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
-    let raw = std::fs::read(path).ok()?;
-    let valid = (|| {
-        if raw.len() < PIPELINE_CACHE_HEADER_LEN {
-            return None;
-        }
-        if &raw[0..4] != PIPELINE_CACHE_MAGIC {
-            return None;
-        }
-        let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        if version != PIPELINE_CACHE_VERSION {
-            return None;
-        }
-        let expected_hash = u64::from_le_bytes([
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        ]);
-        let payload = &raw[PIPELINE_CACHE_HEADER_LEN..];
-        if fnv1a_64(payload) != expected_hash {
-            return None;
-        }
-        Some(payload.to_vec())
-    })();
-    if valid.is_none() {
-        let _ = std::fs::remove_file(path);
-    }
-    valid
-}
-
-/// 将 `wgpu::PipelineCache` 载荷带魔数/版本/校验和持久化到磁盘。
-///
-/// # Errors
-/// 创建父目录或写入失败时返回 [`FormaError::InvalidOperation`]。
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_pipeline_cache_bytes(path: &std::path::Path, data: &[u8]) -> Result<(), FormaError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-            reason: format!("create pipeline cache dir failed: {e}"),
-        })?;
-    }
-    let mut out = Vec::with_capacity(PIPELINE_CACHE_HEADER_LEN + data.len());
-    out.extend_from_slice(PIPELINE_CACHE_MAGIC);
-    out.extend_from_slice(&PIPELINE_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&fnv1a_64(data).to_le_bytes());
-    out.extend_from_slice(data);
-    std::fs::write(path, out).map_err(|e| FormaError::InvalidOperation {
-        reason: format!("write pipeline cache failed: {e}"),
-    })
-}
-
-/// 跨端 VSync 帧截止时间调度契约（60/120 Hz ProMotion/DXGI/Wayland frame callback；SPEC-V3-01-R4）。
-pub trait VsyncScheduler {
-    /// 返回下一帧目标截止时间戳（单调纳秒）。
-    fn next_frame_deadline_ns(&self) -> u64;
-    /// 请求下一周期帧回调（无硬件 VSync 时推进内部单调截止时间）。
-    fn request_frame_callback(&mut self);
-    /// 当前显示刷新率（Hz）。
-    fn refresh_rate_hz(&self) -> f32;
-}
-
-/// 无硬件 VSync 时的安全单调时钟回退调度器（默认 60 Hz，支持 120 Hz）。
-#[derive(Clone, Debug)]
-pub struct MonotonicVsyncScheduler {
-    refresh_rate_hz: f32,
-    frame_interval_ns: u64,
-    next_deadline_ns: u64,
-}
-
-impl MonotonicVsyncScheduler {
-    /// 创建单调时钟 VSync 回退调度器；非有限或非正刷新率安全退回 `60.0` Hz。
-    #[must_use]
-    pub fn new(refresh_rate_hz: f32) -> Self {
-        let hz = if refresh_rate_hz.is_finite() && refresh_rate_hz > 0.0 {
-            refresh_rate_hz.clamp(1.0, 480.0)
-        } else {
-            60.0
-        };
-        let interval = (1_000_000_000.0_f64 / f64::from(hz)).round() as u64;
-        let now = Self::monotonic_now_ns();
-        Self {
-            refresh_rate_hz: hz,
-            frame_interval_ns: interval.max(1),
-            next_deadline_ns: now.saturating_add(interval.max(1)),
-        }
-    }
-
-    fn monotonic_now_ns() -> u64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            0
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        }
-    }
-}
-
-impl Default for MonotonicVsyncScheduler {
-    fn default() -> Self {
-        Self::new(60.0)
-    }
-}
-
-impl VsyncScheduler for MonotonicVsyncScheduler {
-    fn next_frame_deadline_ns(&self) -> u64 {
-        self.next_deadline_ns
-    }
-
-    fn request_frame_callback(&mut self) {
-        let now = Self::monotonic_now_ns();
-        let next = self.next_deadline_ns.saturating_add(self.frame_interval_ns);
-        self.next_deadline_ns = next.max(now.saturating_add(self.frame_interval_ns));
-    }
-
-    fn refresh_rate_hz(&self) -> f32 {
-        self.refresh_rate_hz
-    }
-}
-
 /// 真窗口 GPU 呈现后端(Level 0/1 的窗口执行体)。
 pub struct GpuWindowBackend {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: std::sync::Mutex<vello::Renderer>,
-    scene: vello::Scene,
+    // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
+    // so `surface` and derived GPU resources must tear down before `queue` and `device`.
     surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
     /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
     offscreen: Option<wgpu::Texture>,
     /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
     damage_offscreen: Option<wgpu::Texture>,
-    fonts: HashMap<u64, crate::gpu::CachedFont>,
-    missing_font_count: u64,
+    /// 持久位图上传纹理:仅在尺寸变化时重建,避免每帧分配整屏 `wgpu::Texture`。
+    upload_tex: Option<wgpu::Texture>,
+    /// 当交换链格式非 `Rgba8Unorm`（如 Apple Metal `Bgra8Unorm`）时启用的零分配 blit 管线。
+    blit: Option<PresentBlitPipeline>,
     blur: crate::dual_kawase::DualKawasePipelines,
-    /// 可选 `wgpu::PipelineCache`（仅适配器支持 `wgpu::Features::PIPELINE_CACHE` 且非 `wasm32` 时启用）。
-    #[cfg(not(target_arch = "wasm32"))]
-    #[allow(dead_code)]
-    pipeline_cache: Option<wgpu::PipelineCache>,
+    renderer: std::sync::Mutex<vello::Renderer>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    scene: vello::Scene,
+    config: wgpu::SurfaceConfiguration,
+    fonts: HashMap<u64, crate::gpu::CachedFont>,
+    image_cache: crate::gpu::ImageBlobCache,
+    missing_font_count: u64,
+    skipped_present_count: u64,
 }
 
-/// 按适配器能力请求设备与队列（若支持 `PIPELINE_CACHE` 则一并启用）。
-#[cfg(target_vendor = "apple")]
-fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), FormaError> {
-    let mut required_features = wgpu::Features::empty();
-    if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        required_features |= wgpu::Features::PIPELINE_CACHE;
+/// `wgpu::CurrentSurfaceTexture` 的无纹理分类标签（供纯函数策略单测）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceAcquireKind {
+    Success,
+    Suboptimal,
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
+}
+
+/// 交换链取帧结果处置策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquireDisposition {
+    Present,
+    ReconfigureAndRetry,
+    TransientSkip,
+    Fatal,
+}
+
+/// 根据取帧状态与是否已重配置重试，判定呈现处置动作。
+fn classify_surface_acquire(
+    already_retried: bool,
+    status: SurfaceAcquireKind,
+) -> AcquireDisposition {
+    match status {
+        SurfaceAcquireKind::Success | SurfaceAcquireKind::Suboptimal => AcquireDisposition::Present,
+        SurfaceAcquireKind::Occluded | SurfaceAcquireKind::Timeout => {
+            AcquireDisposition::TransientSkip
+        }
+        SurfaceAcquireKind::Outdated | SurfaceAcquireKind::Lost => {
+            if !already_retried {
+                AcquireDisposition::ReconfigureAndRetry
+            } else {
+                AcquireDisposition::Fatal
+            }
+        }
+        SurfaceAcquireKind::Validation => AcquireDisposition::Fatal,
     }
+}
+
+/// 解构 `wgpu::CurrentSurfaceTexture` 为分类标签与可选纹理（无通配符以防升级漏判）。
+fn split_surface_acquire(
+    attempt: wgpu::CurrentSurfaceTexture,
+) -> (SurfaceAcquireKind, Option<wgpu::SurfaceTexture>) {
+    match attempt {
+        wgpu::CurrentSurfaceTexture::Success(tex) => (SurfaceAcquireKind::Success, Some(tex)),
+        wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (SurfaceAcquireKind::Suboptimal, Some(tex)),
+        wgpu::CurrentSurfaceTexture::Timeout => (SurfaceAcquireKind::Timeout, None),
+        wgpu::CurrentSurfaceTexture::Occluded => (SurfaceAcquireKind::Occluded, None),
+        wgpu::CurrentSurfaceTexture::Outdated => (SurfaceAcquireKind::Outdated, None),
+        wgpu::CurrentSurfaceTexture::Lost => (SurfaceAcquireKind::Lost, None),
+        wgpu::CurrentSurfaceTexture::Validation => (SurfaceAcquireKind::Validation, None),
+    }
+}
+
+const PRESENT_BLIT_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(idx & 2u) * 2.0 - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+    return out;
+}
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_samp, in.uv);
+}
+"#;
+
+/// 全屏三角 WGSL blit 管线：将 `Rgba8Unorm` 离屏/上传纹理以 1:1 像素精确采样至非 `Rgba8Unorm` 交换链（如 `Bgra8Unorm`）。
+struct PresentBlitPipeline {
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    pipeline: wgpu::RenderPipeline,
+    cached_bg: Option<(wgpu::Texture, wgpu::BindGroup)>,
+}
+
+impl PresentBlitPipeline {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("forma-present-blit-shader"),
+            source: wgpu::ShaderSource::Wgsl(PRESENT_BLIT_WGSL.into()),
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("forma-present-blit-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("forma-present-blit-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("forma-present-blit-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("forma-present-blit-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            bgl,
+            sampler,
+            pipeline,
+            cached_bg: None,
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.cached_bg = None;
+    }
+
+    fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        scissor: Option<(u32, u32, u32, u32)>,
+    ) {
+        let (dst_w, dst_h) = (dst.width(), dst.height());
+        if dst_w == 0 || dst_h == 0 {
+            return;
+        }
+        let (load_op, clamped_scissor) = match scissor {
+            Some((x, y, rw, rh)) => {
+                let x0 = x.min(dst_w);
+                let y0 = y.min(dst_h);
+                let x1 = x.saturating_add(rw).min(dst_w);
+                let y1 = y.saturating_add(rh).min(dst_h);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                let is_full = x0 == 0 && y0 == 0 && x1 == dst_w && y1 == dst_h;
+                let load = if is_full {
+                    // Full-frame opaque overwrite skips TBDR tile load on Apple Silicon.
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                (load, Some((x0, y0, x1 - x0, y1 - y0)))
+            }
+            None => (wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None),
+        };
+        if !self.cached_bg.as_ref().is_some_and(|(tex, _)| tex == src) {
+            let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("forma-present-blit-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.cached_bg = Some((src.clone(), bg));
+        }
+        let Some((_, bg)) = self.cached_bg.as_ref() else {
+            return;
+        };
+        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("forma-present-blit-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: load_op,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&self.pipeline);
+        rpass.set_bind_group(0, bg, &[]);
+        rpass.set_viewport(0.0, 0.0, dst_w as f32, dst_h as f32, 0.0, 1.0);
+        if let Some((cx, cy, cw, ch)) = clamped_scissor {
+            rpass.set_scissor_rect(cx, cy, cw, ch);
+        }
+        rpass.draw(0..3, 0..1);
+    }
+}
+
+/// 选择非 sRGB 8 位交换链格式：优先 `Rgba8Unorm`（直拷），其次 `Bgra8Unorm`（WGSL blit）。
+///
+/// 刻意跳过 `*Srgb` 格式，避免 `vello`/位图 sRGB 字节经硬件再次 gamma 编码导致发白。
+#[must_use]
+pub(crate) fn pick_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    if formats.contains(&wgpu::TextureFormat::Rgba8Unorm) {
+        Some(wgpu::TextureFormat::Rgba8Unorm)
+    } else if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
+        Some(wgpu::TextureFormat::Bgra8Unorm)
+    } else {
+        None
+    }
+}
+
+/// 解析交换链格式、usage 与是否需要 WGSL blit 管线。
+///
+/// 仅当 `Rgba8Unorm` 且表面支持 `COPY_DST` 时走直拷；否则回退至 `Bgra8Unorm`（若可用）
+/// 或 `Rgba8Unorm` + `RENDER_ATTACHMENT` WGSL blit 管线。
+fn resolve_surface_config(
+    formats: &[wgpu::TextureFormat],
+    usages: wgpu::TextureUsages,
+) -> Result<(wgpu::TextureFormat, wgpu::TextureUsages, bool), FormaError> {
+    let format = pick_surface_format(formats).ok_or_else(|| FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason: format!(
+            "surface does not support Rgba8Unorm or Bgra8Unorm; advertised={formats:?}"
+        ),
+    })?;
+    if format == wgpu::TextureFormat::Rgba8Unorm && usages.contains(wgpu::TextureUsages::COPY_DST) {
+        return Ok((
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            false,
+        ));
+    }
+    if !usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: format!(
+                "surface format {format:?} requires RENDER_ATTACHMENT when COPY_DST is unavailable; advertised={usages:?}"
+            ),
+        });
+    }
+    let blit_format = if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
+        wgpu::TextureFormat::Bgra8Unorm
+    } else {
+        format
+    };
+    Ok((blit_format, wgpu::TextureUsages::RENDER_ATTACHMENT, true))
+}
+
+/// 将 `GpuSurfaceSource` 映射为 `wgpu::SurfaceTargetUnsafe`（纯映射，不执行 `unsafe` 调用）。
+fn map_surface_target(
+    source: GpuSurfaceSource,
+    platform_name: &str,
+) -> Result<wgpu::SurfaceTargetUnsafe, FormaError> {
+    let denied = |reason: String| FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason,
+    };
+    match source {
+        GpuSurfaceSource::AppleMetalLayer { layer_ptr } => {
+            #[cfg(target_vendor = "apple")]
+            {
+                Ok(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                    layer_ptr as usize as *mut core::ffi::c_void,
+                ))
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let _ = layer_ptr;
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
+        GpuSurfaceSource::Win32Hwnd { hwnd, hinstance } => {
+            #[cfg(windows)]
+            {
+                let hwnd_nz = core::num::NonZeroIsize::new(hwnd as usize as isize)
+                    .ok_or_else(|| denied(format!("{platform_name} handle is null or zero")))?;
+                let mut win = wgpu::rwh::Win32WindowHandle::new(hwnd_nz);
+                win.hinstance = core::num::NonZeroIsize::new(hinstance as usize as isize);
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(
+                        wgpu::rwh::WindowsDisplayHandle::new(),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(win),
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (hwnd, hinstance);
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
+        GpuSurfaceSource::WaylandSurface {
+            display_ptr,
+            surface_ptr,
+        } => {
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            {
+                let display =
+                    core::ptr::NonNull::new(display_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} display handle is null")))?;
+                let surface =
+                    core::ptr::NonNull::new(surface_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} surface handle is null")))?;
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Wayland(
+                        wgpu::rwh::WaylandDisplayHandle::new(display),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::Wayland(
+                        wgpu::rwh::WaylandWindowHandle::new(surface),
+                    ),
+                })
+            }
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+            {
+                let _ = (display_ptr, surface_ptr);
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
+        GpuSurfaceSource::AndroidNativeWindow { native_window_ptr } => {
+            #[cfg(target_os = "android")]
+            {
+                let win =
+                    core::ptr::NonNull::new(native_window_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} handle is null or zero")))?;
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Android(
+                        wgpu::rwh::AndroidDisplayHandle::new(),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::AndroidNdk(
+                        wgpu::rwh::AndroidNdkWindowHandle::new(win),
+                    ),
+                })
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = native_window_ptr;
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
+        other => {
+            let _ = other;
+            Err(denied(format!(
+                "{platform_name} surface bridge requires platform native window adapter"
+            )))
+        }
+    }
+}
+
+/// 按适配器能力请求设备与队列。
+fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), FormaError> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("forma-gpu-window"),
-        required_features,
+        required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::default(),
@@ -299,25 +552,6 @@ fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Q
         extension: String::from("render-gpu-window"),
         reason: format!("device request failed: {e}"),
     })
-}
-
-/// 仅在适配器支持 `wgpu::Features::PIPELINE_CACHE` 时创建管线缓存；不支持或数据无效时优雅退回 `None`。
-#[cfg(all(target_vendor = "apple", not(target_arch = "wasm32")))]
-fn create_pipeline_cache_if_supported(
-    device: &wgpu::Device,
-    initial_data: Option<&[u8]>,
-) -> Option<wgpu::PipelineCache> {
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return None;
-    }
-    let desc = wgpu::PipelineCacheDescriptor {
-        label: Some("forma-gpu-window-pipeline-cache"),
-        data: initial_data,
-        fallback: true,
-    };
-    // SAFETY: `initial_data` 已通过 `load_pipeline_cache_bytes` 的魔数/版本/FNV1a-64 校验,
-    // 且 `fallback: true` 保证驱动拒绝不匹配缓存时安全新建空缓存而非未定义行为。
-    Some(unsafe { device.create_pipeline_cache(&desc) })
 }
 
 /// 计算单条脏区的夹取拷贝矩形 `(x, y, rw, rh)`(SPEC-03-R1.3 #1)。
@@ -383,36 +617,24 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
 }
 
 impl GpuWindowBackend {
-    /// 从平台层指针构造 surface 并完成一次 configure。
+    /// 从平台原生窗口句柄构造 surface 并完成一次 configure。
     ///
     /// # Safety
-    /// 在 Apple 目标上,当 `source.calayer_ptr != 0` 时,调用方须保证该地址指向有效的
-    /// `CAMetalLayer`,且在返回的 `GpuWindowBackend` 存活期间持续有效(先 drop 后端再释放层)。
+    /// 调用方须保证所传非空原生句柄真实有效,并在返回的 [`GpuWindowBackend`] 存活期间持续有效
+    /// (必须先 drop 后端,再销毁底层原生层/窗口/表面):
+    /// - [`GpuSurfaceSource::AppleMetalLayer`]: `layer_ptr` 指向存活的 `CAMetalLayer`。
+    /// - [`GpuSurfaceSource::Win32Hwnd`]: `hwnd` 与非零 `hinstance` 标识当前进程存活的 Win32 窗口句柄。
+    /// - [`GpuSurfaceSource::WaylandSurface`]: `display_ptr` 与 `surface_ptr` 分别指向存活的
+    ///   `wl_display` 与 `wl_surface`。
+    /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
-    /// 非 metal 目标指针无效 / 尺寸为 0 / adapter 或 device 请求失败 / renderer
-    /// 创建失败 / surface 能力不支持 Rgba8Unorm 或无 alpha mode 时返回 `FormaError`。
+    /// 非当前平台支持的目标 / 指针无效 / 尺寸为 0 / adapter 或 device 请求失败 /
+    /// renderer 创建失败 / surface 能力不支持 `Rgba8Unorm`/`Bgra8Unorm` 或无 alpha mode 时返回 `FormaError`。
     pub unsafe fn attach(
         source: GpuSurfaceSource,
         width: u16,
         height: u16,
-    ) -> Result<Self, FormaError> {
-        // SAFETY: 契约与调用方传入的原生句柄相同。
-        unsafe { Self::attach_with_config(source, width, height, &GpuWindowConfig::default()) }
-    }
-
-    /// 携带 [`GpuWindowConfig`] 构造表面（支持损坏自动丢弃的 `PipelineCache` 路径）。
-    ///
-    /// # Safety
-    /// 调用方须保证 `source` 中非空原生指针有效且寿命覆盖本后端。
-    ///
-    /// # Errors
-    /// 句柄无效、尺寸为 0、当前平台尚未接入对应窗口桥接或设备初始化失败时返回 `FormaError`。
-    pub unsafe fn attach_with_config(
-        source: GpuSurfaceSource,
-        width: u16,
-        height: u16,
-        cfg: &GpuWindowConfig,
     ) -> Result<Self, FormaError> {
         if width == 0 || height == 0 {
             return Err(FormaError::InvalidOperation {
@@ -420,87 +642,26 @@ impl GpuWindowBackend {
             });
         }
         let platform_name = source.validate_handle()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let cached_pipeline_bytes = cfg
-            .pipeline_cache_path
-            .as_deref()
-            .and_then(load_pipeline_cache_bytes);
-        let _ = cfg.enable_vello_hybrid;
-        match source {
-            GpuSurfaceSource::AppleMetalLayer { layer_ptr } => {
-                #[cfg(target_vendor = "apple")]
-                {
-                    Self::attach_apple(
-                        layer_ptr,
-                        width,
-                        height,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        cfg.pipeline_cache_path.as_deref(),
-                        #[cfg(not(target_arch = "wasm32"))]
-                        cached_pipeline_bytes.as_deref(),
-                    )
-                }
-                #[cfg(not(target_vendor = "apple"))]
-                {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _ = cached_pipeline_bytes;
-                    let _ = layer_ptr;
-                    Err(FormaError::CapabilityDenied {
-                        extension: String::from("render-gpu-window"),
-                        reason: format!(
-                            "{platform_name} surface bridge is not compiled on this target OS"
-                        ),
-                    })
-                }
+        let target = map_surface_target(source, platform_name)?;
+        let instance = crate::common::create_wgpu_instance();
+        // ADR-011「M5 补充」单点受控 unsafe:指针由平台 ffi 校验并保证存活期。
+        // SAFETY: 句柄有效性及存活期契约见 GpuSurfaceSource 与 attach 的安全前提。
+        let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| {
+            FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: format!("surface 创建失败: {e}"),
             }
-            other => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = cached_pipeline_bytes;
-                let _ = other;
-                Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!(
-                        "{platform_name} surface bridge requires platform native window adapter"
-                    ),
-                })
-            }
-        }
+        })?;
+        Self::attach_surface(&instance, surface, width, height)
     }
 
-    /// apple(metal)目标的真实装配路径(见 `attach_with_config` 的平台分派)。
-    ///
-    /// 若适配器不支持 `wgpu::Features::PIPELINE_CACHE`（如部分 Metal/OpenGL 驱动），
-    /// `pipeline_cache` 优雅保持 `None` 且不中断窗口启动。
-    #[cfg(target_vendor = "apple")]
-    fn attach_apple(
-        layer_ptr: u64,
+    /// 跨平台共享的 adapter/device/format/config/blit-pipeline 装配路径。
+    fn attach_surface(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'static>,
         width: u16,
         height: u16,
-        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_path: Option<&std::path::Path>,
-        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_bytes: Option<&[u8]>,
     ) -> Result<Self, FormaError> {
-        let instance = crate::common::create_wgpu_instance();
-
-        // ADR-011「M5 补充」受控 unsafe:指针由平台 ffi 产生并保证有效。
-        let surface = {
-            if layer_ptr == 0 {
-                return Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: String::from("AppleMetalLayer handle is null or zero"),
-                });
-            }
-            let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-                layer_ptr as usize as *mut core::ffi::c_void,
-            );
-            // SAFETY:layer_ptr 由平台 ffi 校验且生命周期约定见 GpuSurfaceSource。
-            unsafe { instance.create_surface_unsafe(target) }.map_err(|e| {
-                FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("surface 创建失败: {e}"),
-                }
-            })?
-        };
-
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
@@ -512,15 +673,7 @@ impl GpuWindowBackend {
         })?;
         let (device, queue) = request_device_pair(&adapter)?;
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| *f == wgpu::TextureFormat::Rgba8Unorm)
-            .ok_or_else(|| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: String::from("surface 不支持 Rgba8Unorm"),
-            })?;
+        let (format, usage, needs_blit) = resolve_surface_config(&caps.formats, caps.usages)?;
         let alpha_mode =
             caps.alpha_modes
                 .first()
@@ -530,7 +683,7 @@ impl GpuWindowBackend {
                     reason: String::from("surface 未报告任何 alpha_mode"),
                 })?;
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            usage,
             format,
             width: u32::from(width),
             height: u32::from(height),
@@ -540,38 +693,28 @@ impl GpuWindowBackend {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        let blit = needs_blit.then(|| PresentBlitPipeline::new(&device, format));
         let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
             &device,
             "render-gpu-window",
         )?);
-        #[cfg(not(target_arch = "wasm32"))]
-        let pipeline_cache = create_pipeline_cache_if_supported(&device, pipeline_cache_bytes);
-        #[cfg(not(target_arch = "wasm32"))]
-        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, pipeline_cache.as_ref());
-        #[cfg(target_arch = "wasm32")]
-        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, None);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(cache) = pipeline_cache.as_ref()
-            && let Some(path) = pipeline_cache_path
-            && let Some(data) = cache.get_data()
-        {
-            // Cache persistence is best-effort so read-only dirs do not block window startup.
-            let _ = save_pipeline_cache_bytes(path, &data);
-        }
+        let blur = crate::dual_kawase::DualKawasePipelines::new(&device);
         Ok(Self {
-            device,
-            queue,
-            renderer,
-            scene: vello::Scene::new(),
             surface,
-            config,
             offscreen: None,
             damage_offscreen: None,
-            fonts: HashMap::new(),
-            missing_font_count: 0,
+            upload_tex: None,
+            blit,
             blur,
-            #[cfg(not(target_arch = "wasm32"))]
-            pipeline_cache,
+            renderer,
+            queue,
+            device,
+            scene: vello::Scene::new(),
+            config,
+            fonts: HashMap::new(),
+            image_cache: crate::gpu::ImageBlobCache::default(),
+            missing_font_count: 0,
+            skipped_present_count: 0,
         })
     }
 
@@ -579,6 +722,12 @@ impl GpuWindowBackend {
     #[must_use]
     pub fn missing_font_count(&self) -> u64 {
         self.missing_font_count
+    }
+
+    /// 因交换链暂时不可用（`Occluded` / `Timeout`）而跳过的呈现帧累计次数。
+    #[must_use]
+    pub fn skipped_present_count(&self) -> u64 {
+        self.skipped_present_count
     }
 
     /// 注册字体原始字节供窗口 GPU 路径编码 `SceneItem::GlyphRun`。
@@ -599,19 +748,37 @@ impl GpuWindowBackend {
         Ok(())
     }
 
-    /// 取帧:Outdated 重配置后重试一次;其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
-    fn acquire_presentable(&mut self) -> Result<wgpu::SurfaceTexture, FormaError> {
-        let mut attempt = self.surface.get_current_texture();
-        if matches!(attempt, wgpu::CurrentSurfaceTexture::Outdated) {
-            self.surface.configure(&self.device, &self.config);
-            attempt = self.surface.get_current_texture();
-        }
-        match attempt {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
-            other => Err(FormaError::CapabilityDenied {
+    /// 取帧:Outdated/Lost 重配置后重试一次;Occluded/Timeout 瞬态跳过返回 `Ok(None)`;
+    /// 其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
+    fn acquire_presentable(&mut self) -> Result<Option<wgpu::SurfaceTexture>, FormaError> {
+        let (kind, tex) = split_surface_acquire(self.surface.get_current_texture());
+        match classify_surface_acquire(false, kind) {
+            AcquireDisposition::Present => Ok(tex),
+            AcquireDisposition::TransientSkip => {
+                self.skipped_present_count = self.skipped_present_count.saturating_add(1);
+                Ok(None)
+            }
+            AcquireDisposition::ReconfigureAndRetry => {
+                self.surface.configure(&self.device, &self.config);
+                let (retry_kind, retry_tex) =
+                    split_surface_acquire(self.surface.get_current_texture());
+                match classify_surface_acquire(true, retry_kind) {
+                    AcquireDisposition::Present => Ok(retry_tex),
+                    AcquireDisposition::TransientSkip => {
+                        self.skipped_present_count = self.skipped_present_count.saturating_add(1);
+                        Ok(None)
+                    }
+                    AcquireDisposition::Fatal | AcquireDisposition::ReconfigureAndRetry => {
+                        Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: format!("acquire failed after reconfigure: {retry_kind:?}"),
+                        })
+                    }
+                }
+            }
+            AcquireDisposition::Fatal => Err(FormaError::CapabilityDenied {
                 extension: String::from("render-gpu-window"),
-                reason: format!("acquire failed: {other:?}"),
+                reason: format!("acquire failed: {kind:?}"),
             }),
         }
     }
@@ -623,14 +790,37 @@ impl GpuWindowBackend {
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let start = std::time::Instant::now();
         let (w, h) = (self.config.width, self.config.height);
-        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
-        let surface_tex = self.acquire_presentable()?;
+        let bytes_per_row = validate_bitmap_upload(frame, w, h)?;
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
+        let upload = upload_bitmap_into(
+            &self.device,
+            &self.queue,
+            &mut self.upload_tex,
+            frame,
+            w,
+            h,
+            bytes_per_row,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-bitmap"),
             });
-        copy_regions(&mut encoder, &upload, &surface_tex.texture, &[(0, 0, w, h)]);
+        encode_present_to_surface(
+            &mut encoder,
+            &self.device,
+            &mut self.blit,
+            self.config.format,
+            &upload,
+            &surface_tex.texture,
+            None,
+        )?;
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -640,9 +830,8 @@ impl GpuWindowBackend {
         })
     }
 
-    /// 脏区增量上屏(M6a):只把脏矩形从上传播贝到窗口纹理;空脏区
-    /// 跳过拷贝直接 present(保留上一帧内容)。非空时逐矩形拷贝,
-    /// 不合并(合并属规划器 R-M4)。
+    /// 脏区增量上屏(M6a):空脏区直接跳过取帧与 present（绝不呈现未写入的交换链后缓冲）；
+    /// 非空时复用持久 `upload_tex` 并整帧拷入当前后缓冲，确保多缓冲交换链未触及像素不陈旧。
     ///
     /// # Errors
     /// 同 [`Self::present_bitmap`]。
@@ -652,11 +841,7 @@ impl GpuWindowBackend {
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let (w, h) = (self.config.width, self.config.height);
-        let regions = clipped_damage(damage, w, h);
-        if regions.is_empty() {
-            // 无变化:仍需取帧并 present 以满足交换链节奏,不拷贝任何像素。
-            let surface_tex = self.acquire_presentable()?;
-            surface_tex.present();
+        if clipped_damage(damage, w, h).is_empty() {
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -664,14 +849,37 @@ impl GpuWindowBackend {
             });
         }
         let start = std::time::Instant::now();
-        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
-        let surface_tex = self.acquire_presentable()?;
+        let bytes_per_row = validate_bitmap_upload(frame, w, h)?;
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
+        let upload = upload_bitmap_into(
+            &self.device,
+            &self.queue,
+            &mut self.upload_tex,
+            frame,
+            w,
+            h,
+            bytes_per_row,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-bitmap-damaged"),
             });
-        copy_regions(&mut encoder, &upload, &surface_tex.texture, &regions);
+        encode_present_to_surface(
+            &mut encoder,
+            &self.device,
+            &mut self.blit,
+            self.config.format,
+            &upload,
+            &surface_tex.texture,
+            None,
+        )?;
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -681,7 +889,7 @@ impl GpuWindowBackend {
         })
     }
 
-    /// 渲染一帧并呈现到窗口(offscreen → copy → present)。
+    /// 渲染一帧并呈现到窗口(offscreen → copy/blit → present)。
     ///
     /// # Errors
     /// vello 渲染失败 / 取帧失败时返回 `FormaError`。
@@ -690,6 +898,14 @@ impl GpuWindowBackend {
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let start = std::time::Instant::now();
+        // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
+        let Some(frame_tex) = self.acquire_presentable()? else {
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
@@ -709,27 +925,26 @@ impl GpuWindowBackend {
             w,
             h,
             &self.fonts,
+            &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
             "render-gpu-window",
         )?;
 
-        // SPEC-03-R1.3 #5: 统一经 acquire_presentable() 处理 Outdated/Lost。
-        let frame_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-blit"),
             });
-        encoder.copy_texture_to_texture(
-            texture.as_image_copy(),
-            frame_tex.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        encode_present_to_surface(
+            &mut encoder,
+            &self.device,
+            &mut self.blit,
+            self.config.format,
+            &texture,
+            &frame_tex.texture,
+            None,
+        )?;
         self.queue.submit([encoder.finish()]);
         frame_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -751,7 +966,12 @@ impl GpuWindowBackend {
         frame: &forma_kernel::RecordedSceneFrame,
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        if self.offscreen.is_none()
+        let (w, h) = (self.config.width, self.config.height);
+        let offscreen_ready = matches!(
+            self.offscreen.as_ref(),
+            Some(t) if t.width() == w && t.height() == h
+        );
+        if !offscreen_ready
             || frame
                 .items
                 .iter()
@@ -760,12 +980,9 @@ impl GpuWindowBackend {
             // BackdropBlur samples neighboring pixels outside the damage bbox, so render full frame via Dual-Kawase.
             return self.present_frame(frame);
         }
-        let (w, h) = (self.config.width, self.config.height);
         let regions = clipped_damage(damage, w, h);
         let Some(bbox) = union_bbox(&regions) else {
-            // 无变化:present 保节奏,不渲染。
-            let surface_tex = self.acquire_presentable()?;
-            surface_tex.present();
+            // Skip acquire/present on empty damage so an unwritten swapchain backbuffer is never displayed.
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -773,6 +990,15 @@ impl GpuWindowBackend {
             });
         };
         let start = std::time::Instant::now();
+        let Some(surface_tex) = self.acquire_presentable()? else {
+            // Invalidate persistent offscreen so the next visible frame redraws full content instead of dropping skipped damage rects.
+            self.offscreen = None;
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        };
         let (bx, by, bw, bh) = bbox;
 
         // 复用尺寸匹配的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
@@ -802,17 +1028,22 @@ impl GpuWindowBackend {
             &frame.items,
             (f64::from(bw), f64::from(bh)),
             &self.fonts,
+            &mut self.image_cache,
             &mut self.missing_font_count,
         );
         self.scene.pop_layer();
         {
             use vello::peniko::Color;
-            self.renderer
+            let mut renderer = self
+                .renderer
                 .lock()
                 .map_err(|_| FormaError::CapabilityDenied {
                     extension: String::from("render-gpu-window"),
                     reason: String::from("renderer 锁中毒"),
-                })?
+                })?;
+            self.image_cache
+                .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
+            renderer
                 .render_to_texture(
                     &self.device,
                     &self.queue,
@@ -830,11 +1061,6 @@ impl GpuWindowBackend {
                     reason: format!("render failed: {e}"),
                 })?;
         }
-        // 取帧须在借用离屏之前(acquire_presentable 需 &mut self,E0502)。
-        // wgpu 29:get_current_texture 返回枚举;Lost/Outdated 对应
-        // §6.2 RebuildDevice/reconfigure 自愈,此处先错误上抛。
-        let surface_tex = self.acquire_presentable()?;
-
         // 离屏此刻必在(开头已兜底),取回安全。
         let offscreen = self
             .offscreen
@@ -849,14 +1075,15 @@ impl GpuWindowBackend {
                 label: Some("forma-gpu-window-frame-damaged"),
             });
         copy_region_at(&mut encoder, &temp, (0, 0), offscreen, (bx, by), (bw, bh));
-        copy_region_at(
+        encode_present_to_surface(
             &mut encoder,
+            &self.device,
+            &mut self.blit,
+            self.config.format,
             offscreen,
-            (0, 0),
             &surface_tex.texture,
-            (0, 0),
-            (w, h),
-        );
+            None,
+        )?;
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -881,15 +1108,47 @@ impl GpuWindowBackend {
         Some(tex.saturating_add(swap))
     }
 
-    /// 重配置交换链尺寸并失效持久离屏(M6b)。
+    /// 重配置交换链尺寸并失效持久离屏(M6b)；零尺寸（窗口最小化）时安全跳过配置。
     pub fn resize(&mut self, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
         self.config.width = u32::from(width);
         self.config.height = u32::from(height);
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
         self.damage_offscreen = None;
+        self.upload_tex = None;
+        if let Some(blit) = self.blit.as_mut() {
+            blit.clear_cache();
+        }
         self.blur.clear_pool();
     }
+}
+
+/// 将 `Rgba8Unorm` 源纹理编码进交换链目标：`Rgba8Unorm` 直拷，其余格式（如 `Bgra8Unorm`）走 WGSL blit。
+fn encode_present_to_surface(
+    encoder: &mut wgpu::CommandEncoder,
+    device: &wgpu::Device,
+    blit: &mut Option<PresentBlitPipeline>,
+    surface_format: wgpu::TextureFormat,
+    src: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    scissor: Option<(u32, u32, u32, u32)>,
+) -> Result<(), FormaError> {
+    if let Some(pipeline) = blit.as_mut() {
+        pipeline.encode(encoder, device, src, dst, scissor);
+        return Ok(());
+    }
+    if surface_format == wgpu::TextureFormat::Rgba8Unorm {
+        let (x, y, rw, rh) = scissor.unwrap_or((0, 0, dst.width(), dst.height()));
+        copy_region_at(encoder, src, (x, y), dst, (x, y), (rw, rh));
+        return Ok(());
+    }
+    Err(FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason: format!("blit pipeline missing for surface format {surface_format:?}"),
+    })
 }
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
@@ -939,29 +1198,18 @@ pub(crate) fn create_offscreen(device: &wgpu::Device, w: u32, h: u32) -> wgpu::T
     crate::common::create_offscreen_texture(device, w, h, "forma-gpu-window-offscreen")
 }
 
-/// 把若干矩形区域从上传纹理按对应源/目的原点 `(x, y)` 拷贝到窗口纹理(M6a/SPEC-03-R1.3 #1)。
-pub(crate) fn copy_regions(
-    encoder: &mut wgpu::CommandEncoder,
-    upload: &wgpu::Texture,
-    target: &wgpu::Texture,
-    regions: &[(u32, u32, u32, u32)],
-) {
-    for &(x, y, rw, rh) in regions {
-        copy_region_at(encoder, upload, (x, y), target, (x, y), (rw, rh));
-    }
-}
-
-pub(crate) fn upload_bitmap(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+/// 校验位图尺寸与字节长度，防止零尺寸或整数溢出传入 wgpu。
+fn validate_bitmap_upload(
     frame: &forma_kernel::PixelBuffer,
     width: u32,
     height: u32,
-) -> Result<wgpu::Texture, FormaError> {
-    let expect = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
-    if usize::try_from(frame.width).unwrap_or(0) != usize::try_from(width).unwrap_or(0)
-        || usize::try_from(frame.height).unwrap_or(0) != usize::try_from(height).unwrap_or(0)
-    {
+) -> Result<u32, FormaError> {
+    if width == 0 || height == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("bitmap surface size must be non-zero, got {width}x{height}"),
+        });
+    }
+    if frame.width != width || frame.height != height {
         return Err(FormaError::InvalidOperation {
             reason: format!(
                 "bitmap {}x{} != surface {width}x{height}",
@@ -969,6 +1217,13 @@ pub(crate) fn upload_bitmap(
             ),
         });
     }
+    let expect = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("bitmap dimensions overflow: {width}x{height}x4"),
+        })?;
     if frame.rgba.len() != expect {
         return Err(FormaError::InvalidOperation {
             reason: format!(
@@ -979,20 +1234,46 @@ pub(crate) fn upload_bitmap(
             ),
         });
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("forma-gpu-bitmap-upload"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    width
+        .checked_mul(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("bitmap row stride overflow: {width}x4"),
+        })
+}
+
+fn upload_bitmap_into(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut Option<wgpu::Texture>,
+    frame: &forma_kernel::PixelBuffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+) -> wgpu::Texture {
+    let texture = match cache.as_ref() {
+        Some(t) if t.width() == width && t.height() == height => t.clone(),
+        _ => {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("forma-gpu-bitmap-upload"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                // TEXTURE_BINDING required when presenting to Bgra8Unorm swapchains via WGSL blit.
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            *cache = Some(t.clone());
+            t
+        }
+    };
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -1003,7 +1284,7 @@ pub(crate) fn upload_bitmap(
         &frame.rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width * 4),
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: None,
         },
         wgpu::Extent3d {
@@ -1012,7 +1293,7 @@ pub(crate) fn upload_bitmap(
             depth_or_array_layers: 1,
         },
     );
-    Ok(texture)
+    texture
 }
 
 #[cfg(test)]
@@ -1021,14 +1302,99 @@ mod tests {
     use super::clipped_damage;
 
     #[test]
-    fn bitmap_upload_rejects_dimension_mismatch_without_device() {
+    fn classify_surface_acquire_handles_transient_retry_and_fatal_states() {
+        use super::{AcquireDisposition, SurfaceAcquireKind, classify_surface_acquire};
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Success),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Success),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Suboptimal),
+            AcquireDisposition::Present
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Suboptimal),
+            AcquireDisposition::Present
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Occluded),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Occluded),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Timeout),
+            AcquireDisposition::TransientSkip
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Timeout),
+            AcquireDisposition::TransientSkip
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Outdated),
+            AcquireDisposition::ReconfigureAndRetry
+        );
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Lost),
+            AcquireDisposition::ReconfigureAndRetry
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Outdated),
+            AcquireDisposition::Fatal
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Lost),
+            AcquireDisposition::Fatal
+        );
+
+        assert_eq!(
+            classify_surface_acquire(false, SurfaceAcquireKind::Validation),
+            AcquireDisposition::Fatal
+        );
+        assert_eq!(
+            classify_surface_acquire(true, SurfaceAcquireKind::Validation),
+            AcquireDisposition::Fatal
+        );
+    }
+
+    #[test]
+    fn bitmap_upload_rejects_dimension_mismatch_zero_and_overflow_without_device() {
         let frame = forma_kernel::PixelBuffer {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
         };
-        let err = upload_bitmap_stub_probe(&frame, 4, 4);
-        assert!(err.is_err());
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 4, 4),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 0, 2),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 2, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let overflow = forma_kernel::PixelBuffer {
+            width: u32::MAX,
+            height: 2,
+            rgba: Vec::new(),
+        };
+        assert!(matches!(
+            super::validate_bitmap_upload(&overflow, u32::MAX, 2),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(super::validate_bitmap_upload(&frame, 2, 2).unwrap(), 8);
     }
 
     use super::{GpuSurfaceSource, GpuWindowBackend};
@@ -1066,12 +1432,27 @@ mod tests {
 
     #[test]
     fn m5_non_apple_target_is_denied_compile_safe() {
-        // 非 apple 目标(podman Linux)在 attach 内短路返回,验证该路径
-        // 与 apple 路径同为 CapabilityDenied 语义(编译线对拍)。
-        if cfg!(target_vendor = "apple") && super::super::gpu::gpu_available() {
+        // Apple targets compile `attach_apple`, which would pass `0xDEAD` straight to
+        // `create_surface_unsafe`; verify non-Apple source denial instead of returning empty.
+        if cfg!(target_vendor = "apple") {
+            // SAFETY: Win32Hwnd is always rejected with `CapabilityDenied` on Apple targets.
+            let err = match unsafe {
+                GpuWindowBackend::attach(
+                    GpuSurfaceSource::Win32Hwnd {
+                        hwnd: 1,
+                        hinstance: 1,
+                    },
+                    8,
+                    8,
+                )
+            } {
+                Err(e) => e,
+                Ok(_) => panic!("non-Apple surface source must be denied on Apple target"),
+            };
+            assert!(matches!(err, FormaError::CapabilityDenied { .. }));
             return;
         }
-        // SAFETY: 仅在非 apple 目标或无 GPU 环境下执行,不会解引用 `0xDEAD`。
+        // SAFETY: unreachable on Apple targets; non-Apple targets return `CapabilityDenied` before dereferencing.
         let err = match unsafe {
             GpuWindowBackend::attach(GpuSurfaceSource::from_apple_calayer(0xDEAD), 8, 8)
         } {
@@ -1118,39 +1499,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn corrupted_pipeline_cache_is_discarded_without_panic() {
-        let dir =
-            std::env::temp_dir().join(format!("forma-pipeline-cache-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("cache.bin");
-        std::fs::write(&path, b"not-a-valid-cache").unwrap();
-        assert!(super::load_pipeline_cache_bytes(&path).is_none());
-        assert!(!path.exists(), "corrupted cache file must be removed");
-
-        super::save_pipeline_cache_bytes(&path, b"pipeline-blob-123").unwrap();
-        assert_eq!(
-            super::load_pipeline_cache_bytes(&path),
-            Some(b"pipeline-blob-123".to_vec())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn vsync_scheduler_fallback_returns_monotonic_deadline() {
-        use super::{MonotonicVsyncScheduler, VsyncScheduler};
-
-        let mut s60 = MonotonicVsyncScheduler::new(f32::NAN);
-        assert_eq!(s60.refresh_rate_hz(), 60.0);
-        let d1 = s60.next_frame_deadline_ns();
-        s60.request_frame_callback();
-        let d2 = s60.next_frame_deadline_ns();
-        assert!(d2 > d1, "deadline must advance monotonically");
-
-        let s120 = MonotonicVsyncScheduler::new(120.0);
-        assert_eq!(s120.refresh_rate_hz(), 120.0);
-    }
     /// 多矩形并集包围盒:离散矩形取外接框,空表返回 None。
     #[test]
     fn union_bbox_merges_to_outer_rect_or_none() {
@@ -1163,7 +1511,6 @@ mod tests {
         );
     }
 
-    /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
     #[test]
     fn clipped_damage_rounds_and_clamps_to_frame() {
         let r = |x: f32, y: f32, w: f32, h: f32| forma_kernel::Rect {
@@ -1244,28 +1591,226 @@ mod tests {
         assert_ne!(fonts.get(&11).unwrap().blob_id(), first_id);
 
         let mut scene = vello::Scene::new();
+        let mut image_cache = crate::gpu::ImageBlobCache::default();
         let mut missing = 0u64;
         let dc = crate::gpu::encode_items_with_fonts(
             &mut scene,
             &[],
             (64.0, 64.0),
             &fonts,
+            &mut image_cache,
             &mut missing,
         );
         assert_eq!(dc, 0);
         assert_eq!(missing, 0);
     }
 
-    fn upload_bitmap_stub_probe(
-        frame: &forma_kernel::PixelBuffer,
-        width: u32,
-        height: u32,
-    ) -> Result<(), FormaError> {
-        if frame.width != width || frame.height != height {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("mismatch"),
-            });
+    #[test]
+    fn pick_surface_format_prefers_rgba8_then_bgra8_and_rejects_srgb() {
+        use super::pick_surface_format;
+        use wgpu::TextureFormat;
+
+        assert_eq!(
+            pick_surface_format(&[TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb]),
+            Some(TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            pick_surface_format(&[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm]),
+            Some(TextureFormat::Rgba8Unorm)
+        );
+        assert_eq!(pick_surface_format(&[TextureFormat::Bgra8UnormSrgb]), None);
+    }
+
+    #[test]
+    fn resolve_surface_config_checks_copy_dst_before_direct_copy() {
+        use super::resolve_surface_config;
+        use wgpu::{TextureFormat, TextureUsages};
+
+        let ra_and_copy = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST;
+        assert_eq!(
+            resolve_surface_config(&[TextureFormat::Rgba8Unorm], ra_and_copy).unwrap(),
+            (TextureFormat::Rgba8Unorm, ra_and_copy, false)
+        );
+        // Without COPY_DST, fall back to Bgra8Unorm blit if advertised.
+        assert_eq!(
+            resolve_surface_config(
+                &[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm],
+                TextureUsages::RENDER_ATTACHMENT
+            )
+            .unwrap(),
+            (
+                TextureFormat::Bgra8Unorm,
+                TextureUsages::RENDER_ATTACHMENT,
+                true
+            )
+        );
+        // Without COPY_DST or Bgra8Unorm, still blit into Rgba8Unorm via RENDER_ATTACHMENT.
+        assert_eq!(
+            resolve_surface_config(
+                &[TextureFormat::Rgba8Unorm],
+                TextureUsages::RENDER_ATTACHMENT
+            )
+            .unwrap(),
+            (
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT,
+                true
+            )
+        );
+        assert!(matches!(
+            resolve_surface_config(&[TextureFormat::Rgba8Unorm], TextureUsages::COPY_SRC),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn present_blit_pipeline_copies_rgba8_into_bgra8_full_and_scissored() {
+        let instance = crate::common::create_wgpu_instance();
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        else {
+            eprintln!("SKIPPED (no GPU adapter)");
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("forma-blit-test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+            }))
+        else {
+            eprintln!("SKIPPED (no GPU adapter)");
+            return;
+        };
+
+        let (w, h) = (4u32, 4u32);
+        let full_frame = forma_kernel::PixelBuffer {
+            width: w,
+            height: h,
+            rgba: [255u8, 16, 32, 255].repeat((w * h) as usize),
+        };
+        let mut upload_cache = None;
+        let stride = super::validate_bitmap_upload(&full_frame, w, h).unwrap();
+        let src_full = super::upload_bitmap_into(
+            &device,
+            &queue,
+            &mut upload_cache,
+            &full_frame,
+            w,
+            h,
+            stride,
+        );
+
+        let dst = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-test-bgra"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let mut blit = Some(super::PresentBlitPipeline::new(
+            &device,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-test-full"),
+        });
+        super::encode_present_to_surface(
+            &mut encoder,
+            &device,
+            &mut blit,
+            wgpu::TextureFormat::Bgra8Unorm,
+            &src_full,
+            &dst,
+            None,
+        )
+        .unwrap();
+        queue.submit([encoder.finish()]);
+
+        let staging = crate::common::create_readback_buffer(&device, w, h, "forma-blit-rb");
+        let bgra_full = crate::common::readback_texture(
+            &device,
+            &queue,
+            &dst,
+            w,
+            h,
+            &staging,
+            "render-gpu-window",
+        )
+        .unwrap();
+        let (pixels, tail) = bgra_full.as_chunks::<4>();
+        assert!(tail.is_empty());
+        for px in pixels {
+            assert_eq!(px, &[32, 16, 255, 255]);
         }
-        Ok(())
+
+        // Damaged scissor blit with a distinct source texture verifies 1:1 sub-rect update and bind group cache swap.
+        let patch_frame = forma_kernel::PixelBuffer {
+            width: w,
+            height: h,
+            rgba: [10u8, 200, 50, 255].repeat((w * h) as usize),
+        };
+        let mut patch_cache = None;
+        let patch_stride = super::validate_bitmap_upload(&patch_frame, w, h).unwrap();
+        let src_patch = super::upload_bitmap_into(
+            &device,
+            &queue,
+            &mut patch_cache,
+            &patch_frame,
+            w,
+            h,
+            patch_stride,
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-test-scissor"),
+        });
+        super::encode_present_to_surface(
+            &mut encoder,
+            &device,
+            &mut blit,
+            wgpu::TextureFormat::Bgra8Unorm,
+            &src_patch,
+            &dst,
+            Some((2, 1, 2, 2)),
+        )
+        .unwrap();
+        queue.submit([encoder.finish()]);
+
+        let bgra_damaged = crate::common::readback_texture(
+            &device,
+            &queue,
+            &dst,
+            w,
+            h,
+            &staging,
+            "render-gpu-window",
+        )
+        .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let expected = if (2..4).contains(&x) && (1..3).contains(&y) {
+                    [50, 200, 10, 255]
+                } else {
+                    [32, 16, 255, 255]
+                };
+                assert_eq!(&bgra_damaged[off..off + 4], &expected, "at ({x}, {y})");
+            }
+        }
     }
 }

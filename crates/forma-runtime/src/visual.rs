@@ -55,6 +55,8 @@ pub(crate) struct VisualThemeService {
     pub(crate) shadows: NodeTable<BoxShadowSpec>,
     /// 节点自定义控件绘制指令(源自 `Theme::paint_control`;节点局部坐标)。
     pub(crate) custom_paint: NodeTable<CustomPaint>,
+    /// 节点不透明度表(仅存储偏离 `1.0` 的条目,`[0.0, 1.0]`)。
+    pub(crate) opacity: NodeTable<f32>,
     /// 光标颜色(预乘 RGBA)。
     pub(crate) caret_color: [u8; 4],
     /// 选区高亮色(预乘 RGBA)。
@@ -96,6 +98,7 @@ impl VisualThemeService {
             border_roles: NodeTable::new(),
             shadows: NodeTable::new(),
             custom_paint: NodeTable::new(),
+            opacity: NodeTable::new(),
             caret_color: [24, 24, 27, 255],
             selection_color: [28, 61, 116, 120],
         }
@@ -114,6 +117,23 @@ impl VisualThemeService {
         self.border_roles.remove(node);
         self.shadows.remove(node);
         self.custom_paint.remove(node);
+        self.opacity.remove(node);
+    }
+
+    /// 设置节点不透明度(仅存储有限且偏离 `1.0` 的值,钳制至 `[0.0, 1.0]`),返回是否变化。
+    pub(crate) fn set_opacity(&mut self, node: NodeId, opacity: f32) -> bool {
+        if !opacity.is_finite() {
+            return false;
+        }
+        let clamped = opacity.clamp(0.0, 1.0);
+        let value = ((clamped - 1.0).abs() > f32::EPSILON).then_some(clamped);
+        set_opt_table(&mut self.opacity, node, value)
+    }
+
+    /// 查询节点自身不透明度(默认 `1.0`)。
+    #[must_use]
+    pub(crate) fn node_opacity(&self, node: NodeId) -> f32 {
+        self.opacity.get(node).copied().unwrap_or(1.0)
     }
 
     /// 设置节点圆角,返回是否变化。

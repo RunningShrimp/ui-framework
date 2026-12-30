@@ -1,5 +1,9 @@
 # FormaUI 8-Platform Release Sign-Off (Wave 6 Complete)
 
+> [!WARNING]
+> **Historical Archive — Superseded by Honest Maturity Audit (`7cbc80d`, 2026-12-29)**
+> The Wave 6 (`7ce1ce9`) **"8/8 GA"** summary table below is preserved verbatim as historical archive only and **does not** reflect current production readiness. It is superseded by [`README.md`](../../README.md) (`Platform Maturity`) and [`docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md`](../research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md): **none** of the 8 consumer GUI platforms is Beta or GA (`macOS` `Preview ~45%`, `Web` `Preview ~40%`, `Linux Wayland` `Early Preview ~30%`, `HarmonyOS Mobile` `Prototype ~25–30%`, `Windows Win32` `Prototype ~25%`, `Android` `Prototype ~25%`, `Linux GTK4` `Legacy Preview ~20%`, `HarmonyOS PC 2in1` `Pre-Alpha/Prototype ~15–20%`, `iOS` `Prototype ~15%`; Embedded Linux DRM/KMS + `fbdev` `Pre-GA ~75%`, `verified-vm-drm` / `pending-physical-board`). Do not modify historical byte counts, digests, or timing records below this banner.
+
 > **Spec**: [`SPEC-04` §4 (`SPEC-04-R4`, `SPEC-04-AC9`)](../sdd/SPEC-04-8-PLATFORM-PAL-AND-WIDGETBOOK.md) · **Architecture**: `ADR-018` (23 → 18 → **11 core crates**) · **Source Commit**: `7ce1ce93633ce0b414bc9506edac24d9b1791890` · **Toolchain**: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`
 >
 > All byte counts, SHA-256 digests, timings, RSS values, pixel diffs, `instance_id` checks, and statuses below are copied verbatim from `docs/acceptance/evidence/<platform>/manifest.json` and `perf-runs.json`. Every honest caveat and follow-up item is preserved verbatim in **Known Caveats & Follow-Ups**.

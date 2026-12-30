@@ -1,0 +1,1451 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use forma_kernel::PixelBuffer;
+use forma_runtime::native::NativeKey;
+
+use super::state::*;
+use super::*;
+
+#[test]
+fn wayland_shm_buffer_lifecycle_and_resize_zero_panic() {
+    let mut shm = WaylandShmBuffer::new(100, 50).unwrap();
+    assert_eq!(shm.size(), (100, 50));
+
+    shm.resize(240, 120).unwrap();
+    assert_eq!(shm.size(), (240, 120));
+
+    let damage_rect = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 30.0,
+        height: 15.0,
+    };
+    let rgba = vec![0xAA; 240 * 120 * 4];
+    shm.commit_rgba(&rgba, 240, 120, &[damage_rect]).unwrap();
+    assert_eq!(shm.commit_count(), 1);
+    assert_eq!(shm.take_damage(), vec![damage_rect]);
+    assert!(shm.take_damage().is_empty());
+}
+
+#[test]
+fn double_buffer_tracker_alternates_slots_and_ignores_stale_releases() {
+    let mut tracker = DoubleBufferTracker::new(1);
+    assert_eq!(tracker.acquire_free_slot(), Some(0));
+    assert_eq!(tracker.acquire_free_slot(), Some(1));
+    assert_eq!(tracker.acquire_free_slot(), None);
+    assert!(tracker.is_in_use(0) && tracker.is_in_use(1));
+
+    // Stale generation release must be ignored.
+    assert!(!tracker.release_slot(0, 0));
+    assert!(tracker.is_in_use(0));
+    assert!(!tracker.release_slot(2, 1));
+
+    assert!(tracker.release_slot(0, 1));
+    assert_eq!(tracker.acquire_free_slot(), Some(0));
+
+    tracker.rotate_generation();
+    assert_eq!(tracker.generation(), 2);
+    assert!(!tracker.release_slot(1, 1));
+    assert!(!tracker.is_in_use(0) && !tracker.is_in_use(1));
+}
+
+#[test]
+fn xdg_configure_ping_pong_and_close_state_machine() {
+    let mut cfg = WaylandConfigureState::default();
+    assert!(!cfg.is_configured());
+    assert_eq!(cfg.on_ping(42), 42);
+    assert_eq!(cfg.last_pong_serial(), Some(42));
+
+    // Zero dimensions mean client-chosen size.
+    cfg.on_toplevel_configure(0, 0);
+    let (ack1, sz1) = cfg.on_surface_configure(100);
+    assert_eq!((ack1, sz1), (100, None));
+    assert!(cfg.is_configured());
+    assert_eq!(cfg.last_ack_serial(), Some(100));
+
+    cfg.on_toplevel_configure(800, 600);
+    let (ack2, sz2) = cfg.on_surface_configure(101);
+    assert_eq!((ack2, sz2), (101, Some((800, 600))));
+
+    cfg.on_close();
+    assert!(cfg.is_close_requested());
+}
+
+#[test]
+fn wl_seat_state_maps_pointer_keyboard_modifiers_and_repeat_info() {
+    let mut seat = WaylandSeatState::new();
+    let win = WindowId(7);
+
+    // Pointer enter / motion / button / axis / leave.
+    assert_eq!(
+        seat.on_pointer_enter(win, 10.5, 20.0),
+        NativeEvent::PointerMoved {
+            id: win,
+            x: 10.5,
+            y: 20.0,
+        }
+    );
+    assert_eq!(
+        seat.on_pointer_motion(30.0, 40.0),
+        Some(NativeEvent::PointerMoved {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(
+        seat.on_pointer_button(BTN_RIGHT, true),
+        Some(NativeEvent::PointerPressed {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(seat.last_pointer_button(), Some(PointerButton::Secondary));
+    assert_eq!(
+        seat.on_pointer_button(BTN_RIGHT, false),
+        Some(NativeEvent::PointerReleased {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(
+        seat.on_pointer_axis(true, -15.0),
+        Some(NativeEvent::Wheel {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+            delta_y: -15.0,
+        })
+    );
+    assert_eq!(seat.on_pointer_axis(false, 12.0), None);
+    seat.on_pointer_leave(win);
+    assert_eq!(seat.on_pointer_motion(1.0, 2.0), None);
+
+    // Keyboard enter / repeat / modifiers / key / text / leave.
+    assert_eq!(
+        seat.on_keyboard_enter(win),
+        ShellEvent::FocusChanged {
+            id: win,
+            focused: true,
+        }
+    );
+    seat.on_keyboard_repeat_info(30, 400);
+    assert_eq!(seat.repeat_info(), (30, 400));
+    seat.on_keyboard_repeat_info(-5, -10);
+    assert_eq!(seat.repeat_info(), (0, 0));
+
+    // Plain 'a' emits TextInput, no NativeEvent.
+    assert_eq!(
+        seat.on_keyboard_key(30, true),
+        (
+            None,
+            Some(ShellEvent::TextInput {
+                id: win,
+                text: "a".to_owned(),
+            })
+        )
+    );
+    // Shift + 'a' emits uppercase 'A'.
+    seat.on_keyboard_modifiers(XKB_MOD_SHIFT, 0, 0);
+    assert!(seat.modifiers().contains(KeyModifiers::SHIFT));
+    assert_eq!(
+        seat.on_keyboard_key(30, true),
+        (
+            None,
+            Some(ShellEvent::TextInput {
+                id: win,
+                text: "A".to_owned(),
+            })
+        )
+    );
+    // Shift + Tab emits NativeEvent::KeyPressed with shift=true, no TextInput.
+    assert_eq!(
+        seat.on_keyboard_key(EVDEV_KEY_TAB, true),
+        (
+            Some(NativeEvent::KeyPressed {
+                id: win,
+                key: NativeKey::Tab,
+                shift: true,
+            }),
+            None
+        )
+    );
+    // Ctrl shortcut suppresses TextInput.
+    seat.on_keyboard_modifiers(XKB_MOD_CTRL, 0, 0);
+    assert_eq!(seat.on_keyboard_key(30, true), (None, None));
+    assert_eq!(seat.on_keyboard_key(30, false), (None, None));
+
+    // Modifier key tracking via evdev keycodes.
+    seat.on_keyboard_modifiers(0, 0, 0);
+    assert_eq!(seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, true), (None, None));
+    assert!(seat.modifiers().contains(KeyModifiers::META));
+    assert_eq!(
+        seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, false),
+        (None, None)
+    );
+    assert!(!seat.modifiers().contains(KeyModifiers::META));
+
+    // Unknown evdev keycode never maps to Escape.
+    assert_eq!(evdev_key_to_native(999), None);
+    assert_eq!(
+        seat.on_keyboard_leave(win),
+        Some(ShellEvent::FocusChanged {
+            id: win,
+            focused: false,
+        })
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn xdg_runtime_dir_validation_rejects_missing_relative_and_traversal() {
+    for bad in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("rel/dir"),
+        Some("/run/../tmp"),
+    ] {
+        assert!(matches!(
+            validate_xdg_runtime_dir(bad),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    assert_eq!(
+        validate_xdg_runtime_dir(Some("/run/user/1000")).unwrap(),
+        PathBuf::from("/run/user/1000")
+    );
+}
+
+#[test]
+fn rgba_to_argb8888_swaps_red_and_blue_channels() {
+    let mut out = Vec::new();
+    rgba_to_argb8888_into(&[0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80], &mut out);
+    assert_eq!(out, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+}
+
+#[test]
+fn clip_damage_rect_clamps_and_discards_empty_or_nonfinite() {
+    assert_eq!(
+        clip_damage_rect(
+            Rect {
+                x: -2.0,
+                y: 1.2,
+                width: 10.5,
+                height: 20.3,
+            },
+            100,
+            50
+        ),
+        Some((0, 1, 9, 21))
+    );
+    assert_eq!(
+        clip_damage_rect(
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            100,
+            50
+        ),
+        None
+    );
+}
+
+#[test]
+fn wayland_disconnected_surface_reports_empty_caps_and_denies_open_present() {
+    let mut surface = WaylandWindowSurface::new();
+    assert!(!surface.is_compositor_connected());
+    assert_eq!(surface.capabilities(), PlatformCapabilities::NONE);
+    assert!(surface.capabilities().is_empty());
+    assert!(matches!(
+        surface.open(&WindowSpec::new("wayland-test", 100, 50)),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.present_frame(
+            WindowId(1),
+            PresentFrame::CpuPixels {
+                pixels: Arc::new(PixelBuffer {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![0; 16],
+                }),
+                damage: Vec::new(),
+            },
+        ),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.close(WindowId(99)),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        surface.set_title(WindowId(99), "x"),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        surface.request_redraw(WindowId(99)),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[test]
+fn wayland_clipboard_ime_and_atspi_reverse_actions_behave_safely() {
+    let mut surface = WaylandWindowSurface::new();
+    surface.write_clipboard("你好 Wayland").unwrap();
+    assert_eq!(surface.read_clipboard().as_deref(), Some("你好 Wayland"));
+
+    let oversized = "z".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+    assert!(matches!(
+        surface.write_clipboard(&oversized),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(surface.read_clipboard().as_deref(), Some("你好 Wayland"));
+
+    surface.push_ime_preedit("zhong", 5);
+    surface.push_ime_commit("中");
+    surface.push_ime_preedit("ni", 2);
+    surface.push_ime_preedit("", 0);
+    let events = surface.take_ime_events();
+    assert_eq!(events.last(), Some(&ImeEvent::Cancel));
+
+    let live = [(2u64 << 32) | 5];
+    assert!(surface.handle_atspi_action(live[0], 0, &live));
+    assert!(!surface.handle_atspi_action((9u64 << 32) | 1, 0, &live));
+    assert_eq!(surface.take_semantic_actions().len(), 1);
+}
+
+#[test]
+fn wayland_connect_display_never_fakes_ok_without_socket() {
+    for (display, runtime_dir) in [
+        (None, None),
+        (Some("   "), Some("/tmp")),
+        (Some("wayland-0"), Some("   ")),
+        (Some("wayland-0"), Some("relative/dir")),
+        (Some("../wayland-0"), Some("/tmp")),
+        (Some("../../tmp/x.sock"), Some("/tmp")),
+        (Some("/tmp/../wayland-0"), Some("/tmp")),
+        (Some("sub/wayland-0"), Some("/tmp")),
+    ] {
+        assert!(
+            matches!(
+                resolve_wayland_socket_path(display, runtime_dir),
+                Err(FormaError::CapabilityDenied { .. })
+            ),
+            "expected resolve_wayland_socket_path to reject display={display:?} runtime_dir={runtime_dir:?}"
+        );
+        assert!(matches!(
+            WaylandWindowSurface::connect_display_with(display, runtime_dir),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    assert!(matches!(
+        WaylandWindowSurface::connect_display_with(Some("nonexistent-forma-wl.sock"), Some("/tmp")),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+}
+
+#[test]
+fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
+    let mut shm = WaylandShmBuffer::new(4, 4).unwrap();
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 2.0,
+        height: 2.0,
+    };
+    let frame_ok = vec![0x33; 4 * 4 * 4];
+    for _ in 0..500 {
+        commit_cpu_backup_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
+        assert_eq!(shm.pending_damage_len(), 0);
+    }
+    assert_eq!(shm.commit_count(), 500);
+    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+
+    let frame_fail = vec![0xEE; 4 * 4 * 4];
+    let err = commit_cpu_backup_after_wire(
+        &mut shm,
+        &frame_fail,
+        4,
+        4,
+        &[rect],
+        Err(FormaError::InvalidOperation {
+            reason: "simulated wire failure".to_owned(),
+        }),
+    );
+    assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+    assert_eq!(shm.commit_count(), 500);
+    assert_eq!(shm.pending_damage_len(), 0);
+    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+}
+
+#[test]
+fn retired_pool_queue_defers_destroy_until_release_and_enforces_bound() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeBuf(u64, usize);
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakePool(u64);
+
+    let mut destroyed_bufs = Vec::new();
+    let mut destroyed_pools = Vec::new();
+    let mut queue = RetiredPoolQueue::<FakeBuf, FakePool>::new(MAX_RETIRED_SHM_POOLS);
+
+    // Retire a pool with both slots busy: nothing may be destroyed yet.
+    let mut t1 = DoubleBufferTracker::new(1);
+    assert_eq!(t1.acquire_free_slot(), Some(0));
+    assert_eq!(t1.acquire_free_slot(), Some(1));
+    assert!(
+        queue
+            .try_retire(
+                t1,
+                [Some(FakeBuf(1, 0)), Some(FakeBuf(1, 1))],
+                FakePool(1),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert_eq!(queue.len(), 1);
+    assert!(destroyed_bufs.is_empty());
+    assert!(destroyed_pools.is_empty());
+
+    // Stale release for another generation or mismatched ObjectId must be ignored.
+    assert!(!queue.release(
+        0,
+        99,
+        |_| true,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert!(!queue.release(
+        0,
+        1,
+        |b| b.0 == 42,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert!(destroyed_bufs.is_empty());
+    assert!(destroyed_pools.is_empty());
+
+    // Release slot 0: destroys only slot 0 buffer; pool remains alive for slot 1.
+    assert!(queue.release(
+        0,
+        1,
+        |b| b.0 == 1 && b.1 == 0,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0)]);
+    assert!(destroyed_pools.is_empty());
+    assert_eq!(queue.len(), 1);
+
+    // Release slot 1: destroys slot 1 buffer and backing pool, removing entry.
+    assert!(queue.release(
+        1,
+        1,
+        |b| b.0 == 1 && b.1 == 1,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0), FakeBuf(1, 1)]);
+    assert_eq!(destroyed_pools, vec![FakePool(1)]);
+    assert_eq!(queue.len(), 0);
+
+    // Pool with only slot 0 busy destroys free slot 1 immediately.
+    destroyed_bufs.clear();
+    destroyed_pools.clear();
+    let mut t2 = DoubleBufferTracker::new(2);
+    assert_eq!(t2.acquire_free_slot(), Some(0));
+    assert!(
+        queue
+            .try_retire(
+                t2,
+                [Some(FakeBuf(2, 0)), Some(FakeBuf(2, 1))],
+                FakePool(2),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert_eq!(destroyed_bufs, vec![FakeBuf(2, 1)]);
+    assert!(destroyed_pools.is_empty());
+    assert_eq!(queue.len(), 1);
+
+    // Fill queue to MAX_RETIRED_SHM_POOLS and verify backpressure without destruction.
+    for g in 3..(2 + MAX_RETIRED_SHM_POOLS as u64) {
+        let mut tg = DoubleBufferTracker::new(g);
+        assert_eq!(tg.acquire_free_slot(), Some(0));
+        assert!(
+            queue
+                .try_retire(
+                    tg,
+                    [Some(FakeBuf(g, 0)), None],
+                    FakePool(g),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_ok()
+        );
+    }
+    assert!(!queue.can_retire());
+    let mut t_over = DoubleBufferTracker::new(100);
+    assert_eq!(t_over.acquire_free_slot(), Some(0));
+    assert!(
+        queue
+            .try_retire(
+                t_over,
+                [Some(FakeBuf(100, 0)), None],
+                FakePool(100),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_err()
+    );
+
+    // Idle pool with zero busy buffers still destroys immediately even when queue is full.
+    let t_idle = DoubleBufferTracker::new(101);
+    assert!(
+        queue
+            .try_retire(
+                t_idle,
+                [Some(FakeBuf(101, 0)), Some(FakeBuf(101, 1))],
+                FakePool(101),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert!(destroyed_pools.contains(&FakePool(101)));
+
+    // Teardown cleans all remaining retired buffers and pools.
+    queue.destroy_all(|b| destroyed_bufs.push(b), |p| destroyed_pools.push(p));
+    assert_eq!(queue.len(), 0);
+    assert!(destroyed_pools.contains(&FakePool(2)));
+}
+
+#[test]
+fn wayland_io_error_classification_distinguishes_wouldblock_from_fatal() {
+    use std::io::ErrorKind;
+
+    assert!(!is_fatal_wayland_io_kind(ErrorKind::WouldBlock));
+    for fatal in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::NotConnected,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::Interrupted,
+        ErrorKind::Other,
+    ] {
+        assert!(
+            is_fatal_wayland_io_kind(fatal),
+            "expected {fatal:?} to be classified as fatal"
+        );
+    }
+}
+
+#[test]
+fn resize_window_rejects_closed_and_unknown_windows() {
+    let mut surface = WaylandWindowSurface::new();
+    assert!(matches!(
+        surface.resize_window(WindowId(999), 100, 100, 1),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let spec = WindowSpec::new("resize-guard", 64, 48);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(64, 48).unwrap(), &spec, true);
+    surface.resize_window(id, 128, 96, 1).unwrap();
+    assert_eq!(
+        Surface::size(&surface, id),
+        Some(Size {
+            width: 128.0,
+            height: 96.0,
+        })
+    );
+
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+    assert!(matches!(
+        surface.resize_window(id, 200, 150, 1),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[test]
+fn wayland_dispatch_error_classification_and_eof_disconnect() {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::backend::WaylandError;
+    use wayland_client::backend::protocol::ProtocolError;
+    use wayland_client::{Connection, DispatchError, Proxy};
+
+    assert!(!wire::is_fatal_wayland_error(&WaylandError::Io(
+        ErrorKind::WouldBlock.into()
+    )));
+    for kind in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::UnexpectedEof,
+    ] {
+        assert!(wire::is_fatal_wayland_error(&WaylandError::Io(kind.into())));
+    }
+    assert!(wire::is_fatal_wayland_error(&WaylandError::Protocol(
+        ProtocolError {
+            code: 1,
+            object_id: 1,
+            object_interface: "wl_display".to_owned(),
+            message: "test".to_owned(),
+        }
+    )));
+    assert!(!wire::is_fatal_dispatch_error(&DispatchError::Backend(
+        WaylandError::Io(ErrorKind::WouldBlock.into())
+    )));
+    assert!(wire::is_fatal_dispatch_error(&DispatchError::Backend(
+        WaylandError::Io(ErrorKind::BrokenPipe.into())
+    )));
+
+    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    drop(server_sock);
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let display_id = conn.display().id();
+    assert!(wire::is_fatal_dispatch_error(&DispatchError::BadMessage {
+        sender_id: display_id,
+        interface: "wl_display",
+        opcode: 0,
+    }));
+    let guard = conn.prepare_read().unwrap();
+    let err = guard.read().unwrap_err();
+    assert!(wire::is_fatal_wayland_error(&err));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[test]
+fn wayland_live_compositor_shm_roundtrip_when_display_available() {
+    if std::env::var("WAYLAND_DISPLAY")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return;
+    }
+    let mut surface = WaylandWindowSurface::connect_display().unwrap();
+    assert!(surface.is_compositor_connected());
+    assert!(surface.protocol_state().is_ready());
+    let mut expected_caps =
+        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+    if surface.protocol_state().text_input_v3 && surface.protocol_state().seat {
+        expected_caps |= PlatformCapabilities::IME;
+    }
+    if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
+        expected_caps |= PlatformCapabilities::CLIPBOARD;
+    }
+    assert_eq!(surface.capabilities(), expected_caps);
+
+    let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
+    spec.scale_factor = 1.0;
+    let id = surface.open(&spec).unwrap();
+
+    let frame1 = PixelBuffer {
+        width: 320,
+        height: 240,
+        rgba: vec![0x44; 320 * 240 * 4],
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame1),
+                    damage: Vec::new(),
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+
+    let frame2 = PixelBuffer {
+        width: 320,
+        height: 240,
+        rgba: vec![0x88; 320 * 240 * 4],
+    };
+    let dmg = Rect {
+        x: 16.0,
+        y: 16.0,
+        width: 64.0,
+        height: 48.0,
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame2),
+                    damage: vec![dmg],
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedPartial { rects: 1 }
+    );
+    assert_eq!(surface.wire_frames_committed(), 2);
+
+    surface.resize_window(id, 400, 300, 1).unwrap();
+    let frame3 = PixelBuffer {
+        width: 400,
+        height: 300,
+        rgba: vec![0xCC; 400 * 300 * 4],
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame3),
+                    damage: Vec::new(),
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.wire_frames_committed(), 3);
+
+    surface.set_title(id, "forma-live-wl-renamed").unwrap();
+    if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
+        surface.set_clipboard_authorized(true);
+        surface.write_clipboard("forma-wl-clip").unwrap();
+        assert_eq!(surface.sync_clipboard().as_deref(), Some("forma-wl-clip"));
+    }
+    let _ = surface.poll();
+    let _ = surface.take_native_events();
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+}
+
+#[test]
+fn ssd_decoration_negotiation_and_absent_compositor_fallback() {
+    // Default disconnected state reports unknown decoration and absent manager.
+    let defaults = WaylandProtocolState::default();
+    assert!(!defaults.decoration_manager);
+    assert_eq!(defaults.decoration_mode, WaylandDecorationMode::Unknown);
+
+    let desktop = WaylandProtocolState::desktop_defaults(800, 600, 1);
+    assert!(desktop.decoration_manager);
+    assert_eq!(desktop.decoration_mode, WaylandDecorationMode::ServerSide);
+
+    // Absent compositor manager falls back gracefully to ClientSide even if SSD is requested.
+    let mut absent = WaylandDecorationState::new(false);
+    assert_eq!(absent.effective_mode(), WaylandDecorationMode::ClientSide);
+    absent.on_request_server_side();
+    assert_eq!(absent.requested_mode(), WaylandDecorationMode::Unknown);
+    assert_eq!(
+        absent.on_configure(WaylandDecorationMode::Unknown),
+        WaylandDecorationMode::ClientSide
+    );
+    assert_eq!(
+        absent.on_configure(WaylandDecorationMode::ServerSide),
+        WaylandDecorationMode::ClientSide
+    );
+
+    // Present manager requests ServerSide and obeys compositor configure decisions.
+    let mut present = WaylandDecorationState::new(true);
+    assert_eq!(present.effective_mode(), WaylandDecorationMode::Unknown);
+    present.on_request_server_side();
+    assert_eq!(present.requested_mode(), WaylandDecorationMode::ServerSide);
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::ServerSide),
+        WaylandDecorationMode::ServerSide
+    );
+    // Compositor may override back to CSD at any time.
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::ClientSide),
+        WaylandDecorationMode::ClientSide
+    );
+    // Unknown enum values do not overwrite a previously negotiated mode.
+    assert_eq!(
+        present.on_configure(WaylandDecorationMode::Unknown),
+        WaylandDecorationMode::ClientSide
+    );
+}
+
+#[test]
+fn hidpi_wl_output_scale_updates_emit_scale_changed_and_size_shm_physically() {
+    let win = WindowId(42);
+    let mut tracker = WaylandOutputTracker::new();
+    tracker.register_output(10, 1);
+    tracker.register_output(20, 2);
+    tracker.register_window(win, 1);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Entering 1x output produces no change.
+    assert_eq!(tracker.on_surface_enter(win, 10), None);
+    // Entering 2x output upgrades effective scale to max(1, 2) = 2.
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(2));
+    assert_eq!(tracker.effective_scale(win), 2);
+    // Duplicate enter is idempotent.
+    assert_eq!(tracker.on_surface_enter(win, 20), None);
+
+    // Dynamic wl_output.scale update propagates to windows residing on that output.
+    assert_eq!(tracker.set_output_scale(20, 3), vec![(win, 3)]);
+    assert_eq!(tracker.effective_scale(win), 3);
+    // Invalid non-positive factors clamp to 1.
+    assert_eq!(tracker.set_output_scale(20, 0), vec![(win, 1)]);
+    assert_eq!(tracker.set_output_scale(20, -2), Vec::new());
+    assert_eq!(tracker.set_output_scale(20, 2), vec![(win, 2)]);
+
+    // Leaving the 2x output drops back to the remaining 1x output.
+    assert_eq!(tracker.on_surface_leave(win, 20), Some(1));
+    assert_eq!(tracker.effective_scale(win), 1);
+    // Leaving the last output retains the previous scale to avoid thrashing.
+    assert_eq!(tracker.on_surface_leave(win, 10), None);
+    assert_eq!(tracker.effective_scale(win), 1);
+    // Unregistering a closed window stops further wl_output.scale notifications.
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(2));
+    tracker.unregister_window(win);
+    assert_eq!(tracker.set_output_scale(20, 4), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Physical buffer scale reconciliation prevents invalid_size protocol errors.
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 640, 480, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 321, 241, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(320, 240, 320, 240, 1), 1);
+    // Slight 1x grow stays at scale 1; near-physical 2x stays at scale 2; odd dims fall back to 1.
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 802, 602, 2), 1);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1600, 1200, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1604, 1204, 2), 2);
+    assert_eq!(resolve_commit_buffer_scale(800, 600, 1601, 1200, 2), 1);
+
+    // Physical SHM buffer allocation uses logical * scale dimensions.
+    assert_eq!(apply_scale_to_buffer_dims(320, 240, 2), (640, 480));
+    assert_eq!(apply_scale_to_buffer_dims(0, 0, 0), (1, 1));
+    let mut surface = WaylandWindowSurface::new();
+    let spec = WindowSpec::new("hidpi-wl", 320, 240);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(320, 240).unwrap(), &spec, true);
+    let _ = surface.poll();
+    surface.resize_window(id, 320, 240, 2).unwrap();
+    let entry = surface.core.get_mut(id).unwrap();
+    assert_eq!(entry.handle.size(), (640, 480));
+    assert_eq!(entry.handle.byte_len(), 640 * 480 * 4);
+    assert_eq!(surface.protocol_state().physical_size(), (640, 480));
+    assert_eq!(
+        surface.poll(),
+        vec![ShellEvent::Resized {
+            id,
+            width: 320,
+            height: 240,
+            scale_factor: 2.0,
+        }]
+    );
+}
+
+#[test]
+fn frame_callback_pacing_transitions_and_occluded_timeout_fallback() {
+    let mut pacer = WaylandFramePacer::new(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS);
+    assert!(!pacer.is_pending());
+    assert!(pacer.is_ready(0));
+
+    pacer.on_frame_requested(1_000);
+    assert!(pacer.is_pending());
+    assert!(!pacer.is_ready(1_000));
+    assert!(!pacer.is_ready(1_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+
+    // Normal wl_callback.done clears pending state and records callback timestamp.
+    pacer.on_frame_done(16_667);
+    assert!(!pacer.is_pending());
+    assert!(pacer.is_ready(1_500));
+    assert_eq!(pacer.last_callback_time_ms(), Some(16_667));
+
+    // Occluded/minimized window timeout fallback prevents deadlocking frame submission.
+    pacer.on_frame_requested(10_000);
+    assert!(!pacer.is_ready(10_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+    assert!(pacer.is_ready(10_000 + DEFAULT_FRAME_CALLBACK_TIMEOUT_NS));
+
+    // Zero timeout clamps to the default bounded fallback.
+    let mut zero_cfg = WaylandFramePacer::new(0);
+    zero_cfg.on_frame_requested(0);
+    assert!(!zero_cfg.is_ready(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS - 1));
+    assert!(zero_cfg.is_ready(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS));
+
+    // Surface-level readiness tracks open windows and clears on close.
+    let mut surface = WaylandWindowSurface::new();
+    assert!(surface.is_frame_pacing_ready());
+    let spec = WindowSpec::new("pacing-wl", 64, 64);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(64, 64).unwrap(), &spec, true);
+    let now_ns = surface.now_ns();
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_requested(now_ns);
+    assert!(!surface.is_frame_pacing_ready());
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_done(33);
+    assert!(surface.is_frame_pacing_ready());
+
+    let now_ns = surface.now_ns();
+    surface
+        .frame_pacers
+        .entry(id.0)
+        .or_default()
+        .on_frame_requested(now_ns);
+    assert!(!surface.is_frame_pacing_ready());
+    surface.close(id).unwrap();
+    assert!(surface.is_frame_pacing_ready());
+    assert!(!surface.frame_pacers.contains_key(&id.0));
+    // Late wl_callback.done for a closed window must not re-insert a pacer entry.
+    WaylandWindowSurface::record_frame_done(&mut surface.frame_pacers, id, 49);
+    assert!(!surface.frame_pacers.contains_key(&id.0));
+    assert!(surface.is_frame_pacing_ready());
+}
+
+#[test]
+fn wl_output_hotplug_and_unplug_recompute_window_scales_safely() {
+    let win = WindowId(77);
+    let mut tracker = WaylandOutputTracker::new();
+    tracker.register_output(1, 1);
+    tracker.register_window(win, 1);
+    assert_eq!(tracker.on_surface_enter(win, 1), None);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Hot-plugging a 2x monitor bumps effective scale once the surface enters it.
+    tracker.register_output(2, 2);
+    assert_eq!(tracker.on_surface_enter(win, 2), Some(2));
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging a non-entered output is a no-op.
+    tracker.register_output(3, 4);
+    assert_eq!(tracker.unregister_output(3), Vec::new());
+    assert_eq!(tracker.unregister_output(999), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging the 1x monitor keeps the remaining 2x monitor's scale.
+    assert_eq!(tracker.unregister_output(1), Vec::new());
+    assert_eq!(tracker.effective_scale(win), 2);
+
+    // Unplugging the sole remaining 2x monitor falls back to 1x.
+    assert_eq!(tracker.unregister_output(2), vec![(win, 1)]);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // With two monitors (1x and 3x), unplugging the 3x monitor drops back to 1x.
+    tracker.register_output(10, 1);
+    tracker.register_output(20, 3);
+    assert_eq!(tracker.on_surface_enter(win, 10), None);
+    assert_eq!(tracker.on_surface_enter(win, 20), Some(3));
+    assert_eq!(tracker.unregister_output(20), vec![(win, 1)]);
+    assert_eq!(tracker.effective_scale(win), 1);
+
+    // Late wl_output.scale arriving after GlobalRemove must not re-insert a phantom entry.
+    let after_unplug = tracker.clone();
+    assert_eq!(tracker.set_output_scale(20, 4), Vec::new());
+    assert_eq!(tracker, after_unplug);
+    assert_eq!(tracker.set_output_scale(999, 2), Vec::new());
+    assert_eq!(tracker, after_unplug);
+}
+
+#[test]
+fn zwp_text_input_v3_preedit_commit_and_double_buffered_done_ordering() {
+    let win = WindowId(11);
+    let mut ime = WaylandTextInputState::new();
+
+    // Events without a focused window are dropped safely while still tracking serial.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    ime.on_commit(Some("x".to_owned()));
+    assert_eq!(ime.on_done(1), (Vec::new(), Vec::new()));
+    assert_eq!(ime.last_serial(), 1);
+    assert!(!ime.is_composing());
+
+    ime.on_enter(win);
+
+    // Preedit enter -> update -> commit+done closes cleanly with no spurious cancel.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    assert_eq!(ime.pending_preedit_cursor(), Some(2));
+    assert_eq!(
+        ime.on_done(2),
+        (
+            vec![
+                ShellEvent::CompositionBegan { id: win },
+                ShellEvent::CompositionUpdated {
+                    id: win,
+                    text: "ni".to_owned(),
+                },
+            ],
+            vec![ImeEvent::Begin, ImeEvent::Preedit("ni".to_owned())],
+        )
+    );
+    assert!(ime.is_composing());
+
+    ime.on_preedit(Some("nihao".to_owned()), 5, 5);
+    assert_eq!(
+        ime.on_done(3),
+        (
+            vec![ShellEvent::CompositionUpdated {
+                id: win,
+                text: "nihao".to_owned(),
+            }],
+            vec![ImeEvent::Preedit("nihao".to_owned())],
+        )
+    );
+
+    ime.on_commit(Some("你好".to_owned()));
+    assert_eq!(
+        ime.on_done(4),
+        (
+            vec![ShellEvent::CompositionEnded {
+                id: win,
+                text: "你好".to_owned(),
+            }],
+            vec![ImeEvent::Commit("你好".to_owned())],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    // Commit + empty preedit in the same done batch also closes cleanly without cancel.
+    ime.on_preedit(Some("ma".to_owned()), 2, 2);
+    let _ = ime.on_done(5);
+    ime.on_commit(Some("吗".to_owned()));
+    ime.on_preedit(Some(String::new()), 0, 0);
+    assert_eq!(
+        ime.on_done(6),
+        (
+            vec![ShellEvent::CompositionEnded {
+                id: win,
+                text: "吗".to_owned(),
+            }],
+            vec![ImeEvent::Commit("吗".to_owned())],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    // Plain commit without active composition emits TextInput and filters control chars.
+    ime.on_commit(Some("a\x07\nb".to_owned()));
+    assert_eq!(
+        ime.on_done(7),
+        (
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "ab".to_owned(),
+            }],
+            Vec::new(),
+        )
+    );
+    ime.on_commit(Some("\r\n\t".to_owned()));
+    assert_eq!(ime.on_done(8), (Vec::new(), Vec::new()));
+
+    // Double-buffered done batch: commit closes first, then new preedit begins.
+    ime.on_preedit(Some("ni".to_owned()), 2, 2);
+    let _ = ime.on_done(9);
+    ime.on_commit(Some("你".to_owned()));
+    ime.on_preedit(Some("hao".to_owned()), 3, 3);
+    assert_eq!(
+        ime.on_done(10),
+        (
+            vec![
+                ShellEvent::CompositionEnded {
+                    id: win,
+                    text: "你".to_owned(),
+                },
+                ShellEvent::CompositionBegan { id: win },
+                ShellEvent::CompositionUpdated {
+                    id: win,
+                    text: "hao".to_owned(),
+                },
+            ],
+            vec![
+                ImeEvent::Commit("你".to_owned()),
+                ImeEvent::Begin,
+                ImeEvent::Preedit("hao".to_owned()),
+            ],
+        )
+    );
+    assert!(ime.is_composing());
+
+    // Empty/null preedit cancels an active composition.
+    ime.on_preedit(Some(String::new()), 0, 0);
+    assert_eq!(
+        ime.on_done(11),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+
+    ime.on_preedit(Some("z".to_owned()), 1, 1);
+    let _ = ime.on_done(12);
+    ime.on_preedit(None, -1, -1);
+    assert_eq!(
+        ime.on_done(13),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+}
+
+#[test]
+fn zwp_text_input_v3_leave_cancels_composition_and_clamps_cursors_and_rect() {
+    let win_a = WindowId(1);
+    let win_b = WindowId(2);
+    let mut ime = WaylandTextInputState::new();
+
+    ime.on_enter(win_a);
+    ime.on_preedit(Some("你😀好".to_owned()), -1, -1);
+    assert_eq!(ime.pending_preedit_cursor(), None);
+
+    // Mid-CJK byte offset walks back to boundary ('你' is 3 bytes).
+    ime.on_preedit(Some("你好".to_owned()), 4, 4);
+    assert_eq!(ime.pending_preedit_cursor(), Some(1));
+
+    // Emoji surrogate pair counts as 2 UTF-16 code units; mid-emoji walks back safely.
+    ime.on_preedit(Some("a😀b".to_owned()), 5, 5);
+    assert_eq!(ime.pending_preedit_cursor(), Some(3));
+    ime.on_preedit(Some("a😀b".to_owned()), 3, 3);
+    assert_eq!(ime.pending_preedit_cursor(), Some(1));
+    ime.on_preedit(Some("a😀b".to_owned()), 999, 999);
+    assert_eq!(ime.pending_preedit_cursor(), Some(4));
+
+    let _ = ime.on_done(1);
+    assert!(ime.is_composing());
+
+    // Leaving a different window is a no-op.
+    assert_eq!(ime.on_leave(win_b), (Vec::new(), Vec::new()));
+    assert_eq!(ime.focused_window(), Some(win_a));
+    assert!(ime.is_composing());
+
+    // Leaving the focused window while composing cancels and clears pending state.
+    ime.on_commit(Some("stale".to_owned()));
+    assert_eq!(
+        ime.on_leave(win_a),
+        (
+            vec![ShellEvent::CompositionCancelled { id: win_a }],
+            vec![ImeEvent::Cancel],
+        )
+    );
+    assert!(!ime.is_composing());
+    assert_eq!(ime.focused_window(), None);
+    assert_eq!(ime.on_done(2), (Vec::new(), Vec::new()));
+
+    // Cursor rect clamps negative coordinates and zero/negative dimensions, rejecting non-finite.
+    assert_eq!(ime.cursor_rect_i32(), None);
+    ime.set_cursor_rect(ImeCursorRect {
+        x: -10.5,
+        y: -0.2,
+        width: 0.0,
+        height: -4.0,
+    });
+    assert_eq!(ime.cursor_rect_i32(), Some((0, 0, 1, 1)));
+    ime.set_cursor_rect(ImeCursorRect {
+        x: 12.9,
+        y: 34.1,
+        width: 2.2,
+        height: 18.7,
+    });
+    assert_eq!(ime.cursor_rect_i32(), Some((12, 34, 3, 19)));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        ime.set_cursor_rect(ImeCursorRect {
+            x: bad,
+            y: 10.0,
+            width: 2.0,
+            height: 16.0,
+        });
+        assert_eq!(ime.cursor_rect_i32(), None);
+    }
+}
+
+#[test]
+fn clipboard_mime_selection_prefers_utf8_and_rejects_binary_or_empty() {
+    assert_eq!(select_preferred_text_mime(&[]), None);
+    assert_eq!(
+        select_preferred_text_mime(&["image/png".to_owned(), "application/pdf".to_owned()]),
+        None
+    );
+    assert_eq!(
+        select_preferred_text_mime(&["text/plain".to_owned()]),
+        Some("text/plain")
+    );
+    assert_eq!(
+        select_preferred_text_mime(&["text/plain".to_owned(), "UTF8_STRING".to_owned()]),
+        Some("UTF8_STRING")
+    );
+    assert_eq!(
+        select_preferred_text_mime(&[
+            "image/png".to_owned(),
+            "text/plain".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ]),
+        Some("text/plain;charset=utf-8")
+    );
+}
+
+#[test]
+fn decode_clipboard_bytes_validates_utf8_and_max_size() {
+    assert_eq!(decode_clipboard_bytes(b""), Some(String::new()));
+    assert_eq!(
+        decode_clipboard_bytes("你好 Wayland".as_bytes()),
+        Some("你好 Wayland".to_owned())
+    );
+    assert_eq!(decode_clipboard_bytes(&[0xFF, 0xFE, 0xFD]), None);
+
+    let exact = vec![b'a'; forma_kernel::MAX_CLIPBOARD_BYTES];
+    assert_eq!(
+        decode_clipboard_bytes(&exact).map(|s| s.len()),
+        Some(forma_kernel::MAX_CLIPBOARD_BYTES)
+    );
+    let oversized = vec![b'a'; forma_kernel::MAX_CLIPBOARD_BYTES + 1];
+    assert_eq!(decode_clipboard_bytes(&oversized), None);
+}
+
+#[test]
+fn wayland_clipboard_state_enforces_bounds_and_tracks_serial() {
+    let mut state = WaylandClipboardState::new();
+    assert_eq!(state.last_input_serial(), 0);
+    assert_eq!(state.outgoing_text(), None);
+    assert_eq!(state.cached_selection(), None);
+
+    state.set_last_input_serial(42);
+    assert_eq!(state.last_input_serial(), 42);
+
+    assert!(state.set_outgoing_text(Some("copy".to_owned())));
+    assert_eq!(state.outgoing_text(), Some("copy"));
+    let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+    assert!(!state.set_outgoing_text(Some(oversized.clone())));
+    assert_eq!(state.outgoing_text(), Some("copy"));
+    assert!(state.set_outgoing_text(None));
+    assert_eq!(state.outgoing_text(), None);
+
+    assert!(state.set_cached_selection(Some("paste".to_owned())));
+    assert_eq!(state.cached_selection(), Some("paste"));
+    assert!(!state.set_cached_selection(Some(oversized)));
+    assert_eq!(state.cached_selection(), Some("paste"));
+    assert!(state.set_cached_selection(None));
+    assert_eq!(state.cached_selection(), None);
+
+    let mut surface = WaylandWindowSurface::new();
+    surface.write_clipboard("cached").unwrap();
+    surface.set_clipboard_authorized(false);
+    assert_eq!(surface.sync_clipboard(), None);
+    surface.set_clipboard_authorized(true);
+    assert_eq!(surface.sync_clipboard().as_deref(), Some("cached"));
+}
+
+#[test]
+fn key_repeat_disabled_when_rate_is_zero_and_disarms_active_key() {
+    let win = WindowId(1);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+
+    // Rate 0 never arms repeat.
+    seat.on_keyboard_repeat_info(0, 400);
+    let _ = seat.on_keyboard_key_at(30, true, 100);
+    assert_eq!(seat.tick_key_repeat(5_000), (Vec::new(), Vec::new()));
+
+    // Switching rate to 0 disarms an already armed key immediately.
+    seat.on_keyboard_repeat_info(20, 400);
+    let _ = seat.on_keyboard_key_at(30, true, 100);
+    seat.on_keyboard_repeat_info(0, 400);
+    assert_eq!(seat.tick_key_repeat(600), (Vec::new(), Vec::new()));
+    // Re-enabling rate does not resurrect the previously disarmed key.
+    seat.on_keyboard_repeat_info(20, 400);
+    assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_respects_initial_delay_boundary() {
+    let win = WindowId(2);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let _ = seat.on_keyboard_key_at(30, true, 1_000);
+    assert_eq!(seat.tick_key_repeat(1_000), (Vec::new(), Vec::new()));
+    assert_eq!(seat.tick_key_repeat(1_399), (Vec::new(), Vec::new()));
+    assert_eq!(
+        seat.tick_key_repeat(1_400),
+        (
+            Vec::new(),
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "a".to_owned(),
+            }],
+        )
+    );
+    assert_eq!(seat.tick_key_repeat(1_499), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_steady_interval_and_ctrl_shortcut_suppresses_text_input() {
+    let win = WindowId(3);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    // Steady interval emits 3 repeats across 3 intervals (400, 500, 600 ms).
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    assert_eq!(seat.tick_key_repeat(399), (Vec::new(), Vec::new()));
+    let (native, shell) = seat.tick_key_repeat(600);
+    assert!(native.is_empty());
+    assert_eq!(shell.len(), 3);
+    assert!(shell.iter().all(|ev| {
+        ev == &ShellEvent::TextInput {
+            id: win,
+            text: "a".to_owned(),
+        }
+    }));
+
+    // Ctrl + Backspace repeats NativeEvent::KeyPressed while suppressing TextInput.
+    seat.on_keyboard_modifiers(XKB_MOD_CTRL, 0, 0);
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_BACKSPACE, true, 1_000);
+    assert_eq!(
+        seat.tick_key_repeat(1_500),
+        (
+            vec![
+                NativeEvent::KeyPressed {
+                    id: win,
+                    key: NativeKey::Backspace,
+                    shift: false,
+                },
+                NativeEvent::KeyPressed {
+                    id: win,
+                    key: NativeKey::Backspace,
+                    shift: false,
+                },
+            ],
+            Vec::new(),
+        )
+    );
+
+    // Ctrl + 'a' suppresses TextInput on repeat as well.
+    let _ = seat.on_keyboard_key_at(30, true, 2_000);
+    assert_eq!(seat.tick_key_repeat(2_600), (Vec::new(), Vec::new()));
+}
+
+#[test]
+fn key_repeat_caps_stall_burst_and_fast_forwards_without_backlog() {
+    let win = WindowId(4);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    // Long stall: 20+ intervals elapsed, must cap at MAX_KEY_REPEATS_PER_TICK (8).
+    let (native, shell) = seat.tick_key_repeat(5_000);
+    assert!(native.is_empty());
+    assert_eq!(MAX_KEY_REPEATS_PER_TICK, 8);
+    assert_eq!(shell.len(), MAX_KEY_REPEATS_PER_TICK);
+
+    // Fast-forward means no backlog fires before now_ms + interval_ms (5_100).
+    assert_eq!(seat.tick_key_repeat(5_001), (Vec::new(), Vec::new()));
+    assert_eq!(seat.tick_key_repeat(5_099), (Vec::new(), Vec::new()));
+    let (_, next_shell) = seat.tick_key_repeat(5_100);
+    assert_eq!(next_shell.len(), 1);
+}
+
+#[test]
+fn key_repeat_modifier_keys_never_arm_or_disturb_active_repeat() {
+    let win = WindowId(5);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    let all_modifiers = [
+        EVDEV_KEY_LEFTSHIFT,
+        EVDEV_KEY_RIGHTSHIFT,
+        EVDEV_KEY_LEFTCTRL,
+        EVDEV_KEY_RIGHTCTRL,
+        EVDEV_KEY_LEFTALT,
+        EVDEV_KEY_RIGHTALT,
+        EVDEV_KEY_LEFTMETA,
+        EVDEV_KEY_RIGHTMETA,
+    ];
+    for modifier in all_modifiers {
+        let _ = seat.on_keyboard_key_at(modifier, true, 0);
+        assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+        let _ = seat.on_keyboard_key_at(modifier, false, 2_001);
+    }
+
+    // Holding Shift while 'a' is armed keeps 'a' repeating (with Shift applied).
+    let _ = seat.on_keyboard_key_at(30, true, 3_000);
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_LEFTSHIFT, true, 3_100);
+    let (native, shell) = seat.tick_key_repeat(3_400);
+    assert!(native.is_empty());
+    assert_eq!(
+        shell,
+        vec![ShellEvent::TextInput {
+            id: win,
+            text: "A".to_owned(),
+        }]
+    );
+    // Releasing Shift does not stop 'a'.
+    let _ = seat.on_keyboard_key_at(EVDEV_KEY_LEFTSHIFT, false, 3_450);
+    let (_, next_shell) = seat.tick_key_repeat(3_500);
+    assert_eq!(
+        next_shell,
+        vec![ShellEvent::TextInput {
+            id: win,
+            text: "a".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn key_repeat_release_leave_and_replacement_key_update_accurately() {
+    let win = WindowId(6);
+    let mut seat = WaylandSeatState::new();
+    let _ = seat.on_keyboard_enter(win);
+    seat.on_keyboard_repeat_info(10, 400);
+
+    // Pressing 'b' (48) replaces armed 'a' (30); releasing 'a' must not stop 'b'.
+    let _ = seat.on_keyboard_key_at(30, true, 0);
+    let _ = seat.on_keyboard_key_at(48, true, 100);
+    let _ = seat.on_keyboard_key_at(30, false, 150);
+    assert_eq!(seat.tick_key_repeat(499), (Vec::new(), Vec::new()));
+    assert_eq!(
+        seat.tick_key_repeat(500),
+        (
+            Vec::new(),
+            vec![ShellEvent::TextInput {
+                id: win,
+                text: "b".to_owned(),
+            }],
+        )
+    );
+
+    // Releasing active key 'b' stops repeats.
+    let _ = seat.on_keyboard_key_at(48, false, 520);
+    assert_eq!(seat.tick_key_repeat(1_000), (Vec::new(), Vec::new()));
+
+    // Leaving a different window keeps repeat armed; leaving focused window stops it.
+    let _ = seat.on_keyboard_key_at(30, true, 1_000);
+    assert_eq!(seat.on_keyboard_leave(WindowId(999)), None);
+    assert_eq!(
+        seat.on_keyboard_leave(win),
+        Some(ShellEvent::FocusChanged {
+            id: win,
+            focused: false,
+        })
+    );
+    assert_eq!(seat.tick_key_repeat(2_000), (Vec::new(), Vec::new()));
+
+    // Re-entering focus does not resume the cleared repeat.
+    let _ = seat.on_keyboard_enter(win);
+    assert_eq!(seat.tick_key_repeat(3_000), (Vec::new(), Vec::new()));
+}

@@ -5,6 +5,8 @@
 
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use forma_kernel::{
     CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
@@ -15,30 +17,69 @@ use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
     NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSTextInputClient,
+    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
-    NSAttributedString, NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSDate, NSDefaultRunLoopMode, NSNotFound,
+    NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
 };
 use objc2_quartz_core::CAMetalLayer;
 
 use crate::ImeBridgeState;
 
+struct MenuTable {
+    next_tag: isize,
+    entries: BTreeMap<isize, (u64, String)>,
+}
+
+impl MenuTable {
+    const fn new() -> Self {
+        Self {
+            next_tag: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// `NSTextInputClient` 回调产生、供 `MacSurface` 翻译为 `ShellEvent` 的中间派发项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MacImeDispatch {
+    CompositionBegan,
+    CompositionUpdated {
+        preedit: String,
+        #[allow(dead_code)]
+        cursor_utf16: usize,
+    },
+    CompositionEnded(String),
+    CompositionCancelled,
+    TextInput(String),
+}
+
 thread_local! {
     static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static MENU_TABLE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static MENU_TABLE: RefCell<MenuTable> = const { RefCell::new(MenuTable::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
-    static IME_STATE: RefCell<ImeBridgeState> = const { RefCell::new(ImeBridgeState::new()) };
+    static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
+    static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
+    static MAC_IME_DISPATCHES: RefCell<Vec<(u64, MacImeDispatch)>> = const { RefCell::new(Vec::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
+    static IME_CONSUMED_KEYDOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+static NEXT_MAC_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 分配进程级唯一的 macOS 窗口 ID（避免多 `MacSurface` 实例共享线程局部表时冲突）。
+pub(crate) fn alloc_window_id() -> u64 {
+    NEXT_MAC_WINDOW_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(crate) struct FormaAxElementIvars {
@@ -56,8 +97,13 @@ define_class!(
         #[unsafe(method(accessibilityPerformPress))]
         fn accessibility_perform_press(&self) -> bool {
             let node_id = self.ivars().node_id.get();
-            AX_ACTIONS.with(|queue| queue.borrow_mut().push((node_id, AxAction::Press)));
-            true
+            AX_ACTIONS.with(|queue| {
+                let Ok(mut q) = queue.try_borrow_mut() else {
+                    return false;
+                };
+                q.push((node_id, AxAction::Press));
+                true
+            })
         }
     }
 );
@@ -77,97 +123,611 @@ pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
     AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
 }
 
-// Note: FormaTextInputClient is defined and ready for NSTextInputClient messaging,
-// but view attachment onto the active NSView responder chain is pending-hardware.
-define_class!(
-    #[unsafe(super = NSObject)]
-    #[thread_kind = MainThreadOnly]
-    #[name = "FormaTextInputClient"]
-    pub(crate) struct FormaTextInputClient;
+/// 计算字符串的 UTF-16 码元长度（emoji 代理对计为 2）。
+pub(crate) fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
 
-    impl FormaTextInputClient {
-        #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, string: &AnyObject, _replacement_range: NSRange) {
-            if let Some(text) = extract_objc_string(string) {
-                let ev = IME_STATE.with(|s| s.borrow_mut().commit(&text));
-                IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+/// 将 AppKit 传入的 UTF-16 光标偏移安全钳制到 `preedit` 长度内。
+pub(crate) fn clamp_utf16_cursor(preedit: &str, selected_location: usize) -> usize {
+    let max_len = utf16_len(preedit);
+    if selected_location == NSNotFound as usize {
+        max_len
+    } else {
+        selected_location.min(max_len)
+    }
+}
+
+/// 把 FormaUI 视图左上原点光标矩形转换为 AppKit 视图左下原点 `NSRect`；
+/// 非有限或负坐标/尺寸安全钳制为 `0.0`，避免候选窗定位到 NaN/Inf。
+pub(crate) fn ime_caret_to_appkit_local(rect: ImeCursorRect, view_height: f64) -> NSRect {
+    let vh = if view_height.is_finite() && view_height > 0.0 {
+        view_height
+    } else {
+        0.0
+    };
+    let x = if rect.x.is_finite() {
+        f64::from(rect.x).max(0.0)
+    } else {
+        0.0
+    };
+    let y = if rect.y.is_finite() {
+        f64::from(rect.y).max(0.0)
+    } else {
+        0.0
+    };
+    let w = if rect.width.is_finite() {
+        f64::from(rect.width).max(0.0)
+    } else {
+        0.0
+    };
+    let h = if rect.height.is_finite() {
+        f64::from(rect.height).max(0.0)
+    } else {
+        0.0
+    };
+    let flipped_y = (vh - y - h).max(0.0);
+    NSRect::new(NSPoint::new(x, flipped_y), NSSize::new(w, h))
+}
+
+/// 从 `NSTextInputClient` 的 `id` 参数安全提取 UTF-8 文本（支持 `NSString` 与 `NSAttributedString`）。
+fn extract_objc_text(obj: &AnyObject) -> String {
+    if let Some(ns_str) = obj.downcast_ref::<NSString>() {
+        ns_str.to_string()
+    } else if let Some(attr_str) = obj.downcast_ref::<NSAttributedString>() {
+        attr_str.string().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn ime_dispatch_len() -> usize {
+    MAC_IME_DISPATCHES.with(|q| q.try_borrow().map_or(0, |v| v.len()))
+}
+
+fn record_ime_dispatch(window_id: u64, dispatch: MacImeDispatch, ime_event: Option<ImeEvent>) {
+    MAC_IME_DISPATCHES.with(|q| {
+        if let Ok(mut v) = q.try_borrow_mut() {
+            v.push((window_id, dispatch));
+        }
+    });
+    if let Some(ev) = ime_event {
+        IME_EVENTS.with(|q| {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.push(ev);
             }
+        });
+    }
+}
+
+fn ime_has_marked_text(window_id: u64) -> bool {
+    MAC_IME_STATES.with(|states| {
+        states
+            .try_borrow()
+            .ok()
+            .and_then(|map| map.get(&window_id).map(ImeBridgeState::is_composing))
+            .unwrap_or(false)
+    })
+}
+
+fn ime_marked_range(window_id: u64) -> NSRange {
+    MAC_IME_STATES.with(|states| {
+        states
+            .try_borrow()
+            .ok()
+            .and_then(|map| {
+                let state = map.get(&window_id)?;
+                if !state.is_composing() {
+                    return None;
+                }
+                Some(NSRange::new(0, utf16_len(&state.preedit())))
+            })
+            .unwrap_or_else(|| NSRange::new(NSNotFound as usize, 0))
+    })
+}
+
+fn ime_selected_range(window_id: u64) -> NSRange {
+    let cursor = MAC_IME_STATES.with(|states| {
+        states
+            .try_borrow()
+            .ok()
+            .and_then(|map| map.get(&window_id).map(ImeBridgeState::cursor_utf16))
+            .unwrap_or(0)
+    });
+    NSRange::new(cursor as usize, 0)
+}
+
+fn ime_cursor_rect_for_window(window_id: u64) -> ImeCursorRect {
+    let per_win = MAC_IME_STATES.with(|states| {
+        states
+            .try_borrow()
+            .ok()
+            .and_then(|map| map.get(&window_id).and_then(ImeBridgeState::cursor_rect))
+    });
+    per_win
+        .or_else(|| MAC_IME_DEFAULT_RECT.with(Cell::get))
+        .unwrap_or(ImeCursorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        })
+}
+
+fn handle_insert_text(window_id: u64, text: &str) {
+    let was_composing = ime_has_marked_text(window_id);
+    if was_composing {
+        if text.is_empty() {
+            handle_unmark_text(window_id);
+            return;
+        }
+        let ev = MAC_IME_STATES.with(|states| {
+            let Ok(mut map) = states.try_borrow_mut() else {
+                return None;
+            };
+            Some(map.entry(window_id).or_default().commit(text))
+        });
+        if let Some(ev) = ev {
+            record_ime_dispatch(
+                window_id,
+                MacImeDispatch::CompositionEnded(text.to_owned()),
+                Some(ev),
+            );
+        }
+    } else if !text.is_empty() && !text.chars().all(char::is_control) {
+        record_ime_dispatch(window_id, MacImeDispatch::TextInput(text.to_owned()), None);
+    }
+}
+
+fn handle_set_marked_text(window_id: u64, text: &str, selected_location: usize) {
+    let cursor_utf16 = clamp_utf16_cursor(text, selected_location);
+    let cursor_u32 = u32::try_from(cursor_utf16).unwrap_or(u32::MAX);
+    let (was_composing, ime_event) = MAC_IME_STATES.with(|states| {
+        let Ok(mut map) = states.try_borrow_mut() else {
+            return (false, None);
+        };
+        let state = map.entry(window_id).or_default();
+        let was_composing = state.is_composing();
+        let ev = state.set_preedit(text, cursor_u32);
+        (was_composing, Some(ev))
+    });
+    let Some(ime_event) = ime_event else {
+        return;
+    };
+    if text.is_empty() {
+        if was_composing {
+            record_ime_dispatch(
+                window_id,
+                MacImeDispatch::CompositionCancelled,
+                Some(ime_event),
+            );
+        }
+        return;
+    }
+    if !was_composing {
+        record_ime_dispatch(
+            window_id,
+            MacImeDispatch::CompositionBegan,
+            Some(ImeEvent::Begin),
+        );
+    }
+    record_ime_dispatch(
+        window_id,
+        MacImeDispatch::CompositionUpdated {
+            preedit: text.to_owned(),
+            cursor_utf16,
+        },
+        Some(ime_event),
+    );
+}
+
+fn handle_unmark_text(window_id: u64) {
+    let ev = MAC_IME_STATES.with(|states| {
+        let Ok(mut map) = states.try_borrow_mut() else {
+            return None;
+        };
+        let state = map.get_mut(&window_id)?;
+        if !state.is_composing() {
+            return None;
+        }
+        Some(state.cancel())
+    });
+    if let Some(ev) = ev {
+        record_ime_dispatch(window_id, MacImeDispatch::CompositionCancelled, Some(ev));
+    }
+}
+
+/// 判断 `keyDown:` 是否应交给 AppKit `interpretKeyEvents:` 处理：
+/// 活跃组合态优先交给输入法；非组合态下 `Cmd`/`Ctrl` 快捷键与未按 `Option` 的
+/// `Space` (`keyCode == 49`) 直通 `MacSurface::translate`，保留快捷键与
+/// `NativeKey::Space` 激活语义，同时允许 `Option+Space` 经输入法输出 NBSP (`\u{a0}`)。
+pub(crate) fn should_route_keydown_to_ime(
+    has_marked_text: bool,
+    mods: KeyModifiers,
+    key_code: u16,
+) -> bool {
+    if has_marked_text {
+        return true;
+    }
+    if mods.contains(KeyModifiers::META) || mods.contains(KeyModifiers::CTRL) {
+        return false;
+    }
+    key_code != 49 || mods.contains(KeyModifiers::ALT)
+}
+
+pub(crate) struct FormaContentViewIvars {
+    window_id: Cell<u64>,
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaContentViewIvars]
+    #[name = "FormaContentView"]
+    pub(crate) struct FormaContentView;
+
+    impl FormaContentView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let window_id = self.ivars().window_id.get();
+            let mods = event_modifiers(event);
+            let key_code = event_key_code(event);
+            let was_composing = ime_has_marked_text(window_id);
+            if !should_route_keydown_to_ime(was_composing, mods, key_code) {
+                return;
+            }
+            let before_len = ime_dispatch_len();
+            self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+            let after_len = ime_dispatch_len();
+            let is_composing = ime_has_marked_text(window_id);
+            if was_composing || is_composing || after_len > before_len {
+                IME_CONSUMED_KEYDOWN.with(|c| c.set(true));
+            }
+        }
+    }
+
+    unsafe impl NSTextInputClient for FormaContentView {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insert_text_replacement_range(
+            &self,
+            string: &AnyObject,
+            _replacement_range: NSRange,
+        ) {
+            let text = extract_objc_text(string);
+            handle_insert_text(self.ivars().window_id.get(), &text);
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn do_command_by_selector(&self, _selector: Sel) {
+            // No-op avoids AppKit's default NSBeep() for unhandled editing selectors.
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(
+        unsafe fn set_marked_text_selected_range_replacement_range(
             &self,
             string: &AnyObject,
             selected_range: NSRange,
             _replacement_range: NSRange,
         ) {
-            let text = extract_objc_string(string).unwrap_or_default();
-            let cursor_utf16 = selected_range.location.min(u32::MAX as usize) as u32;
-            let ev = IME_STATE.with(|s| s.borrow_mut().set_preedit(&text, cursor_utf16));
-            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+            let text = extract_objc_text(string);
+            handle_set_marked_text(self.ivars().window_id.get(), &text, selected_range.location);
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            let ev = IME_STATE.with(|s| s.borrow_mut().cancel());
-            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+            handle_unmark_text(self.ivars().window_id.get());
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            ime_selected_range(self.ivars().window_id.get())
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            ime_marked_range(self.ivars().window_id.get())
         }
 
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
-            IME_STATE.with(|s| s.borrow().is_composing())
+            ime_has_marked_text(self.ivars().window_id.get())
+        }
+
+        #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn attributed_substring_for_proposed_range_actual_range(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> *mut NSAttributedString {
+            if !actual_range.is_null() {
+                // SAFETY: caller guarantees `actual_range` is writable when non-null per NSTextInputClient.
+                unsafe {
+                    actual_range.write(NSRange::new(NSNotFound as usize, 0));
+                }
+            }
+            core::ptr::null_mut()
+        }
+
+        #[unsafe(method(validAttributesForMarkedText))]
+        fn valid_attributes_for_marked_text(&self) -> *mut NSArray<NSAttributedStringKey> {
+            // `validAttributesForMarkedText` is non-owning in ObjC; return an autoreleased empty array.
+            Retained::autorelease_return(NSArray::new())
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect_for_character_range(
+        unsafe fn first_rect_for_character_range_actual_range(
             &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
+            range: NSRange,
+            actual_range: NSRangePointer,
         ) -> NSRect {
-            let rect = IME_STATE
-                .with(|s| s.borrow().cursor_rect())
-                .unwrap_or_default();
-            NSRect {
-                origin: NSPoint {
-                    x: f64::from(rect.x),
-                    y: f64::from(rect.y),
-                },
-                size: NSSize {
-                    width: f64::from(rect.width),
-                    height: f64::from(rect.height),
-                },
+            let window_id = self.ivars().window_id.get();
+            if !actual_range.is_null() {
+                let out_range = MAC_IME_STATES.with(|states| {
+                    states
+                        .try_borrow()
+                        .ok()
+                        .and_then(|map| {
+                            let state = map.get(&window_id)?;
+                            if !state.is_composing() {
+                                return None;
+                            }
+                            Some(NSRange::new(0, utf16_len(&state.preedit())))
+                        })
+                        .unwrap_or(range)
+                });
+                // SAFETY: caller guarantees `actual_range` is writable when non-null per NSTextInputClient.
+                unsafe {
+                    actual_range.write(out_range);
+                }
             }
+            let caret = ime_cursor_rect_for_window(window_id);
+            let local = ime_caret_to_appkit_local(caret, self.bounds().size.height);
+            let win_rect = self.convertRect_toView(local, None);
+            if let Some(window) = self.window() {
+                window.convertRectToScreen(win_rect)
+            } else {
+                win_rect
+            }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
+            0
         }
     }
 );
 
-impl FormaTextInputClient {
-    #[allow(dead_code)]
-    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>();
-        // SAFETY: NSObject init on main thread marker.
-        unsafe { msg_send![this, init] }
+impl FormaContentView {
+    pub(crate) fn new(mtm: MainThreadMarker, window_id: u64, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(FormaContentViewIvars {
+            window_id: Cell::new(window_id),
+        });
+        // SAFETY: NSView designated initializer initWithFrame:; ivars are initialized above on main thread.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
 
-fn extract_objc_string(obj: &AnyObject) -> Option<String> {
-    if let Some(ns) = obj.downcast_ref::<NSString>() {
-        return Some(ns.to_string());
-    }
-    if let Some(attr) = obj.downcast_ref::<NSAttributedString>() {
-        return Some(attr.string().to_string());
-    }
-    None
-}
-
-/// 更新 macOS `NSTextInputClient` 候选窗光标矩形。
+/// 更新 macOS IME 全局回退候选窗光标矩形。
 pub(crate) fn set_ime_cursor_rect(rect: ImeCursorRect) {
-    IME_STATE.with(|s| s.borrow_mut().set_cursor_rect(rect));
+    MAC_IME_DEFAULT_RECT.with(|slot| slot.set(Some(rect)));
+}
+
+/// 更新指定窗口的 macOS IME 候选窗光标矩形（隔离多窗口状态）。
+pub(crate) fn set_ime_cursor_rect_for_window(window_id: u64, rect: ImeCursorRect) {
+    MAC_IME_STATES.with(|states| {
+        if let Ok(mut map) = states.try_borrow_mut() {
+            map.entry(window_id).or_default().set_cursor_rect(rect);
+        }
+    });
+}
+
+/// 清理已关闭窗口在 `MAC_IME_STATES` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
+/// 仅当 `clear_default_rect` 为 `true` 且所有窗口状态均已清空时，才清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
+pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: bool) {
+    let is_empty = MAC_IME_STATES.with(|states| {
+        let Ok(mut map) = states.try_borrow_mut() else {
+            return false;
+        };
+        map.remove(&window_id);
+        map.is_empty()
+    });
+    MAC_IME_DISPATCHES.with(|q| {
+        if let Ok(mut v) = q.try_borrow_mut() {
+            v.retain(|(wid, _)| *wid != window_id);
+        }
+    });
+    if clear_default_rect && is_empty {
+        MAC_IME_DEFAULT_RECT.with(|slot| slot.set(None));
+    }
+}
+
+/// 清除最近一次 `keyDown:` 的 IME 消费标记。
+pub(crate) fn clear_consumed_keydown() {
+    IME_CONSUMED_KEYDOWN.with(|c| c.set(false));
+}
+
+/// 取出并重置最近一次 `keyDown:` 的 IME 消费标记。
+pub(crate) fn take_consumed_keydown() -> bool {
+    IME_CONSUMED_KEYDOWN.with(|c| c.replace(false))
+}
+
+/// 排空来自 `FormaContentView` 的 `ShellEvent` 级 IME / 文本输入派发队列。
+pub(crate) fn take_mac_ime_dispatches() -> Vec<(u64, MacImeDispatch)> {
+    MAC_IME_DISPATCHES.with(|q| {
+        q.try_borrow_mut()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    })
 }
 
 /// 排空 macOS IME 预编辑/提交/取消事件队列。
 pub(crate) fn take_ime_events() -> Vec<ImeEvent> {
-    IME_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    IME_EVENTS.with(|q| {
+        q.try_borrow_mut()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    })
+}
+
+/// 仅供 `tests/macos_ime.rs` 通过真实 Objective-C 选择器验证 `NSTextInputClient` 协议一致性。
+#[doc(hidden)]
+pub fn ime_probe_conforms_to_client(view: &NSView) -> bool {
+    let Some(protocol) = objc2::runtime::AnyProtocol::get(c"NSTextInputClient") else {
+        return false;
+    };
+    // SAFETY: `conformsToProtocol:` is implemented on `NSObject` and `protocol` is a live runtime protocol.
+    unsafe { msg_send![view, conformsToProtocol: protocol] }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `setMarkedText:selectedRange:replacementRange:`。
+#[doc(hidden)]
+pub fn ime_probe_set_marked_text(view: &NSView, text: &str, cursor_utf16: usize, attributed: bool) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let ns = NSString::from_str(text);
+    let selected = NSRange::new(cursor_utf16, 0);
+    let replacement = NSRange::new(NSNotFound as usize, 0);
+    if attributed {
+        let attr = NSAttributedString::initWithString(NSAttributedString::alloc(), &ns);
+        let obj: &AnyObject = attr.as_ref();
+        // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSAttributedString`.
+        unsafe {
+            let _: () = msg_send![
+                view,
+                setMarkedText: obj,
+                selectedRange: selected,
+                replacementRange: replacement,
+            ];
+        }
+    } else {
+        let obj: &AnyObject = ns.as_ref();
+        // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSString`.
+        unsafe {
+            let _: () = msg_send![
+                view,
+                setMarkedText: obj,
+                selectedRange: selected,
+                replacementRange: replacement,
+            ];
+        }
+    }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `insertText:replacementRange:`。
+#[doc(hidden)]
+pub fn ime_probe_insert_text(view: &NSView, text: &str, attributed: bool) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let ns = NSString::from_str(text);
+    let replacement = NSRange::new(NSNotFound as usize, 0);
+    if attributed {
+        let attr = NSAttributedString::initWithString(NSAttributedString::alloc(), &ns);
+        let obj: &AnyObject = attr.as_ref();
+        // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSAttributedString`.
+        unsafe {
+            let _: () = msg_send![
+                view,
+                insertText: obj,
+                replacementRange: replacement,
+            ];
+        }
+    } else {
+        let obj: &AnyObject = ns.as_ref();
+        // SAFETY: dispatches the `NSTextInputClient` selector with a valid `NSString`.
+        unsafe {
+            let _: () = msg_send![
+                view,
+                insertText: obj,
+                replacementRange: replacement,
+            ];
+        }
+    }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `unmarkText`。
+#[doc(hidden)]
+pub fn ime_probe_unmark_text(view: &NSView) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    // SAFETY: dispatches `NSTextInputClient::unmarkText`.
+    unsafe {
+        let _: () = msg_send![view, unmarkText];
+    }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `hasMarkedText`。
+#[doc(hidden)]
+pub fn ime_probe_has_marked_text(view: &NSView) -> bool {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    // SAFETY: dispatches `NSTextInputClient::hasMarkedText`.
+    unsafe { msg_send![view, hasMarkedText] }
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `markedRange`。
+#[doc(hidden)]
+pub fn ime_probe_marked_range(view: &NSView) -> (usize, usize) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    // SAFETY: dispatches `NSTextInputClient::markedRange`.
+    let range: NSRange = unsafe { msg_send![view, markedRange] };
+    (range.location, range.length)
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `selectedRange`。
+#[doc(hidden)]
+pub fn ime_probe_selected_range(view: &NSView) -> (usize, usize) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    // SAFETY: dispatches `NSTextInputClient::selectedRange`.
+    let range: NSRange = unsafe { msg_send![view, selectedRange] };
+    (range.location, range.length)
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `firstRectForCharacterRange:actualRange:`。
+#[doc(hidden)]
+pub fn ime_probe_first_rect(view: &NSView, loc: usize, len: usize) -> ([f64; 4], (usize, usize)) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let range = NSRange::new(loc, len);
+    let mut actual = NSRange::new(NSNotFound as usize, 0);
+    let ptr: NSRangePointer = &mut actual;
+    // SAFETY: `ptr` points to a valid mutable `NSRange` on the stack for the duration of the call.
+    let rect: NSRect = unsafe {
+        msg_send![
+            view,
+            firstRectForCharacterRange: range,
+            actualRange: ptr,
+        ]
+    };
+    (
+        [
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+        ],
+        (actual.location, actual.length),
+    )
 }
 
 /// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`，仅限主线程）。
@@ -212,10 +772,18 @@ define_class!(
             if tag < 0 {
                 return;
             }
-            let idx = tag as usize;
-            let command_id = MENU_TABLE.with(|table| table.borrow().get(idx).cloned());
+            let command_id = MENU_TABLE.with(|table| {
+                table
+                    .try_borrow()
+                    .ok()
+                    .and_then(|t| t.entries.get(&tag).map(|(_, id)| id.clone()))
+            });
             if let Some(id) = command_id {
-                MENU_COMMANDS.with(|queue| queue.borrow_mut().push(id));
+                MENU_COMMANDS.with(|queue| {
+                    if let Ok(mut q) = queue.try_borrow_mut() {
+                        q.push(id);
+                    }
+                });
             }
         }
     }
@@ -277,14 +845,53 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
         .collect()
 }
 
-/// 解析 "Cmd+X" 形式快捷键:(键等价字符,Command 修饰);其他前缀暂不支持
-/// 返回 None(E-M12m §2.3 仅 Cmd;Ctrl 等平台差异映射属后续里程碑)。
-fn parse_shortcut(shortcut: &str) -> Option<(String, bool)> {
-    let (prefix, key) = shortcut.split_once('+')?;
-    if prefix != "Cmd" || key.is_empty() || key.len() > 1 {
+/// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为
+/// `(键等价字符, NSEventModifierFlags)`。
+///
+/// AppKit 会把大写 `keyEquivalent` 隐式视为包含 Shift，因此字母键统一规范化为小写，
+/// 仅在显式出现 `Shift` 修饰词时置位 `NSEventModifierFlags::Shift`。
+pub(crate) fn parse_shortcut(shortcut: &str) -> Option<(String, NSEventModifierFlags)> {
+    let mut parts: Vec<&str> = shortcut.split('+').collect();
+    if parts.len() < 2 {
         return None;
     }
-    Some((key.to_uppercase(), true))
+    // 支持 `"Cmd++"` 等加号键写法（split 后末尾为 `["", ""]`）。
+    let key_token = if parts.len() >= 3
+        && parts[parts.len() - 1].is_empty()
+        && parts[parts.len() - 2].is_empty()
+    {
+        parts.truncate(parts.len() - 2);
+        "+"
+    } else {
+        parts.pop()?
+    };
+    if parts.is_empty() || key_token.is_empty() {
+        return None;
+    }
+    let mut flags = NSEventModifierFlags::empty();
+    for mod_token in parts {
+        match mod_token.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => flags |= NSEventModifierFlags::Command,
+            "shift" => flags |= NSEventModifierFlags::Shift,
+            "ctrl" | "control" => flags |= NSEventModifierFlags::Control,
+            "alt" | "option" | "opt" => flags |= NSEventModifierFlags::Option,
+            _ => return None,
+        }
+    }
+    if flags.is_empty() {
+        return None;
+    }
+    let key_eq = match key_token.to_ascii_lowercase().as_str() {
+        "enter" | "return" => String::from("\r"),
+        "tab" => String::from("\t"),
+        "esc" | "escape" => String::from("\u{1b}"),
+        "space" => String::from(" "),
+        "backspace" => String::from("\u{08}"),
+        "delete" | "del" => String::from("\u{7f}"),
+        _ if key_token.chars().count() == 1 => key_token.to_lowercase(),
+        _ => return None,
+    };
+    Some((key_eq, flags))
 }
 
 /// 递归构造菜单项;depth 超过 [`forma_kernel::MAX_MENU_DEPTH`] 截断
@@ -293,6 +900,7 @@ fn build_items_into(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     target: &FormaMenuTarget,
+    window_id: u64,
     items: &[CommandItem],
     depth: u32,
 ) {
@@ -311,9 +919,15 @@ fn build_items_into(
         };
         let tag = MENU_TABLE.with(|table| {
             let mut table = table.borrow_mut();
-            let idx = table.len();
-            table.push(item.id.clone());
-            idx as isize
+            let mut candidate = table.next_tag;
+            while table.entries.contains_key(&candidate) {
+                candidate = candidate.checked_add(1).unwrap_or(0);
+            }
+            table.next_tag = candidate.checked_add(1).unwrap_or(0);
+            table
+                .entries
+                .insert(candidate, (window_id, item.id.clone()));
+            candidate
         });
         mi.setTag(tag);
         // SAFETY: target 由 MacSurface 持有并在菜单存活期保持有效。
@@ -323,33 +937,43 @@ fn build_items_into(
         }
         mi.setEnabled(item.enabled);
         if let Some(shortcut) = &item.shortcut
-            && let Some((key, _)) = parse_shortcut(shortcut)
+            && let Some((key, mods)) = parse_shortcut(shortcut)
         {
             mi.setKeyEquivalent(&NSString::from_str(&key));
-            mi.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+            mi.setKeyEquivalentModifierMask(mods);
         }
         if !item.children.is_empty() {
             let submenu =
                 NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&item.label));
             submenu.setAutoenablesItems(false);
-            build_items_into(mtm, &submenu, target, &item.children, depth + 1);
+            build_items_into(mtm, &submenu, target, window_id, &item.children, depth + 1);
             mi.setSubmenu(Some(&submenu));
         }
         menu.addItem(&mi);
     }
 }
 
-/// 构造应用主菜单并绑定真实动作目标回调。
+/// 构造应用主菜单并绑定真实动作目标回调;仅替换指定窗口的旧菜单项。
 pub(crate) fn build_menu(
     mtm: MainThreadMarker,
     target: &FormaMenuTarget,
+    window_id: u64,
     tree: &CommandTree,
 ) -> Retained<NSMenu> {
-    MENU_TABLE.with(|table| table.borrow_mut().clear());
+    clear_menu_for_window(window_id);
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&tree.root_label));
     menu.setAutoenablesItems(false);
-    build_items_into(mtm, &menu, target, &tree.items, 0);
+    build_items_into(mtm, &menu, target, window_id, &tree.items, 0);
     menu
+}
+
+/// 清理已关闭窗口在 `MENU_TABLE` 中注册的菜单命令映射。
+pub(crate) fn clear_menu_for_window(window_id: u64) {
+    MENU_TABLE.with(|table| {
+        if let Ok(mut t) = table.try_borrow_mut() {
+            t.entries.retain(|_, (owner, _)| *owner != window_id);
+        }
+    });
 }
 
 /// 取共享应用实例:常规激活策略 + 完成启动。
@@ -364,9 +988,10 @@ pub(crate) fn make_app(mtm: MainThreadMarker) -> Retained<NSApplication> {
 /// `make_window` 的三件套返回(窗口 + 容器视图 + CPU 帧视图)。
 pub(crate) type NativeWindowParts = (Retained<NSWindow>, Retained<NSView>, Retained<NSImageView>);
 
-/// 建窗口:逻辑尺寸即内容尺寸,内容视图为 `NSImageView`(CPU 帧承载)。
+/// 建窗口:逻辑尺寸即内容尺寸,容器实现 `NSTextInputClient`,内嵌 `NSImageView`(CPU 帧承载)。
 pub(crate) fn make_window(
     mtm: MainThreadMarker,
+    window_id: u64,
     title: &str,
     width: f32,
     height: f32,
@@ -397,29 +1022,29 @@ pub(crate) fn make_window(
             false,
         )
     };
+    // SAFETY: `window` 由 `Retained<NSWindow>` 独占拥有;关闭 AppKit 遗留的关窗自动释放
+    // 可避免 `close()` 后与 `Retained::drop` 发生双重释放 UB。
+    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(title));
     window.setAcceptsMouseMovedEvents(true);
-    // 内容容器:合成器背景(NSVisualEffectView)插在下层,图像视图在上层。
-    let container = NSView::new(mtm);
-    container.setFrame(NSRect {
+    // 内容容器:实现 NSTextInputClient,合成器背景(NSVisualEffectView)插在下层,图像视图在上层。
+    let content_frame = NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
         size: NSSize {
             width: width as f64,
             height: height as f64,
         },
-    });
+    };
+    let content_view = FormaContentView::new(mtm, window_id, content_frame);
+    // FormaContentView inherits directly from NSView.
+    let container: Retained<NSView> = Retained::into_super(content_view);
     let view = NSImageView::new(mtm);
     view.setImageScaling(NSImageScaling::ScaleNone);
-    view.setFrame(NSRect {
-        origin: NSPoint { x: 0.0, y: 0.0 },
-        size: NSSize {
-            width: width as f64,
-            height: height as f64,
-        },
-    });
+    view.setFrame(content_frame);
     container.addSubview(&view);
     window.setContentView(Some(&container));
     window.makeKeyAndOrderFront(None);
+    let _ = window.makeFirstResponder(Some(&container));
     Ok((window, container, view))
 }
 
@@ -504,11 +1129,58 @@ pub(crate) fn fit_view_to_content(view: &NSImageView, window: &NSWindow) {
     }
 }
 
+/// 按缩放系数将逻辑尺寸换算为物理像素尺寸（非有限或非正缩放系数回退为 `1.0`）。
+pub(crate) fn physical_dims(width: f32, height: f32, scale: f32) -> (f32, f32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    ((width * s).round().max(1.0), (height * s).round().max(1.0))
+}
+
+/// 把帧像素尺寸换算为 AppKit `NSImage` 的逻辑点尺寸。
+///
+/// 在 `scale > 1.0` 且窗口尺寸有效时，按帧尺寸与逻辑窗口尺寸 / Retina 物理尺寸的
+/// 曼哈顿距离判定帧 density：仅当帧严格更接近物理像素尺寸时除以 `scale` 以保持 2×
+/// 清晰度；否则按逻辑 1× 原样提交，避免窗口实时缩小时 1× 帧被误除导致 ¼ 面积闪烁。
+/// 非有限或非正缩放系数回退为 `1.0`。
+pub(crate) fn image_size_points(
+    px_w: u32,
+    px_h: u32,
+    win_w: u32,
+    win_h: u32,
+    scale: f32,
+) -> (f64, f64) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (phys_w, phys_h) = physical_dims(win_w as f32, win_h as f32, s);
+    let logical_dist =
+        (f64::from(px_w) - f64::from(win_w)).abs() + (f64::from(px_h) - f64::from(win_h)).abs();
+    let physical_dist =
+        (f64::from(px_w) - f64::from(phys_w)).abs() + (f64::from(px_h) - f64::from(phys_h)).abs();
+    let is_hidpi_frame = s > 1.0 && win_w > 0 && win_h > 0 && physical_dist < logical_dist;
+    if is_hidpi_frame {
+        (
+            f64::from(px_w) / f64::from(s),
+            f64::from(px_h) / f64::from(s),
+        )
+    } else {
+        (f64::from(px_w), f64::from(px_h))
+    }
+}
+
 /// 直接把 RGBA8 像素缓冲提交到 `NSImageView`(通过 `NSBitmapImageRep`,无逐帧 PNG 编解码)。
 pub(crate) fn show_rgba(
     view: &NSImageView,
     window: &NSWindow,
     frame: &PixelBuffer,
+    win_w: u32,
+    win_h: u32,
+    scale_factor: f32,
 ) -> Result<(), FormaError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
@@ -553,15 +1225,60 @@ pub(crate) fn show_rgba(
             reason: "NSBitmapImageRep 位图指针为空".to_owned(),
         });
     }
-    // SAFETY: AppKit 刚成功分配 width*height*4 字节连续缓冲,frame.rgba 至少包含 expected 字节。
-    unsafe {
-        core::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), dst, expected);
+    let rep_width = rep.pixelsWide();
+    let rep_height = rep.pixelsHigh();
+    if rep_width != width || rep_height != height {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "NSBitmapImageRep 尺寸不匹配({rep_width}x{rep_height} != {width}x{height})"
+            ),
+        });
     }
+    let row_bytes_usize = usize::try_from(row_bytes).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("NSBitmapImageRep row_bytes 非法({row_bytes})"),
+    })?;
+    let rep_stride = rep.bytesPerRow();
+    let stride = usize::try_from(rep_stride).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("NSBitmapImageRep bytesPerRow 非法({rep_stride})"),
+    })?;
+    if stride < row_bytes_usize {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "NSBitmapImageRep bytesPerRow({stride}) < row_bytes({row_bytes_usize})"
+            ),
+        });
+    }
+    let dst_total =
+        stride
+            .checked_mul(frame.height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "NSBitmapImageRep 位图总字节数溢出".to_owned(),
+            })?;
+    if dst_total > isize::MAX as usize {
+        return Err(FormaError::InvalidOperation {
+            reason: "NSBitmapImageRep 位图总字节数超出 isize::MAX".to_owned(),
+        });
+    }
+    for y in 0..frame.height as usize {
+        let src_off = y * row_bytes_usize;
+        let dst_off = y * stride;
+        // SAFETY: 已校验 rep 尺寸匹配、`stride >= row_bytes`、`dst_total <= isize::MAX`
+        // 且 `frame.rgba.len() >= expected`,逐行拷贝避免 AppKit 行填充越界或错位。
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame.rgba[src_off..src_off + row_bytes_usize].as_ptr(),
+                dst.add(dst_off),
+                row_bytes_usize,
+            );
+        }
+    }
+    let (logical_w, logical_h) =
+        image_size_points(frame.width, frame.height, win_w, win_h, scale_factor);
     let image = NSImage::initWithSize(
         NSImage::alloc(),
         NSSize {
-            width: frame.width as f64,
-            height: frame.height as f64,
+            width: logical_w,
+            height: logical_h,
         },
     );
     image.addRepresentation(&rep);
@@ -572,6 +1289,38 @@ pub(crate) fn show_rgba(
 
 pub(crate) fn event_type(event: &NSEvent) -> NSEventType {
     event.r#type()
+}
+
+pub(crate) fn event_window(event: &NSEvent, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    event.window(mtm)
+}
+
+pub(crate) fn set_layer_drawable_size(layer: &CAMetalLayer, width: f64, height: f64) {
+    layer.setDrawableSize(CGSize::new(width, height));
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn set_layer_contents_scale(layer: &CAMetalLayer, scale: f64) {
+    layer.setContentsScale(scale);
+}
+
+/// 若 `candidate` 为有限正数则采用之，否则采用有效 `fallback`，最终兜底 `1.0`。
+pub(crate) fn resolve_scale_factor(candidate: f32, fallback: f32) -> f32 {
+    if candidate.is_finite() && candidate > 0.0 {
+        candidate
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
+}
+
+pub(crate) fn window_backing_scale_raw(window: &NSWindow) -> f32 {
+    window.backingScaleFactor() as f32
+}
+
+pub(crate) fn window_backing_scale(window: &NSWindow) -> f32 {
+    resolve_scale_factor(window_backing_scale_raw(window), 1.0)
 }
 
 /// 窗口内坐标(原点左下,单位逻辑像素)。
@@ -647,8 +1396,104 @@ pub(crate) fn window_visible(window: &NSWindow) -> bool {
     window.isVisible()
 }
 
+pub(crate) fn window_miniaturized(window: &NSWindow) -> bool {
+    window.isMiniaturized()
+}
+
+pub(crate) fn app_hidden(app: &NSApplication) -> bool {
+    app.isHidden()
+}
+
+/// 通过 `NSAppearance` 检测应用当前有效外观是否为深色模式（主线程调用）。
+pub(crate) fn is_dark_mode(mtm: MainThreadMarker) -> bool {
+    use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+    let app = NSApplication::sharedApplication(mtm);
+    let appearance = app.effectiveAppearance();
+    // SAFETY: AppKit 外观名称常量为全局不可变 NSString。
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let names = objc2_foundation::NSArray::from_slice(&[aqua, dark_aqua]);
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .map_or_else(
+            || appearance.name().to_string().contains("Dark"),
+            |matched| matched.to_string().contains("Dark"),
+        )
+}
+
 pub(crate) fn window_is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
+}
+
+/// 配置单个 `FormaAxElement` 的 VoiceOver 层级与属性（集中 `unsafe` 于 `ffi.rs`）。
+///
+/// `accessibilityParent` 在 AppKit 中声明为 `@property (nullable, weak)`
+/// （`NSAccessibilityProtocols.h` / `objc2-app-kit` `setAccessibilityParent:`），
+/// 不会与容器持有的 `accessibilityChildren` 构成强引用环。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn configure_ax_element(
+    el: &FormaAxElement,
+    parent: &NSView,
+    role: &str,
+    label: &str,
+    frame: NSRect,
+    enabled: bool,
+    focused: bool,
+    selected: bool,
+    value: Option<&str>,
+    identifier: &str,
+) {
+    use objc2_app_kit::NSAccessibility;
+
+    el.setAccessibilityRole(Some(&NSString::from_str(role)));
+    el.setAccessibilityLabel(Some(&NSString::from_str(label)));
+    el.setAccessibilityFrame(frame);
+    // SAFETY: `NSAccessibilityElement.accessibilityParent` is declared weak in AppKit;
+    // pointing to the owning container `NSView` establishes hierarchy without a retain cycle.
+    unsafe {
+        let parent_obj: &AnyObject = parent.as_ref();
+        el.setAccessibilityParent(Some(parent_obj));
+    }
+    el.setAccessibilityEnabled(enabled);
+    el.setAccessibilityFocused(focused);
+    el.setAccessibilitySelected(selected);
+    if let Some(val) = value
+        && !val.is_empty()
+    {
+        let ns_val = NSString::from_str(val);
+        // SAFETY: `ns_val` is a valid immutable `NSString` accepted by `accessibilityValue`
+        // (`@property (nullable, strong) id`).
+        unsafe {
+            let val_obj: &AnyObject = ns_val.as_ref();
+            el.setAccessibilityValue(Some(val_obj));
+        }
+    }
+    el.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+}
+
+/// 发布 VoiceOver 焦点变更通知（`focused` 为 `None` 时投递到容器视图）。
+pub(crate) fn post_ax_focus_changed(container: &NSView, focused: Option<&NSAccessibilityElement>) {
+    use objc2_app_kit::{
+        NSAccessibilityFocusedUIElementChangedNotification, NSAccessibilityPostNotification,
+    };
+    let target: &AnyObject = focused.map_or_else(|| container.as_ref(), AsRef::as_ref);
+    // SAFETY: `NSAccessibilityFocusedUIElementChangedNotification` is an immutable AppKit
+    // global constant; `target` is a live `NSView` or `NSAccessibilityElement` on the main thread.
+    unsafe {
+        NSAccessibilityPostNotification(target, NSAccessibilityFocusedUIElementChangedNotification);
+    }
+}
+
+/// 发布 VoiceOver 布局/树变更通知到容器视图。
+pub(crate) fn post_ax_layout_changed(container: &NSView) {
+    use objc2_app_kit::{
+        NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotification,
+    };
+    // SAFETY: `NSAccessibilityLayoutChangedNotification` is an immutable AppKit global
+    // constant; `container` is a live `NSView` on the main thread.
+    unsafe {
+        let target: &AnyObject = container.as_ref();
+        NSAccessibilityPostNotification(target, NSAccessibilityLayoutChangedNotification);
+    }
 }
 
 /// 把元素数组安全挂载到窗口容器的无障碍子节点列表(集中 unsafe 于 ffi.rs)。
@@ -690,5 +1535,453 @@ pub(crate) fn read_accessibility_snapshot(
         contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
         reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
         reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{
+        Cell, FormaAxElement, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
+        NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
+        configure_ax_element, handle_insert_text, handle_set_marked_text, handle_unmark_text,
+        image_size_points, ime_caret_to_appkit_local, ime_cursor_rect_for_window,
+        ime_has_marked_text, ime_marked_range, ime_selected_range, parse_shortcut,
+        post_ax_focus_changed, post_ax_layout_changed, resolve_scale_factor,
+        set_accessibility_children, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
+        should_route_keydown_to_ime, take_ax_actions, take_ime_events, take_mac_ime_dispatches,
+        utf16_len,
+    };
+    use forma_runtime::ImeEvent;
+    use objc2::MainThreadMarker;
+    use objc2::rc::{Retained, Weak, autoreleasepool};
+    use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
+    use objc2_foundation::{NSNotFound, NSPoint, NSRect, NSSize, NSString};
+
+    #[test]
+    fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
+        assert_eq!(
+            parse_shortcut("Cmd+S"),
+            Some((String::from("s"), NSEventModifierFlags::Command))
+        );
+        assert_eq!(
+            parse_shortcut("Cmd++"),
+            Some((String::from("+"), NSEventModifierFlags::Command))
+        );
+    }
+
+    #[test]
+    fn parse_shortcut_supports_multi_modifiers_and_named_keys() {
+        assert_eq!(
+            parse_shortcut("Cmd+Shift+Z"),
+            Some((
+                String::from("z"),
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+            ))
+        );
+        assert_eq!(
+            parse_shortcut("Ctrl+K"),
+            Some((String::from("k"), NSEventModifierFlags::Control))
+        );
+        assert_eq!(
+            parse_shortcut("Alt+Enter"),
+            Some((String::from("\r"), NSEventModifierFlags::Option))
+        );
+        assert_eq!(
+            parse_shortcut("Command+Option+Escape"),
+            Some((
+                String::from("\u{1b}"),
+                NSEventModifierFlags::Command | NSEventModifierFlags::Option
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_shortcut_rejects_invalid_specs() {
+        assert_eq!(parse_shortcut("S"), None);
+        assert_eq!(parse_shortcut("Cmd+"), None);
+        assert_eq!(parse_shortcut("Hyper+S"), None);
+        assert_eq!(parse_shortcut("Cmd+UnknownKey"), None);
+    }
+
+    #[test]
+    fn image_size_points_distinguishes_logical_1x_from_retina_2x_and_guards_scale() {
+        // Logical 1x frame on a 2x Retina window fills the full window instead of shrinking to 1/4 area.
+        assert_eq!(image_size_points(800, 600, 800, 600, 2.0), (800.0, 600.0));
+        // Native 2x physical frame on a 2x Retina window scales down to crisp logical points.
+        assert_eq!(image_size_points(1600, 1200, 800, 600, 2.0), (800.0, 600.0));
+        // Fractional HiDPI physical frame matching rounded physical_dims divides by scale.
+        assert_eq!(image_size_points(1200, 900, 800, 600, 1.5), (800.0, 600.0));
+        // Frame larger than logical window at scale > 1.0 divides by scale (e.g. live shrink of 2x frame).
+        assert_eq!(image_size_points(1600, 1200, 790, 600, 2.0), (800.0, 600.0));
+        // Logical 1x frame during a live Retina window shrink stays at logical 1x (no 1/4 shrink flicker).
+        assert_eq!(image_size_points(800, 600, 790, 590, 2.0), (800.0, 600.0));
+        assert_eq!(image_size_points(800, 600, 799, 599, 2.0), (800.0, 600.0));
+        assert_eq!(image_size_points(800, 600, 780, 590, 1.5), (800.0, 600.0));
+        // Physical 1.5x frame during a live window shrink stays HiDPI.
+        assert_eq!(image_size_points(1200, 900, 780, 590, 1.5), (800.0, 600.0));
+        // Physical 2x frame during a live window grow stays HiDPI.
+        assert_eq!(image_size_points(1600, 1200, 820, 610, 2.0), (800.0, 600.0));
+        // Degenerate fractional rounding where physical_dims equals logical dims stays 1x.
+        assert_eq!(image_size_points(1, 1, 1, 1, 1.4), (1.0, 1.0));
+        // 1x display and degenerate window dimensions preserve pixel dimensions.
+        assert_eq!(image_size_points(800, 600, 800, 600, 1.0), (800.0, 600.0));
+        assert_eq!(image_size_points(1, 1, 0, 0, 2.0), (1.0, 1.0));
+        // Invalid scale factors fall back to 1.0 without dividing.
+        assert_eq!(image_size_points(800, 600, 800, 600, 0.0), (800.0, 600.0));
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, 0.0),
+            (1600.0, 1200.0)
+        );
+        assert_eq!(image_size_points(800, 600, 800, 600, -2.0), (800.0, 600.0));
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, f32::NAN),
+            (1600.0, 1200.0)
+        );
+        assert_eq!(
+            image_size_points(1600, 1200, 800, 600, f32::INFINITY),
+            (1600.0, 1200.0)
+        );
+    }
+
+    #[test]
+    fn resolve_scale_factor_prefers_candidate_then_fallback_then_one() {
+        assert_eq!(resolve_scale_factor(2.0, 1.5), 2.0);
+        assert_eq!(resolve_scale_factor(0.0, 2.0), 2.0);
+        assert_eq!(resolve_scale_factor(f32::NAN, 1.5), 1.5);
+        assert_eq!(resolve_scale_factor(-1.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn configure_ax_element_sets_voiceover_properties_and_breaks_parent_cycle() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let _ = take_ax_actions();
+        let (weak_container, weak_child): (Weak<NSView>, Weak<NSAccessibilityElement>) =
+            autoreleasepool(|_| {
+                let container = NSView::new(mtm);
+                let frame = NSRect::new(NSPoint::new(10.0, 20.0), NSSize::new(80.0, 32.0));
+                let el = FormaAxElement::new(mtm, 42);
+                configure_ax_element(
+                    &el,
+                    &container,
+                    "AXButton",
+                    "Save",
+                    frame,
+                    false,
+                    true,
+                    true,
+                    Some("ready"),
+                    "forma-ax-42",
+                );
+
+                let parent = el.accessibilityParent().expect("parent set");
+                assert!(core::ptr::eq(
+                    Retained::as_ptr(&parent).cast::<NSView>(),
+                    Retained::as_ptr(&container)
+                ));
+                drop(parent);
+                assert!(!el.isAccessibilityEnabled());
+                assert!(el.isAccessibilityFocused());
+                assert!(el.isAccessibilitySelected());
+                let value = el
+                    .accessibilityValue()
+                    .expect("value set")
+                    .downcast::<NSString>()
+                    .expect("NSString value");
+                assert_eq!(value.to_string(), "ready");
+                assert_eq!(
+                    el.accessibilityIdentifier().expect("id set").to_string(),
+                    "forma-ax-42"
+                );
+
+                // Empty value leaves accessibilityValue unset.
+                let empty_el = FormaAxElement::new(mtm, 43);
+                configure_ax_element(
+                    &empty_el,
+                    &container,
+                    "AXButton",
+                    "Empty",
+                    frame,
+                    true,
+                    false,
+                    false,
+                    Some(""),
+                    "forma-ax-43",
+                );
+                assert!(empty_el.accessibilityValue().is_none());
+
+                // accessibilityPerformPress forwards cleanly into AX_ACTIONS.
+                // SAFETY: selector matches FormaAxElement's registered method.
+                let pressed: bool = unsafe { objc2::msg_send![&el, accessibilityPerformPress] };
+                assert!(pressed);
+                assert_eq!(
+                    take_ax_actions(),
+                    vec![(42, forma_runtime::AxAction::Press)]
+                );
+
+                let base: Retained<NSAccessibilityElement> = Retained::into_super(el);
+                let weak_container = Weak::from_retained(&container);
+                let weak_child = Weak::from_retained(&base);
+
+                set_accessibility_children(&container, &[base]);
+                post_ax_layout_changed(&container);
+                let children = container
+                    .accessibilityChildren()
+                    .expect("children attached");
+                assert_eq!(children.len(), 1);
+                drop(children);
+                post_ax_focus_changed(&container, weak_child.load().as_deref());
+                post_ax_focus_changed(&container, None);
+
+                set_accessibility_children(&container, &[]);
+                assert!(
+                    container
+                        .accessibilityChildren()
+                        .is_none_or(|c| c.is_empty())
+                );
+                (weak_container, weak_child)
+            });
+
+        assert!(
+            weak_child.load().is_none(),
+            "AX child must deallocate cleanly after clearing children"
+        );
+        assert!(
+            weak_container.load().is_none(),
+            "Container view must deallocate cleanly without parent retain cycle"
+        );
+    }
+
+    #[test]
+    fn ime_caret_to_appkit_local_flips_y_and_clamps_invalid_values() {
+        let rect = ime_caret_to_appkit_local(
+            ImeCursorRect {
+                x: 40.0,
+                y: 60.0,
+                width: 2.0,
+                height: 20.0,
+            },
+            240.0,
+        );
+        assert_eq!(rect.origin.x, 40.0);
+        assert_eq!(rect.origin.y, 160.0);
+        assert_eq!(rect.size.width, 2.0);
+        assert_eq!(rect.size.height, 20.0);
+
+        let clamped = ime_caret_to_appkit_local(
+            ImeCursorRect {
+                x: f32::NAN,
+                y: -12.0,
+                width: f32::INFINITY,
+                height: -5.0,
+            },
+            -100.0,
+        );
+        assert_eq!(clamped.origin.x, 0.0);
+        assert_eq!(clamped.origin.y, 0.0);
+        assert_eq!(clamped.size.width, 0.0);
+        assert_eq!(clamped.size.height, 0.0);
+
+        let below_bottom = ime_caret_to_appkit_local(
+            ImeCursorRect {
+                x: 10.0,
+                y: 250.0,
+                width: 3.0,
+                height: 20.0,
+            },
+            240.0,
+        );
+        assert_eq!(below_bottom.origin.y, 0.0);
+    }
+
+    #[test]
+    fn utf16_len_and_cursor_clamp_handle_cjk_surrogate_pairs_and_nsnotfound() {
+        assert_eq!(utf16_len("abc"), 3);
+        assert_eq!(utf16_len("你好"), 2);
+        assert_eq!(utf16_len("😀"), 2);
+        assert_eq!(utf16_len("a你好😀"), 5);
+
+        assert_eq!(clamp_utf16_cursor("你好", 1), 1);
+        assert_eq!(clamp_utf16_cursor("😀", 2), 2);
+        assert_eq!(clamp_utf16_cursor("😀", 99), 2);
+        assert_eq!(clamp_utf16_cursor("😀", NSNotFound as usize), 2);
+    }
+
+    #[test]
+    fn ime_window_states_stay_isolated_and_clear_on_close() {
+        let _ = take_mac_ime_dispatches();
+        let _ = take_ime_events();
+        let win_a = 9_001;
+        let win_b = 9_002;
+        clear_ime_state_for_window(win_a, false);
+        clear_ime_state_for_window(win_b, true);
+
+        handle_set_marked_text(win_a, "你好", 1);
+        assert!(ime_has_marked_text(win_a));
+        assert!(!ime_has_marked_text(win_b));
+        assert_eq!(ime_marked_range(win_a).location, 0);
+        assert_eq!(ime_marked_range(win_a).length, 2);
+        assert_eq!(ime_selected_range(win_a).location, 1);
+        assert_eq!(ime_marked_range(win_b).location, NSNotFound as usize);
+
+        let rect_a = ImeCursorRect {
+            x: 12.0,
+            y: 34.0,
+            width: 2.0,
+            height: 18.0,
+        };
+        set_ime_cursor_rect_for_window(win_a, rect_a);
+        assert_eq!(ime_cursor_rect_for_window(win_a), rect_a);
+
+        // Empty marked text while composing cancels without emitting commit.
+        handle_set_marked_text(win_a, "", 0);
+        assert!(!ime_has_marked_text(win_a));
+
+        // Empty commit mid-composition cancels instead of committing "".
+        handle_set_marked_text(win_a, "拼", 1);
+        assert!(ime_has_marked_text(win_a));
+        handle_insert_text(win_a, "");
+        assert!(!ime_has_marked_text(win_a));
+
+        // Non-composing insertText emits TextInput; unmarkText while idle is a no-op.
+        handle_insert_text(win_b, "a");
+        handle_unmark_text(win_b);
+
+        let dispatches = take_mac_ime_dispatches();
+        assert_eq!(
+            dispatches,
+            vec![
+                (win_a, MacImeDispatch::CompositionBegan),
+                (
+                    win_a,
+                    MacImeDispatch::CompositionUpdated {
+                        preedit: String::from("你好"),
+                        cursor_utf16: 1,
+                    }
+                ),
+                (win_a, MacImeDispatch::CompositionCancelled),
+                (win_a, MacImeDispatch::CompositionBegan),
+                (
+                    win_a,
+                    MacImeDispatch::CompositionUpdated {
+                        preedit: String::from("拼"),
+                        cursor_utf16: 1,
+                    }
+                ),
+                (win_a, MacImeDispatch::CompositionCancelled),
+                (win_b, MacImeDispatch::TextInput(String::from("a"))),
+            ]
+        );
+        assert_eq!(
+            take_ime_events(),
+            vec![
+                ImeEvent::Begin,
+                ImeEvent::Preedit(String::from("你好")),
+                ImeEvent::Cancel,
+                ImeEvent::Begin,
+                ImeEvent::Preedit(String::from("拼")),
+                ImeEvent::Cancel,
+            ]
+        );
+
+        clear_ime_state_for_window(win_a, false);
+        clear_ime_state_for_window(win_b, true);
+    }
+
+    #[test]
+    fn alloc_window_id_returns_distinct_ids_and_clear_purges_dispatches_and_default_rect() {
+        let id_a = alloc_window_id();
+        let id_b = alloc_window_id();
+        let id_c = alloc_window_id();
+        assert!(id_a > 0);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_b, id_c);
+        assert_ne!(id_a, id_c);
+
+        let _ = take_mac_ime_dispatches();
+        let _ = take_ime_events();
+        let fallback = ImeCursorRect {
+            x: 5.0,
+            y: 6.0,
+            width: 7.0,
+            height: 8.0,
+        };
+        let rect_b = ImeCursorRect {
+            x: 20.0,
+            y: 30.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        set_ime_cursor_rect(fallback);
+        handle_set_marked_text(id_a, "你", 1);
+        handle_set_marked_text(id_b, "好", 1);
+        set_ime_cursor_rect_for_window(id_b, rect_b);
+
+        // Closing window A purges only window A's dispatches while window B keeps its rect and dispatches.
+        clear_ime_state_for_window(id_a, true);
+        assert!(!ime_has_marked_text(id_a));
+        assert!(ime_has_marked_text(id_b));
+        assert_eq!(ime_cursor_rect_for_window(id_b), rect_b);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), Some(fallback));
+        let remaining = take_mac_ime_dispatches();
+        assert!(!remaining.is_empty());
+        assert!(remaining.iter().all(|(wid, _)| *wid == id_b));
+
+        // Clearing with clear_default_rect = false preserves MAC_IME_DEFAULT_RECT even when MAC_IME_STATES is empty.
+        clear_ime_state_for_window(id_b, false);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), Some(fallback));
+        assert_eq!(ime_cursor_rect_for_window(id_b), fallback);
+
+        // Clearing with clear_default_rect = true once MAC_IME_STATES is empty clears MAC_IME_DEFAULT_RECT.
+        clear_ime_state_for_window(id_b, true);
+        assert_eq!(MAC_IME_DEFAULT_RECT.with(Cell::get), None);
+        assert_eq!(
+            ime_cursor_rect_for_window(id_b),
+            ImeCursorRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }
+        );
+        let _ = take_ime_events();
+    }
+
+    #[test]
+    fn should_route_keydown_to_ime_preserves_shortcuts_and_non_composing_space() {
+        let none = KeyModifiers::default();
+        let meta = KeyModifiers::from_bits(KeyModifiers::META);
+        let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
+        let shift = KeyModifiers::from_bits(KeyModifiers::SHIFT);
+        let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
+
+        // Active composition always routes to IME, including Space and Cmd/Ctrl.
+        assert!(should_route_keydown_to_ime(true, none, 49));
+        assert!(should_route_keydown_to_ime(true, meta, 0));
+        assert!(should_route_keydown_to_ime(true, ctrl, 0));
+
+        // Outside composition, Cmd/Ctrl shortcuts and plain/Shift Space bypass interpretKeyEvents:.
+        assert!(!should_route_keydown_to_ime(false, meta, 1));
+        assert!(!should_route_keydown_to_ime(false, ctrl, 40));
+        assert!(!should_route_keydown_to_ime(
+            false,
+            KeyModifiers::from_bits(KeyModifiers::META | KeyModifiers::ALT),
+            49
+        ));
+        assert!(!should_route_keydown_to_ime(
+            false,
+            KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::ALT),
+            49
+        ));
+        assert!(!should_route_keydown_to_ime(false, none, 49));
+        assert!(!should_route_keydown_to_ime(false, shift, 49));
+
+        // Option+Space routes to IME (NBSP \u{a0}), as do regular keys (including Shift/Alt letters).
+        assert!(should_route_keydown_to_ime(false, alt, 49));
+        assert!(should_route_keydown_to_ime(false, none, 0));
+        assert!(should_route_keydown_to_ime(false, shift, 0));
+        assert!(should_route_keydown_to_ime(false, alt, 0));
     }
 }

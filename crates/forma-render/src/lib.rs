@@ -24,11 +24,7 @@ pub mod gpu;
 pub mod gpu_window;
 
 #[cfg(feature = "gpu")]
-pub use gpu_window::{
-    GpuSurfaceSource, GpuWindowBackend, GpuWindowConfig, MonotonicVsyncScheduler, VsyncScheduler,
-};
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-pub use gpu_window::{load_pipeline_cache_bytes, save_pipeline_cache_bytes};
+pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
@@ -84,7 +80,7 @@ mod cpu_backend {
                 return entry.source.clone();
             }
             let hash = if image.content_id == 0 {
-                hash_rgba_bytes(image.width, image.height, &image.rgba)
+                common::hash_rgba_bytes(image.width, image.height, &image.rgba)
             } else {
                 0
             };
@@ -126,53 +122,6 @@ mod cpu_backend {
             });
             source
         }
-    }
-
-    /// 确定性全字节 64 位哈希(4 路并行混合,确保任意单像素变更均失效缓存)。
-    fn hash_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> u64 {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut s0 = u64::from(width).wrapping_mul(K) ^ bytes.len() as u64;
-        let mut s1 = u64::from(height).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
-        let mut s2 = 0xbf58_476d_1ce4_e5b9_u64;
-        let mut s3 = 0x94d0_49bb_1331_11eb_u64;
-
-        let (chunks, rem) = bytes.as_chunks::<32>();
-        for chunk in chunks {
-            let w0 = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            let w1 = u64::from_le_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
-                chunk[15],
-            ]);
-            let w2 = u64::from_le_bytes([
-                chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
-                chunk[23],
-            ]);
-            let w3 = u64::from_le_bytes([
-                chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
-                chunk[31],
-            ]);
-            s0 = (s0.rotate_left(5) ^ w0).wrapping_mul(K);
-            s1 = (s1.rotate_left(5) ^ w1).wrapping_mul(K);
-            s2 = (s2.rotate_left(5) ^ w2).wrapping_mul(K);
-            s3 = (s3.rotate_left(5) ^ w3).wrapping_mul(K);
-        }
-
-        let mut h = s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47);
-        let (tail_words, tail_bytes) = rem.as_chunks::<8>();
-        for w in tail_words {
-            h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
-        }
-        for &b in tail_bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^= h >> 31;
-        h
     }
 
     fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
@@ -783,6 +732,15 @@ mod cpu_backend {
         }
     }
 
+    /// 与 `apply_backdrop_blur` 共享的 3 遍盒式模糊读光环半径（像素）。
+    fn backdrop_blur_radius(sigma: f32) -> usize {
+        if sigma.is_finite() && sigma > 0.0 {
+            (sigma.ceil() as usize).clamp(1, 24)
+        } else {
+            0
+        }
+    }
+
     /// 确定性三遍可分离盒式模糊 + 着色叠加(SPEC-03-R1 CPU `BackdropBlur` 实现)。
     fn apply_backdrop_blur(
         pixmap: &mut Pixmap,
@@ -811,11 +769,7 @@ mod cpu_backend {
         if rx1 <= rx0 || ry1 <= ry0 {
             return;
         }
-        let radius = if sigma.is_finite() && sigma > 0.0 {
-            (sigma.ceil() as usize).clamp(1, 24)
-        } else {
-            0
-        };
+        let radius = backdrop_blur_radius(sigma);
         let src_data = pixmap.data();
         let pad = radius.saturating_mul(3);
         let px0 = rx0.saturating_sub(pad);
@@ -1070,20 +1024,35 @@ mod cpu_backend {
                 SceneItem::BackdropBlur {
                     rect, sigma, clip, ..
                 } => {
-                    if depth > 0 {
+                    if depth > 0 || !common::is_valid_rect(*rect) {
                         continue;
                     }
-                    let pad = 3.0 * sigma.max(0.0);
-                    let expanded = Rect {
-                        x: rect.x - pad,
-                        y: rect.y - pad,
-                        width: rect.width + 2.0 * pad,
-                        height: rect.height + 2.0 * pad,
+                    // Intersect with clip first, then expand by the exact 3*radius read-halo used
+                    // by `apply_backdrop_blur` so changes outside `clip` still trigger a repaint.
+                    let effective = match clip {
+                        Some(c) => match rect.intersect(*c) {
+                            Some(r) => r,
+                            None => continue,
+                        },
+                        None => *rect,
                     };
-                    let effective = clip.map_or(Some(expanded), |c| expanded.intersect(c));
-                    if let Some(bounds) = effective
-                        && rect_intersects_any(bounds, regions)
-                    {
+                    let rx0 = effective.x.max(0.0).floor();
+                    let ry0 = effective.y.max(0.0).floor();
+                    let rx1 = (effective.x + effective.width).max(0.0).ceil();
+                    let ry1 = (effective.y + effective.height).max(0.0).ceil();
+                    if rx1 <= rx0 || ry1 <= ry0 {
+                        continue;
+                    }
+                    let pad = backdrop_blur_radius(*sigma).saturating_mul(3) as f32;
+                    let hx0 = (rx0 - pad).max(0.0);
+                    let hy0 = (ry0 - pad).max(0.0);
+                    let read_halo = Rect {
+                        x: hx0,
+                        y: hy0,
+                        width: (rx1 + pad) - hx0,
+                        height: (ry1 + pad) - hy0,
+                    };
+                    if rect_intersects_any(read_halo, regions) {
                         return true;
                     }
                 }
@@ -1296,6 +1265,9 @@ mod cpu_backend {
             "vello_cpu_headless",
         )
     }
+
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) use tests::build_test_colr_font;
 
     #[cfg(all(test, feature = "vello-cpu"))]
     mod tests {
@@ -2298,7 +2270,121 @@ mod cpu_backend {
             assert_eq!(overlap.readback_rgba(None).unwrap(), want);
         }
 
-        fn build_test_colr_font() -> Vec<u8> {
+        #[test]
+        fn damage_touches_blur_includes_read_halo_outside_clip_and_matches_box_radius() {
+            let blur_clipped = SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 40.0,
+                    y: 40.0,
+                    width: 60.0,
+                    height: 60.0,
+                },
+                radii: [0.0; 4],
+                sigma: 4.0,
+                tint: [255, 255, 255, 0],
+                clip: Some(Rect {
+                    x: 50.0,
+                    y: 50.0,
+                    width: 40.0,
+                    height: 40.0,
+                }),
+            };
+            // Damage sits strictly outside clip [50..90] but inside the 3*ceil(4)=12px read-halo [38..102].
+            assert!(
+                damage_touches_layer_or_blur(
+                    std::slice::from_ref(&blur_clipped),
+                    &[(40, 55, 48, 65)],
+                ),
+                "blur read-halo outside clip must trigger full repaint"
+            );
+
+            // Fractional sigma=0.2 rounds up to radius=1 (pad=3px), not 3*0.2=0.6px.
+            let blur_frac = SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 50.0,
+                    y: 50.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                radii: [0.0; 4],
+                sigma: 0.2,
+                tint: [255, 255, 255, 0],
+                clip: None,
+            };
+            assert!(
+                damage_touches_layer_or_blur(&[blur_frac], &[(47, 55, 49, 60)]),
+                "sigma=0.2 must use pad=3px matching apply_backdrop_blur"
+            );
+
+            // Large sigma=100 clamps radius to 24 (pad=72px), so damage 80px away stays disjoint.
+            let blur_clamped = SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 100.0,
+                    y: 50.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                radii: [0.0; 4],
+                sigma: 100.0,
+                tint: [255, 255, 255, 0],
+                clip: None,
+            };
+            assert!(
+                !damage_touches_layer_or_blur(&[blur_clamped], &[(10, 55, 20, 65)]),
+                "sigma=100 must clamp pad to 72px matching apply_backdrop_blur"
+            );
+
+            // End-to-end damaged repaint when a pixel in the halo outside clip changes must match full.
+            let base = |bar_color: [u8; 4]| RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 140.0,
+                            height: 140.0,
+                        },
+                        rgba: [20, 20, 20, 255],
+                        clip: None,
+                    },
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 42.0,
+                            y: 50.0,
+                            width: 6.0,
+                            height: 40.0,
+                        },
+                        rgba: bar_color,
+                        clip: None,
+                    },
+                    blur_clipped.clone(),
+                ],
+            };
+            let v1 = base([0, 0, 0, 255]);
+            let v2 = base([255, 255, 255, 255]);
+            let mut full = CpuBackend::new(140, 140);
+            full.submit_frame(&v2).unwrap();
+            let mut damaged = CpuBackend::new(140, 140);
+            damaged.submit_frame(&v1).unwrap();
+            damaged
+                .submit_frame_damaged(
+                    &v2,
+                    &[Rect {
+                        x: 42.0,
+                        y: 50.0,
+                        width: 6.0,
+                        height: 40.0,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(
+                damaged.readback_rgba(None).unwrap(),
+                full.readback_rgba(None).unwrap()
+            );
+        }
+
+        pub(crate) fn build_test_colr_font() -> Vec<u8> {
             let push_u16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_be_bytes());
             let push_i16 = |out: &mut Vec<u8>, v: i16| out.extend_from_slice(&v.to_be_bytes());
             let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_be_bytes());

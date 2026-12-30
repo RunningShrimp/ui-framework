@@ -7,7 +7,7 @@ use forma_render::CpuBackend;
 use forma_runtime::{FrameEngine, PayloadValue};
 
 use crate::compact::CompactSnapshot;
-use crate::use_cases::{as_map, denied, node_for_eid, round_to, snapshot_of};
+use crate::use_cases::{UI_STATE_BOUNDARY, as_map, denied, node_for_eid, round_to, snapshot_of};
 
 const CAPTURE_REGION_PADDING_PX: i32 = 8;
 pub(crate) const CAPTURE_SUMMARY_MAX_ITEMS: usize = 8;
@@ -367,6 +367,10 @@ pub(crate) fn capture_frame(
         (
             "height".to_string(),
             PayloadValue::Num(f64::from(captured.buffer.height)),
+        ),
+        (
+            "boundary".to_string(),
+            PayloadValue::Str(UI_STATE_BOUNDARY.into()),
         ),
     ]);
     if let Some(eid) = request.region {

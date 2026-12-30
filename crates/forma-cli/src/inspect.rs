@@ -1,5 +1,6 @@
-//! `forma inspect`: `@eN` compact semantic snapshot and `diff_since` over `AttachTarget`.
+//! `forma inspect`: `@eN` compact semantic snapshot and incremental diff via `forma/inspect_tree`.
 
+use forma_ax::TOOL_INSPECT_TREE;
 use forma_ax::compact::{CompactProjector, MAX_COMPACT_NODES, render_compact_from};
 use forma_design::{ControlKind, TriggerIntent};
 use forma_kernel::{ColorRole, FormaError, InsertPos, NodeId, ReactiveGraph, Role};
@@ -9,7 +10,9 @@ use forma_rust_dsl::{
 };
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_mcp_request, send_resource_read};
+use crate::attach::{
+    AttachTarget, UI_STATE_BOUNDARY, send_resource_read, send_tool_call, unwrap_tool_json,
+};
 use crate::{CliError, EXIT_IO};
 
 /// Default viewport width for in-process stories (logical px).
@@ -24,11 +27,11 @@ pub const DEFAULT_STORY: &str = "default";
 pub struct InspectConfig {
     /// Target app or story to inspect.
     pub target: AttachTarget,
-    /// Query incremental diff (`diff_since`) without mutating target state.
+    /// Query incremental diff via `forma/inspect_tree` (`{"diff": true}`) without mutating state.
     pub diff: bool,
-    /// Baseline `semantics_gen` passed to `diff_since` when attached.
+    /// Retained CLI compatibility field; `forma/inspect_tree` diffs against the server's last snapshot.
     pub since_gen: u64,
-    /// Emit live semantic watch update from `diff_since`.
+    /// Emit live semantic watch update via `forma/inspect_tree` (`{"diff": true}`).
     pub watch: bool,
     /// Emit structured JSON instead of compact text.
     pub json: bool,
@@ -227,23 +230,29 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
 
 fn run_attached_inspect(config: &InspectConfig, target: &AttachTarget) -> Result<String, CliError> {
     let (mode, result) = if config.diff || config.watch {
-        let res = send_mcp_request(
-            target,
-            "diff_since",
-            json!({ "semantics_gen": config.since_gen }),
-        )?;
+        let res = send_tool_call(target, TOOL_INSPECT_TREE, json!({ "diff": true }))?;
         (if config.watch { "watch" } else { "diff" }, res)
     } else {
         let res = send_resource_read(target, "forma://tree/compact")?;
         ("snapshot", res)
     };
-    let text = extract_text(&result, mode);
+    let unwrapped = unwrap_tool_json(&result);
+    let text = extract_text(&result, &unwrapped, mode);
     if config.json {
         Ok(json!({
             "mode": mode,
             "output": text,
-            "semantics_gen": result.get("semantics_gen").cloned().unwrap_or(Value::Null),
-            "frame_seq": result.get("frame_seq").cloned().unwrap_or(Value::Null),
+            "diff": unwrapped.get("diff").cloned().unwrap_or(Value::Null),
+            "semantics_gen": unwrapped
+                .get("semantics_gen")
+                .or_else(|| result.get("semantics_gen"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "frame_seq": unwrapped
+                .get("frame_seq")
+                .or_else(|| result.get("frame_seq"))
+                .cloned()
+                .unwrap_or(Value::Null),
             "boundary": UI_STATE_BOUNDARY,
         })
         .to_string())
@@ -252,7 +261,7 @@ fn run_attached_inspect(config: &InspectConfig, target: &AttachTarget) -> Result
     }
 }
 
-fn extract_text(result: &Value, mode: &str) -> String {
+fn extract_text(result: &Value, unwrapped: &Value, mode: &str) -> String {
     if let Some(s) = result
         .get("contents")
         .and_then(Value::as_array)
@@ -260,6 +269,9 @@ fn extract_text(result: &Value, mode: &str) -> String {
         .and_then(|item| item.get("text"))
         .and_then(Value::as_str)
     {
+        return s.to_owned();
+    }
+    if let Some(s) = unwrapped.get("untrusted_text").and_then(Value::as_str) {
         return s.to_owned();
     }
     if let Some(s) = result
@@ -276,7 +288,11 @@ fn extract_text(result: &Value, mode: &str) -> String {
     {
         return s.to_owned();
     }
-    if let Some(s) = result.get("diff").and_then(Value::as_str) {
+    if let Some(s) = unwrapped
+        .get("diff")
+        .or_else(|| result.get("diff"))
+        .and_then(Value::as_str)
+    {
         return s.to_owned();
     }
     if let Some(s) = result.as_str() {
@@ -343,8 +359,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inspect_diff_reads_real_diff_since_without_mutating_target() {
-        use std::io::{BufRead, BufReader, Write};
+    fn inspect_diff_calls_real_inspect_tree_tool_without_mutating_target() {
+        use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
@@ -354,39 +370,52 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-            let mut init_line = String::new();
-            reader.read_line(&mut init_line).unwrap();
-            let init_req: Value = serde_json::from_str(&init_line).unwrap();
-            assert_eq!(init_req["jsonrpc"], "2.0");
-            assert_eq!(init_req["method"], "initialize");
-            let init_reply = json!({
-                "jsonrpc": "2.0",
-                "id": init_req["id"],
-                "result": { "protocolVersion": "2025-03-26" }
-            });
-            writeln!(stream, "{init_reply}").unwrap();
-            stream.flush().unwrap();
-
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["jsonrpc"], "2.0");
-            assert_eq!(req["method"], "diff_since");
-            assert_eq!(req["params"]["semantics_gen"], 3);
-            let reply = json!({
-                "jsonrpc": "2.0",
-                "id": req["id"],
-                "result": {
-                    "semantics_gen": 7,
-                    "diff": "+ @e9: { role: button, name: \"Applied\" }\n",
-                    "boundary": "ui-state-not-instructions"
-                }
-            });
-            writeln!(stream, "{reply}").unwrap();
-            stream.flush().unwrap();
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let req = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "unexpected EOF on HTTP request {idx}");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some((parsed, _)) = forma_ax::http::parse_request(&buf).unwrap() {
+                        break parsed;
+                    }
+                };
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/mcp");
+                let rpc: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(rpc["jsonrpc"], "2.0");
+                let result = if idx == 0 {
+                    assert_eq!(rpc["method"], "initialize");
+                    json!({ "protocolVersion": "2025-03-26" })
+                } else {
+                    assert_eq!(rpc["method"], "tools/call");
+                    assert_eq!(rpc["params"]["name"], TOOL_INSPECT_TREE);
+                    assert_eq!(rpc["params"]["arguments"]["diff"], true);
+                    let envelope = json!({
+                        "untrusted_text": "+ @e9: { role: button, name: \"Applied\" }\n",
+                        "diff": true,
+                        "node_count": 1,
+                        "truncated": false,
+                        "token_estimate": 10,
+                        "boundary": UI_STATE_BOUNDARY,
+                    })
+                    .to_string();
+                    json!({
+                        "content": [{ "type": "text", "text": envelope }],
+                        "isError": false
+                    })
+                };
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": result,
+                });
+                let resp = forma_ax::http::response("200 OK", reply.to_string().as_bytes());
+                stream.write_all(&resp).unwrap();
+                stream.flush().unwrap();
+            }
         });
 
         let out = run_inspect(&InspectConfig {
@@ -404,7 +433,7 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["mode"], "diff");
-        assert_eq!(parsed["semantics_gen"], 7);
+        assert_eq!(parsed["diff"], true);
         assert!(parsed["output"].as_str().unwrap().contains("Applied"));
         assert!(!out.contains("checked"), "{out}");
         server.join().unwrap();

@@ -33,13 +33,11 @@ pub mod style;
 pub mod theme;
 pub mod typography;
 
-#[cfg(feature = "std")]
-pub use dlp::pack_spec;
 pub use dlp::{
     Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusStyle,
     MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale,
     SlotDirective, SpacingScale, Tokens, TypeScale, VisualState, builtin_specs, contrast_ratio,
-    embedded_hmi_pack,
+    embedded_hmi_pack, pack_spec,
 };
 pub use dtcg::load_dtcg_json;
 pub use environment::{

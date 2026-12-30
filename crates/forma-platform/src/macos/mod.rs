@@ -18,6 +18,13 @@ mod surface;
 #[cfg(target_os = "macos")]
 pub use bridge::MacShellBridge;
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use ffi::{
+    ime_probe_conforms_to_client, ime_probe_first_rect, ime_probe_has_marked_text,
+    ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
+    ime_probe_set_marked_text, ime_probe_unmark_text,
+};
+#[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};
 
 /// 主线程标记(M7:窗口宿主示例经本 crate 取用,不新增 objc2 依赖面)。

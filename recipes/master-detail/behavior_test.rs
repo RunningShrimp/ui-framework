@@ -4,9 +4,13 @@
 
 use forma_design::environment::WindowSizeClass;
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::{state, ...};`.
-use super::state::{MasterDetailItem, MasterDetailState};
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::state::{MasterDetailItem, MasterDetailState};
 
 #[test]
 fn master_detail_collapses_only_at_compact_and_tracks_navigation() {

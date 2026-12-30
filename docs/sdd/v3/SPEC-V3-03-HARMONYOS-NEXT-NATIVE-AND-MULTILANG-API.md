@@ -65,7 +65,7 @@ pub struct ContinuityEnvelope {
 
 - 产出 `bindings/forma-uniffi/pyproject.toml` 与纯 Python 包装模块 `python/forma_ui/`（基于 UniFFI bindgen，附 `HilHarness` 便捷封装）：
   - `HilHarness.step_frames(n)`, `click_role(role, name)`, `send_key(name, modifiers)`, `assert_ax_contains(text)`, `apply_a2ui_jsonl(payload)`, `export_png(path)`。
-- 扩展 `FormaSession` 支持 `dispatch_key_v2`（`SPEC-V3-02-R1`）与 `inject_ime(preedit, commit)`，底层 100% 委托 Rust `FrameEngine`。
+- 扩展 `FormaSession` 支持 `dispatch_key_modifiers`（`SPEC-V3-02-R1`）与 `inject_ime(preedit, commit)`，底层 100% 委托 Rust `FrameEngine`。
 
 ### 3.4 HarmonyOS ArkTS NAPI（`bindings/forma-ohos-napi/`）
 

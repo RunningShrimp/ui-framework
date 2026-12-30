@@ -3,10 +3,11 @@
 //! Supports:
 //! - `--headless-export <out_dir>`: writes `smoke-two-frames.png`, `workbench-walkthrough.png`,
 //!   `ax-tree.json`, and `interaction-log.json` and prints SHA-256 digests of the two smoke frames.
-//! - Native GUI launch on macOS (`MacSurface`), Windows 11 (`Win32Surface`), and
+//! - Native GUI launch on macOS (`MacSurface` + `MacShellBridge`), Windows 11 (`Win32Surface`),
+//!   Linux Wayland (`WaylandWindowSurface` under `--features linux-wayland`), and
 //!   Linux GNOME GTK4 (`LinuxSurface` under `--features gtk`).
 //! - Environment controls: `FORMA_SMOKE_SECS=<n>`, `FORMA_SNAPSHOT=<path>`,
-//!   `FORMA_WIDTH=<px>`, `FORMA_HEIGHT=<px>`.
+//!   `FORMA_WIDTH=<px>`, `FORMA_HEIGHT=<px>`, `FORMA_GPU=1`.
 //! - Launch overrides: `--platform`, `--case`, `--brand`, `--theme`, `--locale`, `--scale`,
 //!   `--hash`, `--mobile-tab <0..3>`, `--safe-area <top,right,bottom,left>`.
 
@@ -282,67 +283,314 @@ mod host {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
+    ))]
+    struct HostLoopState {
+        smoke_limit: std::time::Duration,
+        snapshot_path: Option<PathBuf>,
+        snapshot_saved: bool,
+        started: std::time::Instant,
+        dirty: bool,
+        search_query: String,
+        #[cfg(feature = "gpu")]
+        gpu_requested: bool,
+        #[cfg(feature = "gpu")]
+        gpu_fallback_logged: bool,
+    }
 
-        use forma_platform::macos::{MacSurface, MainThreadMarker, POLL_INTERVAL};
-        use forma_runtime::PresentTarget;
-        use forma_runtime::native::input_event;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
+    ))]
+    impl HostLoopState {
+        fn from_env() -> Self {
+            let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(30);
+            Self {
+                smoke_limit: std::time::Duration::from_secs(smoke_secs),
+                snapshot_path: std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from),
+                snapshot_saved: false,
+                started: std::time::Instant::now(),
+                dirty: true,
+                search_query: String::new(),
+                #[cfg(feature = "gpu")]
+                gpu_requested: std::env::var("FORMA_GPU")
+                    .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                    .unwrap_or(false),
+                #[cfg(feature = "gpu")]
+                gpu_fallback_logged: false,
+            }
+        }
+
+        fn process_shell_events(
+            &mut self,
+            app: &mut WorkbenchApp,
+            events: Vec<forma_runtime::ShellEvent>,
+        ) -> Result<bool, FormaError> {
+            use forma_runtime::ShellEvent;
+
+            let mut should_close = false;
+            for ev in events {
+                match ev {
+                    ShellEvent::CloseRequested { .. } => {
+                        should_close = true;
+                    }
+                    ShellEvent::Resized { width, height, .. } => {
+                        app.resize(width, height)?;
+                        self.dirty = true;
+                    }
+                    ShellEvent::ScaleChanged { scale_factor, .. } => {
+                        let _ = app.set_scale_factor(scale_factor);
+                        self.dirty = true;
+                    }
+                    ShellEvent::FocusChanged { .. }
+                    | ShellEvent::RedrawRequested { .. }
+                    | ShellEvent::CompositionUpdated { .. } => {
+                        self.dirty = true;
+                    }
+                    ShellEvent::TextInput { text, .. }
+                    | ShellEvent::CompositionEnded { text, .. } => {
+                        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                        if !filtered.is_empty() {
+                            self.search_query.push_str(&filtered);
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(should_close)
+        }
+
+        fn process_native_inputs(
+            &mut self,
+            app: &mut WorkbenchApp,
+            native: &[forma_runtime::native::NativeEvent],
+        ) -> Result<(), FormaError> {
+            use forma_runtime::native::{NativeEvent, NativeKey, input_event};
+
+            let was_palette_open = app.command_palette_open();
+            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
+            if !inputs.is_empty() {
+                app.dispatch_shell_inputs(&inputs)?;
+                self.dirty = true;
+            }
+            // Mirror editing keys into local search_query because WorkbenchApp exposes no getter.
+            for ev in native {
+                if let NativeEvent::KeyPressed { key, .. } = ev {
+                    match key {
+                        NativeKey::Backspace if !self.search_query.is_empty() => {
+                            self.search_query.pop();
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                        NativeKey::Escape if !was_palette_open && !self.search_query.is_empty() => {
+                            self.search_query.clear();
+                            app.set_search_query(&self.search_query)?;
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn maybe_save_snapshot(&mut self, frame: &PixelBuffer) -> Result<(), FormaError> {
+            if self.snapshot_saved {
+                return Ok(());
+            }
+            let Some(path) = self.snapshot_path.as_deref() else {
+                return Ok(());
+            };
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("failed to create snapshot dir: {e}"),
+                })?;
+            }
+            let png = encode_png(frame)?;
+            write_bytes(path, &png)?;
+            self.snapshot_saved = true;
+            Ok(())
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        fn present_workbench_frame<T: forma_runtime::PresentTarget>(
+            &mut self,
+            surface: &mut T,
+            win: forma_runtime::WindowId,
+            app: &mut WorkbenchApp,
+        ) -> Result<(), FormaError> {
+            use forma_runtime::PresentFrame;
+
+            // Capture the initial PNG snapshot before skipping CPU readback on the GPU path.
+            let mut cpu_frame = None;
+            if !self.snapshot_saved && self.snapshot_path.is_some() {
+                let frame = app.render_frame()?;
+                self.maybe_save_snapshot(&frame)?;
+                cpu_frame = Some(frame);
+            }
+
+            #[cfg(feature = "gpu")]
+            if self.gpu_requested && !self.gpu_fallback_logged && surface.supports_scene_direct() {
+                let scene = app.render_scene_frame()?;
+                let (w, h) = app.dimensions();
+                let viewport = forma_layout::Size {
+                    width: w as f32,
+                    height: h as f32,
+                };
+                let scale_factor = app.scale_factor();
+                // `PresentFrame::SceneDirect` carries scene/damage/viewport/scale_factor;
+                // background clear color is already baked into the scene root fill item.
+                let gpu_result = app.sync_shell_fonts_to_target(surface).and_then(|()| {
+                    surface.present_frame(
+                        win,
+                        PresentFrame::SceneDirect {
+                            scene,
+                            damage: Vec::new(),
+                            viewport,
+                            scale_factor,
+                        },
+                    )
+                });
+                match gpu_result {
+                    Ok(_) => return Ok(()),
+                    Err(err) => {
+                        eprintln!(
+                            "forma-workbench: SceneDirect present failed ({err}); falling back to PresentFrame::CpuPixels"
+                        );
+                        self.gpu_fallback_logged = true;
+                    }
+                }
+            }
+
+            let frame = if let Some(frame) = cpu_frame {
+                frame
+            } else {
+                app.render_frame()?
+            };
+            let _ = surface.present_frame(
+                win,
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            );
+            Ok(())
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        ))]
+        fn check_gpu_opt_in(&mut self) {
+            #[cfg(feature = "gpu")]
+            if self.gpu_requested && !self.gpu_fallback_logged {
+                eprintln!(
+                    "forma-workbench: FORMA_GPU=1 requested, but this surface does not support PresentFrame::SceneDirect; falling back to PresentFrame::CpuPixels"
+                );
+                self.gpu_fallback_logged = true;
+            }
+        }
+
+        fn is_smoke_expired(&self) -> bool {
+            self.started.elapsed() >= self.smoke_limit
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn resolve_os_theme(dark: bool, high_contrast: bool) -> ThemeMode {
+        if high_contrast {
+            ThemeMode::HighContrast
+        } else if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use forma_kernel::{ContrastMode, EnvironmentSignal, OsShellBridge};
+        use forma_platform::macos::{MacShellBridge, MacSurface, MainThreadMarker, POLL_INTERVAL};
         use forma_runtime::{Surface, WindowSpec};
 
         let mtm = MainThreadMarker::new().ok_or_else(|| FormaError::InvalidOperation {
             reason: String::from("macOS GUI must run on the main thread"),
         })?;
         let mut surface = MacSurface::new(mtm);
+        let bridge = MacShellBridge::default();
+        bridge.drain_into(&mut surface);
+        let mut os_dark = bridge.is_dark_mode();
+        let mut os_high_contrast = false;
+        for signal in bridge.take_environment_signals() {
+            if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
+                os_high_contrast = !matches!(mode, ContrastMode::Standard);
+            }
+        }
+        if !explicit_theme {
+            let target = resolve_os_theme(os_dark, os_high_contrast);
+            if app.preview().addons().theme != target {
+                app.set_theme(target)?;
+            }
+        }
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let mut loop_state = HostLoopState::from_env();
 
         loop {
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, forma_runtime::ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let forma_runtime::ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
+            bridge.drain_into(&mut surface);
+            let dark_now = bridge.is_dark_mode();
+            let mut theme_signal_changed = dark_now != os_dark;
+            os_dark = dark_now;
+            for signal in bridge.take_environment_signals() {
+                if let EnvironmentSignal::ContrastModeChanged(mode) = signal {
+                    let hc = !matches!(mode, ContrastMode::Standard);
+                    if hc != os_high_contrast {
+                        os_high_contrast = hc;
+                        theme_signal_changed = true;
+                    }
                 }
             }
-            if should_close {
+            if !explicit_theme && theme_signal_changed {
+                let target = resolve_os_theme(os_dark, os_high_contrast);
+                if app.preview().addons().theme != target {
+                    app.set_theme(target)?;
+                    loop_state.dirty = true;
+                }
+            }
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
             let native = surface.take_native();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                loop_state.present_workbench_frame(&mut surface, win, &mut app)?;
+                loop_state.dirty = false;
             }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
-                }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
-            }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -351,63 +599,70 @@ mod host {
     }
 
     #[cfg(target_os = "windows")]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
-
-        use forma_platform::win32::{POLL_INTERVAL, Win32Surface};
-        use forma_runtime::native::input_event;
-        use forma_runtime::{PresentTarget, ShellEvent, Surface, WindowSpec};
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+        use forma_platform::win32::{EnvironmentEvent, POLL_INTERVAL, Win32Surface};
+        use forma_runtime::{Surface, WindowSpec};
 
         let mut surface = Win32Surface::new()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let mut os_dark = surface.is_dark_mode();
+        let mut os_high_contrast = surface.prefers_high_contrast();
+        if !explicit_theme {
+            let target = resolve_os_theme(os_dark, os_high_contrast);
+            if app.preview().addons().theme != target {
+                app.set_theme(target)?;
+            }
+        }
+        let dark = matches!(app.preview().addons().theme, ThemeMode::Dark);
+        let _ = surface.set_dark_titlebar(win, dark);
+        let _ = surface.set_backdrop(win, forma_kernel::NativeBackdrop::Mica);
+        let mut loop_state = HostLoopState::from_env();
 
         loop {
-            surface.pump_os();
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
-                }
-            }
-            if should_close {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
-            let native = surface.take_native();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
-            }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
+            let mut theme_signal_changed = false;
+            for ev in surface.take_environment_events() {
+                match ev {
+                    EnvironmentEvent::ColorSchemeChanged(scheme) => {
+                        let d = matches!(scheme, ColorScheme::Dark);
+                        if d != os_dark {
+                            os_dark = d;
+                            theme_signal_changed = true;
+                        }
+                    }
+                    EnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(mode)) => {
+                        let hc = !matches!(mode, ContrastMode::Standard);
+                        if hc != os_high_contrast {
+                            os_high_contrast = hc;
+                            theme_signal_changed = true;
+                        }
+                    }
+                    EnvironmentEvent::Signal(_) => {}
                 }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
             }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if !explicit_theme && theme_signal_changed {
+                let target = resolve_os_theme(os_dark, os_high_contrast);
+                if app.preview().addons().theme != target {
+                    app.set_theme(target)?;
+                    let _ = surface.set_dark_titlebar(win, os_dark);
+                    loop_state.dirty = true;
+                }
+            }
+            let native = surface.take_native();
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                loop_state.present_workbench_frame(&mut surface, win, &mut app)?;
+                loop_state.dirty = false;
+            }
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -415,63 +670,98 @@ mod host {
         Ok(())
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gtk"))]
-    fn run_native(mut app: WorkbenchApp, width: u32, height: u32) -> Result<(), FormaError> {
-        use std::time::{Duration, Instant};
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-wayland"
+    ))]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use std::time::Duration;
 
-        use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
-        use forma_runtime::native::input_event;
-        use forma_runtime::{PresentTarget, ShellEvent, Surface, WindowSpec};
+        use forma_platform::linux::WaylandWindowSurface;
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
 
-        let mut surface = LinuxSurface::new();
+        let mut surface = WaylandWindowSurface::connect_display()?;
         let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
-        let smoke_secs = std::env::var("FORMA_SMOKE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(30);
-        let snapshot_path = std::env::var_os("FORMA_SNAPSHOT").map(PathBuf::from);
-        let mut snapshot_saved = false;
-        let started = Instant::now();
+        let mut loop_state = HostLoopState::from_env();
+        let poll_interval = Duration::from_millis(8);
 
         loop {
-            let events = surface.poll();
-            let mut should_close = false;
-            for ev in events {
-                if matches!(ev, ShellEvent::CloseRequested { .. }) {
-                    should_close = true;
-                } else if let ShellEvent::Resized { width, height, .. } = ev {
-                    app.resize(width, height)?;
-                }
-            }
-            if should_close {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
                 break;
             }
             let native = surface.take_native_events();
-            let inputs: Vec<_> = native.iter().filter_map(input_event).collect();
-            if !inputs.is_empty() {
-                app.dispatch_shell_inputs(&inputs)?;
-            }
-            let frame = app.render_frame()?;
-            if !snapshot_saved && let Some(path) = snapshot_path.as_deref() {
-                if let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-                        reason: format!("failed to create snapshot dir: {e}"),
-                    })?;
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty && surface.is_frame_pacing_ready() {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                if let Err(err) = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                ) {
+                    if !surface.is_compositor_connected() {
+                        break;
+                    }
+                    return Err(err);
                 }
-                let png = encode_png(&frame)?;
-                write_bytes(path, &png)?;
-                snapshot_saved = true;
+                loop_state.dirty = false;
             }
-            let _ = surface.present_frame(
-                win,
-                forma_runtime::PresentFrame::CpuPixels {
-                    pixels: std::sync::Arc::new(frame),
-                    damage: Vec::new(),
-                },
-            );
-            if started.elapsed() >= Duration::from_secs(smoke_secs) {
+            if loop_state.is_smoke_expired() {
+                break;
+            }
+            std::thread::sleep(poll_interval);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "gtk",
+        not(feature = "linux-wayland")
+    ))]
+    fn run_native(
+        mut app: WorkbenchApp,
+        width: u32,
+        height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
+        use forma_platform::linux::{LinuxSurface, POLL_INTERVAL};
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowSpec};
+
+        let mut surface = LinuxSurface::new();
+        let win = surface.open(&WindowSpec::new("FormaUI Workbench", width, height))?;
+        let mut loop_state = HostLoopState::from_env();
+
+        loop {
+            if loop_state.process_shell_events(&mut app, surface.poll())? {
+                break;
+            }
+            let native = surface.take_native_events();
+            loop_state.process_native_inputs(&mut app, &native)?;
+            if loop_state.dirty {
+                let frame = app.render_frame()?;
+                loop_state.maybe_save_snapshot(&frame)?;
+                loop_state.check_gpu_opt_in();
+                let _ = surface.present_frame(
+                    win,
+                    PresentFrame::CpuPixels {
+                        pixels: std::sync::Arc::new(frame),
+                        damage: Vec::new(),
+                    },
+                );
+                loop_state.dirty = false;
+            }
+            if loop_state.is_smoke_expired() {
                 break;
             }
             std::thread::sleep(POLL_INTERVAL);
@@ -482,13 +772,22 @@ mod host {
     #[cfg(not(any(
         target_os = "macos",
         target_os = "windows",
-        all(target_os = "linux", not(target_env = "ohos"), feature = "gtk")
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            any(feature = "linux-wayland", feature = "gtk")
+        )
     )))]
-    fn run_native(_app: WorkbenchApp, _width: u32, _height: u32) -> Result<(), FormaError> {
+    fn run_native(
+        _app: WorkbenchApp,
+        _width: u32,
+        _height: u32,
+        _explicit_theme: bool,
+    ) -> Result<(), FormaError> {
         Err(FormaError::CapabilityDenied {
             extension: String::from("forma-workbench.native"),
             reason: String::from(
-                "Native GUI requires macOS, Windows, or Linux with --features gtk; use --headless-export",
+                "Native GUI requires macOS, Windows, or Linux with --features linux-wayland or --features gtk; use --headless-export",
             ),
         })
     }
@@ -518,7 +817,285 @@ mod host {
         } else if let Some(out_dir) = args.headless_export.as_deref() {
             export_headless(app, out_dir)
         } else {
-            run_native(app, width, height)
+            run_native(app, width, height, args.theme.is_some())
+        }
+    }
+
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                any(feature = "linux-wayland", feature = "gtk")
+            )
+        )
+    ))]
+    mod tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+        use forma_runtime::native::{NativeEvent, NativeKey};
+        use forma_runtime::{ShellEvent, WindowId};
+
+        use super::*;
+
+        #[test]
+        fn host_loop_marks_dirty_on_composition_updated() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+            state.dirty = false;
+
+            let close = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::CompositionUpdated {
+                        id: WindowId(1),
+                        text: "ni".to_owned(),
+                    }],
+                )
+                .unwrap();
+            assert!(!close);
+            assert!(state.dirty);
+        }
+
+        #[test]
+        fn host_loop_mirrors_backspace_and_escape_into_search_query() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+
+            let _ = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::TextInput {
+                        id: WindowId(1),
+                        text: "btn".to_owned(),
+                    }],
+                )
+                .unwrap();
+            assert_eq!(state.search_query, "btn");
+
+            state.dirty = false;
+            state
+                .process_native_inputs(
+                    &mut app,
+                    &[NativeEvent::KeyPressed {
+                        id: WindowId(1),
+                        key: NativeKey::Backspace,
+                        shift: false,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(state.search_query, "bt");
+            assert!(state.dirty);
+
+            state.dirty = false;
+            state
+                .process_native_inputs(
+                    &mut app,
+                    &[NativeEvent::KeyPressed {
+                        id: WindowId(1),
+                        key: NativeKey::Escape,
+                        shift: false,
+                    }],
+                )
+                .unwrap();
+            assert!(state.search_query.is_empty());
+            assert!(state.dirty);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[test]
+        fn resolve_os_theme_prefers_high_contrast_then_dark_then_light() {
+            assert_eq!(resolve_os_theme(false, false), ThemeMode::Light);
+            assert_eq!(resolve_os_theme(true, false), ThemeMode::Dark);
+            assert_eq!(resolve_os_theme(false, true), ThemeMode::HighContrast);
+            assert_eq!(resolve_os_theme(true, true), ThemeMode::HighContrast);
+        }
+
+        #[test]
+        fn host_loop_applies_scale_changed_and_ignores_invalid_scale() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+            state.dirty = false;
+
+            let close = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::ScaleChanged {
+                        id: WindowId(1),
+                        scale_factor: 2.0,
+                    }],
+                )
+                .unwrap();
+            assert!(!close);
+            assert!(state.dirty);
+            assert!((app.scale_factor() - 2.0).abs() <= f32::EPSILON);
+
+            state.dirty = false;
+            let _ = state
+                .process_shell_events(
+                    &mut app,
+                    vec![ShellEvent::ScaleChanged {
+                        id: WindowId(1),
+                        scale_factor: f32::NAN,
+                    }],
+                )
+                .unwrap();
+            assert!(state.dirty);
+            assert!((app.scale_factor() - 2.0).abs() <= f32::EPSILON);
+        }
+
+        #[test]
+        fn host_loop_escape_with_open_palette_preserves_search_query() {
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            let mut state = HostLoopState::from_env();
+            state.search_query = "btn".to_owned();
+            app.set_search_query("btn").unwrap();
+            app.toggle_command_palette().unwrap();
+            assert!(app.command_palette_open());
+
+            state
+                .process_native_inputs(
+                    &mut app,
+                    &[NativeEvent::KeyPressed {
+                        id: WindowId(1),
+                        key: NativeKey::Escape,
+                        shift: false,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(state.search_query, "btn");
+        }
+
+        #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "windows")))]
+        #[test]
+        fn present_workbench_frame_uses_scene_direct_and_falls_back_on_error() {
+            use forma_runtime::{PresentFrame, PresentOutcome, PresentTarget};
+
+            struct RecordingTarget {
+                supports_scene_direct: bool,
+                fail_scene_direct: bool,
+                scene_calls: usize,
+                cpu_calls: usize,
+                last_scale: Option<f32>,
+            }
+
+            impl PresentTarget for RecordingTarget {
+                fn size(&self, _window: WindowId) -> Option<forma_layout::Size<f32>> {
+                    Some(forma_layout::Size {
+                        width: WORKBENCH_WIDTH as f32,
+                        height: WORKBENCH_HEIGHT as f32,
+                    })
+                }
+
+                fn supports_scene_direct(&self) -> bool {
+                    self.supports_scene_direct
+                }
+
+                fn present_frame(
+                    &mut self,
+                    _window: WindowId,
+                    frame: PresentFrame,
+                ) -> Result<PresentOutcome, FormaError> {
+                    match frame {
+                        PresentFrame::SceneDirect {
+                            scene,
+                            scale_factor,
+                            ..
+                        } => {
+                            self.scene_calls += 1;
+                            self.last_scale = Some(scale_factor);
+                            assert!(!scene.items.is_empty());
+                            if self.fail_scene_direct {
+                                Err(FormaError::CapabilityDenied {
+                                    extension: String::from("test-gpu"),
+                                    reason: String::from("simulated GPU failure"),
+                                })
+                            } else {
+                                Ok(PresentOutcome::PresentedFull)
+                            }
+                        }
+                        PresentFrame::CpuPixels { .. } => {
+                            self.cpu_calls += 1;
+                            Ok(PresentOutcome::PresentedFull)
+                        }
+                    }
+                }
+            }
+
+            let (mut app, _, _) = build_app(&CliArgs::default()).unwrap();
+            app.set_scale_factor(2.0).unwrap();
+
+            // SceneDirect success path + snapshot capture on frame 1 only.
+            let mut state = HostLoopState::from_env();
+            state.gpu_requested = true;
+            state.gpu_fallback_logged = false;
+            let snap_path =
+                std::env::temp_dir().join(format!("forma-wb-gpu-snap-{}.png", std::process::id()));
+            state.snapshot_path = Some(snap_path.clone());
+            let mut ok_target = RecordingTarget {
+                supports_scene_direct: true,
+                fail_scene_direct: false,
+                scene_calls: 0,
+                cpu_calls: 0,
+                last_scale: None,
+            };
+            state
+                .present_workbench_frame(&mut ok_target, WindowId(1), &mut app)
+                .unwrap();
+            assert!(!state.gpu_fallback_logged);
+            assert!(state.snapshot_saved);
+            assert!(snap_path.exists());
+            let _ = std::fs::remove_file(&snap_path);
+            assert_eq!(ok_target.scene_calls, 1);
+            assert_eq!(ok_target.cpu_calls, 0);
+            assert_eq!(ok_target.last_scale, Some(2.0));
+
+            // Surfaces without SceneDirect support skip straight to CpuPixels without latching fallback.
+            let mut no_direct_state = HostLoopState::from_env();
+            no_direct_state.gpu_requested = true;
+            no_direct_state.gpu_fallback_logged = false;
+            no_direct_state.snapshot_path = None;
+            let mut no_direct_target = RecordingTarget {
+                supports_scene_direct: false,
+                fail_scene_direct: false,
+                scene_calls: 0,
+                cpu_calls: 0,
+                last_scale: None,
+            };
+            no_direct_state
+                .present_workbench_frame(&mut no_direct_target, WindowId(1), &mut app)
+                .unwrap();
+            assert!(!no_direct_state.gpu_fallback_logged);
+            assert_eq!(no_direct_target.scene_calls, 0);
+            assert_eq!(no_direct_target.cpu_calls, 1);
+
+            // SceneDirect failure triggers one-time fallback to CpuPixels.
+            let mut fail_state = HostLoopState::from_env();
+            fail_state.gpu_requested = true;
+            fail_state.gpu_fallback_logged = false;
+            fail_state.snapshot_path = None;
+            let mut fail_target = RecordingTarget {
+                supports_scene_direct: true,
+                fail_scene_direct: true,
+                scene_calls: 0,
+                cpu_calls: 0,
+                last_scale: None,
+            };
+            fail_state
+                .present_workbench_frame(&mut fail_target, WindowId(1), &mut app)
+                .unwrap();
+            assert!(fail_state.gpu_fallback_logged);
+            assert_eq!(fail_target.scene_calls, 1);
+            assert_eq!(fail_target.cpu_calls, 1);
+
+            fail_state
+                .present_workbench_frame(&mut fail_target, WindowId(1), &mut app)
+                .unwrap();
+            assert_eq!(fail_target.scene_calls, 1);
+            assert_eq!(fail_target.cpu_calls, 2);
         }
     }
 }

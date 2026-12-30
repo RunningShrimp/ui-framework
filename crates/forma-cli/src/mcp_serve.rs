@@ -31,6 +31,7 @@ use crate::{CliError, EXIT_AUTH, EXIT_IO, EXIT_OK, EXIT_USAGE};
 pub const HTTP_DEFAULT_ADDR: &str = "127.0.0.1:9345";
 const MAX_HTTP_REQUEST_BYTES: usize =
     forma_ax::http::MAX_HEADER_BYTES + forma_ax::http::MAX_BODY_BYTES + 4;
+const MAX_RPC_LINES_PER_BODY: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_CONNS: usize = 16;
 const MAX_SSE_SUBSCRIBERS: usize = 8;
@@ -197,6 +198,20 @@ fn flush_proxy_journal(
     Ok(())
 }
 
+fn collect_rpc_lines(body: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(MAX_RPC_LINES_PER_BODY + 1)
+        .collect();
+    if lines.len() > MAX_RPC_LINES_PER_BODY {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
 fn error_json(id: Value, code: i32, message: impl Into<String>) -> String {
     json!({
         "jsonrpc": "2.0",
@@ -227,6 +242,7 @@ struct LiveMcpSession {
     graph: ReactiveGraph,
     engine: FrameEngine,
     root: NodeId,
+    hitl: HitlLedger,
     actions: EmptyDispatcher,
     session: GovernedSession,
     projector: CompactProjector,
@@ -234,27 +250,6 @@ struct LiveMcpSession {
     started: Instant,
     last_sse_emit_ns: Option<u64>,
     sse_subscribers: Vec<SyncSender<Vec<u8>>>,
-}
-
-/// RAII guard that swaps `GovernedSession`'s single `HitlLedger` out for `AxContext`
-/// and restores it unconditionally on drop (including unwinds).
-struct LedgerSwapGuard<'a> {
-    session: &'a mut GovernedSession,
-    ledger: HitlLedger,
-}
-
-impl<'a> LedgerSwapGuard<'a> {
-    fn enter(session: &'a mut GovernedSession) -> Self {
-        let ledger = std::mem::replace(session.gate_mut().ledger_mut(), HitlLedger::new());
-        Self { session, ledger }
-    }
-}
-
-impl Drop for LedgerSwapGuard<'_> {
-    fn drop(&mut self) {
-        let ledger = std::mem::replace(&mut self.ledger, HitlLedger::new());
-        *self.session.gate_mut().ledger_mut() = ledger;
-    }
 }
 
 impl LiveMcpSession {
@@ -294,6 +289,7 @@ impl LiveMcpSession {
             graph,
             engine,
             root,
+            hitl: HitlLedger::new(),
             actions: EmptyDispatcher,
             session,
             projector,
@@ -305,19 +301,20 @@ impl LiveMcpSession {
     }
 
     fn handle_rpc_batch(&mut self, body: &str) -> String {
+        let Some(lines) = collect_rpc_lines(body) else {
+            return error_json(Value::Null, -32600, "too many json-rpc lines");
+        };
         let mut replies = Vec::new();
-        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            // Reuse the single `HitlLedger` inside `GovernanceGate` with unwind-safe restoration.
+        for line in lines {
             let maybe_reply = {
-                let mut guard = LedgerSwapGuard::enter(&mut self.session);
                 let mut ctx = AxContext {
                     graph: &self.graph,
                     engine: &mut self.engine,
                     root: self.root,
-                    hitl: &mut guard.ledger,
+                    hitl: &mut self.hitl,
                     actions: &mut self.actions,
                 };
-                guard.session.handle_request(&mut ctx, line)
+                self.session.handle_request(&mut ctx, line)
             };
             if let Some(reply) = maybe_reply {
                 replies.push(reply);
@@ -334,6 +331,14 @@ impl LiveMcpSession {
     }
 
     fn emit_semantics_diff_if_changed(&mut self) {
+        // Gate on the 30 Hz SSE interval BEFORE advancing `self.projector` so intermediate
+        // mutations inside the window remain visible in the next coalesced diff.
+        let now_ns = self.started.elapsed().as_nanos() as u64;
+        if let Some(last_ns) = self.last_sse_emit_ns
+            && now_ns.saturating_sub(last_ns) < forma_ax::SSE_MIN_INTERVAL_NS
+        {
+            return;
+        }
         let projection =
             self.projector
                 .snapshot_from(self.engine.tree(), self.engine.ax(), None, |n| {
@@ -348,13 +353,6 @@ impl LiveMcpSession {
         }
         self.semantics_gen = self.semantics_gen.saturating_add(1);
         self.session.set_last_diff(diff_text.clone());
-
-        let now_ns = self.started.elapsed().as_nanos() as u64;
-        if let Some(last_ns) = self.last_sse_emit_ns
-            && now_ns.saturating_sub(last_ns) < forma_ax::SSE_MIN_INTERVAL_NS
-        {
-            return;
-        }
         self.last_sse_emit_ns = Some(now_ns);
         let payload = json!({
             "semantics_gen": self.semantics_gen,
@@ -484,6 +482,10 @@ impl ProxySession {
             let id = obj.get("id").cloned().unwrap_or(Value::Null);
             return Some(error_json(id, -32600, "invalid request: missing method"));
         };
+        if method == "notifications/initialized" {
+            self.initialized = true;
+            return None;
+        }
         if method.starts_with("notifications/") {
             return None;
         }
@@ -759,16 +761,15 @@ pub fn run_stdio<R: BufRead, W: Write>(
         AttachTarget::Story { id, driver: None } => {
             let mut live = LiveMcpSession::open(config, id, "stdio", journal)?;
             let res = {
-                let mut guard = LedgerSwapGuard::enter(&mut live.session);
                 let mut ctx = AxContext {
                     graph: &live.graph,
                     engine: &mut live.engine,
                     root: live.root,
-                    hitl: &mut guard.ledger,
+                    hitl: &mut live.hitl,
                     actions: &mut live.actions,
                 };
                 let mut transport = StdioTransport::new(reader, writer);
-                guard.session.serve(&mut ctx, &mut transport)
+                live.session.serve(&mut ctx, &mut transport)
             };
             res.map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
             Ok(EXIT_OK)
@@ -863,8 +864,16 @@ fn owner_loop(
                 let out = match &mut backend {
                     OwnerBackend::Local(session) => session.handle_rpc_batch(&body),
                     OwnerBackend::Proxy(proxy) => {
+                        let Some(lines) = collect_rpc_lines(&body) else {
+                            let _ = reply.send(Ok(error_json(
+                                Value::Null,
+                                -32600,
+                                "too many json-rpc lines",
+                            )));
+                            continue;
+                        };
                         let mut replies = Vec::new();
-                        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        for line in lines {
                             if let Some(r) = proxy.handle_json_rpc_line(line) {
                                 replies.push(r);
                             }
@@ -1039,6 +1048,14 @@ fn serve_connection(mut stream: TcpStream, owner: &Sender<McpCommand>, guard: &H
         );
         return;
     };
+    if collect_rpc_lines(&body).is_none() {
+        reply(
+            &mut stream,
+            "413 Payload Too Large",
+            br#"{"error":"too many json-rpc lines"}"#,
+        );
+        return;
+    }
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<String, CliError>>(1);
     if owner
         .send(McpCommand::Rpc {
@@ -1549,12 +1566,18 @@ done
         let mut proxy =
             ProxySession::open(target, SessionProfile::ReadOnly, "stdio", journal).unwrap();
 
-        // Notifications are silently ignored.
+        // `notifications/initialized` marks the proxy session initialized per MCP spec.
         assert!(
             proxy
                 .handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
                 .is_none()
         );
+        let ping_after_notify = proxy
+            .handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":9,"method":"ping","params":{}}"#)
+            .unwrap();
+        let ping_json: Value = serde_json::from_str(&ping_after_notify).unwrap();
+        assert!(ping_json.get("result").is_some(), "{ping_after_notify}");
+        proxy.initialized = false;
 
         // Calls before `initialize` fail with -32002.
         let pre_init = proxy
@@ -1754,5 +1777,100 @@ done
         assert!(http_report.first_break.is_none(), "{http_report:?}");
         assert_eq!(http_report.records, 1, "{http_report:?}");
         let _ = std::fs::remove_dir_all(&http_dir);
+    }
+
+    #[test]
+    fn live_mcp_session_throttles_sse_without_dropping_intermediate_diff() {
+        let cfg = McpServeConfig {
+            profile: Some(SessionProfile::Sandbox),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            ..McpServeConfig::default()
+        };
+        let mut live = LiveMcpSession::open(&cfg, "list", "http", None).unwrap();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        assert!(live.subscribe_sse(tx));
+
+        let _ =
+            live.handle_rpc_batch(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        let insp = live.handle_rpc_batch(
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+        );
+        let target_eid = insp
+            .split("Item 1")
+            .next()
+            .and_then(|prefix| prefix.rfind("@e"))
+            .and_then(|idx| {
+                insp[idx..]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+                    .next()
+            })
+            .unwrap()
+            .to_owned();
+
+        // First mutation emits immediately (`last_sse_emit_ns` was None).
+        let patch_checked = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"forma/patch_nodes","arguments":{{"patches":[{{"target":"{target_eid}","state":"checked"}}]}}}}}}"#
+        );
+        let _ = live.handle_rpc_batch(&patch_checked);
+        let first_frame = String::from_utf8(rx.try_recv().unwrap()).unwrap();
+        assert!(first_frame.contains("checked"), "{first_frame}");
+        assert_eq!(live.semantics_gen, 1);
+
+        // Second mutation immediately after must be coalesced without advancing projector.
+        let patch_disabled = format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"forma/patch_nodes","arguments":{{"patches":[{{"target":"{target_eid}","state":"disabled"}}]}}}}}}"#
+        );
+        let _ = live.handle_rpc_batch(&patch_disabled);
+        assert!(rx.try_recv().is_err(), "second diff should be throttled");
+        assert_eq!(live.semantics_gen, 1);
+
+        // Once the throttle window elapses, the deferred mutation MUST still emit.
+        live.last_sse_emit_ns = Some(0);
+        if let Some(earlier) = live.started.checked_sub(Duration::from_nanos(
+            forma_ax::SSE_MIN_INTERVAL_NS + 1_000_000,
+        )) {
+            live.started = earlier;
+        }
+        live.emit_semantics_diff_if_changed();
+        let second_frame = String::from_utf8(rx.try_recv().unwrap()).unwrap();
+        assert!(second_frame.contains("disabled"), "{second_frame}");
+        assert_eq!(live.semantics_gen, 2);
+    }
+
+    #[test]
+    fn http_server_rejects_rpc_batch_exceeding_line_limit_with_413() {
+        let cfg = McpServeConfig {
+            profile: Some(SessionProfile::ReadOnly),
+            transport: McpTransportKind::Http,
+            http_addr: "127.0.0.1:0".into(),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            ..McpServeConfig::default()
+        };
+        let handle = start_http_server(&cfg, "batch-secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
+        let too_many_lines = (0..=MAX_RPC_LINES_PER_BODY)
+            .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"ping"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer batch-secret\r\nContent-Length: {}\r\n\r\n{too_many_lines}",
+            too_many_lines.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "expected 413 for >{MAX_RPC_LINES_PER_BODY} lines, got {resp}"
+        );
+        drop(handle);
     }
 }

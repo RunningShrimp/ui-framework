@@ -39,10 +39,12 @@ pub(crate) struct GeometryIndex {
 }
 
 impl GeometryIndex {
-    /// 移除单个节点条目(原子卸载用)。
-    pub(crate) fn remove_node(&mut self, id: NodeId) {
-        self.entries.remove(id);
-        self.paint_order.retain(|node| *node != id);
+    /// 批量移除已卸载节点条目(线性 `O(|ids| + |paint_order|)`)。
+    pub(crate) fn remove_nodes(&mut self, ids: &[NodeId], removed: &NodeTable<()>) {
+        for &id in ids {
+            self.entries.remove(id);
+        }
+        self.paint_order.retain(|node| removed.get(*node).is_none());
     }
 
     /// 查询节点的世界坐标几何快照。
@@ -57,6 +59,7 @@ impl GeometryIndex {
     }
 
     /// 单次世界坐标遍历重建整张索引。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rebuild(
         &mut self,
         tree: &NodeArena,
@@ -64,6 +67,8 @@ impl GeometryIndex {
         styles: &StyleTable,
         cache: &LayoutCacheTable,
         motion: &TransitionRuntime,
+        opacity: &NodeTable<f32>,
+        z_indices: &NodeTable<i16>,
     ) {
         self.entries.clear();
         self.paint_order.clear();
@@ -107,9 +112,14 @@ impl GeometryIndex {
                 }
                 None => (origin_x, origin_y, 0.0, 0.0, 0.0, 0.0, 0.0),
             };
+            let node_opacity = opacity
+                .get(node)
+                .copied()
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |v| v.clamp(0.0, 1.0));
             let (node_alpha, dx, dy, local_scale) = match motion.sample(node) {
                 Some((a, dx, dy, scale)) => (
-                    alpha * a,
+                    alpha * a * node_opacity,
                     if parent_scaled { dx * parent_scale } else { dx },
                     if parent_scaled { dy * parent_scale } else { dy },
                     if scale.is_finite() {
@@ -118,7 +128,7 @@ impl GeometryIndex {
                         1.0
                     },
                 ),
-                None => (alpha, 0.0, 0.0, 1.0),
+                None => (alpha * node_opacity, 0.0, 0.0, 1.0),
             };
             // 以节点自身中心为锚点施加缩放过渡并向子树传播缩放比;scale == 1.0 时保持零漂移恒等。
             let (x, y, width, height, node_scale) = if (local_scale - 1.0).abs() > f32::EPSILON {
@@ -181,6 +191,12 @@ impl GeometryIndex {
                 raw_scroll
             };
             if let Ok(mut children) = tree.children(node) {
+                // 存在显式 z_index 时按升序稳定排序(未设置视为 0),保证绘制与逆序命中均尊重层级。
+                if !z_indices.is_empty()
+                    && children.iter().any(|child| z_indices.get(*child).is_some())
+                {
+                    children.sort_by_key(|child| z_indices.get(*child).copied().unwrap_or(0));
+                }
                 // 逆序压栈以保证 DFS 先序(与绘制顺序严格一致:后绘制兄弟 paint_order 更大)。
                 children.reverse();
                 for child in children {

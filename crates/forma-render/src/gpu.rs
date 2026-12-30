@@ -72,6 +72,105 @@ pub(crate) fn insert_cached_font(
     fonts.insert(font_id, CachedFont { bytes, blob });
 }
 
+/// Bounded LRU cache of `peniko::Blob<u8>` handles keyed by `ImageBuffer::content_id`
+/// (with full-byte hash fallback when `content_id == 0`) so GPU frames reuse stable `Blob::id()`.
+const GPU_IMAGE_CACHE_CAP: usize = 64;
+
+#[derive(Debug)]
+struct CachedImageBlob {
+    width: u32,
+    height: u32,
+    content_id: u64,
+    hash: u64,
+    blob: vello::peniko::Blob<u8>,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ImageBlobCache {
+    entries: Vec<CachedImageBlob>,
+    tick: u64,
+}
+
+impl ImageBlobCache {
+    pub(crate) fn get_or_insert(
+        &mut self,
+        image: &forma_kernel::ImageBuffer,
+    ) -> vello::peniko::Blob<u8> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if image.content_id != 0
+            && let Some(entry) = self.entries.iter_mut().find(|e| {
+                e.content_id == image.content_id
+                    && e.width == image.width
+                    && e.height == image.height
+            })
+        {
+            entry.last_used = now;
+            return entry.blob.clone();
+        }
+        let hash = if image.content_id == 0 {
+            crate::common::hash_rgba_bytes(image.width, image.height, &image.rgba)
+        } else {
+            0
+        };
+        if image.content_id == 0
+            && let Some(entry) = self.entries.iter_mut().find(|e| {
+                e.content_id == 0
+                    && e.width == image.width
+                    && e.height == image.height
+                    && e.hash == hash
+            })
+        {
+            entry.last_used = now;
+            return entry.blob.clone();
+        }
+        let blob = crate::common::shared_blob(&image.rgba);
+        if self.entries.len() >= GPU_IMAGE_CACHE_CAP
+            && let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(lru_idx);
+        }
+        self.entries.push(CachedImageBlob {
+            width: image.width,
+            height: image.height,
+            content_id: image.content_id,
+            hash,
+            blob: blob.clone(),
+            last_used: now,
+        });
+        blob
+    }
+
+    /// Work around `vello` 0.9 freeing its persistent 1024x1024 image atlas whenever a
+    /// `render_to_texture` pass has empty `resources.patches`, leaving resident cache entries
+    /// marked clean (`dirty = false`) so later frames sample an uninitialized recreated atlas.
+    pub(crate) fn mark_all_dirty_if_patchless(
+        &self,
+        scene: &vello::Scene,
+        renderer: &mut vello::Renderer,
+    ) {
+        if !scene.encoding().resources.patches.is_empty() {
+            return;
+        }
+        use vello::peniko::{ImageAlphaType, ImageData, ImageFormat};
+        for entry in &self.entries {
+            let img = ImageData {
+                data: entry.blob.clone(),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::Alpha,
+                width: entry.width,
+                height: entry.height,
+            };
+            renderer.mark_override_image_dirty(&img);
+        }
+    }
+}
+
 /// Level 0/1 执行体(ADR-011 M3):`RenderBackend` 的 GPU 适配器。
 ///
 /// 复用持久离屏纹理与 staging buffer(SPEC-03-R1.4),仅在尺寸变化时重建。
@@ -87,6 +186,7 @@ pub struct GpuBackend {
     readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
     fonts: HashMap<u64, CachedFont>,
+    image_cache: ImageBlobCache,
     missing_font_count: u64,
     blur: DualKawasePipelines,
 }
@@ -95,19 +195,35 @@ pub struct GpuBackend {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
     let empty = HashMap::new();
+    let mut image_cache = ImageBlobCache::default();
     let mut missing = 0u64;
-    encode_items_with_bounds(scene, items, (16_384.0, 16_384.0), &empty, &mut missing)
+    encode_items_with_bounds(
+        scene,
+        items,
+        (16_384.0, 16_384.0),
+        &empty,
+        &mut image_cache,
+        &mut missing,
+    )
 }
 
-/// 携带字体表与缺失计数器的场景编码（`gpu_window` / `gpu` 共用）。
+/// 携带字体表、图像 Blob 缓存与缺失计数器的场景编码（`gpu_window` / `gpu` 共用）。
 pub(crate) fn encode_items_with_fonts(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
     fonts: &HashMap<u64, CachedFont>,
+    image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
 ) -> u32 {
-    encode_items_with_bounds(scene, items, viewport, fonts, missing_font_count)
+    encode_items_with_bounds(
+        scene,
+        items,
+        viewport,
+        fonts,
+        image_cache,
+        missing_font_count,
+    )
 }
 
 /// 携带视口尺寸的场景编码(无裁剪 `PushLayer` 使用准确视口矩形作为合成边界)。
@@ -116,6 +232,7 @@ pub(crate) fn encode_items_with_bounds(
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
     fonts: &HashMap<u64, CachedFont>,
+    image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
 ) -> u32 {
     use forma_kernel::{ImageFit, Paint, SceneItem};
@@ -349,7 +466,7 @@ pub(crate) fn encode_items_with_bounds(
                     );
                 }
                 let img_data = ImageData {
-                    data: crate::common::shared_blob(&image.rgba),
+                    data: image_cache.get_or_insert(image),
                     format: ImageFormat::Rgba8,
                     alpha_type: ImageAlphaType::Alpha,
                     width: image.width,
@@ -471,6 +588,7 @@ pub(crate) fn render_items_with_blur(
     width: u32,
     height: u32,
     fonts: &HashMap<u64, CachedFont>,
+    image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
     items: &[forma_kernel::SceneItem],
     extension: &str,
@@ -489,13 +607,14 @@ pub(crate) fn render_items_with_blur(
 
     let flush_segment = |scene: &mut vello::Scene,
                          blur: &mut DualKawasePipelines,
+                         image_cache: &mut ImageBlobCache,
                          missing: &mut u64,
                          seg_items: &[SceneItem],
                          rendered_any: &mut bool,
                          blur_slot: &mut usize|
      -> Result<u32, FormaError> {
         scene.reset();
-        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, missing);
+        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, image_cache, missing);
         let dst_tex = if *rendered_any {
             match blur.overlay_tex.as_ref() {
                 Some(t) if t.width() == width && t.height() == height => t.clone(),
@@ -526,6 +645,7 @@ pub(crate) fn render_items_with_blur(
                     extension: String::from(extension),
                     reason: "renderer mutex poisoned".to_string(),
                 })?;
+            image_cache.mark_all_dirty_if_patchless(scene, &mut renderer);
             renderer
                 .render_to_texture(
                     device,
@@ -570,6 +690,7 @@ pub(crate) fn render_items_with_blur(
                     draw_calls = draw_calls.saturating_add(flush_segment(
                         scene,
                         blur,
+                        image_cache,
                         missing_font_count,
                         &items[seg_start..idx],
                         &mut rendered_any,
@@ -599,6 +720,7 @@ pub(crate) fn render_items_with_blur(
         draw_calls = draw_calls.saturating_add(flush_segment(
             scene,
             blur,
+            image_cache,
             missing_font_count,
             &items[seg_start..],
             &mut rendered_any,
@@ -614,6 +736,11 @@ impl GpuBackend {
     /// # Errors
     /// 无 GPU 适配器 / 设备或渲染器创建失败时返回 `FormaError`。
     pub fn new(width: u16, height: u16) -> Result<Self, FormaError> {
+        if width == 0 || height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("GPU backend size must be non-zero, got {width}x{height}"),
+            });
+        }
         let instance = crate::common::create_wgpu_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -639,7 +766,7 @@ impl GpuBackend {
         })?;
         let renderer =
             std::sync::Mutex::new(crate::common::init_vello_renderer(&device, "render-gpu")?);
-        let blur = DualKawasePipelines::new(&device, None);
+        let blur = DualKawasePipelines::new(&device);
         Ok(Self {
             device,
             queue,
@@ -655,6 +782,7 @@ impl GpuBackend {
             }),
             last_draw_calls: 0,
             fonts: HashMap::new(),
+            image_cache: ImageBlobCache::default(),
             missing_font_count: 0,
             blur,
         })
@@ -737,6 +865,7 @@ impl GpuBackend {
             width,
             height,
             &self.fonts,
+            &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
             "render-gpu",
@@ -874,6 +1003,9 @@ impl forma_kernel::RenderBackend for GpuBackend {
     }
 
     fn on_resize(&mut self, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
         if self.width != width || self.height != height {
             self.width = width;
             self.height = height;
@@ -928,6 +1060,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect");
             return;
         }
         let mut backend = super::GpuBackend::new(64, 64).expect("device");
@@ -980,6 +1113,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_luminance_matches_cpu_within_tolerance");
             return;
         }
         let frame = RecordedSceneFrame {
@@ -1027,6 +1161,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_scrim_alpha_blend_matches_cpu");
             return;
         }
         // Scrim = 黑底上 32% 白遮罩(SCRAM_ALPHA,extension.rs);GPU 与 CPU
@@ -1080,6 +1215,9 @@ mod tests {
     #[test]
     fn m3_gpu_backend_requires_submitted_frame_for_readback() {
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): m3_gpu_backend_requires_submitted_frame_for_readback"
+            );
             return;
         }
         let mut backend = super::GpuBackend::new(16, 16).expect("device");
@@ -1103,6 +1241,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): gpu_submit_frame_defers_readback_until_requested");
             return;
         }
         let mut backend = super::GpuBackend::new(32, 32).expect("device");
@@ -1149,6 +1288,9 @@ mod tests {
         };
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): paint_ir_gpu_renders_all_variants_and_reuses_buffers"
+            );
             return;
         }
         let img = ImageBuffer::new(
@@ -1273,25 +1415,37 @@ mod tests {
             "tl={:?}",
             &px.rgba[idx..idx + 4]
         );
+        // Submitting a patchless frame in between must not lose cached image pixels on the next frame.
+        let rect_only = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 128.0,
+                    height: 96.0,
+                },
+                rgba: [10, 10, 10, 255],
+                clip: None,
+            }],
+        };
+        gpu.submit_frame(&rect_only).expect("rect only");
+        gpu.submit_frame(&frame).expect("submit 3");
+        let px3 = gpu.readback_rgba(None).expect("readback 3");
+        assert!(
+            px3.rgba[idx] > 180 && px3.rgba[idx + 1] < 60,
+            "cached image must survive patchless frame, tl={:?}",
+            &px3.rgba[idx..idx + 4]
+        );
     }
 
     #[test]
-    fn gpu_backend_encodes_glyph_run_without_path_fallback() {
+    fn gpu_backend_tracks_missing_font_id() {
         use forma_kernel::{GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, SceneItem};
         use std::collections::HashMap;
-        use std::sync::Arc;
 
-        let font_bytes = {
-            let mut f = vec![0u8; 12 + 16];
-            f[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
-            f[4..6].copy_from_slice(&1u16.to_be_bytes());
-            f[12..16].copy_from_slice(b"head");
-            f[20..24].copy_from_slice(&28u32.to_be_bytes());
-            f[24..28].copy_from_slice(&0u32.to_be_bytes());
-            f
-        };
-        let mut fonts = HashMap::new();
-        super::insert_cached_font(&mut fonts, 11u64, Arc::<[u8]>::from(font_bytes));
+        let fonts = HashMap::new();
+        let mut image_cache = super::ImageBlobCache::default();
         let mut missing = 0u64;
         let mut scene = vello::Scene::new();
         let unknown = SceneItem::GlyphRun {
@@ -1318,47 +1472,127 @@ mod tests {
         };
         let dc = super::encode_items_with_bounds(
             &mut scene,
-            &[unknown],
+            std::slice::from_ref(&unknown),
             (64.0, 64.0),
             &fonts,
+            &mut image_cache,
             &mut missing,
         );
         assert_eq!(dc, 0);
         assert_eq!(missing, 1);
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): gpu_backend_tracks_missing_font_id");
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let stats = gpu
+            .submit_frame(&RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![unknown],
+            })
+            .expect("submit");
+        assert_eq!(stats.draw_calls, 0);
+        assert_eq!(gpu.missing_font_count(), 1);
+    }
+
+    #[test]
+    fn gpu_backend_encodes_glyph_run_without_path_fallback() {
+        use forma_kernel::{GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, SceneItem};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let font_bytes: Arc<[u8]> = Arc::from(crate::cpu_backend::build_test_colr_font());
+        let mut fonts = HashMap::new();
+        super::insert_cached_font(&mut fonts, 11u64, Arc::clone(&font_bytes));
+        let mut image_cache = super::ImageBlobCache::default();
+        let mut missing = 0u64;
+        let mut scene = vello::Scene::new();
         let valid = SceneItem::GlyphRun {
             run: GlyphRunData {
-                font_id: 999_999,
+                font_id: 11,
                 font_index: 0,
-                font_size: 16.0,
+                font_size: 40.0,
                 rgba: [255, 255, 255, 255],
                 is_color: false,
                 variations: Vec::new(),
                 glyphs: vec![PositionedGlyph {
-                    glyph_id: 1,
-                    x: 4.0,
-                    y: 20.0,
+                    glyph_id: 2,
+                    x: 8.0,
+                    y: 48.0,
                 }],
             },
             bounds: Rect {
-                x: 4.0,
-                y: 4.0,
-                width: 20.0,
-                height: 20.0,
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
             },
             clip: None,
         };
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![valid],
-        };
-        let stats = gpu.submit_frame(&frame).expect("submit");
-        assert_eq!(stats.draw_calls, 0);
-        assert_eq!(gpu.missing_font_count(), 1);
+        let dc = super::encode_items_with_bounds(
+            &mut scene,
+            std::slice::from_ref(&valid),
+            (64.0, 64.0),
+            &fonts,
+            &mut image_cache,
+            &mut missing,
+        );
+        assert_eq!(dc, 1, "registered valid SFNT font must encode GlyphRun");
+        assert_eq!(missing, 0);
+
+        if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_backend_encodes_glyph_run_without_path_fallback"
+            );
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.register_font_bytes(11, font_bytes)
+            .expect("register font");
+        let stats = gpu
+            .submit_frame(&RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![valid],
+            })
+            .expect("submit");
+        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(gpu.missing_font_count(), 0);
+        let px = gpu.readback_rgba(None).expect("readback");
+        let lit_pixels = px
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
+            .count();
+        assert!(
+            lit_pixels > 0,
+            "encoded glyph run must rasterize visible pixels on GPU"
+        );
+    }
+
+    #[test]
+    fn gpu_image_blob_cache_reuses_content_id_and_invalidates_on_change() {
+        use forma_kernel::ImageBuffer;
+
+        let mut cache = super::ImageBlobCache::default();
+        let img_a = ImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        let id1 = cache.get_or_insert(&img_a).id();
+        let id2 = cache.get_or_insert(&img_a).id();
+        assert_eq!(id1, id2, "same content_id must reuse cached Blob::id()");
+
+        let img_b = ImageBuffer::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        let id3 = cache.get_or_insert(&img_b).id();
+        assert_ne!(id1, id3, "distinct content_id must mint a new Blob::id()");
+
+        let uncached_a = ImageBuffer::with_id(1, 1, vec![10, 20, 30, 255], 0);
+        let uncached_b = ImageBuffer::with_id(1, 1, vec![10, 20, 31, 255], 0);
+        let u1 = cache.get_or_insert(&uncached_a).id();
+        let u2 = cache.get_or_insert(&uncached_a).id();
+        let u3 = cache.get_or_insert(&uncached_b).id();
+        assert_eq!(u1, u2);
+        assert_ne!(u1, u3);
     }
 
     #[test]
@@ -1372,6 +1606,7 @@ mod tests {
         assert_eq!(crate::dual_kawase::dual_kawase_iterations(100.0), 5);
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): dual_kawase_blur_reduces_checkerboard_variance");
             return;
         }
         let mut items = Vec::new();
@@ -1488,6 +1723,9 @@ mod tests {
         assert_ne!(first_id, replaced_id);
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_cached_font_preserves_stable_blob_id_for_atlas_cache"
+            );
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
@@ -1497,5 +1735,108 @@ mod tests {
         assert_eq!(gpu_first_id, gpu.fonts.get(&7).unwrap().blob.id());
         gpu.register_font_bytes(7, font_b).unwrap();
         assert_ne!(gpu_first_id, gpu.fonts.get(&7).unwrap().blob.id());
+    }
+
+    #[test]
+    fn gpu_backend_rejects_zero_dimensions_without_panic() {
+        assert!(matches!(
+            super::GpuBackend::new(0, 16),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::GpuBackend::new(16, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::GpuBackend::new(0, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_backend_rejects_zero_dimensions_without_panic"
+            );
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(32, 32).expect("device");
+        gpu.on_resize(0, 0);
+        assert_eq!(gpu.width, 32);
+        assert_eq!(gpu.height, 32);
+    }
+
+    #[test]
+    fn dual_kawase_translucent_composite_preserves_alpha_without_double_blend() {
+        use forma_kernel::Rect;
+
+        if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): dual_kawase_translucent_composite_preserves_alpha_without_double_blend"
+            );
+            return;
+        }
+        let gpu = super::GpuBackend::new(16, 16).expect("device");
+        let target = crate::common::create_offscreen_texture(&gpu.device, 16, 16, "dk-alpha-test");
+        let staging = crate::common::create_readback_buffer(&gpu.device, 16, 16, "dk-alpha-rb");
+        // Fill target uniformly with premultiplied RGBA (0, 64, 0, 128) (~0.5 alpha).
+        let px = [0u8, 64, 0, 128];
+        let buf: Vec<u8> = px.iter().copied().cycle().take(16 * 16 * 4).collect();
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &buf,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16 * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut blur = crate::dual_kawase::DualKawasePipelines::new(&gpu.device);
+        let mut slot = 0usize;
+        blur.apply_backdrop_blur(
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            [0.0; 4],
+            4.0,
+            [0, 0, 0, 0],
+            None,
+            &mut slot,
+            0,
+        );
+        let out = crate::common::readback_texture(
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            16,
+            16,
+            &staging,
+            "dk-alpha-test",
+        )
+        .expect("readback");
+        let i = (8 * 16 + 8) * 4;
+        assert!(
+            out[i + 3].abs_diff(128) <= 3,
+            "translucent glass must preserve alpha ~128 without double-blending, got {:?}",
+            &out[i..i + 4]
+        );
+        assert!(
+            out[i + 1].abs_diff(64) <= 3,
+            "translucent glass must preserve green ~64 without double-blending, got {:?}",
+            &out[i..i + 4]
+        );
     }
 }

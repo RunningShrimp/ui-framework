@@ -1,0 +1,273 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! macOS `NSTextInputClient` main-thread CJK IME integration test (`harness = false`:
+//! AppKit requires main-thread execution; all Objective-C selector `unsafe` stays inside
+//! `crates/forma-platform/src/macos/ffi.rs`).
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use forma_platform::macos::{
+        MacSurface, ime_probe_conforms_to_client, ime_probe_first_rect, ime_probe_has_marked_text,
+        ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
+        ime_probe_set_marked_text, ime_probe_unmark_text,
+    };
+    use forma_runtime::{
+        ImeCursorRect, ImeEvent, PlatformCapabilities, ShellEvent, Surface, WindowSpec,
+    };
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSResponder, NSView};
+    use objc2_foundation::NSNotFound;
+
+    fn open_window(surface: &mut MacSurface, title: &str) -> forma_runtime::WindowId {
+        surface
+            .open(&WindowSpec {
+                title: String::from(title),
+                width: 320,
+                height: 240,
+                scale_factor: 1.0,
+            })
+            .expect("open window")
+    }
+
+    fn ime_nstextinputclient_roundtrip() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+        assert!(surface.capabilities().contains(PlatformCapabilities::IME));
+
+        let id = open_window(&mut surface, "mac-ime");
+        let _ = surface.poll();
+        let _ = surface.take_ime_events();
+
+        // Check first responder, class name, protocol conformance, and NSImageView behavior.
+        let (container, window, image_view) = {
+            let w = surface.window_state(id).expect("window state");
+            (w.container.clone(), w.window.clone(), w.view.clone())
+        };
+        let cls_name = container.class().name().to_str().expect("utf8 class name");
+        assert_eq!(cls_name, "FormaContentView");
+        assert!(
+            ime_probe_conforms_to_client(&container),
+            "FormaContentView must conform to NSTextInputClient"
+        );
+
+        let responder: Retained<NSResponder> =
+            window.firstResponder().expect("window first responder");
+        assert!(
+            core::ptr::eq(
+                Retained::as_ptr(&responder).cast::<NSView>(),
+                Retained::as_ptr(&container)
+            ),
+            "FormaContentView must be the initial firstResponder"
+        );
+        assert!(
+            !image_view.acceptsFirstResponder(),
+            "NSImageView subview should not intercept firstResponder"
+        );
+        assert!(
+            !ime_probe_conforms_to_client(&image_view),
+            "NSImageView subview must not conform to NSTextInputClient"
+        );
+
+        // 1. CJK composition "你好" via NSString.
+        ime_probe_set_marked_text(&container, "你好", 1, false);
+        assert!(ime_probe_has_marked_text(&container));
+        assert_eq!(ime_probe_marked_range(&container), (0, 2));
+        assert_eq!(ime_probe_selected_range(&container), (1, 0));
+
+        let shell_events = surface.poll();
+        assert!(shell_events.contains(&ShellEvent::CompositionBegan { id }));
+        assert!(shell_events.contains(&ShellEvent::CompositionUpdated {
+            id,
+            text: String::from("你好"),
+        }));
+        let ime_events = surface.take_ime_events();
+        assert!(ime_events.contains(&ImeEvent::Begin));
+        assert!(ime_events.contains(&ImeEvent::Preedit(String::from("你好"))));
+
+        // 2. Emoji surrogate pair "😀" reports UTF-16 length 2.
+        ime_probe_set_marked_text(&container, "😀", 2, false);
+        assert!(ime_probe_has_marked_text(&container));
+        assert_eq!(ime_probe_marked_range(&container), (0, 2));
+        assert_eq!(ime_probe_selected_range(&container).0, 2);
+
+        // 3. Caret rect Y-flip relative to window screen bounds.
+        surface.update_ime_caret_rect(ImeCursorRect {
+            x: 40.0,
+            y: 60.0,
+            width: 2.0,
+            height: 20.0,
+        });
+        let content_screen = window.convertRectToScreen(container.bounds());
+        let ([cx, cy, cw, ch], actual) = ime_probe_first_rect(&container, 0, 2);
+        assert!(cx.is_finite());
+        assert!(cy.is_finite());
+        assert!(cw.is_finite());
+        assert!(ch.is_finite());
+        let expected_x = content_screen.origin.x + 40.0;
+        let expected_y = content_screen.origin.y + (content_screen.size.height - 60.0 - 20.0);
+        assert!((cx - expected_x).abs() < 0.5);
+        assert!((cy - expected_y).abs() < 0.5);
+        assert!((cw - 2.0).abs() < 0.5);
+        assert!((ch - 20.0).abs() < 0.5);
+        assert_eq!(actual, (0, 2));
+
+        // 4. Commit composition via NSAttributedString.
+        ime_probe_insert_text(&container, "你好世界", true);
+        assert!(!ime_probe_has_marked_text(&container));
+        assert_eq!(ime_probe_marked_range(&container).0, NSNotFound as usize);
+
+        let shell_events = surface.poll();
+        assert!(shell_events.contains(&ShellEvent::CompositionEnded {
+            id,
+            text: String::from("你好世界"),
+        }));
+        let ime_events = surface.take_ime_events();
+        assert!(ime_events.contains(&ImeEvent::Commit(String::from("你好世界"))));
+
+        // 5. Second composition cancelled via unmarkText.
+        ime_probe_set_marked_text(&container, "拼", 1, false);
+        assert!(ime_probe_has_marked_text(&container));
+        ime_probe_unmark_text(&container);
+        assert!(!ime_probe_has_marked_text(&container));
+
+        let shell_events = surface.poll();
+        assert!(shell_events.contains(&ShellEvent::CompositionCancelled { id }));
+        let ime_events = surface.take_ime_events();
+        assert!(ime_events.contains(&ImeEvent::Cancel));
+
+        // 6. Plain non-composing insertText emits TextInput.
+        ime_probe_insert_text(&container, "a", false);
+        let shell_events = surface.poll();
+        assert!(shell_events.contains(&ShellEvent::TextInput {
+            id,
+            text: String::from("a"),
+        }));
+        let ime_events = surface.take_ime_events();
+        assert!(
+            !ime_events
+                .iter()
+                .any(|ev| matches!(ev, ImeEvent::Commit(_)))
+        );
+
+        // 7. Clean close.
+        surface.close(id).expect("close window");
+    }
+
+    fn multi_window_ids_and_caret_rect_are_isolated() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface_a = MacSurface::new(mtm);
+        let mut surface_b = MacSurface::new(mtm);
+
+        let id_a = open_window(&mut surface_a, "mac-ime-a");
+        let id_b = open_window(&mut surface_b, "mac-ime-b");
+        assert_ne!(
+            id_a, id_b,
+            "two MacSurface instances must allocate distinct WindowIds"
+        );
+
+        let (container_a, window_a) = {
+            let w = surface_a.window_state(id_a).expect("window a state");
+            (w.container.clone(), w.window.clone())
+        };
+        let (container_b, window_b) = {
+            let w = surface_b.window_state(id_b).expect("window b state");
+            (w.container.clone(), w.window.clone())
+        };
+
+        surface_a.update_ime_caret_rect(ImeCursorRect {
+            x: 48.0,
+            y: 72.0,
+            width: 3.0,
+            height: 22.0,
+        });
+
+        let screen_a = window_a.convertRectToScreen(container_a.bounds());
+        let ([ax, ay, aw, ah], _) = ime_probe_first_rect(&container_a, 0, 0);
+        let expected_ax = screen_a.origin.x + 48.0;
+        let expected_ay = screen_a.origin.y + (screen_a.size.height - 72.0 - 22.0);
+        assert!((ax - expected_ax).abs() < 0.5);
+        assert!((ay - expected_ay).abs() < 0.5);
+        assert!((aw - 3.0).abs() < 0.5);
+        assert!((ah - 22.0).abs() < 0.5);
+
+        // Window A's caret rect must not bleed into Window B via MAC_IME_DEFAULT_RECT.
+        let screen_b = window_b.convertRectToScreen(container_b.bounds());
+        let ([bx, by, bw, bh], _) = ime_probe_first_rect(&container_b, 0, 0);
+        assert!((bx - screen_b.origin.x).abs() < 0.5);
+        assert!((by - (screen_b.origin.y + screen_b.size.height)).abs() < 0.5);
+        assert!((bw - 0.0).abs() < 0.5);
+        assert!((bh - 0.0).abs() < 0.5);
+
+        surface_a.close(id_a).expect("close window a");
+        surface_b.close(id_b).expect("close window b");
+
+        // After all windows close, no stale caret rect remains.
+        let ([_, _, closed_w, closed_h], _) = ime_probe_first_rect(&container_a, 0, 0);
+        assert!((closed_w - 0.0).abs() < 0.5);
+        assert!((closed_h - 0.0).abs() < 0.5);
+    }
+
+    fn pre_open_fallback_caret_rect_survives_first_window_close() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+
+        let fallback = ImeCursorRect {
+            x: 16.0,
+            y: 28.0,
+            width: 4.0,
+            height: 18.0,
+        };
+        // Set before opening any window so `surface.active` is `None` and MAC_IME_DEFAULT_RECT is used.
+        surface.update_ime_caret_rect(fallback);
+
+        let id_a = open_window(&mut surface, "mac-ime-fallback-a");
+        let id_b = open_window(&mut surface, "mac-ime-fallback-b");
+        let (container_a, window_a) = {
+            let w = surface.window_state(id_a).expect("window a state");
+            (w.container.clone(), w.window.clone())
+        };
+        let (container_b, window_b) = {
+            let w = surface.window_state(id_b).expect("window b state");
+            (w.container.clone(), w.window.clone())
+        };
+
+        let assert_rect =
+            |container: &NSView, window: &objc2_app_kit::NSWindow, expected: ImeCursorRect| {
+                let screen = window.convertRectToScreen(container.bounds());
+                let ([cx, cy, cw, ch], _) = ime_probe_first_rect(container, 0, 0);
+                let expected_x = screen.origin.x + f64::from(expected.x);
+                let expected_y = screen.origin.y
+                    + (screen.size.height - f64::from(expected.y) - f64::from(expected.height));
+                assert!((cx - expected_x).abs() < 0.5);
+                assert!((cy - expected_y).abs() < 0.5);
+                assert!((cw - f64::from(expected.width)).abs() < 0.5);
+                assert!((ch - f64::from(expected.height)).abs() < 0.5);
+            };
+
+        // Both windows inherit the pre-open fallback rect without any per-window IME state.
+        assert_rect(&container_a, &window_a, fallback);
+        assert_rect(&container_b, &window_b, fallback);
+
+        // Closing Window A while Window B stays open must preserve the fallback rect.
+        surface.close(id_a).expect("close window a");
+        assert_rect(&container_b, &window_b, fallback);
+
+        // Closing Window B (the last open window) clears the fallback rect.
+        surface.close(id_b).expect("close window b");
+        let ([_, _, closed_w, closed_h], _) = ime_probe_first_rect(&container_b, 0, 0);
+        assert!((closed_w - 0.0).abs() < 0.5);
+        assert!((closed_h - 0.0).abs() < 0.5);
+    }
+
+    pub fn run() {
+        ime_nstextinputclient_roundtrip();
+        multi_window_ids_and_caret_rect_are_isolated();
+        pre_open_fallback_caret_rect_survives_first_window_close();
+        println!("macos_ime tests: 3/3 passed");
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "macos")]
+    imp::run();
+}

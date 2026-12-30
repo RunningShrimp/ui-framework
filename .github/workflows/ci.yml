@@ -30,9 +30,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -68,31 +67,89 @@ jobs:
 
       # AGENTS.md budget gate (<= 3000 chars).
       - name: agents budget
-        run: test $(wc -m < AGENTS.md) -le 3000
+        run: test "$(wc -m < AGENTS.md)" -le 3000
 
       # Kernel LOC budget (<= 15000).
       - name: kernel LOC budget
         if: runner.os == 'Linux'
         run: |
-          total=$(find crates/forma-kernel -name '*.rs' | xargs wc -l | tail -1 | awk '{print $1}')
+          total=$(find crates/forma-kernel -name '*.rs' -print0 | xargs -0 wc -l | tail -1 | awk '{print $1}')
           echo "forma-kernel LOC: $total / 15000"
           [ "$total" -le 15000 ]
+
+      # Wave 22 A5: ensure MPL-2.0 uniffi crates stay isolated outside root Cargo.lock.
+      - name: uniffi isolation check
+        if: runner.os == 'Linux'
+        run: |
+          count=$(grep -c 'name = "uniffi' Cargo.lock || true)
+          echo "uniffi entries in root Cargo.lock: $count"
+          [ "$count" -eq 0 ]
+
+      # Wave 22 A3: pure-Rust wayland-client/wayland-protocols + fbdev require no libwayland-dev headers.
+      - name: linux wayland & fbdev clippy/test
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
+          cargo test -p forma-platform --features "linux-wayland,fbdev"
+
+      - name: workbench linux-wayland check
+        if: runner.os == 'Linux'
+        run: cargo check -p forma-workbench --features linux-wayland
+
+      # JS/E2E syntax smoke (no browser required).
+      - name: js syntax check
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/e2e.mjs
+          js_count=0
+          for f in packages/forma-ts/src/*.js packages/forma-ts/src/*.mjs; do
+            [ -f "$f" ] || continue
+            node --check "$f"
+            js_count=$((js_count + 1))
+          done
+          if [ "$js_count" -eq 0 ]; then
+            echo "ERROR: no .js/.mjs files found in packages/forma-ts/src/" >&2
+            exit 1
+          fi
+
+      # Zero-dependency Node built-in test runner (`node --test`).
+      - name: forma-ts tests
+        if: runner.os == 'Linux'
+        run: npm --prefix packages/forma-ts test
 
       # Linux/macOS 额外跑 no_std、GPU 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'
         run: cargo build -p forma-kernel --no-default-features
 
+      - name: forma-design no-default-features lib tests
+        if: runner.os == 'Linux'
+        run: cargo test -p forma-design --no-default-features --lib
+
+      - name: forma-text no-default-features lib tests
+        if: runner.os == 'Linux'
+        run: cargo test -p forma-text --no-default-features --lib
+
       # wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.
       - name: gpu check (forma-render)
         if: runner.os != 'Windows'
         run: cargo check -p forma-render --features gpu
+
+      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.
+      - name: gpu test (forma-render)
+        if: runner.os != 'Windows'
+        run: cargo test -p forma-render --features gpu -- --nocapture
 
       - name: wasm32 web
         if: runner.os != 'Windows'
         run: |
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-platform --target wasm32-unknown-unknown
+
+      - name: ios host swift tests
+        if: runner.os == 'macOS'
+        run: swift test --package-path examples/forma-ios-host
 
   android-ndk-smoke:
     name: android NDK smoke (runtime-ts C deps)
@@ -113,26 +170,54 @@ jobs:
         run: bash scripts/check-android.sh
 
   portable-cross-check:
-    name: portable cross-check (windows-gnu + android)
+    name: portable cross-check (windows-gnu + android + ios + ohos)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
-          targets: x86_64-pc-windows-gnu aarch64-linux-android
+          targets: x86_64-pc-windows-gnu aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
       - run: bash scripts/cross-check.sh
+
+  standalone-workspaces:
+    name: standalone workspaces (apps + ohos-napi + uniffi + embedded)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - name: test standalone manifests
+        run: |
+          set -euo pipefail
+          for manifest in \
+            apps/forma-inspect/Cargo.toml \
+            apps/forma-hmi-twin/Cargo.toml \
+            bindings/forma-ohos-napi/Cargo.toml \
+            bindings/forma-uniffi/Cargo.toml \
+            examples/forma-embedded-mcu/Cargo.toml \
+            examples/forma-embedded-rpi/Cargo.toml; do
+            echo "=== ${manifest} ==="
+            cargo test --manifest-path "${manifest}"
+          done
+
+      - name: forma-hmi-twin device tests
+        run: cargo test --manifest-path apps/forma-hmi-twin/Cargo.toml --no-default-features --features device
+
+      - name: forma-hmi-twin linux-wayland check
+        run: cargo check --manifest-path apps/forma-hmi-twin/Cargo.toml --features linux-wayland
+
+      - name: forma-inspect linux-wayland check
+        run: cargo check --manifest-path apps/forma-inspect/Cargo.toml --features linux-wayland
 
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@1.99
         with:
-          toolchain: "1.99"
           targets: thumbv8m.main-none-eabihf thumbv7em-none-eabihf riscv32imac-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
       - name: build no_std embedded core crates
@@ -145,11 +230,20 @@ jobs:
             RUSTFLAGS="-D warnings" cargo build --target "${target}" --release \
               --manifest-path packages/forma-render-embedded/Cargo.toml --no-default-features
             if command -v rust-size >/dev/null 2>&1; then
-              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} + || true
+              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} +
             elif command -v size >/dev/null 2>&1; then
-              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} + || true
+              if size --version 2>/dev/null | grep -qi gnu; then
+                # Host-only GNU binutils fails (exit 3) on foreign-arch ELF .rlib archives.
+                if ! find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} +; then
+                  echo "GNU size could not inspect ${target} archives; reporting artifact byte lengths"
+                  ls -lh "target/${target}/release"/libforma_*.rlib
+                fi
+              else
+                echo "non-GNU size detected; reporting artifact byte lengths"
+                ls -lh "target/${target}/release"/libforma_*.rlib
+              fi
             else
               echo "size tool not available; reporting artifact byte lengths"
-              ls -lh "target/${target}/release"/libforma_*.rlib || true
+              ls -lh "target/${target}/release"/libforma_*.rlib
             fi
           done

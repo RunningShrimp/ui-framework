@@ -148,8 +148,11 @@ pub(crate) fn lex_line(
     line: &str,
     entry: LexerState,
 ) -> (Vec<TokenSpan>, LexerState) {
-    if lang == HighlightLang::Plain || line.is_empty() {
+    if lang == HighlightLang::Plain {
         return (Vec::new(), LexerState::Normal);
+    }
+    if line.is_empty() {
+        return (Vec::new(), entry);
     }
     let rules = lang.rules();
     let bytes = line.as_bytes();
@@ -405,4 +408,29 @@ fn lex_normal_step(
     let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
     push_tok(tokens, i, i + ch_len, TokenKind::Plain);
     (i + ch_len, LexerState::Normal, false, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_line_preserves_multiline_block_comment_state() {
+        let (_, after_open) = lex_line(HighlightLang::Rust, "/* start", LexerState::Normal);
+        assert_eq!(after_open, LexerState::BlockComment { depth: 1 });
+
+        let (blank_toks, after_blank) = lex_line(HighlightLang::Rust, "", after_open);
+        assert!(blank_toks.is_empty());
+        assert_eq!(after_blank, LexerState::BlockComment { depth: 1 });
+
+        let (cont_toks, after_cont) = lex_line(
+            HighlightLang::Rust,
+            "still comment */ let x = 1;",
+            after_blank,
+        );
+        assert_eq!(after_cont, LexerState::Normal);
+        assert_eq!(cont_toks[0].kind, TokenKind::Comment);
+        assert_eq!(cont_toks[0].start, 0);
+        assert_eq!(cont_toks[0].end, "still comment */".len());
+    }
 }

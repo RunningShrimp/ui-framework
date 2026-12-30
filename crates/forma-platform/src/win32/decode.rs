@@ -1,7 +1,404 @@
 //! Win32 坐标解包、修饰键/按键/触控/UIA 映射与 UTF-16 代理对解码(纯逻辑,全平台可测)。
 
-use forma_kernel::{KeyModifiers, NodeId, PointerButton, TouchBatch, TouchPoint};
+#[cfg(any(windows, test))]
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+
+use forma_kernel::{
+    AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
+    NativeBackdrop, NodeId, PointerButton, Role, TouchBatch, TouchPoint,
+};
 use forma_runtime::AxAction;
+#[cfg(any(windows, test))]
+use forma_runtime::ImeCursorRect;
+
+use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
+
+/// Win32 标准 100% 缩放 DPI 基准。
+pub const DEFAULT_DPI: u32 = 96;
+
+/// Win32 环境偏好变化事件队列容量上限(FIFO,队满丢弃最旧)。
+pub const MAX_ENV_EVENT_QUEUE: usize = 256;
+
+/// Win32 UIA 反向语义动作队列容量上限(FIFO,队满丢弃最旧)。
+pub const MAX_AX_ACTION_QUEUE: usize = 256;
+
+/// UIA `UIA_WindowControlTypeId` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50032;
+
+/// 映射后的 Win32 UI Automation 元素快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Win32AxElement {
+    /// 打包节点 ID(`index << 32 | generation`)。
+    pub id: u64,
+    /// `forma_kernel::Role as u8` 原始角色字节。
+    pub role: u8,
+    /// UIA `ControlType` 常量 ID(`UIA_*ControlTypeId`)。
+    pub control_type_id: i32,
+    /// 无障碍名称(UTF-8)。
+    pub name: String,
+    /// 原始 `AxStates` 位集。
+    pub states: u16,
+    /// 是否聚焦。
+    pub focused: bool,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 是否勾选/选中。
+    pub checked: bool,
+    /// 行动意图(`ActionIntent as u8`)。
+    pub intent: u8,
+    /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑像素)。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// 将 `forma_kernel::Role as u8` 映射为 UIA `UIA_*ControlTypeId` 常量。
+///
+/// UIA 没有独立 Switch 控件类型，按 Chromium/AccessKit 惯例映射为 `UIA_ButtonControlTypeId`；
+/// 未知角色回退 `UIA_GroupControlTypeId`。
+#[must_use]
+pub const fn uia_control_type_id(role: u8) -> i32 {
+    if role == Role::Button as u8 || role == Role::Switch as u8 {
+        50000 // UIA_ButtonControlTypeId
+    } else if role == Role::TextInput as u8 {
+        50004 // UIA_EditControlTypeId
+    } else if role == Role::Checkbox as u8 {
+        50002 // UIA_CheckBoxControlTypeId
+    } else if role == Role::Radio as u8 {
+        50013 // UIA_RadioButtonControlTypeId
+    } else if role == Role::Link as u8 {
+        50005 // UIA_HyperlinkControlTypeId
+    } else if role == Role::Slider as u8 {
+        50015 // UIA_SliderControlTypeId
+    } else if role == Role::Tab as u8 {
+        50019 // UIA_TabItemControlTypeId
+    } else if role == Role::TabPanel as u8 {
+        50033 // UIA_PaneControlTypeId
+    } else if role == Role::Dialog as u8 {
+        UIA_WINDOW_CONTROL_TYPE_ID // UIA_WindowControlTypeId
+    } else if role == Role::Image as u8 {
+        50006 // UIA_ImageControlTypeId
+    } else if role == Role::Text as u8 || role == Role::Heading as u8 {
+        50020 // UIA_TextControlTypeId
+    } else if role == Role::List as u8 {
+        50008 // UIA_ListControlTypeId
+    } else if role == Role::ListItem as u8 {
+        50007 // UIA_ListItemControlTypeId
+    } else if role == Role::ProgressBar as u8 {
+        50012 // UIA_ProgressBarControlTypeId
+    } else if role == Role::Menu as u8 {
+        50009 // UIA_MenuControlTypeId
+    } else if role == Role::MenuItem as u8 {
+        50011 // UIA_MenuItemControlTypeId
+    } else if role == Role::Tree as u8 {
+        50023 // UIA_TreeControlTypeId
+    } else if role == Role::Grid as u8 {
+        50028 // UIA_DataGridControlTypeId
+    } else if role == Role::ComboBox as u8 {
+        50003 // UIA_ComboBoxControlTypeId
+    } else if role == Role::Tooltip as u8 {
+        50022 // UIA_ToolTipControlTypeId
+    } else if role == Role::TabList as u8 {
+        50018 // UIA_TabControlTypeId
+    } else if role == Role::Status as u8 {
+        50017 // UIA_StatusBarControlTypeId
+    } else {
+        // Navigation, Generic, Alert, and out-of-range discriminants fall back to Group.
+        50026 // UIA_GroupControlTypeId
+    }
+}
+
+/// 单次 AccessKit v3 增量合并产生的 UIA 通知提示。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxUpdateDelta {
+    /// 元素列表或属性发生变化(应触发 `UIA_LayoutInvalidatedEventId`)。
+    pub layout_changed: bool,
+    /// 焦点节点发生变化(应触发 `UIA_AutomationFocusChangedEventId`)。
+    pub focus_changed: bool,
+}
+
+/// Win32 UIA 语义树状态容器(纯逻辑,全平台可测)。
+#[derive(Clone, Debug, Default)]
+pub struct Win32HostAxState {
+    elements: Vec<Win32AxElement>,
+    focus: Option<u64>,
+    semantic_actions: VecDeque<(u64, AxAction)>,
+}
+
+impl Win32HostAxState {
+    /// 构造空语义树状态。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            elements: Vec::new(),
+            focus: None,
+            semantic_actions: VecDeque::new(),
+        }
+    }
+
+    /// 解码并增量应用一条 AccessKit v3 语义更新载荷。
+    ///
+    /// # Errors
+    /// 载荷版本不符、截断、非法 UTF-8 或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
+    /// 且不修改既有状态。
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<AxUpdateDelta, FormaError> {
+        let Some(decoded) = decode_tree_update(bytes) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+            });
+        };
+        let prev_elements = self.elements.clone();
+        let prev_focus = self.focus;
+        merge_ax_update(
+            &mut self.elements,
+            &mut self.focus,
+            &decoded,
+            |node| Win32AxElement {
+                id: node.id,
+                role: node.role,
+                control_type_id: uia_control_type_id(node.role),
+                name: node.name.clone(),
+                states: node.states,
+                focused: (node.states & AxStates::FOCUSED.bits()) != 0,
+                enabled: (node.states & AxStates::DISABLED.bits()) == 0,
+                checked: (node.states & AxStates::CHECKED.bits()) != 0,
+                intent: node.intent,
+                rect: node.rect,
+            },
+            |el| el.id,
+        );
+        Ok(AxUpdateDelta {
+            layout_changed: self.elements != prev_elements,
+            focus_changed: self.focus != prev_focus,
+        })
+    }
+
+    /// 返回当前无障碍元素快照列表。
+    #[must_use]
+    pub fn elements(&self) -> Vec<Win32AxElement> {
+        self.elements.clone()
+    }
+
+    /// 返回当前无障碍焦点节点 ID。
+    #[must_use]
+    pub const fn focus(&self) -> Option<u64> {
+        self.focus
+    }
+
+    /// 返回当前聚焦且仍存活的元素快照(owned)。
+    #[must_use]
+    pub fn focused_element(&self) -> Option<Win32AxElement> {
+        let focused_id = self.focus?;
+        self.elements.iter().find(|el| el.id == focused_id).cloned()
+    }
+
+    /// 入队一条 UIA 反向语义动作(有界 FIFO,容量 [`MAX_AX_ACTION_QUEUE`])。
+    pub fn push_semantic_action(&mut self, raw_node_id: u64, action: AxAction) {
+        push_bounded_fifo(
+            &mut self.semantic_actions,
+            (raw_node_id, action),
+            MAX_AX_ACTION_QUEUE,
+        );
+    }
+
+    /// 排空并校验 UIA 反向语义动作队列,过滤掉已注销节点 ID。
+    #[must_use]
+    pub fn take_semantic_actions(&mut self, live_nodes: &[u64]) -> Vec<(NodeId, AxAction)> {
+        self.semantic_actions
+            .drain(..)
+            .filter_map(|(raw_id, action)| {
+                crate::resolve_a11y_reverse_action(raw_id, live_nodes, action)
+            })
+            .collect()
+    }
+
+    /// 清空全部元素与焦点状态(不丢弃外部已排队动作)。
+    pub fn clear(&mut self) {
+        self.elements.clear();
+        self.focus = None;
+    }
+}
+
+/// Win32 `SPI_SETHIGHCONTRAST` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETHIGHCONTRAST_CODE: u32 = 67;
+/// Win32 `SPI_SETANIMATION` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETANIMATION_CODE: u32 = 73;
+/// Win32 `SPI_SETCLIENTAREAANIMATION` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const SPI_SETCLIENTAREAANIMATION_CODE: u32 = 4163;
+
+/// Win32 `WM_SETTINGCHANGE` 翻译后的环境偏好变化事件(对齐 `web::WebEnvironmentEvent`)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvironmentEvent {
+    /// 系统配色方案变化(`AppsUseLightTheme` / `ImmersiveColorSet`)。
+    ColorSchemeChanged(ColorScheme),
+    /// 可直接注入引擎的环境偏好信号(高对比度、减少动效等)。
+    Signal(EnvironmentSignal),
+}
+
+/// `WM_SETTINGCHANGE` 影响的系统偏好轴分类结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingChangeFlags {
+    /// 配色方案/深浅主题变化(`ImmersiveColorSet`)。
+    pub theme: bool,
+    /// 高对比度模式变化(`SPI_SETHIGHCONTRAST` / `"HighContrast"`)。
+    pub high_contrast: bool,
+    /// 客户区动画/减少动效偏好变化(`SPI_SETCLIENTAREAANIMATION` / `SPI_SETANIMATION`)。
+    pub reduced_motion: bool,
+}
+
+impl SettingChangeFlags {
+    /// 是否命中任意已订阅轴。
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.theme || self.high_contrast || self.reduced_motion
+    }
+}
+
+/// 将 `AppsUseLightTheme` DWORD 解析为是否为深色模式(`0` 为深色,非零为浅色)。
+#[must_use]
+pub const fn decode_apps_use_light_theme(dword: u32) -> bool {
+    dword == 0
+}
+
+/// 分类 `WM_SETTINGCHANGE(wparam, setting_name)` 影响的偏好轴(纯逻辑,全平台可测)。
+#[must_use]
+pub fn classify_setting_change(wparam: u32, setting_name: Option<&str>) -> SettingChangeFlags {
+    let theme = setting_name.is_some_and(|s| s.eq_ignore_ascii_case("ImmersiveColorSet"));
+    let high_contrast = wparam == SPI_SETHIGHCONTRAST_CODE
+        || setting_name.is_some_and(|s| s.eq_ignore_ascii_case("HighContrast"));
+    let reduced_motion = matches!(
+        wparam,
+        SPI_SETCLIENTAREAANIMATION_CODE | SPI_SETANIMATION_CODE
+    );
+    SettingChangeFlags {
+        theme,
+        high_contrast,
+        reduced_motion,
+    }
+}
+
+/// 按 `WM_SETTINGCHANGE` 分类结果与最新 OS 偏好值生成对应环境事件列表。
+#[must_use]
+pub fn setting_change_events(
+    flags: SettingChangeFlags,
+    dark_mode: bool,
+    high_contrast: bool,
+    reduced_motion: bool,
+) -> Vec<EnvironmentEvent> {
+    let mut out = Vec::new();
+    if flags.theme {
+        out.push(EnvironmentEvent::ColorSchemeChanged(if dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }));
+    }
+    if flags.high_contrast {
+        out.push(EnvironmentEvent::Signal(
+            EnvironmentSignal::ContrastModeChanged(if high_contrast {
+                ContrastMode::ForcedColors
+            } else {
+                ContrastMode::Standard
+            }),
+        ));
+    }
+    if flags.reduced_motion {
+        out.push(EnvironmentEvent::Signal(
+            EnvironmentSignal::ReducedMotionChanged(reduced_motion),
+        ));
+    }
+    out
+}
+
+/// 向有界 FIFO 队列尾部追加元素;队满时丢弃最旧元素。
+pub fn push_bounded_fifo<T>(queue: &mut VecDeque<T>, item: T, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    while queue.len() >= cap {
+        let _ = queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+/// 解码 `WM_COMMAND` 菜单项 ID(`HIWORD(wparam) == 0 && lparam == 0 && LOWORD(wparam) != 0`)。
+#[must_use]
+pub const fn decode_wm_command_menu_id(wparam: usize, lparam: isize) -> Option<u16> {
+    let notify_code = (wparam >> 16) as u16;
+    let id = (wparam & 0xFFFF) as u16;
+    if notify_code == 0 && lparam == 0 && id != 0 {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// 格式化 Win32 菜单项标签:转义标签中的字面 `&` 以免误触发助记符,并按 `\t` 追加快捷键提示。
+#[must_use]
+pub fn format_menu_label(label: &str, shortcut: Option<&str>) -> String {
+    let escaped = label.replace('&', "&&");
+    match shortcut.filter(|s| !s.is_empty()) {
+        Some(s) => format!("{escaped}\t{s}"),
+        None => escaped,
+    }
+}
+
+/// 将 Win32 DPI 换算为逻辑缩放因子(`0` 回退为 `1.0`,避免除零)。
+#[must_use]
+pub fn scale_from_dpi(dpi: u32) -> f32 {
+    let eff = if dpi == 0 { DEFAULT_DPI } else { dpi };
+    eff as f32 / DEFAULT_DPI as f32
+}
+
+/// 将逻辑像素尺寸按 DPI 换算为物理像素(四舍五入,零值保持为 `0`,正值至少 `1`)。
+#[must_use]
+pub fn logical_to_physical(v: u32, dpi: u32) -> u32 {
+    if v == 0 {
+        return 0;
+    }
+    let eff = if dpi == 0 { DEFAULT_DPI } else { dpi };
+    let scaled = (f64::from(v) * f64::from(eff) / f64::from(DEFAULT_DPI)).round();
+    scaled.clamp(1.0, u32::MAX as f64) as u32
+}
+
+/// 将有符号物理像素坐标按 DPI 换算为逻辑像素(支持多屏负坐标)。
+#[must_use]
+pub fn physical_to_logical(px: i32, dpi: u32) -> f32 {
+    px as f32 / scale_from_dpi(dpi)
+}
+
+/// 解析 `ImmGetCompositionStringW` 返回的字节长度。
+///
+/// `bytes < 0` 表示无数据或错误(`None`);`bytes == 0` 返回 `Some(0)` 以表示空预编辑串,
+/// 让退格删光预编辑字符时能够及时清空组合态。
+#[must_use]
+pub const fn classify_imm_buffer_bytes(bytes: i32) -> Option<usize> {
+    if bytes < 0 {
+        None
+    } else {
+        Some((bytes as usize) / 2)
+    }
+}
+
+/// `WM_IME_ENDCOMPOSITION` 结束组合时决定是否发出取消事件。
+///
+/// 返回 `true` 表示本次结束未经过 `GCS_RESULTSTR` 提交,应发出 `Cancel`;
+/// 无论返回值如何都会将 `ime_committed` 复位为 `false`。
+#[must_use]
+pub const fn take_ime_end_should_cancel(ime_committed: &mut bool) -> bool {
+    let committed = *ime_committed;
+    *ime_committed = false;
+    !committed
+}
+
+/// 将 [`NativeBackdrop`] 映射为 Windows 11 `DWM_SYSTEMBACKDROP_TYPE` 枚举值。
+#[must_use]
+pub const fn dwm_backdrop_value(backdrop: NativeBackdrop) -> i32 {
+    match backdrop {
+        NativeBackdrop::None => 1,
+        NativeBackdrop::Mica => 2,
+        NativeBackdrop::Acrylic => 3,
+    }
+}
 
 /// 从 4 个修饰键状态构造跨端 [`KeyModifiers`]。
 #[must_use]
@@ -104,6 +501,35 @@ impl Utf16CharDecoder {
     }
 }
 
+/// 按窗口句柄解析 IME 光标矩形:优先返回窗口专属值,缺失时回退默认值。
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn resolve_ime_cursor_rect(
+    rects: &BTreeMap<isize, ImeCursorRect>,
+    default_rect: Option<ImeCursorRect>,
+    hwnd: isize,
+) -> Option<ImeCursorRect> {
+    rects.get(&hwnd).copied().or(default_rect)
+}
+
+/// 将 IME 光标矩形解析为候选窗左上角锚点 `(x, y + height)`;任一分量非有限时返回 `None`。
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn ime_caret_point(rect: ImeCursorRect) -> Option<(i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.height.is_finite()
+        || !(rect.y + rect.height).is_finite()
+    {
+        return None;
+    }
+    // Use f64 so i32::MAX stays exact (i32::MAX as f32 rounds up to 2^31).
+    let clamp_i32 = |v: f64| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let x = clamp_i32(f64::from(rect.x));
+    let y = clamp_i32(f64::from(rect.y) + f64::from(rect.height));
+    Some((x, y))
+}
+
 /// 判断消息泵产出的事件是否应保留(`Close` 在窗口句柄移出表后仍须投递)。
 #[cfg(any(windows, test))]
 #[must_use]
@@ -187,5 +613,340 @@ mod tests {
         let live = [(3u64 << 32) | 9];
         assert!(map_uia_invoke_to_semantic_action(live[0], &live).is_some());
         assert!(map_uia_invoke_to_semantic_action((7u64 << 32) | 1, &live).is_none());
+    }
+
+    #[test]
+    fn hidpi_helpers_convert_logical_and_physical_consistently() {
+        assert!((scale_from_dpi(0) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(96) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(120) - 1.25).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(144) - 1.5).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(192) - 2.0).abs() < f32::EPSILON);
+
+        assert_eq!(logical_to_physical(0, 192), 0);
+        assert_eq!(logical_to_physical(100, 0), 100);
+        assert_eq!(logical_to_physical(100, 96), 100);
+        assert_eq!(logical_to_physical(100, 120), 125);
+        assert_eq!(logical_to_physical(100, 144), 150);
+        assert_eq!(logical_to_physical(800, 168), 1400);
+        assert_eq!(logical_to_physical(100, 192), 200);
+        assert_eq!(logical_to_physical(u32::MAX, 192), u32::MAX);
+
+        assert!((physical_to_logical(300, 0) - 300.0).abs() < f32::EPSILON);
+        assert!((physical_to_logical(300, 192) - 150.0).abs() < f32::EPSILON);
+        assert!((physical_to_logical(-150, 144) - (-100.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn ime_empty_preedit_and_end_composition_commit_vs_cancel() {
+        // Error codes (< 0) return None, while 0 explicitly yields empty preedit length.
+        assert_eq!(classify_imm_buffer_bytes(-2), None);
+        assert_eq!(classify_imm_buffer_bytes(-1), None);
+        assert_eq!(classify_imm_buffer_bytes(0), Some(0));
+        assert_eq!(classify_imm_buffer_bytes(6), Some(3));
+
+        // Normal commit suppresses spurious Cancel and resets flag for next session.
+        let mut ime_committed = true;
+        assert!(!take_ime_end_should_cancel(&mut ime_committed));
+        assert!(!ime_committed);
+
+        // Uncommitted end emits Cancel.
+        assert!(take_ime_end_should_cancel(&mut ime_committed));
+        assert!(!ime_committed);
+    }
+
+    #[test]
+    fn dwm_backdrop_values_match_win11_constants() {
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::None), 1);
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::Mica), 2);
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::Acrylic), 3);
+    }
+
+    #[test]
+    fn setting_change_classification_and_event_generation_cover_all_axes() {
+        assert!(decode_apps_use_light_theme(0));
+        assert!(!decode_apps_use_light_theme(1));
+
+        let theme = classify_setting_change(0, Some("immersivecolorset"));
+        assert_eq!(
+            theme,
+            SettingChangeFlags {
+                theme: true,
+                high_contrast: false,
+                reduced_motion: false,
+            }
+        );
+        assert_eq!(
+            setting_change_events(theme, true, false, false),
+            vec![EnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark)]
+        );
+
+        let hc = classify_setting_change(SPI_SETHIGHCONTRAST_CODE, None);
+        assert!(hc.high_contrast && !hc.theme && !hc.reduced_motion);
+        assert_eq!(
+            setting_change_events(hc, false, true, false),
+            vec![EnvironmentEvent::Signal(
+                EnvironmentSignal::ContrastModeChanged(ContrastMode::ForcedColors)
+            )]
+        );
+
+        let hc_name = classify_setting_change(0, Some("HighContrast"));
+        assert!(hc_name.high_contrast);
+
+        let rm = classify_setting_change(SPI_SETCLIENTAREAANIMATION_CODE, None);
+        assert!(rm.reduced_motion && !rm.theme && !rm.high_contrast);
+        assert_eq!(
+            setting_change_events(rm, false, false, true),
+            vec![EnvironmentEvent::Signal(
+                EnvironmentSignal::ReducedMotionChanged(true)
+            )]
+        );
+
+        let rm_legacy = classify_setting_change(SPI_SETANIMATION_CODE, None);
+        assert!(rm_legacy.reduced_motion);
+
+        let unrelated = classify_setting_change(0, Some("Environment"));
+        assert!(!unrelated.any());
+        assert!(setting_change_events(unrelated, true, true, true).is_empty());
+        assert!(!classify_setting_change(0, None).any());
+    }
+
+    #[test]
+    fn bounded_env_queue_drops_oldest_in_fifo_order() {
+        let mut queue = VecDeque::new();
+        for idx in 0..(MAX_ENV_EVENT_QUEUE + 5) {
+            push_bounded_fifo(&mut queue, idx, MAX_ENV_EVENT_QUEUE);
+        }
+        assert_eq!(queue.len(), MAX_ENV_EVENT_QUEUE);
+        assert_eq!(queue.front().copied(), Some(5));
+        assert_eq!(queue.back().copied(), Some(MAX_ENV_EVENT_QUEUE + 4));
+
+        let mut zero_cap = VecDeque::new();
+        push_bounded_fifo(&mut zero_cap, 1, 0);
+        assert!(zero_cap.is_empty());
+    }
+
+    #[test]
+    fn wm_command_menu_id_and_label_formatting_behave_safely() {
+        assert_eq!(decode_wm_command_menu_id(0x0000_002A, 0), Some(42));
+        // Accelerator (HIWORD == 1), control lparam != 0, and id == 0 must be ignored.
+        assert_eq!(decode_wm_command_menu_id(0x0001_002A, 0), None);
+        assert_eq!(decode_wm_command_menu_id(0x0000_002A, 0x1234), None);
+        assert_eq!(decode_wm_command_menu_id(0x0000_0000, 0), None);
+
+        assert_eq!(format_menu_label("Save", None), "Save");
+        assert_eq!(format_menu_label("Save & Exit", Some("")), "Save && Exit");
+        assert_eq!(
+            format_menu_label("Save & Exit", Some("Ctrl+S")),
+            "Save && Exit\tCtrl+S"
+        );
+    }
+
+    #[test]
+    fn uia_control_type_id_maps_all_roles_and_falls_back_to_group() {
+        let cases = [
+            (Role::Button as u8, 50000),
+            (Role::TextInput as u8, 50004),
+            (Role::Switch as u8, 50000),
+            (Role::Checkbox as u8, 50002),
+            (Role::Radio as u8, 50013),
+            (Role::Link as u8, 50005),
+            (Role::Slider as u8, 50015),
+            (Role::Tab as u8, 50019),
+            (Role::TabPanel as u8, 50033),
+            (Role::Dialog as u8, 50032),
+            (Role::Image as u8, 50006),
+            (Role::Text as u8, 50020),
+            (Role::Heading as u8, 50020),
+            (Role::List as u8, 50008),
+            (Role::ListItem as u8, 50007),
+            (Role::Navigation as u8, 50026),
+            (Role::Generic as u8, 50026),
+            (Role::ProgressBar as u8, 50012),
+            (Role::Alert as u8, 50026),
+            (Role::Menu as u8, 50009),
+            (Role::MenuItem as u8, 50011),
+            (Role::Tree as u8, 50023),
+            (Role::Grid as u8, 50028),
+            (Role::ComboBox as u8, 50003),
+            (Role::Tooltip as u8, 50022),
+            (Role::TabList as u8, 50018),
+            (Role::Status as u8, 50017),
+            (255u8, 50026),
+        ];
+        for (role, expected) in cases {
+            assert_eq!(uia_control_type_id(role), expected, "role={role}");
+        }
+    }
+
+    #[test]
+    fn win32_host_ax_state_merges_v3_updates_rejects_corrupt_and_bounds_actions() {
+        use forma_kernel::{AccessibilityTree, Rect};
+
+        let mut tree = AccessibilityTree::default();
+        let n1 = NodeId {
+            index: 1,
+            generation: 2,
+        };
+        let n2 = NodeId {
+            index: 2,
+            generation: 3,
+        };
+        let packed1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+        let packed2 = (u64::from(n2.index) << 32) | u64::from(n2.generation);
+
+        tree.register(n1, Role::Button, "Save").unwrap();
+        tree.update_rect(
+            n1,
+            Rect {
+                x: 4.0,
+                y: 8.0,
+                width: 80.0,
+                height: 32.0,
+            },
+        )
+        .unwrap();
+        tree.register(n2, Role::TextInput, "Search").unwrap();
+        tree.set_focus(Some(n2)).unwrap();
+        let initial = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        let mut state = Win32HostAxState::new();
+        let delta = state.apply_accesskit(&initial).expect("valid v3");
+        assert!(delta.layout_changed);
+        assert!(delta.focus_changed);
+        assert_eq!(state.focus(), Some(packed2));
+        let focused = state.focused_element().expect("focused element");
+        assert_eq!(focused.id, packed2);
+        assert_eq!(focused.control_type_id, 50004);
+        assert_eq!(focused.name, "Search");
+        assert!(focused.enabled);
+        let btn = state
+            .elements()
+            .into_iter()
+            .find(|e| e.id == packed1)
+            .unwrap();
+        assert_eq!(btn.control_type_id, 50000);
+        assert_eq!(btn.rect, Some([4.0, 8.0, 80.0, 32.0]));
+
+        // Corrupt payload must return Err without mutating existing state.
+        assert!(matches!(
+            state.apply_accesskit(&[0xFF, 0x00]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(state.elements().len(), 2);
+        assert_eq!(state.focus(), Some(packed2));
+
+        // Removing the focused node clears focus and emits both delta flags.
+        tree.unregister(n2).unwrap();
+        let remove = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let delta2 = state.apply_accesskit(&remove).expect("remove v3");
+        assert!(delta2.layout_changed);
+        assert!(delta2.focus_changed);
+        assert_eq!(state.focus(), None);
+        assert_eq!(state.elements().len(), 1);
+
+        // Bounded FIFO of 256 semantic actions drops oldest and filters stale IDs.
+        for i in 0..(MAX_AX_ACTION_QUEUE + 4) {
+            let target = if i == MAX_AX_ACTION_QUEUE + 3 {
+                packed2 // stale removed node
+            } else {
+                packed1
+            };
+            state.push_semantic_action(target, AxAction::Press);
+        }
+        let actions = state.take_semantic_actions(&[packed1]);
+        assert_eq!(actions.len(), MAX_AX_ACTION_QUEUE - 1);
+        assert!(
+            actions
+                .iter()
+                .all(|(id, a)| *id == n1 && *a == AxAction::Press)
+        );
+        assert!(state.take_semantic_actions(&[packed1]).is_empty());
+
+        state.clear();
+        assert!(state.elements().is_empty());
+        assert_eq!(state.focus(), None);
+    }
+
+    #[test]
+    fn resolve_ime_cursor_rect_prefers_window_entry_and_falls_back_to_default() {
+        let default_rect = ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        let win_a_rect = ImeCursorRect {
+            x: 120.0,
+            y: 240.0,
+            width: 3.0,
+            height: 18.0,
+        };
+        let mut rects = BTreeMap::new();
+        assert_eq!(resolve_ime_cursor_rect(&rects, None, 0x1001), None);
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1001),
+            Some(default_rect)
+        );
+        rects.insert(0x1001, win_a_rect);
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1001),
+            Some(win_a_rect)
+        );
+        assert_eq!(
+            resolve_ime_cursor_rect(&rects, Some(default_rect), 0x1002),
+            Some(default_rect)
+        );
+        assert_eq!(resolve_ime_cursor_rect(&rects, None, 0x1002), None);
+    }
+
+    #[test]
+    fn ime_caret_point_rejects_non_finite_and_rounds_clamped_coordinates() {
+        assert_eq!(
+            ime_caret_point(ImeCursorRect {
+                x: 12.6,
+                y: 20.2,
+                width: 2.0,
+                height: 18.4,
+            }),
+            Some((13, 39))
+        );
+        assert_eq!(
+            ime_caret_point(ImeCursorRect {
+                x: -1e20,
+                y: 1e20,
+                width: 1.0,
+                height: 0.0,
+            }),
+            Some((i32::MIN, i32::MAX))
+        );
+        for bad in [
+            ImeCursorRect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 1.0,
+                height: 10.0,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: f32::INFINITY,
+                width: 1.0,
+                height: 10.0,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: f32::NEG_INFINITY,
+            },
+            ImeCursorRect {
+                x: 0.0,
+                y: f32::MAX,
+                width: 1.0,
+                height: f32::MAX,
+            },
+        ] {
+            assert_eq!(ime_caret_point(bad), None);
+        }
     }
 }

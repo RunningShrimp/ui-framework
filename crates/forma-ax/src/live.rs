@@ -12,7 +12,10 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use forma_kernel::FormaError;
@@ -31,10 +34,22 @@ use crate::{AxContext, AxServer, GovernedSession, SessionProfile};
 pub const SSE_MIN_INTERVAL_NS: u64 = 33_333_333;
 /// 单次 `poll_once` 最多处理的 HTTP 请求尝试数(保护 UI 帧预算)。
 const MAX_REQUESTS_PER_POLL: usize = 16;
+/// Maximum number of parsed, authenticated requests buffered off the UI thread.
+const MAX_PENDING_REQUESTS: usize = 32;
+/// Maximum number of JSON-RPC lines permitted inside a single HTTP `POST` body.
+const MAX_RPC_LINES_PER_BODY: usize = 16;
+/// Maximum concurrent off-thread HTTP reader workers.
+const MAX_IN_FLIGHT_READERS: usize = 16;
 /// Maximum number of concurrent SSE subscriber streams.
 const MAX_SSE_CLIENTS: usize = 8;
 /// 单条连接读写超时(毫秒)。
 const IO_TIMEOUT: Duration = Duration::from_millis(200);
+/// Idle sleep for the background accept loop (bounds shutdown latency without spinning).
+const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(2);
+/// Maximum time a background reader thread waits for the UI thread to answer an RPC.
+const REPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Poll slice while waiting for an RPC reply so shutdown exits promptly.
+const REPLY_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Configuration for [`LiveAxBridge::from_config`].
 #[derive(Clone, Debug)]
@@ -172,31 +187,82 @@ impl Write for ClientStream {
     }
 }
 
+#[cfg(unix)]
+struct UnixSocketIdentity {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+enum PendingItem {
+    Rpc {
+        lines: Vec<String>,
+        reply_tx: SyncSender<Vec<u8>>,
+    },
+    Sse {
+        stream: ClientStream,
+    },
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+struct ReaderCtx {
+    bearer_token: Arc<str>,
+    expected_host: Arc<str>,
+    tx: SyncSender<PendingItem>,
+    async_signal: Arc<Mutex<Option<AsyncSignal>>>,
+    shutdown: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+}
+
 /// 实时应用挂载的非阻塞回环 HTTP / Unix Domain Socket MCP 桥。
 pub struct LiveAxBridge {
-    tcp_listener: Option<TcpListener>,
     local_addr: Option<SocketAddr>,
-    #[cfg(unix)]
-    unix_listener: Option<std::os::unix::net::UnixListener>,
     unix_socket_path: Option<PathBuf>,
-    bearer_token: String,
+    #[cfg(unix)]
+    unix_socket_id: Option<UnixSocketIdentity>,
     session: GovernedSession,
     sse_clients: Vec<ClientStream>,
     projector: CompactProjector,
     has_baseline: bool,
     semantics_gen: u64,
     last_sse_emit_ns: Option<u64>,
-    async_signal: Option<AsyncSignal>,
-    pending_tcp: Option<TcpStream>,
-    #[cfg(unix)]
-    pending_unix: Option<std::os::unix::net::UnixStream>,
+    async_signal: Arc<Mutex<Option<AsyncSignal>>>,
+    rx: Receiver<PendingItem>,
+    peeked: Option<PendingItem>,
+    shutdown: Arc<AtomicBool>,
+    listener_thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+fn remove_owned_unix_socket(id: &UnixSocketIdentity) {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if let Ok(meta) = std::fs::symlink_metadata(&id.path)
+        && meta.file_type().is_socket()
+        && meta.dev() == id.dev
+        && meta.ino() == id.ino
+    {
+        let _ = std::fs::remove_file(&id.path);
+    }
 }
 
 impl Drop for LiveAxBridge {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.listener_thread.take() {
+            let _ = handle.join();
+        }
         #[cfg(unix)]
-        if let Some(path) = self.unix_socket_path.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(id) = self.unix_socket_id.take() {
+            remove_owned_unix_socket(&id);
         }
     }
 }
@@ -270,12 +336,12 @@ impl LiveAxBridge {
         };
 
         #[cfg(unix)]
-        let (unix_listener, unix_socket_path) = match cfg.unix_socket {
+        let (unix_listener, unix_socket_path, unix_socket_id) = match cfg.unix_socket {
             Some(path) => {
-                let listener = bind_unix_socket(&path)?;
-                (Some(listener), Some(path))
+                let (listener, identity) = bind_unix_socket(&path)?;
+                (Some(listener), Some(path), Some(identity))
             }
-            None => (None, None),
+            None => (None, None, None),
         };
 
         #[cfg(not(unix))]
@@ -289,35 +355,73 @@ impl LiveAxBridge {
             None
         };
 
+        let expected_host: Arc<str> = local_addr
+            .map_or_else(String::new, |addr| addr.to_string())
+            .into();
+        let (tx, rx) = mpsc::sync_channel::<PendingItem>(MAX_PENDING_REQUESTS);
+        let async_signal: Arc<Mutex<Option<AsyncSignal>>> = Arc::new(Mutex::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reader_ctx = ReaderCtx {
+            bearer_token: cfg.bearer_token.into(),
+            expected_host,
+            tx,
+            async_signal: Arc::clone(&async_signal),
+            shutdown: Arc::clone(&shutdown),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let listener_thread = match std::thread::Builder::new()
+            .name("forma-ax-live".into())
+            .spawn(move || {
+                accept_loop(
+                    tcp_listener,
+                    #[cfg(unix)]
+                    unix_listener,
+                    reader_ctx,
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                #[cfg(unix)]
+                if let Some(id) = unix_socket_id.as_ref() {
+                    remove_owned_unix_socket(id);
+                }
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("spawn live ax listener thread failed: {err}"),
+                });
+            }
+        };
+
         let session = GovernedSession::new(AxServer::new(), 0)
             .with_profile(cfg.profile)
             .with_actor("live-mcp")
             .with_session_name("live");
 
         Ok(Self {
-            tcp_listener,
             local_addr,
-            #[cfg(unix)]
-            unix_listener,
             unix_socket_path,
-            bearer_token: cfg.bearer_token,
+            #[cfg(unix)]
+            unix_socket_id,
             session,
             sse_clients: Vec::new(),
             projector: CompactProjector::default(),
             has_baseline: false,
             semantics_gen: 0,
             last_sse_emit_ns: None,
-            async_signal: None,
-            pending_tcp: None,
-            #[cfg(unix)]
-            pending_unix: None,
+            async_signal,
+            rx,
+            peeked: None,
+            shutdown,
+            listener_thread: Some(listener_thread),
         })
     }
 
-    /// Attach a lock-free [`AsyncSignal`] fired by [`Self::poll_wakeup`] when a client connects.
+    /// Attach a lock-free [`AsyncSignal`] fired when an authenticated request is queued.
     #[must_use]
-    pub fn with_async_signal(mut self, signal: AsyncSignal) -> Self {
-        self.async_signal = Some(signal);
+    pub fn with_async_signal(self, signal: AsyncSignal) -> Self {
+        if let Ok(mut guard) = self.async_signal.lock() {
+            *guard = Some(signal);
+        }
         self
     }
 
@@ -350,31 +454,17 @@ impl LiveAxBridge {
         self.unix_socket_path.clone()
     }
 
-    /// Non-blocking readiness check: peeks/accepts one pending connection without needing
+    /// Non-blocking readiness check: peeks one queued authenticated request without needing
     /// an [`AxContext`], and triggers [`AsyncSignal::send`] if attached.
     pub fn poll_wakeup(&mut self) -> bool {
-        let mut ready = self.pending_tcp.is_some();
-        #[cfg(unix)]
+        if self.peeked.is_none()
+            && let Ok(item) = self.rx.try_recv()
         {
-            ready |= self.pending_unix.is_some();
+            self.peeked = Some(item);
         }
-        if !ready
-            && let Some(listener) = self.tcp_listener.as_ref()
-            && let Ok((stream, _peer)) = listener.accept()
-        {
-            self.pending_tcp = Some(stream);
-            ready = true;
-        }
-        #[cfg(unix)]
-        if !ready
-            && let Some(listener) = self.unix_listener.as_ref()
-            && let Ok((stream, _peer)) = listener.accept()
-        {
-            self.pending_unix = Some(stream);
-            ready = true;
-        }
-        if ready && let Some(signal) = self.async_signal.as_ref() {
-            signal.send();
+        let ready = self.peeked.is_some();
+        if ready {
+            notify_signal(&self.async_signal);
         }
         ready
     }
@@ -434,83 +524,56 @@ impl LiveAxBridge {
         Some(event)
     }
 
-    /// 非阻塞排空最多 [`MAX_REQUESTS_PER_POLL`] 条待处理 HTTP MCP 请求,
-    /// 返回本次成功响应的请求数。
+    /// 非阻塞排空最多 [`MAX_REQUESTS_PER_POLL`] 条已解析且通过鉴权的请求;
+    /// 绝不在 UI 线程阻塞于网络读/写。
     pub fn poll_once(&mut self, ctx: &mut AxContext<'_>) -> Result<usize, FormaError> {
-        let mut attempts = 0usize;
         let mut served = 0usize;
-        while attempts < MAX_REQUESTS_PER_POLL {
-            let Some(stream) = self.next_connection() else {
+        for _ in 0..MAX_REQUESTS_PER_POLL {
+            let item = self.peeked.take().or_else(|| self.rx.try_recv().ok());
+            let Some(item) = item else {
                 break;
             };
-            attempts += 1;
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            if self.handle_connection(stream, ctx) {
-                served += 1;
+            match item {
+                PendingItem::Rpc { lines, reply_tx } => {
+                    let mut replies = Vec::new();
+                    for line in &lines {
+                        if let Some(reply) = self.session.handle_request(ctx, line) {
+                            replies.push(reply);
+                        }
+                    }
+                    let out = if replies.len() == 1 {
+                        replies.pop().unwrap_or_default()
+                    } else if replies.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        replies.join("\n")
+                    };
+                    let _ = reply_tx.try_send(out.into_bytes());
+                    served += 1;
+                }
+                PendingItem::Sse { mut stream } => {
+                    if self.sse_clients.len() >= MAX_SSE_CLIENTS {
+                        self.prune_sse_clients();
+                    }
+                    let _ = stream.set_nonblocking(true);
+                    if self.sse_clients.len() >= MAX_SSE_CLIENTS {
+                        let _ = stream.write_all(&response(
+                            "503 Service Unavailable",
+                            br#"{"error":"too many sse clients"}"#,
+                        ));
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    if stream.write_all(&sse_headers()).is_err() || stream.flush().is_err() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    self.sse_clients.push(stream);
+                    served += 1;
+                }
             }
         }
         Ok(served)
-    }
-
-    fn next_connection(&mut self) -> Option<ClientStream> {
-        if let Some(stream) = self.pending_tcp.take() {
-            return Some(ClientStream::Tcp(stream));
-        }
-        #[cfg(unix)]
-        if let Some(stream) = self.pending_unix.take() {
-            return Some(ClientStream::Unix(stream));
-        }
-        if let Some(listener) = self.tcp_listener.as_ref()
-            && let Ok((stream, _peer)) = listener.accept()
-        {
-            return Some(ClientStream::Tcp(stream));
-        }
-        #[cfg(unix)]
-        if let Some(listener) = self.unix_listener.as_ref()
-            && let Ok((stream, _peer)) = listener.accept()
-        {
-            return Some(ClientStream::Unix(stream));
-        }
-        None
-    }
-
-    fn check_request_guards(
-        &self,
-        stream: &ClientStream,
-        req: &crate::http::HttpRequest,
-    ) -> Option<(&'static str, &'static [u8])> {
-        let expected_host = self
-            .local_addr
-            .map_or_else(String::new, |addr| addr.to_string());
-        let result = if !stream.is_tcp() && req.header("host").is_none() {
-            // Unix socket clients may omit `Host`; supply a loopback sentinel matching
-            // `expected_host` so port, Origin, and Bearer guards still run through
-            // `validate_http_request`.
-            let mut synthetic = req.clone();
-            let sentinel = if expected_host.is_empty() {
-                "127.0.0.1".to_owned()
-            } else {
-                expected_host.clone()
-            };
-            synthetic.headers.push(("host".to_owned(), sentinel));
-            validate_http_request(&synthetic, &self.bearer_token, &expected_host)
-        } else {
-            validate_http_request(req, &self.bearer_token, &expected_host)
-        };
-        match result {
-            Ok(()) => None,
-            Err((401, _)) => Some((
-                "401 Unauthorized",
-                br#"{"error":"missing or invalid bearer token"}"#,
-            )),
-            Err((403, "origin not allowed")) => {
-                Some(("403 Forbidden", br#"{"error":"origin not allowed"}"#))
-            }
-            Err((403, _)) => Some(("403 Forbidden", br#"{"error":"host must be loopback"}"#)),
-            Err(_) => Some(("403 Forbidden", br#"{"error":"forbidden"}"#)),
-        }
     }
 
     fn prune_sse_clients(&mut self) {
@@ -526,131 +589,278 @@ impl LiveAxBridge {
             client.write_all(b": keepalive\n\n").is_ok()
         });
     }
+}
 
-    fn handle_connection(&mut self, mut stream: ClientStream, ctx: &mut AxContext<'_>) -> bool {
-        let deadline = std::time::Instant::now() + IO_TIMEOUT;
-        let max_total = MAX_HEADER_BYTES
-            .saturating_add(MAX_BODY_BYTES)
-            .saturating_add(4);
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
+fn notify_signal(slot: &Arc<Mutex<Option<AsyncSignal>>>) {
+    if let Ok(guard) = slot.lock()
+        && let Some(signal) = guard.as_ref()
+    {
+        signal.send();
+    }
+}
+
+fn try_acquire_reader(in_flight: &Arc<AtomicUsize>) -> Option<InFlightGuard> {
+    let mut cur = in_flight.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_IN_FLIGHT_READERS {
+            return None;
+        }
+        match in_flight.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(InFlightGuard(Arc::clone(in_flight))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn accept_loop(
+    tcp_listener: Option<TcpListener>,
+    #[cfg(unix)] unix_listener: Option<std::os::unix::net::UnixListener>,
+    ctx: ReaderCtx,
+) {
+    while !ctx.shutdown.load(Ordering::Acquire) {
+        let mut accepted = false;
+        if let Some(listener) = tcp_listener.as_ref()
+            && let Ok((stream, _peer)) = listener.accept()
+        {
+            accepted = true;
+            dispatch_reader(ClientStream::Tcp(stream), ctx.clone());
+        }
+        #[cfg(unix)]
+        if let Some(listener) = unix_listener.as_ref()
+            && let Ok((stream, _peer)) = listener.accept()
+        {
+            accepted = true;
+            dispatch_reader(ClientStream::Unix(stream), ctx.clone());
+        }
+        if !accepted {
+            std::thread::sleep(LISTENER_IDLE_SLEEP);
+        }
+    }
+}
+
+fn dispatch_reader(mut stream: ClientStream, ctx: ReaderCtx) {
+    let Some(guard) = try_acquire_reader(&ctx.in_flight) else {
+        let _ = stream.set_nonblocking(true);
+        let _ = stream.write_all(&response(
+            "503 Service Unavailable",
+            br#"{"error":"too many concurrent connections"}"#,
+        ));
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("forma-ax-reader".into())
+        .spawn(move || handle_incoming_connection(stream, ctx, guard));
+}
+
+fn check_request_guards(
+    stream: &ClientStream,
+    req: &crate::http::HttpRequest,
+    expected_host: &str,
+    bearer_token: &str,
+) -> Option<(&'static str, &'static [u8])> {
+    let result = if !stream.is_tcp() && req.header("host").is_none() {
+        // Unix socket clients may omit `Host`; supply a loopback sentinel matching
+        // `expected_host` so port, Origin, and Bearer guards still run through
+        // `validate_http_request`.
+        let mut synthetic = req.clone();
+        let sentinel = if expected_host.is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            expected_host.to_owned()
+        };
+        synthetic.headers.push(("host".to_owned(), sentinel));
+        validate_http_request(&synthetic, bearer_token, expected_host)
+    } else {
+        validate_http_request(req, bearer_token, expected_host)
+    };
+    match result {
+        Ok(()) => None,
+        Err((401, _)) => Some((
+            "401 Unauthorized",
+            br#"{"error":"missing or invalid bearer token"}"#,
+        )),
+        Err((403, "origin not allowed")) => {
+            Some(("403 Forbidden", br#"{"error":"origin not allowed"}"#))
+        }
+        Err((403, _)) => Some(("403 Forbidden", br#"{"error":"host must be loopback"}"#)),
+        Err(_) => Some(("403 Forbidden", br#"{"error":"forbidden"}"#)),
+    }
+}
+
+fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: InFlightGuard) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+    let deadline = std::time::Instant::now() + IO_TIMEOUT;
+    let max_total = MAX_HEADER_BYTES
+        .saturating_add(MAX_BODY_BYTES)
+        .saturating_add(4);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if ctx.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            send_reply(
+                &mut stream,
+                "408 Request Timeout",
+                br#"{"error":"request timed out"}"#,
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_total {
+                    send_reply(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        br#"{"error":"request too large"}"#,
+                    );
+                    return;
+                }
+                if matches!(parse_request(&buf), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
                 send_reply(
                     &mut stream,
                     "408 Request Timeout",
                     br#"{"error":"request timed out"}"#,
                 );
-                return false;
+                return;
             }
-            let _ = stream.set_read_timeout(Some(remaining));
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > max_total {
-                        send_reply(
-                            &mut stream,
-                            "413 Payload Too Large",
-                            br#"{"error":"request too large"}"#,
-                        );
-                        return false;
-                    }
-                    if matches!(parse_request(&buf), Ok(Some(_)) | Err(_)) {
-                        break;
-                    }
-                }
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    send_reply(
-                        &mut stream,
-                        "408 Request Timeout",
-                        br#"{"error":"request timed out"}"#,
-                    );
-                    return false;
-                }
-                Err(_) => return false,
-            }
+            Err(_) => return,
         }
-        let req = match parse_request(&buf) {
-            Ok(Some((req, _))) => req,
-            _ => {
-                send_reply(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"invalid http request"}"#,
-                );
-                return false;
-            }
-        };
-        if req.method == "GET" && path_without_query(&req.path) == "/events" {
-            if let Some((status, body)) = self.check_request_guards(&stream, &req) {
-                send_reply(&mut stream, status, body);
-                return false;
-            }
-            if self.sse_clients.len() >= MAX_SSE_CLIENTS {
-                self.prune_sse_clients();
-            }
-            if self.sse_clients.len() >= MAX_SSE_CLIENTS {
-                send_reply(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    br#"{"error":"too many sse clients"}"#,
-                );
-                return false;
-            }
-            if stream.write_all(&sse_headers()).is_err() || stream.flush().is_err() {
-                let _ = stream.shutdown(Shutdown::Both);
-                return false;
-            }
-            let _ = stream.set_nonblocking(true);
-            self.sse_clients.push(stream);
-            return true;
-        }
-        if req.method == "GET" {
-            send_reply(&mut stream, "404 Not Found", br#"{"error":"not found"}"#);
-            return false;
-        }
-        if req.method != "POST" {
-            send_reply(
-                &mut stream,
-                "405 Method Not Allowed",
-                br#"{"error":"POST or GET /events only"}"#,
-            );
-            return false;
-        }
-        if let Some((status, body)) = self.check_request_guards(&stream, &req) {
-            send_reply(&mut stream, status, body);
-            return false;
-        }
-        let Ok(body_str) = std::str::from_utf8(&req.body) else {
+    }
+    let req = match parse_request(&buf) {
+        Ok(Some((req, _))) => req,
+        _ => {
             send_reply(
                 &mut stream,
                 "400 Bad Request",
-                br#"{"error":"body must be UTF-8"}"#,
+                br#"{"error":"invalid http request"}"#,
             );
-            return false;
-        };
-        let mut replies = Vec::new();
-        for line in body_str.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Some(reply) = self.session.handle_request(ctx, line) {
-                replies.push(reply);
+            return;
+        }
+    };
+    // Enforce Host, Origin, and Bearer authentication BEFORE method/path routing so
+    // unauthenticated clients cannot probe valid routes via 404/405 distinctions.
+    if let Some((status, body)) =
+        check_request_guards(&stream, &req, &ctx.expected_host, &ctx.bearer_token)
+    {
+        send_reply(&mut stream, status, body);
+        return;
+    }
+    let path = path_without_query(&req.path);
+    if req.method == "GET" {
+        if path != "/events" {
+            send_reply(&mut stream, "404 Not Found", br#"{"error":"not found"}"#);
+            return;
+        }
+        match ctx.tx.try_send(PendingItem::Sse { stream }) {
+            Ok(()) => notify_signal(&ctx.async_signal),
+            Err(TrySendError::Full(PendingItem::Sse { mut stream }))
+            | Err(TrySendError::Disconnected(PendingItem::Sse { mut stream })) => {
+                send_reply(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    br#"{"error":"request queue full"}"#,
+                );
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
+        }
+        return;
+    }
+    if req.method != "POST" {
+        send_reply(
+            &mut stream,
+            "405 Method Not Allowed",
+            br#"{"error":"POST or GET /events only"}"#,
+        );
+        return;
+    }
+    if path != "/" && path != "/mcp" {
+        send_reply(&mut stream, "404 Not Found", br#"{"error":"not found"}"#);
+        return;
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        send_reply(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"body must be UTF-8"}"#,
+        );
+        return;
+    };
+    let lines: Vec<String> = body_str
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(MAX_RPC_LINES_PER_BODY + 1)
+        .map(str::to_owned)
+        .collect();
+    if lines.len() > MAX_RPC_LINES_PER_BODY {
+        send_reply(
+            &mut stream,
+            "413 Payload Too Large",
+            br#"{"error":"too many json-rpc lines"}"#,
+        );
+        return;
+    }
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if ctx
+        .tx
+        .try_send(PendingItem::Rpc { lines, reply_tx })
+        .is_err()
+    {
+        send_reply(
+            &mut stream,
+            "503 Service Unavailable",
+            br#"{"error":"request queue full"}"#,
+        );
+        return;
+    }
+    notify_signal(&ctx.async_signal);
+    let reply_deadline = std::time::Instant::now() + REPLY_WAIT_TIMEOUT;
+    loop {
+        match reply_rx.recv_timeout(REPLY_POLL_SLICE) {
+            Ok(bytes) => {
+                send_reply(&mut stream, "200 OK", &bytes);
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if ctx.shutdown.load(Ordering::Acquire)
+                    || std::time::Instant::now() >= reply_deadline
+                {
+                    send_reply(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        br#"{"error":"bridge unavailable"}"#,
+                    );
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                send_reply(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    br#"{"error":"bridge unavailable"}"#,
+                );
+                return;
             }
         }
-        let out = if replies.len() == 1 {
-            replies.pop().unwrap_or_default()
-        } else if replies.is_empty() {
-            "{}".to_owned()
-        } else {
-            replies.join("\n")
-        };
-        send_reply(&mut stream, "200 OK", out.as_bytes());
-        true
     }
 }
 
@@ -708,6 +918,106 @@ fn socket_parent_dir(path: &Path) -> &Path {
 }
 
 #[cfg(unix)]
+fn is_allowed_os_symlink(path: &Path, owner: u32) -> bool {
+    // Only top-level root-owned compatibility symlinks directly under `/`
+    // (e.g. macOS `/var -> private/var`, `/tmp -> private/tmp`) are permitted.
+    if owner != 0 {
+        return false;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return false;
+    };
+    let mut components = abs.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(_)),
+            None
+        )
+    )
+}
+
+#[cfg(unix)]
+fn validate_unix_ancestors(dir: &Path, my_uid: u32) -> Result<(), FormaError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let abs = if dir == Path::new(".") {
+        std::env::current_dir().map_err(|err| FormaError::InvalidOperation {
+            reason: format!("current_dir failed: {err}"),
+        })?
+    } else if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("current_dir failed: {err}"),
+            })?
+            .join(dir)
+    };
+    let mut cursor = abs.parent();
+    while let Some(ancestor) = cursor {
+        let meta =
+            std::fs::symlink_metadata(ancestor).map_err(|err| FormaError::InvalidOperation {
+                reason: format!(
+                    "stat unix socket ancestor {} failed: {err}",
+                    ancestor.display()
+                ),
+            })?;
+        let owner = meta.uid();
+        let mode = meta.permissions().mode();
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            // Allow only top-level root-owned OS compatibility symlinks directly under `/`
+            // (e.g. macOS /var -> private/var, /tmp -> private/tmp), rejecting deeper or
+            // non-root symlink ancestors even when running as uid 0.
+            if !is_allowed_os_symlink(ancestor, owner) {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is not an allowed top-level root symlink",
+                        ancestor.display()
+                    ),
+                });
+            }
+        } else if !ft.is_dir() {
+            return Err(FormaError::CapabilityDenied {
+                extension: "ax".into(),
+                reason: format!(
+                    "unix socket ancestor {} is not a directory",
+                    ancestor.display()
+                ),
+            });
+        } else {
+            if owner != 0 && owner != my_uid {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is not owned by root or current user",
+                        ancestor.display()
+                    ),
+                });
+            }
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is group/world writable without sticky bit (mode {mode:#o})",
+                        ancestor.display()
+                    ),
+                });
+            }
+        }
+        cursor = ancestor.parent();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn validate_unix_parent_dir(dir: &Path) -> Result<(), FormaError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -744,11 +1054,13 @@ fn validate_unix_parent_dir(dir: &Path) -> Result<(), FormaError> {
             ),
         });
     }
-    Ok(())
+    validate_unix_ancestors(dir, my_uid)
 }
 
 #[cfg(unix)]
-fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, FormaError> {
+fn bind_unix_socket(
+    path: &Path,
+) -> Result<(std::os::unix::net::UnixListener, UnixSocketIdentity), FormaError> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -757,6 +1069,86 @@ fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, For
     match std::fs::symlink_metadata(dir) {
         Ok(_) => validate_unix_parent_dir(dir)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Check nearest existing ancestor before creating missing subdirectories.
+            let mut probe = dir;
+            let (parent, meta) = loop {
+                let parent = match probe.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                match std::fs::symlink_metadata(parent) {
+                    Ok(meta) => break (parent, meta),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if parent == Path::new(".") || parent == probe {
+                            return Err(FormaError::InvalidOperation {
+                                reason: format!(
+                                    "stat unix socket ancestor {} failed: {e}",
+                                    parent.display()
+                                ),
+                            });
+                        }
+                        probe = parent;
+                    }
+                    Err(e) => {
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!(
+                                "stat unix socket ancestor {} failed: {e}",
+                                parent.display()
+                            ),
+                        });
+                    }
+                }
+            };
+            let ft = meta.file_type();
+            // Resolve only top-level root-owned OS compatibility symlinks (e.g. macOS
+            // /var -> private/var, /tmp -> private/tmp) before checking directory ownership
+            // and mode, since symlink mode is 0777 on Linux.
+            let dir_meta = if ft.is_symlink() {
+                if !is_allowed_os_symlink(parent, meta.uid()) {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "ax".into(),
+                        reason: format!(
+                            "unix socket ancestor {} is not an allowed top-level root symlink",
+                            parent.display()
+                        ),
+                    });
+                }
+                std::fs::metadata(parent).map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("stat unix socket ancestor {} failed: {e}", parent.display()),
+                })?
+            } else {
+                meta
+            };
+            if !dir_meta.file_type().is_dir() {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is not a directory",
+                        parent.display()
+                    ),
+                });
+            }
+            let dir_mode = dir_meta.permissions().mode();
+            if dir_mode & 0o022 != 0 && dir_mode & 0o1000 == 0 {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is group/world writable without sticky bit",
+                        parent.display()
+                    ),
+                });
+            }
+            let my_uid = probe_current_uid(parent)?;
+            if dir_meta.uid() != 0 && dir_meta.uid() != my_uid {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is not owned by root or current user",
+                        parent.display()
+                    ),
+                });
+            }
+            validate_unix_ancestors(parent, my_uid)?;
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -834,12 +1226,43 @@ fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, For
         let _ = std::fs::remove_file(path);
         return Err(err);
     }
-    listener
-        .set_nonblocking(true)
-        .map_err(|err| FormaError::InvalidOperation {
+    let canonical_dir = std::fs::canonicalize(dir).map_err(|err| {
+        let _ = std::fs::remove_file(path);
+        FormaError::InvalidOperation {
+            reason: format!(
+                "canonicalize unix socket dir {} failed: {err}",
+                dir.display()
+            ),
+        }
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        let _ = std::fs::remove_file(path);
+        FormaError::InvalidOperation {
+            reason: format!("unix socket path {} missing file name", path.display()),
+        }
+    })?;
+    let canonical_path = canonical_dir.join(file_name);
+    let sock_meta = std::fs::symlink_metadata(&canonical_path).map_err(|err| {
+        let _ = std::fs::remove_file(path);
+        FormaError::InvalidOperation {
+            reason: format!(
+                "stat bound unix socket {} failed: {err}",
+                canonical_path.display()
+            ),
+        }
+    })?;
+    let identity = UnixSocketIdentity {
+        path: canonical_path,
+        dev: sock_meta.dev(),
+        ino: sock_meta.ino(),
+    };
+    listener.set_nonblocking(true).map_err(|err| {
+        remove_owned_unix_socket(&identity);
+        FormaError::InvalidOperation {
             reason: format!("set_nonblocking on unix socket failed: {err}"),
-        })?;
-    Ok(listener)
+        }
+    })?;
+    Ok((listener, identity))
 }
 
 #[cfg(test)]
@@ -873,19 +1296,30 @@ mod tests {
         }
     }
 
-    fn send_http(addr: SocketAddr, host: &str, auth: Option<&str>, body: &str) -> String {
+    fn send_http_raw(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        host: &str,
+        auth: Option<&str>,
+        body: &str,
+    ) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
         let auth_hdr = auth
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
         let req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes()).unwrap();
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         resp
+    }
+
+    fn send_http(addr: SocketAddr, host: &str, auth: Option<&str>, body: &str) -> String {
+        send_http_raw(addr, "POST", "/mcp", host, auth, body)
     }
 
     #[test]
@@ -959,7 +1393,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !client.is_finished() && std::time::Instant::now() < deadline {
             total_served += bridge.poll_once(&mut ctx).unwrap();
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         let (bad_host, bad_auth, init, inspect) = client.join().unwrap();
         assert!(bad_host.starts_with("HTTP/1.1 403"), "{bad_host}");
@@ -1009,7 +1443,6 @@ mod tests {
         let unauth_req =
             format!("GET /events HTTP/1.1\r\nHost: {host}\r\nAccept: text/event-stream\r\n\r\n");
         unauth_stream.write_all(unauth_req.as_bytes()).unwrap();
-        bridge.poll_once(&mut ctx).unwrap();
         let mut unauth_resp = String::new();
         unauth_stream.read_to_string(&mut unauth_resp).unwrap();
         assert!(unauth_resp.starts_with("HTTP/1.1 401"), "{unauth_resp}");
@@ -1025,7 +1458,7 @@ mod tests {
         sse_stream.write_all(auth_req.as_bytes()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         while bridge.poll_once(&mut ctx).unwrap() == 0 && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
 
         // Seed baseline then mutate twice within 5 ms -> only 1 event emitted.
@@ -1240,13 +1673,24 @@ mod tests {
         let mut served = 0;
         while served < MAX_SSE_CLIENTS && std::time::Instant::now() < deadline {
             served += bridge.poll_once(&mut ctx).unwrap();
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
         assert_eq!(served, MAX_SSE_CLIENTS);
 
-        // Close all 8 clients so slots must be pruned before accepting the 9th.
+        // Close all 8 clients and deterministically poll pruning until slots release.
+        for stream in &streams {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         drop(streams);
-        thread::sleep(Duration::from_millis(20));
+        let prune_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while !bridge.sse_clients.is_empty() && std::time::Instant::now() < prune_deadline {
+            bridge.prune_sse_clients();
+            thread::yield_now();
+        }
+        assert!(
+            bridge.sse_clients.is_empty(),
+            "all closed SSE clients must prune"
+        );
 
         let mut ninth = TcpStream::connect(addr).unwrap();
         ninth
@@ -1255,7 +1699,7 @@ mod tests {
         ninth.write_all(req.as_bytes()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         while bridge.poll_once(&mut ctx).unwrap() == 0 && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
         let mut buf = [0u8; 256];
         let n = ninth.read(&mut buf).unwrap();
@@ -1301,7 +1745,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         while !bridge.poll_wakeup() && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
         }
 
         let _ = reactor.run_once(1_000_000, 0, None);
@@ -1337,12 +1781,12 @@ mod tests {
         .unwrap();
         let addr = bridge.local_addr();
 
-        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let connected_tx = std::sync::Arc::clone(&connected);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let barrier_tx = std::sync::Arc::clone(&barrier);
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            connected_tx.store(true, std::sync::atomic::Ordering::Release);
+            barrier_tx.wait();
             // Send 1 byte every 60ms (< 200ms per-read timeout) for ~600ms total.
             let payload = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n";
             for byte in payload.iter().take(10) {
@@ -1372,22 +1816,18 @@ mod tests {
             actions: &mut actions,
         };
 
-        while !connected.load(std::sync::atomic::Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(1));
-        }
-        // Let the kernel queue the loopback connection before calling poll_once once.
-        thread::sleep(Duration::from_millis(10));
+        barrier.wait();
         let start = std::time::Instant::now();
         assert_eq!(bridge.poll_once(&mut ctx).unwrap(), 0);
         let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "slow-drip must never block UI thread poll_once (took {elapsed:?})"
+        );
         let resp = client.join().unwrap();
         assert!(
             resp.starts_with("HTTP/1.1 408 Request Timeout"),
             "expected 408 after slow-drip, got {resp:?} (elapsed {elapsed:?})"
-        );
-        assert!(
-            elapsed < Duration::from_millis(550),
-            "slow-drip stalled poll_once for {elapsed:?}"
         );
     }
 
@@ -1456,7 +1896,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !client.is_finished() && std::time::Instant::now() < deadline {
             let _ = bridge.poll_once(&mut ctx).unwrap();
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         let (init, allowed, blocked) = client.join().unwrap();
         assert!(init.starts_with("HTTP/1.1 200"), "{init}");
@@ -1468,5 +1908,191 @@ mod tests {
         assert!(report.first_break.is_none(), "{report:?}");
         assert_eq!(report.records, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_runs_before_route_probing_and_post_validates_path_and_line_cap() {
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "route-token",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap();
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let root = engine.create_node();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let host_c = host.clone();
+        let client = thread::spawn(move || {
+            let unauth_get = send_http_raw(addr, "GET", "/secret", &host_c, None, "");
+            let unauth_del = send_http_raw(addr, "DELETE", "/mcp", &host_c, None, "");
+            let unauth_post = send_http_raw(addr, "POST", "/wrong", &host_c, None, "{}");
+            let bad_path =
+                send_http_raw(addr, "POST", "/wrong", &host_c, Some("route-token"), "{}");
+            let bad_method =
+                send_http_raw(addr, "DELETE", "/mcp", &host_c, Some("route-token"), "{}");
+            let too_many_lines = (0..=MAX_RPC_LINES_PER_BODY)
+                .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"ping"}}"#))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let over_cap = send_http_raw(
+                addr,
+                "POST",
+                "/mcp",
+                &host_c,
+                Some("route-token"),
+                &too_many_lines,
+            );
+            let root_ok = send_http_raw(
+                addr,
+                "POST",
+                "/",
+                &host_c,
+                Some("route-token"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            (
+                unauth_get,
+                unauth_del,
+                unauth_post,
+                bad_path,
+                bad_method,
+                over_cap,
+                root_ok,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            thread::yield_now();
+        }
+        let (unauth_get, unauth_del, unauth_post, bad_path, bad_method, over_cap, root_ok) =
+            client.join().unwrap();
+        assert!(unauth_get.starts_with("HTTP/1.1 401"), "{unauth_get}");
+        assert!(unauth_del.starts_with("HTTP/1.1 401"), "{unauth_del}");
+        assert!(unauth_post.starts_with("HTTP/1.1 401"), "{unauth_post}");
+        assert!(bad_path.starts_with("HTTP/1.1 404"), "{bad_path}");
+        assert!(bad_method.starts_with("HTTP/1.1 405"), "{bad_method}");
+        assert!(over_cap.starts_with("HTTP/1.1 413"), "{over_cap}");
+        assert!(root_ok.starts_with("HTTP/1.1 200"), "{root_ok}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_drop_preserves_replaced_socket_inode() {
+        let base = std::env::temp_dir().join(format!(
+            "fxi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let sock_path = base.join("ax.sock");
+        let bridge = LiveAxBridge::from_config(LiveAxConfig {
+            tcp_addr: None,
+            unix_socket: Some(sock_path.clone()),
+            bearer_token: "inode-token".into(),
+            profile: SessionProfile::ReadOnly,
+        })
+        .unwrap();
+
+        std::fs::remove_file(&sock_path).unwrap();
+        let _replacement = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(bridge);
+        assert!(
+            std::fs::symlink_metadata(&sock_path).is_ok(),
+            "Drop must not unlink a socket replaced with a different inode"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_rejects_non_root_symlink_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "fxa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sym = base.join("sym");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        let err = LiveAxBridge::from_config(LiveAxConfig {
+            tcp_addr: None,
+            unix_socket: Some(sym.join("nested").join("ax.sock")),
+            bearer_token: "anc-token".into(),
+            profile: SessionProfile::ReadOnly,
+        });
+        assert!(matches!(err, Err(FormaError::CapabilityDenied { .. })));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_allows_only_top_level_root_os_symlinks() {
+        assert!(is_allowed_os_symlink(Path::new("/var"), 0));
+        assert!(is_allowed_os_symlink(Path::new("/tmp"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var"), 1000));
+        assert!(!is_allowed_os_symlink(Path::new("/tmp/fxa-1/sym"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var/sym"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var/../tmp"), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_refuses_mkdir_under_world_writable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "fxw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let safe_parent = base.join("safe");
+        let missing_dir = safe_parent.join("nested");
+        std::fs::create_dir_all(&safe_parent).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&safe_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = LiveAxBridge::from_config(LiveAxConfig {
+            tcp_addr: None,
+            unix_socket: Some(missing_dir.join("ax.sock")),
+            bearer_token: "ww-token".into(),
+            profile: SessionProfile::ReadOnly,
+        });
+        assert!(matches!(err, Err(FormaError::CapabilityDenied { .. })));
+        assert!(
+            !missing_dir.exists(),
+            "must not create socket directory under world-writable non-sticky ancestor"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

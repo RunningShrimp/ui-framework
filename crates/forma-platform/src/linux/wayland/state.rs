@@ -1,0 +1,1517 @@
+//! 跨平台 Wayland 协议状态机、输入映射与 SHM 缓冲池释放追踪。
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+use forma_kernel::Rect;
+use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_runtime::native::{NativeEvent, NativeKey};
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+use forma_runtime::{ImeCursorRect, ImeEvent};
+use forma_runtime::{ShellEvent, WindowId};
+
+use super::WaylandDecorationMode;
+
+// Linux evdev keycodes and mouse button codes received over wl_seat.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+mod seat_consts {
+    pub(super) const BTN_LEFT: u32 = 0x110;
+    pub(in crate::linux::wayland) const BTN_RIGHT: u32 = 0x111;
+    pub(super) const BTN_MIDDLE: u32 = 0x112;
+    pub(super) const BTN_SIDE: u32 = 0x113;
+    pub(super) const BTN_EXTRA: u32 = 0x114;
+
+    pub(super) const EVDEV_KEY_ESC: u32 = 1;
+    pub(in crate::linux::wayland) const EVDEV_KEY_BACKSPACE: u32 = 14;
+    pub(in crate::linux::wayland) const EVDEV_KEY_TAB: u32 = 15;
+    pub(super) const EVDEV_KEY_ENTER: u32 = 28;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTCTRL: u32 = 29;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTALT: u32 = 56;
+    pub(super) const EVDEV_KEY_SPACE: u32 = 57;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTALT: u32 = 100;
+    pub(super) const EVDEV_KEY_HOME: u32 = 102;
+    pub(super) const EVDEV_KEY_UP: u32 = 103;
+    pub(super) const EVDEV_KEY_LEFT: u32 = 105;
+    pub(super) const EVDEV_KEY_RIGHT: u32 = 106;
+    pub(super) const EVDEV_KEY_END: u32 = 107;
+    pub(super) const EVDEV_KEY_DOWN: u32 = 108;
+    pub(super) const EVDEV_KEY_DELETE: u32 = 111;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTMETA: u32 = 125;
+    pub(in crate::linux::wayland) const EVDEV_KEY_RIGHTMETA: u32 = 126;
+
+    // Standard XKB modifier indices emitted in wl_keyboard.modifiers on desktop layouts.
+    pub(in crate::linux::wayland) const XKB_MOD_SHIFT: u32 = 1 << 0;
+    pub(in crate::linux::wayland) const XKB_MOD_CTRL: u32 = 1 << 2;
+    pub(super) const XKB_MOD_ALT: u32 = 1 << 3;
+    pub(super) const XKB_MOD_SUPER: u32 = 1 << 6;
+}
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(unused_imports)
+)]
+use seat_consts::*;
+#[cfg(test)]
+pub(super) use seat_consts::{
+    BTN_RIGHT, EVDEV_KEY_BACKSPACE, EVDEV_KEY_LEFTALT, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTMETA,
+    EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_RIGHTALT, EVDEV_KEY_RIGHTCTRL, EVDEV_KEY_RIGHTMETA,
+    EVDEV_KEY_RIGHTSHIFT, EVDEV_KEY_TAB, XKB_MOD_CTRL, XKB_MOD_SHIFT,
+};
+
+const DEFAULT_REPEAT_RATE: i32 = 25;
+const DEFAULT_REPEAT_DELAY_MS: i32 = 600;
+/// Single-tick cap on synthesized Wayland key-repeat events to bound stall bursts.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+pub(super) const MAX_KEY_REPEATS_PER_TICK: usize = 8;
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveKeyRepeat {
+    keycode: u32,
+    next_repeat_ms: u64,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+const fn is_modifier_evdev_key(keycode: u32) -> bool {
+    matches!(
+        keycode,
+        EVDEV_KEY_LEFTSHIFT
+            | EVDEV_KEY_RIGHTSHIFT
+            | EVDEV_KEY_LEFTCTRL
+            | EVDEV_KEY_RIGHTCTRL
+            | EVDEV_KEY_LEFTALT
+            | EVDEV_KEY_RIGHTALT
+            | EVDEV_KEY_LEFTMETA
+            | EVDEV_KEY_RIGHTMETA
+    )
+}
+
+/// 校验并返回可用的 `XDG_RUNTIME_DIR` 绝对路径（拒绝空串、相对路径与 `..` 遍历）。
+///
+/// # Errors
+/// 缺失、为空、非绝对路径或含 `..` 分量时返回 [`FormaError::CapabilityDenied`]。
+pub(super) fn validate_xdg_runtime_dir(runtime_dir: Option<&str>) -> Result<PathBuf, FormaError> {
+    let Some(raw) = runtime_dir.filter(|s| !s.trim().is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "XDG_RUNTIME_DIR is unset; cannot allocate Wayland SHM pool",
+        ));
+    };
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must be an absolute path"),
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must not contain '..' traversal"),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(super) fn resolve_wayland_socket_path(
+    display: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Result<(String, PathBuf), FormaError> {
+    let Some(display) = display.filter(|d| !d.trim().is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "WAYLAND_DISPLAY is unset; Wayland compositor unavailable",
+        ));
+    };
+    let display_path = Path::new(display);
+    if display_path.is_absolute() {
+        if display_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                format!(
+                    "Invalid absolute WAYLAND_DISPLAY '{display}': path traversal ('..') is forbidden"
+                ),
+            ));
+        }
+        return Ok((display.to_owned(), display_path.to_path_buf()));
+    }
+    let mut comps = display_path.components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("Invalid relative WAYLAND_DISPLAY '{display}': must be a single path segment"),
+        ));
+    }
+    let runtime_path = validate_xdg_runtime_dir(runtime_dir)?;
+    Ok((display.to_owned(), runtime_path.join(display_path)))
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) fn clip_damage_rect(
+    rect: Rect,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return None;
+    }
+    let max_w = width as f32;
+    let max_h = height as f32;
+    let x0 = rect.x.floor().clamp(0.0, max_w) as i32;
+    let y0 = rect.y.floor().clamp(0.0, max_h) as i32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, max_w) as i32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, max_h) as i32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some((x0, y0, w, h))
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) fn rgba_to_argb8888_into(rgba: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(rgba.len());
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
+        // Little-endian WL_SHM_FORMAT_ARGB8888 stores bytes as [B, G, R, A].
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+}
+
+/// 将 Linux evdev 按键码映射为平台无关 [`NativeKey`]；未知键返回 `None`。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn evdev_key_to_native(keycode: u32) -> Option<NativeKey> {
+    match keycode {
+        EVDEV_KEY_ESC => Some(NativeKey::Escape),
+        EVDEV_KEY_BACKSPACE => Some(NativeKey::Backspace),
+        EVDEV_KEY_TAB => Some(NativeKey::Tab),
+        EVDEV_KEY_ENTER => Some(NativeKey::Enter),
+        EVDEV_KEY_SPACE => Some(NativeKey::Space),
+        EVDEV_KEY_HOME => Some(NativeKey::Home),
+        EVDEV_KEY_UP => Some(NativeKey::ArrowUp),
+        EVDEV_KEY_LEFT => Some(NativeKey::ArrowLeft),
+        EVDEV_KEY_RIGHT => Some(NativeKey::ArrowRight),
+        EVDEV_KEY_END => Some(NativeKey::End),
+        EVDEV_KEY_DOWN => Some(NativeKey::ArrowDown),
+        EVDEV_KEY_DELETE => Some(NativeKey::Delete),
+        _ => None,
+    }
+}
+
+/// 无 `libxkbcommon` 时的基础 US-QWERTY evdev → 可打印 ASCII 字符回退映射。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn evdev_key_to_ascii(keycode: u32, shift: bool) -> Option<char> {
+    let pair: (char, char) = match keycode {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
+/// 将 Linux evdev 指针按键码映射为 [`PointerButton`]。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn map_wayland_pointer_button(button: u32) -> PointerButton {
+    match button {
+        BTN_LEFT => PointerButton::Primary,
+        BTN_RIGHT => PointerButton::Secondary,
+        BTN_MIDDLE => PointerButton::Middle,
+        BTN_SIDE => PointerButton::Back,
+        BTN_EXTRA => PointerButton::Forward,
+        _ => PointerButton::Primary,
+    }
+}
+
+/// 双缓冲 `wl_shm_pool` 槽位释放追踪器（以 `generation` 隔离旧池过期 `release` 事件）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DoubleBufferTracker {
+    in_use: [bool; 2],
+    generation: u64,
+    next_preferred: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl Default for DoubleBufferTracker {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl DoubleBufferTracker {
+    #[must_use]
+    pub(super) const fn new(generation: u64) -> Self {
+        Self {
+            in_use: [false, false],
+            generation,
+            next_preferred: 0,
+        }
+    }
+
+    /// 返回当前池代际号。
+    #[must_use]
+    pub(super) const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// 重置为下一代际并清空占用状态。
+    #[cfg(test)]
+    pub(super) fn rotate_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.in_use = [false, false];
+        self.next_preferred = 0;
+    }
+
+    /// 选择并占用一个空闲槽位；两槽均在占用中时返回 `None`。
+    pub(super) fn acquire_free_slot(&mut self) -> Option<usize> {
+        let first = self.next_preferred & 1;
+        let second = first ^ 1;
+        for slot in [first, second] {
+            if !self.in_use[slot] {
+                self.in_use[slot] = true;
+                self.next_preferred = slot ^ 1;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// 处理 `wl_buffer.release`：仅当 `generation` 与当前池一致时归还槽位。
+    pub(super) fn release_slot(&mut self, slot: usize, generation: u64) -> bool {
+        if generation != self.generation || slot >= 2 {
+            return false;
+        }
+        self.in_use[slot] = false;
+        true
+    }
+
+    /// 查询槽位是否仍被 compositor 持有。
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    #[must_use]
+    pub(super) const fn is_in_use(self, slot: usize) -> bool {
+        if slot >= 2 { false } else { self.in_use[slot] }
+    }
+}
+
+/// 退休 `wl_shm_pool` 有界队列上限，防止快速 resize 风暴无界积压内存/fd。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) const MAX_RETIRED_SHM_POOLS: usize = 4;
+
+/// 判定 Wayland socket `std::io::ErrorKind` 是否为不可恢复断连错误。
+///
+/// `wayland-backend` 在读入缓冲遇到任意非 `WouldBlock` 错误时会永久记录 `last_error`，
+/// 因此仅 `WouldBlock` 视作连接仍可继续使用。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[must_use]
+pub(super) const fn is_fatal_wayland_io_kind(kind: std::io::ErrorKind) -> bool {
+    !matches!(kind, std::io::ErrorKind::WouldBlock)
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+struct RetiredPoolEntry<B, P> {
+    tracker: DoubleBufferTracker,
+    buffers: [Option<B>; 2],
+    pool: Option<P>,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolEntry<B, P> {
+    fn has_live_busy_buffer(&self) -> bool {
+        (0..2).any(|slot| self.tracker.is_in_use(slot) && self.buffers[slot].is_some())
+    }
+
+    fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for slot in &mut self.buffers {
+            if let Some(buf) = slot.take() {
+                on_destroy_buf(buf);
+            }
+        }
+        if let Some(pool) = self.pool.take() {
+            on_destroy_pool(pool);
+        }
+    }
+}
+
+/// 有界退休 SHM 池队列：在 `wl_buffer.release` 到达前保留在用缓冲与底层池句柄。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) struct RetiredPoolQueue<B, P> {
+    entries: Vec<RetiredPoolEntry<B, P>>,
+    max_len: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolQueue<B, P> {
+    #[must_use]
+    pub(super) const fn new(max_len: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_len,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn can_retire(&self) -> bool {
+        self.entries.len() < self.max_len
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 尝试退休一个池：无在用缓冲时立即销毁；仍有在用缓冲时入队等待 `release`。
+    /// 队列已满且仍有在用缓冲时返回 `Err`（调用方应施加背压而非提前销毁）。
+    pub(super) fn try_retire(
+        &mut self,
+        tracker: DoubleBufferTracker,
+        mut buffers: [Option<B>; 2],
+        pool: P,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> Result<(), (DoubleBufferTracker, [Option<B>; 2], P)> {
+        let has_busy = (0..2).any(|slot| tracker.is_in_use(slot) && buffers[slot].is_some());
+        if !has_busy {
+            for slot in &mut buffers {
+                if let Some(buf) = slot.take() {
+                    on_destroy_buf(buf);
+                }
+            }
+            on_destroy_pool(pool);
+            return Ok(());
+        }
+        if self.entries.len() >= self.max_len {
+            return Err((tracker, buffers, pool));
+        }
+        for (slot, buf_slot) in buffers.iter_mut().enumerate() {
+            if !tracker.is_in_use(slot)
+                && let Some(buf) = buf_slot.take()
+            {
+                on_destroy_buf(buf);
+            }
+        }
+        self.entries.push(RetiredPoolEntry {
+            tracker,
+            buffers,
+            pool: Some(pool),
+        });
+        Ok(())
+    }
+
+    /// 处理退休池的 `wl_buffer.release`：按 `(generation, slot)` 与 `matches_buf` 匹配并销毁。
+    /// 若该池所有在用缓冲均已释放，则立即销毁底层池并移除记录。
+    pub(super) fn release(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        matches_buf: impl Fn(&B) -> bool,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> bool {
+        let Some(idx) = self.entries.iter().position(|entry| {
+            entry.tracker.generation() == generation
+                && slot < 2
+                && entry.tracker.is_in_use(slot)
+                && entry.buffers[slot].as_ref().is_some_and(&matches_buf)
+        }) else {
+            return false;
+        };
+        let entry = &mut self.entries[idx];
+        if !entry.tracker.release_slot(slot, generation) {
+            return false;
+        }
+        if let Some(buf) = entry.buffers[slot].take() {
+            on_destroy_buf(buf);
+        }
+        if !entry.has_live_busy_buffer() {
+            if let Some(pool) = entry.pool.take() {
+                on_destroy_pool(pool);
+            }
+            let _ = self.entries.swap_remove(idx);
+        }
+        true
+    }
+
+    /// 表面销毁或连接关闭时清理全部退休缓冲与池。
+    pub(super) fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for mut entry in self.entries.drain(..) {
+            entry.destroy_all(&mut on_destroy_buf, &mut on_destroy_pool);
+        }
+    }
+}
+
+/// `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` 协议状态机（纯安全可测）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandConfigureState {
+    pending_size: Option<(u32, u32)>,
+    last_ack_serial: Option<u32>,
+    #[cfg(test)]
+    last_pong_serial: Option<u32>,
+    close_requested: bool,
+    configured: bool,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl WaylandConfigureState {
+    /// 响应 `xdg_wm_base.ping`，记录并返回应回复的 `pong(serial)`。
+    #[cfg(test)]
+    pub(super) fn on_ping(&mut self, serial: u32) -> u32 {
+        self.last_pong_serial = Some(serial);
+        serial
+    }
+
+    /// 缓存 `xdg_toplevel.configure(width, height)` 建议尺寸（0 表示由客户端自定）。
+    pub(super) fn on_toplevel_configure(&mut self, width: i32, height: i32) {
+        if width > 0 && height > 0 {
+            self.pending_size = Some((width as u32, height as u32));
+        }
+    }
+
+    /// 处理 `xdg_surface.configure(serial)`：返回需 `ack_configure` 的序列号与可选新尺寸。
+    pub(super) fn on_surface_configure(&mut self, serial: u32) -> (u32, Option<(u32, u32)>) {
+        self.last_ack_serial = Some(serial);
+        self.configured = true;
+        (serial, self.pending_size.take())
+    }
+
+    /// 标记 compositor 请求关闭顶层窗口。
+    pub(super) fn on_close(&mut self) {
+        self.close_requested = true;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn last_ack_serial(&self) -> Option<u32> {
+        self.last_ack_serial
+    }
+
+    #[cfg(test)]
+    pub(super) const fn last_pong_serial(&self) -> Option<u32> {
+        self.last_pong_serial
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_close_requested(&self) -> bool {
+        self.close_requested
+    }
+}
+
+/// `wl_seat` 指针/键盘/修饰键/按键重复状态机（将 Wayland 输入翻译为 [`ShellEvent`] / [`NativeEvent`]）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WaylandSeatState {
+    pointer_focus: Option<WindowId>,
+    pointer_pos: (f32, f32),
+    last_pointer_button: Option<PointerButton>,
+    keyboard_focus: Option<WindowId>,
+    modifiers: KeyModifiers,
+    repeat_rate: i32,
+    repeat_delay_ms: i32,
+    pressed_keys: Vec<u32>,
+    active_repeat: Option<ActiveKeyRepeat>,
+}
+
+impl Default for WaylandSeatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandSeatState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            pointer_focus: None,
+            pointer_pos: (0.0, 0.0),
+            last_pointer_button: None,
+            keyboard_focus: None,
+            modifiers: KeyModifiers::from_bits(KeyModifiers::NONE),
+            repeat_rate: DEFAULT_REPEAT_RATE,
+            repeat_delay_ms: DEFAULT_REPEAT_DELAY_MS,
+            pressed_keys: Vec::new(),
+            active_repeat: None,
+        }
+    }
+
+    pub(super) fn on_pointer_enter(&mut self, window: WindowId, x: f64, y: f64) -> NativeEvent {
+        self.pointer_focus = Some(window);
+        self.pointer_pos = (x as f32, y as f32);
+        NativeEvent::PointerMoved {
+            id: window,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        }
+    }
+
+    pub(super) fn on_pointer_leave(&mut self, window: WindowId) {
+        if self.pointer_focus == Some(window) {
+            self.pointer_focus = None;
+        }
+    }
+
+    pub(super) fn on_pointer_motion(&mut self, x: f64, y: f64) -> Option<NativeEvent> {
+        self.pointer_pos = (x as f32, y as f32);
+        self.pointer_focus.map(|id| NativeEvent::PointerMoved {
+            id,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        })
+    }
+
+    pub(super) fn on_pointer_button(
+        &mut self,
+        button_code: u32,
+        pressed: bool,
+    ) -> Option<NativeEvent> {
+        self.last_pointer_button = Some(map_wayland_pointer_button(button_code));
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(if pressed {
+            NativeEvent::PointerPressed { id, x, y }
+        } else {
+            NativeEvent::PointerReleased { id, x, y }
+        })
+    }
+
+    pub(super) fn on_pointer_axis(&mut self, is_vertical: bool, value: f64) -> Option<NativeEvent> {
+        if !is_vertical {
+            return None;
+        }
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(NativeEvent::Wheel {
+            id,
+            x,
+            y,
+            delta_y: value as f32,
+        })
+    }
+
+    pub(super) fn on_keyboard_enter(&mut self, window: WindowId) -> ShellEvent {
+        self.keyboard_focus = Some(window);
+        ShellEvent::FocusChanged {
+            id: window,
+            focused: true,
+        }
+    }
+
+    pub(super) fn on_keyboard_leave(&mut self, window: WindowId) -> Option<ShellEvent> {
+        if self.keyboard_focus == Some(window) {
+            self.keyboard_focus = None;
+            self.pressed_keys.clear();
+            self.active_repeat = None;
+            Some(ShellEvent::FocusChanged {
+                id: window,
+                focused: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn on_keyboard_modifiers(&mut self, depressed: u32, latched: u32, locked: u32) {
+        let active = depressed | latched | locked;
+        let mut bits = KeyModifiers::NONE;
+        if (active & XKB_MOD_SHIFT) != 0 {
+            bits |= KeyModifiers::SHIFT;
+        }
+        if (active & XKB_MOD_CTRL) != 0 {
+            bits |= KeyModifiers::CTRL;
+        }
+        if (active & XKB_MOD_ALT) != 0 {
+            bits |= KeyModifiers::ALT;
+        }
+        if (active & XKB_MOD_SUPER) != 0 {
+            bits |= KeyModifiers::META;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(super) fn on_keyboard_repeat_info(&mut self, rate: i32, delay_ms: i32) {
+        self.repeat_rate = rate.max(0);
+        self.repeat_delay_ms = delay_ms.max(0);
+        if self.repeat_rate == 0 {
+            self.active_repeat = None;
+        }
+    }
+
+    /// 处理带单调毫秒时间戳的 `wl_keyboard.key`，并按需布防/取消客户端按键重复状态机。
+    pub(super) fn on_keyboard_key_at(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+        now_ms: u64,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        self.update_modifier_from_key(keycode, pressed);
+        if pressed {
+            if !self.pressed_keys.contains(&keycode) {
+                self.pressed_keys.push(keycode);
+            }
+            if !is_modifier_evdev_key(keycode) {
+                if self.keyboard_focus.is_some() && self.repeat_rate > 0 {
+                    let delay_ms = u64::try_from(self.repeat_delay_ms.max(0)).unwrap_or(0);
+                    self.active_repeat = Some(ActiveKeyRepeat {
+                        keycode,
+                        next_repeat_ms: now_ms.saturating_add(delay_ms),
+                    });
+                } else {
+                    self.active_repeat = None;
+                }
+            }
+        } else {
+            self.pressed_keys.retain(|&k| k != keycode);
+            if self
+                .active_repeat
+                .as_ref()
+                .is_some_and(|r| r.keycode == keycode)
+            {
+                self.active_repeat = None;
+            }
+        }
+        let Some(id) = self.keyboard_focus else {
+            return (None, None);
+        };
+        self.translate_key_event(id, keycode, pressed)
+    }
+
+    /// 处理 `wl_keyboard.key` 并返回可选的 `(Option<NativeEvent>, Option<ShellEvent>)`。
+    #[cfg(test)]
+    pub(super) fn on_keyboard_key(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        self.on_keyboard_key_at(keycode, pressed, 0)
+    }
+
+    /// 推进按键重复定时器，单次最多合成 [`MAX_KEY_REPEATS_PER_TICK`] 个重复事件并快进积压。
+    pub(super) fn tick_key_repeat(&mut self, now_ms: u64) -> (Vec<NativeEvent>, Vec<ShellEvent>) {
+        let mut native_events = Vec::new();
+        let mut shell_events = Vec::new();
+        let (Some(id), true) = (self.keyboard_focus, self.repeat_rate > 0) else {
+            self.active_repeat = None;
+            return (native_events, shell_events);
+        };
+        let Some(mut repeat) = self.active_repeat.take() else {
+            return (native_events, shell_events);
+        };
+        let interval_ms = (1000u64 / self.repeat_rate as u64).max(1);
+        let mut emitted = 0;
+        while repeat.next_repeat_ms <= now_ms && emitted < MAX_KEY_REPEATS_PER_TICK {
+            let (native, shell) = self.translate_key_event(id, repeat.keycode, true);
+            if let Some(ev) = native {
+                native_events.push(ev);
+            }
+            if let Some(ev) = shell {
+                shell_events.push(ev);
+            }
+            repeat.next_repeat_ms = repeat.next_repeat_ms.saturating_add(interval_ms);
+            emitted += 1;
+        }
+        // Fast-forward past stalled time so resuming never floods downstream with old repeats.
+        if repeat.next_repeat_ms <= now_ms {
+            repeat.next_repeat_ms = now_ms.saturating_add(interval_ms);
+        }
+        self.active_repeat = Some(repeat);
+        (native_events, shell_events)
+    }
+
+    fn translate_key_event(
+        &self,
+        id: WindowId,
+        keycode: u32,
+        pressed: bool,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        let shift = self.modifiers.contains(KeyModifiers::SHIFT);
+        let shortcut = self.modifiers.contains(KeyModifiers::CTRL)
+            || self.modifiers.contains(KeyModifiers::ALT)
+            || self.modifiers.contains(KeyModifiers::META);
+
+        let native = evdev_key_to_native(keycode).map(|key| {
+            if pressed {
+                NativeEvent::KeyPressed { id, key, shift }
+            } else {
+                NativeEvent::KeyReleased { id, key, shift }
+            }
+        });
+        let shell = if pressed && !shortcut {
+            evdev_key_to_ascii(keycode, shift).map(|ch| ShellEvent::TextInput {
+                id,
+                text: ch.to_string(),
+            })
+        } else {
+            None
+        };
+        (native, shell)
+    }
+
+    fn update_modifier_from_key(&mut self, keycode: u32, pressed: bool) {
+        let mask = match keycode {
+            EVDEV_KEY_LEFTSHIFT | EVDEV_KEY_RIGHTSHIFT => KeyModifiers::SHIFT,
+            EVDEV_KEY_LEFTCTRL | EVDEV_KEY_RIGHTCTRL => KeyModifiers::CTRL,
+            EVDEV_KEY_LEFTALT | EVDEV_KEY_RIGHTALT => KeyModifiers::ALT,
+            EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => KeyModifiers::META,
+            _ => return,
+        };
+        let mut bits = self.modifiers.bits();
+        if pressed {
+            bits |= mask;
+        } else {
+            bits &= !mask;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(super) const fn modifiers(&self) -> KeyModifiers {
+        self.modifiers
+    }
+
+    pub(super) fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.modifiers = modifiers;
+    }
+
+    pub(super) const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+
+    pub(super) fn set_pointer_button(&mut self, button: PointerButton) {
+        self.last_pointer_button = Some(button);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn repeat_info(&self) -> (i32, i32) {
+        (self.repeat_rate, self.repeat_delay_ms)
+    }
+}
+
+/// Default bounded fallback timeout (100 ms) for `wl_surface.frame` callbacks so
+/// occluded or minimized windows never deadlock frame submission.
+pub(super) const DEFAULT_FRAME_CALLBACK_TIMEOUT_NS: u64 = 100_000_000;
+
+/// Computes saturated physical pixel dimensions `(logical_w * scale, logical_h * scale)`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn apply_scale_to_buffer_dims(
+    logical_w: u32,
+    logical_h: u32,
+    scale: u32,
+) -> (u32, u32) {
+    let w = if logical_w == 0 { 1 } else { logical_w };
+    let h = if logical_h == 0 { 1 } else { logical_h };
+    let s = if scale == 0 { 1 } else { scale };
+    (w.saturating_mul(s), h.saturating_mul(s))
+}
+
+/// Resolves a Wayland-safe integer `wl_surface.set_buffer_scale` value for the buffer being
+/// committed, falling back to `1` if the host has not yet scaled the buffer up to avoid
+/// triggering a protocol `invalid_size` error.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn resolve_commit_buffer_scale(
+    logical_w: u32,
+    logical_h: u32,
+    buf_w: u32,
+    buf_h: u32,
+    desired_scale: u32,
+) -> u32 {
+    if desired_scale <= 1 {
+        return 1;
+    }
+    // Protocol safety: Wayland requires buffer dimensions to be exact multiples of buffer_scale.
+    if !buf_w.is_multiple_of(desired_scale) || !buf_h.is_multiple_of(desired_scale) {
+        return 1;
+    }
+    let bw = buf_w as u64;
+    let bh = buf_h as u64;
+    let lw = logical_w as u64;
+    let lh = logical_h as u64;
+    let pw = lw.saturating_mul(desired_scale as u64);
+    let ph = lh.saturating_mul(desired_scale as u64);
+    let dist_phys = bw.abs_diff(pw).saturating_add(bh.abs_diff(ph));
+    let dist_logical = bw.abs_diff(lw).saturating_add(bh.abs_diff(lh));
+    if dist_phys < dist_logical {
+        desired_scale
+    } else {
+        1
+    }
+}
+
+/// Tracks `zxdg_toplevel_decoration_v1` SSD/CSD negotiation with graceful fallback when
+/// the compositor does not advertise `zxdg_decoration_manager_v1`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WaylandDecorationState {
+    manager_available: bool,
+    requested_mode: WaylandDecorationMode,
+    configured_mode: WaylandDecorationMode,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandDecorationState {
+    #[must_use]
+    pub(super) const fn new(manager_available: bool) -> Self {
+        Self {
+            manager_available,
+            requested_mode: WaylandDecorationMode::Unknown,
+            configured_mode: if manager_available {
+                WaylandDecorationMode::Unknown
+            } else {
+                WaylandDecorationMode::ClientSide
+            },
+        }
+    }
+
+    pub(super) fn on_request_server_side(&mut self) {
+        if self.manager_available {
+            self.requested_mode = WaylandDecorationMode::ServerSide;
+        }
+    }
+
+    pub(super) fn on_configure(&mut self, mode: WaylandDecorationMode) -> WaylandDecorationMode {
+        if !self.manager_available {
+            self.configured_mode = WaylandDecorationMode::ClientSide;
+            return self.configured_mode;
+        }
+        if matches!(
+            mode,
+            WaylandDecorationMode::ClientSide | WaylandDecorationMode::ServerSide
+        ) {
+            self.configured_mode = mode;
+        }
+        self.configured_mode
+    }
+
+    #[must_use]
+    pub(super) const fn effective_mode(self) -> WaylandDecorationMode {
+        self.configured_mode
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn requested_mode(self) -> WaylandDecorationMode {
+        self.requested_mode
+    }
+}
+
+/// Tracks bound `wl_output` integer scales and per-window output membership to compute
+/// effective HiDPI scale transitions.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandOutputTracker {
+    outputs: BTreeMap<u32, u32>,
+    surface_outputs: BTreeMap<u64, Vec<u32>>,
+    window_scales: BTreeMap<u64, u32>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandOutputTracker {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            outputs: BTreeMap::new(),
+            surface_outputs: BTreeMap::new(),
+            window_scales: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn register_output(&mut self, name: u32, scale: u32) {
+        self.outputs.insert(name, scale.max(1));
+    }
+
+    pub(super) fn register_window(&mut self, window: WindowId, initial_scale: u32) {
+        self.window_scales.insert(window.0, initial_scale.max(1));
+        self.surface_outputs.entry(window.0).or_default();
+    }
+
+    pub(super) fn unregister_window(&mut self, window: WindowId) {
+        self.surface_outputs.remove(&window.0);
+        self.window_scales.remove(&window.0);
+    }
+
+    /// Removes a hot-unplugged `wl_output` global and recomputes affected windows' scales,
+    /// falling back to `1` when no active outputs remain.
+    pub(super) fn unregister_output(&mut self, output_name: u32) -> Vec<(WindowId, u32)> {
+        self.outputs.remove(&output_name);
+        let mut affected = Vec::new();
+        for (&win_id, outs) in &mut self.surface_outputs {
+            let before = outs.len();
+            outs.retain(|&o| o != output_name);
+            if outs.len() != before {
+                affected.push(win_id);
+            }
+        }
+        let mut changed = Vec::new();
+        for win_id in affected {
+            let next = self
+                .surface_outputs
+                .get(&win_id)
+                .and_then(|outs| {
+                    outs.iter()
+                        .filter_map(|name| self.outputs.get(name).copied())
+                        .max()
+                })
+                .unwrap_or(1);
+            let prev = self.window_scales.get(&win_id).copied().unwrap_or(1);
+            if next != prev {
+                self.window_scales.insert(win_id, next);
+                changed.push((WindowId(win_id), next));
+            }
+        }
+        changed
+    }
+
+    /// Records a `wl_output.scale` event and returns every window whose effective integer
+    /// scale changed.
+    pub(super) fn set_output_scale(&mut self, name: u32, factor: i32) -> Vec<(WindowId, u32)> {
+        // Ignore late wl_output.scale arriving after GlobalRemove to avoid phantom entries.
+        if !self.outputs.contains_key(&name) {
+            return Vec::new();
+        }
+        let clamped = u32::try_from(factor).unwrap_or(1).max(1);
+        self.outputs.insert(name, clamped);
+        let affected: Vec<u64> = self
+            .surface_outputs
+            .iter()
+            .filter_map(|(&win_id, outs)| outs.contains(&name).then_some(win_id))
+            .collect();
+        let mut changed = Vec::new();
+        for win_id in affected {
+            if let Some(new_scale) = self.recompute_window_scale(win_id) {
+                changed.push((WindowId(win_id), new_scale));
+            }
+        }
+        changed
+    }
+
+    /// Records `wl_surface.enter` on an output and returns `Some(new_scale)` if effective
+    /// scale changed.
+    pub(super) fn on_surface_enter(&mut self, window: WindowId, output_name: u32) -> Option<u32> {
+        let outs = self.surface_outputs.entry(window.0).or_default();
+        if !outs.contains(&output_name) {
+            outs.push(output_name);
+        }
+        self.recompute_window_scale(window.0)
+    }
+
+    /// Records `wl_surface.leave` on an output and returns `Some(new_scale)` if effective
+    /// scale changed. When no outputs remain, the previous scale is retained to avoid
+    /// transient leave/enter thrashing to 1x.
+    pub(super) fn on_surface_leave(&mut self, window: WindowId, output_name: u32) -> Option<u32> {
+        let outs = self.surface_outputs.get_mut(&window.0)?;
+        outs.retain(|&o| o != output_name);
+        if outs.is_empty() {
+            return None;
+        }
+        self.recompute_window_scale(window.0)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn effective_scale(&self, window: WindowId) -> u32 {
+        self.window_scales.get(&window.0).copied().unwrap_or(1)
+    }
+
+    fn recompute_window_scale(&mut self, win_id: u64) -> Option<u32> {
+        let outs = self.surface_outputs.get(&win_id)?;
+        let next = outs
+            .iter()
+            .filter_map(|name| self.outputs.get(name).copied())
+            .max()?;
+        let prev = self.window_scales.get(&win_id).copied().unwrap_or(1);
+        if next == prev {
+            return None;
+        }
+        self.window_scales.insert(win_id, next);
+        Some(next)
+    }
+}
+
+/// Tracks `wl_surface.frame` callback pacing with a bounded fallback timeout so occluded
+/// or minimized windows never stall indefinitely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WaylandFramePacer {
+    pending: bool,
+    requested_at_ns: Option<u64>,
+    last_callback_time_ms: Option<u32>,
+    timeout_ns: u64,
+}
+
+impl Default for WaylandFramePacer {
+    fn default() -> Self {
+        Self::new(DEFAULT_FRAME_CALLBACK_TIMEOUT_NS)
+    }
+}
+
+impl WaylandFramePacer {
+    #[must_use]
+    pub(super) const fn new(timeout_ns: u64) -> Self {
+        Self {
+            pending: false,
+            requested_at_ns: None,
+            last_callback_time_ms: None,
+            timeout_ns: if timeout_ns == 0 {
+                DEFAULT_FRAME_CALLBACK_TIMEOUT_NS
+            } else {
+                timeout_ns
+            },
+        }
+    }
+
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    pub(super) fn on_frame_requested(&mut self, now_ns: u64) {
+        self.pending = true;
+        self.requested_at_ns = Some(now_ns);
+    }
+
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    pub(super) fn on_frame_done(&mut self, callback_time_ms: u32) {
+        self.pending = false;
+        self.requested_at_ns = None;
+        self.last_callback_time_ms = Some(callback_time_ms);
+    }
+
+    #[must_use]
+    pub(super) const fn is_ready(&self, now_ns: u64) -> bool {
+        if !self.pending {
+            return true;
+        }
+        match self.requested_at_ns {
+            Some(requested) => now_ns.saturating_sub(requested) >= self.timeout_ns,
+            None => true,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn last_callback_time_ms(&self) -> Option<u32> {
+        self.last_callback_time_ms
+    }
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn floor_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let mut boundary = byte_offset.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn preedit_cursor_utf16(text: &str, cursor_begin: i32, cursor_end: i32) -> Option<u32> {
+    // Per zwp_text_input_v3, cursor_begin == -1 && cursor_end == -1 hides the caret.
+    if cursor_begin < 0 && cursor_end < 0 {
+        return None;
+    }
+    let begin = if cursor_begin < 0 {
+        0
+    } else {
+        floor_char_boundary(text, usize::try_from(cursor_begin).unwrap_or(0))
+    };
+    let end = if cursor_end < 0 {
+        0
+    } else {
+        floor_char_boundary(text, usize::try_from(cursor_end).unwrap_or(0))
+    };
+    let offset = begin.min(end);
+    u32::try_from(text[..offset].encode_utf16().count()).ok()
+}
+
+/// Double-buffered `zwp_text_input_v3` state machine translating compositor IME events
+/// into [`ShellEvent`] and [`ImeEvent`] streams.
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct WaylandTextInputState {
+    focused_window: Option<WindowId>,
+    composing: bool,
+    pending_preedit: Option<String>,
+    pending_preedit_cursor: Option<u32>,
+    pending_commit: Option<String>,
+    cursor_rect: Option<ImeCursorRect>,
+    last_serial: u32,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl WaylandTextInputState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            focused_window: None,
+            composing: false,
+            pending_preedit: None,
+            pending_preedit_cursor: None,
+            pending_commit: None,
+            cursor_rect: None,
+            last_serial: 0,
+        }
+    }
+
+    pub(super) fn on_enter(&mut self, win: WindowId) {
+        self.focused_window = Some(win);
+        self.pending_preedit = None;
+        self.pending_preedit_cursor = None;
+        self.pending_commit = None;
+    }
+
+    pub(super) fn on_leave(&mut self, win: WindowId) -> (Vec<ShellEvent>, Vec<ImeEvent>) {
+        if self.focused_window != Some(win) {
+            return (Vec::new(), Vec::new());
+        }
+        self.focused_window = None;
+        self.pending_preedit = None;
+        self.pending_preedit_cursor = None;
+        self.pending_commit = None;
+        if self.composing {
+            self.composing = false;
+            (
+                vec![ShellEvent::CompositionCancelled { id: win }],
+                vec![ImeEvent::Cancel],
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    pub(super) fn on_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        match text {
+            Some(s) if !s.is_empty() => {
+                self.pending_preedit_cursor = preedit_cursor_utf16(&s, cursor_begin, cursor_end);
+                self.pending_preedit = Some(s);
+            }
+            Some(_) | None => {
+                self.pending_preedit_cursor = None;
+                self.pending_preedit = Some(String::new());
+            }
+        }
+    }
+
+    pub(super) fn on_commit(&mut self, text: Option<String>) {
+        self.pending_commit = text;
+    }
+
+    pub(super) fn on_done(&mut self, serial: u32) -> (Vec<ShellEvent>, Vec<ImeEvent>) {
+        self.last_serial = serial;
+        let commit = self.pending_commit.take();
+        let preedit = self.pending_preedit.take();
+        let _cursor = self.pending_preedit_cursor.take();
+        let Some(id) = self.focused_window else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut shell = Vec::new();
+        let mut ime = Vec::new();
+
+        // Apply commit before preedit per text-input-unstable-v3 double-buffered ordering
+        // so committing closes an active composition without emitting a spurious cancel.
+        if let Some(text) = commit.filter(|s| !s.is_empty()) {
+            if self.composing {
+                self.composing = false;
+                shell.push(ShellEvent::CompositionEnded {
+                    id,
+                    text: text.clone(),
+                });
+                ime.push(ImeEvent::Commit(text));
+            } else {
+                let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !cleaned.is_empty() {
+                    shell.push(ShellEvent::TextInput { id, text: cleaned });
+                }
+            }
+        }
+
+        if let Some(text) = preedit {
+            if !text.is_empty() {
+                if !self.composing {
+                    self.composing = true;
+                    shell.push(ShellEvent::CompositionBegan { id });
+                    ime.push(ImeEvent::Begin);
+                }
+                shell.push(ShellEvent::CompositionUpdated {
+                    id,
+                    text: text.clone(),
+                });
+                ime.push(ImeEvent::Preedit(text));
+            } else if self.composing {
+                self.composing = false;
+                shell.push(ShellEvent::CompositionCancelled { id });
+                ime.push(ImeEvent::Cancel);
+            }
+        }
+
+        (shell, ime)
+    }
+
+    pub(super) fn set_cursor_rect(&mut self, rect: ImeCursorRect) {
+        self.cursor_rect = Some(rect);
+    }
+
+    #[must_use]
+    pub(super) fn cursor_rect_i32(&self) -> Option<(i32, i32, i32, i32)> {
+        let rect = self.cursor_rect?;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return None;
+        }
+        // Largest exact i32 representable in f32 (i32::MAX rounds up to 2^31 in f32).
+        const MAX_F32_I32: f32 = 2_147_483_520.0;
+        let x = rect.x.floor().clamp(0.0, MAX_F32_I32) as i32;
+        let y = rect.y.floor().clamp(0.0, MAX_F32_I32) as i32;
+        let w = rect.width.ceil().clamp(1.0, MAX_F32_I32) as i32;
+        let h = rect.height.ceil().clamp(1.0, MAX_F32_I32) as i32;
+        Some((x, y, w, h))
+    }
+
+    #[must_use]
+    pub(super) const fn focused_window(&self) -> Option<WindowId> {
+        self.focused_window
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn is_composing(&self) -> bool {
+        self.composing
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn pending_preedit_cursor(&self) -> Option<u32> {
+        self.pending_preedit_cursor
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn last_serial(&self) -> u32 {
+        self.last_serial
+    }
+}
+
+/// Upper bound on MIME types tracked per incoming `wl_data_offer`.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "linux-wayland")),
+    allow(dead_code)
+)]
+pub(super) const MAX_CLIPBOARD_MIMES: usize = 64;
+
+/// Selects the preferred UTF-8 text MIME type advertised by a `wl_data_offer`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn select_preferred_text_mime(mimes: &[String]) -> Option<&'static str> {
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+        .into_iter()
+        .find(|&candidate| mimes.iter().any(|m| m == candidate))
+}
+
+/// Enforces [`forma_kernel::MAX_CLIPBOARD_BYTES`] and decodes UTF-8 clipboard bytes.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) fn decode_clipboard_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// Bounded Wayland `wl_data_device` clipboard state (zero `unsafe`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandClipboardState {
+    last_input_serial: u32,
+    outgoing_text: Option<String>,
+    cached_selection: Option<String>,
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandClipboardState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            last_input_serial: 0,
+            outgoing_text: None,
+            cached_selection: None,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn last_input_serial(&self) -> u32 {
+        self.last_input_serial
+    }
+
+    pub(super) fn set_last_input_serial(&mut self, serial: u32) {
+        self.last_input_serial = serial;
+    }
+
+    #[must_use]
+    pub(super) fn outgoing_text(&self) -> Option<&str> {
+        self.outgoing_text.as_deref()
+    }
+
+    pub(super) fn set_outgoing_text(&mut self, text: Option<String>) -> bool {
+        match text {
+            Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
+                self.outgoing_text = Some(s);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.outgoing_text = None;
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn cached_selection(&self) -> Option<&str> {
+        self.cached_selection.as_deref()
+    }
+
+    pub(super) fn set_cached_selection(&mut self, text: Option<String>) -> bool {
+        match text {
+            Some(s) if s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES => {
+                self.cached_selection = Some(s);
+                true
+            }
+            Some(_) => false,
+            None => {
+                self.cached_selection = None;
+                true
+            }
+        }
+    }
+}
