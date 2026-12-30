@@ -455,7 +455,9 @@ impl TextEngine {
     /// Prewarm printable ASCII (`0x20..=0x7E`) entries into the shape cache (`SPEC-V4-05-R1`).
     ///
     /// Normalizes non-finite or non-positive `config.scale_factor` to `1.0` with zero format
-    /// strings. Returns the number of entries warmed (`0` when `config.prewarm_ascii` is `false`).
+    /// strings. `config.antialias` and `config.subpixel_positioning` are reserved no-ops in the
+    /// current CPU/shape-cache backend. Returns the number of entries warmed (`0` when
+    /// `config.prewarm_ascii` is `false`).
     pub fn prewarm_ascii(&mut self, config: &crate::spec::GlyphRenderConfig) -> usize {
         if !config.prewarm_ascii {
             return 0;

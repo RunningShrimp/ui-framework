@@ -1280,6 +1280,25 @@ impl Surface for WaylandWindowSurface {
     }
 }
 
+fn resolve_frameless_chrome_spec(
+    existing_chrome: Option<&forma_kernel::WindowChromeSpec>,
+    core_title: Option<&str>,
+    frameless: bool,
+) -> forma_kernel::WindowChromeSpec {
+    let mut spec = match existing_chrome {
+        Some(existing) => existing.clone(),
+        None => {
+            let mut default_spec = forma_kernel::WindowChromeSpec::default();
+            if let Some(title) = core_title {
+                default_spec.title = title.to_owned();
+            }
+            default_spec
+        }
+    };
+    spec.decorations = !frameless;
+    spec
+}
+
 impl WaylandWindowSurface {
     /// Return the current effective Wayland decoration mode (`SPEC-V4-05-R1`).
     #[must_use]
@@ -1287,17 +1306,15 @@ impl WaylandWindowSurface {
         self.protocol.decoration_mode
     }
 
-    /// Toggle server-side vs client-side (frameless) decorations preserving existing chrome fields.
+    /// Toggle server-side vs client-side (frameless) decorations preserving existing chrome fields
+    /// and the live window title when no prior `WindowChromeSpec` was applied.
     ///
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] when not connected to a compositor.
     pub fn set_frameless(&mut self, id: WindowId, frameless: bool) -> Result<(), FormaError> {
-        let mut spec = self
-            .chrome_specs
-            .get(&id.0)
-            .map(|(s, _)| s.clone())
-            .unwrap_or_default();
-        spec.decorations = !frameless;
+        let existing_chrome = self.chrome_specs.get(&id.0).map(|(s, _)| s);
+        let core_title = self.core.get(id).map(|w| w.title.as_str());
+        let spec = resolve_frameless_chrome_spec(existing_chrome, core_title, frameless);
         crate::shell::OsShell::apply_window_chrome(self, id, &spec)
     }
 }

@@ -388,4 +388,20 @@ mod tests {
         };
         assert!((b2 - b1).abs() < 2.0, "b1={b1}, b2={b2}");
     }
+
+    #[test]
+    fn text_spec_at_scale_forwards_direction_and_locale() {
+        for (leaf_dir, expected_dir) in [
+            (LeafTextDirection::Auto, TextDirection::Auto),
+            (LeafTextDirection::Ltr, TextDirection::Ltr),
+            (LeafTextDirection::Rtl, TextDirection::Rtl),
+        ] {
+            let mut item = leaf("مرحبا", 16.0, 400);
+            item.direction = leaf_dir;
+            item.locale = Some("ar-SA".to_owned());
+            let spec = text_spec_at_scale(&item, 1.0);
+            assert_eq!(spec.direction, expected_dir);
+            assert_eq!(spec.locale.as_deref(), Some("ar-SA"));
+        }
+    }
 }

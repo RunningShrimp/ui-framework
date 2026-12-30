@@ -1167,9 +1167,10 @@ impl FrameEngine {
         changed
     }
 
-    /// Apply glyph rasterization & ASCII prewarm config to the text engine (`SPEC-V4-05-R1`).
+    /// Prewarm the shape cache using [`forma_text::GlyphRenderConfig`] (`SPEC-V4-05-R1`).
     ///
-    /// Returns the number of printable ASCII entries prewarmed.
+    /// `antialias` and `subpixel_positioning` are reserved no-ops in the current CPU/shape-cache
+    /// backend. Returns the number of printable ASCII entries prewarmed.
     pub fn apply_glyph_config(&mut self, config: &forma_text::GlyphRenderConfig) -> usize {
         self.text.prewarm_ascii(config)
     }

@@ -118,6 +118,8 @@ struct HostState {
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     bool dark_mode = false;
+    bool applied_dark_mode = false;
+    bool has_applied_dark_mode = false;
     bool is_pc_form_factor = false;
     bool rust_so_loaded = false;
     uint32_t modifier_state = 0;
@@ -661,6 +663,8 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         g_state.surface_attached = true;
         g_state.render_w = rw;
         g_state.render_h = rh;
+        g_state.applied_dark_mode = dark_mode;
+        g_state.has_applied_dark_mode = true;
         if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
             g_state.pending_avoid_area[0] = '\0';
             g_state.pending_avoid_len = 0;
@@ -1465,19 +1469,29 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     bool needs_present = false;
     {
         MutexGuard lock(g_mutex);
-        const bool changed = (g_state.dark_mode != dark);
-        needs_present = changed || (g_state.frames_presented == 0);
-        g_state.dark_mode = dark;
         target = g_state.window;
         sid = g_state.session_id;
         width = g_state.width;
         height = g_state.height;
         rw = g_state.render_w;
         rh = g_state.render_h;
+        if (api == nullptr || sid == 0) {
+            // Queue desired dark mode for session creation without marking it applied.
+            g_state.dark_mode = dark;
+        } else {
+            const bool changed = !g_state.has_applied_dark_mode || (g_state.applied_dark_mode != dark);
+            needs_present = changed || (g_state.frames_presented == 0);
+        }
     }
     if (needs_present && api != nullptr && sid != 0) {
         if (api->set_dark_mode(sid, dark ? 1 : 0) != 0) {
             return MakeBool(env, false);
+        }
+        {
+            MutexGuard lock(g_mutex);
+            g_state.dark_mode = dark;
+            g_state.applied_dark_mode = dark;
+            g_state.has_applied_dark_mode = true;
         }
         int64_t ax_count = 0;
         if (target != nullptr && width > 0 && height > 0 &&

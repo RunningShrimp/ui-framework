@@ -86,12 +86,12 @@ impl TextStyleSpec {
     }
 }
 
-/// DSL-facing glyph rasterization & atlas prewarm settings (`SPEC-V4-05-R1`).
+/// DSL-facing glyph cache prewarm settings (`SPEC-V4-05-R1`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphRenderConfig {
-    /// Enable antialiasing.
+    /// Reserved no-op in the current CPU/shape-cache backend (kept for API stability).
     pub antialias: bool,
-    /// Enable subpixel glyph positioning.
+    /// Reserved no-op in the current CPU/shape-cache backend (kept for API stability).
     pub subpixel_positioning: bool,
     /// Prewarm printable ASCII (`0x20..=0x7E`) into the shape cache.
     pub prewarm_ascii: bool,

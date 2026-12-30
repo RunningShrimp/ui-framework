@@ -619,8 +619,22 @@ pub fn debug_stats() -> Result<String, JsValue> {
             let preview = d.app.preview();
             let addons = preview.addons();
             let ax_count = d.app.shell_ax().entries().count();
-            let pixel_buffer_bytes =
-                u64::from(d.backing_w).saturating_mul(u64::from(d.backing_h)).saturating_mul(4);
+            let pixel_buffer_bytes = u64::from(d.backing_w)
+                .saturating_mul(u64::from(d.backing_h))
+                .saturating_mul(4);
+            let (context_lost, context_restored_count, context_loss_message) =
+                match d.target.as_ref() {
+                    Some(target) => (
+                        target.is_context_lost(),
+                        target.context_restored_count(),
+                        target.last_context_loss_message(),
+                    ),
+                    None => (
+                        d.context_lost,
+                        d.context_restored_count,
+                        d.context_loss_message.clone(),
+                    ),
+                };
             Ok(format!(
                 "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
                 preview.instance_id(),
@@ -640,9 +654,9 @@ pub fn debug_stats() -> Result<String, JsValue> {
                 json_escape(&d.app.router_hash()),
                 d.active_backend.as_str(),
                 d.dpr,
-                d.context_lost,
-                d.context_restored_count,
-                json_escape(&d.context_loss_message),
+                context_lost,
+                context_restored_count,
+                json_escape(&context_loss_message),
                 pixel_buffer_bytes,
             ))
         }

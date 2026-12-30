@@ -9,10 +9,9 @@ use std::sync::Arc;
 
 use forma_design::{FormSchema, Platform, TabsState, ViewportMetrics};
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, AdaptiveEnvironment, ColorScheme, ContrastMode,
-    EnvironmentSignal, Key, NodeId, ReactiveGraph, RiskTier, Role,
+    AccessibilityTree, ActionIntent, AdaptiveEnvironment, BackendKind, ColorScheme, ContrastMode,
+    EnvironmentSignal, EventType, InputSource, Key, NodeId, ReactiveGraph, RiskTier, Role,
 };
-use forma_kernel::{BackendKind, EventType};
 use forma_layout::LeafTextDirection;
 use forma_platform::ImeBridgeState;
 use forma_platform::android::{
@@ -35,8 +34,8 @@ use forma_platform::web::{
 use forma_render::ladder::{LadderInputs, RenderLevel, decide};
 use forma_runtime::native::{NativeEvent, NativeKey, input_event};
 use forma_runtime::{
-    ControlSkinSpec, FrameEngine, ImeCursorRect, PresentTarget, Size, Surface, WindowId,
-    WindowSpec, encode_tree_update,
+    ControlSkinSpec, EngineInput, FrameEngine, ImeCursorRect, Point, PresentTarget, Size, Surface,
+    WindowId, WindowSpec, encode_tree_update,
 };
 use forma_rust_dsl::prelude::*;
 use forma_text::GlyphRenderConfig;
@@ -259,10 +258,10 @@ fn verify_focus_navigation_routing(platform_label: &str) {
 fn verify_frameless_titlebar_backdrop() {
     let mut surf = WaylandWindowSurface::new();
     let win_id = forma_runtime::WindowId(1);
-    let _ = surf.decoration_mode();
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
     let res = surf.set_frameless(win_id, true);
     assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
-    let _ = WaylandDecorationMode::ClientSide;
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
     let spec = WindowChromeSpec::default();
     assert!(spec.decorations);
 }
@@ -345,8 +344,18 @@ fn verify_gpu_backend_fallback_rendergraph(platform_label: &str) {
             assert_eq!(select_web_canvas_backend(false, false).as_str(), "canvas2d");
         }
         "iOS" => {
+            let ios_gpu_fallback = decide(&LadderInputs {
+                compositor_materials: false,
+                gpu_available: true,
+                ..LadderInputs::default()
+            });
+            assert_eq!(ios_gpu_fallback.level, RenderLevel::VelloGpuFallback);
+            // Non-iOS stub honestly returns CapabilityDenied.
             let mut surf = IosSurface::new();
-            assert!(surf.open(&WindowSpec::new("ios", 390, 844)).is_err());
+            assert!(matches!(
+                surf.open(&WindowSpec::new("ios", 390, 844)),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
         }
         other => panic!("unexpected platform for gpu_backend_fallback_rendergraph: {other}"),
     }
@@ -567,6 +576,13 @@ fn verify_rich_text_editing_selection(platform_label: &str) {
     })
     .unwrap();
     let _ = app.tick(&[]).unwrap();
+    let editor_node = app
+        .engine()
+        .ax()
+        .entries()
+        .find(|(_, node)| node.role == Role::TextInput && node.name == "editor")
+        .map(|(id, _)| id)
+        .expect("editor node");
     let text_node = app
         .engine()
         .leaf_texts()
@@ -574,7 +590,30 @@ fn verify_rich_text_editing_selection(platform_label: &str) {
         .into_iter()
         .next()
         .expect("editor leaf text");
+    app.engine_mut().set_leaf_multiline(text_node, true);
+    app.engine_mut().set_focus(Some(editor_node)).unwrap();
     app.engine_mut().set_text_caret(text_node, 5);
+    assert!(app.engine().text_selection(text_node).is_none());
+    let _ = app
+        .tick(&[EngineInput {
+            event_type: EventType::KeyDown,
+            source: InputSource::Human,
+            at: Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(Key::Enter),
+            shift: false,
+        }])
+        .unwrap();
+    assert_eq!(
+        app.engine().leaf_text(text_node).unwrap().content,
+        "hello\n world"
+    );
+    assert!(app.engine_mut().undo_text(text_node));
+    assert_eq!(
+        app.engine().leaf_text(text_node).unwrap().content,
+        "hello world"
+    );
+
     app.engine_mut().set_text_selection(text_node, 0, 5);
     assert_eq!(app.engine().text_selection(text_node), Some((0, 5)));
     app.engine_mut().set_leaf_rich_text(

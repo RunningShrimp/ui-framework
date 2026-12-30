@@ -2054,3 +2054,27 @@ fn wayland_interactive_move_uses_logical_size_at_2x_scale_and_guards_stale_grab(
         .is_err()
     );
 }
+
+#[test]
+fn set_frameless_preserves_core_title_when_chrome_specs_empty() {
+    let from_core = super::resolve_frameless_chrome_spec(None, Some("Forma Docs"), true);
+    assert_eq!(from_core.title, "Forma Docs");
+    assert!(!from_core.decorations);
+
+    let existing = forma_kernel::WindowChromeSpec {
+        title: "Chrome Title".to_owned(),
+        decorations: true,
+        ..forma_kernel::WindowChromeSpec::default()
+    };
+    let preserved = super::resolve_frameless_chrome_spec(Some(&existing), Some("Other"), true);
+    assert_eq!(preserved.title, "Chrome Title");
+    assert!(!preserved.decorations);
+
+    let mut surf = WaylandWindowSurface::new();
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
+    assert!(matches!(
+        surf.set_frameless(WindowId(1), true),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
+}

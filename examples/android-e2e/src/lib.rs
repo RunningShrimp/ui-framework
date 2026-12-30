@@ -60,6 +60,37 @@ mod session {
         }
     }
 
+    /// Rebuild `WorkbenchApp` for `hash` while preserving live surface, navigation, and OS theme.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rebuild_app_for_route(
+        hash: &str,
+        metrics: ViewportMetrics,
+        live_safe_area: SafeAreaInsets,
+        live_fold_posture: forma_kernel::FoldPosture,
+        prev_tab: usize,
+        prev_palette: bool,
+        prev_search: &str,
+        appearance: forma_runtime::ThemeAppearance,
+    ) -> Result<forma_workbench::WorkbenchApp, FormaError> {
+        let mut next_app = forma_workbench::WorkbenchApp::from_router_hash(
+            hash,
+            metrics.logical_width,
+            metrics.logical_height,
+        )?;
+        next_app.set_surface_scale(metrics.render_width, metrics.render_height, metrics.dpr)?;
+        next_app.set_safe_area(live_safe_area)?;
+        next_app.set_fold_posture(live_fold_posture)?;
+        next_app.set_theme(theme_mode_from_appearance(appearance))?;
+        next_app.set_mobile_tab(prev_tab)?;
+        if next_app.command_palette_open() != prev_palette {
+            next_app.toggle_command_palette()?;
+        }
+        if !prev_search.is_empty() {
+            next_app.set_search_query(prev_search)?;
+        }
+        Ok(next_app)
+    }
+
     /// Physical display, logical dp viewport, and native framebuffer dimensions.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) struct ViewportMetrics {
@@ -812,5 +843,45 @@ mod tests {
             theme_mode_from_appearance(provider.appearance()),
             ThemeMode::HighContrast
         );
+    }
+
+    #[test]
+    fn route_rebuild_preserves_dark_and_high_contrast_theme() {
+        use forma_kernel::{ColorScheme, ContrastMode, FoldPosture};
+        use forma_runtime::ThemeAppearance;
+        use forma_workbench::ThemeMode;
+
+        let metrics = ViewportMetrics::from_display_and_dpr(1080, 2400, 2.625);
+        for (appearance, expected) in [
+            (
+                ThemeAppearance {
+                    scheme: ColorScheme::Dark,
+                    contrast: ContrastMode::Standard,
+                    reduced_motion: false,
+                },
+                ThemeMode::Dark,
+            ),
+            (
+                ThemeAppearance {
+                    scheme: ColorScheme::Dark,
+                    contrast: ContrastMode::High,
+                    reduced_motion: false,
+                },
+                ThemeMode::HighContrast,
+            ),
+        ] {
+            let app = rebuild_app_for_route(
+                "#case=buttons-variants",
+                metrics,
+                SafeAreaInsets::zero(),
+                FoldPosture::default(),
+                0,
+                false,
+                "",
+                appearance,
+            )
+            .unwrap();
+            assert_eq!(app.preview().addons().theme, expected);
+        }
     }
 }

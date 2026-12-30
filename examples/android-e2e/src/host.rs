@@ -34,8 +34,8 @@ use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
     HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
-    fold_posture_from_jni, pack_node_id, safe_area_from_android, sanitize_dpr,
-    theme_mode_from_appearance,
+    fold_posture_from_jni, pack_node_id, rebuild_app_for_route, safe_area_from_android,
+    sanitize_dpr, theme_mode_from_appearance,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -441,25 +441,16 @@ fn apply_route_hash(
     let prev_tab = host.app.mobile_tab();
     let prev_palette = host.app.command_palette_open();
     let prev_search = host.search_query.clone();
-    let mut next_app = WorkbenchApp::from_router_hash(
+    let next_app = rebuild_app_for_route(
         hash,
-        host.metrics.logical_width,
-        host.metrics.logical_height,
+        host.metrics,
+        live_safe_area,
+        live_fold_posture,
+        prev_tab,
+        prev_palette,
+        &prev_search,
+        host.theme_provider.appearance(),
     )?;
-    next_app.set_surface_scale(
-        host.metrics.render_width,
-        host.metrics.render_height,
-        host.metrics.dpr,
-    )?;
-    next_app.set_safe_area(live_safe_area)?;
-    next_app.set_fold_posture(live_fold_posture)?;
-    next_app.set_mobile_tab(prev_tab)?;
-    if next_app.command_palette_open() != prev_palette {
-        next_app.toggle_command_palette()?;
-    }
-    if !prev_search.is_empty() {
-        next_app.set_search_query(&prev_search)?;
-    }
     let (app_w, app_h) = next_app.dimensions();
     host.app = next_app;
     host.metrics = host.metrics.with_app_logical_size(app_w, app_h);
