@@ -311,11 +311,30 @@ fn temp_watch_dir(label: &str) -> PathBuf {
 }
 
 fn write_with_monotonic_mtime(path: &Path, content: &str, last_mtime: &mut SystemTime) {
-    fs::write(path, content).unwrap();
-    let cur = fs::metadata(path).unwrap().modified().unwrap();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("valid UTF-8 watched filename");
+    // Write to a sibling temp file ignored by `classify_change`, set its mtime first, then
+    // atomically rename so the watcher observes exactly one event per edit.
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .expect("open sibling temp file");
+    file.write_all(content.as_bytes()).expect("write temp file");
+    file.flush().expect("flush temp file");
+    let cur = file
+        .metadata()
+        .expect("stat temp file")
+        .modified()
+        .expect("temp mtime");
     let next = (*last_mtime).max(cur) + Duration::from_secs(2);
-    let file = OpenOptions::new().write(true).open(path).unwrap();
-    file.set_modified(next).unwrap();
+    file.set_modified(next).expect("set temp mtime");
+    drop(file);
+    fs::rename(&tmp, path).expect("atomic rename into watched path");
     *last_mtime = next;
 }
 
@@ -361,6 +380,150 @@ fn spawn_watcher(
     (stop_tx, event_rx, handle)
 }
 
+fn change_kind_label(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::TsScript => "ts",
+        ChangeKind::Tokens => "tokens",
+        ChangeKind::RustSource => "rust",
+    }
+}
+
+struct TcpWatcherHelperGuard {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl TcpWatcherHelperGuard {
+    fn spawn(tcp_addr: &str, watch_dir: &Path) -> Self {
+        let exe = std::env::current_exe().expect("test exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "dev_reload_tcp_watcher_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("FORMA_DEV_TCP_HELPER", "1")
+            .env("FORMA_DEV_TCP_ADDR", tcp_addr)
+            .env("FORMA_DEV_WATCH_DIR", watch_dir)
+            .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn tcp watcher helper");
+        let stdin = child.stdin.take().expect("helper stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("helper stdout"));
+        let line = read_line_with_prefix(&mut stdout, "WATCHER_READY");
+        assert_eq!(line.trim(), "WATCHER_READY");
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    fn next_event(&mut self) -> (String, Value) {
+        let stdin = self.stdin.as_mut().expect("helper stdin alive");
+        writeln!(stdin, "NEXT_EVENT").unwrap();
+        stdin.flush().unwrap();
+        let line = read_line_with_prefix(&mut self.stdout, "EVENT ");
+        let env: Value =
+            serde_json::from_str(line.trim().strip_prefix("EVENT ").unwrap()).expect("event JSON");
+        let kind = env["kind"].as_str().expect("event kind").to_owned();
+        let outcome = env
+            .get("outcome")
+            .cloned()
+            .unwrap_or_else(|| panic!("expected outcome in helper event: {env}"));
+        (kind, outcome)
+    }
+
+    fn inspect_tree(&mut self) -> String {
+        let stdin = self.stdin.as_mut().expect("helper stdin alive");
+        writeln!(stdin, "INSPECT").unwrap();
+        stdin.flush().unwrap();
+        let line = read_line_with_prefix(&mut self.stdout, "TREE ");
+        line.trim()
+            .strip_prefix("TREE ")
+            .expect("TREE prefix")
+            .to_owned()
+    }
+
+    fn stop(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "STOP");
+            let _ = stdin.flush();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for TcpWatcherHelperGuard {
+    fn drop(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "STOP");
+            let _ = stdin.flush();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum SyntaxTestClient {
+    #[cfg(unix)]
+    Unix {
+        target: AttachTarget,
+        stop_tx: mpsc::Sender<()>,
+        event_rx: mpsc::Receiver<DevReloadEvent>,
+        handle: Option<thread::JoinHandle<()>>,
+    },
+    #[cfg(not(unix))]
+    TcpHelper(TcpWatcherHelperGuard),
+}
+
+impl SyntaxTestClient {
+    fn next_event(&mut self) -> Value {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { event_rx, .. } => event_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("unix reload event")
+                .outcome
+                .expect("structured reload outcome"),
+            #[cfg(not(unix))]
+            Self::TcpHelper(helper) => helper.next_event().1,
+        }
+    }
+
+    fn inspect_tree(&mut self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { target, .. } => inspect_tree_text(target),
+            #[cfg(not(unix))]
+            Self::TcpHelper(helper) => helper.inspect_tree(),
+        }
+    }
+
+    fn stop(self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix {
+                stop_tx,
+                mut handle,
+                ..
+            } => {
+                let _ = stop_tx.send(());
+                if let Some(h) = handle.take() {
+                    h.join().unwrap();
+                }
+            }
+            #[cfg(not(unix))]
+            Self::TcpHelper(helper) => helper.stop(),
+        }
+    }
+}
+
 #[test]
 fn dev_reload_script_preserves_pid_and_signals() {
     let watch_dir = temp_watch_dir("preserve");
@@ -375,65 +538,47 @@ fn dev_reload_script_preserves_pid_and_signals() {
     let host_pid = host.pid;
     host.set_count(7);
 
-    // TCP watcher uses a subprocess with Command::env (no unsafe std::env::set_var).
-    let tcp_target = AttachTarget::LoopbackTcp {
-        addr: host.tcp_addr.clone(),
-        token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
-    };
-    let exe = std::env::current_exe().expect("test exe");
-    let mut tcp_host_check = Command::new(&exe)
-        .args([
-            "--exact",
-            "dev_reload_tcp_watcher_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("FORMA_DEV_TCP_HELPER", "1")
-        .env("FORMA_DEV_TCP_ADDR", &host.tcp_addr)
-        .env("FORMA_DEV_WATCH_DIR", &watch_dir)
-        .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn tcp watcher helper");
-    let mut helper_in = tcp_host_check.stdin.take().unwrap();
-    let mut helper_out = BufReader::new(tcp_host_check.stdout.take().unwrap());
-    let line = read_line_with_prefix(&mut helper_out, "WATCHER_READY");
-    assert_eq!(line.trim(), "WATCHER_READY");
-
-    // Verify pre-reload state via direct Unix socket (or check inside helper).
-    #[cfg(unix)]
-    let unix_target = AttachTarget::UnixSocket {
-        path: host.unix_socket.clone().expect("unix socket"),
-        token: Some(TOKEN.to_owned()),
-    };
-    #[cfg(unix)]
-    {
-        let before_tree = inspect_tree_text(&unix_target);
-        assert!(before_tree.contains("Before: 7"), "{before_tree}");
-    }
+    // TCP watcher + inspect run inside a Command::env subprocess (no unsafe std::env::set_var).
+    let mut helper = TcpWatcherHelperGuard::spawn(&host.tcp_addr, &watch_dir);
+    let before_tree = helper.inspect_tree();
+    assert!(before_tree.contains("Before: 7"), "{before_tree}");
 
     write_with_monotonic_mtime(&script_path, &app_js("After: "), &mut script_mtime);
-    let ev_line = read_line_with_prefix(&mut helper_out, "EVENT ");
-    let ev_json: Value =
-        serde_json::from_str(ev_line.trim().strip_prefix("EVENT ").unwrap()).unwrap();
+    let (ev_kind, ev_json) = helper.next_event();
+    assert_eq!(ev_kind, "ts");
     assert_eq!(ev_json["ok"], true, "{ev_json}");
     assert_eq!(ev_json["pid"], host_pid, "{ev_json}");
     assert_eq!(ev_json["restored"], 1, "{ev_json}");
     assert!(ev_json["elapsed_ms"].is_u64(), "{ev_json}");
     assert!(host.is_alive(), "host PID must remain alive");
 
-    let _ = writeln!(helper_in, "STOP");
-    let _ = helper_in.flush();
-    let _ = tcp_host_check.wait();
+    let after_tree = helper.inspect_tree();
+    assert!(after_tree.contains("After: 7"), "{after_tree}");
+    assert!(!after_tree.contains("Before: 7"), "{after_tree}");
+
+    #[cfg(not(unix))]
+    {
+        write_with_monotonic_mtime(&tokens_path, &dtcg_json("#0ea5e9"), &mut tokens_mtime);
+        let (tok_kind, tok_res) = helper.next_event();
+        assert_eq!(tok_kind, "tokens");
+        assert_eq!(tok_res["ok"], true, "{tok_res}");
+        assert_eq!(tok_res["pid"], host_pid, "{tok_res}");
+        assert_eq!(tok_res["tokens_applied"], true, "{tok_res}");
+        assert_eq!(host.theme_accent(), "#0ea5e9");
+        assert!(host.is_alive());
+
+        let after_tok_tree = helper.inspect_tree();
+        assert!(after_tok_tree.contains("After: 7"), "{after_tok_tree}");
+        helper.stop();
+    }
 
     #[cfg(unix)]
     {
-        let after_tree = inspect_tree_text(&unix_target);
-        assert!(after_tree.contains("After: 7"), "{after_tree}");
-        assert!(!after_tree.contains("Before: 7"), "{after_tree}");
-
+        helper.stop();
+        let unix_target = AttachTarget::UnixSocket {
+            path: host.unix_socket.clone().expect("unix socket"),
+            token: Some(TOKEN.to_owned()),
+        };
         // Second edit over Unix socket directly (in-process watcher).
         let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir.clone(), unix_target.clone());
         write_with_monotonic_mtime(&tokens_path, &dtcg_json("#0ea5e9"), &mut tokens_mtime);
@@ -455,12 +600,11 @@ fn dev_reload_script_preserves_pid_and_signals() {
         handle.join().unwrap();
     }
 
-    let _ = tcp_target;
     let _ = fs::remove_dir_all(watch_dir);
 }
 
 #[test]
-#[ignore = "invoked as TCP watcher subprocess by dev_reload_script_preserves_pid_and_signals"]
+#[ignore = "invoked as TCP watcher/inspect subprocess by dev_reload_e2e tests"]
 fn dev_reload_tcp_watcher_helper() {
     if std::env::var_os("FORMA_DEV_TCP_HELPER").is_none() {
         return;
@@ -471,18 +615,32 @@ fn dev_reload_tcp_watcher_helper() {
         addr,
         token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
     };
-    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir, target);
+    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir, target.clone());
     let mut out = std::io::stdout().lock();
     writeln!(out, "WATCHER_READY").unwrap();
     out.flush().unwrap();
-    let ev = event_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("tcp reload event");
-    let val = ev.outcome.expect("tcp reload outcome ok");
-    writeln!(out, "EVENT {val}").unwrap();
-    out.flush().unwrap();
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_line(&mut buf);
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        match line.trim() {
+            "NEXT_EVENT" => {
+                let ev = event_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("tcp reload event");
+                let payload = json!({
+                    "kind": change_kind_label(ev.kind),
+                    "outcome": ev.outcome.expect("tcp reload outcome ok"),
+                });
+                writeln!(out, "EVENT {payload}").unwrap();
+                out.flush().unwrap();
+            }
+            "INSPECT" => {
+                let tree = inspect_tree_text(&target);
+                writeln!(out, "TREE {tree}").unwrap();
+                out.flush().unwrap();
+            }
+            "STOP" => break,
+            other => panic!("unknown helper command: {other:?}"),
+        }
+    }
     let _ = stop_tx.send(());
     handle.join().unwrap();
 }
@@ -499,24 +657,26 @@ fn dev_reload_syntax_error_keeps_previous_state_alive() {
     host.set_count(7);
 
     #[cfg(unix)]
-    let target = AttachTarget::UnixSocket {
-        path: host.unix_socket.clone().expect("unix socket"),
-        token: Some(TOKEN.to_owned()),
+    let mut client = {
+        let target = AttachTarget::UnixSocket {
+            path: host.unix_socket.clone().expect("unix socket"),
+            token: Some(TOKEN.to_owned()),
+        };
+        let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir.clone(), target.clone());
+        SyntaxTestClient::Unix {
+            target,
+            stop_tx,
+            event_rx,
+            handle: Some(handle),
+        }
     };
     #[cfg(not(unix))]
-    let target = AttachTarget::LoopbackTcp {
-        addr: host.tcp_addr.clone(),
-        token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
-    };
-
-    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir.clone(), target.clone());
+    let mut client =
+        SyntaxTestClient::TcpHelper(TcpWatcherHelperGuard::spawn(&host.tcp_addr, &watch_dir));
 
     // 1. JS syntax error
     write_with_monotonic_mtime(&script_path, "const broken = {;", &mut script_mtime);
-    let ev1 = event_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("syntax error event");
-    let res1 = ev1.outcome.expect("structured error result");
+    let res1 = client.next_event();
     assert_eq!(res1["ok"], false, "{res1}");
     assert_eq!(res1["pid"], host_pid, "{res1}");
     assert!(res1["elapsed_ms"].is_u64(), "{res1}");
@@ -526,7 +686,7 @@ fn dev_reload_syntax_error_keeps_previous_state_alive() {
         "{res1}"
     );
     assert!(host.is_alive());
-    let tree1 = inspect_tree_text(&target);
+    let tree1 = client.inspect_tree();
     assert!(tree1.contains("Before: 7"), "{tree1}");
 
     // 2. Runtime throw
@@ -535,10 +695,7 @@ fn dev_reload_syntax_error_keeps_previous_state_alive() {
         r#"throw new Error("boom");"#,
         &mut script_mtime,
     );
-    let ev2 = event_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("runtime error event");
-    let res2 = ev2.outcome.expect("structured error result");
+    let res2 = client.next_event();
     assert_eq!(res2["ok"], false, "{res2}");
     assert_eq!(res2["pid"], host_pid, "{res2}");
     assert_eq!(res2["error"]["stage"], "eval", "{res2}");
@@ -554,24 +711,20 @@ fn dev_reload_syntax_error_keeps_previous_state_alive() {
         "{res2}"
     );
     assert!(host.is_alive());
-    let tree2 = inspect_tree_text(&target);
+    let tree2 = client.inspect_tree();
     assert!(tree2.contains("Before: 7"), "{tree2}");
 
     // 3. Valid recovery preserves count=7
     write_with_monotonic_mtime(&script_path, &app_js("Recovered: "), &mut script_mtime);
-    let ev3 = event_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("recovery event");
-    let res3 = ev3.outcome.expect("recovery result ok");
+    let res3 = client.next_event();
     assert_eq!(res3["ok"], true, "{res3}");
     assert_eq!(res3["pid"], host_pid, "{res3}");
     assert_eq!(res3["restored"], 1, "{res3}");
     assert!(host.is_alive());
-    let tree3 = inspect_tree_text(&target);
+    let tree3 = client.inspect_tree();
     assert!(tree3.contains("Recovered: 7"), "{tree3}");
     assert!(!tree3.contains("Before: 7"), "{tree3}");
 
-    let _ = stop_tx.send(());
-    handle.join().unwrap();
+    client.stop();
     let _ = fs::remove_dir_all(watch_dir);
 }
