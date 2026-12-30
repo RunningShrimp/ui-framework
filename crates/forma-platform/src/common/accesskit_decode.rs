@@ -125,7 +125,8 @@ pub(crate) fn decode_tree_update(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
     if cur.next_u8()? != 4 {
         return None;
     }
-    let changed_n = ensure_count(cur.remaining(), cur.next_u32()?, 19)?;
+    let changed_raw = cur.next_u32()?;
+    let changed_n = ensure_count(cur.remaining(), changed_raw, 19)?;
     let mut changed = Vec::with_capacity(changed_n);
     for _ in 0..changed_n {
         let id = cur.next_node()?;
@@ -198,7 +199,8 @@ pub(crate) fn decode_tree_update(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
             agent_actions,
         });
     }
-    let removed_n = ensure_count(cur.remaining(), cur.next_u32()?, 8)?;
+    let removed_raw = cur.next_u32()?;
+    let removed_n = ensure_count(cur.remaining(), removed_raw, 8)?;
     let mut removed = Vec::with_capacity(removed_n);
     for _ in 0..removed_n {
         removed.push(cur.next_node()?);
@@ -621,6 +623,22 @@ mod tests {
         assert!(decode_tree_update(&craft(0, &[], &acts_256, 0)).is_some());
         let acts_257: Vec<(&str, &str, u8)> = vec![("a", "b", 0); 257];
         assert!(decode_tree_update(&craft(0, &[], &acts_257, 0)).is_none());
+
+        // Off-by-4 boundary checks: `remaining()` must be evaluated *after* reading the 4-byte count.
+        // changed_n = 1 needs 19 bytes *after* the 5-byte header (24 total); 19 total bytes would
+        // pass the old pre-consume check (19 >= 19) but must be rejected now (15 < 19).
+        let mut changed_boundary = vec![4u8];
+        changed_boundary.extend_from_slice(&1u32.to_le_bytes());
+        changed_boundary.resize(19, 0);
+        assert!(decode_tree_update(&changed_boundary).is_none());
+
+        // removed_n = 1 needs 8 bytes *after* the 4-byte removed count; 8 bytes total (4 count + 4 pad)
+        // would pass the old pre-consume check (8 >= 8) but must be rejected now (4 < 8).
+        let mut removed_boundary = vec![4u8];
+        removed_boundary.extend_from_slice(&0u32.to_le_bytes()); // changed_n = 0
+        removed_boundary.extend_from_slice(&1u32.to_le_bytes()); // removed_n = 1
+        removed_boundary.extend_from_slice(&[0u8; 4]);
+        assert!(decode_tree_update(&removed_boundary).is_none());
     }
 
     fn pack(n: NodeId) -> u64 {

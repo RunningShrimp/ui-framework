@@ -193,19 +193,34 @@ public final class FormaUniffiBridge: Sendable {
         }
     }
 
-    private static func mapRole(_ role: String) -> FormaAxRole {
+    static func mapRole(_ role: String) -> FormaAxRole {
         switch role {
-        case "text_input", "textField": return .textField
-        case "heading": return .header
-        case "text", "staticText": return .staticText
-        case "switch": return .switchControl
-        case "generic": return .container
-        case "button": return .button
-        case "link": return .link
-        case "image": return .image
-        case "checkbox": return .checkbox
-        case "slider": return .slider
-        default: return .other
+        case "button", "radio", "tab", "menuItem", "menu_item":
+            return .button
+        case "text_input", "textField", "comboBox", "combo_box":
+            return .textField
+        case "heading", "header":
+            return .header
+        case "text", "staticText", "updatesFrequently", "progress_bar", "tooltip", "status":
+            return .staticText
+        case "switch":
+            return .switchControl
+        case "generic", "container", "list", "listItem", "list_item",
+             "tabBar", "tab_list", "tabPanel", "tab_panel",
+             "modal", "dialog", "navigation", "alert", "menu", "tree", "grid":
+            return .container
+        case "link":
+            return .link
+        case "image":
+            return .image
+        case "checkbox":
+            return .checkbox
+        case "slider":
+            return .slider
+        case "adjustable":
+            return .adjustable
+        default:
+            return .other
         }
     }
 }

@@ -1501,4 +1501,68 @@ mod tests {
         assert!(text.contains("count: 1"), "{text}");
         assert!(!text.contains("selected: \""), "{text}");
     }
+
+    #[test]
+    fn renders_live_region_relations_actions_and_omits_unpublished_targets() {
+        use forma_kernel::{AxAgentAction, AxRelation, LiveRegion, RiskTier};
+
+        let mut fx = Fixture::new();
+        let lbl = fx.node(None, Some((Role::Heading, "标题")));
+        let desc = fx.node(None, Some((Role::Heading, "说明")));
+        let err = fx.node(None, Some((Role::Heading, "错误")));
+        let ctrl = fx.node(None, Some((Role::TabPanel, "面板")));
+        let hidden_target = fx.node(None, Some((Role::Text, "非锚点文本")));
+        let btn = fx.node(None, Some((Role::Button, "保存")));
+
+        fx.tree.set_live_region(btn, Some(LiveRegion::Polite));
+        fx.tree.set_live_region(err, Some(LiveRegion::Assertive));
+        fx.tree
+            .set_relation(btn, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        fx.tree
+            .set_relation(btn, AxRelation::Controls, Some(ctrl))
+            .unwrap();
+        // Text is not a compact anchor, so this relation target must be omitted cleanly.
+        fx.tree
+            .set_relation(lbl, AxRelation::DescribedBy, Some(hidden_target))
+            .unwrap();
+        fx.tree.set_agent_actions(
+            btn,
+            vec![
+                AxAgentAction {
+                    name: "export".into(),
+                    description: "导出".into(),
+                    risk: RiskTier::ReadOnly,
+                },
+                AxAgentAction {
+                    name: "purge".into(),
+                    description: "清空".into(),
+                    risk: RiskTier::Destructive,
+                },
+            ],
+        );
+
+        let text = render_compact_from(&fx.arena, &fx.tree, None, |_| None).render();
+        let btn_line = text.lines().find(|l| l.contains("\"保存\"")).expect("btn");
+        let err_line = text.lines().find(|l| l.contains("\"错误\"")).expect("err");
+        let lbl_line = text.lines().find(|l| l.contains("\"标题\"")).expect("lbl");
+
+        assert!(btn_line.contains("live: polite"), "{btn_line}");
+        assert!(err_line.contains("live: assertive"), "{err_line}");
+        assert!(btn_line.contains("described_by: \"@e2\""), "{btn_line}");
+        assert!(btn_line.contains("error_message: \"@e3\""), "{btn_line}");
+        assert!(btn_line.contains("labelled_by: \"@e1\""), "{btn_line}");
+        assert!(btn_line.contains("controls: \"@e4\""), "{btn_line}");
+        assert!(
+            btn_line.contains("actions: [export:read_only, purge:destructive]"),
+            "{btn_line}"
+        );
+        assert!(!lbl_line.contains("described_by:"), "{lbl_line}");
+    }
 }

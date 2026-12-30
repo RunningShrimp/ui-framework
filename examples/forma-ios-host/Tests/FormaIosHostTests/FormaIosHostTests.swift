@@ -487,7 +487,7 @@ struct FormaIosHostTests {
         #expect(decoded[3].role == .switchControl)
         #expect(decoded[3].selected == true)
         #expect(decoded[4].role == .container)
-        #expect(decoded[5].role == .other)
+        #expect(decoded[5].role == .staticText)
 
         try bridge.syncInto(registry: registry, sceneId: "bridge-scene")
         let preMountSession = try #require(registry.scene(id: "bridge-scene"))
@@ -567,5 +567,33 @@ struct FormaIosHostTests {
         #expect(posture.isFoldable == true)
         #expect(posture.state == .halfOpened)
         #expect(posture.hingeRect == nil)
+    }
+
+    @Test("FormaUniffiBridge.mapRole maps all ios_ax_trait_name values without dropping header or adjustable")
+    func bridgeMapRoleCoversAllIosAxTraitNames() {
+        #expect(FormaUniffiBridge.mapRole("header") == .header)
+        #expect(FormaUniffiBridge.mapRole("adjustable") == .adjustable)
+        #expect(FormaUniffiBridge.mapRole("button") == .button)
+        #expect(FormaUniffiBridge.mapRole("radio") == .button)
+        #expect(FormaUniffiBridge.mapRole("tab") == .button)
+        #expect(FormaUniffiBridge.mapRole("menuItem") == .button)
+        #expect(FormaUniffiBridge.mapRole("textField") == .textField)
+        #expect(FormaUniffiBridge.mapRole("comboBox") == .textField)
+        #expect(FormaUniffiBridge.mapRole("switch") == .switchControl)
+        #expect(FormaUniffiBridge.mapRole("checkbox") == .checkbox)
+        #expect(FormaUniffiBridge.mapRole("link") == .link)
+        #expect(FormaUniffiBridge.mapRole("image") == .image)
+        #expect(FormaUniffiBridge.mapRole("staticText") == .staticText)
+        #expect(FormaUniffiBridge.mapRole("updatesFrequently") == .staticText)
+        #expect(FormaUniffiBridge.mapRole("tooltip") == .staticText)
+        #expect(FormaUniffiBridge.mapRole("status") == .staticText)
+        for containerTrait in [
+            "list", "listItem", "tabBar", "tabPanel",
+            "modal", "navigation", "alert", "menu", "tree", "grid",
+        ] {
+            #expect(FormaUniffiBridge.mapRole(containerTrait) == .container)
+        }
+        #expect(FormaUniffiBridge.mapRole("none") == .other)
+        #expect(FormaUniffiBridge.mapRole("unknownTrait") == .other)
     }
 }

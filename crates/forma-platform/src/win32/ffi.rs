@@ -71,24 +71,25 @@ use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, 
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4};
 use windows_sys::Win32::UI::Accessibility::{
-    HCF_HIGHCONTRASTON, HIGHCONTRASTW, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, ToggleState, ToggleState_Indeterminate, ToggleState_Off,
-    ToggleState_On, UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_ControllerForPropertyId, UIA_DataGridControlTypeId,
-    UIA_DescribedByPropertyId, UIA_E_ELEMENTNOTENABLED, UIA_EditControlTypeId,
-    UIA_FullDescriptionPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_Invoke_InvokedEventId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_LabeledByPropertyId, UIA_LayoutInvalidatedEventId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_MenuControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
-    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId, UiaHostProviderFromHwnd, UiaRaiseAutomationEvent,
-    UiaReturnRawElementProvider, UiaRootObjectId,
+    Assertive as LIVE_SETTING_ASSERTIVE, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
+    Off as LIVE_SETTING_OFF, Polite as LIVE_SETTING_POLITE, ProviderOptions,
+    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, ToggleState,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_AutomationFocusChangedEventId,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_ControllerForPropertyId,
+    UIA_DataGridControlTypeId, UIA_DescribedByPropertyId, UIA_E_ELEMENTNOTENABLED,
+    UIA_EditControlTypeId, UIA_FullDescriptionPropertyId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_Invoke_InvokedEventId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_LabeledByPropertyId, UIA_LayoutInvalidatedEventId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
@@ -165,6 +166,14 @@ const _: () = {
     assert!(TOGGLE_STATE_OFF == ToggleState_Off);
     assert!(TOGGLE_STATE_ON == ToggleState_On);
     assert!(TOGGLE_STATE_INDETERMINATE == ToggleState_Indeterminate);
+    assert!(super::decode::uia_live_setting(forma_kernel::LiveRegion::Off) == LIVE_SETTING_OFF);
+    assert!(
+        super::decode::uia_live_setting(forma_kernel::LiveRegion::Polite) == LIVE_SETTING_POLITE
+    );
+    assert!(
+        super::decode::uia_live_setting(forma_kernel::LiveRegion::Assertive)
+            == LIVE_SETTING_ASSERTIVE
+    );
     assert!(UIA_WINDOW_CONTROL_TYPE_ID == UIA_WindowControlTypeId);
     assert!(uia_control_type_id(Role::Button as u8) == UIA_ButtonControlTypeId);
     assert!(uia_control_type_id(Role::Switch as u8) == UIA_ButtonControlTypeId);
