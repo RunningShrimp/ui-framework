@@ -858,18 +858,9 @@ unsafe extern "system" fn wnd_proc(
                     clear_uia_snapshot(hwnd as isize);
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
-                        let key = hwnd as isize;
-                        state.windows.remove(&key);
                         // Windows destroys any HMENU currently attached to hwnd during WM_DESTROY,
                         // so drop tracking without calling DestroyMenu to avoid double-free.
-                        state.window_menus.remove(&key);
-                        state.menu_commands.remove(&key);
-                        state.utf16_decoders.remove(&key);
-                        state.ime_committed.remove(&key);
-                        state.ime_cursor_rects.remove(&key);
-                        if state.windows.is_empty() {
-                            state.default_ime_cursor_rect = None;
-                        }
+                        clear_ime_state_for_owned_window(&mut state, id, hwnd as isize);
                         state.windows.len()
                     });
                     if remaining == 0 {
@@ -1400,7 +1391,7 @@ pub fn set_ime_cursor_rect(rect: ImeCursorRect) {
 }
 
 /// 更新指定 Win32 窗口的 IME 候选窗光标矩形,避免多窗口相互覆盖。
-pub fn set_window_ime_cursor_rect(hwnd: isize, rect: ImeCursorRect) {
+pub(crate) fn set_window_ime_cursor_rect(hwnd: isize, rect: ImeCursorRect) {
     if hwnd == 0 {
         return;
     }
@@ -1409,18 +1400,21 @@ pub fn set_window_ime_cursor_rect(hwnd: isize, rect: ImeCursorRect) {
     });
 }
 
-/// 清理指定 Win32 窗口的 IME 光标与提交状态;当 `clear_default` 为 `true` 时同步清空默认光标矩形。
-pub fn clear_ime_state_for_window(hwnd: isize, clear_default: bool) {
-    UI.with(|ui| {
-        let mut state = ui.borrow_mut();
-        if hwnd != 0 {
-            state.ime_cursor_rects.remove(&hwnd);
-            state.ime_committed.remove(&hwnd);
-        }
-        if clear_default {
-            state.default_ime_cursor_rect = None;
-        }
-    });
+/// 仅当 `hwnd` 仍归属 `id` 时清理该窗口的全部线程本地状态(含 IME 光标与提交状态);
+/// 若为最后一个存活窗口,同步清空默认光标矩形。
+fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
+    if hwnd == 0 || state.windows.get(&hwnd).copied() != Some(id) {
+        return;
+    }
+    state.windows.remove(&hwnd);
+    state.window_menus.remove(&hwnd);
+    state.menu_commands.remove(&hwnd);
+    state.utf16_decoders.remove(&hwnd);
+    state.ime_committed.remove(&hwnd);
+    state.ime_cursor_rects.remove(&hwnd);
+    if state.windows.is_empty() {
+        state.default_ime_cursor_rect = None;
+    }
 }
 
 #[cfg(test)]
@@ -1752,17 +1746,7 @@ pub fn destroy(id: u64, hwnd: isize) {
     clear_uia_snapshot(hwnd);
     UI.with(|ui| {
         let mut state = ui.borrow_mut();
-        if state.windows.get(&hwnd).copied() == Some(id) {
-            state.windows.remove(&hwnd);
-            state.window_menus.remove(&hwnd);
-            state.menu_commands.remove(&hwnd);
-            state.utf16_decoders.remove(&hwnd);
-            state.ime_committed.remove(&hwnd);
-            state.ime_cursor_rects.remove(&hwnd);
-            if state.windows.is_empty() {
-                state.default_ime_cursor_rect = None;
-            }
-        }
+        clear_ime_state_for_owned_window(&mut state, id, hwnd);
     });
 }
 
@@ -2308,7 +2292,10 @@ mod tests {
     }
 
     #[test]
-    fn set_and_clear_window_ime_cursor_rect_isolate_state_and_ignore_null_hwnd() {
+    fn set_and_clear_window_ime_cursor_rect_isolate_state_and_guard_ownership() {
+        let id1: u64 = 101;
+        let id2: u64 = 102;
+        let stale_id: u64 = 999;
         let h1: isize = 0x5101;
         let h2: isize = 0x5102;
         let default_rect = ImeCursorRect {
@@ -2330,7 +2317,14 @@ mod tests {
             height: 16.0,
         };
 
-        clear_ime_state_for_window(0, true);
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            clear_ime_state_for_owned_window(&mut state, id1, 0);
+            state.windows.insert(h1, id1);
+            state.windows.insert(h2, id2);
+            state.ime_committed.insert(h1, true);
+            state.ime_committed.insert(h2, true);
+        });
         set_window_ime_cursor_rect(0, r1);
         assert_eq!(ime_cursor_rect_for_window(0), None);
 
@@ -2341,12 +2335,35 @@ mod tests {
         assert_eq!(ime_cursor_rect_for_window(h2), Some(r2));
         assert_eq!(default_ime_cursor_rect_for_test(), Some(default_rect));
 
-        clear_ime_state_for_window(h1, false);
+        // Mismatched owner ID (e.g. stale handle reused by another window) must be ignored.
+        destroy(stale_id, h1);
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            clear_ime_state_for_owned_window(&mut state, stale_id, h1);
+            assert_eq!(state.ime_committed.get(&h1).copied(), Some(true));
+        });
+        assert_eq!(ime_cursor_rect_for_window(h1), Some(r1));
+        assert_eq!(ime_cursor_rect_for_window(h2), Some(r2));
+        assert_eq!(default_ime_cursor_rect_for_test(), Some(default_rect));
+
+        // Closing h1 clears only h1 while h2 remains registered.
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            clear_ime_state_for_owned_window(&mut state, id1, h1);
+            assert!(!state.ime_committed.contains_key(&h1));
+            assert_eq!(state.ime_committed.get(&h2).copied(), Some(true));
+        });
         assert_eq!(ime_cursor_rect_for_window(h1), None);
         assert_eq!(ime_cursor_rect_for_window(h2), Some(r2));
         assert_eq!(default_ime_cursor_rect_for_test(), Some(default_rect));
 
-        clear_ime_state_for_window(h2, true);
+        // Closing the final owned window clears h2 and the shared default IME cursor rect.
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            clear_ime_state_for_owned_window(&mut state, id2, h2);
+            assert!(!state.ime_committed.contains_key(&h2));
+            assert!(state.windows.is_empty());
+        });
         assert_eq!(ime_cursor_rect_for_window(h2), None);
         assert_eq!(default_ime_cursor_rect_for_test(), None);
     }

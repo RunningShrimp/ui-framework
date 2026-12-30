@@ -600,11 +600,9 @@ impl Surface for Win32Surface {
             }
             self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
-            let all_closed = self.open_windows.is_empty();
-            if all_closed {
+            if self.open_windows.is_empty() {
                 self.ax_state.clear();
             }
-            ffi::clear_ime_state_for_window(hwnd, all_closed);
             ffi::destroy(id.0, hwnd);
         }
         Ok(())

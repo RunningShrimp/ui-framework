@@ -608,9 +608,11 @@ mod tests {
                 forma_ohos_session_on_text_input(sid, oversized.as_ptr(), oversized.len()),
                 ERR_INVALID_ARG
             );
-            assert!(
-                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()) >= 0,
-                "expected valid UTF-8 CJK input on live session to succeed"
+            // The demo scene has no editable text node, so `0` proves error-free dispatch
+            // without falsely claiming a text mutation occurred.
+            assert_eq!(
+                forma_ohos_session_on_text_input(sid, cjk.as_ptr(), cjk.len()),
+                0
             );
 
             assert_eq!(forma_ohos_session_close(sid), 0);

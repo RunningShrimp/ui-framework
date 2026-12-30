@@ -746,6 +746,14 @@ napi_value MakeBool(napi_env env, bool value) {
     return out;
 }
 
+napi_value MakeInt32(napi_env env, int32_t value) {
+    napi_value out = nullptr;
+    if (napi_create_int32(env, value, &out) != napi_ok) {
+        return nullptr;
+    }
+    return out;
+}
+
 napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
@@ -793,25 +801,25 @@ napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -2);
     }
     napi_valuetype value_type = napi_undefined;
     if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_string) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -2);
     }
     size_t len = 0;
     if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
         len == 0 || len > kMaxTextInputLen) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -2);
     }
     OwnedArray<char> buf;
     if (!buf.alloc(len + 1)) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -3);
     }
     size_t written = 0;
     if (napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &written) != napi_ok ||
         written == 0 || written > kMaxTextInputLen) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -2);
     }
     buf.data()[written] = '\0';
 
@@ -823,11 +831,12 @@ napi_value JsOnTextInput(napi_env env, napi_callback_info info) {
         sid = g_state.session_id;
     }
     if (api == nullptr || sid == 0) {
-        return MakeBool(env, false);
+        return MakeInt32(env, -3);
     }
+    // Preserve the exact C-ABI contract: 1 = handled, 0 = ignored, < 0 = error.
     const int32_t rc =
         api->on_text_input(sid, reinterpret_cast<const uint8_t*>(buf.data()), written);
-    return MakeBool(env, rc >= 0);
+    return MakeInt32(env, rc);
 }
 
 napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {

@@ -119,6 +119,26 @@ private func runProbe() {
 
     // 4. UITextInput IME roundtrip
     expect(!view.hasText, "initial IME buffer hasText == false")
+    view.setMarkedText("ok", selectedRange: NSRange(location: 2, length: 0))
+    if let pending = view.markedTextRange as? FormaTextRange {
+        expect(
+            pending.startOffset == 0 && pending.endOffset == 2 && !pending.isEmpty,
+            "setMarkedText before unmarkText produces active markedTextRange 0..2"
+        )
+    } else {
+        expect(false, "markedTextRange must be non-nil before unmarkText")
+    }
+    view.unmarkText()
+    expect(view.markedTextRange == nil, "unmarkText clears active markedTextRange")
+    if let unmarkedFullRange = view.textRange(from: view.beginningOfDocument, to: view.endOfDocument) {
+        expect(view.text(in: unmarkedFullRange) == "ok", "unmarkText commits active marked text")
+    } else {
+        expect(false, "textRange(from:to:) returned nil after unmarkText")
+    }
+    view.deleteBackward()
+    view.deleteBackward()
+    expect(!view.hasText, "deleteBackward empties text committed by unmarkText")
+
     view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
     if let marked = view.markedTextRange as? FormaTextRange {
         expect(
@@ -131,8 +151,6 @@ private func runProbe() {
 
     view.insertText("你")
     expect(view.markedTextRange == nil, "insertText clears markedTextRange")
-    view.unmarkText()
-    expect(view.markedTextRange == nil, "unmarkText keeps markedTextRange nil")
     expect(view.hasText, "hasText == true after commit")
 
     if let fullRange = view.textRange(from: view.beginningOfDocument, to: view.endOfDocument) {
