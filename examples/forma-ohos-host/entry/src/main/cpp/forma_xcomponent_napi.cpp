@@ -1174,7 +1174,15 @@ napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
         napi_get_value_double(env, args[5], &rh) != napi_ok) {
         return MakeBool(env, false);
     }
-    if (raw_state < 0.0 || raw_state > 3.0) {
+    if (!(raw_state == 0.0 || raw_state == 1.0 || raw_state == 2.0 || raw_state == 3.0)) {
+        return MakeBool(env, false);
+    }
+    constexpr double kMaxFloat = 3.402823466e+38;
+    const auto in_float_range = [](double v) {
+        return (v == v) && (v >= -kMaxFloat) && (v <= kMaxFloat);
+    };
+    if (!in_float_range(rx) || !in_float_range(ry) || !in_float_range(rw) || !in_float_range(rh) ||
+        rw < 0.0 || rh < 0.0) {
         return MakeBool(env, false);
     }
     const uint8_t foldable = is_foldable ? 1 : 0;
@@ -1183,11 +1191,6 @@ napi_value JsOnFoldPosture(napi_env env, napi_callback_info info) {
     const float y = static_cast<float>(ry);
     const float w = static_cast<float>(rw);
     const float h = static_cast<float>(rh);
-    const bool finite = (x == x) && (y == y) && (w == w) && (h == h) &&
-                        (x - x == 0.0f) && (y - y == 0.0f) && (w - w == 0.0f) && (h - h == 0.0f);
-    if (!finite || w < 0.0f || h < 0.0f) {
-        return MakeBool(env, false);
-    }
 
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
