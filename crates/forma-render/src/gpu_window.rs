@@ -283,6 +283,54 @@ impl DeviceRecoveryController {
     }
 }
 
+/// Desired swapchain color space / dynamic range (`SPEC-V4-06-R2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorSpacePreference {
+    /// Standard 8-bit SDR sRGB (default on all platforms).
+    #[default]
+    SdrSrgb,
+    /// Wide-gamut Display P3 (prefers `Rgb10a2Unorm`, falls back through HDR/SDR cleanly).
+    DisplayP3,
+    /// Extended linear Display P3 HDR/EDR (prefers `Rgba16Float`, falls back cleanly to P3/SDR).
+    HdrExtendedLinear,
+}
+
+/// Optional configuration passed to [`GpuWindowBackend::attach_with_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuWindowConfig {
+    /// Requested swapchain color space / dynamic range preference.
+    pub color_space: ColorSpacePreference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlitTransferMode {
+    SrgbPassthrough,
+    SrgbToLinearHardwareSrgb,
+    SrgbToDisplayP3Encoded,
+    SrgbToExtendedLinearP3,
+}
+
+/// Result of pure swapchain format negotiation (`SPEC-V4-06-R2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NegotiatedSurfaceFormat {
+    /// Chosen swapchain texture format.
+    pub format: wgpu::TextureFormat,
+    /// Effective color space after downward fallback.
+    pub effective_color_space: ColorSpacePreference,
+    pub(crate) transfer_mode: BlitTransferMode,
+    /// Whether presentation must run through [`PresentBlitPipeline`] rather than raw copy.
+    pub needs_blit: bool,
+}
+
+/// Bytes per pixel for swapchain formats supported by `forma-render`.
+#[must_use]
+pub(crate) const fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
+    match format {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        _ => 4,
+    }
+}
+
 struct RebuiltGpuStack {
     // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
     // so `surface` must tear down before `blit`, `blur`, `renderer`, `queue`, and `device`
@@ -294,6 +342,7 @@ struct RebuiltGpuStack {
     queue: wgpu::Queue,
     device: wgpu::Device,
     config: wgpu::SurfaceConfiguration,
+    effective_color_space: ColorSpacePreference,
     signals: Arc<RecoverySignals>,
 }
 
@@ -406,6 +455,9 @@ pub struct GpuWindowBackend {
     recovery: DeviceRecoveryController,
     scene: vello::Scene,
     config: wgpu::SurfaceConfiguration,
+    requested_config: GpuWindowConfig,
+    effective_color_space: ColorSpacePreference,
+    last_frame_counters: crate::gpu::GpuFrameCounters,
     fonts: ByteBudgetLru<u64, crate::gpu::CachedFont>,
     image_cache: crate::gpu::ImageBlobCache,
     missing_font_count: u64,
@@ -488,13 +540,60 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
 
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let a = abs(c);
+    let v = select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045);
+    return select(v, -v, c < 0.0);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let a = abs(c);
+    let v = select(1.055 * pow(a, 1.0 / 2.4) - 0.055, a * 12.92, a <= 0.0031308);
+    return select(v, -v, c < 0.0);
+}
+
+fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
+}
+
+fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
+}
+
+fn linear_srgb_to_linear_p3(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.8224621 * rgb.x + 0.1775380 * rgb.y,
+        0.0331941 * rgb.x + 0.9668058 * rgb.y,
+        0.0170827 * rgb.x + 0.0723974 * rgb.y + 0.9105199 * rgb.z,
+    );
+}
+
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_passthrough(in: VsOut) -> @location(0) vec4<f32> {
     return textureSample(src_tex, src_samp, in.uv);
+}
+
+@fragment
+fn fs_srgb_to_linear(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(srgb_to_linear3(c.rgb), c.a);
+}
+
+@fragment
+fn fs_srgb_to_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(linear_to_srgb3(linear_srgb_to_linear_p3(srgb_to_linear3(c.rgb))), c.a);
+}
+
+@fragment
+fn fs_srgb_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(linear_srgb_to_linear_p3(srgb_to_linear3(c.rgb)), c.a);
 }
 "#;
 
-/// 全屏三角 WGSL blit 管线：将 `Rgba8Unorm` 离屏/上传纹理以 1:1 像素精确采样至非 `Rgba8Unorm` 交换链（如 `Bgra8Unorm`）。
+/// Fullscreen triangle WGSL blit pipeline converting `Rgba8Unorm` scene/upload textures to the
+/// negotiated swapchain format (`Rgba8Unorm`, `Bgra8Unorm`, `*Srgb`, `Rgb10a2Unorm`, `Rgba16Float`).
 struct PresentBlitPipeline {
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -503,7 +602,22 @@ struct PresentBlitPipeline {
 }
 
 impl PresentBlitPipeline {
+    #[cfg(test)]
     fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_mode(device, target_format, BlitTransferMode::SrgbPassthrough)
+    }
+
+    fn new_with_mode(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        mode: BlitTransferMode,
+    ) -> Self {
+        let entry_point = match mode {
+            BlitTransferMode::SrgbPassthrough => "fs_passthrough",
+            BlitTransferMode::SrgbToLinearHardwareSrgb => "fs_srgb_to_linear",
+            BlitTransferMode::SrgbToDisplayP3Encoded => "fs_srgb_to_p3",
+            BlitTransferMode::SrgbToExtendedLinearP3 => "fs_srgb_to_linear_p3",
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forma-present-blit-shader"),
             source: wgpu::ShaderSource::Wgsl(PRESENT_BLIT_WGSL.into()),
@@ -555,7 +669,7 @@ impl PresentBlitPipeline {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -661,55 +775,164 @@ impl PresentBlitPipeline {
     }
 }
 
-/// 选择非 sRGB 8 位交换链格式：优先 `Rgba8Unorm`（直拷），其次 `Bgra8Unorm`（WGSL blit）。
-///
-/// 刻意跳过 `*Srgb` 格式，避免 `vello`/位图 sRGB 字节经硬件再次 gamma 编码导致发白。
+/// Pure swapchain format negotiation honoring [`ColorSpacePreference`] with graceful SDR fallback (`SPEC-V4-06-R2`).
 #[must_use]
-pub(crate) fn pick_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
-    if formats.contains(&wgpu::TextureFormat::Rgba8Unorm) {
-        Some(wgpu::TextureFormat::Rgba8Unorm)
-    } else if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
-        Some(wgpu::TextureFormat::Bgra8Unorm)
-    } else {
-        None
-    }
+pub(crate) fn pick_surface_format_for(
+    formats: &[wgpu::TextureFormat],
+    pref: ColorSpacePreference,
+) -> Option<NegotiatedSurfaceFormat> {
+    use wgpu::TextureFormat;
+
+    let candidate = |fmt: TextureFormat| match fmt {
+        TextureFormat::Rgba16Float => Some(NegotiatedSurfaceFormat {
+            format: fmt,
+            effective_color_space: ColorSpacePreference::HdrExtendedLinear,
+            transfer_mode: BlitTransferMode::SrgbToExtendedLinearP3,
+            needs_blit: true,
+        }),
+        TextureFormat::Rgb10a2Unorm => Some(NegotiatedSurfaceFormat {
+            format: fmt,
+            effective_color_space: ColorSpacePreference::DisplayP3,
+            transfer_mode: BlitTransferMode::SrgbToDisplayP3Encoded,
+            needs_blit: true,
+        }),
+        TextureFormat::Rgba8Unorm => Some(NegotiatedSurfaceFormat {
+            format: fmt,
+            effective_color_space: ColorSpacePreference::SdrSrgb,
+            transfer_mode: BlitTransferMode::SrgbPassthrough,
+            needs_blit: false,
+        }),
+        TextureFormat::Bgra8Unorm => Some(NegotiatedSurfaceFormat {
+            format: fmt,
+            effective_color_space: ColorSpacePreference::SdrSrgb,
+            transfer_mode: BlitTransferMode::SrgbPassthrough,
+            needs_blit: true,
+        }),
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb => {
+            Some(NegotiatedSurfaceFormat {
+                format: fmt,
+                effective_color_space: ColorSpacePreference::SdrSrgb,
+                transfer_mode: BlitTransferMode::SrgbToLinearHardwareSrgb,
+                needs_blit: true,
+            })
+        }
+        _ => None,
+    };
+
+    let order: &[TextureFormat] = match pref {
+        ColorSpacePreference::HdrExtendedLinear => &[
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgb10a2Unorm,
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Bgra8UnormSrgb,
+        ],
+        ColorSpacePreference::DisplayP3 => &[
+            TextureFormat::Rgb10a2Unorm,
+            TextureFormat::Rgba16Float,
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Bgra8UnormSrgb,
+        ],
+        ColorSpacePreference::SdrSrgb => &[
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgb10a2Unorm,
+            TextureFormat::Rgba16Float,
+        ],
+    };
+
+    order
+        .iter()
+        .copied()
+        .find(|fmt| formats.contains(fmt))
+        .and_then(candidate)
 }
 
-/// 解析交换链格式、usage 与是否需要 WGSL blit 管线。
-///
-/// 仅当 `Rgba8Unorm` 且表面支持 `COPY_DST` 时走直拷；否则回退至 `Bgra8Unorm`（若可用）
-/// 或 `Rgba8Unorm` + `RENDER_ATTACHMENT` WGSL blit 管线。
+/// Resolves swapchain format, usage flags, and composite alpha mode (`SPEC-V4-06-R2`).
+fn resolve_surface_config_for(
+    formats: &[wgpu::TextureFormat],
+    usages: wgpu::TextureUsages,
+    alpha_modes: &[wgpu::CompositeAlphaMode],
+    pref: ColorSpacePreference,
+) -> Result<
+    (
+        NegotiatedSurfaceFormat,
+        wgpu::TextureUsages,
+        wgpu::CompositeAlphaMode,
+    ),
+    FormaError,
+> {
+    if alpha_modes.is_empty() {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: String::from("surface 未报告任何 alpha_mode"),
+        });
+    }
+    let mut neg =
+        pick_surface_format_for(formats, pref).ok_or_else(|| FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: format!(
+                "surface does not advertise any supported color format; advertised={formats:?}"
+            ),
+        })?;
+    let usage = if neg.format == wgpu::TextureFormat::Rgba8Unorm
+        && usages.contains(wgpu::TextureUsages::COPY_DST)
+    {
+        neg.needs_blit = false;
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+    } else {
+        if !usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: format!(
+                    "surface format {:?} requires RENDER_ATTACHMENT when COPY_DST is unavailable; advertised={usages:?}",
+                    neg.format
+                ),
+            });
+        }
+        if neg.format == wgpu::TextureFormat::Rgba8Unorm
+            && pref == ColorSpacePreference::SdrSrgb
+            && formats.contains(&wgpu::TextureFormat::Bgra8Unorm)
+        {
+            neg = NegotiatedSurfaceFormat {
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                effective_color_space: ColorSpacePreference::SdrSrgb,
+                transfer_mode: BlitTransferMode::SrgbPassthrough,
+                needs_blit: true,
+            };
+        } else {
+            neg.needs_blit = true;
+        }
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
+    let alpha_mode = if neg.format == wgpu::TextureFormat::Rgb10a2Unorm
+        && alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque)
+    {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        alpha_modes[0]
+    };
+    Ok((neg, usage, alpha_mode))
+}
+
+/// SDR-default wrapper around [`resolve_surface_config_for`] retained for unit test ergonomics.
+#[cfg(test)]
 fn resolve_surface_config(
     formats: &[wgpu::TextureFormat],
     usages: wgpu::TextureUsages,
 ) -> Result<(wgpu::TextureFormat, wgpu::TextureUsages, bool), FormaError> {
-    let format = pick_surface_format(formats).ok_or_else(|| FormaError::CapabilityDenied {
-        extension: String::from("render-gpu-window"),
-        reason: format!(
-            "surface does not support Rgba8Unorm or Bgra8Unorm; advertised={formats:?}"
-        ),
-    })?;
-    if format == wgpu::TextureFormat::Rgba8Unorm && usages.contains(wgpu::TextureUsages::COPY_DST) {
-        return Ok((
-            format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
-            false,
-        ));
-    }
-    if !usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-        return Err(FormaError::CapabilityDenied {
-            extension: String::from("render-gpu-window"),
-            reason: format!(
-                "surface format {format:?} requires RENDER_ATTACHMENT when COPY_DST is unavailable; advertised={usages:?}"
-            ),
-        });
-    }
-    let blit_format = if formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
-        wgpu::TextureFormat::Bgra8Unorm
-    } else {
-        format
-    };
-    Ok((blit_format, wgpu::TextureUsages::RENDER_ATTACHMENT, true))
+    let (neg, usage, _alpha) = resolve_surface_config_for(
+        formats,
+        usages,
+        &[wgpu::CompositeAlphaMode::Auto],
+        ColorSpacePreference::SdrSrgb,
+    )?;
+    Ok((neg.format, usage, neg.needs_blit))
 }
 
 /// 将 `GpuSurfaceSource` 映射为 `wgpu::SurfaceTargetUnsafe`（纯映射，不执行 `unsafe` 调用）。
@@ -955,24 +1178,29 @@ fn build_gpu_stack_for_surface(
     surface: wgpu::Surface<'static>,
     width: u16,
     height: u16,
+    requested_config: GpuWindowConfig,
 ) -> Result<RebuiltGpuStack, FormaError> {
     let adapter = request_surface_adapter(instance, &surface)?;
     let (device, queue) = request_device_pair(&adapter)?;
     let signals = Arc::new(RecoverySignals::new());
     wire_device_callbacks(&device, Arc::clone(&signals));
     let caps = surface.get_capabilities(&adapter);
-    let (format, usage, needs_blit) = resolve_surface_config(&caps.formats, caps.usages)?;
-    let alpha_mode =
-        caps.alpha_modes
-            .first()
-            .copied()
-            .ok_or_else(|| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: String::from("surface 未报告任何 alpha_mode"),
-            })?;
+    // Gate wide-gamut / HDR negotiation to Apple until non-Apple colorspace metadata
+    // (DXGI scRGB / Wayland wp_color_management_v1 / Android Dataspace) is wired.
+    let effective_pref = if cfg!(target_vendor = "apple") {
+        requested_config.color_space
+    } else {
+        ColorSpacePreference::SdrSrgb
+    };
+    let (neg, usage, alpha_mode) = resolve_surface_config_for(
+        &caps.formats,
+        caps.usages,
+        &caps.alpha_modes,
+        effective_pref,
+    )?;
     let config = wgpu::SurfaceConfiguration {
         usage,
-        format,
+        format: neg.format,
         width: u32::from(width),
         height: u32::from(height),
         present_mode: wgpu::PresentMode::Fifo,
@@ -981,7 +1209,9 @@ fn build_gpu_stack_for_surface(
         desired_maximum_frame_latency: 2,
     };
     surface.configure(&device, &config);
-    let blit = needs_blit.then(|| PresentBlitPipeline::new(&device, format));
+    let blit = neg
+        .needs_blit
+        .then(|| PresentBlitPipeline::new_with_mode(&device, neg.format, neg.transfer_mode));
     let renderer = std::sync::Mutex::new(crate::common::init_vello_renderer(
         &device,
         "render-gpu-window",
@@ -995,6 +1225,7 @@ fn build_gpu_stack_for_surface(
         queue,
         device,
         config,
+        effective_color_space: neg.effective_color_space,
         signals,
     })
 }
@@ -1008,6 +1239,7 @@ unsafe fn rebuild_gpu_resources(
     source: GpuSurfaceSource,
     width: u32,
     height: u32,
+    requested_config: GpuWindowConfig,
 ) -> Result<RebuiltGpuStack, FormaError> {
     if width == 0 || height == 0 {
         return Err(FormaError::InvalidOperation {
@@ -1022,7 +1254,7 @@ unsafe fn rebuild_gpu_resources(
     })?;
     // SAFETY: 句柄有效性及旧 Surface 先析构契约由 `recover_device_and_surface` 保证。
     let surface = unsafe { create_surface_checked(instance, source)? };
-    build_gpu_stack_for_surface(instance, surface, w, h)
+    build_gpu_stack_for_surface(instance, surface, w, h, requested_config)
 }
 
 impl GpuWindowBackend {
@@ -1047,6 +1279,23 @@ impl GpuWindowBackend {
         width: u16,
         height: u16,
     ) -> Result<Self, FormaError> {
+        // SAFETY: Delegates all handle validity and lifetime preconditions directly to caller.
+        unsafe { Self::attach_with_config(source, width, height, GpuWindowConfig::default()) }
+    }
+
+    /// Attaches to a platform native window surface with explicit [`GpuWindowConfig`] (`SPEC-V4-06-R2`).
+    ///
+    /// # Safety
+    /// Same handle validity and drop-order preconditions as [`Self::attach`].
+    ///
+    /// # Errors
+    /// Same error conditions as [`Self::attach`].
+    pub unsafe fn attach_with_config(
+        source: GpuSurfaceSource,
+        width: u16,
+        height: u16,
+        config: GpuWindowConfig,
+    ) -> Result<Self, FormaError> {
         if width == 0 || height == 0 {
             return Err(FormaError::InvalidOperation {
                 reason: format!("GPU surface size must be non-zero, got {width}x{height}"),
@@ -1055,7 +1304,7 @@ impl GpuWindowBackend {
         let instance = crate::common::create_wgpu_instance();
         // SAFETY: 句柄有效性及存活期契约见 GpuSurfaceSource 与 attach 的安全前提。
         let surface = unsafe { create_surface_checked(&instance, source)? };
-        Self::attach_surface(instance, source, surface, width, height)
+        Self::attach_surface(instance, source, surface, width, height, config)
     }
 
     /// 跨平台共享的 adapter/device/format/config/blit-pipeline 装配路径。
@@ -1065,8 +1314,10 @@ impl GpuWindowBackend {
         surface: wgpu::Surface<'static>,
         width: u16,
         height: u16,
+        requested_config: GpuWindowConfig,
     ) -> Result<Self, FormaError> {
-        let stack = build_gpu_stack_for_surface(&instance, surface, width, height)?;
+        let stack =
+            build_gpu_stack_for_surface(&instance, surface, width, height, requested_config)?;
         Ok(Self {
             surface: Some(stack.surface),
             offscreen: None,
@@ -1082,11 +1333,32 @@ impl GpuWindowBackend {
             recovery: DeviceRecoveryController::new(stack.signals),
             scene: vello::Scene::new(),
             config: stack.config,
+            requested_config,
+            effective_color_space: stack.effective_color_space,
+            last_frame_counters: crate::gpu::GpuFrameCounters::default(),
             fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: crate::gpu::ImageBlobCache::default(),
             missing_font_count: 0,
             skipped_present_count: 0,
         })
+    }
+
+    /// Effective swapchain color space after downward fallback (`SPEC-V4-06-R2`).
+    #[must_use]
+    pub fn effective_color_space(&self) -> ColorSpacePreference {
+        self.effective_color_space
+    }
+
+    /// Negotiated swapchain `wgpu::TextureFormat`.
+    #[must_use]
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.config.format
+    }
+
+    /// Actual GPU pass/submit counters from the most recently presented frame (`SPEC-V4-06-R2`, Ruling 9).
+    #[must_use]
+    pub fn last_frame_counters(&self) -> crate::gpu::GpuFrameCounters {
+        self.last_frame_counters
     }
 
     /// 当前 GPU 设备/交换链恢复状态（SPEC-V4-01-R2）。
@@ -1131,16 +1403,19 @@ impl GpuWindowBackend {
         }
         // Drop old swapchain and transient GPU textures before creating a new surface on the same native handle.
         self.clear_gpu_textures_and_surface();
-        let (instance, source, width, height) = (
+        let (instance, source, width, height, requested_config) = (
             &self.instance,
             self.surface_source,
             self.config.width,
             self.config.height,
+            self.requested_config,
         );
         let (state, payload) = self.recovery.recover_with(|| {
             // SAFETY: `clear_gpu_textures_and_surface` just dropped the previous `Surface`,
             // and `GpuWindowBackend::attach` guarantees `source` remains alive for `self`.
-            let stack = unsafe { rebuild_gpu_resources(instance, source, width, height)? };
+            let stack = unsafe {
+                rebuild_gpu_resources(instance, source, width, height, requested_config)?
+            };
             Ok((Arc::clone(&stack.signals), stack))
         })?;
         if let Some(stack) = payload {
@@ -1152,6 +1427,7 @@ impl GpuWindowBackend {
             self.queue = stack.queue;
             self.device = stack.device;
             self.config = stack.config;
+            self.effective_color_space = stack.effective_color_space;
             self.scene.reset();
             self.image_cache = crate::gpu::ImageBlobCache::default();
         }
@@ -1406,10 +1682,11 @@ impl GpuWindowBackend {
         })
     }
 
-    fn render_and_present_full(
+    fn render_and_present_with_blur(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
         frame_tex: wgpu::SurfaceTexture,
+        dirty_rect: Option<forma_kernel::Rect>,
         start: std::time::Instant,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let (w, h) = (self.config.width, self.config.height);
@@ -1421,27 +1698,48 @@ impl GpuWindowBackend {
                 t
             }
         };
-        let draw_calls = super::gpu::render_items_with_blur(
+        let dirty_scissor = dirty_rect.and_then(|r| {
+            let x0 = (r.x.floor().max(0.0) as u32).min(w);
+            let y0 = (r.y.floor().max(0.0) as u32).min(h);
+            let x1 = ((r.x + r.width).ceil().max(0.0) as u32).min(w);
+            let y1 = ((r.y + r.height).ceil().max(0.0) as u32).min(h);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+        });
+        let plan = crate::gpu::prepare_composite_plan(
             &mut self.scene,
             &self.renderer,
             &mut self.blur,
             &self.device,
             &self.queue,
-            &texture,
             w,
             h,
             &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
+            dirty_scissor,
             "render-gpu-window",
         )?;
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forma-gpu-window-blit"),
+                label: Some("forma-gpu-window-frame-enc"),
             });
+        let overlay_snapshot = self.blur.overlay_pool.clone();
+        let mut blur_slot = 0usize;
+        let mut comp_slot = 0usize;
+        let encoded_blurs = self.blur.encode_all(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &texture,
+            &overlay_snapshot,
+            &plan.ops,
+            dirty_rect,
+            &mut blur_slot,
+            &mut comp_slot,
+        );
         encode_present_to_surface(
             &mut encoder,
             &self.device,
@@ -1452,12 +1750,27 @@ impl GpuWindowBackend {
             None,
         )?;
         self.queue.submit([encoder.finish()]);
+        self.last_frame_counters = crate::gpu::GpuFrameCounters {
+            command_encoders_per_frame: 1,
+            queue_submits_per_frame: 1,
+            vello_internal_submits_per_frame: plan.vello_submits,
+            encoded_blurs_per_frame: encoded_blurs,
+        };
         frame_tex.present();
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            draw_calls,
+            draw_calls: plan.draw_calls,
             gpu_time_ns: 0,
         })
+    }
+
+    fn render_and_present_full(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+        frame_tex: wgpu::SurfaceTexture,
+        start: std::time::Instant,
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        self.render_and_present_with_blur(frame, frame_tex, None, start)
     }
 
     /// 渲染一帧并呈现到窗口(offscreen → copy/blit → present)。
@@ -1471,6 +1784,7 @@ impl GpuWindowBackend {
         let start = std::time::Instant::now();
         // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
         let Some(frame_tex) = self.acquire_presentable()? else {
+            self.last_frame_counters = crate::gpu::GpuFrameCounters::default();
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -1480,10 +1794,8 @@ impl GpuWindowBackend {
         self.render_and_present_full(frame, frame_tex, start)
     }
 
-    /// 场景帧增量渲染(M6b):并集包围盒内重绘,持久离屏只更新脏区。
-    ///
-    /// 离屏缺失(首帧即增量)退化为整帧 [`Self::present_frame`];空脏区
-    /// 只 present 不重绘。
+    /// 场景帧增量渲染(M6b, `SPEC-V4-06-R2`): 并集包围盒经 Dual-Kawase 光晕传递闭包展开，
+    /// 光晕外脏区跳过全部模糊 Pass，光晕内脏区以 `expanded_bbox` 裁剪所有分段与模糊。
     ///
     /// # Errors
     /// 同 [`Self::present_frame`]。
@@ -1497,18 +1809,13 @@ impl GpuWindowBackend {
             self.offscreen.as_ref(),
             Some(t) if t.width() == w && t.height() == h
         );
-        if !offscreen_ready
-            || frame
-                .items
-                .iter()
-                .any(|item| matches!(item, forma_kernel::SceneItem::BackdropBlur { .. }))
-        {
-            // BackdropBlur samples neighboring pixels outside the damage bbox, so render full frame via Dual-Kawase.
+        if !offscreen_ready {
             return self.present_frame(frame);
         }
         let regions = clipped_damage(damage, w, h);
         let Some(bbox) = union_bbox(&regions) else {
             // Skip acquire/present on empty damage so an unwritten swapchain backbuffer is never displayed.
+            self.last_frame_counters = crate::gpu::GpuFrameCounters::default();
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -1520,6 +1827,7 @@ impl GpuWindowBackend {
         let Some(surface_tex) = self.acquire_presentable()? else {
             // Invalidate persistent offscreen so the next visible frame redraws full content instead of dropping skipped damage rects.
             self.offscreen = None;
+            self.last_frame_counters = crate::gpu::GpuFrameCounters::default();
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -1530,8 +1838,24 @@ impl GpuWindowBackend {
             return self.render_and_present_full(frame, surface_tex, start);
         }
         let (bx, by, bw, bh) = bbox;
+        let initial_bbox = forma_kernel::Rect {
+            x: bx as f32,
+            y: by as f32,
+            width: bw as f32,
+            height: bh as f32,
+        };
+        let blurs = crate::gpu::collect_blur_ops(&frame.items);
+        let (expanded_bbox, any_hit) = crate::gpu::expand_dirty_for_blurs(initial_bbox, &blurs);
+        if any_hit {
+            return self.render_and_present_with_blur(
+                frame,
+                surface_tex,
+                Some(expanded_bbox),
+                start,
+            );
+        }
 
-        // 复用尺寸匹配的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
+        // Fast damaged path when no blur halo intersects `bbox`: 0 blur passes.
         let temp = match self.damage_offscreen.as_ref() {
             Some(t) if t.width() == bw && t.height() == bh => t.clone(),
             _ => {
@@ -1541,6 +1865,17 @@ impl GpuWindowBackend {
             }
         };
         let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut child = vello::Scene::new();
+        let draw_calls = super::gpu::encode_items_with_bounds_inner(
+            &mut child,
+            &frame.items,
+            (f64::from(w), f64::from(h)),
+            &mut self.fonts,
+            &mut self.image_cache,
+            &mut self.missing_font_count,
+            0,
+            true,
+        );
         self.scene.reset();
         {
             use vello::kurbo::Affine;
@@ -1549,19 +1884,17 @@ impl GpuWindowBackend {
                 Fill::NonZero,
                 BlendMode::new(Mix::Normal, Compose::SrcOver),
                 1.0,
-                Affine::translate((-f64::from(bx), -f64::from(by))),
+                Affine::IDENTITY,
                 &KRect::new(0.0, 0.0, f64::from(bw), f64::from(bh)),
             );
+            // `push_layer`'s transform only applies to the clip shape in vello 0.9; use `append`
+            // to translate all child draw commands and nested clips into `(bw, bh)` local space.
+            self.scene.append(
+                &child,
+                Some(Affine::translate((-f64::from(bx), -f64::from(by)))),
+            );
+            self.scene.pop_layer();
         }
-        let draw_calls = super::gpu::encode_items_with_fonts(
-            &mut self.scene,
-            &frame.items,
-            (f64::from(bw), f64::from(bh)),
-            &mut self.fonts,
-            &mut self.image_cache,
-            &mut self.missing_font_count,
-        );
-        self.scene.pop_layer();
         {
             use vello::peniko::Color;
             let mut renderer = self
@@ -1615,6 +1948,12 @@ impl GpuWindowBackend {
             None,
         )?;
         self.queue.submit(Some(encoder.finish()));
+        self.last_frame_counters = crate::gpu::GpuFrameCounters {
+            command_encoders_per_frame: 1,
+            queue_submits_per_frame: 1,
+            vello_internal_submits_per_frame: 1,
+            encoded_blurs_per_frame: 0,
+        };
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1633,7 +1972,7 @@ impl GpuWindowBackend {
         };
         let swap = u64::from(self.config.width)
             .saturating_mul(u64::from(self.config.height))
-            .saturating_mul(4)
+            .saturating_mul(bytes_per_pixel(self.config.format))
             .saturating_mul(u64::from(self.config.desired_maximum_frame_latency));
         Some(
             tex_bytes(&self.offscreen)
@@ -2200,19 +2539,281 @@ mod tests {
     }
 
     #[test]
-    fn pick_surface_format_prefers_rgba8_then_bgra8_and_rejects_srgb() {
-        use super::pick_surface_format;
-        use wgpu::TextureFormat;
+    fn hdr_format_negotiates_down_to_sdr_cleanly() {
+        use super::{
+            BlitTransferMode, ColorSpacePreference, NegotiatedSurfaceFormat, bytes_per_pixel,
+            pick_surface_format_for, resolve_surface_config_for,
+        };
+        use wgpu::{CompositeAlphaMode, TextureFormat, TextureUsages};
 
+        let ra_and_copy = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST;
+        let alphas = [
+            CompositeAlphaMode::PostMultiplied,
+            CompositeAlphaMode::Opaque,
+        ];
+
+        // HdrExtendedLinear prefers Rgba16Float -> SrgbToExtendedLinearP3.
         assert_eq!(
-            pick_surface_format(&[TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb]),
-            Some(TextureFormat::Bgra8Unorm)
+            pick_surface_format_for(
+                &[
+                    TextureFormat::Bgra8Unorm,
+                    TextureFormat::Bgra8UnormSrgb,
+                    TextureFormat::Rgba16Float,
+                ],
+                ColorSpacePreference::HdrExtendedLinear,
+            ),
+            Some(NegotiatedSurfaceFormat {
+                format: TextureFormat::Rgba16Float,
+                effective_color_space: ColorSpacePreference::HdrExtendedLinear,
+                transfer_mode: BlitTransferMode::SrgbToExtendedLinearP3,
+                needs_blit: true,
+            })
         );
+
+        // HdrExtendedLinear falls back cleanly to Bgra8Unorm SDR when HDR/10-bit are absent.
         assert_eq!(
-            pick_surface_format(&[TextureFormat::Rgba8Unorm, TextureFormat::Bgra8Unorm]),
-            Some(TextureFormat::Rgba8Unorm)
+            pick_surface_format_for(
+                &[TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb],
+                ColorSpacePreference::HdrExtendedLinear,
+            ),
+            Some(NegotiatedSurfaceFormat {
+                format: TextureFormat::Bgra8Unorm,
+                effective_color_space: ColorSpacePreference::SdrSrgb,
+                transfer_mode: BlitTransferMode::SrgbPassthrough,
+                needs_blit: true,
+            })
         );
-        assert_eq!(pick_surface_format(&[TextureFormat::Bgra8UnormSrgb]), None);
+
+        // HdrExtendedLinear falls back cleanly to Bgra8UnormSrgb with linearizing shader.
+        assert_eq!(
+            pick_surface_format_for(
+                &[TextureFormat::Bgra8UnormSrgb],
+                ColorSpacePreference::HdrExtendedLinear,
+            ),
+            Some(NegotiatedSurfaceFormat {
+                format: TextureFormat::Bgra8UnormSrgb,
+                effective_color_space: ColorSpacePreference::SdrSrgb,
+                transfer_mode: BlitTransferMode::SrgbToLinearHardwareSrgb,
+                needs_blit: true,
+            })
+        );
+
+        // DisplayP3 prefers Rgb10a2Unorm and selects CompositeAlphaMode::Opaque.
+        let (p3_neg, p3_usage, p3_alpha) = resolve_surface_config_for(
+            &[TextureFormat::Bgra8Unorm, TextureFormat::Rgb10a2Unorm],
+            TextureUsages::RENDER_ATTACHMENT,
+            &alphas,
+            ColorSpacePreference::DisplayP3,
+        )
+        .unwrap();
+        assert_eq!(
+            p3_neg,
+            NegotiatedSurfaceFormat {
+                format: TextureFormat::Rgb10a2Unorm,
+                effective_color_space: ColorSpacePreference::DisplayP3,
+                transfer_mode: BlitTransferMode::SrgbToDisplayP3Encoded,
+                needs_blit: true,
+            }
+        );
+        assert_eq!(p3_usage, TextureUsages::RENDER_ATTACHMENT);
+        assert_eq!(p3_alpha, CompositeAlphaMode::Opaque);
+
+        // DisplayP3 on Rgba8Unorm-only surface with COPY_DST uses direct copy.
+        let (sdr_neg, sdr_usage, sdr_alpha) = resolve_surface_config_for(
+            &[TextureFormat::Rgba8Unorm],
+            ra_and_copy,
+            &[CompositeAlphaMode::Auto],
+            ColorSpacePreference::DisplayP3,
+        )
+        .unwrap();
+        assert_eq!(sdr_neg.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(sdr_neg.effective_color_space, ColorSpacePreference::SdrSrgb);
+        assert!(!sdr_neg.needs_blit);
+        assert_eq!(sdr_usage, ra_and_copy);
+        assert_eq!(sdr_alpha, CompositeAlphaMode::Auto);
+
+        // Empty formats or empty alpha_modes fail closed with CapabilityDenied.
+        assert!(matches!(
+            resolve_surface_config_for(&[], ra_and_copy, &alphas, ColorSpacePreference::SdrSrgb),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            resolve_surface_config_for(
+                &[TextureFormat::Rgba8Unorm],
+                ra_and_copy,
+                &[],
+                ColorSpacePreference::SdrSrgb,
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        assert_eq!(bytes_per_pixel(TextureFormat::Rgba16Float), 8);
+        assert_eq!(bytes_per_pixel(TextureFormat::Rgb10a2Unorm), 4);
+        assert_eq!(bytes_per_pixel(TextureFormat::Rgba8Unorm), 4);
+    }
+
+    #[test]
+    fn present_blit_srgb_and_hdr_targets_avoid_washout() {
+        let (_adapter, device, queue) =
+            crate::common::require_test_device("present_blit_srgb_and_hdr_targets_avoid_washout");
+
+        let (w, h) = (4u32, 4u32);
+        // 1. Mid-gray [128,128,128,255] into Bgra8UnormSrgb stays near 128 (not ~186).
+        let gray = forma_kernel::PixelBuffer {
+            width: w,
+            height: h,
+            rgba: [128u8, 128, 128, 255].repeat((w * h) as usize),
+        };
+        let mut upload_cache = None;
+        let stride = super::validate_bitmap_upload(&gray, w, h).unwrap();
+        let src_gray =
+            super::upload_bitmap_into(&device, &queue, &mut upload_cache, &gray, w, h, stride);
+        let dst_srgb = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-test-srgb"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut blit_srgb = super::PresentBlitPipeline::new_with_mode(
+            &device,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            super::BlitTransferMode::SrgbToLinearHardwareSrgb,
+        );
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-srgb-enc"),
+        });
+        blit_srgb.encode(&mut enc, &device, &src_gray, &dst_srgb, None);
+        queue.submit([enc.finish()]);
+        let staging = crate::common::create_readback_buffer(&device, w, h, "forma-blit-srgb-rb");
+        let srgb_bytes = crate::common::readback_texture(
+            &device,
+            &queue,
+            &dst_srgb,
+            w,
+            h,
+            &staging,
+            "render-gpu-window",
+        )
+        .unwrap();
+        for px in srgb_bytes.as_chunks::<4>().0 {
+            for ch in &px[..3] {
+                assert!(
+                    (i16::from(*ch) - 128).abs() <= 2,
+                    "expected ~128 without washout, got {px:?}"
+                );
+            }
+            assert_eq!(px[3], 255);
+        }
+
+        // 2. Pure sRGB red [255,0,0,255] into Rgba16Float via SrgbToExtendedLinearP3.
+        let red = forma_kernel::PixelBuffer {
+            width: w,
+            height: h,
+            rgba: [255u8, 0, 0, 255].repeat((w * h) as usize),
+        };
+        let mut red_cache = None;
+        let src_red =
+            super::upload_bitmap_into(&device, &queue, &mut red_cache, &red, w, h, stride);
+        let dst_hdr = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-blit-test-hdr"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut blit_hdr = super::PresentBlitPipeline::new_with_mode(
+            &device,
+            wgpu::TextureFormat::Rgba16Float,
+            super::BlitTransferMode::SrgbToExtendedLinearP3,
+        );
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-hdr-enc"),
+        });
+        blit_hdr.encode(&mut enc, &device, &src_red, &dst_hdr, None);
+        queue.submit([enc.finish()]);
+        let bpr = (w * 8).next_multiple_of(256);
+        let hdr_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forma-blit-hdr-rb"),
+            size: u64::from(bpr) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("forma-blit-hdr-copy"),
+        });
+        enc.copy_texture_to_buffer(
+            dst_hdr.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &hdr_staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = hdr_staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range();
+        let f16_to_f32 = |bits: u16| -> f32 {
+            let sign = u32::from((bits >> 15) & 1);
+            let exp = u32::from((bits >> 10) & 0x1f);
+            let mant = u32::from(bits & 0x03ff);
+            let f_bits = if exp == 0 {
+                if mant == 0 {
+                    sign << 31
+                } else {
+                    let mut m = mant;
+                    let mut e = 127i32 - 14;
+                    while (m & 0x0400) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    (sign << 31) | ((e as u32) << 23) | ((m & 0x03ff) << 13)
+                }
+            } else if exp == 0x1f {
+                (sign << 31) | (0xff << 23) | (mant << 13)
+            } else {
+                (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13)
+            };
+            f32::from_bits(f_bits)
+        };
+        let r = f16_to_f32(u16::from_le_bytes([data[0], data[1]]));
+        let g = f16_to_f32(u16::from_le_bytes([data[2], data[3]]));
+        let b = f16_to_f32(u16::from_le_bytes([data[4], data[5]]));
+        let a = f16_to_f32(u16::from_le_bytes([data[6], data[7]]));
+        drop(data);
+        hdr_staging.unmap();
+        assert!((r - 0.822_462_1).abs() < 0.02, "r={r}");
+        assert!((g - 0.033_194_1).abs() < 0.02, "g={g}");
+        assert!((b - 0.017_082_7).abs() < 0.02, "b={b}");
+        assert!((a - 1.0).abs() < 0.01, "a={a}");
     }
 
     #[test]

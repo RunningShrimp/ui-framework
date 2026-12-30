@@ -29,9 +29,11 @@ pub mod gpu;
 pub mod gpu_window;
 
 #[cfg(feature = "gpu")]
+pub use gpu::GpuFrameCounters;
+#[cfg(feature = "gpu")]
 pub use gpu_window::{
-    DeviceRecoveryState, GpuProbeResult, GpuSurfaceSource, GpuWindowBackend, MAX_RECOVERY_ATTEMPTS,
-    probe_gpu_capabilities,
+    ColorSpacePreference, DeviceRecoveryState, GpuProbeResult, GpuSurfaceSource, GpuWindowBackend,
+    GpuWindowConfig, MAX_RECOVERY_ATTEMPTS, NegotiatedSurfaceFormat, probe_gpu_capabilities,
 };
 
 #[cfg(feature = "vello-cpu")]

@@ -2091,6 +2091,64 @@ pub(crate) fn attach_gpu_window(
     unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
 }
 
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[repr(C)]
+struct CGColorSpace {
+    _private: [u8; 0],
+}
+
+// SAFETY: Matches CoreGraphics' opaque `struct CGColorSpace` (`^{CGColorSpace=}`) so `objc2`
+// runtime signature verification succeeds for `-[CAMetalLayer setColorspace:]`.
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+unsafe impl objc2::encode::RefEncode for CGColorSpace {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColorSpace", &[]));
+}
+
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceExtendedLinearDisplayP3: *const c_void;
+    static kCGColorSpaceDisplayP3: *const c_void;
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const CGColorSpace;
+    fn CGColorSpaceRelease(space: *const CGColorSpace);
+}
+
+/// Configures `CAMetalLayer` EDR flag and CoreGraphics colorspace to match the negotiated
+/// swapchain [`forma_render::ColorSpacePreference`] (`SPEC-V4-06-R2`).
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(crate) fn configure_metal_layer_color_space(
+    layer: &CAMetalLayer,
+    color_space: forma_render::ColorSpacePreference,
+) {
+    let wants_edr = matches!(
+        color_space,
+        forma_render::ColorSpacePreference::HdrExtendedLinear
+    );
+    layer.setWantsExtendedDynamicRangeContent(wants_edr);
+    // SAFETY: CoreGraphics global color space name constants are valid static CFStringRefs;
+    // `CGColorSpaceCreateWithName` returns an owned CGColorSpaceRef or null, released once below.
+    unsafe {
+        let name = match color_space {
+            forma_render::ColorSpacePreference::HdrExtendedLinear => {
+                kCGColorSpaceExtendedLinearDisplayP3
+            }
+            forma_render::ColorSpacePreference::DisplayP3 => kCGColorSpaceDisplayP3,
+            forma_render::ColorSpacePreference::SdrSrgb => kCGColorSpaceSRGB,
+        };
+        if name.is_null() {
+            return;
+        }
+        let cs_ptr = CGColorSpaceCreateWithName(name);
+        if !cs_ptr.is_null() {
+            // SAFETY: `layer` is a live `CAMetalLayer` on the main thread; `setColorspace:` retains `cs_ptr`.
+            let _: () = msg_send![layer, setColorspace: cs_ptr];
+            CGColorSpaceRelease(cs_ptr);
+        }
+    }
+}
+
 /// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。
 pub(crate) fn next_event(app: &NSApplication, timeout_secs: f64) -> Option<Retained<NSEvent>> {
     let date = NSDate::dateWithTimeIntervalSinceNow(timeout_secs);

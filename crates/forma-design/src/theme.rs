@@ -155,6 +155,8 @@ pub struct Theme {
     pub anatomy: Anatomy,
     /// 复合控件子部件样式覆写表。
     pub part_overrides: BTreeMap<PartId, PartStyle>,
+    /// Unclamped wide-gamut / HDR colors keyed by canonical flat DTCG path (`SPEC-V4-06-R2`).
+    pub wide_colors: BTreeMap<String, crate::color::WideColor>,
 }
 
 fn is_dark_background(bg: [u8; 4]) -> bool {
@@ -505,6 +507,7 @@ impl Theme {
             focus_style,
             anatomy: spec.anatomy,
             part_overrides: BTreeMap::new(),
+            wide_colors: spec.wide_colors.clone(),
         }
     }
 
@@ -1196,6 +1199,7 @@ impl Theme {
             idiom_pack: self.id,
             force_focus_ring: false,
             secondary_elevated: false,
+            wide_colors: self.wide_colors,
         };
         let patched = apply_dtcg_json(base, json, false)?;
         let (tokens, extended_colors) = if dark_mode {
@@ -1230,7 +1234,25 @@ impl Theme {
             focus_style,
             anatomy: patched.anatomy,
             part_overrides: self.part_overrides,
+            wide_colors: patched.wide_colors,
         })
+    }
+
+    /// Look up an unclamped wide-gamut / HDR color token by canonical flat DTCG key.
+    #[must_use]
+    pub fn wide_color(&self, key: &str) -> Option<crate::color::WideColor> {
+        self.wide_colors.get(key).copied()
+    }
+
+    /// Insert or replace an unclamped wide-gamut / HDR color token.
+    #[must_use]
+    pub fn with_wide_color(
+        mut self,
+        key: impl Into<String>,
+        color: crate::color::WideColor,
+    ) -> Self {
+        self.wide_colors.insert(key.into(), color);
+        self
     }
 }
 
@@ -1736,5 +1758,75 @@ mod tests {
                 .border,
             None
         );
+    }
+
+    #[test]
+    fn design_preserves_display_p3_floats_in_dtcg_and_theme() {
+        use crate::color::{ColorSpace, WideColor};
+
+        let base_json = r##"{
+            "$id": "p3-theme",
+            "color": {
+                "accent": {
+                    "$type": "color",
+                    "$value": {
+                        "colorSpace": "display-p3",
+                        "components": [1.0, 0.25, 0.0],
+                        "alpha": 0.8
+                    }
+                },
+                "hex_only": {
+                    "$type": "color",
+                    "$value": "#112233"
+                }
+            },
+            "spacing": {
+                "md": { "$type": "dimension", "$value": "16px" }
+            },
+            "shadow": {
+                "sm": {
+                    "$type": "shadow",
+                    "$value": { "offsetX": "0px", "offsetY": "2px", "blur": "4px", "color": "#00000033" }
+                }
+            }
+        }"##;
+        let spec = crate::dtcg::load_dtcg_json(base_json).expect("load p3 dtcg");
+        let expected = WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 1.0,
+            g: 0.25,
+            b: 0.0,
+            alpha: 0.8,
+        };
+        assert_eq!(spec.wide_colors.get("color.accent"), Some(&expected));
+        assert!(!spec.wide_colors.contains_key("color.hex_only"));
+        assert!(!spec.wide_colors.contains_key("spacing.md"));
+        assert!(!spec.wide_colors.contains_key("shadow.sm"));
+
+        let theme = Theme::from_pack_spec(
+            &spec,
+            Platform::MacOS,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert_eq!(theme.wide_color("color.accent"), Some(expected));
+
+        // Partial overlay touching only spacing must preserve prior wide_colors.
+        let overlay_json = r#"{ "spacing": { "md": { "$value": "20px" } } }"#;
+        let patched = theme.with_dtcg_json(overlay_json).expect("patch overlay");
+        assert_eq!(patched.tokens.spacing.md, 20);
+        assert_eq!(patched.wide_color("color.accent"), Some(expected));
+        assert_eq!(patched.wide_color("spacing.md"), None);
+
+        let override_wc = WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 2.0,
+            g: 0.5,
+            b: 0.25,
+            alpha: 1.0,
+        };
+        let manual = patched.with_wide_color("color.hdr", override_wc);
+        assert_eq!(manual.wide_color("color.hdr"), Some(override_wc));
+        assert_eq!(manual.wide_color("color.accent"), Some(expected));
     }
 }

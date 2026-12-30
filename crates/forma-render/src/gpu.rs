@@ -12,8 +12,26 @@ use std::sync::Arc;
 use crate::cache::{
     ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES, DEFAULT_IMAGE_CACHE_BUDGET_BYTES, ImageCacheKey,
 };
-use crate::dual_kawase::DualKawasePipelines;
+use crate::dual_kawase::{BlurOp, DualKawasePipelines, FrameCompositeOp, dual_kawase_halo_px};
 use forma_kernel::FormaError;
+
+/// Honest per-frame GPU pass counters separating Forma-owned passes from `vello 0.9.0` internals (`SPEC-V4-06-R2`, Ruling 9).
+///
+/// `vello 0.9.0`'s `Renderer::render_to_texture` creates and submits its own private `CommandEncoder`
+/// inside `wgpu_engine::run_recording` (`UPSTREAM-VELLO-0.9-ENCODER`). Forma consolidates all
+/// Forma-owned passes (blur pyramids, nested ping-pong, interleaved segment blits, and present blit)
+/// into 1 `CommandEncoder` + 1 `queue.submit`, and reports `vello`'s internal submits separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuFrameCounters {
+    /// Actual `device.create_command_encoder` calls performed by `forma-render` in the last frame.
+    pub command_encoders_per_frame: u32,
+    /// Actual `queue.submit` calls performed by `forma-render` in the last frame.
+    pub queue_submits_per_frame: u32,
+    /// Actual `vello::Renderer::render_to_texture` calls (`UPSTREAM-VELLO-0.9-ENCODER`).
+    pub vello_internal_submits_per_frame: u32,
+    /// Dual-Kawase blur ops encoded after dirty-rect / validity / capacity culling.
+    pub encoded_blurs_per_frame: u32,
+}
 
 /// 根据 `gles` 可用性与目标平台(`wasm32`)选择启用的 `wgpu::Backends`（`SPEC-V4-03-R3`）。
 ///
@@ -186,9 +204,11 @@ pub struct GpuBackend {
     width: u16,
     height: u16,
     offscreen: Option<wgpu::Texture>,
+    damage_offscreen: Option<wgpu::Texture>,
     staging: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
+    last_frame_counters: GpuFrameCounters,
     fonts: ByteBudgetLru<u64, CachedFont>,
     image_cache: ImageBlobCache,
     missing_font_count: u64,
@@ -213,6 +233,7 @@ pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::Scen
 }
 
 /// 携带字体表、图像 Blob 缓存与缺失计数器的场景编码（`gpu_window` / `gpu` 共用）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_items_with_fonts(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
@@ -240,12 +261,35 @@ pub(crate) fn encode_items_with_bounds(
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
 ) -> u32 {
+    encode_items_with_bounds_inner(
+        scene,
+        items,
+        viewport,
+        fonts,
+        image_cache,
+        missing_font_count,
+        0,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_items_with_bounds_inner(
+    scene: &mut vello::Scene,
+    items: &[forma_kernel::SceneItem],
+    viewport: (f64, f64),
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+    image_cache: &mut ImageBlobCache,
+    missing_font_count: &mut u64,
+    initial_layer_depth: usize,
+    skip_blurs: bool,
+) -> u32 {
     use forma_kernel::{ImageFit, Paint, SceneItem};
     use vello::peniko::kurbo::{Affine, Rect as KRect, Stroke as KurboStroke};
     use vello::peniko::{Brush, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 
     let viewport_rect = KRect::new(0.0, 0.0, viewport.0.max(1.0), viewport.1.max(1.0));
-    let mut layer_depth = 0usize;
+    let mut layer_depth = initial_layer_depth;
     let mut draw_calls = 0u32;
 
     for item in items {
@@ -414,12 +458,12 @@ pub(crate) fn encode_items_with_bounds(
                 clip,
                 ..
             } => {
-                // Nested `depth > 0` `PushLayer` fallback: Dual-Kawase samples the resolved
-                // backdrop texture and cannot split an active `vello::Scene` layer stack without
-                // full offscreen layer flattening, so nested blurs approximate with a tinted rounded rect.
-                if !crate::common::is_valid_rect(*rect) {
+                if skip_blurs || !crate::common::is_valid_rect(*rect) {
                     continue;
                 }
+                // Fallback approximation for blurs that cannot split into Dual-Kawase passes
+                // (e.g., rotated/skewed/translucent ancestor, multiple distinct rounded clips,
+                // or overlay segment budget exhaustion).
                 let approx_alpha = tint[3].max(96);
                 let approx_color =
                     crate::common::to_color([tint[0], tint[1], tint[2], approx_alpha]);
@@ -579,69 +623,428 @@ pub(crate) fn encode_items_with_bounds(
     draw_calls
 }
 
-/// 将场景项分段渲染至 `target`；顶层 `BackdropBlur` 走 Dual-Kawase WGSL Pass（离屏与窗口复用）。
-///
-/// 嵌套在 `PushLayer`（`depth > 0`）内的 `BackdropBlur` 由 [`encode_items_with_bounds`]
-/// 以半透明圆角着色背板近似，避免在未展平层栈时破坏 `vello::Scene` 层语义。
+#[derive(Clone, Copy, Debug)]
+struct LayerFrame {
+    transform: forma_kernel::Affine2D,
+    clip: Option<forma_kernel::RoundedClip>,
+    opacity: f32,
+    world_dx: f64,
+    world_dy: f64,
+    world_clip: Option<forma_kernel::RoundedClip>,
+    non_axis_aligned: bool,
+}
+
+#[inline]
+fn pure_translation(t: &forma_kernel::Affine2D) -> Option<(f64, f64)> {
+    let [a, b, c, d, e, f] = t.0;
+    if a.is_finite()
+        && b.is_finite()
+        && c.is_finite()
+        && d.is_finite()
+        && e.is_finite()
+        && f.is_finite()
+        && (a - 1.0).abs() < 1e-5
+        && b.abs() < 1e-5
+        && c.abs() < 1e-5
+        && (d - 1.0).abs() < 1e-5
+    {
+        Some((e, f))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn translate_rect(r: forma_kernel::Rect, dx: f64, dy: f64) -> forma_kernel::Rect {
+    forma_kernel::Rect {
+        x: (f64::from(r.x) + dx) as f32,
+        y: (f64::from(r.y) + dy) as f32,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+/// Exact convexity check: a rectangle lies inside a rounded rect iff all 4 corners have `sd <= 0`.
+fn rect_inside_rounded_rect(
+    inner: forma_kernel::Rect,
+    outer: forma_kernel::Rect,
+    radii: [f32; 4],
+) -> bool {
+    let half_w = outer.width * 0.5;
+    let half_h = outer.height * 0.5;
+    let cx = outer.x + half_w;
+    let cy = outer.y + half_h;
+    let max_r = half_w.min(half_h).max(0.0);
+    let corners = [
+        (inner.x, inner.y),
+        (inner.x + inner.width, inner.y),
+        (inner.x, inner.y + inner.height),
+        (inner.x + inner.width, inner.y + inner.height),
+    ];
+    for (px, py) in corners {
+        let qx = px - cx;
+        let qy = py - cy;
+        let mut r = if qx >= 0.0 && qy < 0.0 {
+            radii[1]
+        } else if qx >= 0.0 && qy >= 0.0 {
+            radii[2]
+        } else if qx < 0.0 && qy >= 0.0 {
+            radii[3]
+        } else {
+            radii[0]
+        };
+        r = if r.is_finite() {
+            r.clamp(0.0, max_r)
+        } else {
+            0.0
+        };
+        let dx = qx.abs() - (half_w - r);
+        let dy = qy.abs() - (half_h - r);
+        let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+        let inside = dx.max(dy).min(0.0);
+        if outside + inside - r > 0.01 {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_layer_to_stack(
+    stack: &mut Vec<LayerFrame>,
+    clip: Option<forma_kernel::RoundedClip>,
+    opacity: f32,
+    transform: forma_kernel::Affine2D,
+) {
+    let alpha = if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let parent = stack.last().copied();
+    let (prev_dx, prev_dy, parent_non_aa) = parent.map_or((0.0, 0.0, false), |p| {
+        (p.world_dx, p.world_dy, p.non_axis_aligned)
+    });
+    let (world_dx, world_dy, non_axis_aligned) = if parent_non_aa {
+        (0.0, 0.0, true)
+    } else if let Some((tx, ty)) = pure_translation(&transform) {
+        (prev_dx + tx, prev_dy + ty, false)
+    } else {
+        (0.0, 0.0, true)
+    };
+    let world_clip = if non_axis_aligned {
+        None
+    } else {
+        clip.map(|rc| forma_kernel::RoundedClip {
+            rect: translate_rect(rc.rect, world_dx, world_dy),
+            radii: rc.radii,
+        })
+    };
+    stack.push(LayerFrame {
+        transform,
+        clip,
+        opacity: alpha,
+        world_dx,
+        world_dy,
+        world_clip,
+        non_axis_aligned,
+    });
+}
+
+/// Promotes a `BackdropBlur` into a world-space [`BlurOp`] when its ancestor layer stack is
+/// axis-aligned, opaque, and cleanly representable in `fs_composite`. Returns `None` to fall back
+/// cleanly to a tinted rounded rect inside `vello`.
+fn classify_blur_op(
+    stack: &[LayerFrame],
+    rect: forma_kernel::Rect,
+    radii: [f32; 4],
+    sigma: f32,
+    tint: [u8; 4],
+    clip: Option<forma_kernel::Rect>,
+) -> Option<BlurOp> {
+    if !crate::common::is_valid_rect(rect) {
+        return None;
+    }
+    let mut dx = 0.0f64;
+    let mut dy = 0.0f64;
+    for frame in stack {
+        if frame.non_axis_aligned || frame.opacity < 0.999 {
+            return None;
+        }
+        dx = frame.world_dx;
+        dy = frame.world_dy;
+    }
+    let world_rect = translate_rect(rect, dx, dy);
+    let mut eff = match clip {
+        Some(c) => world_rect.intersect(translate_rect(c, dx, dy))?,
+        None => world_rect,
+    };
+    for frame in stack {
+        if let Some(wc) = frame.world_clip {
+            eff = eff.intersect(wc.rect)?;
+        }
+    }
+    if !crate::common::is_valid_rect(eff) {
+        return None;
+    }
+    let mut cutting_rounded: Vec<forma_kernel::RoundedClip> = Vec::new();
+    for frame in stack {
+        if let Some(wc) = frame.world_clip
+            && crate::common::has_nonzero_radius(wc.radii)
+            && !rect_inside_rounded_rect(eff, wc.rect, wc.radii)
+        {
+            cutting_rounded.push(wc);
+        }
+    }
+    let depth = u32::try_from(stack.len()).unwrap_or(u32::MAX);
+    match cutting_rounded.len() {
+        0 => Some(BlurOp {
+            rect: world_rect,
+            radii,
+            sigma,
+            tint,
+            clip: Some(eff),
+            depth,
+        }),
+        1 => {
+            let parent_rc = cutting_rounded[0];
+            if !crate::common::has_nonzero_radius(radii) {
+                Some(BlurOp {
+                    rect: parent_rc.rect,
+                    radii: parent_rc.radii,
+                    sigma,
+                    tint,
+                    clip: Some(eff),
+                    depth,
+                })
+            } else if world_rect == parent_rc.rect && radii == parent_rc.radii {
+                Some(BlurOp {
+                    rect: world_rect,
+                    radii,
+                    sigma,
+                    tint,
+                    clip: Some(eff),
+                    depth,
+                })
+            } else {
+                // Distinct rounded blur inside a distinct rounded parent clip: fall back cleanly
+                // to a tinted rounded rect inside `vello` so corners never bleed outside the parent.
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn union_rect(a: forma_kernel::Rect, b: forma_kernel::Rect) -> forma_kernel::Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    forma_kernel::Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+pub(crate) fn blur_read_halo(op: &BlurOp) -> Option<forma_kernel::Rect> {
+    if !crate::common::is_valid_rect(op.rect) {
+        return None;
+    }
+    let eff = match op.clip {
+        Some(c) => op.rect.intersect(c)?,
+        None => op.rect,
+    };
+    if !crate::common::is_valid_rect(eff) {
+        return None;
+    }
+    let halo = dual_kawase_halo_px(op.sigma);
+    Some(forma_kernel::Rect {
+        x: eff.x - halo,
+        y: eff.y - halo,
+        width: eff.width + halo * 2.0,
+        height: eff.height + halo * 2.0,
+    })
+}
+
+/// Fixed-point transitive dirty-rect expansion across chained Dual-Kawase blurs (`SPEC-V4-06-R2`).
+pub(crate) fn expand_dirty_for_blurs(
+    initial_bbox: forma_kernel::Rect,
+    blurs: &[BlurOp],
+) -> (forma_kernel::Rect, bool) {
+    let mut bbox = initial_bbox;
+    let mut any_hit = false;
+    let mut active = vec![false; blurs.len()];
+    loop {
+        let mut changed = false;
+        for (i, op) in blurs.iter().enumerate() {
+            if active[i] {
+                continue;
+            }
+            let Some(halo) = blur_read_halo(op) else {
+                continue;
+            };
+            if halo.intersect(bbox).is_some() {
+                active[i] = true;
+                any_hit = true;
+                if let Some(eff) = op.clip.map_or(Some(op.rect), |c| op.rect.intersect(c)) {
+                    let next = union_rect(bbox, eff);
+                    if next != bbox {
+                        bbox = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (bbox, any_hit)
+}
+
+pub(crate) fn collect_blur_ops(items: &[forma_kernel::SceneItem]) -> Vec<BlurOp> {
+    use forma_kernel::SceneItem;
+    let mut stack = Vec::new();
+    let mut out = Vec::new();
+    for item in items {
+        match *item {
+            SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            } => push_layer_to_stack(&mut stack, clip, opacity, transform),
+            SceneItem::PopLayer => {
+                let _ = stack.pop();
+            }
+            SceneItem::BackdropBlur {
+                rect,
+                radii,
+                sigma,
+                tint,
+                clip,
+            } => {
+                if let Some(op) = classify_blur_op(&stack, rect, radii, sigma, tint, clip) {
+                    out.push(op);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn slice_has_drawable(items: &[forma_kernel::SceneItem]) -> bool {
+    items.iter().any(|item| {
+        !matches!(
+            item,
+            forma_kernel::SceneItem::PushLayer { .. }
+                | forma_kernel::SceneItem::PopLayer
+                | forma_kernel::SceneItem::NativeViewSlot(_)
+        )
+    })
+}
+
+fn push_layer_frame(
+    scene: &mut vello::Scene,
+    frame: &LayerFrame,
+    viewport_rect: vello::peniko::kurbo::Rect,
+) {
+    use vello::peniko::kurbo::Affine;
+    use vello::peniko::{Fill, Mix};
+    let affine = Affine::new(frame.transform.0);
+    if let Some(rc) = frame.clip {
+        let rrect = crate::common::to_rounded_rect(rc.rect, rc.radii);
+        scene.push_layer(Fill::NonZero, Mix::Normal, frame.opacity, affine, &rrect);
+    } else {
+        scene.push_layer(
+            Fill::NonZero,
+            Mix::Normal,
+            frame.opacity,
+            affine,
+            &viewport_rect,
+        );
+    }
+}
+
+pub(crate) struct PreparedCompositePlan {
+    pub(crate) ops: Vec<FrameCompositeOp>,
+    pub(crate) draw_calls: u32,
+    pub(crate) vello_submits: u32,
+}
+
+/// Phase 1: split vector segments at promoted top-level/nested `BackdropBlur`s, rasterize each
+/// non-empty segment into `blur.overlay_pool` via `vello`, and emit ordered [`FrameCompositeOp`]s
+/// for Phase 2's single Forma `CommandEncoder`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_items_with_blur(
+pub(crate) fn prepare_composite_plan(
     scene: &mut vello::Scene,
     renderer_mtx: &std::sync::Mutex<vello::Renderer>,
     blur: &mut DualKawasePipelines,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    target: &wgpu::Texture,
     width: u32,
     height: u32,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
     items: &[forma_kernel::SceneItem],
+    dirty_scissor: Option<(u32, u32, u32, u32)>,
     extension: &str,
-) -> Result<u32, FormaError> {
+) -> Result<PreparedCompositePlan, FormaError> {
     use forma_kernel::SceneItem;
     use vello::peniko::Color;
+    use vello::peniko::kurbo::Rect as KRect;
     use vello::{AaConfig, RenderParams};
 
-    let mut draw_calls = 0u32;
-    let mut rendered_any = false;
-    let mut depth = 0usize;
-    let mut seg_start = 0usize;
-    let mut blur_slot = 0usize;
-    let mut comp_slot = 0usize;
     let viewport = (f64::from(width), f64::from(height));
+    let viewport_rect = KRect::new(0.0, 0.0, viewport.0.max(1.0), viewport.1.max(1.0));
+    let max_segments = DualKawasePipelines::max_overlay_segments(width, height);
+
+    let mut stack: Vec<LayerFrame> = Vec::new();
+    let mut seg_open_layers: Vec<LayerFrame> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut seg_count = 0usize;
+    let mut ops: Vec<FrameCompositeOp> = Vec::new();
+    let mut draw_calls = 0u32;
+    let mut vello_submits = 0u32;
 
     let mut flush_segment = |scene: &mut vello::Scene,
                              blur: &mut DualKawasePipelines,
                              image_cache: &mut ImageBlobCache,
                              missing: &mut u64,
                              seg_items: &[SceneItem],
-                             rendered_any: &mut bool,
-                             blur_slot: &mut usize|
+                             open_layers: &[LayerFrame],
+                             seg_count: &mut usize,
+                             ops: &mut Vec<FrameCompositeOp>,
+                             vello_submits: &mut u32|
      -> Result<u32, FormaError> {
+        let is_base = *seg_count == 0;
+        if !is_base && !slice_has_drawable(seg_items) {
+            return Ok(0);
+        }
+        let seg_idx = *seg_count;
+        let dst_tex = blur.ensure_overlay_texture(device, width, height, seg_idx);
         scene.reset();
-        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, image_cache, missing);
-        let dst_tex = if *rendered_any {
-            match blur.overlay_tex.as_ref() {
-                Some(t) if t.width() == width && t.height() == height => t.clone(),
-                _ => {
-                    let t = crate::common::create_offscreen_texture(
-                        device,
-                        width,
-                        height,
-                        "forma-gpu-overlay-seg",
-                    );
-                    blur.overlay_tex = Some(t.clone());
-                    t
-                }
-            }
-        } else {
-            target.clone()
-        };
-        let base_color = if *rendered_any {
-            Color::TRANSPARENT
-        } else {
+        for layer in open_layers {
+            push_layer_frame(scene, layer, viewport_rect);
+        }
+        let dc = encode_items_with_bounds_inner(
+            scene,
+            seg_items,
+            viewport,
+            fonts,
+            image_cache,
+            missing,
+            open_layers.len(),
+            false,
+        );
+        let base_color = if is_base {
             Color::from_rgb8(0, 0, 0)
+        } else {
+            Color::TRANSPARENT
         };
         let view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
         {
@@ -670,70 +1073,162 @@ pub(crate) fn render_items_with_blur(
                     reason: format!("render failed: {e}"),
                 })?;
         }
-        if *rendered_any {
-            blur.blit_over(device, queue, &dst_tex, target, *blur_slot);
-            *blur_slot = blur_slot.wrapping_add(1);
+        *vello_submits = vello_submits.saturating_add(1);
+        *seg_count = seg_count.saturating_add(1);
+        if is_base {
+            ops.push(FrameCompositeOp::BlitOpaque {
+                seg_idx,
+                scissor: dirty_scissor,
+            });
+        } else {
+            ops.push(FrameCompositeOp::BlitOver {
+                seg_idx,
+                scissor: dirty_scissor,
+            });
         }
-        *rendered_any = true;
         Ok(dc)
     };
 
     for (idx, item) in items.iter().enumerate() {
-        match item {
-            SceneItem::PushLayer { .. } => depth = depth.saturating_add(1),
-            SceneItem::PopLayer => depth = depth.saturating_sub(1),
+        match *item {
+            SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            } => push_layer_to_stack(&mut stack, clip, opacity, transform),
+            SceneItem::PopLayer => {
+                let _ = stack.pop();
+            }
             SceneItem::BackdropBlur {
                 rect,
                 radii,
                 sigma,
                 tint,
                 clip,
-            } if depth == 0 => {
-                if !crate::common::is_valid_rect(*rect) {
+            } => {
+                let Some(blur_op) = classify_blur_op(&stack, rect, radii, sigma, tint, clip) else {
+                    continue;
+                };
+                // Reserve segment capacity cleanly: if emitting this split plus a future trailing
+                // segment would exceed `max_segments`, keep the blur inside the current vector segment.
+                let need_new_seg = seg_count == 0 || slice_has_drawable(&items[seg_start..idx]);
+                let projected_segs = seg_count + usize::from(need_new_seg);
+                let has_more_drawable = slice_has_drawable(&items[idx + 1..]);
+                let total_needed = projected_segs + usize::from(has_more_drawable);
+                if total_needed > max_segments {
                     continue;
                 }
-                if seg_start < idx || !rendered_any {
+                if need_new_seg {
                     draw_calls = draw_calls.saturating_add(flush_segment(
                         scene,
                         blur,
                         image_cache,
                         missing_font_count,
                         &items[seg_start..idx],
-                        &mut rendered_any,
-                        &mut blur_slot,
+                        &seg_open_layers,
+                        &mut seg_count,
+                        &mut ops,
+                        &mut vello_submits,
                     )?);
                 }
-                blur.apply_backdrop_blur(
-                    device,
-                    queue,
-                    target,
-                    *rect,
-                    *radii,
-                    *sigma,
-                    *tint,
-                    *clip,
-                    &mut blur_slot,
-                    comp_slot,
-                );
-                comp_slot = comp_slot.wrapping_add(1);
+                ops.push(FrameCompositeOp::Blur(blur_op));
                 seg_start = idx + 1;
+                seg_open_layers.clone_from(&stack);
                 draw_calls = draw_calls.saturating_add(1);
             }
             _ => {}
         }
     }
-    if seg_start < items.len() || !rendered_any {
+
+    if seg_start < items.len() || seg_count == 0 {
         draw_calls = draw_calls.saturating_add(flush_segment(
             scene,
             blur,
             image_cache,
             missing_font_count,
             &items[seg_start..],
-            &mut rendered_any,
-            &mut blur_slot,
+            &seg_open_layers,
+            &mut seg_count,
+            &mut ops,
+            &mut vello_submits,
         )?);
     }
-    Ok(draw_calls)
+
+    Ok(PreparedCompositePlan {
+        ops,
+        draw_calls,
+        vello_submits,
+    })
+}
+
+/// Phase 1 + Phase 2 batched renderer: executes all Forma-owned blits and Dual-Kawase blurs
+/// inside 1 `CommandEncoder` and 1 `queue.submit` (`SPEC-V4-06-R2`, Ruling 9).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_items_with_blur_batched(
+    scene: &mut vello::Scene,
+    renderer_mtx: &std::sync::Mutex<vello::Renderer>,
+    blur: &mut DualKawasePipelines,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+    image_cache: &mut ImageBlobCache,
+    missing_font_count: &mut u64,
+    items: &[forma_kernel::SceneItem],
+    dirty_rect: Option<forma_kernel::Rect>,
+    extension: &str,
+) -> Result<(u32, GpuFrameCounters), FormaError> {
+    let dirty_scissor = dirty_rect.and_then(|r| {
+        let x0 = (r.x.floor().max(0.0) as u32).min(width);
+        let y0 = (r.y.floor().max(0.0) as u32).min(height);
+        let x1 = ((r.x + r.width).ceil().max(0.0) as u32).min(width);
+        let y1 = ((r.y + r.height).ceil().max(0.0) as u32).min(height);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+    });
+    let plan = prepare_composite_plan(
+        scene,
+        renderer_mtx,
+        blur,
+        device,
+        queue,
+        width,
+        height,
+        fonts,
+        image_cache,
+        missing_font_count,
+        items,
+        dirty_scissor,
+        extension,
+    )?;
+    let mut counters = GpuFrameCounters {
+        command_encoders_per_frame: 0,
+        queue_submits_per_frame: 0,
+        vello_internal_submits_per_frame: plan.vello_submits,
+        encoded_blurs_per_frame: 0,
+    };
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("forma-gpu-frame-enc"),
+    });
+    counters.command_encoders_per_frame = 1;
+    let overlay_snapshot = blur.overlay_pool.clone();
+    let mut blur_slot = 0usize;
+    let mut comp_slot = 0usize;
+    counters.encoded_blurs_per_frame = blur.encode_all(
+        device,
+        queue,
+        &mut encoder,
+        target,
+        &overlay_snapshot,
+        &plan.ops,
+        dirty_rect,
+        &mut blur_slot,
+        &mut comp_slot,
+    );
+    queue.submit([encoder.finish()]);
+    counters.queue_submits_per_frame = 1;
+    Ok((plan.draw_calls, counters))
 }
 
 impl GpuBackend {
@@ -778,12 +1273,14 @@ impl GpuBackend {
             width,
             height,
             offscreen: None,
+            damage_offscreen: None,
             staging: None,
             readback: std::sync::Mutex::new(ReadbackCache {
                 dirty: false,
                 latest: None,
             }),
             last_draw_calls: 0,
+            last_frame_counters: GpuFrameCounters::default(),
             fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: ImageBlobCache::default(),
             missing_font_count: 0,
@@ -893,7 +1390,7 @@ impl GpuBackend {
             cache.latest = None;
         }
 
-        let draw_calls = render_items_with_blur(
+        let (draw_calls, counters) = render_items_with_blur_batched(
             &mut self.scene,
             &self.renderer,
             &mut self.blur,
@@ -906,10 +1403,172 @@ impl GpuBackend {
             &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
+            None,
             "render-gpu",
         )?;
 
         self.last_draw_calls = draw_calls;
+        self.last_frame_counters = counters;
+        let cache = self
+            .readback
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.dirty = true;
+        cache.latest = None;
+        Ok(())
+    }
+
+    fn render_offscreen_damaged(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+        damage: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        let width = u32::from(self.width);
+        let height = u32::from(self.height);
+        let offscreen_ready = matches!(
+            self.offscreen.as_ref(),
+            Some(t) if t.width() == width && t.height() == height
+        );
+        if !offscreen_ready {
+            return self.render_offscreen(frame);
+        }
+        let regions = crate::gpu_window::clipped_damage(damage, width, height);
+        let Some((bx, by, bw, bh)) = crate::gpu_window::union_bbox(&regions) else {
+            self.last_draw_calls = 0;
+            self.last_frame_counters = GpuFrameCounters::default();
+            return Ok(());
+        };
+        let initial_bbox = forma_kernel::Rect {
+            x: bx as f32,
+            y: by as f32,
+            width: bw as f32,
+            height: bh as f32,
+        };
+        let blurs = collect_blur_ops(&frame.items);
+        let (expanded_bbox, any_hit) = expand_dirty_for_blurs(initial_bbox, &blurs);
+        let offscreen =
+            self.offscreen
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu"),
+                    reason: "offscreen texture missing".to_string(),
+                })?;
+        if any_hit {
+            let (draw_calls, counters) = render_items_with_blur_batched(
+                &mut self.scene,
+                &self.renderer,
+                &mut self.blur,
+                &self.device,
+                &self.queue,
+                &offscreen,
+                width,
+                height,
+                &mut self.fonts,
+                &mut self.image_cache,
+                &mut self.missing_font_count,
+                &frame.items,
+                Some(expanded_bbox),
+                "render-gpu",
+            )?;
+            self.last_draw_calls = draw_calls;
+            self.last_frame_counters = counters;
+        } else {
+            let temp = match self.damage_offscreen.as_ref() {
+                Some(t) if t.width() == bw && t.height() == bh => t.clone(),
+                _ => {
+                    let t = crate::common::create_offscreen_texture(
+                        &self.device,
+                        bw,
+                        bh,
+                        "forma-gpu-damage-temp",
+                    );
+                    self.damage_offscreen = Some(t.clone());
+                    t
+                }
+            };
+            let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut child = vello::Scene::new();
+            let draw_calls = encode_items_with_bounds_inner(
+                &mut child,
+                &frame.items,
+                (f64::from(width), f64::from(height)),
+                &mut self.fonts,
+                &mut self.image_cache,
+                &mut self.missing_font_count,
+                0,
+                true,
+            );
+            self.scene.reset();
+            {
+                use vello::kurbo::{Affine, Rect as KRect};
+                use vello::peniko::{BlendMode, Compose, Fill, Mix};
+                self.scene.push_layer(
+                    Fill::NonZero,
+                    BlendMode::new(Mix::Normal, Compose::SrcOver),
+                    1.0,
+                    Affine::IDENTITY,
+                    &KRect::new(0.0, 0.0, f64::from(bw), f64::from(bh)),
+                );
+                // `push_layer`'s transform only applies to the clip shape in vello 0.9; use `append`
+                // to translate all child draw commands and nested clips into `(bw, bh)` local space.
+                self.scene.append(
+                    &child,
+                    Some(Affine::translate((-f64::from(bx), -f64::from(by)))),
+                );
+                self.scene.pop_layer();
+            }
+            {
+                use vello::peniko::Color;
+                let mut renderer =
+                    self.renderer
+                        .lock()
+                        .map_err(|_| FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu"),
+                            reason: "renderer mutex poisoned".to_string(),
+                        })?;
+                self.image_cache
+                    .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
+                renderer
+                    .render_to_texture(
+                        &self.device,
+                        &self.queue,
+                        &self.scene,
+                        &view,
+                        &vello::RenderParams {
+                            base_color: Color::from_rgb8(0, 0, 0),
+                            width: bw,
+                            height: bh,
+                            antialiasing_method: vello::AaConfig::Area,
+                        },
+                    )
+                    .map_err(|e| FormaError::CapabilityDenied {
+                        extension: String::from("render-gpu"),
+                        reason: format!("render failed: {e}"),
+                    })?;
+            }
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("forma-gpu-frame-damaged"),
+                });
+            crate::gpu_window::copy_region_at(
+                &mut encoder,
+                &temp,
+                (0, 0),
+                &offscreen,
+                (bx, by),
+                (bw, bh),
+            );
+            self.queue.submit([encoder.finish()]);
+            self.last_draw_calls = draw_calls;
+            self.last_frame_counters = GpuFrameCounters {
+                command_encoders_per_frame: 1,
+                queue_submits_per_frame: 1,
+                vello_internal_submits_per_frame: 1,
+                encoded_blurs_per_frame: 0,
+            };
+        }
         let cache = self
             .readback
             .get_mut()
@@ -977,16 +1636,26 @@ impl GpuBackend {
 }
 
 impl GpuBackend {
-    /// Live `wgpu` GPU bytes allocated by offscreen, staging, and Dual-Kawase blur resources.
+    /// Live `wgpu` GPU bytes allocated by offscreen, damage, staging, and Dual-Kawase blur resources.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
         let offscreen = self.offscreen.as_ref().map_or(0u64, |t| {
             crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
         });
+        let damage = self.damage_offscreen.as_ref().map_or(0u64, |t| {
+            crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
+        });
         let staging = self.staging.as_ref().map_or(0u64, wgpu::Buffer::size);
         offscreen
+            .saturating_add(damage)
             .saturating_add(staging)
             .saturating_add(self.blur.allocated_bytes())
+    }
+
+    /// Actual GPU pass/submit counters from the most recently submitted frame (`SPEC-V4-06-R2`, Ruling 9).
+    #[must_use]
+    pub fn last_frame_counters(&self) -> GpuFrameCounters {
+        self.last_frame_counters
     }
 }
 
@@ -1021,10 +1690,14 @@ impl forma_kernel::RenderBackend for GpuBackend {
     fn submit_frame_damaged(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
-        _damage: &[forma_kernel::Rect],
+        damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        // GPU 增量提交属后续里程碑;damage 语义退化为整帧重绘(与 readback 一致)。
-        self.submit_frame(frame)
+        self.render_offscreen_damaged(frame, damage)?;
+        Ok(forma_kernel::FrameStats {
+            raster_time_ns: 0,
+            draw_calls: self.last_draw_calls,
+            gpu_time_ns: 0,
+        })
     }
 
     fn readback_rgba(
@@ -1827,24 +2500,40 @@ mod tests {
             },
         );
         let mut blur = crate::dual_kawase::DualKawasePipelines::new(&gpu.device);
-        let mut slot = 0usize;
-        blur.apply_backdrop_blur(
+        let mut blur_slot = 0usize;
+        let mut comp_slot = 0usize;
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dk-alpha-test-enc"),
+            });
+        let encoded = blur.encode_all(
             &gpu.device,
             &gpu.queue,
+            &mut encoder,
             &target,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 16.0,
-                height: 16.0,
-            },
-            [0.0; 4],
-            4.0,
-            [0, 0, 0, 0],
+            &[],
+            &[crate::dual_kawase::FrameCompositeOp::Blur(
+                crate::dual_kawase::BlurOp {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 16.0,
+                        height: 16.0,
+                    },
+                    radii: [0.0; 4],
+                    sigma: 4.0,
+                    tint: [0, 0, 0, 0],
+                    clip: None,
+                    depth: 0,
+                },
+            )],
             None,
-            &mut slot,
-            0,
+            &mut blur_slot,
+            &mut comp_slot,
         );
+        assert_eq!(encoded, 1);
+        gpu.queue.submit([encoder.finish()]);
         let out = crate::common::readback_texture(
             &gpu.device,
             &gpu.queue,
@@ -1901,8 +2590,9 @@ mod tests {
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
-        assert_eq!(gpu.allocated_bytes(), 0);
-        assert_eq!(gpu.gpu_memory_bytes(), Some(0));
+        // Static zero-initialized 32 B `blit_ubo` is allocated once in `DualKawasePipelines::new`.
+        assert_eq!(gpu.allocated_bytes(), 32);
+        assert_eq!(gpu.gpu_memory_bytes(), Some(32));
 
         let frame = forma_kernel::RecordedSceneFrame {
             frame_index: 1,
@@ -2015,5 +2705,355 @@ mod tests {
         // Cached second readback must not double-count.
         let _ = gpu.readback_rgba(None).expect("cached readback");
         assert_eq!(gpu.external_texture_probe().read_pixels_calls, 1);
+    }
+
+    #[test]
+    fn three_blurs_including_nested_encode_in_single_command_encoder() {
+        use forma_kernel::{
+            Affine2D, RecordedSceneFrame, Rect, RenderBackend, RoundedClip, SceneItem,
+        };
+
+        if !super::gpu_available() {
+            eprintln!(
+                "PENDING-HARDWARE-GPU: skipping three_blurs_including_nested_encode_in_single_command_encoder"
+            );
+            return;
+        }
+        let mut bg_items = Vec::new();
+        // High-contrast 8x8 checkerboard across the entire 256x256 canvas, including behind nested PushLayer.
+        for row in 0..32u32 {
+            for col in 0..32u32 {
+                let c = if (row + col) % 2 == 0 { 240u8 } else { 16u8 };
+                bg_items.push(SceneItem::Rect {
+                    rect: Rect {
+                        x: (col * 8) as f32,
+                        y: (row * 8) as f32,
+                        width: 8.0,
+                        height: 8.0,
+                    },
+                    rgba: [c, c, c, 255],
+                    clip: None,
+                });
+            }
+        }
+        let raw_frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: bg_items.clone(),
+        };
+
+        let mut items = bg_items;
+        // Top-level blur 1 (sigma=20 -> 5 down + 5 up = 10 passes)
+        items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            radii: [4.0; 4],
+            sigma: 20.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+        });
+        // Interleaved vector rect between Blur 1 and Blur 2 proves real painter's-order
+        // segmentation (`BlitOpaque(seg0) -> Blur(1) -> BlitOver(seg1) -> Blur(2) -> Blur(3)`)
+        // and proves `vello_internal_submits_per_frame` is honestly counted (2, not hardcoded 1).
+        items.push(SceneItem::Rect {
+            rect: Rect {
+                x: 220.0,
+                y: 12.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            rgba: [0, 220, 120, 255],
+            clip: None,
+        });
+        // Top-level blur 2 (sigma=20 -> 10 passes; together > old 16-slot UBO ring!)
+        items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 80.0,
+                y: 8.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            radii: [4.0; 4],
+            sigma: 20.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+        });
+        // Nested blur 3 inside a rounded-clip translated PushLayer (sigma=20 -> 10 passes; 30 total!)
+        // Blur rect (20,20,64,64) fits inside parent rounded clip (0,0,104,104,r=12) corners.
+        items.push(SceneItem::PushLayer {
+            clip: Some(RoundedClip {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 104.0,
+                    height: 104.0,
+                },
+                radii: [12.0; 4],
+            }),
+            opacity: 1.0,
+            transform: Affine2D([1.0, 0.0, 0.0, 1.0, 128.0, 128.0]),
+        });
+        items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            radii: [0.0; 4],
+            sigma: 20.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+        });
+        items.push(SceneItem::PopLayer);
+
+        let mut gpu = super::GpuBackend::new(256, 256).expect("device");
+        gpu.submit_frame(&raw_frame).expect("raw frame");
+        let raw_px = gpu.readback_rgba(None).expect("raw rb");
+
+        let region_var = |buf: &forma_kernel::PixelBuffer, x0: u32, y0: u32, x1: u32, y1: u32| {
+            let mut vals = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * buf.width + x) * 4) as usize;
+                    vals.push(f64::from(buf.rgba[i]));
+                }
+            }
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+            (mean, var)
+        };
+        let (_raw_nested_mean, raw_nested_var) = region_var(&raw_px, 156, 156, 204, 204);
+
+        let mut vello_submits_seen = 0u32;
+        for frame_index in 1..=1000u64 {
+            let frame = RecordedSceneFrame {
+                frame_index,
+                items: items.clone(),
+            };
+            gpu.submit_frame(&frame).expect("stress frame");
+            let counters = gpu.last_frame_counters();
+            assert_eq!(
+                counters.command_encoders_per_frame, 1,
+                "frame {frame_index} created {} Forma command encoders",
+                counters.command_encoders_per_frame
+            );
+            assert_eq!(
+                counters.queue_submits_per_frame, 1,
+                "frame {frame_index} issued {} Forma queue submits",
+                counters.queue_submits_per_frame
+            );
+            assert_eq!(
+                counters.encoded_blurs_per_frame, 3,
+                "frame {frame_index} encoded {} blurs",
+                counters.encoded_blurs_per_frame
+            );
+            assert_eq!(
+                counters.vello_internal_submits_per_frame, 2,
+                "expected honest vello internal submit count == 2 (seg0 + interleaved seg1), got {}",
+                counters.vello_internal_submits_per_frame
+            );
+            vello_submits_seen = counters.vello_internal_submits_per_frame;
+        }
+        eprintln!(
+            "W41-T2 1000-frame counters: forma_encoders=1 forma_submits=1 encoded_blurs=3 vello_internal_submits={vello_submits_seen}"
+        );
+
+        let blur_px = gpu.readback_rgba(None).expect("blur rb");
+        let (nested_mean, nested_var) = region_var(&blur_px, 156, 156, 204, 204);
+        assert!(
+            nested_var < raw_nested_var * 0.25,
+            "nested blur variance ({nested_var}) must drop steeply vs raw ({raw_nested_var})"
+        );
+        assert!(
+            nested_mean > 40.0 && nested_mean < 220.0,
+            "nested blur mean={nested_mean} must preserve blurred checkerboard luminance"
+        );
+        // Outside parent rounded clip (e.g., top-left corner outside r=12 of (128,128,104,104)) stays identical to raw.
+        let corner_idx = ((129 * blur_px.width + 129) * 4) as usize;
+        assert_eq!(
+            &blur_px.rgba[corner_idx..corner_idx + 4],
+            &raw_px.rgba[corner_idx..corner_idx + 4],
+            "pixel outside rounded parent clip must remain unblurred"
+        );
+        // Interleaved seg1 rect survived painter's-order BlitOver.
+        let seg1_idx = ((16 * blur_px.width + 224) * 4) as usize;
+        assert_eq!(&blur_px.rgba[seg1_idx..seg1_idx + 4], &[0, 220, 120, 255]);
+    }
+
+    #[test]
+    fn dirty_rect_outside_blur_halo_skips_blur_passes() {
+        use forma_kernel::{RecordedSceneFrame, Rect, RenderBackend, SceneItem};
+
+        assert_eq!(crate::dual_kawase::dual_kawase_halo_px(20.0), 202.0);
+        assert!(crate::dual_kawase::dual_kawase_halo_px(20.0) >= 160.0);
+        assert_eq!(crate::dual_kawase::dual_kawase_halo_px(4.0), 7.0);
+
+        let b1 = crate::dual_kawase::BlurOp {
+            rect: Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+            },
+            radii: [0.0; 4],
+            sigma: 4.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+            depth: 0,
+        };
+        let b2 = crate::dual_kawase::BlurOp {
+            rect: Rect {
+                x: 54.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+            },
+            radii: [0.0; 4],
+            sigma: 4.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+            depth: 0,
+        };
+        // Disjoint rect outside 7px halo of b1 and b2.
+        let (exp_miss, hit_miss) = super::expand_dirty_for_blurs(
+            Rect {
+                x: 200.0,
+                y: 200.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            &[b1, b2],
+        );
+        assert!(!hit_miss);
+        assert_eq!(exp_miss.x, 200.0);
+
+        // Rect at x=52 hits b1 halo (50+7=57) and b2 halo (54-7=47), transitively pulling both blurs.
+        let (exp_chain, hit_chain) = super::expand_dirty_for_blurs(
+            Rect {
+                x: 52.0,
+                y: 20.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            &[b1, b2],
+        );
+        assert!(hit_chain);
+        assert!(exp_chain.x <= 10.0 && exp_chain.x + exp_chain.width >= 94.0);
+
+        if !super::gpu_available() {
+            eprintln!(
+                "PENDING-HARDWARE-GPU: skipping GPU half of dirty_rect_outside_blur_halo_skips_blur_passes"
+            );
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(256, 256).expect("device");
+        let base_items = vec![
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 256.0,
+                    height: 256.0,
+                },
+                rgba: [20, 40, 80, 255],
+                clip: None,
+            },
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                },
+                radii: [0.0; 4],
+                sigma: 4.0,
+                tint: [255, 255, 255, 32],
+                clip: None,
+            },
+        ];
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 0,
+            items: base_items.clone(),
+        })
+        .expect("initial full frame");
+        let before = gpu.readback_rgba(None).expect("before rb");
+
+        // Update far pixel outside blur halo -> 0 blurs encoded, outside unchanged.
+        let mut updated_far = base_items.clone();
+        updated_far.push(SceneItem::Rect {
+            rect: Rect {
+                x: 200.0,
+                y: 200.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            rgba: [255, 0, 0, 255],
+            clip: None,
+        });
+        gpu.submit_frame_damaged(
+            &RecordedSceneFrame {
+                frame_index: 1,
+                items: updated_far,
+            },
+            &[Rect {
+                x: 200.0,
+                y: 200.0,
+                width: 16.0,
+                height: 16.0,
+            }],
+        )
+        .expect("damaged outside halo");
+        let far_counters = gpu.last_frame_counters();
+        assert_eq!(far_counters.encoded_blurs_per_frame, 0);
+        assert_eq!(far_counters.command_encoders_per_frame, 1);
+        assert_eq!(far_counters.queue_submits_per_frame, 1);
+        let after_far = gpu.readback_rgba(None).expect("after far rb");
+        let hit_idx = ((208 * 256 + 208) * 4) as usize;
+        assert_eq!(&after_far.rgba[hit_idx..hit_idx + 4], &[255, 0, 0, 255]);
+        let miss_idx = ((20 * 256 + 20) * 4) as usize;
+        assert_eq!(
+            &after_far.rgba[miss_idx..miss_idx + 4],
+            &before.rgba[miss_idx..miss_idx + 4]
+        );
+
+        // Update rect at (52, 20, 16, 16) inside 7px halo of blur at (10,10,40,40) -> 1 blur encoded, far untouched.
+        let mut updated_halo = base_items;
+        updated_halo.push(SceneItem::Rect {
+            rect: Rect {
+                x: 52.0,
+                y: 20.0,
+                width: 16.0,
+                height: 16.0,
+            },
+            rgba: [0, 255, 0, 255],
+            clip: None,
+        });
+        gpu.submit_frame_damaged(
+            &RecordedSceneFrame {
+                frame_index: 2,
+                items: updated_halo,
+            },
+            &[Rect {
+                x: 52.0,
+                y: 20.0,
+                width: 16.0,
+                height: 16.0,
+            }],
+        )
+        .expect("damaged inside halo");
+        let halo_counters = gpu.last_frame_counters();
+        assert_eq!(halo_counters.encoded_blurs_per_frame, 1);
+        assert_eq!(halo_counters.command_encoders_per_frame, 1);
+        assert_eq!(halo_counters.queue_submits_per_frame, 1);
+        let after_halo = gpu.readback_rgba(None).expect("after halo rb");
+        assert_eq!(
+            &after_halo.rgba[hit_idx..hit_idx + 4],
+            &after_far.rgba[hit_idx..hit_idx + 4],
+            "seg0 must respect expanded_bbox scissor and preserve untouched far pixels"
+        );
     }
 }

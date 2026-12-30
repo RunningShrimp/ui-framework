@@ -34,6 +34,7 @@ pub mod style;
 pub mod theme;
 pub mod typography;
 
+pub use color::{ColorSpace, WideColor, parse_dtcg_wide_color};
 pub use dlp::{
     Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusStyle,
     MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale,

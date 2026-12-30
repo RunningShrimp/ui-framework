@@ -38,6 +38,9 @@ pub struct MacWindow {
     /// GPU 窗口后端(M5d §3;须最先析构以保证 `gpu_layer` 寿命覆盖 `wgpu::Surface`)。
     #[cfg(feature = "gpu")]
     pub gpu_backend: Option<forma_render::GpuWindowBackend>,
+    /// Last `recovery_generation()` for which `CAMetalLayer` colorspace was applied (`SPEC-V4-06-R2`).
+    #[cfg(feature = "gpu")]
+    pub gpu_recovery_gen: u64,
     /// 原生窗口。
     pub window: Retained<NSWindow>,
     /// 内容容器(效果视图与图像视图的父视图)。
@@ -1010,6 +1013,11 @@ impl MacSurface {
                             })?;
                     match ffi::attach_gpu_window(layer, target_w, target_h) {
                         Ok(mut backend) => {
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                            window.gpu_recovery_gen = backend.recovery_generation();
                             for (&font_id, bytes) in &self.registered_fonts {
                                 backend
                                     .register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
@@ -1027,6 +1035,15 @@ impl MacSurface {
                         Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
                         None => backend.present_bitmap(frame).is_ok(),
                     };
+                    if backend.recovery_generation() != window.gpu_recovery_gen {
+                        if let Some(layer) = window.gpu_layer.as_ref() {
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                        }
+                        window.gpu_recovery_gen = backend.recovery_generation();
+                    }
                     if ok {
                         gpu_present_ok = true;
                     } else {
@@ -1162,6 +1179,8 @@ impl Surface for MacSurface {
                 gpu_layer,
                 #[cfg(feature = "gpu")]
                 gpu_backend: None,
+                #[cfg(feature = "gpu")]
+                gpu_recovery_gen: 0,
                 width: spec.width as f32,
                 height: spec.height as f32,
                 scale,
@@ -1395,6 +1414,8 @@ impl crate::shell::OsShell for MacSurface {
             MacWindow {
                 #[cfg(feature = "gpu")]
                 gpu_backend: None,
+                #[cfg(feature = "gpu")]
+                gpu_recovery_gen: 0,
                 window,
                 container,
                 view,
@@ -1549,6 +1570,11 @@ impl PresentTarget for MacSurface {
                                 return Err(err);
                             }
                         };
+                        ffi::configure_metal_layer_color_space(
+                            layer,
+                            backend.effective_color_space(),
+                        );
+                        target.gpu_recovery_gen = backend.recovery_generation();
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
                         }
@@ -1563,6 +1589,15 @@ impl PresentTarget for MacSurface {
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
                         };
+                        if backend.recovery_generation() != target.gpu_recovery_gen {
+                            if let Some(layer) = target.gpu_layer.as_ref() {
+                                ffi::configure_metal_layer_color_space(
+                                    layer,
+                                    backend.effective_color_space(),
+                                );
+                            }
+                            target.gpu_recovery_gen = backend.recovery_generation();
+                        }
                         let exhausted = backend.device_recovery_state()
                             == forma_render::DeviceRecoveryState::FailedFallbackCpu;
                         (

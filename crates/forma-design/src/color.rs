@@ -43,15 +43,205 @@ fn linear_to_srgb(c: f32) -> f32 {
 }
 
 #[inline]
+fn linear_p3_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        1.224_940_1 * r - 0.224_940_1 * g,
+        -0.042_056_9 * r + 1.042_056_9 * g,
+        -0.019_637_6 * r - 0.078_636_1 * g + 1.098_273_7 * b,
+    ]
+}
+
+#[inline]
+fn linear_srgb_to_linear_p3(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        0.822_462_1 * r + 0.177_538 * g,
+        0.033_194_1 * r + 0.966_805_8 * g,
+        0.017_082_7 * r + 0.072_397_4 * g + 0.910_519_9 * b,
+    ]
+}
+
+#[inline]
 fn display_p3_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
     let lr = srgb_to_linear(r);
     let lg = srgb_to_linear(g);
     let lb = srgb_to_linear(b);
-    [
-        1.224_940_1 * lr - 0.224_940_1 * lg,
-        -0.042_056_9 * lr + 1.042_056_9 * lg,
-        -0.019_637_6 * lr - 0.078_636_1 * lg + 1.098_273_7 * lb,
-    ]
+    linear_p3_to_linear_srgb(lr, lg, lb)
+}
+
+/// DTCG 2025.10 / wide-gamut color space tag (`SPEC-V4-06-R2`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ColorSpace {
+    /// Gamma-encoded sRGB.
+    Srgb,
+    /// Linear-light sRGB (unclamped).
+    SrgbLinear,
+    /// Gamma-encoded Display P3.
+    DisplayP3,
+    /// Unclamped extended linear Display P3 (SDR white = `1.0`, HDR `> 1.0`, out-of-sRGB `< 0.0`).
+    ExtendedLinear,
+}
+
+/// Unclamped wide-gamut / HDR floating-point color (`SPEC-V4-06-R2`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WideColor {
+    /// Color space interpretation of `(r, g, b)`.
+    pub space: ColorSpace,
+    /// First channel (unclamped finite float).
+    pub r: f32,
+    /// Second channel (unclamped finite float).
+    pub g: f32,
+    /// Third channel (unclamped finite float).
+    pub b: f32,
+    /// Straight alpha in `0.0..=1.0`.
+    pub alpha: f32,
+}
+
+impl WideColor {
+    /// Converts to unclamped extended linear Display P3 `[r, g, b, alpha]`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any input or output component is non-finite.
+    pub fn to_extended_linear_p3(self) -> Result<[f32; 4], FormaError> {
+        if !self.r.is_finite()
+            || !self.g.is_finite()
+            || !self.b.is_finite()
+            || !self.alpha.is_finite()
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("WideColor contains non-finite component or alpha"),
+            });
+        }
+        let rgb = match self.space {
+            ColorSpace::Srgb => linear_srgb_to_linear_p3(
+                srgb_to_linear(self.r),
+                srgb_to_linear(self.g),
+                srgb_to_linear(self.b),
+            ),
+            ColorSpace::SrgbLinear => linear_srgb_to_linear_p3(self.r, self.g, self.b),
+            ColorSpace::DisplayP3 => [
+                srgb_to_linear(self.r),
+                srgb_to_linear(self.g),
+                srgb_to_linear(self.b),
+            ],
+            ColorSpace::ExtendedLinear => [self.r, self.g, self.b],
+        };
+        if rgb.iter().any(|v| !v.is_finite()) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("WideColor produced non-finite extended linear P3 output"),
+            });
+        }
+        Ok([rgb[0], rgb[1], rgb[2], self.alpha.clamp(0.0, 1.0)])
+    }
+
+    /// Gamut-maps to non-premultiplied sRGB RGBA8 via CSS Color 4 OKLCH chroma reduction.
+    ///
+    /// Note: unlike legacy [`parse_dtcg_color_space`] for `"srgb-linear"` (which hard-clamps
+    /// channels to `[0.0, 1.0]`), this routes `SrgbLinear` through OKLCH gamut mapping
+    /// consistently with `DisplayP3` and `ExtendedLinear`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if any input or intermediate value is non-finite.
+    pub fn to_srgb_rgba8(self) -> Result<[u8; 4], FormaError> {
+        if !self.r.is_finite()
+            || !self.g.is_finite()
+            || !self.b.is_finite()
+            || !self.alpha.is_finite()
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("WideColor contains non-finite component or alpha"),
+            });
+        }
+        let lin_srgb = match self.space {
+            ColorSpace::Srgb => [
+                srgb_to_linear(self.r),
+                srgb_to_linear(self.g),
+                srgb_to_linear(self.b),
+            ],
+            ColorSpace::SrgbLinear => [self.r, self.g, self.b],
+            ColorSpace::DisplayP3 => display_p3_to_linear_srgb(self.r, self.g, self.b),
+            ColorSpace::ExtendedLinear => linear_p3_to_linear_srgb(self.r, self.g, self.b),
+        };
+        let mapped = gamut_map_linear_srgb(lin_srgb)?;
+        let srgb = [
+            linear_to_srgb(mapped[0]),
+            linear_to_srgb(mapped[1]),
+            linear_to_srgb(mapped[2]),
+        ];
+        if srgb.iter().any(|v| !v.is_finite()) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("WideColor produced non-finite sRGB output"),
+            });
+        }
+        Ok([
+            encode_u8(srgb[0]),
+            encode_u8(srgb[1]),
+            encode_u8(srgb[2]),
+            encode_u8(self.alpha),
+        ])
+    }
+}
+
+/// Parses a DTCG 2025.10 structured color without clamping Display P3 / HDR floats to sRGB8 (`SPEC-V4-06-R2`).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `components.len() != 3`, any component/alpha or
+/// converted intermediate is non-finite, or `color_space` is unsupported.
+pub fn parse_dtcg_wide_color(
+    color_space: &str,
+    components: &[f32],
+    alpha: f32,
+) -> Result<WideColor, FormaError> {
+    if components.len() != 3 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "DTCG wide color `{color_space}` expects 3 components, got {}",
+                components.len()
+            ),
+        });
+    }
+    if !alpha.is_finite() || components.iter().any(|c| !c.is_finite()) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "DTCG wide color `{color_space}` contains non-finite component or alpha"
+            ),
+        });
+    }
+    let [c0, c1, c2] = [components[0], components[1], components[2]];
+    let clamped_alpha = alpha.clamp(0.0, 1.0);
+    let (space, [r, g, b]) = match color_space {
+        "srgb" => (ColorSpace::Srgb, [c0, c1, c2]),
+        "srgb-linear" => (ColorSpace::SrgbLinear, [c0, c1, c2]),
+        "display-p3" => (ColorSpace::DisplayP3, [c0, c1, c2]),
+        "extended-linear" | "display-p3-linear" => (ColorSpace::ExtendedLinear, [c0, c1, c2]),
+        "oklab" => {
+            let lin_srgb = oklab_to_linear_srgb(c0, c1, c2);
+            let lin_p3 = linear_srgb_to_linear_p3(lin_srgb[0], lin_srgb[1], lin_srgb[2]);
+            (ColorSpace::ExtendedLinear, lin_p3)
+        }
+        "oklch" => {
+            let h = c2.to_radians();
+            let lin_srgb = oklab_to_linear_srgb(c0, c1 * cos_f32(h), c1 * sin_f32(h));
+            let lin_p3 = linear_srgb_to_linear_p3(lin_srgb[0], lin_srgb[1], lin_srgb[2]);
+            (ColorSpace::ExtendedLinear, lin_p3)
+        }
+        other => {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("DTCG unsupported colorSpace `{other}`"),
+            });
+        }
+    };
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("DTCG wide color `{color_space}` produced non-finite output"),
+        });
+    }
+    Ok(WideColor {
+        space,
+        r,
+        g,
+        b,
+        alpha: clamped_alpha,
+    })
 }
 
 #[inline]
@@ -348,5 +538,92 @@ mod tests {
             Ok(rgba) => assert_eq!(rgba[3], 255),
             Err(other) => panic!("unexpected error variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn design_preserves_display_p3_floats() {
+        let p3 = parse_dtcg_wide_color("display-p3", &[1.0, 0.25, 0.0], 0.8)
+            .expect("display-p3 wide color");
+        assert_eq!(
+            p3,
+            WideColor {
+                space: ColorSpace::DisplayP3,
+                r: 1.0,
+                g: 0.25,
+                b: 0.0,
+                alpha: 0.8,
+            }
+        );
+
+        let hdr = parse_dtcg_wide_color("extended-linear", &[1.8, 0.5, 0.2], 1.5)
+            .expect("extended-linear wide color");
+        assert_eq!(hdr.space, ColorSpace::ExtendedLinear);
+        assert_eq!(hdr.r, 1.8);
+        assert_eq!(hdr.g, 0.5);
+        assert_eq!(hdr.b, 0.2);
+        assert_eq!(hdr.alpha, 1.0);
+
+        let hdr_p3_alias = parse_dtcg_wide_color("display-p3-linear", &[1.4, -0.1, 0.2], 0.5)
+            .expect("display-p3-linear alias");
+        assert_eq!(hdr_p3_alias.space, ColorSpace::ExtendedLinear);
+        assert_eq!(hdr_p3_alias.r, 1.4);
+        assert_eq!(hdr_p3_alias.g, -0.1);
+
+        let srgb_raw = parse_dtcg_wide_color("srgb", &[0.2, 0.4, 0.6], 0.9).expect("srgb raw");
+        assert_eq!(srgb_raw.space, ColorSpace::Srgb);
+        assert_eq!(srgb_raw.r, 0.2);
+
+        let srgb_lin =
+            parse_dtcg_wide_color("srgb-linear", &[1.5, -0.2, 0.5], 1.0).expect("srgb-linear raw");
+        assert_eq!(srgb_lin.space, ColorSpace::SrgbLinear);
+        assert_eq!(srgb_lin.r, 1.5);
+        assert_eq!(srgb_lin.g, -0.2);
+
+        // Extreme finite oklab must fail instead of leaking Inf/NaN.
+        assert!(matches!(
+            parse_dtcg_wide_color("oklab", &[0.5, 1e20, 1e20], 1.0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            parse_dtcg_wide_color("oklch", &[0.5, f32::MAX, 255.0], 1.0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            parse_dtcg_wide_color("display-p3", &[1.0, 0.0], 1.0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            parse_dtcg_wide_color("display-p3", &[f32::NAN, 0.0, 0.0], 1.0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            parse_dtcg_wide_color("unknown", &[0.1, 0.2, 0.3], 1.0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let lin_p3 = hdr.to_extended_linear_p3().expect("hdr p3");
+        assert_eq!(lin_p3, [1.8, 0.5, 0.2, 1.0]);
+
+        // Linear sRGB pure red maps via inverse CSS Color 4 matrix to linear P3 (~0.822, ~0.033, ~0.017).
+        let red_srgb = WideColor {
+            space: ColorSpace::SrgbLinear,
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            alpha: 1.0,
+        };
+        let red_p3 = red_srgb.to_extended_linear_p3().expect("red linear p3");
+        assert!((red_p3[0] - 0.822_462_1).abs() < 1e-5);
+        assert!((red_p3[1] - 0.033_194_1).abs() < 1e-5);
+        assert!((red_p3[2] - 0.017_082_7).abs() < 1e-5);
+        assert_eq!(red_p3[3], 1.0);
+
+        // Legacy `parse_dtcg_color_space("srgb-linear", ...)` hard-clamps to [0, 1],
+        // whereas `WideColor::to_srgb_rgba8` routes through CSS Color 4 OKLCH gamut mapping.
+        let legacy = parse_dtcg_color_space("srgb-linear", &[1.5, 0.0, 0.0], 1.0).unwrap();
+        assert_eq!(legacy, [255, 0, 0, 255]);
+        let gamut_mapped = srgb_lin.to_srgb_rgba8().unwrap();
+        assert_eq!(gamut_mapped[3], 255);
+        assert!(gamut_mapped[0] > gamut_mapped[1] && gamut_mapped[0] > gamut_mapped[2]);
     }
 }

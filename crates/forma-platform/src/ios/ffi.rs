@@ -184,6 +184,75 @@ pub(crate) fn attach_gpu_window(
     unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
 }
 
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceExtendedLinearDisplayP3: *const c_void;
+    static kCGColorSpaceDisplayP3: *const c_void;
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *const c_void;
+    fn CGColorSpaceRelease(space: *const c_void);
+}
+
+/// Configures `CAMetalLayer` EDR flag and CoreGraphics colorspace without pulling in `objc2`
+/// (`SPEC-V4-06-R2`). Guards every `CAMetalLayer` selector with `respondsToSelector:` because
+/// `layer_handle_from_raw` only guarantees `CALayer`.
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+pub(crate) fn configure_metal_layer_color_space(
+    layer: OpaqueLayerHandle,
+    color_space: forma_render::ColorSpacePreference,
+) {
+    let obj = layer.addr() as *mut c_void;
+    if obj.is_null() {
+        return;
+    }
+    type MsgSendResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8;
+    type MsgSendSetBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
+    type MsgSendSetPtr = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+
+    // SAFETY: Main-thread caller holds a live `CALayer` inside `IosSurface`; every `objc_msgSend`
+    // cast matches the exact non-variadic Objective-C method signature for arm64/x86_64 Apple ABI,
+    // `respondsToSelector:` guards `CAMetalLayer`-only selectors, and non-null CGColorSpaceRef is
+    // released exactly once after `setColorspace:` retains it.
+    unsafe {
+        let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        if sel_responds.is_null() {
+            return;
+        }
+        let responds_fn: MsgSendResponds = core::mem::transmute(objc_msgSend as *const ());
+
+        let sel_edr = sel_registerName(c"setWantsExtendedDynamicRangeContent:".as_ptr());
+        if !sel_edr.is_null() && responds_fn(obj, sel_responds, sel_edr) != 0 {
+            let set_bool: MsgSendSetBool = core::mem::transmute(objc_msgSend as *const ());
+            let wants_edr = matches!(
+                color_space,
+                forma_render::ColorSpacePreference::HdrExtendedLinear
+            );
+            set_bool(obj, sel_edr, wants_edr);
+        }
+
+        let sel_cs = sel_registerName(c"setColorspace:".as_ptr());
+        if !sel_cs.is_null() && responds_fn(obj, sel_responds, sel_cs) != 0 {
+            let name = match color_space {
+                forma_render::ColorSpacePreference::HdrExtendedLinear => {
+                    kCGColorSpaceExtendedLinearDisplayP3
+                }
+                forma_render::ColorSpacePreference::DisplayP3 => kCGColorSpaceDisplayP3,
+                forma_render::ColorSpacePreference::SdrSrgb => kCGColorSpaceSRGB,
+            };
+            if name.is_null() {
+                return;
+            }
+            let cs_ptr = CGColorSpaceCreateWithName(name);
+            if !cs_ptr.is_null() {
+                let set_ptr: MsgSendSetPtr = core::mem::transmute(objc_msgSend as *const ());
+                set_ptr(obj, sel_cs, cs_ptr);
+                CGColorSpaceRelease(cs_ptr);
+            }
+        }
+    }
+}
+
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
     unsafe {

@@ -36,6 +36,8 @@ pub struct IosSurface {
     #[cfg(feature = "gpu")]
     gpu_backend: Option<forma_render::GpuWindowBackend>,
     #[cfg(feature = "gpu")]
+    gpu_recovery_gen: u64,
+    #[cfg(feature = "gpu")]
     gpu_size: (u16, u16),
     #[cfg(feature = "gpu")]
     gpu_fallback_cpu: bool,
@@ -80,6 +82,8 @@ impl IosSurface {
         Self {
             #[cfg(feature = "gpu")]
             gpu_backend: None,
+            #[cfg(feature = "gpu")]
+            gpu_recovery_gen: 0,
             #[cfg(feature = "gpu")]
             gpu_size: (0, 0),
             #[cfg(feature = "gpu")]
@@ -649,6 +653,12 @@ impl PresentTarget for IosSurface {
                                 return Err(err);
                             }
                         };
+                        #[cfg(target_os = "ios")]
+                        ffi::configure_metal_layer_color_space(
+                            layer,
+                            backend.effective_color_space(),
+                        );
+                        self.gpu_recovery_gen = backend.recovery_generation();
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
@@ -666,6 +676,14 @@ impl PresentTarget for IosSurface {
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
                         };
+                        if backend.recovery_generation() != self.gpu_recovery_gen {
+                            #[cfg(target_os = "ios")]
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                            self.gpu_recovery_gen = backend.recovery_generation();
+                        }
                         let exhausted = backend.device_recovery_state()
                             == forma_render::DeviceRecoveryState::FailedFallbackCpu;
                         (res, exhausted)
