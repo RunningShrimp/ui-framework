@@ -31,7 +31,7 @@ Thank you for contributing to FormaUI. Every contribution is governed by the rep
 
 ## 4. Branch Flow & Pull Request Gates
 
-- Branch flow enforced by CI (`.github/workflows/branch-flow.yml`): open pull requests from `feat/*` (or `fix/*`, `docs/*`, `chore/*`) into `dev`, then promote `dev` -> `main`.
+- Branch flow defined in `.github/workflows/branch-flow.yml` (verified locally via `bash scripts/local-ci.sh --job act` while cloud GitHub Actions is disabled): open pull requests from `feat/*` (or `fix/*`, `docs/*`, `chore/*`) into `dev`, then promote `dev` -> `main`.
 - Keep `AGENTS.md` strictly `<= 3000` chars.
 - Run these checks before opening a PR (macOS + Linux container when modifying runtime/platform code):
 
@@ -52,6 +52,19 @@ podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie carg
 ```
 
 For the combined local gate, run `bash scripts/gate.sh` (supports `--with-wasm` and `--with-linux`).
+
+For the primary local CI gate (8 default stages: `lint`, Podman-backed `act`, `gates-macos`, `gates-linux`, `android-ndk`, `cross-check`, `standalone`, `embedded`) and release-readiness checks:
+
+```sh
+# Primary local CI gate (skip act/gates-linux with --skip-podman)
+bash scripts/local-ci.sh
+
+# Verify .github/workflows/branch-flow.yml locally via act + Podman (brew install act)
+bash scripts/local-ci.sh --job act
+
+# Opt-in v0.1.0 release-readiness gate (excluded from --job all)
+bash scripts/check-release.sh
+```
 
 ## 5. Documentation & Licensing of Contributions
 
