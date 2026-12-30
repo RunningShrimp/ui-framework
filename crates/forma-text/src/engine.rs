@@ -1252,17 +1252,23 @@ impl TextEngine {
             let bottom = lm.block_max_coord / dpr;
             let mut x = (lm.offset + lm.inline_min_coord) / dpr;
             let mut stops = Vec::new();
-            let line_start = utf16_at(line.text_range().start);
-            stops.push((x, line_start));
             for run in line.runs() {
-                for cluster in run.clusters() {
+                for cluster in run.visual_clusters() {
                     let r = cluster.text_range();
                     let start_u16 = utf16_at(r.start);
                     let end_u16 = utf16_at(r.end);
-                    stops.push((x, start_u16));
+                    let (left_u16, right_u16) = if cluster.is_rtl() {
+                        (end_u16, start_u16)
+                    } else {
+                        (start_u16, end_u16)
+                    };
+                    stops.push((x, left_u16));
                     x += cluster.advance() / dpr;
-                    stops.push((x, end_u16));
+                    stops.push((x, right_u16));
                 }
+            }
+            if stops.is_empty() {
+                stops.push((x, utf16_at(line.text_range().start)));
             }
             out.push((top, bottom, stops));
         }
@@ -1910,5 +1916,261 @@ mod tests {
                 "expected InvalidOperation for {bad:?}"
             );
         }
+    }
+
+    /// Minimal deterministic in-memory TTF covering Latin + Arabic code points for BiDi hit-tests.
+    fn build_test_arabic_latin_ttf() -> Vec<u8> {
+        let push_u16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_be_bytes());
+        let push_i16 = |out: &mut Vec<u8>, v: i16| out.extend_from_slice(&v.to_be_bytes());
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_be_bytes());
+        let pad4 = |out: &mut Vec<u8>| {
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        };
+
+        let chars = [' ', 'a', 'b', 'ا', 'ب', 'ح', 'ر', 'م'];
+        let mut mappings = Vec::new();
+        let mut glyf = Vec::new();
+        let mut loca = vec![0u32];
+        let mut hmtx = Vec::new();
+        push_u16(&mut hmtx, 500);
+        push_i16(&mut hmtx, 0);
+
+        for (i, ch) in chars.into_iter().enumerate() {
+            let gid = (i + 1) as u16;
+            mappings.push((ch as u32, u32::from(gid)));
+            loca.push(glyf.len() as u32);
+            if ch == ' ' {
+                push_u16(&mut hmtx, 300);
+                push_i16(&mut hmtx, 0);
+            } else {
+                let w: i16 = if ch.is_ascii() { 500 } else { 800 };
+                let x0: i16 = 40;
+                let x1: i16 = w - 40;
+                let mut g = Vec::new();
+                push_i16(&mut g, 1);
+                push_i16(&mut g, x0);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, x1);
+                push_i16(&mut g, 700);
+                push_u16(&mut g, 3);
+                push_u16(&mut g, 0);
+                g.extend_from_slice(&[1, 1, 1, 1]);
+                push_i16(&mut g, x0);
+                push_i16(&mut g, x1 - x0);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, x0 - x1);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, 700);
+                push_i16(&mut g, 0);
+                pad4(&mut g);
+                glyf.extend_from_slice(&g);
+                push_u16(&mut hmtx, w as u16);
+                push_i16(&mut hmtx, x0);
+            }
+        }
+        loca.push(glyf.len() as u32);
+        let num_glyphs = (chars.len() + 1) as u16;
+
+        let mut loca_bytes = Vec::new();
+        for off in loca {
+            push_u32(&mut loca_bytes, off);
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[42..44].copy_from_slice(&800i16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut maxp = Vec::new();
+        push_u32(&mut maxp, 0x0001_0000);
+        push_u16(&mut maxp, num_glyphs);
+        maxp.resize(32, 0);
+
+        let mut post = Vec::new();
+        push_u32(&mut post, 0x0003_0000);
+        post.resize(32, 0);
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&3u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[42..46].copy_from_slice(&(1u32 | (1 << 13)).to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        let mut cmap_sub = Vec::new();
+        push_u16(&mut cmap_sub, 12);
+        push_u16(&mut cmap_sub, 0);
+        push_u32(&mut cmap_sub, (16 + mappings.len() * 12) as u32);
+        push_u32(&mut cmap_sub, 0);
+        push_u32(&mut cmap_sub, mappings.len() as u32);
+        for (cp, gid) in mappings {
+            push_u32(&mut cmap_sub, cp);
+            push_u32(&mut cmap_sub, cp);
+            push_u32(&mut cmap_sub, gid);
+        }
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 2);
+        let sub_off = 20u32;
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 4);
+        push_u32(&mut cmap, sub_off);
+        push_u16(&mut cmap, 3);
+        push_u16(&mut cmap, 10);
+        push_u32(&mut cmap, sub_off);
+        cmap.extend_from_slice(&cmap_sub);
+
+        let family = "FormaTestArabic";
+        let records = [
+            (1u16, family),
+            (2, "Regular"),
+            (4, "FormaTestArabic Regular"),
+            (6, "FormaTestArabic-Regular"),
+            (16, family),
+        ];
+        let mut strings = Vec::new();
+        let mut meta = Vec::new();
+        for (id, text) in records {
+            let off = strings.len() as u16;
+            for u in text.encode_utf16() {
+                push_u16(&mut strings, u);
+            }
+            meta.push((id, strings.len() as u16 - off, off));
+        }
+        let mut name = Vec::new();
+        push_u16(&mut name, 0);
+        push_u16(&mut name, meta.len() as u16);
+        push_u16(&mut name, (6 + meta.len() * 12) as u16);
+        for (id, len, off) in meta {
+            push_u16(&mut name, 3);
+            push_u16(&mut name, 1);
+            push_u16(&mut name, 0x0409);
+            push_u16(&mut name, id);
+            push_u16(&mut name, len);
+            push_u16(&mut name, off);
+        }
+        name.extend_from_slice(&strings);
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"OS/2", os2),
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca_bytes),
+            (b"maxp", maxp),
+            (b"name", name),
+            (b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+        let num_tables = tables.len() as u16;
+        let mut entry_selector = 0u16;
+        let mut max_pow2 = 1u16;
+        while max_pow2 * 2 <= num_tables {
+            max_pow2 *= 2;
+            entry_selector += 1;
+        }
+        let mut font = Vec::new();
+        push_u32(&mut font, 0x0001_0000);
+        push_u16(&mut font, num_tables);
+        push_u16(&mut font, max_pow2 * 16);
+        push_u16(&mut font, entry_selector);
+        push_u16(&mut font, num_tables * 16 - max_pow2 * 16);
+        let mut offset = 12 + tables.len() * 16;
+        for (tag, data) in &tables {
+            font.extend_from_slice(*tag);
+            push_u32(&mut font, 0);
+            push_u32(&mut font, offset as u32);
+            push_u32(&mut font, data.len() as u32);
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in tables {
+            font.extend_from_slice(&data);
+            pad4(&mut font);
+        }
+        font
+    }
+
+    #[test]
+    fn ime_hit_test_lines_orders_rtl_and_bidi_stops_visually() {
+        use crate::spec::TextDirection;
+
+        let mut e = TextEngine::new();
+        e.register_font_data(build_test_arabic_latin_ttf());
+        let rtl_spec = TextSpec::body()
+            .with_family(FontFamily::Named("FormaTestArabic".into()))
+            .with_font_size(20.0)
+            .with_direction(TextDirection::Rtl);
+
+        let rtl_text = "مرحبا";
+        let rtl_lines = e.ime_hit_test_lines(rtl_text, &rtl_spec, &[], Some(200.0));
+        assert_eq!(rtl_lines.len(), 1);
+        let rtl_stops = &rtl_lines[0].2;
+        assert!(
+            rtl_stops.len() >= 10,
+            "expected per-cluster stops, got {rtl_stops:?}"
+        );
+        for pair in rtl_stops.windows(2) {
+            assert!(
+                pair[0].0 <= pair[1].0 + 1e-4,
+                "x must progress monotonically left-to-right: {rtl_stops:?}"
+            );
+            assert!(
+                pair[0].1 >= pair[1].1,
+                "RTL UTF-16 offsets must descend left-to-right: {rtl_stops:?}"
+            );
+        }
+        assert_eq!(
+            rtl_stops.first().unwrap().1,
+            5,
+            "left edge of RTL line must be end offset 5: {rtl_stops:?}"
+        );
+        assert_eq!(
+            rtl_stops.last().unwrap().1,
+            0,
+            "right edge of RTL line must be start offset 0: {rtl_stops:?}"
+        );
+
+        let bidi_spec = rtl_spec.with_direction(TextDirection::Ltr);
+        let bidi_text = "ab مرحبا";
+        let bidi_lines = e.ime_hit_test_lines(bidi_text, &bidi_spec, &[], Some(200.0));
+        assert_eq!(bidi_lines.len(), 1);
+        let bidi_stops = &bidi_lines[0].2;
+        for pair in bidi_stops.windows(2) {
+            assert!(
+                pair[0].0 <= pair[1].0 + 1e-4,
+                "BiDi x must progress monotonically left-to-right: {bidi_stops:?}"
+            );
+        }
+        let ltr_offsets: Vec<usize> = bidi_stops.iter().filter(|s| s.1 < 3).map(|s| s.1).collect();
+        let rtl_offsets: Vec<usize> = bidi_stops.iter().filter(|s| s.1 > 3).map(|s| s.1).collect();
+        assert_eq!(
+            ltr_offsets,
+            vec![0, 1, 1, 2, 2],
+            "LTR prefix stops: {bidi_stops:?}"
+        );
+        assert_eq!(
+            rtl_offsets,
+            vec![8, 7, 7, 6, 6, 5, 5, 4, 4],
+            "RTL suffix must descend visually: {bidi_stops:?}"
+        );
     }
 }

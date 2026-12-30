@@ -609,7 +609,10 @@ pub(crate) fn parse_uri_list_paths(data: &[u8]) -> Vec<String> {
             continue;
         }
         let entry = if let Some(path) = line.strip_prefix("file://") {
-            let local = path.strip_prefix("localhost").unwrap_or(path);
+            let local = path
+                .strip_prefix("localhost")
+                .filter(|rest| rest.starts_with('/'))
+                .unwrap_or(path);
             percent_decode_utf8(local).unwrap_or_else(|| local.to_owned())
         } else {
             line.to_owned()
@@ -762,5 +765,30 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uri_list_paths;
+
+    #[test]
+    fn parse_uri_list_paths_only_strips_localhost_followed_by_slash() {
+        assert_eq!(
+            parse_uri_list_paths(b"file://localhost/tmp/a\r\n"),
+            vec!["/tmp/a"]
+        );
+        assert_eq!(
+            parse_uri_list_paths(b"file://localhostname/tmp/a\r\n"),
+            vec!["localhostname/tmp/a"]
+        );
+        assert_eq!(
+            parse_uri_list_paths(b"file://localhost\r\n"),
+            vec!["localhost"]
+        );
+        assert_eq!(
+            parse_uri_list_paths(b"file://localhost/tmp/hello%20world\r\n"),
+            vec!["/tmp/hello world"]
+        );
     }
 }

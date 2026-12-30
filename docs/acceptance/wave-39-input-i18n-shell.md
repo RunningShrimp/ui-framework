@@ -4,7 +4,7 @@
 - **Branch:** `feat/wave39-multimodal-input-text-i18n-and-os-shell`
 - **Merge-Base:** `df0015e` (Wave 38 HEAD)
 - **Prior Baseline (Task 5 HEAD):** `b269e88`
-- **Final Task 6 Commit:** recorded immediately on top of `b269e88` (`feat(mobile): inject live SafeAreaInsets and FoldPosture into root layout`)
+- **Wave 39 Task Range:** `df0015e..HEAD` (Task 6 `b269e88..HEAD`, merged on `feat/wave39-multimodal-input-text-i18n-and-os-shell`; Final Review Fix Wave applied on top of `7a0e539`).
 - **Host OS / Toolchain (Task 6 local run):** macOS (arm64), `cargo test` + `swift test` + `scripts/check-web-e2e.sh` + unsigned `scripts/build-ohos-host.sh` + Linux Podman `localhost/forma-wayland-vm:trixie` (`--offline --locked -j 1`).
 - **Repository Invariants (`df0015e..HEAD`):**
   - Core crate count locked at `11` (`arch-lint: clean (11 crates checked, 0 violations)`).
@@ -20,7 +20,7 @@
 
 - **Zero new external dependencies:** Pure-Rust X11 (`linux/x11/`), `no_std + alloc` `I18nCatalog` (`crates/forma-design/src/i18n.rs`), pure-Rust D-Bus 1.0 portal hooks (`linux/portal.rs`), and bare-SDK Android `WindowInsets` + pure-SDK JNI fold-posture hook (zero AndroidX/Gradle).
 - **Ruling 5 — WASM gzip budget (`<= 1,258,291 B`) `-Oz -> -O1` trigger:** Wave 39 Task 2 pushed `wasm-opt -Oz` to `1,261,972 B` (`> 1,258,291 B`), triggering the approved switch of `scripts/check-web-e2e.sh` to `wasm-opt -O1` (with the exact 6 `--enable-*` flags). Final Task 6 `-O1` measurement: **`total_gz9=1,237,063 B`** (`headroom=21,228 B`, limit `1,258,291 B`).
-- **Ruling 6 — OHOS C-ABI `1 -> 2` bump:** Adding `forma_ohos_session_on_fold_posture` atomically bumps `FORMA_OHOS_ABI_VERSION` and `kExpectedRustAbiVersion` from `1` to `2` across `bindings/forma-ohos-napi/src/capi.rs`, `examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp`, `EntryAbility.ets`, and `scripts/build-ohos-host.sh` inline `EntryAbility.js`.
+- **Ruling 6 — OHOS C-ABI `1 -> 2` bump:** Adding `forma_ohos_session_on_fold_posture` keeps integer `2` (`FORMA_OHOS_ABI_VERSION` and `kExpectedRustAbiVersion`) strictly in `bindings/forma-ohos-napi/src/capi.rs` and `examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp`, while `EntryAbility.ets`, `scripts/build-ohos-host.sh` inline `EntryAbility.js`, and `examples/forma-ohos-host/entry/src/main/cpp/types/libforma_ohos_host/index.d.ts` wire/declare `onFoldPosture`.
 - **Optional font packs off slim builds:** Optional CJK/Emoji packs are never compiled into default `forma-shell-web-demo` or `bindings/forma-ohos-napi`; `clipboard-png` stays opt-out via `default-features = false` on slim consumers (`png` and `forma-syntax` remain excluded from the `134` reachable `wasm32` crates).
 
 ## Task Summary (`df0015e..HEAD`)
@@ -32,7 +32,7 @@
 | **Task 3 (Rich text editing, undo & IME anchor)** | `e2540f6..7aeb82a` | `set_fallbacks`, ellipsis, word-deletion + undo, `UnifiedHostLoop` OS clipboard sync; Fix Round 1 clean (2/2); layout `17/17`, text `37/37`, runtime `349/349`, rust-dsl `113/113`, platform `217/217` + `macos_ime` `4/4`; Web E2E `<input>` `left=161.5px`, `-O1` `1,231,187 B` | **PASS** |
 | **Task 4 (i18n catalog, RTL layout & complex scripts)** | `7aeb82a..2775a7b` | `I18nCatalog`, CLDR plural categories, `LayoutDirection::Rtl`, deterministic in-memory CJK/Arabic/Hebrew/COLR-CPAL emoji fixtures (`tests/parity/tests/i18n_rtl_shaping.rs`); macOS+Podman `i18n_rtl_shaping` `4/4`, design `110`, layout `18`, text `38`, render `24`, locale `3`; WASM `-O1` `1,235,471 B`, OHOS `.so` `2,334,032 B` | **PASS** |
 | **Task 5 (OS shell chrome, tray, hotkeys, dialogs & router)** | `2775a7b..b269e88` | Desktop `WindowChromeSpec`, tray/hotkey/dialog/notification, pure-Rust XDG Portal, `forma-runtime::router`; Fix Round 1 clean (9/9); macOS runtime `351`, platform `229`, `macos_main_thread` `11/11`, `linux-x11` `243/1 ignored`, `linux-portal` `2`, `linux-atspi` `9`, Podman platform `192`, runtime `351`, `linux-wayland` `45/45`; WASM `-O1` `1,235,383 B`, OHOS `.so` `2,334,032 B`, `KERNEL_LOC=9849` | **PASS**; `PENDING-WIN32-HOST`, `PENDING-LIVE-DESKTOP` |
-| **Task 6 (Live `SafeAreaInsets` & `FoldPosture` root layout)** | `b269e88..HEAD` | `FoldState`+`FoldPosture` (`forma-kernel::extension`), `SafeAreaInsets::validate`/`validated_normalized` (`forma-design`), `add_root_inset_padding` (`forma-layout`), `resolve_effective_root_insets` + ephemeral root-padding overlay (`forma-runtime`), OHOS ABI v2 + `on_fold_posture` + non-remounting flexible `build_demo_fuic_commands`, `WorkbenchApp` unclamped IME + pane-capped tablet/desktop shells, Android pure-SDK JNI fold hook, iOS UniFFI `FfiFoldPosture` + unswapped physical `syncSafeArea()` | **PASS**; `PENDING-CI-OHOS-SDK`, `PENDING-HARDWARE-OHOS`, `PENDING-HARDWARE-ANDROID`, `PENDING-HARDWARE-IOS` |
+| **Task 6 (Live `SafeAreaInsets` & `FoldPosture` root layout)** | `b269e88..HEAD` (merged on `feat/wave39-multimodal-input-text-i18n-and-os-shell`) | `FoldState`+`FoldPosture` (`forma-kernel::extension`), `SafeAreaInsets::validate`/`validated_normalized` (`forma-design`), `add_root_inset_padding` (`forma-layout`), `resolve_effective_root_insets` + ephemeral root-padding overlay (`forma-runtime`), OHOS ABI v2 + `on_fold_posture` + non-remounting flexible `build_demo_fuic_commands`, `WorkbenchApp` unclamped IME + pane-capped tablet/desktop shells, Android pure-SDK JNI fold hook, iOS UniFFI `FfiFoldPosture` + unswapped physical `syncSafeArea()` | **PASS**; `PENDING-CI-OHOS-SDK`, `PENDING-HARDWARE-OHOS`, `PENDING-HARDWARE-ANDROID`, `PENDING-HARDWARE-IOS` |
 
 ## Task 6 Verbatim Verification Evidence
 
@@ -122,7 +122,7 @@ forma-ts: tests 7, pass 7, fail 0
 ```text
 libforma_ohos_napi.so stripped: 2338096 / 2500000 B  (headroom: 161904 B)
 Built unsigned HAP: /tmp/forma-ohos-host-build/entry-unsigned.hap
-OHOS_SLIM_SIZE so_bytes=2338096 host_so_bytes=30624 hap_bytes=2386323 hap_headroom_3mib=759405
+OHOS_SLIM_SIZE so_bytes=2338096 host_so_bytes=30736 hap_bytes=2386435 hap_headroom_3mib=759293
 OHOS_LOCK_CLEAN=1
 ```
 
