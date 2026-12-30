@@ -23,6 +23,6 @@ pub use editing::{
 pub use engine::{ImeHitTestLine, ShapedGlyphRun, ShapedGlyphRuns, TextEngine};
 pub use outline::FontFaceMeta;
 pub use spec::{
-    FontFamily, FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign, TextCacheKey,
-    TextDirection, TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
+    FontFamily, FontStack, GlyphRenderConfig, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign,
+    TextCacheKey, TextDirection, TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
 };

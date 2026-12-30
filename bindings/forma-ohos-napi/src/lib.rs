@@ -24,9 +24,9 @@ use forma_platform::harmonyos::{
 use forma_render::CpuBackend;
 use forma_runtime::{
     BorderSpec, CallbackEvent, ColorSpec, CommandNodeId, ExtendedEngineInput, FrameEngine, Insets,
-    LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Point, RadiusSpec,
-    SafeAreaInsets, Size, SizeSpec, Theme, UiCommand, UiCommandExecutor, decode_batch,
-    encode_batch, encode_events, ir_schema::NodeKind,
+    LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Platform, Point,
+    RadiusSpec, SafeAreaInsets, Size, SizeSpec, ThemeProvider, UiCommand, UiCommandExecutor,
+    decode_batch, encode_batch, encode_events, ir_schema::NodeKind,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -41,6 +41,7 @@ pub struct OhosNapiSession {
     last_state_json: Vec<u8>,
     needs_tick: bool,
     dark_mode: bool,
+    theme_provider: ThemeProvider,
     demo_root: Option<CommandNodeId>,
     next_demo_id: u32,
 }
@@ -109,6 +110,12 @@ impl OhosNapiHost {
             height: height as f32,
         });
         engine.set_backend(Box::new(CpuBackend::new(bw, bh)));
+        let theme_provider = ThemeProvider::new(
+            Platform::HarmonyMobile,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        engine.set_theme(Arc::new(theme_provider.resolved_theme()));
         self.sessions.insert(
             id,
             OhosNapiSession {
@@ -122,6 +129,7 @@ impl OhosNapiHost {
                 last_state_json: b"{}".to_vec(),
                 needs_tick: true,
                 dark_mode: false,
+                theme_provider,
                 demo_root: None,
                 next_demo_id: 1,
             },
@@ -336,24 +344,31 @@ impl OhosNapiHost {
         Ok(())
     }
 
-    /// Switch the session between HarmonyOS mobile light and dark themes.
+    /// Switch the session between HarmonyOS mobile light and dark themes idempotently.
+    ///
+    /// Live ArkTS `Pc2In1` / `ContrastMode::High` forwarding requires new C-ABI symbols
+    /// (`NEEDS-ABI-V3`); `FORMA_OHOS_ABI_VERSION` remains frozen at `2`.
     ///
     /// # Errors
-    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or the theme pack
-    /// is unavailable.
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown.
     pub fn set_dark_mode(&mut self, session_id: u32, dark: bool) -> Result<(), FormaError> {
-        let scheme = if dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
-        let theme = Theme::by_id("harmonyos-mobile", scheme, ContrastMode::Standard)
-            .ok_or_else(|| invalid_napi("built-in harmonyos-mobile theme unavailable"))?;
         let session = self.session_mut(session_id)?;
+        if !session.theme_provider.set_dark_mode(dark) {
+            return Ok(());
+        }
+        let theme = session.theme_provider.resolved_theme();
         session.engine.set_theme(Arc::new(theme));
         session.dark_mode = dark;
         session.needs_tick = true;
         Ok(())
+    }
+
+    /// Return how many times this session's [`ThemeProvider`] has computed a theme (Rust-only).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn theme_recompute_count(&self, session_id: u32) -> Result<u64, FormaError> {
+        Ok(self.session_ref(session_id)?.theme_provider.recompute_count())
     }
 
     /// Query whether dark mode is currently enabled on the session.
@@ -2357,5 +2372,19 @@ mod tests {
         let _ = host.tick_session(sid).unwrap();
         assert_eq!(host.root_content_inset(sid).unwrap(), base_inset);
         assert_eq!(host.fold_posture(sid).unwrap().hinge_rect, None);
+    }
+
+    #[test]
+    fn ohos_set_dark_mode_deduplicates_identical_events() {
+        assert_eq!(capi::forma_ohos_abi_version(), 2);
+        let mut host = OhosNapiHost::new();
+        let sid = host.create_session(390, 844, 0xBEEF).unwrap();
+        assert_eq!(host.theme_recompute_count(sid).unwrap(), 1);
+        host.mount_demo(sid, false).unwrap();
+        assert_eq!(host.theme_recompute_count(sid).unwrap(), 1);
+        host.set_dark_mode(sid, true).unwrap();
+        assert_eq!(host.theme_recompute_count(sid).unwrap(), 2);
+        host.set_dark_mode(sid, true).unwrap();
+        assert_eq!(host.theme_recompute_count(sid).unwrap(), 2);
     }
 }

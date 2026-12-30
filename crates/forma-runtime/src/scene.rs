@@ -4,7 +4,7 @@
 //! 避免全表 FNV 指纹哈希。
 
 use forma_kernel::{ActionIntent, DirtyFlags, FormaError, InsertPos, NodeArena, NodeId, NodeTable};
-use forma_layout::{LeafSpan, LeafText, Style, StyleTable};
+use forma_layout::{LeafSpan, LeafText, LeafTextDirection, Style, StyleTable};
 
 /// 场景图聚合根内部组件:独占节点树与挂载于节点的结构数据。
 #[derive(Default)]
@@ -170,29 +170,43 @@ impl SceneGraph {
         line_height_px: Option<f32>,
         spans: Vec<LeafSpan>,
     ) -> bool {
-        let (changed, multiline, align, overflow, max_lines, italic, font_family, scale_factor) =
-            match self.leaf_texts.get(node) {
-                Some(existing) => (
-                    existing.content != content || existing.spans != spans,
-                    existing.multiline,
-                    existing.align,
-                    existing.overflow,
-                    existing.max_lines,
-                    existing.italic,
-                    existing.font_family.clone(),
-                    existing.scale_factor,
-                ),
-                None => (
-                    true,
-                    false,
-                    forma_layout::LeafTextAlign::Start,
-                    forma_layout::LeafTextOverflow::Clip,
-                    None,
-                    false,
-                    forma_layout::LeafFontFamily::EmbeddedNotoSans,
-                    1.0,
-                ),
-            };
+        let (
+            changed,
+            multiline,
+            align,
+            overflow,
+            max_lines,
+            italic,
+            font_family,
+            scale_factor,
+            direction,
+            locale,
+        ) = match self.leaf_texts.get(node) {
+            Some(existing) => (
+                existing.content != content || existing.spans != spans,
+                existing.multiline,
+                existing.align,
+                existing.overflow,
+                existing.max_lines,
+                existing.italic,
+                existing.font_family.clone(),
+                existing.scale_factor,
+                existing.direction,
+                existing.locale.clone(),
+            ),
+            None => (
+                true,
+                false,
+                forma_layout::LeafTextAlign::Start,
+                forma_layout::LeafTextOverflow::Clip,
+                None,
+                false,
+                forma_layout::LeafFontFamily::EmbeddedNotoSans,
+                1.0,
+                LeafTextDirection::Auto,
+                None,
+            ),
+        };
         self.leaf_texts.insert(
             node,
             LeafText {
@@ -208,6 +222,8 @@ impl SceneGraph {
                 italic,
                 font_family,
                 scale_factor,
+                direction,
+                locale,
             },
         );
         self.mark_layout_node_dirty(node);

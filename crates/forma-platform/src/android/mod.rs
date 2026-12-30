@@ -25,8 +25,9 @@ mod surface;
 #[cfg(target_os = "android")]
 pub use ffi::{AInputQueue, ANativeWindow, input_queue_handle_from_raw, window_handle_from_raw};
 pub use lifecycle::{
-    AndroidAxElement, AndroidEnvironmentEvent, AndroidSafeInsets, LifecycleAction,
-    MAX_ANDROID_EVENT_QUEUE, WindowLifecycleState,
+    AndroidAxElement, AndroidEnvironmentEvent, AndroidSafeInsets, LifecycleAction, MAX_ANDROID_DPR,
+    MAX_ANDROID_EVENT_QUEUE, MIN_ANDROID_DPR, WindowLifecycleState,
+    apply_android_environment_events, sanitize_display_density,
 };
 
 #[cfg(target_os = "android")]

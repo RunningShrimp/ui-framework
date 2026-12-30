@@ -1200,6 +1200,10 @@ pub struct Text {
     pub spans: Vec<RichSpan>,
     /// 多行编辑(Enter 插入硬换行而非触发激活)。
     pub multiline: bool,
+    /// 段落基础书写方向(`SPEC-V4-05-R1`)。
+    pub direction: forma_runtime::LeafTextDirection,
+    /// 可选 BCP 47 塑形语言标签(`SPEC-V4-05-R1`)。
+    pub locale: Option<String>,
 }
 
 impl Text {
@@ -1214,6 +1218,8 @@ impl Text {
             color_role: None,
             spans: Vec::new(),
             multiline: false,
+            direction: forma_runtime::LeafTextDirection::Auto,
+            locale: None,
         }
     }
 
@@ -1267,6 +1273,20 @@ impl Text {
     #[must_use]
     pub fn multiline(mut self, multiline: bool) -> Self {
         self.multiline = multiline;
+        self
+    }
+
+    /// 设置段落基础书写方向(`SPEC-V4-05-R1`)。
+    #[must_use]
+    pub fn direction(mut self, direction: forma_runtime::LeafTextDirection) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// 设置可选 BCP 47 塑形语言标签(`SPEC-V4-05-R1`)。
+    #[must_use]
+    pub fn locale(mut self, locale: impl Into<String>) -> Self {
+        self.locale = Some(locale.into());
         self
     }
 }

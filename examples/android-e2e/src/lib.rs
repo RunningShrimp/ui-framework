@@ -22,9 +22,9 @@ mod session {
     use forma_platform::android::AndroidSafeInsets;
 
     /// Minimum accepted display pixel ratio.
-    pub(crate) const MIN_DPR: f32 = 0.5;
+    pub(crate) const MIN_DPR: f32 = forma_platform::android::MIN_ANDROID_DPR;
     /// Maximum accepted display pixel ratio.
-    pub(crate) const MAX_DPR: f32 = 8.0;
+    pub(crate) const MAX_DPR: f32 = forma_platform::android::MAX_ANDROID_DPR;
     /// Upper bound for serialized session snapshot payload JSON.
     pub(crate) const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = 128 * 1024;
     /// Upper bound for retained navigation route stack depth.
@@ -36,10 +36,27 @@ mod session {
     /// Clamp a valid positive DPR into `[MIN_DPR, MAX_DPR]`; map non-finite/`<= 0` to `1.0`.
     #[must_use]
     pub(crate) fn sanitize_dpr(dpr: f32) -> f32 {
-        if dpr.is_finite() && dpr > 0.0 {
-            dpr.clamp(MIN_DPR, MAX_DPR)
+        forma_platform::android::sanitize_display_density(dpr)
+    }
+
+    /// Map a resolved [`forma_runtime::ThemeAppearance`] to [`forma_workbench::ThemeMode`].
+    ///
+    /// High contrast (`High` / `ForcedColors`) takes precedence over `Dark` / `Light`.
+    #[must_use]
+    pub(crate) const fn theme_mode_from_appearance(
+        appearance: forma_runtime::ThemeAppearance,
+    ) -> forma_workbench::ThemeMode {
+        use forma_kernel::{ColorScheme, ContrastMode};
+        use forma_workbench::ThemeMode;
+        if matches!(
+            appearance.contrast,
+            ContrastMode::High | ContrastMode::ForcedColors
+        ) {
+            ThemeMode::HighContrast
+        } else if matches!(appearance.scheme, ColorScheme::Dark) {
+            ThemeMode::Dark
         } else {
-            1.0
+            ThemeMode::Light
         }
     }
 
@@ -755,6 +772,45 @@ mod tests {
                 width: 20.0,
                 height: 800.0,
             })
+        );
+    }
+
+    #[test]
+    fn android_env_events_drive_theme_mode_with_high_contrast_precedence() {
+        use forma_design::Platform;
+        use forma_kernel::{ColorScheme, ContrastMode};
+        use forma_platform::android::{AndroidEnvironmentEvent, apply_android_environment_events};
+        use forma_runtime::ThemeProvider;
+        use forma_workbench::ThemeMode;
+
+        let mut provider = ThemeProvider::new(
+            Platform::Android,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert_eq!(
+            theme_mode_from_appearance(provider.appearance()),
+            ThemeMode::Light
+        );
+        assert!(apply_android_environment_events(
+            &mut provider,
+            &[AndroidEnvironmentEvent::ColorSchemeChanged(
+                ColorScheme::Dark
+            )],
+        ));
+        assert_eq!(
+            theme_mode_from_appearance(provider.appearance()),
+            ThemeMode::Dark
+        );
+        assert!(apply_android_environment_events(
+            &mut provider,
+            &[AndroidEnvironmentEvent::ContrastModeChanged(
+                ContrastMode::High
+            )],
+        ));
+        assert_eq!(
+            theme_mode_from_appearance(provider.appearance()),
+            ThemeMode::HighContrast
         );
     }
 }

@@ -167,6 +167,27 @@ pub enum WebEnvironmentEvent {
     Signal(EnvironmentSignal),
 }
 
+/// Coalesce a batch of Web environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+pub fn apply_web_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[WebEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            WebEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            WebEnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(contrast)) => {
+                next.contrast = contrast;
+            }
+            WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(reduced)) => {
+                next.reduced_motion = reduced;
+            }
+            WebEnvironmentEvent::Signal(_) => {}
+        }
+    }
+    provider.update(next)
+}
+
 /// 浏览器 `matchMedia` 四轴快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MediaQuerySnapshot {
@@ -275,46 +296,50 @@ impl MediaQueryWatcher {
 }
 
 /// Web 图形上下文丢失/恢复状态机（宿主全平台可测；SPEC-V4-01-R2）。
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ContextLossState {
+pub struct ContextLossState {
     lost: bool,
     restored_pending: bool,
     restored_count: u32,
     last_message: String,
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 impl ContextLossState {
-    pub(crate) fn on_context_lost(&mut self, status_message: Option<String>) {
+    /// Record a context-lost event along with an optional diagnostic message.
+    pub fn on_context_lost(&mut self, status_message: Option<String>) {
         self.lost = true;
         self.restored_pending = false;
         self.last_message = status_message.unwrap_or_default();
     }
 
-    pub(crate) fn on_context_restored(&mut self) {
+    /// Record a context-restored event and increment [`Self::restored_count`].
+    pub fn on_context_restored(&mut self) {
         self.lost = false;
         self.restored_pending = true;
         self.restored_count = self.restored_count.saturating_add(1);
         self.last_message.clear();
     }
 
+    /// Return `true` while the Web graphics context is currently lost.
     #[must_use]
-    pub(crate) fn is_lost(&self) -> bool {
+    pub fn is_lost(&self) -> bool {
         self.lost
     }
 
+    /// Total number of context-restored transitions observed (saturating).
     #[must_use]
-    pub(crate) fn restored_count(&self) -> u32 {
+    pub fn restored_count(&self) -> u32 {
         self.restored_count
     }
 
-    pub(crate) fn take_restored(&mut self) -> bool {
+    /// Consume and return whether a restore transition happened since the last check.
+    pub fn take_restored(&mut self) -> bool {
         core::mem::take(&mut self.restored_pending)
     }
 
+    /// Owned status message from the most recent context loss (empty if none or restored).
     #[must_use]
-    pub(crate) fn last_message(&self) -> String {
+    pub fn last_message(&self) -> String {
         self.last_message.clone()
     }
 }
@@ -577,5 +602,34 @@ mod tests {
             | PlatformCapabilities::NOTIFICATIONS
             | PlatformCapabilities::PERMISSIONS;
         assert_eq!(caps.bits() & forbidden.bits(), 0);
+    }
+
+    #[test]
+    fn web_env_batch_dedup_updates_theme_provider_once() {
+        use super::{WebEnvironmentEvent, apply_web_environment_events};
+        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Web,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_web_environment_events(
+            &mut provider,
+            &[
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(true)),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_web_environment_events(
+            &mut provider,
+            &[
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(true)),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

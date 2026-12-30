@@ -725,10 +725,58 @@ impl ContainerQueryBox {
     }
 }
 
+/// Focus trap scope container wrapping child views with `Modifier::focus_trap` (`SPEC-V4-05-R1`).
+#[derive(Clone, Debug)]
+pub struct FocusScope {
+    /// Accessible scope label.
+    pub name: String,
+    /// Whether Tab cycling stays trapped inside this scope.
+    pub trapped: bool,
+    /// Child views rendered inside the scope.
+    pub children: Vec<View>,
+}
+
+impl FocusScope {
+    /// Create a focus scope (trapped by default: `false`).
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            trapped: false,
+            children: Vec::new(),
+        }
+    }
+
+    /// Enable or disable focus trapping inside this scope.
+    #[must_use]
+    pub fn trapped(mut self, trapped: bool) -> Self {
+        self.trapped = trapped;
+        self
+    }
+
+    /// Append a child view inside this scope.
+    #[must_use]
+    pub fn push(mut self, child: impl Into<View>) -> Self {
+        self.children.push(child.into());
+        self
+    }
+
+    /// Expand into an [`Element`] carrying `Modifier::focus_trap(self.trapped)`.
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let mut el = Element::new(Role::Generic, self.name.clone())
+            .direction(Direction::Column)
+            .modifier(forma_runtime::Modifier::new().focus_trap(self.trapped));
+        el.children.extend(self.children.iter().cloned());
+        el
+    }
+}
+
 impl_view_from!(
     SplitPane,
     Accordion,
     ResponsiveGrid,
     AdaptiveShell,
-    ContainerQueryBox
+    ContainerQueryBox,
+    FocusScope
 );

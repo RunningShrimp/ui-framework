@@ -76,5 +76,5 @@ pub use style::{
     PartId, PartStyle, allows_default_submit, apca_lc, emit_focus_ring, enforce_apca_body_contrast,
     enforce_hit_target, guard_resolved_material,
 };
-pub use theme::{ControlSkinSpec, Theme};
+pub use theme::{ControlSkinSpec, Theme, ThemeAppearance, ThemeProvider};
 pub use typography::{TextRole, role_weight, text_metrics};

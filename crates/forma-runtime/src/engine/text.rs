@@ -1143,6 +1143,50 @@ impl FrameEngine {
         self.scene.mark_structure_dirty();
     }
 
+    /// Update BiDi base direction and optional BCP 47 locale on a leaf text node (`SPEC-V4-05-R1`).
+    ///
+    /// Returns `true` iff the node exists and either `direction` or `locale` changed.
+    pub fn set_leaf_text_bidi(
+        &mut self,
+        node: NodeId,
+        direction: forma_layout::LeafTextDirection,
+        locale: Option<String>,
+    ) -> bool {
+        let changed = match self.scene.leaf_texts.get_mut(node) {
+            Some(leaf) if leaf.direction != direction || leaf.locale != locale => {
+                leaf.direction = direction;
+                leaf.locale = locale;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.scene.mark_layout_node_dirty(node);
+            let _ = self.scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        }
+        changed
+    }
+
+    /// Apply glyph rasterization & ASCII prewarm config to the text engine (`SPEC-V4-05-R1`).
+    ///
+    /// Returns the number of printable ASCII entries prewarmed.
+    pub fn apply_glyph_config(&mut self, config: &forma_text::GlyphRenderConfig) -> usize {
+        self.text.prewarm_ascii(config)
+    }
+
+    /// Snapshot CPU/scene memory watermarks and last-frame timing for HUDs (`SPEC-V4-05-R1`).
+    #[must_use]
+    pub fn host_diagnostics(&self, render_level: u8) -> super::HostDiagnostics {
+        let watermark = self.memory_watermark();
+        super::HostDiagnostics {
+            backend: watermark.backend,
+            pixel_buffer_bytes: watermark.pixel_buffer_bytes,
+            retained_scene_bytes: watermark.retained_scene_bytes,
+            last_frame_us: self.telemetry().frame_last_ns() / 1_000,
+            render_level,
+        }
+    }
+
     /// 返回渲染后端字体字节注册失败累计次数（诊断面，不静默吞错）。
     #[must_use]
     pub const fn font_register_failures(&self) -> u64 {

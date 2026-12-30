@@ -86,6 +86,30 @@ impl TextStyleSpec {
     }
 }
 
+/// DSL-facing glyph rasterization & atlas prewarm settings (`SPEC-V4-05-R1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphRenderConfig {
+    /// Enable antialiasing.
+    pub antialias: bool,
+    /// Enable subpixel glyph positioning.
+    pub subpixel_positioning: bool,
+    /// Prewarm printable ASCII (`0x20..=0x7E`) into the shape cache.
+    pub prewarm_ascii: bool,
+    /// Effective backing scale factor (normalized to `> 0.0` finite; default `1.0`).
+    pub scale_factor: f32,
+}
+
+impl Default for GlyphRenderConfig {
+    fn default() -> Self {
+        Self {
+            antialias: true,
+            subpixel_positioning: true,
+            prewarm_ascii: false,
+            scale_factor: 1.0,
+        }
+    }
+}
+
 /// 字体栈(向后兼容枚举;新代码推荐使用 [`FontFamily`])。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FontStack {

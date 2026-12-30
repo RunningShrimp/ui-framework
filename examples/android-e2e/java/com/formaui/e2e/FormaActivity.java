@@ -190,7 +190,17 @@ public final class FormaActivity extends Activity implements Choreographer.Frame
                 hasAccent = false;
             }
         }
-        FormaSurfaceView.nativeOnEnvironment(isDark, false, reducedMotion, hasAccent, accentArgb);
+        boolean highContrast = readHighContrast();
+        FormaSurfaceView.nativeOnEnvironment(isDark, highContrast, reducedMotion, hasAccent, accentArgb);
+    }
+
+    private boolean readHighContrast() {
+        try {
+            return Settings.Secure.getInt(
+                    getContentResolver(), "high_text_contrast_enabled", 0) != 0;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private boolean readReducedMotion() {

@@ -37,7 +37,7 @@ impl Drop for ActiveEngineGuard {
 use forma_kernel::{InsertPos, NodeArena, NodeId, NodeTable};
 use forma_layout::{
     Layout, LayoutCacheTable, LeafFontFamily, LeafText, LeafTextAlign, LeafTextBridge,
-    LeafTextOverflow, Size, StyleTable, run_layout_with_text,
+    LeafTextDirection, LeafTextOverflow, Size, StyleTable, run_layout_with_text,
 };
 use forma_runtime::TextBridgeAdapter;
 use forma_text::TextEngine;
@@ -333,6 +333,8 @@ impl FormaLayoutEngine {
                 italic: false,
                 font_family: LeafFontFamily::default(),
                 scale_factor: 1.0,
+                direction: LeafTextDirection::Auto,
+                locale: None,
             },
         );
         inner.live_nodes.insert(id);
@@ -379,6 +381,8 @@ impl FormaLayoutEngine {
                 italic: false,
                 font_family: LeafFontFamily::default(),
                 scale_factor: 1.0,
+                direction: LeafTextDirection::Auto,
+                locale: None,
             },
         );
         inner.cache.clear();

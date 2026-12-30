@@ -413,6 +413,8 @@ struct PendingTextPayload {
     line_height: f32,
     spans: Vec<LeafSpan>,
     color: Option<ColorSpec>,
+    direction: forma_runtime::LeafTextDirection,
+    locale: Option<String>,
 }
 
 struct PendingElementExtras {
@@ -751,6 +753,7 @@ fn apply_post_batch(
                 entry.spans.clone(),
             );
         }
+        engine.set_leaf_text_bidi(node, entry.direction, entry.locale.clone());
         match entry.color {
             Some(ColorSpec::Role { role, fallback }) => {
                 if let Some(rgba) = fallback {
@@ -1354,6 +1357,8 @@ impl<'a> MountDraft<'a> {
             line_height,
             spans,
             color,
+            direction: text.direction,
+            locale: text.locale.clone(),
         });
         ctx.semantics
             .push((id, Role::Text, text.content.clone(), AxStates::default()));

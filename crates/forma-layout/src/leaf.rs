@@ -51,6 +51,18 @@ pub enum LeafFontFamily {
     Named(String),
 }
 
+/// 叶子文本的段落基础书写方向(L1 DAG 安全镜像,对应 `forma_text::TextDirection`)。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LeafTextDirection {
+    /// 由首个强方向字符自动推断(默认)。
+    #[default]
+    Auto,
+    /// 强制从左到右。
+    Ltr,
+    /// 强制从右到左。
+    Rtl,
+}
+
 /// 叶子文本载荷。
 ///
 /// 全 owned:同帧多次问询同一叶子的派生尺寸时,借用桥内缓冲会与
@@ -81,6 +93,10 @@ pub struct LeafText {
     pub font_family: LeafFontFamily,
     /// 显示设备像素比(默认 `1.0`,测量桥会将返回尺寸除回逻辑 dp)。
     pub scale_factor: f32,
+    /// 段落基础书写方向(`SPEC-V4-05-R1`)。
+    pub direction: LeafTextDirection,
+    /// 可选 BCP 47 塑形语言标签(`SPEC-V4-05-R1`)。
+    pub locale: Option<String>,
 }
 
 /// 叶子文本的样式覆盖 span(字节偏移,闭开区间)。
@@ -203,6 +219,8 @@ impl LeafTextBridge for MockBridge {
             italic: false,
             font_family: LeafFontFamily::EmbeddedNotoSans,
             scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         })
     }
 
@@ -267,6 +285,8 @@ mod tests {
             italic: false,
             font_family: LeafFontFamily::EmbeddedNotoSans,
             scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         };
         let (w, h) = bridge.measure(&leaf, Some(40.0));
         assert!(w <= 40.0 + 0.01);

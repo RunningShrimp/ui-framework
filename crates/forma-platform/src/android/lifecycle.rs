@@ -18,6 +18,39 @@ use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
 /// Android 有界事件队列上限(FIFO,队满丢弃最旧)。
 pub const MAX_ANDROID_EVENT_QUEUE: usize = 256;
+/// Minimum accepted Android display density ratio (`SPEC-V4-05-R1`).
+pub const MIN_ANDROID_DPR: f32 = 0.5;
+/// Maximum accepted Android display density ratio (`SPEC-V4-05-R1`).
+pub const MAX_ANDROID_DPR: f32 = 8.0;
+
+/// Clamp a valid positive Android DPR into `[MIN_ANDROID_DPR, MAX_ANDROID_DPR]`; map invalid values to `1.0`.
+#[must_use]
+pub fn sanitize_display_density(dpr: f32) -> f32 {
+    if dpr.is_finite() && dpr > 0.0 {
+        dpr.clamp(MIN_ANDROID_DPR, MAX_ANDROID_DPR)
+    } else {
+        1.0
+    }
+}
+
+/// Coalesce a batch of Android environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+///
+/// `DynamicAccentChanged` is handled separately by the host and ignored by this theme-only helper.
+pub fn apply_android_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[AndroidEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            AndroidEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            AndroidEnvironmentEvent::ContrastModeChanged(contrast) => next.contrast = contrast,
+            AndroidEnvironmentEvent::ReducedMotionChanged(reduced) => next.reduced_motion = reduced,
+            AndroidEnvironmentEvent::DynamicAccentChanged(_) => {}
+        }
+    }
+    provider.update(next)
+}
 
 /// Android 系统栏、刘海与输入法安全区插值(逻辑 dp,拒绝负数与非有限值)。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -664,5 +697,37 @@ mod tests {
                 AxAction::SetValue(format!("v{}", MAX_ANDROID_EVENT_QUEUE + 7))
             ))
         );
+    }
+
+    #[test]
+    fn android_sanitize_density_and_env_batch_dedup() {
+        assert_eq!(sanitize_display_density(0.0), 1.0);
+        assert_eq!(sanitize_display_density(-2.0), 1.0);
+        assert_eq!(sanitize_display_density(f32::NAN), 1.0);
+        assert_eq!(sanitize_display_density(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_display_density(0.1), MIN_ANDROID_DPR);
+        assert_eq!(sanitize_display_density(16.0), MAX_ANDROID_DPR);
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Android,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_android_environment_events(
+            &mut provider,
+            &[
+                AndroidEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                AndroidEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                AndroidEnvironmentEvent::DynamicAccentChanged([0xAA, 0xBB, 0xCC, 0xFF]),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_android_environment_events(
+            &mut provider,
+            &[AndroidEnvironmentEvent::ColorSchemeChanged(
+                ColorScheme::Dark
+            )],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

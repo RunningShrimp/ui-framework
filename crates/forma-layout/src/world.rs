@@ -1118,6 +1118,8 @@ mod tests {
                     italic: false,
                     font_family: crate::LeafFontFamily::EmbeddedNotoSans,
                     scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
             fn measure(&mut self, leaf: &crate::LeafText, _available: Option<f32>) -> (f32, f32) {
@@ -1198,6 +1200,8 @@ mod tests {
                     italic: false,
                     font_family: crate::LeafFontFamily::EmbeddedNotoSans,
                     scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
             fn measure(&mut self, _leaf: &crate::LeafText, available: Option<f32>) -> (f32, f32) {
@@ -1697,6 +1701,8 @@ mod tests {
                     italic: false,
                     font_family: crate::LeafFontFamily::EmbeddedNotoSans,
                     scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
 

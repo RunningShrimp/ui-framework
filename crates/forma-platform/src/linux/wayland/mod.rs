@@ -1280,6 +1280,28 @@ impl Surface for WaylandWindowSurface {
     }
 }
 
+impl WaylandWindowSurface {
+    /// Return the current effective Wayland decoration mode (`SPEC-V4-05-R1`).
+    #[must_use]
+    pub const fn decoration_mode(&self) -> WaylandDecorationMode {
+        self.protocol.decoration_mode
+    }
+
+    /// Toggle server-side vs client-side (frameless) decorations preserving existing chrome fields.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when not connected to a compositor.
+    pub fn set_frameless(&mut self, id: WindowId, frameless: bool) -> Result<(), FormaError> {
+        let mut spec = self
+            .chrome_specs
+            .get(&id.0)
+            .map(|(s, _)| s.clone())
+            .unwrap_or_default();
+        spec.decorations = !frameless;
+        crate::shell::OsShell::apply_window_chrome(self, id, &spec)
+    }
+}
+
 impl crate::shell::OsShell for WaylandWindowSurface {
     fn apply_window_chrome(
         &mut self,
@@ -1296,6 +1318,7 @@ impl crate::shell::OsShell for WaylandWindowSurface {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         if let Some(wire) = self.wire.as_mut() {
             wire.set_window_decorations(window, spec.decorations)?;
+            self.protocol.decoration_mode = wire.state.decoration_mode;
         }
         let entry = self
             .chrome_specs

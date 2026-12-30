@@ -22,18 +22,20 @@ use forma_kernel::{
 };
 use forma_platform::android::{
     AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface, LifecycleAction,
-    WindowLifecycleState, window_handle_from_raw,
+    WindowLifecycleState, apply_android_environment_events, window_handle_from_raw,
 };
 use forma_platform::{SessionEvent, SessionSnapshotSlot, SessionStateSnapshot};
 use forma_runtime::native::{NativeEvent, input_event};
 use forma_runtime::{
-    AxAction, EngineInput, ImeEvent, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
+    AxAction, EngineInput, ImeEvent, PresentFrame, PresentTarget, Surface, ThemeProvider, WindowId,
+    WindowSpec,
 };
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
     HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
     fold_posture_from_jni, pack_node_id, safe_area_from_android, sanitize_dpr,
+    theme_mode_from_appearance,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -359,6 +361,9 @@ struct HostState {
     window_id: WindowId,
     session_id: u64,
     app: WorkbenchApp,
+    theme_provider: ThemeProvider,
+    // Captured explicitly until WorkbenchApp exposes a Material You dynamic-accent setter (`PENDING-WORKBENCH-ACCENT`).
+    last_dynamic_accent: Option<[u8; 4]>,
     metrics: ViewportMetrics,
     route_stack: RouteStack,
     scroll_offsets: Vec<(u64, i32)>,
@@ -636,6 +641,23 @@ fn boot(
     let (app_w, app_h) = app.dimensions();
     metrics = metrics.with_app_logical_size(app_w, app_h);
 
+    let mut theme_provider = ThemeProvider::new(
+        Platform::Android,
+        ColorScheme::Light,
+        ContrastMode::Standard,
+    );
+    let mut last_dynamic_accent = None;
+    let boot_env_events = surface.take_environment_events();
+    for ev in &boot_env_events {
+        if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {
+            last_dynamic_accent = Some(rgba);
+        }
+    }
+    let mut app = app;
+    if apply_android_environment_events(&mut theme_provider, &boot_env_events) {
+        app.set_theme(theme_mode_from_appearance(theme_provider.appearance()))?;
+    }
+
     let now = Instant::now();
     let placeholder_sig = StateSignature::from_app(&app);
     let mut host = HostState {
@@ -643,6 +665,8 @@ fn boot(
         window_id,
         session_id,
         app,
+        theme_provider,
+        last_dynamic_accent,
         metrics,
         route_stack,
         scroll_offsets,
@@ -983,10 +1007,27 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
                     }
                 }
             }
-            let _env_events = host.surface.take_environment_events();
+            let env_events = host.surface.take_environment_events();
+            let mut env_changed = false;
+            if !env_events.is_empty() {
+                for ev in &env_events {
+                    if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {
+                        host.last_dynamic_accent = Some(rgba);
+                    }
+                }
+                env_changed =
+                    apply_android_environment_events(&mut host.theme_provider, &env_events);
+                if env_changed {
+                    rt.dirty = true;
+                }
+            }
             let inputs: Vec<EngineInput> = drained.iter().filter_map(input_event).collect();
             let had_inputs = !inputs.is_empty();
             let step: Result<bool, FormaError> = (|| {
+                if env_changed {
+                    host.app
+                        .set_theme(theme_mode_from_appearance(host.theme_provider.appearance()))?;
+                }
                 if had_inputs {
                     e2e_log(&format!("e2e_input n={} {:?}", inputs.len(), inputs));
                     host.app.dispatch_shell_inputs(&inputs)?;

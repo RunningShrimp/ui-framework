@@ -23,9 +23,10 @@ pub use context::{AgentActionMeta, Binding, MemoHandle, SignalHandle, ViewContex
 pub use form::{AsyncFieldValidator, FieldBinding, FormController, FormMeta};
 pub use forma_kernel::{BackdropKind, ChromeHitZone, ResizeEdge, WindowChromeSpec};
 pub use forma_runtime::{
-    CallbackEvent, CallbackId, ColorSpec, ControlSkinSpec, CustomPaint, GuardDecision, Insets,
-    Modifier, ModifierOp, NavigationOutcome, RadiusSpec, RouteContext, RouteDefinition, RouteGuard,
-    RouteMatch, Router, SizeSpec, Theme,
+    CallbackEvent, CallbackId, ColorSpec, ControlSkinSpec, CustomPaint, GlyphRenderConfig,
+    GuardDecision, HostDiagnostics, Insets, LeafTextDirection, Modifier, ModifierOp,
+    NavigationOutcome, RadiusSpec, RouteContext, RouteDefinition, RouteGuard, RouteMatch, Router,
+    SizeSpec, Theme, ThemeAppearance, ThemeProvider,
 };
 pub use mount::{
     ActionRef, AgentActionRef, GestureCallbackRef, Mounted, Semantic, active_drag_for_action, bind,
@@ -42,12 +43,13 @@ pub use widgets::{
     BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card,
     Carousel, Chip, CodeView, Combobox, CommandItem, CommandPalette, ConfirmPopover,
     ContainerQueryBox, Controllable, DataTable, DatePicker, Divider, DockTab, DockTabs, Drawer,
-    DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField, Icon,
-    InlineEditableText, ListTile, LogEntry, LogLevel, LogViewer, MenuBar, ModalDialog,
-    NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar, PullToRefresh,
-    RangeSlider, Rating, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select,
-    SheetDetent, ShortcutRecorder, Skeleton, Slider, Slot, SplitPane, StatusBar, StatusDot,
+    DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FocusScope,
+    FormField, Icon, InlineEditableText, ListTile, LogEntry, LogLevel, LogViewer, MenuBar,
+    ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
+    PullToRefresh, RangeSlider, Rating, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl,
+    Select, SheetDetent, ShortcutRecorder, Skeleton, Slider, Slot, SplitPane, StatusBar, StatusDot,
     Stepper, SwipeActionRow, Tabs, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView,
+    perf_hud,
 };
 
 /// 常用导入(与 `SPEC-V2-02` `use forma_rust_dsl::prelude::*` 对应)。
@@ -59,23 +61,24 @@ pub mod prelude {
         BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView,
         Card, Carousel, Chip, CodeView, Combobox, CommandItem, CommandPalette, ConfirmPopover,
         ContainerQueryBox, Controllable, DataTable, DatePicker, Divider, DockTab, DockTabs, Drawer,
-        DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField,
-        Icon, InlineEditableText, ListTile, LogEntry, LogLevel, LogViewer, MenuBar, ModalDialog,
-        NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar, PullToRefresh,
-        RangeSlider, Rating, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select,
-        SheetDetent, ShortcutRecorder, Skeleton, Slider, Slot, SplitPane, StatusBar, StatusDot,
-        Stepper, SwipeActionRow, Tabs, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode,
-        TreeView,
+        DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FocusScope,
+        FormField, Icon, InlineEditableText, ListTile, LogEntry, LogLevel, LogViewer, MenuBar,
+        ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
+        PullToRefresh, RangeSlider, Rating, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl,
+        Select, SheetDetent, ShortcutRecorder, Skeleton, Slider, Slot, SplitPane, StatusBar,
+        StatusDot, Stepper, SwipeActionRow, Tabs, ToastStack, ToolBar, ToolBarItem, Tooltip,
+        TreeNode, TreeView, perf_hud,
     };
     pub use super::{
         ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, AsyncFieldValidator, Binding,
         Button, CallbackEvent, CallbackId, Checkbox, ColorSpec, ControlSkinSpec, CustomPaint,
         Direction, EdgeInsets, Element, FieldBinding, FormController, FormMeta, GestureCallbackRef,
-        Input, Insets, IntoViews, MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted,
-        OverlaySpec, Radio, RadiusSpec, RichSpan, Semantic, SignalHandle, SizeSpec, Text, TextKind,
-        Theme, View, ViewContext, active_drag_for_action, bind, button, caption, checkbox, column,
-        input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text,
-        title, unmount, update,
+        GlyphRenderConfig, HostDiagnostics, Input, Insets, IntoViews, LeafTextDirection,
+        MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec, Radio, RadiusSpec,
+        RichSpan, Semantic, SignalHandle, SizeSpec, Text, TextKind, Theme, ThemeAppearance,
+        ThemeProvider, View, ViewContext, active_drag_for_action, bind, button, caption, checkbox,
+        column, input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays,
+        sync_semantics, text, title, unmount, update,
     };
     pub use forma_kernel::{
         BackdropKind, ChromeHitZone, FormaError, ResizeEdge, RiskTier, Role, WindowChromeSpec,

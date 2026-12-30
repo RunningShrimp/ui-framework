@@ -1462,8 +1462,11 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     uint64_t height = 0;
     uint32_t rw = 0;
     uint32_t rh = 0;
+    bool needs_present = false;
     {
         MutexGuard lock(g_mutex);
+        const bool changed = (g_state.dark_mode != dark);
+        needs_present = changed || (g_state.frames_presented == 0);
         g_state.dark_mode = dark;
         target = g_state.window;
         sid = g_state.session_id;
@@ -1472,7 +1475,7 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
         rw = g_state.render_w;
         rh = g_state.render_h;
     }
-    if (api != nullptr && sid != 0) {
+    if (needs_present && api != nullptr && sid != 0) {
         if (api->set_dark_mode(sid, dark ? 1 : 0) != 0) {
             return MakeBool(env, false);
         }

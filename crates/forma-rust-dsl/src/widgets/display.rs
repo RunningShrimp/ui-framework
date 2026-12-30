@@ -620,6 +620,29 @@ impl AvatarGroup {
     }
 }
 
+/// Compact read-only performance diagnostics strip (`Role::Status`, `SPEC-V4-05-R1`).
+#[must_use]
+pub fn perf_hud(name: impl Into<String>, diag: forma_runtime::HostDiagnostics) -> View {
+    let label = name.into();
+    let backend = match diag.backend {
+        forma_kernel::BackendKind::WgpuGpu => "gpu",
+        forma_kernel::BackendKind::VelloCpuHeadless => "cpu",
+        forma_kernel::BackendKind::Custom => "custom",
+    };
+    let summary = format!(
+        "{backend} L{} {}us buf={}B scene={}B",
+        diag.render_level, diag.last_frame_us, diag.pixel_buffer_bytes, diag.retained_scene_bytes
+    );
+    View::Element(
+        Element::new(Role::Status, label)
+            .direction(Direction::Row)
+            .align(Align::Center)
+            .padding_xy(8.0, 4.0)
+            .fill_role(ColorRole::Surface)
+            .push(Text::caption(summary).color_role(ColorRole::TextMuted)),
+    )
+}
+
 impl_view_from!(
     Badge,
     Chip,

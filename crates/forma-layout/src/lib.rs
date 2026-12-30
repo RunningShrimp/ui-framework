@@ -20,7 +20,8 @@ pub mod world;
 
 pub use cache::LayoutCacheTable;
 pub use leaf::{
-    LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextBridge, LeafTextOverflow,
+    LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextBridge, LeafTextDirection,
+    LeafTextOverflow,
 };
 pub use world::{
     LayoutDirection, StyleTable, add_root_inset_padding, run_layout, run_layout_with_direction,

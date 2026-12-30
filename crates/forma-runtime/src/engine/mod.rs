@@ -483,6 +483,24 @@ pub struct MemoryWatermark {
     pub backend: BackendKind,
 }
 
+/// Flat owned diagnostic envelope for non-desktop & web HUDs (`SPEC-V4-05-R1`).
+///
+/// Covers CPU/scene watermarks; Task 5 (`W40-WP5`) wires `RenderBackend::gpu_memory_bytes()`
+/// and `ProfilerSnapshot` directly in `apps/forma-inspect/`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostDiagnostics {
+    /// Active render backend discriminant (`forma_kernel::BackendKind`).
+    pub backend: BackendKind,
+    /// Current backing pixel buffer size in bytes.
+    pub pixel_buffer_bytes: u64,
+    /// Current retained scene command size in bytes.
+    pub retained_scene_bytes: u64,
+    /// Most recent whole-frame duration in microseconds (`telemetry().frame_last_ns() / 1_000`).
+    pub last_frame_us: u64,
+    /// Active `RenderLevel` discriminant (`0..=3`).
+    pub render_level: u8,
+}
+
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
 pub struct FrameEngine {
     scene: SceneGraph,

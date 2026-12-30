@@ -452,6 +452,35 @@ impl TextEngine {
         self.face_cache.len()
     }
 
+    /// Prewarm printable ASCII (`0x20..=0x7E`) entries into the shape cache (`SPEC-V4-05-R1`).
+    ///
+    /// Normalizes non-finite or non-positive `config.scale_factor` to `1.0` with zero format
+    /// strings. Returns the number of entries warmed (`0` when `config.prewarm_ascii` is `false`).
+    pub fn prewarm_ascii(&mut self, config: &crate::spec::GlyphRenderConfig) -> usize {
+        if !config.prewarm_ascii {
+            return 0;
+        }
+        let scale_factor = if config.scale_factor.is_finite() && config.scale_factor > 0.0 {
+            config.scale_factor
+        } else {
+            1.0
+        };
+        let spec = TextSpec {
+            scale_factor,
+            ..TextSpec::body()
+        };
+        let mut buf = [0u8; 1];
+        let mut warmed = 0usize;
+        for byte in 0x20u8..=0x7Eu8 {
+            buf[0] = byte;
+            if let Ok(ch) = core::str::from_utf8(&buf) {
+                let _ = self.measure_spec_rich(ch, &spec, &[], None);
+                warmed += 1;
+            }
+        }
+        warmed
+    }
+
     /// 测量文本(向后兼容入口,委托给 [`Self::measure_rich`])。
     ///
     /// * `available_width = None` → 不限宽测量(自然宽/行数)。

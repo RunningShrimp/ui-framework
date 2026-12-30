@@ -5,8 +5,12 @@
 //! 落地后改由组合根注入)。
 
 use forma_kernel::{NodeId, NodeTable};
-use forma_layout::{LeafFontFamily, LeafText, LeafTextAlign, LeafTextBridge, LeafTextOverflow};
-use forma_text::{FontFamily, TextAlign, TextEngine, TextOverflow, TextSpanSpec, TextSpec};
+use forma_layout::{
+    LeafFontFamily, LeafText, LeafTextAlign, LeafTextBridge, LeafTextDirection, LeafTextOverflow,
+};
+use forma_text::{
+    FontFamily, TextAlign, TextDirection, TextEngine, TextOverflow, TextSpanSpec, TextSpec,
+};
 
 /// 把 [`forma_text::TextEngine`] 适配为布局叶子测量桥(详设 §4)。
 pub struct TextBridgeAdapter<'a> {
@@ -127,8 +131,12 @@ pub(crate) fn text_spec_at_scale(leaf: &LeafText, text_scale: f32) -> TextSpec {
         overflow,
         scale_factor: effective_scale(leaf.scale_factor),
         available_width: None,
-        direction: forma_text::TextDirection::Auto,
-        locale: None,
+        direction: match leaf.direction {
+            LeafTextDirection::Auto => TextDirection::Auto,
+            LeafTextDirection::Ltr => TextDirection::Ltr,
+            LeafTextDirection::Rtl => TextDirection::Rtl,
+        },
+        locale: leaf.locale.clone(),
     }
 }
 
@@ -171,6 +179,8 @@ mod tests {
             italic: false,
             font_family: LeafFontFamily::EmbeddedNotoSans,
             scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         }
     }
 
@@ -250,6 +260,8 @@ mod tests {
                 italic: false,
                 font_family: LeafFontFamily::EmbeddedNotoSans,
                 scale_factor: 1.0,
+                direction: LeafTextDirection::Auto,
+                locale: None,
             },
         );
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);

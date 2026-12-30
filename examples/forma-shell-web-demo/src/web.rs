@@ -128,6 +128,9 @@ struct Demo {
     search_query: String,
     preedit: String,
     window_focused: bool,
+    context_lost: bool,
+    context_restored_count: u32,
+    context_loss_message: String,
     dirty: bool,
     frames: u64,
     rendered_frames: u64,
@@ -297,6 +300,9 @@ impl Demo {
             self.dirty = false;
             let frame = self.app.render_frame()?;
             if let Some(target) = self.target.as_mut() {
+                self.context_lost = target.is_context_lost();
+                self.context_restored_count = target.context_restored_count();
+                self.context_loss_message = target.last_context_loss_message();
                 if target.canvas().width() != frame.width
                     || target.canvas().height() != frame.height
                 {
@@ -406,6 +412,9 @@ fn start_impl() -> Result<(), JsValue> {
         search_query: String::new(),
         preedit: String::new(),
         window_focused: true,
+        context_lost: false,
+        context_restored_count: 0,
+        context_loss_message: String::new(),
         dirty: true,
         frames: 0,
         rendered_frames: 0,
@@ -444,9 +453,13 @@ pub fn negotiate_backend() -> js_sys::Promise {
                 Ok(mut d) => {
                     // Restore `target` and backend metadata BEFORE calling `frame()`.
                     let is_lost = target.is_context_lost();
+                    let restored_count = target.context_restored_count();
                     let loss_msg = target.last_context_loss_message();
                     d.target = Some(target);
                     d.active_backend = backend;
+                    d.context_lost = is_lost;
+                    d.context_restored_count = restored_count;
+                    d.context_loss_message = loss_msg.clone();
                     d.dirty = true;
                     if is_lost {
                         Err(JsValue::from_str(&format!(
@@ -606,8 +619,10 @@ pub fn debug_stats() -> Result<String, JsValue> {
             let preview = d.app.preview();
             let addons = preview.addons();
             let ax_count = d.app.shell_ax().entries().count();
+            let pixel_buffer_bytes =
+                u64::from(d.backing_w).saturating_mul(u64::from(d.backing_h)).saturating_mul(4);
             Ok(format!(
-                "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3}}}",
+                "{{\"instance_id\":{},\"active_case\":\"{}\",\"theme\":\"{}\",\"brand\":\"{}\",\"mobile_tab\":{},\"command_palette_open\":{},\"search_query\":\"{}\",\"preedit\":\"{}\",\"ax_count\":{},\"logical\":\"{}x{}\",\"backing\":\"{}x{}\",\"tick_ms\":{:.3},\"hash\":\"{}\",\"backend\":\"{}\",\"dpr\":{:.3},\"context_lost\":{},\"context_restored_count\":{},\"context_loss_message\":\"{}\",\"pixel_buffer_bytes\":{},\"retained_scene_bytes\":0}}",
                 preview.instance_id(),
                 json_escape(&preview.active_case().id),
                 json_escape(addons.theme.slug()),
@@ -625,6 +640,10 @@ pub fn debug_stats() -> Result<String, JsValue> {
                 json_escape(&d.app.router_hash()),
                 d.active_backend.as_str(),
                 d.dpr,
+                d.context_lost,
+                d.context_restored_count,
+                json_escape(&d.context_loss_message),
+                pixel_buffer_bytes,
             ))
         }
         None => Err(JsValue::from_str("demo 未初始化")),

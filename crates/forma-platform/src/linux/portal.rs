@@ -37,6 +37,14 @@ pub const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
 pub const IFACE_NOTIFICATION: &str = "org.freedesktop.portal.Notification";
 /// Settings interface name.
 pub const IFACE_SETTINGS: &str = "org.freedesktop.portal.Settings";
+/// XDG appearance settings namespace (`SPEC-V4-05-R1`).
+pub const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
+/// XDG color-scheme key (`0` = no preference, `1` = dark, `2` = light).
+pub const KEY_COLOR_SCHEME: &str = "color-scheme";
+/// XDG contrast key (`0` = standard, `1` = high contrast).
+pub const KEY_CONTRAST: &str = "contrast";
+/// Maximum nested `DbusValue::Variant` depth unwrapped by appearance decoders (well below `MAX_DBUS_DEPTH = 32`).
+const MAX_APPEARANCE_VARIANT_DEPTH: usize = 4;
 /// D-Bus daemon bus name / path / interface.
 const DBUS_BUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_OBJECT_PATH: &str = "/org/freedesktop/DBus";
@@ -308,6 +316,124 @@ pub fn build_settings_read_call(serial: u32, namespace: &str, key: &str) -> Dbus
             DbusValue::String(key.to_owned()),
         ],
     )
+}
+
+/// Appearance preference update decoded from `org.freedesktop.portal.Settings` (`SPEC-V4-05-R1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalAppearanceEvent {
+    /// OS light/dark preference changed.
+    ColorScheme(forma_kernel::ColorScheme),
+    /// OS high-contrast preference changed.
+    Contrast(forma_kernel::ContrastMode),
+}
+
+fn unwrap_variant_bounded(mut val: &DbusValue) -> Option<&DbusValue> {
+    let mut depth = 0usize;
+    while let DbusValue::Variant(inner) = val {
+        if depth >= MAX_APPEARANCE_VARIANT_DEPTH {
+            return None;
+        }
+        val = inner.as_ref();
+        depth += 1;
+    }
+    Some(val)
+}
+
+/// Decode `org.freedesktop.appearance` `color-scheme` (`1` = Dark, `2` = Light, `0`/other = `None`).
+#[must_use]
+pub fn decode_color_scheme_setting(val: &DbusValue) -> Option<forma_kernel::ColorScheme> {
+    match unwrap_variant_bounded(val)? {
+        DbusValue::Uint32(1) => Some(forma_kernel::ColorScheme::Dark),
+        DbusValue::Uint32(2) => Some(forma_kernel::ColorScheme::Light),
+        _ => None,
+    }
+}
+
+/// Decode `org.freedesktop.appearance` `contrast` (`1` = High, `0` = Standard, other = `None`).
+#[must_use]
+pub fn decode_contrast_setting(val: &DbusValue) -> Option<forma_kernel::ContrastMode> {
+    match unwrap_variant_bounded(val)? {
+        DbusValue::Uint32(1) => Some(forma_kernel::ContrastMode::High),
+        DbusValue::Uint32(0) => Some(forma_kernel::ContrastMode::Standard),
+        _ => None,
+    }
+}
+
+/// Build `org.freedesktop.DBus.AddMatch` subscribing to `org.freedesktop.portal.Settings.SettingChanged`.
+#[must_use]
+pub fn build_add_match_settings_changed(serial: u32) -> DbusMessage {
+    let rule = format!(
+        "type='signal',interface='{IFACE_SETTINGS}',path='{PORTAL_OBJECT_PATH}',member='SettingChanged'"
+    );
+    DbusMessage::method_call(
+        serial,
+        Some(DBUS_BUS_NAME.to_owned()),
+        DBUS_OBJECT_PATH,
+        Some(DBUS_BUS_NAME.to_owned()),
+        "AddMatch",
+        "s",
+        vec![DbusValue::String(rule)],
+    )
+}
+
+/// Parse an `org.freedesktop.portal.Settings.SettingChanged` signal for `org.freedesktop.appearance`.
+#[must_use]
+pub fn parse_setting_changed_signal(msg: &DbusMessage) -> Option<PortalAppearanceEvent> {
+    if msg.msg_type != DbusMessageType::Signal {
+        return None;
+    }
+    if msg.interface.as_deref() != Some(IFACE_SETTINGS)
+        || msg.member.as_deref() != Some("SettingChanged")
+    {
+        return None;
+    }
+    let [DbusValue::String(namespace), DbusValue::String(key), value] = msg.body.as_slice() else {
+        return None;
+    };
+    if namespace != APPEARANCE_NAMESPACE {
+        return None;
+    }
+    match key.as_str() {
+        KEY_COLOR_SCHEME => {
+            decode_color_scheme_setting(value).map(PortalAppearanceEvent::ColorScheme)
+        }
+        KEY_CONTRAST => decode_contrast_setting(value).map(PortalAppearanceEvent::Contrast),
+        _ => None,
+    }
+}
+
+/// Route a decoded [`PortalAppearanceEvent`] idempotently into [`forma_runtime::ThemeProvider`].
+pub fn apply_portal_appearance_event(
+    provider: &mut forma_runtime::ThemeProvider,
+    event: PortalAppearanceEvent,
+) -> bool {
+    match event {
+        PortalAppearanceEvent::ColorScheme(scheme) => {
+            provider.set_dark_mode(matches!(scheme, forma_kernel::ColorScheme::Dark))
+        }
+        PortalAppearanceEvent::Contrast(contrast) => provider.set_contrast_mode(contrast),
+    }
+}
+
+/// Read `org.freedesktop.appearance` `(color-scheme, contrast)` via [`read_setting`].
+///
+/// # Errors
+/// Returns [`FormaError::CapabilityDenied`] when `linux-portal` is unavailable or session bus
+/// cannot be reached.
+pub fn read_appearance_settings() -> Result<
+    (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ),
+    FormaError,
+> {
+    let scheme = read_setting(APPEARANCE_NAMESPACE, KEY_COLOR_SCHEME)?
+        .as_ref()
+        .and_then(decode_color_scheme_setting);
+    let contrast = read_setting(APPEARANCE_NAMESPACE, KEY_CONTRAST)?
+        .as_ref()
+        .and_then(decode_contrast_setting);
+    Ok((scheme, contrast))
 }
 
 /// Decode an XDG Portal `Request::Response` signal (`ua{sv}`).
@@ -878,5 +1004,83 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         assert!(!std::fs::metadata(parsed).unwrap().file_type().is_socket());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portal_appearance_decodes_color_scheme_contrast_and_deduplicates() {
+        assert_eq!(decode_color_scheme_setting(&DbusValue::Uint32(0)), None);
+        assert_eq!(
+            decode_color_scheme_setting(&DbusValue::Variant(Box::new(DbusValue::Uint32(1)))),
+            Some(forma_kernel::ColorScheme::Dark)
+        );
+        assert_eq!(
+            decode_color_scheme_setting(&DbusValue::Variant(Box::new(DbusValue::Variant(
+                Box::new(DbusValue::Uint32(2)),
+            )))),
+            Some(forma_kernel::ColorScheme::Light)
+        );
+        let deep = DbusValue::Variant(Box::new(DbusValue::Variant(Box::new(DbusValue::Variant(
+            Box::new(DbusValue::Variant(Box::new(DbusValue::Variant(Box::new(
+                DbusValue::Uint32(1),
+            ))))),
+        )))));
+        assert_eq!(decode_color_scheme_setting(&deep), None);
+        assert_eq!(
+            decode_contrast_setting(&DbusValue::Uint32(1)),
+            Some(forma_kernel::ContrastMode::High)
+        );
+        assert_eq!(
+            decode_contrast_setting(&DbusValue::Uint32(0)),
+            Some(forma_kernel::ContrastMode::Standard)
+        );
+
+        let add = build_add_match_settings_changed(7);
+        let decoded = DbusMessage::decode(&add.encode().unwrap()).unwrap();
+        assert_eq!(decoded.member.as_deref(), Some("AddMatch"));
+
+        let sig = DbusMessage {
+            msg_type: DbusMessageType::Signal,
+            flags: 0,
+            serial: 8,
+            path: Some(PORTAL_OBJECT_PATH.to_owned()),
+            interface: Some(IFACE_SETTINGS.to_owned()),
+            member: Some("SettingChanged".to_owned()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: Some(":1.9".to_owned()),
+            signature: "ssv".to_owned(),
+            body: vec![
+                DbusValue::String(APPEARANCE_NAMESPACE.to_owned()),
+                DbusValue::String(KEY_COLOR_SCHEME.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(1))),
+            ],
+        };
+        let ev = parse_setting_changed_signal(&sig).unwrap();
+        assert_eq!(
+            ev,
+            PortalAppearanceEvent::ColorScheme(forma_kernel::ColorScheme::Dark)
+        );
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::LinuxGnome,
+            forma_kernel::ColorScheme::Light,
+            forma_kernel::ContrastMode::Standard,
+        );
+        assert!(apply_portal_appearance_event(&mut provider, ev));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_portal_appearance_event(&mut provider, ev));
+        assert_eq!(provider.recompute_count(), 2);
+
+        let wrong_ns = DbusMessage {
+            body: vec![
+                DbusValue::String("org.gnome.desktop.interface".to_owned()),
+                DbusValue::String(KEY_COLOR_SCHEME.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(1))),
+            ],
+            ..sig.clone()
+        };
+        assert_eq!(parse_setting_changed_signal(&wrong_ns), None);
+        assert_eq!(parse_setting_changed_signal(&add), None);
     }
 }

@@ -105,6 +105,22 @@ pub enum IosEnvironmentEvent {
     ReducedMotionChanged(bool),
 }
 
+/// Coalesce a batch of iOS environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+pub fn apply_ios_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[IosEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            IosEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            IosEnvironmentEvent::ContrastModeChanged(contrast) => next.contrast = contrast,
+            IosEnvironmentEvent::ReducedMotionChanged(reduced) => next.reduced_motion = reduced,
+        }
+    }
+    provider.update(next)
+}
+
 /// 映射后的 iOS VoiceOver / `UIAccessibility` 元素快照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct IosAxElement {
@@ -651,5 +667,34 @@ mod tests {
         // Stale-only action is filtered cleanly.
         host.push_semantic_action(packed1, AxAction::Press);
         assert!(host.take_semantic_actions().is_empty());
+    }
+
+    #[test]
+    fn ios_env_batch_dedup_updates_theme_provider_once() {
+        use super::{IosEnvironmentEvent, apply_ios_environment_events};
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Ios,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_ios_environment_events(
+            &mut provider,
+            &[
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ContrastModeChanged(ContrastMode::High),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_ios_environment_events(
+            &mut provider,
+            &[
+                IosEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                IosEnvironmentEvent::ContrastModeChanged(ContrastMode::High),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

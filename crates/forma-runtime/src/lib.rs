@@ -47,16 +47,17 @@ pub use compute::{
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
 pub use engine::{
-    AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, ImeCursorRect,
-    ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts, TelemetryClock,
-    TickReport, parse_key_name, resolve_effective_root_insets,
+    AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, HostDiagnostics,
+    ImeCursorRect, ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
+    TelemetryClock, TickReport, parse_key_name, resolve_effective_root_insets,
 };
 pub use forma_design::{
-    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SafeAreaInsets,
-    SpringSpec, Springs, Theme,
+    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, Platform,
+    SafeAreaInsets, SpringSpec, Springs, Theme, ThemeAppearance, ThemeProvider,
 };
 pub use forma_kernel::{FoldPosture, FoldState, RenderBackend};
-pub use forma_layout::{LeafSpan, Point, Size};
+pub use forma_layout::{LeafSpan, LeafTextDirection, Point, Size};
+pub use forma_text::GlyphRenderConfig;
 pub use headless::HeadlessShell;
 pub use hitl::{
     ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_OUTSTANDING_APPROVALS,
