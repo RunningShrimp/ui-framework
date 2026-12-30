@@ -18,6 +18,8 @@
 pub mod continuity;
 pub mod desktop_2in1;
 pub mod framebuffer;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 pub mod ime_a11y;
 pub mod keymap;
 pub mod pc_ffi;

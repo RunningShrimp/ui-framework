@@ -19,6 +19,8 @@ mod clipboard;
 mod dnd;
 #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "linux-x11"))]
 mod ffi;
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
+pub mod hybrid;
 #[cfg(all(unix, feature = "linux-x11"))]
 mod input;
 #[cfg(all(unix, feature = "linux-x11"))]

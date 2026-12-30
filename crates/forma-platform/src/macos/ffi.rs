@@ -3116,6 +3116,165 @@ pub(crate) fn cv_display_link_ffi() -> crate::macos::MacVsyncFfi {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy framework loader (`WKWebView` / `IOSurface`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+const RTLD_LAZY: std::ffi::c_int = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> std::ffi::c_int;
+}
+
+struct MacHybridFrameworks {
+    _webkit_loaded: bool,
+    _iosurface_loaded: bool,
+}
+
+static MAC_HYBRID_FRAMEWORKS: OnceLock<Option<MacHybridFrameworks>> = OnceLock::new();
+
+fn ensure_mac_hybrid_frameworks() -> Option<&'static MacHybridFrameworks> {
+    MAC_HYBRID_FRAMEWORKS
+        .get_or_init(|| {
+            // SAFETY: Static NUL-terminated framework paths with valid `RTLD_LAZY` flag.
+            let webkit = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
+                    RTLD_LAZY,
+                )
+            };
+            if webkit.is_null() {
+                return None;
+            }
+            // SAFETY: Static NUL-terminated framework path with valid `RTLD_LAZY` flag.
+            let iosurface = unsafe {
+                dlopen(
+                    c"/System/Library/Frameworks/IOSurface.framework/IOSurface".as_ptr(),
+                    RTLD_LAZY,
+                )
+            };
+            if iosurface.is_null() {
+                // SAFETY: `webkit` is a valid non-null handle returned by `dlopen` above and is not cached.
+                unsafe {
+                    let _ = dlclose(webkit);
+                }
+                return None;
+            }
+            // Intentionally keep both framework handles open for process lifetime so Objective-C classes stay valid.
+            Some(MacHybridFrameworks {
+                _webkit_loaded: true,
+                _iosurface_loaded: true,
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn mac_hybrid_frameworks_available() -> bool {
+    ensure_mac_hybrid_frameworks().is_some()
+}
+
+/// Owned Objective-C container & content layer references (no raw leaked pointers).
+#[derive(Debug)]
+pub(crate) struct MacHybridLayer {
+    container_layer: Retained<AnyObject>,
+    content_layer: Retained<AnyObject>,
+}
+
+fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
+    NSRect::new(
+        NSPoint::new(f64::from(r.x), f64::from(r.y)),
+        NSSize::new(f64::from(r.width), f64::from(r.height)),
+    )
+}
+
+pub(crate) fn mac_hybrid_mount(
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+) -> Result<MacHybridLayer, FormaError> {
+    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView/CALayer mount requires AppKit main thread",
+        )
+    })?;
+    if ensure_mac_hybrid_frameworks().is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WebKit.framework or IOSurface.framework unavailable",
+        ));
+    }
+    let Some(layer_cls) = objc2::runtime::AnyClass::get(c"CALayer") else {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "CALayer class unavailable",
+        ));
+    };
+    let Some(_wk_cls) = objc2::runtime::AnyClass::get(c"WKWebView") else {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView class unavailable",
+        ));
+    };
+    // SAFETY: Running on AppKit main thread; `CALayer` responds to `layer` returning a +1/autoreleased object retained immediately.
+    let container_layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, layer] };
+    // SAFETY: Running on AppKit main thread; `CALayer` responds to `layer`.
+    let content_layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, layer] };
+    let (Some(container_layer), Some(content_layer)) = (container_layer, content_layer) else {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.macos",
+            "failed to allocate CALayer backing",
+        ));
+    };
+    // SAFETY: Both objects are live `CALayer` instances on the main thread.
+    unsafe {
+        let _: () = msg_send![&*container_layer, setMasksToBounds: true];
+        let _: () = msg_send![&*content_layer, setMasksToBounds: geom.corner_radius > 0.0];
+        let _: () = msg_send![&*container_layer, addSublayer: &*content_layer];
+    }
+    let mut layer = MacHybridLayer {
+        container_layer,
+        content_layer,
+    };
+    mac_hybrid_sync(&mut layer, geom)?;
+    Ok(layer)
+}
+
+pub(crate) fn mac_hybrid_sync(
+    layer: &mut MacHybridLayer,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+) -> Result<(), FormaError> {
+    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            "hybrid.macos",
+            "WKWebView/CALayer sync requires AppKit main thread",
+        )
+    })?;
+    let visible = ns_rect_from_forma(geom.visible_frame);
+    let content = ns_rect_from_forma(geom.content_frame);
+    // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
+    unsafe {
+        let _: () = msg_send![&*layer.container_layer, setFrame: visible];
+        let _: () = msg_send![&*layer.container_layer, setZPosition: f64::from(geom.z_position)];
+        let _: () = msg_send![&*layer.container_layer, setHidden: geom.hidden];
+        let _: () = msg_send![&*layer.content_layer, setFrame: content];
+        let _: () =
+            msg_send![&*layer.content_layer, setCornerRadius: f64::from(geom.corner_radius)];
+        let _: () = msg_send![&*layer.content_layer, setMasksToBounds: geom.corner_radius > 0.0];
+    }
+    Ok(())
+}
+
+pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
+    if MainThreadMarker::new().is_some() {
+        // SAFETY: Both objects are live `CALayer` instances on the main thread.
+        unsafe {
+            let _: () = msg_send![&*layer.content_layer, removeFromSuperlayer];
+            let _: () = msg_send![&*layer.container_layer, removeFromSuperlayer];
+        }
+    }
+    drop(layer);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

@@ -161,6 +161,7 @@ mod cpu_backend {
         pixmap: Pixmap,
         scratch: Mutex<CpuScratch>,
         frames: u64,
+        texture_counters: forma_kernel::ExternalTextureCounters,
     }
 
     impl CpuBackend {
@@ -189,7 +190,14 @@ mod cpu_backend {
                     missing_font_count: 0,
                 }),
                 frames: 0,
+                texture_counters: forma_kernel::ExternalTextureCounters::new(),
             }
+        }
+
+        /// Snapshot of CPU readback / external texture counters (`SPEC-V4-06-AC2`).
+        #[must_use]
+        pub fn external_texture_probe(&self) -> forma_kernel::ExternalTextureProbe {
+            self.texture_counters.snapshot()
         }
 
         /// 注册字体原始字节供 `SceneItem::GlyphRun` 通过 `glifo` 字形图集直接光栅化。
@@ -516,7 +524,9 @@ mod cpu_backend {
                     }
                     true
                 }
-                SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
+                SceneItem::NativeViewSlot(_)
+                | SceneItem::PushLayer { .. }
+                | SceneItem::PopLayer => false,
             }
         }
 
@@ -816,7 +826,7 @@ mod cpu_backend {
         let dst_data = pixmap.data_mut();
         for y in ry0..ry1 {
             for x in rx0..rx1 {
-                let cov = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
+                let cov = common::rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
                 if cov <= 0.0 {
                     continue;
                 }
@@ -967,33 +977,6 @@ mod cpu_backend {
                 a[3] = a[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
             }
         }
-    }
-
-    /// 圆角矩形解析符号距离覆盖率 `[0.0, 1.0]`(带 1px 抗锯齿过渡)。
-    fn rrect_coverage(px: f32, py: f32, rect: Rect, radii: [f32; 4]) -> f32 {
-        let half_w = rect.width * 0.5;
-        let half_h = rect.height * 0.5;
-        let qx = px - (rect.x + half_w);
-        let qy = py - (rect.y + half_h);
-        let max_r = half_w.min(half_h).max(0.0);
-        // 顺时针: [tl, tr, br, bl]。
-        let r = match (qx >= 0.0, qy >= 0.0) {
-            (false, false) => radii[0],
-            (true, false) => radii[1],
-            (true, true) => radii[2],
-            (false, true) => radii[3],
-        };
-        let r = if r.is_finite() {
-            r.clamp(0.0, max_r)
-        } else {
-            0.0
-        };
-        let dx = qx.abs() - (half_w - r);
-        let dy = qy.abs() - (half_h - r);
-        let outside = dx.max(0.0).hypot(dy.max(0.0));
-        let inside = dx.max(dy).min(0.0);
-        let sd = outside + inside - r;
-        (0.5 - sd).clamp(0.0, 1.0)
     }
 
     /// 场景项是否与给定像素区域相交(R-M5:局部重绘的项筛选)。
@@ -1185,6 +1168,7 @@ mod cpu_backend {
                     px[2] = b;
                 }
             }
+            self.texture_counters.record_readback(rgba.len() as u64);
             Ok(PixelBuffer {
                 width,
                 height,
@@ -3036,9 +3020,207 @@ mod cpu_backend {
                 Err(FormaError::InvalidOperation { .. })
             ));
         }
+
+        fn compute_ssim_rgba(a: &[u8], b: &[u8], width: usize, height: usize) -> f64 {
+            assert_eq!(a.len(), width * height * 4);
+            assert_eq!(b.len(), width * height * 4);
+            let n = (width * height) as f64;
+            let luma = |px: &[u8]| {
+                0.299 * f64::from(px[0]) + 0.587 * f64::from(px[1]) + 0.114 * f64::from(px[2])
+            };
+            let mut mean_a = 0.0;
+            let mut mean_b = 0.0;
+            for i in 0..(width * height) {
+                mean_a += luma(&a[i * 4..i * 4 + 4]);
+                mean_b += luma(&b[i * 4..i * 4 + 4]);
+            }
+            mean_a /= n;
+            mean_b /= n;
+            let (mut var_a, mut var_b, mut cov) = (0.0, 0.0, 0.0);
+            for i in 0..(width * height) {
+                let da = luma(&a[i * 4..i * 4 + 4]) - mean_a;
+                let db = luma(&b[i * 4..i * 4 + 4]) - mean_b;
+                var_a += da * da;
+                var_b += db * db;
+                cov += da * db;
+            }
+            var_a /= n;
+            var_b /= n;
+            cov /= n;
+            let c1 = (0.01_f64 * 255.0).powi(2);
+            let c2 = (0.03_f64 * 255.0).powi(2);
+            ((2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2))
+                / ((mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2))
+        }
+
+        #[test]
+        fn native_view_rounded_clip_ssim() {
+            use forma_kernel::{
+                ImageBuffer, ImageFit, NativeViewId, NativeViewSlot, RecordedSceneFrame,
+                RenderBackend,
+            };
+
+            let (w, h) = (128u16, 128u16);
+            let (wu, hu) = (usize::from(w), usize::from(h));
+            let mut bg_rgba = vec![0u8; wu * hu * 4];
+            let mut native_rgba = vec![0u8; wu * hu * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let i = (y * wu + x) * 4;
+                    let checker = ((x / 8 + y / 8) % 2 == 0) as u8;
+                    bg_rgba[i] = 28 + checker * 24;
+                    bg_rgba[i + 1] = 36 + checker * 20;
+                    bg_rgba[i + 2] = 64 + checker * 32;
+                    bg_rgba[i + 3] = 255;
+
+                    let stripe = ((x / 6) % 2 == 0) as u8;
+                    native_rgba[i] = 220 - stripe * 140;
+                    native_rgba[i + 1] = 60 + stripe * 150;
+                    native_rgba[i + 2] = 40 + (y as u8 / 2);
+                    native_rgba[i + 3] = 255;
+                }
+            }
+            let bg_img = ImageBuffer::new(u32::from(w), u32::from(h), bg_rgba.clone());
+            let slot_rect = Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 88.0,
+                height: 88.0,
+            };
+            // Extract exact 1:1 pixel sub-region corresponding to slot_rect so reference Image
+            // matches composite_native_view_preview without ImageFit::Fill rescaling.
+            let (sx0, sy0, sw, sh) = (20usize, 20usize, 88usize, 88usize);
+            let mut crop_rgba = Vec::with_capacity(sw * sh * 4);
+            for row in sy0..(sy0 + sh) {
+                let start = (row * wu + sx0) * 4;
+                crop_rgba.extend_from_slice(&native_rgba[start..start + sw * 4]);
+            }
+            let nv_img = ImageBuffer::new(sw as u32, sh as u32, crop_rgba);
+            let occ_rect = Rect {
+                x: 52.0,
+                y: 52.0,
+                width: 28.0,
+                height: 20.0,
+            };
+            let occ_color = [18u8, 200, 120, 255];
+
+            for clip_rect in [
+                Some(Rect {
+                    x: 20.0,
+                    y: 20.0,
+                    width: 88.0,
+                    height: 88.0,
+                }),
+                // Half-scrolled-off top edge: flat top clip, rounded bottom corners kept.
+                Some(Rect {
+                    x: 20.0,
+                    y: 64.0,
+                    width: 88.0,
+                    height: 60.0,
+                }),
+            ] {
+                let mut ref_backend = CpuBackend::new(w, h);
+                ref_backend
+                    .submit_frame(&RecordedSceneFrame {
+                        frame_index: 1,
+                        items: vec![
+                            SceneItem::Image {
+                                rect: Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: f32::from(w),
+                                    height: f32::from(h),
+                                },
+                                image: bg_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [0.0; 4],
+                                clip: None,
+                            },
+                            SceneItem::Image {
+                                rect: slot_rect,
+                                image: nv_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [12.0; 4],
+                                clip: clip_rect,
+                            },
+                            SceneItem::Rect {
+                                rect: occ_rect,
+                                rgba: occ_color,
+                                clip: None,
+                            },
+                        ],
+                    })
+                    .unwrap();
+                let ref_px = ref_backend.readback_rgba(None).unwrap();
+
+                let mut base_backend = CpuBackend::new(w, h);
+                base_backend
+                    .submit_frame(&RecordedSceneFrame {
+                        frame_index: 1,
+                        items: vec![
+                            SceneItem::Image {
+                                rect: Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: f32::from(w),
+                                    height: f32::from(h),
+                                },
+                                image: bg_img.clone(),
+                                fit: ImageFit::Fill,
+                                radii: [0.0; 4],
+                                clip: None,
+                            },
+                            SceneItem::Rect {
+                                rect: occ_rect,
+                                rgba: occ_color,
+                                clip: None,
+                            },
+                        ],
+                    })
+                    .unwrap();
+                let mut dst = base_backend.readback_rgba(None).unwrap().rgba;
+                let slot = NativeViewSlot {
+                    view_id: NativeViewId {
+                        index: 1,
+                        generation: 1,
+                    },
+                    rect: slot_rect,
+                    clip_radius: 12.0,
+                    clip_rect,
+                    z_order: 0,
+                    occluding_rects: vec![occ_rect],
+                };
+                crate::common::composite_native_view_preview(
+                    &mut dst,
+                    u32::from(w),
+                    u32::from(h),
+                    &slot,
+                    &native_rgba,
+                )
+                .unwrap();
+                let ssim = compute_ssim_rgba(&ref_px.rgba, &dst, wu, hu);
+                assert!(
+                    ssim >= 0.99,
+                    "expected native view rounded clip SSIM >= 0.99, got {ssim:.5} for clip={clip_rect:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn video_texture_zero_cpu_readback_cpu_probe() {
+            use forma_kernel::RenderBackend;
+            let mut cpu = CpuBackend::new(16, 16);
+            assert_eq!(cpu.external_texture_probe().read_pixels_calls, 0);
+            let _ = cpu.readback_rgba(None).unwrap();
+            let probe = cpu.external_texture_probe();
+            assert_eq!(probe.read_pixels_calls, 1);
+            assert_eq!(probe.cpu_memcpy_bytes, 16 * 16 * 4);
+        }
     }
 }
 
+#[cfg(feature = "vello-cpu")]
+pub use common::composite_native_view_preview;
 #[cfg(feature = "vello-cpu")]
 pub use cpu_backend::{CpuBackend, gpu_env_requested, make_backend, make_backend_named};
 #[cfg(all(feature = "vello-cpu", feature = "png"))]

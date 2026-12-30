@@ -48,8 +48,9 @@ pub use compute::{
 pub use engine::set_monotonic_clock_ns;
 pub use engine::{
     AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, HostDiagnostics,
-    ImeCursorRect, ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
-    TelemetryClock, TickReport, parse_key_name, resolve_effective_root_insets,
+    ImeCursorRect, ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind,
+    PointerHitTarget, TableCounts, TelemetryClock, TickReport, parse_key_name,
+    resolve_effective_root_insets,
 };
 pub use forma_design::{
     BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, Platform,

@@ -21,10 +21,10 @@ use forma_design::{MotionPhysicsTable, SafeAreaInsets, Theme};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, CursorIcon, EventBus,
     EventType, FoldPosture, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key,
-    KeyModifiers, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NodeArena, NodeId, NodeTable,
-    PassOutcome, PointerButton, PointerSample, ReactiveGraph, RecordedSceneFrame, Rect,
-    RenderBackend, RiskTier, ScrollDelta, SurfaceRole, TouchBatch, UiEvent, VirtualClock,
-    run_layout_passes,
+    KeyModifiers, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NativeViewId, NativeViewSlot,
+    NodeArena, NodeId, NodeTable, PassOutcome, PointerButton, PointerSample, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, RiskTier, ScrollDelta, SurfaceRole, TouchBatch,
+    UiEvent, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -207,6 +207,15 @@ impl ImeHitTestSnapshot {
 /// Cache key for `ImeHitTestSnapshot` (includes monotonic `edit_revision` so same-length edits
 /// and style updates always invalidate the cached snapshot).
 pub(crate) type ImeHitTestCacheKey = (NodeId, u64, u32, u32, u32, u32);
+
+/// Unified hit-test outcome distinguishing UI nodes from embedded native views (`SPEC-V4-06-R1`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PointerHitTarget {
+    /// Hit landed on a retained UI node (including floating overlays and occluding UI over native views).
+    UiNode(NodeId),
+    /// Hit landed on an unoccluded, visible region of a [`NativeViewSlot`].
+    NativeView(NativeViewId),
+}
 
 /// 跨端无障碍反向语义动作(VoiceOver / UIA / AT-SPI2 统一注入,SPEC-V3-02-R4)。
 #[derive(Clone, Debug, PartialEq)]
@@ -559,6 +568,7 @@ pub struct FrameEngine {
     active_cursor: CursorIcon,
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
     active_touches: TouchBatch,
+    native_view_slots: Vec<NativeViewSlot>,
     last_ime_cursor_rect: Option<ImeCursorRect>,
     cached_ime_hit_test: Option<(ImeHitTestCacheKey, ImeHitTestSnapshot)>,
     telemetry: PhaseHistogram,
@@ -626,6 +636,7 @@ impl FrameEngine {
             active_cursor: CursorIcon::Default,
             pending_pointer_buttons: Vec::new(),
             active_touches: TouchBatch::new(),
+            native_view_slots: Vec::new(),
             last_ime_cursor_rect: None,
             cached_ime_hit_test: None,
             telemetry: PhaseHistogram::default(),
@@ -1158,7 +1169,12 @@ impl FrameEngine {
         drag_threshold: f32,
         primary_shift: Option<bool>,
     ) -> Result<Option<(Option<NodeId>, NodeId, bool)>, FormaError> {
-        let hit = self.hit_test_scrolled(root, at)?;
+        let hit_target = self.hit_test_with_native_views(root, at)?;
+        let hit = match hit_target {
+            Some(PointerHitTarget::UiNode(node)) => Some(node),
+            Some(PointerHitTarget::NativeView(_)) | None => None,
+        };
+        let hits_native_view = matches!(hit_target, Some(PointerHitTarget::NativeView(_)));
         match event_type {
             EventType::PointerDown => {
                 if let Some(top) = self.overlay_stack.last().copied()
@@ -1173,6 +1189,10 @@ impl FrameEngine {
                 }
                 if self.blocked_by_modal_scrim(hit) {
                     let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                if hits_native_view {
+                    let _ = self.input.take_captured(pointer_id);
                     return Ok(None);
                 }
                 if let Some(h) = hit {
@@ -1249,7 +1269,7 @@ impl FrameEngine {
                         drag_threshold,
                     );
                     Ok(Some((Some(locked), locked, false)))
-                } else if self.blocked_by_modal_scrim(hit) {
+                } else if self.blocked_by_modal_scrim(hit) || hits_native_view {
                     self.last_pointer_hit = None;
                     self.active_cursor = CursorIcon::Default;
                     Ok(None)
@@ -1313,7 +1333,7 @@ impl FrameEngine {
                 }
             }
             EventType::Wheel | EventType::Click => {
-                if self.blocked_by_modal_scrim(hit) {
+                if self.blocked_by_modal_scrim(hit) || hits_native_view {
                     return Ok(None);
                 }
                 Ok(Some((
@@ -1693,7 +1713,15 @@ impl FrameEngine {
                 } => {
                     self.last_scroll_delta = Some(*delta);
                     self.last_key_modifiers = (*modifiers).into();
-                    let hit = self.hit_test_scrolled(root, *at)?;
+                    let hit_target = self.hit_test_with_native_views(root, *at)?;
+                    let hit = match hit_target {
+                        Some(PointerHitTarget::UiNode(node)) => Some(node),
+                        Some(PointerHitTarget::NativeView(_)) => {
+                            let _ = self.blocked_by_modal_scrim(None);
+                            continue;
+                        }
+                        None => None,
+                    };
                     if self.blocked_by_modal_scrim(hit) {
                         continue;
                     }

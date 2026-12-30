@@ -8072,3 +8072,297 @@ fn profiler_snapshot_tracks_reactive_evals_batches_and_reused_draw_calls() {
     assert_eq!(reused.render_batches, first.render_batches);
     assert_eq!(reused.draw_calls, 0);
 }
+
+#[test]
+fn native_view_occluding_hit_test_and_clipped_off_view() {
+    use forma_kernel::{
+        EventPhase, NativeViewId, NativeViewSlot, PointerKind, PointerSample, ScrollDelta,
+        ScrollPhase,
+    };
+
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 300.0,
+    });
+    let root = engine.create_node();
+    let focused = engine.create_node();
+    let btn = engine.create_node();
+    let popup = engine.create_node();
+    engine
+        .insert_child(root, focused, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.insert_child(root, popup, InsertPos::Append).unwrap();
+
+    for (node, w, h, pos, left, top) in [
+        (
+            root,
+            300.0,
+            300.0,
+            forma_layout::Position::Relative,
+            0.0,
+            0.0,
+        ),
+        (
+            focused,
+            40.0,
+            40.0,
+            forma_layout::Position::Absolute,
+            0.0,
+            0.0,
+        ),
+        (
+            btn,
+            60.0,
+            40.0,
+            forma_layout::Position::Absolute,
+            80.0,
+            80.0,
+        ),
+        (
+            popup,
+            80.0,
+            60.0,
+            forma_layout::Position::Absolute,
+            180.0,
+            20.0,
+        ),
+    ] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    position: pos,
+                    inset: forma_layout::Rect {
+                        left: forma_layout::LengthPercentageAuto::length(left),
+                        top: forma_layout::LengthPercentageAuto::length(top),
+                        right: forma_layout::LengthPercentageAuto::auto(),
+                        bottom: forma_layout::LengthPercentageAuto::auto(),
+                    },
+                    size: forma_layout::Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine
+        .register_ax(focused, Role::Button, "Focused".to_string())
+        .unwrap();
+    engine
+        .register_ax(btn, Role::Button, "OverlayBtn".to_string())
+        .unwrap();
+    engine
+        .register_ax(popup, Role::Dialog, "Popup".to_string())
+        .unwrap();
+    engine.set_focus(Some(focused)).unwrap();
+
+    let root_hits = Rc::new(RefCell::new(0u32));
+    let focused_hits = Rc::new(RefCell::new(0u32));
+    let move_hits = Rc::new(RefCell::new(0u32));
+    let wheel_hits = Rc::new(RefCell::new(0u32));
+    for (node, evt, counter) in [
+        (root, EventType::PointerDown, Rc::clone(&root_hits)),
+        (focused, EventType::PointerDown, Rc::clone(&focused_hits)),
+        (root, EventType::PointerMove, Rc::clone(&move_hits)),
+        (focused, EventType::PointerMove, Rc::clone(&move_hits)),
+        (root, EventType::Wheel, Rc::clone(&wheel_hits)),
+        (focused, EventType::Wheel, Rc::clone(&wheel_hits)),
+    ] {
+        let c_bubble = Rc::clone(&counter);
+        engine
+            .bus
+            .add_listener(node, evt, EventPhase::Target, move |_ev| {
+                *counter.borrow_mut() += 1;
+            })
+            .unwrap();
+        engine
+            .bus
+            .add_listener(node, evt, EventPhase::Bubble, move |_ev| {
+                *c_bubble.borrow_mut() += 1;
+            })
+            .unwrap();
+    }
+
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).unwrap();
+
+    let nv_id = NativeViewId {
+        index: 3,
+        generation: 1,
+    };
+    engine
+        .set_native_view_slots(vec![NativeViewSlot {
+            view_id: nv_id,
+            rect: Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            },
+            clip_radius: 8.0,
+            clip_rect: Some(Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            }),
+            z_order: 1,
+            occluding_rects: vec![Rect {
+                x: 80.0,
+                y: 80.0,
+                width: 60.0,
+                height: 40.0,
+            }],
+        }])
+        .unwrap();
+
+    // 1. Click inside occluding_rects hits UI button.
+    assert_eq!(
+        engine
+            .hit_test_with_native_views(root, Point { x: 100.0, y: 100.0 })
+            .unwrap(),
+        Some(PointerHitTarget::UiNode(btn))
+    );
+    assert_eq!(
+        engine
+            .hit_test_scrolled(root, Point { x: 100.0, y: 100.0 })
+            .unwrap(),
+        Some(btn)
+    );
+
+    // 2. Click outside occluding_rects hits native view & dispatches zero UI events.
+    let native_pt = Point { x: 55.0, y: 55.0 };
+    assert_eq!(
+        engine.hit_test_with_native_views(root, native_pt).unwrap(),
+        Some(PointerHitTarget::NativeView(nv_id))
+    );
+    assert_eq!(engine.hit_test_scrolled(root, native_pt).unwrap(), None);
+
+    let sample = |x: f32, y: f32| PointerSample {
+        pointer_id: 7,
+        kind: PointerKind::Mouse,
+        x,
+        y,
+        button: Some(PointerButton::Primary),
+        buttons_mask: 1,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: sample(native_pt.x, native_pt.y),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: sample(native_pt.x + 2.0, native_pt.y + 2.0),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::Scroll {
+                    at: native_pt,
+                    delta: ScrollDelta {
+                        dx: 0.0,
+                        dy: 24.0,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(*root_hits.borrow(), 0);
+    assert_eq!(*focused_hits.borrow(), 0);
+    assert_eq!(*move_hits.borrow(), 0);
+    assert_eq!(*wheel_hits.borrow(), 0);
+    assert!(!engine.scroll_by(native_pt, 24.0));
+
+    // 3. Clicking native view outside dismiss_on_outside overlay still dismisses overlay.
+    engine
+        .push_overlay(OverlayEntry {
+            node: popup,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 1);
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerDown,
+                sample: sample(native_pt.x, native_pt.y),
+                modifiers: Modifiers::default(),
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 0);
+
+    // 4. Captured pointer drag continues delivering PointerMove over native view.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: sample(100.0, 100.0),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: sample(native_pt.x, native_pt.y),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(*move_hits.borrow(), 1);
+
+    // 5. Fully scrolled-off native view yields zero ghost interception (falls through to root).
+    engine
+        .set_native_view_slots(vec![NativeViewSlot {
+            view_id: nv_id,
+            rect: Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            },
+            clip_radius: 8.0,
+            clip_rect: Some(Rect {
+                x: 40.0,
+                y: 250.0,
+                width: 140.0,
+                height: 40.0,
+            }),
+            z_order: 1,
+            occluding_rects: Vec::new(),
+        }])
+        .unwrap();
+    assert_eq!(
+        engine.hit_test_with_native_views(root, native_pt).unwrap(),
+        Some(PointerHitTarget::UiNode(root))
+    );
+}

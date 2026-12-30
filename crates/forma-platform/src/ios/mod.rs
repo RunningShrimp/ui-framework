@@ -16,6 +16,8 @@ use forma_runtime::AxAction;
 
 use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 pub mod keymap;
 
 #[cfg(target_os = "ios")]

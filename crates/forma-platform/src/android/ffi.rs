@@ -634,6 +634,110 @@ unsafe extern "C" {
     pub fn ANativeWindow_getHeight(window: *const ANativeWindow) -> c_int;
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy loader (`AHardwareBuffer` / `ASurfaceTransaction`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "android")]
+mod hybrid_ffi {
+    use core::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: c_int = 1;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        if core::mem::size_of::<T>() != core::mem::size_of::<*mut c_void>() {
+            return None;
+        }
+        // SAFETY: Caller passes a valid `dlopen` handle and NUL-terminated symbol name.
+        let sym = unsafe { dlsym(handle, name.as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: Checked `size_of::<T>() == size_of::<*mut c_void>()` and non-null symbol pointer.
+        Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&sym) })
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct AndroidHybridApi {
+        pub ahb_acquire: unsafe extern "C" fn(*mut c_void),
+        pub ahb_release: unsafe extern "C" fn(*mut c_void),
+        pub tx_create: unsafe extern "C" fn() -> *mut c_void,
+        pub tx_delete: unsafe extern "C" fn(*mut c_void),
+        pub tx_apply: unsafe extern "C" fn(*mut c_void),
+    }
+
+    /// RAII wrapper ensuring `AHardwareBuffer_release` pairs with acquire on `Drop`.
+    pub(crate) struct OwnedHardwareBuffer {
+        raw: *mut c_void,
+        release: unsafe extern "C" fn(*mut c_void),
+    }
+
+    impl Drop for OwnedHardwareBuffer {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` holds an acquired `AHardwareBuffer` ref released exactly once on drop.
+                unsafe { (self.release)(self.raw) };
+                self.raw = core::ptr::null_mut();
+            }
+        }
+    }
+
+    static ANDROID_HYBRID_API: OnceLock<Option<AndroidHybridApi>> = OnceLock::new();
+
+    pub(crate) fn api() -> Option<&'static AndroidHybridApi> {
+        ANDROID_HYBRID_API
+            .get_or_init(|| {
+                // SAFETY: Static NUL-terminated shared library name and valid `RTLD_LAZY` flag.
+                let handle = unsafe { dlopen(c"libandroid.so".as_ptr(), RTLD_LAZY) };
+                if handle.is_null() {
+                    return None;
+                }
+                // SAFETY: `handle` is non-null from `dlopen` above.
+                let ahb_acquire = unsafe { load_sym(handle, c"AHardwareBuffer_acquire") };
+                let ahb_release = unsafe { load_sym(handle, c"AHardwareBuffer_release") };
+                let tx_create = unsafe { load_sym(handle, c"ASurfaceTransaction_create") };
+                let tx_delete = unsafe { load_sym(handle, c"ASurfaceTransaction_delete") };
+                let tx_apply = unsafe { load_sym(handle, c"ASurfaceTransaction_apply") };
+                if let (
+                    Some(ahb_acquire),
+                    Some(ahb_release),
+                    Some(tx_create),
+                    Some(tx_delete),
+                    Some(tx_apply),
+                ) = (ahb_acquire, ahb_release, tx_create, tx_delete, tx_apply)
+                {
+                    // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+                    Some(AndroidHybridApi {
+                        ahb_acquire,
+                        ahb_release,
+                        tx_create,
+                        tx_delete,
+                        tx_apply,
+                    })
+                } else {
+                    // SAFETY: Close uncached handle when any required symbol is missing.
+                    unsafe {
+                        let _ = dlclose(handle);
+                    }
+                    None
+                }
+            })
+            .as_ref()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_hybrid_symbols_available() -> bool {
+    hybrid_ffi::api().is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

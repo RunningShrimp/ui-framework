@@ -331,6 +331,131 @@ unsafe extern "C" {
     pub fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVPixelBuffer, unlock_flags: u32) -> c_int;
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid native view CoreVideo Metal cache + pure C ObjC runtime (SPEC-V4-06-R1)
+//
+// Zero `objc2` crate: every `objc_msgSend` call is cast to the exact per-selector
+// typed `extern "C" fn(...) -> R` signature (never variadic — arm64 ABI rule).
+// ---------------------------------------------------------------------------
+
+const RTLD_LAZY: c_int = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const core::ffi::c_char, flags: c_int) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+    fn CFRelease(cf: *const c_void);
+    fn CVMetalTextureCacheCreate(
+        allocator: *const CFAllocator,
+        cache_attributes: *const CFDictionary,
+        metal_device: *mut c_void,
+        texture_attributes: *const CFDictionary,
+        cache_out: *mut *mut c_void,
+    ) -> c_int;
+    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
+    fn objc_getClass(name: *const core::ffi::c_char) -> *mut c_void;
+    fn sel_registerName(name: *const core::ffi::c_char) -> *mut c_void;
+    fn objc_msgSend();
+}
+
+/// RAII handle for `CVMetalTextureCacheRef` (`CFRelease` on `Drop`).
+pub(crate) struct OwnedMetalTextureCache(*mut c_void);
+
+impl Drop for OwnedMetalTextureCache {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CVMetalTextureCacheCreate` and is released exactly once.
+            unsafe {
+                CVMetalTextureCacheFlush(self.0, 0);
+                CFRelease(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+impl OwnedMetalTextureCache {
+    /// # Safety
+    /// `metal_device`, when non-null, must point to a valid Objective-C `MTLDevice` object
+    /// alive for the duration of this call.
+    pub(crate) unsafe fn create(metal_device: *mut c_void) -> Result<Self, FormaError> {
+        if metal_device.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "hybrid.ios",
+                "null MTLDevice passed to CVMetalTextureCacheCreate",
+            ));
+        }
+        let mut out: *mut c_void = ptr::null_mut();
+        // SAFETY: Caller guarantees `metal_device` is a valid `MTLDevice` and `out` is a valid stack pointer.
+        let rc = unsafe {
+            CVMetalTextureCacheCreate(
+                ptr::null(),
+                ptr::null(),
+                metal_device,
+                ptr::null(),
+                &mut out,
+            )
+        };
+        if rc != K_CVRETURN_SUCCESS || out.is_null() {
+            return Err(forma_runtime::capability_denied(
+                "hybrid.ios",
+                format!("CVMetalTextureCacheCreate failed with CVReturn={rc}"),
+            ));
+        }
+        Ok(Self(out))
+    }
+}
+
+static IOS_WEBKIT_LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn ensure_ios_webkit_loaded() -> bool {
+    *IOS_WEBKIT_LOADED.get_or_init(|| {
+        // SAFETY: Static NUL-terminated framework path with valid `RTLD_LAZY` flag.
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/WebKit.framework/WebKit".as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: Static NUL-terminated Objective-C class name.
+        let cls = unsafe { objc_getClass(c"WKWebView".as_ptr()) };
+        if cls.is_null() {
+            // SAFETY: `handle` is non-null from `dlopen` above and will not be kept.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            return false;
+        }
+        // Keep handle open for process lifetime so `WKWebView` metadata stays valid.
+        true
+    })
+}
+
+/// Typed `objc_msgSend` helper for `-(void)setHidden:(BOOL)` using exact arm64 ABI signature.
+pub(crate) unsafe fn objc_set_hidden(obj: *mut c_void, hidden: bool) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: Static NUL-terminated selector name.
+    let sel = unsafe { sel_registerName(c"setHidden:".as_ptr()) };
+    if sel.is_null() {
+        return false;
+    }
+    type MsgSendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, u8);
+    // SAFETY: `objc_msgSend` is cast to the exact non-variadic `-(void)setHidden:(BOOL)` signature
+    // before invocation, avoiding arm64 variadic ABI UB.
+    let f: MsgSendBool = unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+    // SAFETY: Caller guarantees `obj` responds to `setHidden:` on the main thread.
+    unsafe { f(obj, sel, u8::from(hidden)) };
+    true
+}
+
+pub(crate) fn ios_hybrid_runtime_available() -> bool {
+    ensure_ios_webkit_loaded()
+}
+
 #[cfg(all(test, target_os = "ios"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

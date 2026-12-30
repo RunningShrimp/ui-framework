@@ -12,8 +12,9 @@ use forma_design::{BoxShadowSpec, SpringSpec};
 use forma_kernel::{
     Affine2D, AxStates, ColorScheme, CommandId, ContrastMode, Density, EventPhase, EventType,
     FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, Key, KeyChord, KeyModifiers,
-    ListenerId, NodeId, NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role,
-    RoundedClip, SceneItem, Stroke,
+    ListenerId, MAX_OCCLUDING_RECTS, NativeViewId, NativeViewSlot, NodeId, NodeTable, Paint, Path,
+    PathCommand, PositionedGlyph, Rect, Role, RoundedClip, SceneItem, Stroke,
+    validate_native_view_slot,
 };
 use forma_layout::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -1038,6 +1039,20 @@ fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaEr
             encode_rect(w, *bounds)?;
             w.opt(*clip, encode_rect)?;
         }
+        SceneItem::NativeViewSlot(slot) => {
+            validate_native_view_slot(slot).map_err(|e| invalid_ir(format!("native_view: {e}")))?;
+            w.u8(9);
+            w.u32(slot.view_id.index);
+            w.u32(slot.view_id.generation);
+            encode_rect(w, slot.rect)?;
+            w.non_neg_f32(slot.clip_radius, "native_view.clip_radius")?;
+            w.opt(slot.clip_rect, encode_rect)?;
+            w.u32(slot.z_order as u32);
+            w.len_u32(slot.occluding_rects.len(), "native_view.occluding_rects")?;
+            for occ in &slot.occluding_rects {
+                encode_rect(w, *occ)?;
+            }
+        }
         SceneItem::PopLayer => w.u8(7),
     }
     Ok(())
@@ -1252,6 +1267,35 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                 bounds,
                 clip,
             })
+        }
+        9 => {
+            let index = r.u32()?;
+            let generation = r.u32()?;
+            let rect = decode_rect(r)?;
+            let clip_radius = r.non_neg_f32("native_view.clip_radius")?;
+            let clip_rect = r.opt(decode_rect)?;
+            let z_order = r.u32()? as i32;
+            let occ_count = r.read_count(16, "native_view.occluding_rects")?;
+            if occ_count > MAX_OCCLUDING_RECTS {
+                return Err(invalid_ir(format!(
+                    "native_view.occluding_rects exceeds MAX_OCCLUDING_RECTS ({occ_count} > {MAX_OCCLUDING_RECTS})"
+                )));
+            }
+            let mut occluding_rects = capped_vec(occ_count);
+            for _ in 0..occ_count {
+                occluding_rects.push(decode_rect(r)?);
+            }
+            let slot = NativeViewSlot {
+                view_id: NativeViewId { index, generation },
+                rect,
+                clip_radius,
+                clip_rect,
+                z_order,
+                occluding_rects,
+            };
+            validate_native_view_slot(&slot)
+                .map_err(|e| invalid_ir(format!("native_view: {e}")))?;
+            Ok(SceneItem::NativeViewSlot(slot))
         }
         b => Err(invalid_ir(format!("invalid SceneItem tag {b}"))),
     }
@@ -6088,5 +6132,93 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+    }
+
+    #[test]
+    fn ir_roundtrip_native_view_slot_and_rejects_invalid_fields() {
+        use forma_kernel::{MAX_OCCLUDING_RECTS, NativeViewId, NativeViewSlot};
+
+        let slot = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 4,
+                generation: 7,
+            },
+            rect: Rect {
+                x: 12.5,
+                y: 24.0,
+                width: 160.0,
+                height: 90.0,
+            },
+            clip_radius: 10.0,
+            clip_rect: Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 150.0,
+                height: 70.0,
+            }),
+            z_order: -3,
+            occluding_rects: vec![Rect {
+                x: 30.0,
+                y: 30.0,
+                width: 40.0,
+                height: 20.0,
+            }],
+        };
+        let item = SceneItem::NativeViewSlot(slot.clone());
+        let mut w = WireWriter { buf: Vec::new() };
+        encode_scene_item(&mut w, &item).unwrap();
+        let mut r = WireReader::new(&w.buf);
+        let decoded = decode_scene_item(&mut r).unwrap();
+        assert_eq!(decoded, item);
+        assert_eq!(r.remaining(), 0);
+
+        // Reject invalid fields: NaN rect, negative clip_radius, generation == 0, excess occluders.
+        let mut bad_nan = slot.clone();
+        bad_nan.rect.x = f32::NAN;
+        assert!(
+            encode_scene_item(
+                &mut WireWriter { buf: Vec::new() },
+                &SceneItem::NativeViewSlot(bad_nan),
+            )
+            .is_err()
+        );
+
+        let mut bad_r = slot.clone();
+        bad_r.clip_radius = -1.0;
+        assert!(
+            encode_scene_item(
+                &mut WireWriter { buf: Vec::new() },
+                &SceneItem::NativeViewSlot(bad_r),
+            )
+            .is_err()
+        );
+
+        let mut bad_gen = slot.clone();
+        bad_gen.view_id.generation = 0;
+        assert!(
+            encode_scene_item(
+                &mut WireWriter { buf: Vec::new() },
+                &SceneItem::NativeViewSlot(bad_gen),
+            )
+            .is_err()
+        );
+
+        let mut bad_occ = slot;
+        bad_occ.occluding_rects = vec![
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            };
+            MAX_OCCLUDING_RECTS + 1
+        ];
+        assert!(
+            encode_scene_item(
+                &mut WireWriter { buf: Vec::new() },
+                &SceneItem::NativeViewSlot(bad_occ),
+            )
+            .is_err()
+        );
     }
 }

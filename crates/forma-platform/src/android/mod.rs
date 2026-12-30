@@ -11,6 +11,9 @@
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
 
 mod damage;
+/// Android `SurfaceTexture` / `AHardwareBuffer` hybrid host (`SPEC-V4-06-R1`).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 /// Android 按键码映射(供 `examples/android-e2e` 与测试复用)。
 pub mod keymap;
 /// Android 窗口生命周期绑定状态机(防 `TERM_WINDOW → INIT_WINDOW` UAF)。

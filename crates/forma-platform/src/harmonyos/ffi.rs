@@ -1798,3 +1798,72 @@ pub(crate) fn ohos_write_pasteboard_payload(
         reason,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy loader (`OH_ArkUI_NodeContent`, SPEC-V4-06-R1)
+//
+// Follows WINDOW_MANAGER_API: keeps `dlopen` handle open for process lifetime
+// once all symbols resolve, and calls `dlclose` only on missing-symbol failure.
+// Never uses probe-only `DlHandleGuard` here.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct NodeContentApi {
+    add_node: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    remove_node: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+}
+
+static NODE_CONTENT_API: OnceLock<Option<NodeContentApi>> = OnceLock::new();
+
+const ARKUI_ERROR_CODE_NO_ERROR: i32 = 0;
+
+fn node_content_api(ext: &'static str) -> Result<&'static NodeContentApi, FormaError> {
+    let cached = NODE_CONTENT_API.get_or_init(|| {
+        // SAFETY: Static NUL-terminated shared library name and valid `RTLD_LAZY` flag.
+        let handle = unsafe { dlopen(c"libace_ndk.z.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is non-null from `dlopen` above.
+        let add_node = unsafe { load_sym(handle, c"OH_ArkUI_NodeContent_AddNode") };
+        // SAFETY: `handle` is non-null from `dlopen` above.
+        let remove_node = unsafe { load_sym(handle, c"OH_ArkUI_NodeContent_RemoveNode") };
+        if let (Some(add_node), Some(remove_node)) = (add_node, remove_node) {
+            // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+            Some(NodeContentApi {
+                add_node,
+                remove_node,
+            })
+        } else {
+            // SAFETY: Close uncached handle when any required symbol is missing to avoid leaking.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            None
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            ext,
+            "libace_ndk.z.so OH_ArkUI_NodeContent symbols unavailable",
+        )
+    })
+}
+
+pub(crate) fn ohos_node_content_mount(ext: &'static str) -> Result<(), FormaError> {
+    let api = node_content_api(ext)?;
+    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
+    Err(forma_runtime::capability_denied(
+        ext,
+        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+    ))
+}
+
+pub(crate) fn ohos_node_content_sync(ext: &'static str) -> Result<(), FormaError> {
+    let api = node_content_api(ext)?;
+    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
+    Err(forma_runtime::capability_denied(
+        ext,
+        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+    ))
+}

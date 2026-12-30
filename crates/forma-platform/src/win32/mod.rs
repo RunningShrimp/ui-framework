@@ -14,6 +14,8 @@ pub mod decode;
 
 #[cfg(windows)]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 #[cfg(windows)]
 mod surface;
 

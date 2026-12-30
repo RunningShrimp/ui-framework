@@ -12,6 +12,8 @@
 mod bridge;
 #[cfg(target_os = "macos")]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hybrid;
 #[cfg(target_os = "macos")]
 mod surface;
 mod vsync;

@@ -3183,6 +3183,134 @@ pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
     UI.with(|ui| ui.borrow().ime_cursor_rects.get(&hwnd).copied())
 }
 
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy DLL loader (`WebView2Loader.dll` / `dcomp.dll`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+/// Owned COM interface pointer invoking `IUnknown::Release` on `Drop` (`unknwn.h` slots 0..=2).
+#[derive(Debug)]
+struct ComPtr {
+    raw: *mut c_void,
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` points to a COM object whose first field is a valid `IUnknownVtbl` pointer.
+            unsafe {
+                let vtbl = *(self.raw as *const *const IUnknownVtbl);
+                if !vtbl.is_null() {
+                    let _ = ((*vtbl).release)(self.raw);
+                }
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+/// `PENDING-SDK-VERIFY-WIN32`: higher `IDCompositionDevice` / `IDCompositionVisual` / `ICoreWebView2`
+/// vtable slot indices beyond `IUnknown` (`0..=2`) must be verified against Windows SDK headers
+/// (`dcomp.h`, `WebView2.h`) on a Windows runner before live COM dispatch.
+#[derive(Debug)]
+pub(crate) struct Win32HybridView {
+    _dcomp_visual: Option<ComPtr>,
+    _webview_controller: Option<ComPtr>,
+    last_geom: crate::win32::hybrid::Win32HybridGeometry,
+}
+
+struct Win32HybridLibs {
+    _webview2_loaded: bool,
+    _dcomp_loaded: bool,
+}
+
+static WIN32_HYBRID_LIBS: OnceLock<Option<Win32HybridLibs>> = OnceLock::new();
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn ensure_win32_hybrid_libs() -> Option<&'static Win32HybridLibs> {
+    WIN32_HYBRID_LIBS
+        .get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{
+                FreeLibrary, GetProcAddress, LoadLibraryW,
+            };
+            let wv2_name = wide_nul("WebView2Loader.dll");
+            let dcomp_name = wide_nul("dcomp.dll");
+            // SAFETY: NUL-terminated UTF-16 DLL names.
+            let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };
+            if wv2.is_null() {
+                return None;
+            }
+            // SAFETY: NUL-terminated UTF-16 DLL name.
+            let dcomp = unsafe { LoadLibraryW(dcomp_name.as_ptr()) };
+            if dcomp.is_null() {
+                // SAFETY: `wv2` is a non-null module handle loaded above and not cached.
+                unsafe {
+                    let _ = FreeLibrary(wv2);
+                }
+                return None;
+            }
+            // SAFETY: `wv2` and `dcomp` are live module handles; check required entry points.
+            let has_wv2 = unsafe {
+                GetProcAddress(
+                    wv2,
+                    c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
+                )
+            };
+            let has_dcomp =
+                unsafe { GetProcAddress(dcomp, c"DCompositionCreateDevice".as_ptr().cast()) };
+            if has_wv2.is_none() || has_dcomp.is_none() {
+                // SAFETY: Handles were loaded in this initializer and will not be cached.
+                unsafe {
+                    let _ = FreeLibrary(dcomp);
+                    let _ = FreeLibrary(wv2);
+                }
+                return None;
+            }
+            // Keep both module handles open for process lifetime so resolved function pointers remain valid.
+            Some(Win32HybridLibs {
+                _webview2_loaded: true,
+                _dcomp_loaded: true,
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn win32_hybrid_runtime_available() -> bool {
+    ensure_win32_hybrid_libs().is_some()
+}
+
+pub(crate) fn win32_hybrid_mount(
+    _geom: &crate::win32::hybrid::Win32HybridGeometry,
+) -> Result<Win32HybridView, FormaError> {
+    if ensure_win32_hybrid_libs().is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.win32",
+            "WebView2Loader.dll or dcomp.dll unavailable",
+        ));
+    }
+    Err(forma_runtime::capability_denied(
+        "hybrid.win32",
+        "PENDING-SDK-VERIFY-WIN32: live IDCompositionVisual/ICoreWebView2 COM vtable dispatch requires Windows SDK verification",
+    ))
+}
+
+pub(crate) fn win32_hybrid_sync(
+    view: &mut Win32HybridView,
+    geom: &crate::win32::hybrid::Win32HybridGeometry,
+) -> Result<(), FormaError> {
+    view.last_geom = geom.clone();
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn default_ime_cursor_rect_for_test() -> Option<ImeCursorRect> {
     UI.with(|ui| ui.borrow().default_ime_cursor_rect)

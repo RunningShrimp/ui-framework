@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use forma_design::MotionPhysicsTable;
 use forma_kernel::{
-    AxStates, ChromeHitZone, CommandId, EventType, FormaError, Key, NodeId, NodeTable,
-    PointerPrecision, Rect, Role, WindowChromeSpec, is_anchor, rect_contains_point,
-    resolve_chrome_hit_zone,
+    AxStates, ChromeHitZone, CommandId, EventType, FormaError, Key, NativeViewHitResult,
+    NativeViewSlot, NodeId, NodeTable, PointerPrecision, Rect, Role, WindowChromeSpec,
+    hit_test_native_views, is_anchor, rect_contains_point, resolve_chrome_hit_zone,
+    validate_native_view_slot,
 };
 use forma_layout::{Display, Overflow, Point};
 
-use super::{EngineInput, FrameEngine, OverlayEntry, OverlayKind};
+use super::{EngineInput, FrameEngine, OverlayEntry, OverlayKind, PointerHitTarget};
 use crate::geometry::GeometryIndex;
 use crate::input::{
     DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, GestureBinding, GestureOutcome,
@@ -78,7 +79,7 @@ impl FrameEngine {
             .any(|entry| self.is_node_within_subtree(target, entry.node))
     }
 
-    fn hit_test_in_geometry(
+    fn hit_test_overlay_only(
         &self,
         geom: &GeometryIndex,
         min_hit: f32,
@@ -89,15 +90,42 @@ impl FrameEngine {
                 return Some(hit);
             }
         }
-        self.input.hit_test(geom, &self.ax, min_hit, point)
+        None
     }
 
-    /// P0 指针命中(逆绘制序,优先探测浮层栈顶,再探主树 `GeometryIndex`)。
-    pub fn hit_test_scrolled(
+    /// Replace the engine's embedded [`NativeViewSlot`] list after validating each slot.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::StaleNode`] if any slot has `generation == 0`, or
+    /// [`FormaError::InvalidOperation`] for non-finite/negative geometry or excess occluders.
+    pub fn set_native_view_slots(&mut self, slots: Vec<NativeViewSlot>) -> Result<(), FormaError> {
+        for slot in &slots {
+            validate_native_view_slot(slot)?;
+        }
+        self.native_view_slots = slots;
+        Ok(())
+    }
+
+    /// Clear all registered embedded native view slots.
+    pub fn clear_native_view_slots(&mut self) {
+        self.native_view_slots.clear();
+    }
+
+    /// Owned snapshot of registered embedded native view slots (zero borrowed lifetimes).
+    #[must_use]
+    pub fn native_view_slots(&self) -> Vec<NativeViewSlot> {
+        self.native_view_slots.clone()
+    }
+
+    /// Hit-test floating UI overlays, embedded [`NativeViewSlot`]s, and main-tree UI nodes.
+    ///
+    /// Precedence: floating overlays > unoccluded visible native views > UI nodes (including
+    /// occluding UI over native views).
+    pub fn hit_test_with_native_views(
         &self,
         root: NodeId,
         point: Point<f32>,
-    ) -> Result<Option<NodeId>, FormaError> {
+    ) -> Result<Option<PointerHitTarget>, FormaError> {
         self.scene.tree.flags(root)?;
         let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
         let temp;
@@ -117,7 +145,35 @@ impl FrameEngine {
             temp = built;
             &temp
         };
-        Ok(self.hit_test_in_geometry(geom, min_hit, point))
+        if let Some(overlay_hit) = self.hit_test_overlay_only(geom, min_hit, point) {
+            return Ok(Some(PointerHitTarget::UiNode(overlay_hit)));
+        }
+        if matches!(
+            hit_test_native_views(&self.native_view_slots, point.x, point.y),
+            NativeViewHitResult::NativeView(_)
+        ) && let NativeViewHitResult::NativeView(view_id) =
+            hit_test_native_views(&self.native_view_slots, point.x, point.y)
+        {
+            return Ok(Some(PointerHitTarget::NativeView(view_id)));
+        }
+        Ok(self
+            .input
+            .hit_test(geom, &self.ax, min_hit, point)
+            .map(PointerHitTarget::UiNode))
+    }
+
+    /// P0 指针命中(逆绘制序,优先探测浮层栈顶,再探主树 `GeometryIndex`)。
+    ///
+    /// 命中未被 UI 遮挡的原生视图槽位时返回 `Ok(None)`。
+    pub fn hit_test_scrolled(
+        &self,
+        root: NodeId,
+        point: Point<f32>,
+    ) -> Result<Option<NodeId>, FormaError> {
+        Ok(match self.hit_test_with_native_views(root, point)? {
+            Some(PointerHitTarget::UiNode(node)) => Some(node),
+            Some(PointerHitTarget::NativeView(_)) | None => None,
+        })
     }
 
     fn is_chrome_node_visible(&self, node: NodeId, node_alpha: f32) -> bool {
@@ -686,22 +742,32 @@ impl FrameEngine {
             return false;
         }
         let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
-        let hit = self
-            .hit_test_in_geometry(&self.geometry, min_hit, point)
-            .or_else(|| {
-                self.geometry
-                    .paint_order()
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| {
-                        let Some(entry) = self.geometry.get(id) else {
-                            return false;
-                        };
-                        entry.clip_rect.is_none_or(|c| rect_contains(c, point))
-                            && rect_contains(entry.world_rect, point)
+        let hit =
+            if let Some(overlay_hit) = self.hit_test_overlay_only(&self.geometry, min_hit, point) {
+                Some(overlay_hit)
+            } else if matches!(
+                hit_test_native_views(&self.native_view_slots, point.x, point.y),
+                NativeViewHitResult::NativeView(_)
+            ) {
+                return false;
+            } else {
+                self.input
+                    .hit_test(&self.geometry, &self.ax, min_hit, point)
+                    .or_else(|| {
+                        self.geometry
+                            .paint_order()
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&id| {
+                                let Some(entry) = self.geometry.get(id) else {
+                                    return false;
+                                };
+                                entry.clip_rect.is_none_or(|c| rect_contains(c, point))
+                                    && rect_contains(entry.world_rect, point)
+                            })
                     })
-            });
+            };
         let Some(node) = hit else {
             return false;
         };

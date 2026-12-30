@@ -105,6 +105,8 @@ pub mod android;
 pub(crate) mod common;
 /// HarmonyOS NativeWindow 平台后端。
 pub mod harmonyos;
+/// Platform-agnostic hybrid native view geometry, RAII handles, and registry (`SPEC-V4-06-R1`).
+pub mod hybrid;
 /// iOS CoreVideo/CoreFoundation 平台后端。
 pub mod ios;
 /// Linux GTK4 桌面平台后端。
@@ -118,6 +120,9 @@ pub mod web;
 /// Windows Win32 平台后端。
 pub mod win32;
 
+pub use hybrid::{
+    NativeViewHandle, NativeViewRegistry, ResolvedNativeGeometry, resolve_native_geometry,
+};
 pub use shell::{
     GlobalHotkeyHandle, GlobalHotkeySpec, NativePopupHandle, NativePopupKind, NativePopupSpec,
     NotificationSpec, OsShell, PermissionKind, PermissionStatus, SaveFileDialogSpec, TrayHandle,

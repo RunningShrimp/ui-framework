@@ -13,6 +13,8 @@
 
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 mod ffi;
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
+pub mod hybrid;
 mod state;
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,10 @@
 //! 共享渲染辅助模块(SPEC-03-R1.2):消除 `lib.rs`/`gpu.rs`/`gpu_window.rs`
 //! 间的路径转换、圆角夹取、渐变/图片布局、亮度采样与 wgpu 初始化重复代码。
 
-use forma_kernel::{ImageBuffer, ImageFit, LuminanceStats, Paint, PathCommand, Rect, SceneItem};
+use forma_kernel::{
+    FormaError, ImageBuffer, ImageFit, LuminanceStats, NativeViewSlot, Paint, PathCommand, Rect,
+    SceneItem, rect_contains_point,
+};
 use vello_cpu::{
     kurbo::{Affine, BezPath, Rect as KurboRect, RoundedRect, RoundedRectRadii, Shape},
     peniko::{Color, ColorStop, Gradient},
@@ -487,8 +490,128 @@ pub(crate) fn scene_item_region(item: &SceneItem) -> Option<(Rect, Option<Rect>)
                 *clip,
             ))
         }
+        SceneItem::NativeViewSlot(slot) => Some((slot.rect, slot.clip_rect)),
         SceneItem::PushLayer { .. } | SceneItem::PopLayer => None,
     }
+}
+
+/// Analytic signed-distance coverage `[0.0, 1.0]` for a rounded rect with 1px AA transition.
+pub(crate) fn rrect_coverage(px: f32, py: f32, rect: Rect, radii: [f32; 4]) -> f32 {
+    let half_w = rect.width * 0.5;
+    let half_h = rect.height * 0.5;
+    let qx = px - (rect.x + half_w);
+    let qy = py - (rect.y + half_h);
+    let max_r = half_w.min(half_h).max(0.0);
+    // Clockwise corner order: [tl, tr, br, bl].
+    let r = match (qx >= 0.0, qy >= 0.0) {
+        (false, false) => radii[0],
+        (true, false) => radii[1],
+        (true, true) => radii[2],
+        (false, true) => radii[3],
+    };
+    let r = if r.is_finite() {
+        r.clamp(0.0, max_r)
+    } else {
+        0.0
+    };
+    let dx = qx.abs() - (half_w - r);
+    let dy = qy.abs() - (half_h - r);
+    let outside = dx.max(0.0).hypot(dy.max(0.0));
+    let inside = dx.max(dy).min(0.0);
+    let sd = outside + inside - r;
+    (0.5 - sd).clamp(0.0, 1.0)
+}
+
+/// Composite an unpremultiplied RGBA8 native-view preview into `dst` respecting `clip_rect`,
+/// rounded corner `clip_radius` (anchored to `slot.rect`), and `occluding_rects` (`SPEC-V4-06-R1`).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if buffer sizes overflow or do not match `width * height * 4`.
+pub fn composite_native_view_preview(
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    slot: &NativeViewSlot,
+    source_rgba: &[u8],
+) -> Result<(), FormaError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("native view preview dimensions overflow"),
+        })?;
+    if dst.len() != expected || source_rgba.len() != expected {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "native view preview buffer length mismatch: expected {expected}, dst={}, src={}",
+                dst.len(),
+                source_rgba.len()
+            ),
+        });
+    }
+    if width == 0 || height == 0 || !is_valid_rect(slot.rect) {
+        return Ok(());
+    }
+    let visible = match slot.clip_rect {
+        Some(clip) => {
+            if !is_valid_rect(clip) {
+                return Ok(());
+            }
+            let Some(inter) = slot.rect.intersect(clip) else {
+                return Ok(());
+            };
+            inter
+        }
+        None => slot.rect,
+    };
+    if !is_valid_rect(visible) {
+        return Ok(());
+    }
+    let (w, h) = (width as usize, height as usize);
+    let rx0 = (visible.x.max(0.0).floor() as usize).min(w);
+    let ry0 = (visible.y.max(0.0).floor() as usize).min(h);
+    let rx1 = ((visible.x + visible.width).max(0.0).ceil() as usize).min(w);
+    let ry1 = ((visible.y + visible.height).max(0.0).ceil() as usize).min(h);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return Ok(());
+    }
+    let radii = [slot.clip_radius; 4];
+    for y in ry0..ry1 {
+        let py = y as f32 + 0.5;
+        for x in rx0..rx1 {
+            let px = x as f32 + 0.5;
+            if slot
+                .occluding_rects
+                .iter()
+                .any(|occ| rect_contains_point(*occ, px, py))
+            {
+                continue;
+            }
+            let cov = rrect_coverage(px, py, slot.rect, radii);
+            if cov <= 0.0 {
+                continue;
+            }
+            let off = (y * w + x) * 4;
+            let src = &source_rgba[off..off + 4];
+            let sa = (f32::from(src[3]) / 255.0) * cov;
+            if sa <= 0.0 {
+                continue;
+            }
+            let da = f32::from(dst[off + 3]) / 255.0;
+            let out_a = sa + da * (1.0 - sa);
+            if out_a <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 - sa;
+            for c in 0..3 {
+                let s = f32::from(src[c]) * sa;
+                let d = f32::from(dst[off + c]) * da * inv;
+                dst[off + c] = ((s + d) / out_a).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -193,6 +193,7 @@ pub struct GpuBackend {
     image_cache: ImageBlobCache,
     missing_font_count: u64,
     blur: DualKawasePipelines,
+    texture_counters: forma_kernel::ExternalTextureCounters,
 }
 
 /// 场景项闭集 → vello 场景(§5.2 + SPEC-03-R1 / SPEC-V3-01-R2 Paint IR)。
@@ -562,6 +563,7 @@ pub(crate) fn encode_items_with_bounds(
                 }
                 layer_depth += 1;
             }
+            SceneItem::NativeViewSlot(_) => continue,
             SceneItem::PopLayer => {
                 if layer_depth > 0 {
                     scene.pop_layer();
@@ -786,7 +788,42 @@ impl GpuBackend {
             image_cache: ImageBlobCache::default(),
             missing_font_count: 0,
             blur,
+            texture_counters: forma_kernel::ExternalTextureCounters::new(),
         })
+    }
+
+    /// Register a zero-copy external GPU texture import for compositor overlay tracking (`SPEC-V4-06-AC2`).
+    ///
+    /// Performs zero CPU `readPixels`, `write_texture`, `copy_texture_to_buffer`, or `memcpy`;
+    /// final layer compositing is owned by the platform `HybridSurfaceHost` overlay.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::StaleNode`] if `view_id.generation == 0`, or
+    /// [`FormaError::InvalidOperation`] if `texture` lacks `TEXTURE_BINDING`.
+    pub fn register_external_texture_import(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+        texture: &wgpu::Texture,
+    ) -> Result<(), FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        if !texture
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("external texture must include TEXTURE_BINDING usage"),
+            });
+        }
+        self.texture_counters.record_gpu_import();
+        Ok(())
+    }
+
+    /// Snapshot of external video/texture zero-copy GPU counters (`SPEC-V4-06-AC2`).
+    #[must_use]
+    pub fn external_texture_probe(&self) -> forma_kernel::ExternalTextureProbe {
+        self.texture_counters.snapshot()
     }
 
     /// 注册字体字节供 `SceneItem::GlyphRun` 通过 `vello::Scene::draw_glyphs` 直接编码。
@@ -920,6 +957,7 @@ impl GpuBackend {
                 staging,
                 "render-gpu",
             )?;
+            self.texture_counters.record_readback(rgba.len() as u64);
             cache.latest = Some(forma_kernel::PixelBuffer {
                 width,
                 height,
@@ -1887,5 +1925,95 @@ mod tests {
             "expected offscreen + staging >= {min_expected}, got {allocated}"
         );
         assert_eq!(gpu.gpu_memory_bytes(), Some(allocated));
+    }
+
+    #[test]
+    fn video_texture_zero_cpu_readback() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend};
+
+        if !super::gpu_available() {
+            eprintln!("PENDING-HARDWARE-GPU: skipping video_texture_zero_cpu_readback");
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let ext_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("external-video-test"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let nv_id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        assert!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 0,
+                    generation: 0,
+                },
+                &ext_tex,
+            )
+            .is_err()
+        );
+        let non_binding = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("no-binding"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        assert!(
+            gpu.register_external_texture_import(nv_id, &non_binding)
+                .is_err()
+        );
+        gpu.register_external_texture_import(nv_id, &ext_tex)
+            .expect("import");
+
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                view_id: nv_id,
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                clip_radius: 8.0,
+                clip_rect: None,
+                z_order: 0,
+                occluding_rects: Vec::new(),
+            })],
+        })
+        .expect("submit");
+        let probe = gpu.external_texture_probe();
+        assert_eq!(probe.gpu_imports, 1);
+        assert_eq!(probe.read_pixels_calls, 0);
+        assert_eq!(probe.cpu_memcpy_bytes, 0);
+
+        // Negative control: calling readback_rgba must record readback & memcpy honesty counters.
+        let _ = gpu.readback_rgba(None).expect("readback");
+        let after = gpu.external_texture_probe();
+        assert_eq!(after.read_pixels_calls, 1);
+        assert!(after.cpu_memcpy_bytes > 0);
+        // Cached second readback must not double-count.
+        let _ = gpu.readback_rgba(None).expect("cached readback");
+        assert_eq!(gpu.external_texture_probe().read_pixels_calls, 1);
     }
 }
