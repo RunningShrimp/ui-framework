@@ -51,7 +51,7 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     (
         "forma-cli",
         "base64 clap forma-ax forma-design forma-kernel forma-render forma-runtime forma-rust-dsl serde serde_json",
-        "",
+        "forma-runtime-ts",
     ),
 ];
 

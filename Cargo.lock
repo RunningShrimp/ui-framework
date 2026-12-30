@@ -710,6 +710,7 @@ dependencies = [
  "forma-kernel",
  "forma-render",
  "forma-runtime",
+ "forma-runtime-ts",
  "forma-rust-dsl",
  "serde",
  "serde_json",

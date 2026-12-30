@@ -51,6 +51,10 @@ const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(2);
 const REPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll slice while waiting for an RPC reply so shutdown exits promptly.
 const REPLY_POLL_SLICE: Duration = Duration::from_millis(50);
+/// Method name matched for opt-in `forma dev` hot-reload routing (`SPEC-V4-05-R4`).
+const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
+/// Bounded queue depth for pending hot-reload RPCs.
+const MAX_PENDING_DEV_RELOADS: usize = 4;
 
 /// Configuration for [`LiveAxBridge::from_config`].
 #[derive(Clone, Debug)]
@@ -223,6 +227,12 @@ enum PendingItem {
     },
 }
 
+struct PendingDevReload {
+    id: serde_json::Value,
+    params: serde_json::Value,
+    reply_tx: SyncSender<Vec<u8>>,
+}
+
 struct InFlightGuard(Arc<AtomicUsize>);
 
 impl Drop for InFlightGuard {
@@ -235,6 +245,9 @@ impl Drop for InFlightGuard {
 struct ReaderCtx {
     bearer_token: Arc<str>,
     expected_host: Arc<str>,
+    profile: SessionProfile,
+    dev_reload_enabled: Arc<AtomicBool>,
+    dev_tx: SyncSender<PendingDevReload>,
     tx: SyncSender<PendingItem>,
     async_signal: Arc<Mutex<Option<AsyncSignal>>>,
     shutdown: Arc<AtomicBool>,
@@ -257,6 +270,9 @@ pub struct LiveAxBridge {
     async_signal: Arc<Mutex<Option<AsyncSignal>>>,
     rx: Receiver<PendingItem>,
     peeked: Option<PendingItem>,
+    dev_reload_enabled: Arc<AtomicBool>,
+    dev_rx: Receiver<PendingDevReload>,
+    dev_peeked: Option<PendingDevReload>,
     shutdown: Arc<AtomicBool>,
     listener_thread: Option<JoinHandle<()>>,
 }
@@ -404,11 +420,16 @@ impl LiveAxBridge {
             .map_or_else(String::new, |addr| addr.to_string())
             .into();
         let (tx, rx) = mpsc::sync_channel::<PendingItem>(MAX_PENDING_REQUESTS);
+        let (dev_tx, dev_rx) = mpsc::sync_channel::<PendingDevReload>(MAX_PENDING_DEV_RELOADS);
+        let dev_reload_enabled = Arc::new(AtomicBool::new(false));
         let async_signal: Arc<Mutex<Option<AsyncSignal>>> = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let reader_ctx = ReaderCtx {
             bearer_token: cfg.bearer_token.into(),
             expected_host,
+            profile: cfg.profile,
+            dev_reload_enabled: Arc::clone(&dev_reload_enabled),
+            dev_tx,
             tx,
             async_signal: Arc::clone(&async_signal),
             shutdown: Arc::clone(&shutdown),
@@ -459,9 +480,66 @@ impl LiveAxBridge {
             async_signal,
             rx,
             peeked: None,
+            dev_reload_enabled,
+            dev_rx,
+            dev_peeked: None,
             shutdown,
             listener_thread: Some(listener_thread),
         })
+    }
+
+    /// Opt into routing `dev/reload_script` RPCs to [`Self::poll_dev_reload`].
+    ///
+    /// # Security
+    ///
+    /// Dev-mode only: any caller holding `FORMA_ATTACH_TOKEN` (the bridge Bearer token) can
+    /// execute arbitrary QuickJS code inside the host's `TsRuntime` sandbox, and
+    /// `dev/reload_script` bypasses `GovernanceGate` and `AuditJournal`. Even when enabled,
+    /// bridges configured with [`SessionProfile::ReadOnly`] fail closed with `-32604`.
+    #[must_use]
+    pub fn with_dev_reload(self) -> Self {
+        self.dev_reload_enabled.store(true, Ordering::Release);
+        self
+    }
+
+    /// Drain up to `MAX_PENDING_DEV_RELOADS` queued `dev/reload_script` RPCs on the UI owner
+    /// thread without holding an [`AxContext`] borrow on `FrameEngine` / `TsRuntime`.
+    pub fn poll_dev_reload<F>(&mut self, mut handler: F) -> usize
+    where
+        F: FnMut(&serde_json::Value) -> Result<serde_json::Value, (i64, String)>,
+    {
+        let mut served = 0usize;
+        for _ in 0..MAX_PENDING_DEV_RELOADS {
+            let item = self
+                .dev_peeked
+                .take()
+                .or_else(|| self.dev_rx.try_recv().ok());
+            let Some(item) = item else {
+                break;
+            };
+            let reply = if !self.session.server().is_initialized() {
+                jsonrpc_error_response(item.id, -32002, "server not initialized")
+            } else if self.session.profile() == Some(SessionProfile::ReadOnly) {
+                jsonrpc_error_response(
+                    item.id,
+                    -32604,
+                    "dev/reload_script blocked by session profile (readonly)",
+                )
+            } else {
+                match handler(&item.params) {
+                    Ok(result) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": item.id,
+                        "result": result,
+                    })
+                    .to_string(),
+                    Err((code, message)) => jsonrpc_error_response(item.id, code, &message),
+                }
+            };
+            let _ = item.reply_tx.try_send(reply.into_bytes());
+            served += 1;
+        }
+        served
     }
 
     /// Attach a lock-free [`AsyncSignal`] fired when an authenticated request is queued.
@@ -517,7 +595,12 @@ impl LiveAxBridge {
         {
             self.peeked = Some(item);
         }
-        let ready = self.peeked.is_some();
+        if self.dev_peeked.is_none()
+            && let Ok(item) = self.dev_rx.try_recv()
+        {
+            self.dev_peeked = Some(item);
+        }
+        let ready = self.peeked.is_some() || self.dev_peeked.is_some();
         if ready {
             notify_signal(&self.async_signal);
         }
@@ -882,6 +965,15 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
         );
         return;
     }
+    if ctx.dev_reload_enabled.load(Ordering::Acquire)
+        && lines.len() == 1
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&lines[0])
+        && let Some(obj) = val.as_object()
+        && obj.get("method").and_then(serde_json::Value::as_str) == Some(METHOD_DEV_RELOAD_SCRIPT)
+    {
+        handle_dev_reload_request(&mut stream, obj, &ctx);
+        return;
+    }
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
     if ctx
         .tx
@@ -896,19 +988,82 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
         return;
     }
     notify_signal(&ctx.async_signal);
+    await_reply(&mut stream, &reply_rx, &ctx.shutdown);
+}
+
+fn jsonrpc_error_response(id: serde_json::Value, code: i64, message: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    })
+    .to_string()
+}
+
+fn handle_dev_reload_request(
+    stream: &mut ClientStream,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    ctx: &ReaderCtx,
+) {
+    if ctx.profile == SessionProfile::ReadOnly {
+        let id = obj.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let body = jsonrpc_error_response(
+            id,
+            -32604,
+            "dev/reload_script blocked by session profile (readonly)",
+        );
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    }
+    let Some(id) = obj.get("id").filter(|v| !v.is_null()).cloned() else {
+        let body = jsonrpc_error_response(
+            serde_json::Value::Null,
+            -32600,
+            "invalid request: dev/reload_script requires non-null id",
+        );
+        send_reply(stream, "200 OK", body.as_bytes());
+        return;
+    };
+    let params = obj
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if ctx
+        .dev_tx
+        .try_send(PendingDevReload {
+            id,
+            params,
+            reply_tx,
+        })
+        .is_err()
+    {
+        send_reply(
+            stream,
+            "503 Service Unavailable",
+            br#"{"error":"dev reload queue full"}"#,
+        );
+        return;
+    }
+    notify_signal(&ctx.async_signal);
+    await_reply(stream, &reply_rx, &ctx.shutdown);
+}
+
+fn await_reply(stream: &mut ClientStream, reply_rx: &Receiver<Vec<u8>>, shutdown: &AtomicBool) {
     let reply_deadline = std::time::Instant::now() + REPLY_WAIT_TIMEOUT;
     loop {
         match reply_rx.recv_timeout(REPLY_POLL_SLICE) {
             Ok(bytes) => {
-                send_reply(&mut stream, "200 OK", &bytes);
+                send_reply(stream, "200 OK", &bytes);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if ctx.shutdown.load(Ordering::Acquire)
-                    || std::time::Instant::now() >= reply_deadline
-                {
+                if shutdown.load(Ordering::Acquire) || std::time::Instant::now() >= reply_deadline {
                     send_reply(
-                        &mut stream,
+                        stream,
                         "503 Service Unavailable",
                         br#"{"error":"bridge unavailable"}"#,
                     );
@@ -917,7 +1072,7 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 send_reply(
-                    &mut stream,
+                    stream,
                     "503 Service Unavailable",
                     br#"{"error":"bridge unavailable"}"#,
                 );
@@ -2163,5 +2318,160 @@ mod tests {
             "must not create socket directory under world-writable non-sticky ancestor"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_ax_bridge_dev_reload_requires_opt_in_sandbox_and_init() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+
+        // 1. Default bridge (no with_dev_reload) returns -32601.
+        let mut default_bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap();
+        let d_addr = default_bridge.local_addr();
+        let d_host = format!("127.0.0.1:{}", d_addr.port());
+        let c1 = thread::spawn(move || {
+            let init = send_http(
+                d_addr,
+                &d_host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let reload = send_http(
+                d_addr,
+                &d_host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":""}}"#,
+            );
+            (init, reload)
+        });
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !c1.is_finished() && std::time::Instant::now() < deadline {
+            let _ = default_bridge.poll_once(&mut ctx).unwrap();
+            thread::yield_now();
+        }
+        let (_, d_reload) = c1.join().unwrap();
+        assert!(d_reload.contains("-32601"), "{d_reload}");
+
+        // 2. ReadOnly bridge even with with_dev_reload returns -32604.
+        let ro_bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap()
+        .with_dev_reload();
+        let ro_addr = ro_bridge.local_addr();
+        let ro_host = format!("127.0.0.1:{}", ro_addr.port());
+        let ro_resp = send_http(
+            ro_addr,
+            &ro_host,
+            Some("tok"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+        );
+        assert!(ro_resp.contains("-32604"), "{ro_resp}");
+        drop(ro_bridge);
+
+        // 3. Opt-in Sandbox bridge enforces auth, init, non-null id, batch block, and poll_wakeup peek.
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "tok",
+            SessionProfile::Sandbox,
+        )
+        .unwrap()
+        .with_dev_reload();
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let c3 = thread::spawn(move || {
+            let bad_auth = send_http(
+                addr,
+                &host,
+                Some("wrong"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let missing_id = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let null_id = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":null,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let uninit = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"dev/reload_script","params":{"bundle":"1"}}"#,
+            );
+            let init = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}"#,
+            );
+            let batch = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"dev/reload_script\",\"params\":{\"bundle\":\"1\"}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{}}",
+            );
+            let ok = send_http(
+                addr,
+                &host,
+                Some("tok"),
+                r#"{"jsonrpc":"2.0","id":6,"method":"dev/reload_script","params":{"bundle":"ok"}}"#,
+            );
+            (bad_auth, missing_id, null_id, uninit, init, batch, ok)
+        });
+
+        let mut woke_on_dev = false;
+        let mut served = 0usize;
+        let mut handler_calls = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !c3.is_finished() && std::time::Instant::now() < deadline {
+            if bridge.poll_wakeup() {
+                woke_on_dev = true;
+            }
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            served += bridge.poll_dev_reload(|params| {
+                handler_calls += 1;
+                assert_eq!(params["bundle"], "ok");
+                Ok(serde_json::json!({ "ok": true }))
+            });
+            thread::yield_now();
+        }
+        let (bad_auth, missing_id, null_id, uninit, init, batch, ok) = c3.join().unwrap();
+        assert!(bad_auth.starts_with("HTTP/1.1 401"), "{bad_auth}");
+        assert!(missing_id.contains("-32600"), "{missing_id}");
+        assert!(null_id.contains("-32600"), "{null_id}");
+        assert!(uninit.contains("-32002"), "{uninit}");
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(batch.contains("-32601"), "{batch}");
+        assert!(ok.contains("\"ok\":true"), "{ok}");
+        assert!(woke_on_dev);
+        assert_eq!(served, 2);
+        assert_eq!(handler_calls, 1);
     }
 }

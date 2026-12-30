@@ -469,7 +469,7 @@ fn template_dtcg_json(name: &str, template: ScaffoldTemplate) -> String {
 fn template_app_ts(name: &str) -> String {
     format!(
         r#"// Starter Forma-TS counter module for `{name}`.
-// Build & hot-reload with `forma dev`.
+// Hot-reload (JS-compatible subset) with `forma dev --attach-port <PORT>` or `--attach unix://<PATH>`.
 
 const count = FormaTS.signal(0, "count");
 

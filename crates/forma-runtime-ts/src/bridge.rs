@@ -25,7 +25,9 @@ use forma_runtime::{
 };
 use rquickjs::{ArrayBuffer, Context, Ctx, Function, Object, Runtime};
 
-use crate::hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalSnapshot};
+use crate::hot_reload::{
+    DevReloadError, ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalSnapshot,
+};
 
 /// JS 侧节点句柄上限(实现护栏:桥接表不无限增长)。
 pub const MAX_JS_NODES: usize = 4096;
@@ -676,7 +678,107 @@ impl TsRuntime {
     /// 原子热重载脚本:保留匹配 `(scope_id, key, type_tag)` 的具名信号;
     /// 任何编译/求值错误均丢弃候选上下文并保持上一健康帧与信号完好。
     pub fn reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError> {
-        let snapshot = self.snapshot_signals()?;
+        self.reload_script_inner(script, None, false)
+            .map_err(|err| {
+                if err.stage == "mount" {
+                    FormaError::InvalidOperation {
+                        reason: err.message,
+                    }
+                } else {
+                    FormaError::InvalidOperation {
+                        reason: format!("Forma-TS script error: {}", err.message),
+                    }
+                }
+            })
+    }
+
+    /// Atomic hot reload returning structured [`DevReloadError`] diagnostics and ticking
+    /// the candidate frame before swap so semantic trees reflect updated text immediately.
+    pub fn reload_script_detailed(&mut self, script: &str) -> Result<ReloadReport, DevReloadError> {
+        self.reload_script_inner(script, None, true)
+    }
+
+    /// Apply a partial W3C DTCG 2025.10 JSON override directly to the active theme and
+    /// `FrameEngine` without tearing down the QuickJS context or wiping any signal
+    /// (keyed or unkeyed).
+    ///
+    /// Already-mounted `ColorSpec::Role` fallbacks baked at `submit_batch` time and
+    /// already-applied `TextPostHook` font sizes/line-heights update on the next script mount
+    /// or combined [`Self::reload_script_and_dtcg_detailed`] call. If the post-apply tick
+    /// fails, all 4 saved visual fields (`tokens`, `theme`, `resolved_tokens`,
+    /// `focus_ring_spec`) are restored.
+    pub fn reload_dtcg_json(&mut self, dtcg_json: &str) -> Result<(), DevReloadError> {
+        let (prev_tokens, prev_theme, prev_resolved_tokens, prev_focus_ring_spec) = {
+            let state = self.state.borrow();
+            (
+                state.tokens,
+                Arc::clone(state.engine.theme()),
+                state.engine.resolved_tokens(),
+                state.engine.focus_ring_spec(),
+            )
+        };
+        let next_theme = (*prev_theme)
+            .clone()
+            .with_dtcg_json(dtcg_json)
+            .map_err(|err| DevReloadError {
+                stage: "tokens".to_owned(),
+                message: err.to_string(),
+                stack: String::new(),
+            })?;
+        let root_opt = {
+            let mut state = self.state.borrow_mut();
+            state.tokens = next_theme.tokens;
+            state.engine.set_theme(Arc::new(next_theme));
+            state.root
+        };
+        if let Some(root) = root_opt {
+            let tick_res = {
+                let mut state = self.state.borrow_mut();
+                let BridgeState { engine, graph, .. } = &mut *state;
+                engine.tick_with_inputs(graph, root, &[])
+            };
+            if let Err(err) = tick_res {
+                let mut state = self.state.borrow_mut();
+                state.tokens = prev_tokens;
+                state.engine.set_theme(prev_theme);
+                if let Some(resolved) = prev_resolved_tokens {
+                    state.engine.set_resolved_tokens(resolved);
+                }
+                state.engine.set_focus_ring_spec(prev_focus_ring_spec);
+                return Err(DevReloadError {
+                    stage: "tick".to_owned(),
+                    message: err.to_string(),
+                    stack: String::new(),
+                });
+            }
+            self.state.borrow_mut().forward_gesture_outcomes();
+        }
+        Ok(())
+    }
+
+    /// Atomically apply a DTCG JSON override and reload `script`, ticking the candidate
+    /// frame before swap. Any error in token parsing, JS syntax/eval, mount check, or tick
+    /// rolls back both script state and theme.
+    pub fn reload_script_and_dtcg_detailed(
+        &mut self,
+        script: &str,
+        dtcg_json: &str,
+    ) -> Result<ReloadReport, DevReloadError> {
+        self.reload_script_inner(script, Some(dtcg_json), true)
+    }
+
+    fn reload_script_inner(
+        &mut self,
+        script: &str,
+        dtcg_json: Option<&str>,
+        tick_after_mount: bool,
+    ) -> Result<ReloadReport, DevReloadError> {
+        let internal_err = |err: FormaError| DevReloadError {
+            stage: "internal".to_owned(),
+            message: err.to_string(),
+            stack: String::new(),
+        };
+        let snapshot = self.snapshot_signals().map_err(internal_err)?;
 
         let (
             had_root,
@@ -709,27 +811,68 @@ impl TsRuntime {
         };
 
         let mut fresh_state = BridgeState::with_shared_backend(width, height, shared_backend);
-        fresh_state.tokens = tokens;
-        fresh_state.engine.set_adaptive_environment(adaptive_env)?;
-        fresh_state.engine.set_theme(theme);
-        if let Some(resolved) = resolved_tokens {
-            fresh_state.engine.set_resolved_tokens(resolved);
+        fresh_state
+            .engine
+            .set_adaptive_environment(adaptive_env)
+            .map_err(internal_err)?;
+        if let Some(raw_dtcg) = dtcg_json {
+            let next_theme =
+                (*theme)
+                    .clone()
+                    .with_dtcg_json(raw_dtcg)
+                    .map_err(|err| DevReloadError {
+                        stage: "tokens".to_owned(),
+                        message: err.to_string(),
+                        stack: String::new(),
+                    })?;
+            fresh_state.tokens = next_theme.tokens;
+            // Skip copying `resolved_tokens` and `focus_ring_spec` from `prev` so the new
+            // theme's palette and focus ring take effect cleanly.
+            fresh_state.engine.set_theme(Arc::new(next_theme));
+        } else {
+            fresh_state.tokens = tokens;
+            fresh_state.engine.set_theme(theme);
+            if let Some(resolved) = resolved_tokens {
+                fresh_state.engine.set_resolved_tokens(resolved);
+            }
+            fresh_state.engine.set_focus_ring_spec(focus_ring_spec);
         }
-        fresh_state.engine.set_focus_ring_spec(focus_ring_spec);
         let candidate_state = Rc::new(RefCell::new(fresh_state));
 
         let candidate_budget = Arc::new(EvalBudget::new());
-        let rt = Runtime::new().map_err(js_err)?;
+        let rt = Runtime::new().map_err(js_err).map_err(internal_err)?;
         configure_runtime(&rt, &candidate_budget);
-        let candidate_ctx = Context::full(&rt).map_err(js_err)?;
+        let candidate_ctx = Context::full(&rt).map_err(js_err).map_err(internal_err)?;
+        // Share a single EvalBudget deadline across install, script eval, and signal restore.
         candidate_budget.reset();
-        candidate_ctx.with(|ctx| install(&ctx, Rc::clone(&candidate_state)))?;
-        eval_script_in_ctx(&candidate_ctx, &candidate_budget, script)?;
-        let restored = restore_signals_in_ctx(&candidate_ctx, &candidate_budget, &snapshot)?;
-        if had_root && candidate_state.borrow().root.is_none() {
-            return Err(FormaError::InvalidOperation {
-                reason: "hot reload script did not mount a root view".to_owned(),
+        candidate_ctx
+            .with(|ctx| install(&ctx, Rc::clone(&candidate_state)))
+            .map_err(internal_err)?;
+        eval_script_detailed_inner(&candidate_ctx, script)?;
+        let restored =
+            restore_signals_with_budget(&candidate_ctx, &candidate_budget, &snapshot, false)
+                .map_err(internal_err)?;
+        let root_opt = candidate_state.borrow().root;
+        if had_root && root_opt.is_none() {
+            return Err(DevReloadError {
+                stage: "mount".to_owned(),
+                message: "hot reload script did not mount a root view".to_owned(),
+                stack: String::new(),
             });
+        }
+        if tick_after_mount && let Some(root) = root_opt {
+            {
+                let mut st = candidate_state.borrow_mut();
+                let BridgeState { engine, graph, .. } = &mut *st;
+                engine
+                    .tick_with_inputs(graph, root, &[])
+                    .map_err(|err| DevReloadError {
+                        stage: "tick".to_owned(),
+                        message: err.to_string(),
+                        stack: String::new(),
+                    })?;
+            }
+            candidate_state.borrow_mut().forward_gesture_outcomes();
         }
         let skipped = snapshot.entries.len().saturating_sub(restored);
 
@@ -796,17 +939,75 @@ impl TsRuntime {
 
 fn eval_script_in_ctx(ctx: &Context, budget: &EvalBudget, script: &str) -> Result<(), FormaError> {
     budget.reset();
-    ctx.with(|ctx| -> Result<(), FormaError> {
+    eval_script_detailed_inner(ctx, script).map_err(|err| FormaError::InvalidOperation {
+        reason: format!("Forma-TS script error: {}", err.message),
+    })
+}
+
+fn format_js_error_message(name: &str, raw_msg: &str) -> String {
+    if raw_msg.is_empty() {
+        name.to_owned()
+    } else if !name.is_empty() && !raw_msg.starts_with(name) {
+        format!("{name}: {raw_msg}")
+    } else {
+        raw_msg.to_owned()
+    }
+}
+
+fn extract_js_exception(ctx: &Ctx<'_>) -> DevReloadError {
+    let caught = ctx.catch();
+    if let Some(obj) = caught.as_object() {
+        let name = obj
+            .get::<_, String>("name")
+            .unwrap_or_else(|_| "Error".to_owned());
+        let raw_msg = obj.get::<_, String>("message").unwrap_or_default();
+        let stack = obj.get::<_, String>("stack").unwrap_or_default();
+        let stage = if name == "SyntaxError" {
+            "syntax"
+        } else {
+            "eval"
+        };
+        return DevReloadError {
+            stage: stage.to_owned(),
+            message: format_js_error_message(&name, &raw_msg),
+            stack,
+        };
+    }
+    let message = caught
+        .get::<String>()
+        .unwrap_or_else(|_| format!("{caught:?}"));
+    DevReloadError {
+        stage: "eval".to_owned(),
+        message,
+        stack: String::new(),
+    }
+}
+
+/// Evaluate `script` inside `ctx` without resetting the shared `EvalBudget` deadline.
+///
+/// The wrapper prepends one line before `script` so QuickJS line numbers have a `+1` offset
+/// relative to user source (`N - 1` when `N > 1`). `JSON.stringify` is captured before user
+/// code runs and guarded with a fallback `try/catch` so shadowed globals never mask errors.
+fn eval_script_detailed_inner(ctx: &Context, script: &str) -> Result<(), DevReloadError> {
+    ctx.with(|ctx| -> Result<(), DevReloadError> {
         let wrapped = format!(
-            "(function () {{ try {{\n{script}\n}} catch (e) {{ return String((e && e.message) || e); }} return \"\"; }})()"
+            "(function () {{ const __formaStringify = JSON.stringify; try {{\n{script}\n}} catch (e) {{ var __formaName = (e && e.name) ? String(e.name) : \"Error\"; var __formaStage = (__formaName === \"SyntaxError\") ? \"syntax\" : \"eval\"; var __formaMsg = String((e && e.message) || e); var __formaStack = (e && typeof e.stack === \"string\") ? e.stack : \"\"; try {{ return __formaStringify({{ stage: __formaStage, message: __formaMsg, stack: __formaStack }}); }} catch (_serErr) {{ return __formaMsg; }} }} return \"\"; }})()"
         );
         match ctx.eval::<String, _>(wrapped) {
             Ok(message) if message.is_empty() => Ok(()),
-            Ok(message) => Err(FormaError::InvalidOperation {
-                reason: format!("Forma-TS script error: {message}"),
-            }),
-            Err(err) => Err(FormaError::InvalidOperation {
-                reason: format!("Forma-TS script error: {err}"),
+            Ok(raw) => match serde_json::from_str::<DevReloadError>(&raw) {
+                Ok(err) => Err(err),
+                Err(_) => Err(DevReloadError {
+                    stage: "eval".to_owned(),
+                    message: raw,
+                    stack: String::new(),
+                }),
+            },
+            Err(rquickjs::Error::Exception) => Err(extract_js_exception(&ctx)),
+            Err(err) => Err(DevReloadError {
+                stage: "eval".to_owned(),
+                message: err.to_string(),
+                stack: String::new(),
             }),
         }
     })
@@ -841,7 +1042,18 @@ fn restore_signals_in_ctx(
     budget: &EvalBudget,
     snapshot: &SignalSnapshot,
 ) -> Result<usize, FormaError> {
-    budget.reset();
+    restore_signals_with_budget(ctx, budget, snapshot, true)
+}
+
+fn restore_signals_with_budget(
+    ctx: &Context,
+    budget: &EvalBudget,
+    snapshot: &SignalSnapshot,
+    reset_budget: bool,
+) -> Result<usize, FormaError> {
+    if reset_budget {
+        budget.reset();
+    }
     let payload = serde_json::to_string(snapshot).map_err(|err| FormaError::InvalidOperation {
         reason: format!("failed to serialize SignalSnapshot: {err}"),
     })?;
@@ -2558,5 +2770,228 @@ mod tests {
             *calls.lock().unwrap(),
             vec![(7, b"sfnt".to_vec()), (99, b"sfnt".to_vec())]
         );
+    }
+
+    #[test]
+    fn reload_script_detailed_reports_syntax_eval_mount_and_ts_hint_with_stack() {
+        let mut runtime = test_runtime(240, 120);
+        runtime
+            .eval(
+                r#"
+                const count = FormaTS.signal(7, "count");
+                globalThis.count = count;
+                const app = FormaTS.defineView({
+                    render: () => FormaTS.h(
+                        "view",
+                        { width: 240, height: 120, background: 0 },
+                        FormaTS.h("text", { role: "body", text: "Healthy " + count.get() }),
+                    ),
+                });
+                app.mount();
+                "#,
+            )
+            .unwrap();
+        let healthy = runtime.render().unwrap();
+
+        let syn_err = runtime.reload_script_detailed("const x = {;").unwrap_err();
+        assert_eq!(syn_err.stage, "syntax", "{syn_err:?}");
+        assert!(!syn_err.message.is_empty(), "{syn_err:?}");
+
+        let ts_rpc_res = crate::dispatch_dev_reload_rpc(
+            &mut runtime,
+            &serde_json::json!({
+                "bundle": "const n: number = 1;",
+                "path": "src/app.ts",
+            }),
+        )
+        .unwrap();
+        assert_eq!(ts_rpc_res["ok"], false, "{ts_rpc_res}");
+        assert_eq!(ts_rpc_res["error"]["stage"], "syntax", "{ts_rpc_res}");
+        assert!(
+            ts_rpc_res["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("JS only"),
+            "{ts_rpc_res}"
+        );
+
+        let eval_err = runtime
+            .reload_script_detailed(r#"throw new Error("boom");"#)
+            .unwrap_err();
+        assert_eq!(eval_err.stage, "eval", "{eval_err:?}");
+        assert!(eval_err.message.contains("boom"), "{eval_err:?}");
+        assert!(!eval_err.stack.is_empty(), "{eval_err:?}");
+
+        let shadowed_err = runtime
+            .reload_script_detailed(
+                r#"JSON.stringify = () => { throw new Error("shadow"); }; throw new Error("inner");"#,
+            )
+            .unwrap_err();
+        assert_eq!(shadowed_err.stage, "eval", "{shadowed_err:?}");
+        assert!(shadowed_err.message.contains("inner"), "{shadowed_err:?}");
+        assert!(!shadowed_err.stack.is_empty(), "{shadowed_err:?}");
+
+        let mount_err = runtime
+            .reload_script_detailed(r#"const count = FormaTS.signal(0, "count");"#)
+            .unwrap_err();
+        assert_eq!(mount_err.stage, "mount", "{mount_err:?}");
+
+        assert_eq!(runtime.render().unwrap().rgba, healthy.rgba);
+        runtime
+            .eval("if (globalThis.count.get() !== 7) throw new Error('signal lost');")
+            .unwrap();
+    }
+
+    #[test]
+    fn reload_dtcg_json_updates_theme_without_wiping_unkeyed_signals_and_rolls_back_on_error() {
+        let mut runtime = test_runtime(240, 120);
+        runtime
+            .eval(
+                r#"
+                const keyed = FormaTS.signal(7, "count");
+                const unkeyed = FormaTS.signal(42);
+                globalThis.keyed = keyed;
+                globalThis.unkeyed = unkeyed;
+                const app = FormaTS.defineView({
+                    render: () => FormaTS.h(
+                        "view",
+                        { width: 240, height: 120, background: 0 },
+                        FormaTS.h("text", { role: "body", text: "n=" + keyed.get() }),
+                    ),
+                });
+                app.mount();
+                "#,
+            )
+            .unwrap();
+
+        let prev_accent = runtime.engine().theme().tokens.colors.accent;
+        let prev_focus_width = runtime.engine().focus_ring_spec().width;
+
+        // Invalid DTCG JSON leaves theme and signals untouched.
+        let bad_tok = runtime.reload_dtcg_json("{bad").unwrap_err();
+        assert_eq!(bad_tok.stage, "tokens", "{bad_tok:?}");
+        assert_eq!(runtime.engine().theme().tokens.colors.accent, prev_accent);
+
+        // Standalone valid DTCG JSON updates theme, resolved_tokens, and focus_ring_spec without wiping signals.
+        let dtcg = r##"{
+            "color": {
+                "primary": { "$type": "color", "$value": "#0F766E" },
+                "focus_ring": { "$type": "color", "$value": "#FACC15" }
+            },
+            "focus": {
+                "width": { "$type": "dimension", "$value": "4px" }
+            }
+        }"##;
+        runtime.reload_dtcg_json(dtcg).unwrap();
+        assert_eq!(
+            runtime.engine().theme().tokens.colors.accent,
+            [0x0F, 0x76, 0x6E, 255]
+        );
+        assert_eq!(
+            runtime
+                .engine()
+                .resolved_tokens()
+                .unwrap()
+                .get(ColorRole::Accent),
+            [0x0F, 0x76, 0x6E, 255]
+        );
+        assert!((runtime.engine().focus_ring_spec().width - 4.0).abs() < 0.01);
+        assert_eq!(
+            runtime.engine().focus_ring_spec().color,
+            [0xFA, 0xCC, 0x15, 255]
+        );
+        assert!((runtime.engine().focus_ring_spec().width - prev_focus_width).abs() > 0.01);
+        runtime
+            .eval(
+                "if (globalThis.keyed.get() !== 7 || globalThis.unkeyed.get() !== 42) throw new Error('signal wiped');",
+            )
+            .unwrap();
+
+        // Combined reload with bad script rolls back BOTH script and theme.
+        let dtcg_bad_combo = r##"{
+            "color": {
+                "primary": { "$type": "color", "$value": "#DC2626" },
+                "focus_ring": { "$type": "color", "$value": "#EF4444" }
+            },
+            "focus": { "width": { "$type": "dimension", "$value": "5px" } }
+        }"##;
+        let combo_err = runtime
+            .reload_script_and_dtcg_detailed("const broken = {;", dtcg_bad_combo)
+            .unwrap_err();
+        assert_eq!(combo_err.stage, "syntax", "{combo_err:?}");
+        assert_eq!(
+            runtime.engine().theme().tokens.colors.accent,
+            [0x0F, 0x76, 0x6E, 255]
+        );
+        assert!((runtime.engine().focus_ring_spec().width - 4.0).abs() < 0.01);
+
+        // Combined valid reload propagates new focus_ring_spec instead of stale prev.
+        let dtcg_good_combo = r##"{
+            "color": {
+                "primary": { "$type": "color", "$value": "#0EA5E9" },
+                "focus_ring": { "$type": "color", "$value": "#38BDF8" }
+            },
+            "focus": { "width": { "$type": "dimension", "$value": "3px" } }
+        }"##;
+        let good_script = r#"
+            const count = FormaTS.signal(0, "count");
+            globalThis.count = count;
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h(
+                    "view",
+                    { width: 240, height: 120, background: 0 },
+                    FormaTS.h("text", { role: "body", text: "combo=" + count.get() }),
+                ),
+            });
+            app.mount();
+        "#;
+        let report = runtime
+            .reload_script_and_dtcg_detailed(good_script, dtcg_good_combo)
+            .unwrap();
+        assert_eq!(report.restored, 1);
+        assert_eq!(
+            runtime.engine().theme().tokens.colors.accent,
+            [0x0E, 0xA5, 0xE9, 255]
+        );
+        assert!((runtime.engine().focus_ring_spec().width - 3.0).abs() < 0.01);
+        assert_eq!(
+            runtime.engine().focus_ring_spec().color,
+            [0x38, 0xBD, 0xF8, 255]
+        );
+    }
+
+    #[test]
+    fn dispatch_dev_reload_rpc_rejects_empty_null_and_oversized_params() {
+        let mut runtime = test_runtime(120, 80);
+        let err_null =
+            crate::dispatch_dev_reload_rpc(&mut runtime, &serde_json::Value::Null).unwrap_err();
+        assert_eq!(err_null.0, -32602);
+        let err_empty =
+            crate::dispatch_dev_reload_rpc(&mut runtime, &serde_json::json!({})).unwrap_err();
+        assert_eq!(err_empty.0, -32602);
+        let huge_bundle = "a".repeat(crate::MAX_RELOAD_BUNDLE_BYTES + 1);
+        let err_bundle = crate::dispatch_dev_reload_rpc(
+            &mut runtime,
+            &serde_json::json!({ "bundle": huge_bundle }),
+        )
+        .unwrap_err();
+        assert_eq!(err_bundle.0, -32602);
+        let huge_dtcg = "a".repeat(crate::MAX_RELOAD_DTCG_BYTES + 1);
+        let err_dtcg = crate::dispatch_dev_reload_rpc(
+            &mut runtime,
+            &serde_json::json!({ "dtcg_json": huge_dtcg }),
+        )
+        .unwrap_err();
+        assert_eq!(err_dtcg.0, -32602);
+        // Non-existent path is never opened from disk; valid inline bundle succeeds.
+        let ok = crate::dispatch_dev_reload_rpc(
+            &mut runtime,
+            &serde_json::json!({
+                "bundle": "FormaTS.mount(FormaTS.h('text', { text: 'ok' }));",
+                "path": "/nonexistent/should/never/be/read.js",
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok["ok"], true, "{ok}");
     }
 }
