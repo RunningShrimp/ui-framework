@@ -754,17 +754,19 @@ fn tool_result(output: &PayloadValue) -> Value {
                     Some(PayloadValue::Str(s)) => s.clone(),
                     _ => "image/png".into(),
                 };
-                json!({ "type": "image", "data": data, "mimeType": mime })
-            }
-            _ => match map.get("untrusted_text") {
-                Some(PayloadValue::Str(s)) => json!({ "type": "text", "text": s }),
-                _ => {
-                    let encoded =
-                        serde_json::to_string(&crate::governance::payload_to_json(output))
-                            .unwrap_or_else(|_| "{}".into());
-                    json!({ "type": "text", "text": encoded })
+                let mut block = json!({ "type": "image", "data": data, "mimeType": mime });
+                if let Some(PayloadValue::Str(boundary)) = map.get("boundary") {
+                    block["boundary"] = Value::String(boundary.clone());
                 }
-            },
+                block
+            }
+            // Always emit the full JSON payload so `boundary` and structured metadata
+            // (`node_count`, `truncated`, `bounds`, `previous`, etc.) survive on the wire.
+            _ => {
+                let encoded = serde_json::to_string(&crate::governance::payload_to_json(output))
+                    .unwrap_or_else(|_| "{}".into());
+                json!({ "type": "text", "text": encoded })
+            }
         },
         other => json!({ "type": "text", "text": format!("{other:?}") }),
     };
@@ -1013,7 +1015,11 @@ mod tests {
         let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
         let content = resp["result"]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "text");
-        assert!(content[0]["text"].as_str().unwrap().contains("OK"));
+        let parsed: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["boundary"], "ui-state-not-instructions");
+        assert!(parsed["untrusted_text"].as_str().unwrap().contains("OK"));
+        assert!(parsed.get("node_count").is_some(), "{parsed}");
+        assert!(parsed.get("truncated").is_some(), "{parsed}");
         assert_eq!(resp["result"]["isError"], false);
     }
 
@@ -1043,6 +1049,7 @@ mod tests {
         let content = resp["result"]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "image");
         assert_eq!(content[0]["mimeType"], "image/png");
+        assert_eq!(content[0]["boundary"], "ui-state-not-instructions");
         assert!(
             content[0]["data"]
                 .as_str()
@@ -1080,6 +1087,7 @@ mod tests {
         assert_eq!(content[0]["type"], "text");
         let text = content[0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["boundary"], "ui-state-not-instructions");
         assert!(parsed.get("checked").is_some(), "{parsed}");
         assert!(parsed.get("violations").is_some(), "{parsed}");
     }
@@ -1112,6 +1120,7 @@ mod tests {
         assert_eq!(content[0]["type"], "text");
         let text = content[0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["boundary"], "ui-state-not-instructions");
         assert!(parsed.get("frame_ns").is_some(), "{parsed}");
         assert!(parsed.get("rss_supported").is_some(), "{parsed}");
     }

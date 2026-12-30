@@ -26,11 +26,12 @@ export PATH="$JAVA_HOME/bin:$PATH"
 CRATE=forma-android-e2e
 LIB=libforma_android_e2e.so
 TARGET=aarch64-linux-android
-PROFILE="${CARGO_PROFILE:-release}"
+PROFILE="${CARGO_PROFILE:-release-small}"
 TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/forma-android-target}"
 PKG=com.formaui.e2e
 EVIDENCE_DIR=/tmp/forma-android-e2e
 EMU_PID=""
+MAX_APK_BYTES=7340032
 
 case "$(uname -s)" in
   Darwin) HOST_TAG=darwin-x86_64 ;;
@@ -40,6 +41,8 @@ esac
 NDK_BIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 CLANG="$NDK_BIN/aarch64-linux-android24-clang"
 READELF="$NDK_BIN/llvm-readelf"
+LLVM_STRIP="$NDK_BIN/llvm-strip"
+JAVAC="$JAVA_HOME/bin/javac"
 
 step() { echo "[android-e2e] $*"; }
 blocked() { echo "[android-e2e] BLOCKED: $*" >&2; exit 3; }
@@ -55,6 +58,8 @@ trap cleanup EXIT
 [[ -d "$NDK" ]] || blocked "NDK not found: $NDK"
 [[ -x "$CLANG" ]] || blocked "NDK clang not found: $CLANG"
 [[ -x "$READELF" ]] || blocked "llvm-readelf not found: $READELF"
+[[ -x "$LLVM_STRIP" ]] || blocked "llvm-strip not found: $LLVM_STRIP"
+[[ -x "$JAVAC" ]] || blocked "javac not found: $JAVAC"
 [[ -f "$PLATFORM_JAR" ]] || blocked "android.jar not found: $PLATFORM_JAR"
 [[ -d "$BT" ]] || blocked "build-tools not found: $BT"
 [[ -x "$ADB" ]] || blocked "adb not found: $ADB"
@@ -63,12 +68,14 @@ rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
 WORK=$(mktemp -d "$EVIDENCE_DIR/work.XXXXXX")
 
-# ── 1. Build aarch64-linux-android cdylib & verify 16 KiB PT_LOAD alignment ──
+# ── 1. Build aarch64-linux-android cdylib, strip & verify 16 KiB PT_LOAD alignment ──
 step "1/5 build $TARGET cdylib ($PROFILE)"
 cd "$REPO_ROOT"
 PROFILE_ARGS=()
 if [[ "$PROFILE" == "release" ]]; then
   PROFILE_ARGS+=(--release)
+elif [[ "$PROFILE" != "debug" ]]; then
+  PROFILE_ARGS+=(--profile "$PROFILE")
 fi
 ANDROID_NDK_HOME="$NDK" \
   CARGO_TARGET_DIR="$TARGET_DIR" \
@@ -77,21 +84,40 @@ ANDROID_NDK_HOME="$NDK" \
 SO="$TARGET_DIR/$TARGET/$PROFILE/$LIB"
 [[ -f "$SO" ]] || blocked "cdylib missing: $SO"
 
-"$READELF" -lW "$SO" > "$EVIDENCE_DIR/elf-pt-load.txt"
+STRIPPED_SO="$WORK/lib/arm64-v8a/$LIB"
+mkdir -p "$WORK/lib/arm64-v8a"
+"$LLVM_STRIP" --strip-unneeded -o "$STRIPPED_SO" "$SO"
+
+"$READELF" -lW "$STRIPPED_SO" > "$EVIDENCE_DIR/elf-pt-load.txt"
 BAD_ALIGN=$(python3 -c 'import sys; bad=[l.split()[-1] for l in open(sys.argv[1]) if l.lstrip().startswith("LOAD ") and int(l.split()[-1],16)<16384]; print("\n".join(bad))' "$EVIDENCE_DIR/elf-pt-load.txt")
 if [[ -n "$BAD_ALIGN" ]]; then
   echo "[android-e2e] FAIL: ELF PT_LOAD alignment < 0x4000: $BAD_ALIGN" >&2
   exit 1
 fi
+SO_BYTES=$(wc -c < "$STRIPPED_SO" | tr -d ' ')
+step "stripped .so size: $SO_BYTES bytes"
 
-# ── 2. Assemble, 16 KiB zipalign, sign & verify APK ──
-step "2/5 assemble & sign apk (16 KiB aligned)"
-mkdir -p "$WORK/lib/arm64-v8a"
-cp "$SO" "$WORK/lib/arm64-v8a/$LIB"
+# ── 2. Compile Java host, dex, assemble, 16 KiB zipalign, sign & verify < 7 MB APK ──
+step "2/5 compile Java host, dex, assemble & sign apk (16 KiB aligned)"
+mkdir -p "$WORK/classes" "$WORK/dex"
+JAVA_SRCS=()
+while IFS= read -r java_file; do
+  JAVA_SRCS+=("$java_file")
+done < <(find "$REPO_ROOT/examples/android-e2e/java/com/formaui/e2e" -name '*.java' | sort)
+[[ "${#JAVA_SRCS[@]}" -gt 0 ]] || blocked "no Java sources found under examples/android-e2e/java"
+"$JAVAC" --release 11 -cp "$PLATFORM_JAR" -d "$WORK/classes" "${JAVA_SRCS[@]}"
+CLASS_FILES=()
+while IFS= read -r class_file; do
+  CLASS_FILES+=("$class_file")
+done < <(find "$WORK/classes" -name '*.class' | sort)
+"$BT/d8" --min-api 24 --lib "$PLATFORM_JAR" --output "$WORK/dex" "${CLASS_FILES[@]}"
+[[ -f "$WORK/dex/classes.dex" ]] || blocked "classes.dex missing after d8"
+
 cp "$SCRIPT_DIR/android/AndroidManifest.xml" "$WORK/AndroidManifest.xml"
 "$BT/aapt2" link -o "$WORK/base.apk" \
   -I "$PLATFORM_JAR" \
   --manifest "$WORK/AndroidManifest.xml"
+(cd "$WORK/dex" && zip -q -u "$WORK/base.apk" classes.dex)
 (cd "$WORK" && zip -q -0 -u base.apk "lib/arm64-v8a/$LIB")
 "$BT/zipalign" -P 16 -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
 "$BT/zipalign" -c -P 16 4 "$WORK/aligned.apk"
@@ -107,6 +133,12 @@ fi
   --out "$WORK/forma-e2e.apk" "$WORK/aligned.apk"
 "$BT/apksigner" verify "$WORK/forma-e2e.apk"
 cp "$WORK/forma-e2e.apk" "$EVIDENCE_DIR/forma-e2e.apk"
+APK_BYTES=$(wc -c < "$EVIDENCE_DIR/forma-e2e.apk" | tr -d ' ')
+step "APK size: $APK_BYTES bytes (budget < $MAX_APK_BYTES), .so size: $SO_BYTES bytes"
+if (( APK_BYTES >= MAX_APK_BYTES )); then
+  echo "[android-e2e] FAIL: APK size $APK_BYTES >= $MAX_APK_BYTES bytes (7 MB)" >&2
+  exit 1
+fi
 
 # ── 3. Boot pixel7_api35 if needed ──
 step "3/5 wait device"
@@ -137,7 +169,7 @@ step "4/5 install & run mobile workbench v2 flow"
 "$ADB" logcat -c
 "$ADB" shell input keyevent 224 || true
 "$ADB" shell wm dismiss-keyguard || true
-"$ADB" shell am start -W -n "$PKG/android.app.NativeActivity" | tee "$EVIDENCE_DIR/am-start.txt"
+"$ADB" shell am start -W -n "$PKG/.FormaActivity" | tee "$EVIDENCE_DIR/am-start.txt"
 
 wait_for_log() {
   local pattern="$1"
@@ -221,6 +253,17 @@ step "capture after.png (Preview tab 0 Dark DTCG)"
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
 cp "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/android-e2e.png"
 
+# Step 6: Android 15 Predictive Back (OnBackInvokedCallback) before soft keyboard opens
+step "inject system Back keyevent (4)"
+"$ADB" shell input keyevent 4
+wait_for_log 'e2e_back count=' 'predictive back callback' 5
+
+# Step 7: IME / text input commit on Catalog tab (SearchInput visible, case preserved)
+tap_action "mobile:1" 'e2e_state .* tab=1 case=ergonomic-form-card '
+step "inject IME text: FormaIME"
+"$ADB" shell input text FormaIME
+wait_for_log 'e2e_ime len=[1-9][0-9]* query=.*FormaIME' 'IME text commit (FormaIME)' 15
+
 # Capture full FORMA_E2E logcat before exit/stop.
 "$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/logcat.txt"
 cp "$EVIDENCE_DIR/logcat.txt" "$EVIDENCE_DIR/interaction-log.txt"
@@ -254,7 +297,7 @@ obj = json.loads(dumps[-1])
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(obj, f, indent=2, ensure_ascii=False)
     f.write("\n")
-print(f"extracted ax-tree.json: {obj['shell']['node_count']} shell nodes, case={obj['preview'].get('active_case')}")
+print(f"extracted ax-tree.json: {obj['shell']['node_count']} shell nodes, case={obj['preview'].get('case_id')}")
 PY
 
 # Wait cleanly for app auto-finish (or stop gracefully).
@@ -263,6 +306,7 @@ PY
 # ── 5. Evidence summary ──
 step "5/5 evidence summary"
 E2E_INPUTS=$(grep -c 'e2e_input' "$EVIDENCE_DIR/logcat.txt" || true)
+E2E_IME=$(grep -cE 'e2e_ime len=[1-9][0-9]* query=.*FormaIME' "$EVIDENCE_DIR/logcat.txt" || true)
 shasum -a 256 \
   "$EVIDENCE_DIR/before.png" \
   "$EVIDENCE_DIR/catalog.png" \
@@ -273,4 +317,4 @@ shasum -a 256 \
   "$EVIDENCE_DIR/ax-tree.json" \
   "$EVIDENCE_DIR/elf-pt-load.txt" \
   "$EVIDENCE_DIR/forma-e2e.apk"
-step "PASS: e2e_input=$E2E_INPUTS; evidence=$EVIDENCE_DIR"
+step "PASS: e2e_input=$E2E_INPUTS e2e_ime=$E2E_IME; evidence=$EVIDENCE_DIR"

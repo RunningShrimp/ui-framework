@@ -12,13 +12,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
     AccessibilityTree, ColorRole, FormaError, ImageBuffer, ImageFit, Key, ListenerId, NodeId,
-    Paint, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, Stroke, contrast_ratio,
+    Paint, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, Role, SceneItem, Stroke,
+    contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
@@ -146,11 +148,11 @@ impl ShellPalette {
 pub struct WorkbenchApp {
     catalog: DefaultCatalog,
     shell_graph: ReactiveGraph,
-    shell_engine: FrameEngine,
+    pub(crate) shell_engine: FrameEngine,
     shell_mounted: Mounted,
     shell_listeners: Vec<ListenerId>,
     pending_actions: Rc<RefCell<Vec<String>>>,
-    preview: PreviewViewport,
+    pub(crate) preview: PreviewViewport,
     search_query: String,
     inspector_tab: usize,
     mobile_tab: usize,
@@ -166,6 +168,7 @@ pub struct WorkbenchApp {
     attach_last_snapshot: String,
     width: u32,
     height: u32,
+    scale_factor: f32,
 }
 
 impl WorkbenchApp {
@@ -301,6 +304,7 @@ impl WorkbenchApp {
             attach_last_snapshot: String::from("(none)"),
             width: w,
             height: h,
+            scale_factor: 1.0,
         };
         app.rebind_shell_actions();
         Ok(app)
@@ -343,6 +347,34 @@ impl WorkbenchApp {
     #[must_use]
     pub const fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Active native display scale factor (`1.0` by default).
+    #[must_use]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// Update the native display scale factor without altering logical dp layout dimensions.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `scale` is not finite or `<= 0.0`,
+    /// or propagates shell sync errors when the scale changes.
+    pub fn set_scale_factor(&mut self, scale: f32) -> Result<(), FormaError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("scale factor must be finite and > 0.0, got {scale}"),
+            });
+        }
+        if (self.scale_factor - scale).abs() <= f32::EPSILON {
+            return Ok(());
+        }
+        self.scale_factor = scale;
+        self.shell_engine.set_viewport(Size {
+            width: self.width as f32,
+            height: self.height as f32,
+        })?;
+        self.sync_shell()
     }
 
     /// Active mobile bottom navigation tab (`0=Preview, 1=Catalog, 2=Knobs, 3=Addons`).
@@ -840,6 +872,33 @@ impl WorkbenchApp {
         self.shell_engine.capture_rgba()
     }
 
+    /// Synchronize and export the shell [`RecordedSceneFrame`] without CPU pixel readback.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or scene recording fails.
+    pub fn render_scene_frame(&mut self) -> Result<Arc<RecordedSceneFrame>, FormaError> {
+        let _ = self
+            .shell_engine
+            .tick(&self.shell_graph, self.shell_mounted.root)?;
+        if let Some(scene) = self.shell_engine.last_recorded_scene() {
+            return Ok(scene);
+        }
+        Ok(Arc::new(
+            self.shell_engine.record_scene(self.shell_mounted.root)?,
+        ))
+    }
+
+    /// Register shell fonts referenced by the recorded scene onto a `PresentTarget`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the target rejects any font bytes.
+    pub fn sync_shell_fonts_to_target(
+        &self,
+        target: &mut dyn forma_runtime::PresentTarget,
+    ) -> Result<(), FormaError> {
+        self.shell_engine.sync_fonts_to_target(target)
+    }
+
     /// Export combined AX JSON containing both the self-hosted shell and the live preview.
     #[must_use]
     pub fn export_ax_json(&self) -> Value {
@@ -1212,7 +1271,7 @@ impl WorkbenchApp {
         }
     }
 
-    fn sync_shell(&mut self) -> Result<(), FormaError> {
+    pub(crate) fn sync_shell(&mut self) -> Result<(), FormaError> {
         // Clear stale listeners before updating nodes.
         self.clear_shell_listeners();
         let palette = ShellPalette::from_preview(&self.preview);
@@ -2607,4 +2666,36 @@ fn build_wcag_badges(ctx: &ShellRenderCtx<'_>, _pal: &ShellPalette) -> View {
         row = row.push(Badge::new(format!("{label} {ratio:.1} {grade}")).tone(tone));
     }
     row.into()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn render_scene_frame_returns_non_empty_scene() {
+        let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).unwrap();
+        let scene = app.render_scene_frame().unwrap();
+        assert!(!scene.items.is_empty());
+    }
+
+    #[test]
+    fn set_scale_factor_rejects_invalid_and_accepts_positive_scale() {
+        let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).unwrap();
+        assert!((app.scale_factor() - 1.0).abs() <= f32::EPSILON);
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            let err = app.set_scale_factor(invalid).unwrap_err();
+            assert!(
+                matches!(err, FormaError::InvalidOperation { .. }),
+                "expected InvalidOperation for scale {invalid}, got {err:?}"
+            );
+            assert!((app.scale_factor() - 1.0).abs() <= f32::EPSILON);
+        }
+
+        app.set_scale_factor(2.0).unwrap();
+        assert!((app.scale_factor() - 2.0).abs() <= f32::EPSILON);
+    }
 }

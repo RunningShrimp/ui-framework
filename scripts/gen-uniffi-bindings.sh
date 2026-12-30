@@ -12,22 +12,30 @@ if [[ "${1:-}" == "--debug" ]]; then
 fi
 
 case "$(uname -s)" in
-    Darwin) LIB_EXT="dylib" ;;
-    Linux)  LIB_EXT="so" ;;
+    Darwin)
+        LIB_EXT="dylib"
+        LIB_ENV_VAR="DYLD_LIBRARY_PATH"
+        ;;
+    Linux)
+        LIB_EXT="so"
+        LIB_ENV_VAR="LD_LIBRARY_PATH"
+        ;;
     *)
         echo "Unsupported OS: $(uname -s)" >&2
         exit 1
         ;;
 esac
 
-LIB_PATH="$ROOT/target/$PROFILE/libforma_uniffi.$LIB_EXT"
+MANIFEST="$ROOT/bindings/forma-uniffi/Cargo.toml"
+TARGET_BASE="${CARGO_TARGET_DIR:-$ROOT/bindings/forma-uniffi/target}"
+LIB_PATH="$TARGET_BASE/$PROFILE/libforma_uniffi.$LIB_EXT"
 OUT_BASE="$ROOT/bindings/forma-uniffi/generated"
 
 echo "==> Building forma-uniffi ($PROFILE)..."
 if [[ -n "$CARGO_FLAG" ]]; then
-    cargo build -p forma-uniffi "$CARGO_FLAG"
+    cargo build --manifest-path "$MANIFEST" "$CARGO_FLAG"
 else
-    cargo build -p forma-uniffi
+    cargo build --manifest-path "$MANIFEST"
 fi
 
 if [[ ! -f "$LIB_PATH" ]]; then
@@ -40,14 +48,17 @@ mkdir -p "$OUT_BASE/swift" "$OUT_BASE/kotlin" "$OUT_BASE/python"
 
 for lang in swift kotlin python; do
     echo "==> Generating $lang bindings..."
-    cargo run -q -p forma-uniffi --features cli --bin uniffi-bindgen -- \
-        generate \
-        --library "$LIB_PATH" \
-        --language "$lang" \
-        --out-dir "$OUT_BASE/$lang"
+    # Run from bindings/forma-uniffi so uniffi-bindgen picks up per-crate uniffi.toml
+    # (uniffi 0.33 rejects flat per-crate files passed via --config).
+    (cd "$ROOT/bindings/forma-uniffi" && \
+        cargo run -q --manifest-path "$MANIFEST" --features cli --bin uniffi-bindgen -- \
+            generate \
+            --library "$LIB_PATH" \
+            --language "$lang" \
+            --out-dir "$OUT_BASE/$lang")
 done
 
-ln -sf "$LIB_PATH" "$OUT_BASE/python/libforma_uniffi.$LIB_EXT"
+echo "==> Note: no symlink created in $OUT_BASE/python; set $LIB_ENV_VAR=\"$TARGET_BASE/$PROFILE\" (or append to it) when running Python bindings."
 
 echo "==> Generated bindings under $OUT_BASE"
 find "$OUT_BASE" -type f | sort

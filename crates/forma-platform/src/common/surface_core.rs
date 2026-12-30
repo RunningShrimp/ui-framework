@@ -118,10 +118,7 @@ mod inner {
         }
 
         /// 取出首个窗口 ID(单窗宿主便利方法)。
-        #[cfg_attr(
-            not(any(target_os = "android", target_os = "ios", test)),
-            allow(dead_code)
-        )]
+        #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
         #[must_use]
         pub(crate) fn first_id(&self) -> Option<WindowId> {
             self.windows.first_id()
@@ -136,7 +133,10 @@ mod inner {
 
         /// 遍历全部窗口记录(可变)。
         #[cfg_attr(
-            not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))),
+            not(any(
+                target_os = "android",
+                all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))
+            )),
             allow(dead_code)
         )]
         pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (WindowId, &mut WindowEntry<H>)> {
@@ -162,6 +162,7 @@ mod inner {
         }
 
         /// 标记窗口已关闭;仅在窗口先前处于打开态时返回其记录供平台层销毁原生句柄。
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn close_window(&mut self, id: WindowId) -> Option<&mut WindowEntry<H>> {
             let entry = self.windows.get_mut(id)?;
             if entry.open {
@@ -169,6 +170,27 @@ mod inner {
                 Some(entry)
             } else {
                 None
+            }
+        }
+
+        /// 标记已知窗口已关闭;未知窗口返回 [`FormaError::InvalidOperation`],
+        /// 已关闭窗口返回 `Ok(None)` 以保持重复关闭幂等。
+        pub(crate) fn close_window_checked(
+            &mut self,
+            id: WindowId,
+            label: &str,
+        ) -> Result<Option<&mut WindowEntry<H>>, FormaError> {
+            let entry = self
+                .windows
+                .get_mut(id)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("{label} 窗口句柄未知"),
+                })?;
+            if entry.open {
+                entry.open = false;
+                Ok(Some(entry))
+            } else {
+                Ok(None)
             }
         }
 
@@ -204,7 +226,15 @@ mod inner {
         }
 
         /// 批量更新窗口几何并在首窗口上推送 [`ShellEvent::Resized`]。
-        #[cfg_attr(not(any(not(windows), test)), allow(dead_code))]
+        #[cfg_attr(
+            not(any(
+                target_os = "android",
+                all(target_os = "linux", target_env = "ohos"),
+                all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")),
+                test
+            )),
+            allow(dead_code)
+        )]
         pub(crate) fn resize_all(&mut self, width: u32, height: u32, mut on_each: impl FnMut(&H)) {
             let mut first = None;
             for (id, window) in self.windows.iter_mut() {

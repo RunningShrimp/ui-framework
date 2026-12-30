@@ -10,6 +10,7 @@
 
 pub mod audit;
 pub mod compact;
+pub mod genui;
 pub mod governance;
 pub mod http;
 pub mod journal;
@@ -27,6 +28,12 @@ pub use compact::{
     CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
     MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
     render_compact_from, render_compact_with, render_diff,
+};
+pub use genui::{
+    A2uiCompileResult, A2uiCompiler, A2uiSandboxReport, DEFAULT_ALLOWED_PROPS,
+    DEFAULT_ALLOWED_SCHEMES, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH,
+    MAX_GENUI_NODES, TOOL_GENUI_DESTRUCTIVE, TRUST_CATALOG, TrustCatalog, validate_a2ui_jsonl,
+    validate_a2ui_jsonl_bytes, validate_a2ui_jsonl_with,
 };
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,

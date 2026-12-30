@@ -10,7 +10,7 @@
 | Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`) | **Wave 18 已闭环（`verified-vm-drm`）**（`podman-machine-default` Linux `7.2.7` + `vkms` 120 帧 `60.00 FPS` + 零卡顿 `/dev/uinput` 热插拔；stripped ELF `529,240 B`，冷启动 `24.07–32.50 ms`） | 层级 2：UTM 或 `qemu-system-aarch64 -M virt,accel=hvf -cpu host -device virtio-gpu-pci`；证据见 [`rpi-vkms-vblank.csv`](./evidence/rpi-vkms-vblank.csv) 与 [`rpi-vkms-first-frame.png`](./evidence/rpi-vkms-first-frame.png) | 物理树莓派冷启动 `< 100 ms`、真实 `vc4-kms-v3d` HDMI VBlank 与 USB/I2C 触摸面板（`pending-physical-board`） |
 | RP2350 (Cortex-M33 / Hazard3 + SSD1306 SPI OLED) | **Wave 18–19 已闭环（`verified-qemu-spi`）**（`mps2-an505` Cortex-M33 PL022 SSP0 `pl022_writes=1067`，`ELF=50,808 B`，`heap_used=15,168 B` [`-74.4%` vs `59,232 B`]，`tick_frame_done_cs_high=176,360` [`-52.5%` vs `371,580`]，`crc32=0x6af62b04`；CI 已接线 `thumbv8m.main-none-eabihf`） | Wokwi 配置已落仓 `examples/forma-embedded-mcu/wokwi/rp2350-ssd1306/`（`board-pi-pico-2` + `board-ssd1306`）；波形证据见 [`rp2350-m33-ssd1306-spi.csv`](./evidence/rp2350-m33-ssd1306-spi.csv) / [`.vcd`](./evidence/rp2350-m33-ssd1306-spi.vcd) / [`.png`](./evidence/rp2350-m33-ssd1306-waveform.png) | 物理 SSD1306 列优先 GDDRAM 转置、真实 SPI 时钟/上电复位至首帧 CS-low 波形与物理 OLED 对比度（`pending-physical-board`） |
 | ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT) | **Wave 18–19 已闭环（`verified-qemu-spi`，RV32 `virt`）**（`St7789SpiSink` `320x240` `Rgb565Le`，`data=153,600B`，`ELF=119,168 B`，`heap_used=31,584 B` [`-85.8%` vs `222,528 B`]，`done_cyc=40,472,000` [`-70.2%` vs `135,699,000`]，`crc32=0x826effc9`）；上游 `qemu-system-xtensa` (QEMU `11.1.4`) 不含 `esp32s3` 机型 | 官方 Espressif QEMU fork (`espressif/qemu`, `esp_lcd_qemu_rgb`)；Wokwi `examples/forma-embedded-mcu/wokwi/esp32s3-st7789/`；波形证据见 [`esp32-rv32-st7789-spi.csv`](./evidence/esp32-rv32-st7789-spi.csv) / [`.vcd`](./evidence/esp32-rv32-st7789-spi.vcd) / [`.png`](./evidence/esp32-rv32-st7789-waveform.png) | 物理 ESP32-S3 SPI DMA 吞吐、ST7789 `MADCTL` `MV` 横屏与 `SWRESET`/`SLPOUT` 延时（~120–150 ms）及实板冷启动（`pending-physical-board`） |
-| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **Wave 18 已闭环（`verified-dev-cert` / `verified-emulator`）**（`Mate 90 Pro` API `26`；`self-signed` `.hap` `437,386 B` `hdc install`/dump/uninstall 全通；`openharmony-sdk` `439,085 B` 验签通过并触发 BMS `9568332` 签名不一致检查；`forma-ohos-bench` 5x `0.179–59.883 ms`） | 直接调用 `Emulator -noWindow -hdcPort 10000` + `clang --target=aarch64-linux-ohos` + `restool` / `app_packing_tool.jar` + `scripts/ohos-package-release.sh --gen-dev-certs` + `hdc` | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（`pending-commercial-agc`，注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-physical-board`） |
+| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **Wave 18 / 23B / 24C / 26 已闭环（`verified-dev-cert` / `verified-emulator`）**（`Mate 90 Pro` API `26`；`self-signed` `.hap` `437,386 B` `hdc install`/dump/uninstall 全通；`openharmony-sdk` `439,085 B` 验签通过并触发 BMS `9568332` 签名不一致检查；`forma-ohos-bench` 5x `0.179–59.883 ms`；Wave 23B AppSpawn `.hap` `22/22` 与 `3/3` `dlsym`；Wave 24C `6f49db9` `26/26` `harmonyos::*` 与 `5/5` `dlsym`；Wave 26 `MateBook Pro` `test-ohos-hap.sh` `26/0` + `sym_ok=5/5` + `JS_RUNPROBE rc=0`，`build-ohos-host.sh --sign-and-test` 双端 `Mate 90 Pro`/`MateBook Pro` exit `0`） | 直接调用 `Emulator -noWindow -hdcPort 10000` + `clang --target=aarch64-linux-ohos` + `restool` / `app_packing_tool.jar` + `scripts/ohos-package-release.sh --gen-dev-certs` + `scripts/test-ohos-hap.sh` + `scripts/build-ohos-host.sh` + `hdc` | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（`pending-commercial-agc`，注入 `scripts/ohos-package-release.sh`）、`napi-ohos` 注册与真机 NAPI/HMAF/AGC 验收（`pending-physical-board`） |
 
 ## 2. 分目标方案说明
 
@@ -23,6 +23,7 @@
   - 编译与依赖：`RUSTFLAGS="-D warnings"` 零警告；`ldd` 确认 **0** GTK/GLib/Pango 链接；
   - 内存占用：测试进程 `wayland_test_max_rss_kb=11360`（**`11.09 MiB`**，远低于 `40 MB` 阈值；`weston` `15.4 MiB`）。
 - **后续桌面/硬件项**：GPU/DMA-BUF 零拷贝合成、多显示器分数缩放与物理输入法候选窗留作桌面后续跟进。
+- **架构演进备注（Wave 22B / 23A）**：上述 Wave 17 实测记录历史手写 `wayland_ffi` 传输阶段；现行代码已在 Wave 22B 替换为零 `unsafe` 官方 `wayland-client 0.31` + `wayland-protocols 0.32`，并于 Wave 23A（`0fea54b`）拆分为 `crates/forma-platform/src/linux/wayland/{mod,state,wire,tests}.rs`（`772` / `766` / `1,105` / `722` 行）。
 
 ### 2.2 Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`)
 
@@ -95,6 +96,20 @@
     - **`self-signed`**（`437,386 B`）：`verify-profile success`、`Digest verify result: true`、`verify-app success`、**`hdc install`: `msg:install bundle successfully.`**、`bm dump -n com.forma.demo`（`"appId": "com.forma.demo_"`、`"accessTokenId": 537123906`、`"apiCompatibleVersion": 12`、`"apiReleaseType": "Release"`）、**`hdc uninstall`: `msg:uninstall bundle successfully.`**；
     - **`openharmony-sdk`**（`439,085 B`，自 `UnsgnedDebugProfileTemplate.json` 提取 CA 签发叶证并经公钥匹配 + `openssl verify`）：`verify-profile success`、`Digest verify result: true`、`verify-app success`；在未先卸载 `self-signed` 同包名 `com.forma.demo` 时执行 `hdc install`，如实触发 BMS 签名校验 **`code:9568332 error: install sign info inconsistent.`**；
   - 结束后全部 5 台模拟器确认已停止（`"isRunning": "false"`）。
+- **Wave 23B AppSpawn `.hap` 进程内 `dlopen` 实测（`ceb80a3`，`dc3077d` 加固，`verified-dev-cert` / `verified-emulator`，`Mate 90 Pro`）**：
+  - 自动化脚本：`scripts/test-ohos-hap.sh`（`1,411` 行，零入仓证书/私钥，通过 `${DEVECO_STUDIO_HOME:-/Applications/DevEco-Studio.app/Contents}` 定位 DevEco，校验 `--bundle` 正则 `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$` 并以 exit `2` 拒绝非法值，传入 `--features ohos-selftest`，使用 `grep -F` 查询模拟器，并调用 `scripts/ohos-package-release.sh --gen-dev-certs --mode self-signed` 生成临时调试签名 `.hap`）。
+  - 自检导出：`crates/forma-platform/Cargo.toml` 新增非默认 `ohos-selftest = []` feature（零新增外依）；`crates/forma-platform/src/harmonyos/ffi.rs` 将 5 个共享 `selftest_*` 辅助函数门控于 `any(test, feature = "ohos-selftest")`，并将 `#[unsafe(no_mangle)] pub extern "C" fn forma_ohos_run_ffi_selftest(index: u32) -> i32` 严格门控于 `all(target_os = "linux", target_env = "ohos", feature = "ohos-selftest")`（零裸指针，函数体以 `std::panic::catch_unwind(...).unwrap_or(-2)` 隔离 panic；默认 OHOS release `cdylib` 经 `llvm-nm -D` 验证含 **`0`** 个 `forma_ohos_run_ffi_selftest` 符号）。
+  - 实测结论（API `26`，`OpenHarmony-7.0.0.130`，AppSpawn 上下文 `o:r:normal_hap:s0:...`）：
+    - `dlopen`/`dlsym`：**`3/3` OK**（`OH_ArkUI_XComponent_GetNativeWindow`、`OH_NativeWindow_NativeWindowRequestBuffer`、`OH_InputMethodProxy_NotifyCursorUpdate`）；
+    - 沙箱限制：`normal_hap` SELinux 明确拦截对包内 `libs/arm64/` 与 `cacheDir` 的 `execve`（`errno=13`），因此不能在 `normal_hap` 中直接运行独立测试二进制；
+    - 进程内 `dlopen` 运行：**`22/22` `harmonyos::*` 测试通过**（`5/5` Wave 22 `ffi` + `5/5` Wave 22 `surface` + `12/12` 既有测试，`0 failed`）；`dc3077d` 加固后复测：`DLSYM_SUMMARY ok=3/3`、`FORMA_TEST_RESULT passed=22 failed=0 exec_rc=127 sym_ok=3/3`，并干净卸载。
+  - 边界声明：模拟器与 VM 验证不替代物理实板签收（`pending-physical-board` 与 `pending-commercial-agc` 状态保持不变）。
+- **Wave 24C AppSpawn `.hap` 26 项自检实测（`0778499` / `6f49db9`，`verified-dev-cert` / `verified-emulator`，`Mate 90 Pro`）**：
+  - 符号链接核验（`0778499`）：`llvm-nm -u` 确认 `OH_CursorInfo_Create`、`OH_CursorInfo_Destroy` 与 `OH_ArkUI_AccessibilityElementInfoSetElementId` 干净链接。
+  - AppSpawn 实测（`6f49db9`，API `26`，`OpenHarmony-7.0.0.130`）：`scripts/test-ohos-hap.sh` exit `0`（`1m24s`），**`DLSYM_SUMMARY ok=5/5`**（含 `OH_CursorInfo_Create` 与 `OH_CursorInfo_Destroy`），**`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`**（全部 4 项新增 Wave 24B 测试 `ok`）；结束后经 JSON 校验确认全部 5 台模拟器干净关闭。
+- **Wave 26 Stage `XComponent` 宿主与 PC `2in1` 实测（`8583506` / `8d2745b`，`verified-dev-cert` / `verified-emulator`，`Mate 90 Pro` & `MateBook Pro`）**：
+  - `MateBook Pro` `scripts/test-ohos-hap.sh`（`8583506`）：exit `0`（`80s`），**`DLSYM_SUMMARY ok=5/5`**，**`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`**，`JS_RUNPROBE rc=0`；`forma-runtime-ts` OHOS `rquickjs/bindgen` 探测 exit `0`（`19.60s`）。
+  - `scripts/build-ohos-host.sh --sign-and-test`（`8d2745b`，打包 `libc++_shared.so` `1,262,504 B`，签名 `.hap` `~1.70 MB`）：`Mate 90 Pro`（`w=1280 h=2598 stride=5120 dark=0`）与 `MateBook Pro`（`w=2091 h=1324 stride=8364 dark=0`）均 exit `0`，输出 `FORMA_OHOS_HOST_READY rust_so=1`、`FORMA_OHOS_SURFACE_CREATED`、`FORMA_OHOS_FRAME_PRESENTED`、`FORMA_OHOS_XCOMPONENT_ONLOAD`（注：`forma_xcomponent_napi.cpp` 当前经 `OH_NativeWindow` 渲染首帧，待在 `DEPENDENCY-REGISTRY.md` 登记 `napi-ohos` 后接入完整 JS→Rust 渲染）。
 - **开源补充**：OpenHarmony `arm64_virt` QEMU 镜像适合验证底层 NAPI 与 OS 适配层，但不包含商业 HarmonyOS NEXT 的 HMAF/AGC 能力。
 - **待闭环与商业发布边界**：仍需将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH`；正式上架所需的商业 AGC 签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`（严禁入仓，**`pending-commercial-agc`**），物理 HarmonyOS 真机签收标记 **`pending-physical-board`**。
 
@@ -158,3 +173,72 @@
 > **已知说明**：
 > - `forma-platform` 的 Windows 测试已包含在全量 75 项 `forma_platform_test.exe` 运行中并通过；后续按 `windows` 过滤重跑时触发了 Parallels CLI 的 `PrlJob_GetResult: Invalid argument` 怪癖。
 > - `x86_64-pc-windows-gnu` 交叉编译发现的 `crates/forma-ax/src/live.rs:12` 未使用 `Path` 导入警告已在本分支（`feat/wave16-pd-vm-evidence`）通过 `#[cfg(unix)]` 门控修复。
+
+## 5. Wave 24C 跨平台实测增量矩阵（`6f49db9`）
+
+> **证据边界与独立审查**：提交链路 `d569306`（Wave 24A，6 文件，`+158/-4`）→ `0778499`（Wave 24B，24 文件，`+2775/-404`）→ `6f49db9`（Wave 24C-Fix，13 文件，`+754/-123`）；独立复审 `75f69d26` 结论 **`APPROVE`**（`0 Critical, 0 Important`，零生产 `unwrap`/`expect`，零个人绝对路径，根 `Cargo.lock` 未改动且 `uniffi == 0`）。虚拟机/模拟器结果不替代真实物理硅片签收（`pending-physical-board` / `pending-commercial-agc` 状态保持不变）。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| macOS `forma-render --features gpu` | `6f49db9` | **48 passed / 0 failed** | live GPU `Bgra8Unorm` WGSL blit 管线实测通过，`0 SKIPPED` |
+| macOS `forma-platform --features gpu` | `6f49db9` | **123 passed / 0 failed** | 另 `backdrop` `2/2` |
+| Windows `x86_64-pc-windows-gnu` `forma-render --features gpu` | `6f49db9` | `cargo check` exit `0`（0 warnings） | `Win32Hwnd` `wgpu::rwh` 分支编译通过 |
+| iOS `27.2` Simulator（`iPhone 18 Pro`） | `6f49db9` | **106 passed / 0 failed** | `16/16` `ios::*`（含 `ios_surface_rejects_second_open_while_window_is_active` 与 `ios_surface_reopen_after_close_presents_to_new_window`），`0` warnings |
+| HarmonyOS NEXT `Mate 90 Pro`（API `26`，`OpenHarmony-7.0.0.130`） | `6f49db9`（符号 `0778499`） | `scripts/test-ohos-hap.sh` exit `0`（`1m24s`） | `DLSYM_SUMMARY ok=5/5`（含 `OH_CursorInfo_Create` 与 `OH_CursorInfo_Destroy`）；`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`（全部 4 项 Wave 24B 新增测试 `ok`，5 台模拟器 JSON 校验干净关闭）；`llvm-nm -u` 验证 `OH_CursorInfo_Create`/`Destroy` 与 `OH_ArkUI_AccessibilityElementInfoSetElementId` 链接（`0778499`） |
+| Parallels `Windows 11` Prism `x86-64` | `6f49db9` | **101 passed / 0 failed** | `15/15` `win32::*`（`0.39s`，含 `win32_surface_ime_state_is_isolated_per_window_and_cleared_on_close`、`win32_surface_empty_preedit_followed_by_ime_end_emits_single_cancel`、`win32_surface_is_not_send_or_sync`） |
+| 最终文档后双平台 HEAD 门禁 | pending | **pending final HEAD gate** | 待 24C-Docs 提交后执行 |
+
+- **诚实顺延项**：`wgpu/dx12` 顺延至 Wave 25（离线 `Cargo.lock`/registry 缓存缺 `range-alloc`）；`forma-embedded-rpi` `'备'` 字形重生成干净顺延（`generated_font.rs` 不在 Wave 24B5 范围内）；`set_monotonic_clock_ns` 与 `web-sys/Performance` 已导出就绪，待 Wave 25 Web 宿主接线。
+
+## 6. Wave 25 跨平台实测增量矩阵（`4dfc5d1`）
+
+> **证据边界与独立审查**：提交链路 `5edc207`（Wave 25A，`8 files, +133/-11`）→ `c4819a3`（Wave 25B，`29 files, +5570/-929`）→ `4dfc5d1`（Wave 25C-Fix，`14 files, +571/-69`，关闭独立审查 `dc0f5110` 全部 `2 Critical + 6 Important + Nits`）；最终独立复审结论 **`APPROVE`**（`0 Critical, 0 Important`，根 `Cargo.lock` `uniffi == 0`）。虚拟机 / 模拟器 / `Windows 11` ARM64 Prism（转译 `x86_64`）验证**不替代**物理硅片与商业签名签收（`pending-physical-board` / `pending-commercial-agc` 不变）；下文已明确区分 debug 峰值 RSS 与 release 单窗口 RSS。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| Web `wasm32` `release-small`（`forma-shell-web-demo`） | `4dfc5d1` | **`< 1.5 MiB` 达成** | `rustc_wasm` `4,693,737 B`（`gz9 = 1,536,066 B`）；`raw_bindgen` `3,696,922 B`（**`gz9 = 1,313,706 B` / `1.25 MiB`**，低于 `1.5 MiB` `259,158 B` / `253.1 KiB`，较 Wave 24 `5,863,273 B` [`5.59 MiB`] **`-77.6%`**）；`opt_oz`（`wasm-opt -Oz`, binaryen 134）`3,280,033 B`（**`gz9 = 1,364,815 B` / `1.30 MiB`**，低于 `1.5 MiB` `208,049 B` / `203.2 KiB`） |
+| Chrome CDP `tests/e2e/e2e.mjs` + `forma-text` + `packages/forma-ts` | `4dfc5d1` | **`E2E PASS`** / **`33/0`** / **`6/0 PASS`** | `console.error=0 pageerror=0`, `full=5 partial=0 skipped=10`, `wb:theme dark -> high-contrast`, dynamic local font `true`, cross-origin/`data:` rejected `false`, `#case=selection-controls` canonicalized (`+42 ticks / 0 rebuilds / +42 skipped`)；`FuicWebHost` 5 个 `#[wasm_bindgen]` 导出就绪；`forma-text` `33/0`（default & `--no-default-features`）；`packages/forma-ts` `npm test` `6/0 PASS`（零 npm 依赖，`node --test`） |
+| `Ubuntu 26.04 ARM64` Wayland（`wayland-0` GNOME Shell） | `4dfc5d1` | **`114/0`** + workbench exit `0` | `forma-platform --features linux-wayland,fbdev --lib` **`114/0`**（含 `wayland_live_compositor_shm_roundtrip_when_display_available ... ok`）；live `forma-workbench --features linux-wayland` 输出 `1120x700` RGBA PNG（`76,099 B`），**debug 构建**峰值 RSS `182,156 kB`（`~177.9 MiB`，非 release 单窗口 RSS） |
+| macOS `forma-platform`（default & `--features gpu`） | `4dfc5d1` | **`36/0`** / **`36/0`** | VoiceOver `accessibilityParent` 经主线程 `Weak` 探针验证弱引用/零循环引用、`Role::Tab` 省略 `"0"`/`"1"`、通知与销毁清空子节点、Retina `image_size_points` 修复、`MacShellBridge::sync_window_chrome` + `drain_into` 与 `forma-workbench` 脏帧循环/`FORMA_GPU=1` 显式回退日志 |
+| Windows `x86_64-pc-windows-gnu` 交叉编译 | `4dfc5d1` | exit `0`（0 warnings） | `forma-render --features gpu`（`wgpu/dx12` + `range-alloc v0.1.5`）与 `forma-platform --features gpu` 均零警告通过；根 `Cargo.lock` `uniffi == 0` |
+| `Windows 11` `10.0.26300` **ARM64 Prism 转译 `x86_64`** | `4dfc5d1` | **`120/0`**（`0.93s`） | `win32::*` **`27/0`**（含 `win32_surface_new_authorizes_clipboard_and_denies_file_dialog`、6 `bridge`、9 `decode`、12 `surface`）；注：Prism 为 ARM64 转译 `x86_64`，不等同于独显 DX12 真机签收 |
+| `Ubuntu 26.04 ARM64` `forma-embedded-rpi` | `4dfc5d1` | **`9/0`** + `--frames 5 --dump-ppm` | `1024x768`（`strips=48`, `evdev=11`, `font_flash=20222B`, `'备'` 重烘焙 `200/200` `missing=0` `+136 B`, debug `sustained_fps=31.40`, `2,359,312 B` P6 PPM）；`DirectBackendSink` 省 `600 KiB` @ `320x240`、`6.0 MiB` @ `1024x768` |
+| `forma-design --no-default-features --lib` & `HarmonyosSurface` | `4dfc5d1` | **`107/0`** & **`15/0`** | `use alloc::format;` 修复 `no_std` 单测；`HarmonyosSurface` 旁路队列 256 FIFO 上限 + `is_finite()` 守卫（macOS `15/0`，OHOS 测试编译通过） |
+| 最终双平台门禁（`gate.sh` + Podman Linux） | pending | **pending next step** | 将于 Wave 25 文档提交后立即执行 |
+
+- **诚实顺延至 Wave 26**：移动与鸿蒙原生宿主工程（ArkTS `XComponent` + `hvigor`、`MateBook Pro` PC `2in1`、Android Kotlin/JNI `SurfaceView` + live `rquickjs`/UniFFI、iOS SwiftPM/`UIWindowScene`/`XCFramework`/Metal `SceneDirect`）、Win32 UIA 实时树、Wayland `SceneDirect`（受限于零 `unsafe` 规则与纯 Rust `wayland-backend` 缺少 `display_ptr`/`as_ptr`）及 `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`、`examples/forma-shell-web-demo` 可选内嵌字体资源（避免默认 404 控制台告警），以及物理 RPi/桌面/移动端硅片签收。
+
+## 7. Wave 26 移动端与 HarmonyOS 原生壳层实测增量矩阵（`8583506` / `8d2745b`）
+
+> **证据边界与独立审查**：提交链路 `fa6aa14`（Wave 26A）→ `33f8f3e`（Wave 26B，`54 files, +7648/-592`）→ `8583506`（Wave 26C-Fix，`10 files, +233/-66`，关闭审查 `966c431f` 的 `2 Critical + 7 Important` 与 `arch-lint` `[pub-raw-pointer]`）→ `8d2745b`（Wave 26C-OHOS，`scripts/build-ohos-host.sh` `+13/-0`）；最终独立复审结论 **`APPROVE`**（`0 Critical / 0 Important`，根 `Cargo.lock` `uniffi == 0`）。模拟器/仿真器结果**不替代**物理硅片与商业 AGC 签收（`pending-physical-board` / `pending-commercial-agc` 不变）。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| iOS `27.2` Simulator（`iPhone 18 Pro` / Xcode `27.3` / Swift `6.4.4`） | `8583506` | **`135/0`**（`ios::*` `22/22`） | `2.30s`，0 ignored；`examples/forma-ios-host` `swift test` **`7/7`**、`iphonesimulator` Swift 6 `-typecheck` 0 warnings；Metal `SceneDirect`（`gpu_backend` drop-first）、`UITextInput`、`IosSafeInsets`、`set_scale_factor`、VoiceOver AccessKit、256 FIFO 队列 |
+| `scripts/check-ios-rquickjs.sh` & `scripts/build-ios-xcframework.sh --sim-only` | `8583506` | exit **`0`** / exit **`0`** | `forma-runtime-ts` `rquickjs/bindgen`（`aarch64-apple-ios-sim`）；`FormaUniffi.xcframework`（`libforma_uniffi.a` `42M`、`Headers/FormaUniFFIFFI.h`、`Headers/module.modulemap`、`swift/FormaUniFFI.swift`） |
+| Android 15 `pixel7_api35`（NDK `27.2.12479018`） | `8583506` | **`124/0`**（`android::*` `23/23`） | `0.48s`，0 ignored；`scripts/check-android.sh` exit **`0`**（`rquickjs/bindgen` on `aarch64-linux-android`） |
+| `scripts/check-android-run.sh`（`pixel7_api35`） | `8583506` | exit **`0`**（`1m19s`） | **10 步交互式移动 Workbench v2 PASS**；`libforma_android_e2e.so` `3,982,328 B`、`classes.dex` `14,892 B`、**`forma-e2e.apk` `4,006,416 B`（`~3.82 MiB`，`< 7 MB` 预算余 `3,333,616 B`）**、全部 4 个 `PT_LOAD` 段 `0x4000`（16 KiB）对齐、`e2e_env dark=false hc=false reduced=false accent=Some([96, 118, 172, 255])`、`e2e_safe_area top=51.8 right=0.0 bottom=24.0 left=0.0`（注：自动化运行未注入 `e2e_back`） |
+| HarmonyOS `MateBook Pro` `scripts/test-ohos-hap.sh`（API `26`） | `8583506` | exit **`0`**（`80s`） | **`DLSYM_SUMMARY ok=5/5`**、**`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`**、`JS_RUNPROBE rc=0`；`forma-ohos-napi` **`5/0`**、`forma-runtime-ts` OHOS `rquickjs/bindgen` exit **`0`**（`19.60s`） |
+| HarmonyOS `scripts/build-ohos-host.sh --sign-and-test`（`Mate 90 Pro` & `MateBook Pro`） | `8d2745b` | 双端 exit **`0`** | 打包 `libc++_shared.so` `1,262,504 B`，签名 `.hap` `~1.70 MB`；`Mate 90 Pro`：`FORMA_OHOS_HOST_READY rust_so=1`、`w=1280 h=2598 stride=5120 dark=0`、`FORMA_OHOS_XCOMPONENT_ONLOAD`；`MateBook Pro`：`FORMA_OHOS_HOST_READY rust_so=1`、`w=2091 h=1324 stride=8364 dark=0`、`FORMA_OHOS_XCOMPONENT_ONLOAD`（`forma_xcomponent_napi.cpp` 当前经 `OH_NativeWindow` 渲染首帧，待登记 `napi-ohos`） |
+| UniFFI v0.33.0 & 证据清单对齐 | `8583506` | **`29/0`** & **`20/0`** | `gen-uniffi-bindings.sh` / `build-ios-xcframework.sh` 在 `bindings/forma-uniffi` 内执行（`uniffi.toml` 生效，零宿主符号链接）；Swift `FormaUniFFI` typecheck OK、Python import OK、根 `Cargo.lock` `uniffi == 0`；8/8 `manifest.json` 标记 `historical-stage6c-snapshot` + `superseded_by`；`spec04_workbench.rs` **`20/0`** |
+| Final Dual Gate（`gate.sh` + Podman Linux） | pending | **pending next step** | 将于 Wave 26 docs 提交后立即执行 |
+
+- **Post-Wave 26 诚实遗留边界**：物理移动/桌面/RPi 硅片签收（`pending-physical-board`）、商业 AGC 正式签名（`pending-commercial-agc`）、在 `DEPENDENCY-REGISTRY.md` 登记 `napi-ohos`/`napi-derive-ohos` 以接入完整 JS→Rust HarmonyOS 渲染、Win32 UIA 实时树、Wayland GPU `SceneDirect` + `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`、`check-android-run.sh` 自动化 `e2e_back` 注入与 `preview.case_id` 打印修复、可选 `forma-shell-web-demo` 内嵌字体资源，以及可选 `libforma_ohos_host.so` `-static-libstdc++`。
+
+## 8. Wave 27 跨平台实测增量矩阵（`796905d`）
+
+> **证据边界与独立审查**：提交链路 `f10caa4`（Wave 27A：`windows-sys` COM 特性 + 计划，`Cargo.lock` 未改动）→ `9b2df5a`（Wave 27B，`24 files, +3523/-333`）→ `796905d`（Wave 27C-Fix，`3 files, +61/-10`，关闭审查 `1548e4ea` 全部 `2 Important + 1 Nit`）；最终独立复审 **`APPROVE`**（`0 Critical / 0 Important`）。虚拟机 / 模拟器 / ARM64 Prism 转译结果**不替代**物理硅片与商业 AGC 签收（`pending-physical-board` / `pending-commercial-agc`）。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| HarmonyOS `Mate 90 Pro`（API `26` 模拟器） | `796905d` | exit **`0`**（`41s`） | 签名 `.hap` `10,626,858 B`（含 `forma-platform` 默认特性嵌入 `libforma_ohos_napi.so` `10,044,256 B` [`~10.0 MB` / `9.58 MiB`] 的 Latin+CJK 字体；`-static-libstdc++` 无 `libc++_shared.so`，`libforma_ohos_host.so` 省 `845 KiB`）；**`FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend w=1280 h=2598 stride=5120 dark=0 ax=3`** |
+| HarmonyOS `MateBook Pro`（API `26` `2in1` 模拟器） | `796905d` | exit **`0`**（`56s`，重试 1 次） | 第 1 次遭遇瞬态模拟器/`hdc` 掉线，重试通过；签名 `.hap` `10,626,893 B`；**`FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend w=2090 h=1324 stride=8360 dark=0 ax=3`**；`forma-ohos-napi` 宿主机单测 **`6/0`** |
+| Windows `x86_64-pc-windows-gnu` 交叉编译 | `796905d` | exit **`0`**（0 warnings） | `forma-render --features gpu`、`forma-platform --features gpu` 均 exit `0` / 0 warnings；`forma-workbench` `x86_64-pc-windows-gnu` exit `0` |
+| `Windows 11` `10.0.26300` **ARM64 Prism 转译 `x86_64`** | `796905d` | **`140/0`**（`0.72s`） | **`win32::*` `36/0`**（`0.09s`），全部 6 个目标 COM `IRawElementProviderSimple`/AccessKit/`Win32ShellBridge` 测试 `ok`（macOS `win32` **`20/0`**）；注：Prism 为 ARM64 转译 `x86_64`，不等同于物理 x64/DX12 真机签收 |
+| macOS `forma-workbench` `SceneDirect` + HiDPI | `796905d` | **`6/0`** / **`20/0`** / PNG exit `0` | `forma-workbench --features gpu` **`6/0`**、`spec04_workbench` **`20/0`**；live `FORMA_GPU=1` exit `0`，`1120×700` PNG（`82,502 B`）；Metal `CAMetalLayer` 已挂载，因后台/无头窗口返回 `acquire failed: Occluded` 优雅回退至 `CpuPixels`（不宣称非遮挡 swapchain 直呈成功） |
+| Android 15 `pixel7_api35`（`scripts/check-android-run.sh`） | `796905d` | exit **`0`**（`74s`） | **`e2e_back count=1`**、`extracted ax-tree.json: 27 shell nodes, case=ergonomic-form-card`、**`forma-e2e.apk` `4,010,512 B`（低于 `< 7 MB` 预算 `3,329,520 B`）**、4× `0x4000` 16 KiB `PT_LOAD`、`[android-e2e] PASS: e2e_input=9` |
+| Web `scripts/check-web-e2e.sh` & `packages/forma-ts` | `796905d` | exit **`0`**（`30s`） & **`6/0`** | `raw_gz9 = 1,313,699 B`（余量 `259,165 B`）、`opt_gz9 = 1,364,810 B`（余量 `208,054 B`）、`E2E PASS`、裸 `/` 0 errors/404s、`formaLoadFont` 加固、`#case=selection-controls` `rebuilds_700ms=0` |
+| iOS & 跨平台脚本基础设施 | `796905d` | 0 warnings / **`8/8`** | `surface_core.rs` 全 5 目标零警告（含 `aarch64-apple-ios-sim --features gpu` 0 warnings）；Swift `Int.min`/半代理对修复（`swift test` **`8/8`**）；`scripts/cross-check.sh` 统一 Podman `-v forma-cc-target:/target -e CARGO_TARGET_DIR=/target`；`scripts/check-ios-rquickjs.sh` POSIX `shlex` 单引号转义 |
+| Final Dual Gate（`gate.sh` + Podman） | pending | **pending next step** | 将于 Wave 27 docs 提交后立即执行 |
+
+- **Post-Wave 27 诚实遗留边界**：物理移动/桌面/RPi 硅片签收（`pending-physical-board`）、商业 AGC 正式签名（`pending-commercial-agc`）、`napi-ohos`/`napi-derive-ohos` 登记以打通 JS→Rust 直接 NAPI 绑定（及可选默认特性解耦将 `forma-ohos-napi` `.hap` 由 ~10 MB 缩至 `<2 MB`）、`gpu_window.rs` 将 `Occluded` 视为瞬态而非永久回退 CPU、Wayland GPU `SceneDirect`，以及非遮挡原生桌面 GPU 交互验收。

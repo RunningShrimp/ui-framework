@@ -3,6 +3,7 @@ name = "forma-parity"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "双前端对拍:Forma-TS 与 Forma-Rust 声明/补丁/渲染一致性的清单式测试"
 publish = false
 

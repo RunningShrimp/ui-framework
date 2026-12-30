@@ -259,7 +259,7 @@ impl Surface for LinuxSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.core.close_window(id) {
+        if let Some(window) = self.core.close_window_checked(id, "Linux")? {
             window.handle.destroy();
         }
         Ok(())
@@ -288,10 +288,7 @@ impl Surface for LinuxSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS
-            | PlatformCapabilities::MULTI_WINDOW
-            | PlatformCapabilities::IME
-            | PlatformCapabilities::ACCESSIBILITY
+        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
     }
 }
 

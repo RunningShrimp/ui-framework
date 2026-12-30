@@ -86,7 +86,7 @@ pub(crate) fn solid_rrect(
 pub(crate) fn icon_paint(id: IconId, color_role: ColorRole) -> CustomPaint {
     CustomPaint::Dynamic(Arc::new(move |rect, _theme, tokens| {
         let rgba = tokens.get(color_role);
-        IconRegistry::with_builtins()
+        IconRegistry::builtins()
             .to_scene_item(id, rect, rgba, None)
             .into_iter()
             .collect()

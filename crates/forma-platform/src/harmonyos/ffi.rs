@@ -16,21 +16,17 @@ use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
 use crate::harmonyos::ime_a11y::{
-    ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action,
+    ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
+    scale_a11y_rect_to_px,
 };
 
 /// OHOS 原生窗口句柄(不透明)。
 pub type OHNativeWindow = c_void;
 /// OHOS 原生窗口缓冲句柄(不透明)。
 pub type OHNativeWindowBuffer = c_void;
-/// OHOS XComponent 句柄(不透明)。
-pub type OHXComponent = c_void;
 
 /// `OH_NativeWindow_*` 成功码。
 pub const OH_NATIVE_WINDOW_SUCCESS: i32 = 0;
-/// `OH_NativeXComponent_GetXComponentSize` 成功码。
-#[allow(dead_code)] // pending-hardware: legacy XComponent compat symbol awaiting OHOS NDK linkage.
-pub const OH_NATIVEXCOMPONENT_RESULT_SUCCESS: i32 = 0;
 /// `PROT_READ | PROT_WRITE`。
 pub const PROT_READ_WRITE: c_int = 0x3;
 /// `MAP_SHARED`。
@@ -232,17 +228,6 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    /// 查询 XComponent 当前尺寸(已弃用;默认入口改用 `OH_ArkUI_SurfaceHolder`)。
-    #[deprecated(note = "use OH_ArkUI_SurfaceHolder APIs (SPEC-V3-03)")]
-    #[allow(dead_code)]
-    // pending-hardware: legacy compat extern declaration retained for migration.
-    pub fn OH_NativeXComponent_GetXComponentSize(
-        component: *mut OHXComponent,
-        window: *mut OHNativeWindow,
-        width: *mut u64,
-        height: *mut u64,
-    ) -> i32;
-
     /// POSIX `mmap`。
     pub fn mmap(
         addr: *mut c_void,
@@ -250,7 +235,7 @@ unsafe extern "C" {
         prot: c_int,
         flags: c_int,
         fd: c_int,
-        offset: isize,
+        offset: i64,
     ) -> *mut c_void;
 
     /// POSIX `munmap`。
@@ -269,76 +254,14 @@ unsafe extern "C" {
 
 /// `OH_ArkUI_SurfaceHolder` 不透明句柄。
 pub type ArkUISurfaceHolder = c_void;
-/// `OH_ArkUI_SurfaceCallback` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceCallback externs on OHOS SDK.
-pub type ArkUISurfaceCallback = c_void;
-/// `ArkUI_NodeHandle` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceHolder externs on OHOS SDK.
-pub type ArkUINodeHandle = c_void;
-/// `VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS` 常量。
-#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
-pub const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1_000_685_000;
-
-/// `VkSurfaceCreateInfoOHOS` ABI 结构(对齐 Vulkan `VK_OHOS_surface` 规范)。
-#[repr(C)]
-#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
-pub struct VkSurfaceCreateInfoOHOS {
-    /// 结构类型(`VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS`)。
-    pub s_type: i32,
-    /// 扩展链表指针。
-    pub p_next: *const c_void,
-    /// 保留标志位。
-    pub flags: u32,
-    /// 目标 `OHNativeWindow` 指针。
-    pub window: *mut OHNativeWindow,
-}
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ace_ndk.z")]
 unsafe extern "C" {
-    /// 为 XComponent 节点创建 `OH_ArkUI_SurfaceHolder`。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_Create(node: *mut ArkUINodeHandle) -> *mut ArkUISurfaceHolder;
-    /// 释放 `OH_ArkUI_SurfaceHolder`。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_Dispose(holder: *mut ArkUISurfaceHolder);
-    /// 向 `OH_ArkUI_SurfaceHolder` 注册生命周期回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_AddSurfaceCallback(
-        holder: *mut ArkUISurfaceHolder,
-        callback: *mut ArkUISurfaceCallback,
-    ) -> i32;
-    /// 获取底层 `OHNativeWindow`。
-    pub fn OH_ArkUI_SurfaceHolder_GetNativeWindow(
+    /// 获取底层 `OHNativeWindow`(API 19+ 符号名为 `OH_ArkUI_XComponent_GetNativeWindow`)。
+    pub fn OH_ArkUI_XComponent_GetNativeWindow(
         holder: *mut ArkUISurfaceHolder,
     ) -> *mut OHNativeWindow;
-
-    /// 创建表面生命周期回调对象。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_Create() -> *mut ArkUISurfaceCallback;
-    /// 释放表面生命周期回调对象。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_Dispose(callback: *mut ArkUISurfaceCallback);
-    /// 绑定 `OnSurfaceCreated` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceCreatedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
-    );
-    /// 绑定 `OnSurfaceChanged` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceChangedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<
-            unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder, width: u64, height: u64),
-        >,
-    );
-    /// 绑定 `OnSurfaceDestroyed` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceDestroyedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
-    );
 }
 
 /// 探测给定 `OHNativeWindow` 是否满足 `VK_OHOS_SURFACE` 建面条件。
@@ -370,7 +293,7 @@ pub unsafe fn surface_holder_native_window(
         return None;
     }
     // SAFETY: 调用方保证 `holder` 有效;返回空指针时 `window_handle_from_raw` 返回 `None`。
-    let raw = unsafe { OH_ArkUI_SurfaceHolder_GetNativeWindow(holder) };
+    let raw = unsafe { OH_ArkUI_XComponent_GetNativeWindow(holder) };
     // SAFETY: 透传有效性契约至 `window_handle_from_raw`。
     unsafe { window_handle_from_raw(raw) }
 }
@@ -381,63 +304,85 @@ pub unsafe fn surface_holder_native_window(
 
 /// `OH_InputMethod` 控制器不透明句柄。
 pub type InputMethodProxy = c_void;
-/// `OH_ArkUI_AccessibilityProvider` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by async a11y provider extern on OHOS SDK.
-pub type ArkUIAccessibilityProvider = c_void;
+/// `InputMethod_CursorInfo` 不透明句柄(由 `OH_CursorInfo_Create` 分配,`OH_CursorInfo_Destroy` 释放)。
+pub type InputMethodCursorInfo = c_void;
 /// `ArkUI_AccessibilityElementInfo` 不透明句柄。
 pub type ArkUIAccessibilityElementInfo = c_void;
 
-/// OHOS `InputMethod_CursorInfo` ABI 结构。
-#[repr(C)]
-pub struct OhosCursorInfo {
-    /// 左边缘(px/vp)。
-    pub left: f64,
-    /// 顶边缘(px/vp)。
-    pub top: f64,
-    /// 光标宽。
-    pub width: f64,
-    /// 光标高。
-    pub height: f64,
-}
-
-/// OHOS `ArkUI_Rect` 无障碍矩形 ABI 结构。
+/// OHOS `ArkUI_AccessibleRect` 无障碍矩形 ABI 结构(单位:物理 `px`)。
 #[repr(C)]
 pub struct ArkUIA11yRect {
-    /// 左 X。
+    /// 左 X(px)。
     pub left_top_x: i32,
-    /// 顶 Y。
+    /// 顶 Y(px)。
     pub left_top_y: i32,
-    /// 右下 X。
+    /// 右下 X(px)。
     pub right_bottom_x: i32,
-    /// 右下 Y。
+    /// 右下 Y(px)。
     pub right_bottom_y: i32,
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+struct CursorInfoGuard(*mut InputMethodCursorInfo);
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+impl CursorInfoGuard {
+    fn new(rect: &ImeCursorRect) -> Result<Self, FormaError> {
+        // SAFETY: `OH_CursorInfo_Create` accepts plain `f64` values and returns NULL on failure.
+        let ptr = unsafe {
+            OH_CursorInfo_Create(
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            )
+        };
+        if ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_CursorInfo_Create 返回空指针".to_owned(),
+            });
+        }
+        Ok(Self(ptr))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+impl Drop for CursorInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `OH_CursorInfo_Create` and is uniquely owned here.
+            unsafe { OH_CursorInfo_Destroy(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ohinputmethod")]
 unsafe extern "C" {
-    /// 通知系统显示软键盘。
-    #[allow(dead_code)]
-    // pending-hardware: awaits live OH_InputMethod session hookup on device.
-    pub fn OH_InputMethodProxy_ShowKeyboard(proxy: *mut InputMethodProxy) -> i32;
-    /// 通知系统隐藏软键盘。
-    #[allow(dead_code)]
-    // pending-hardware: awaits live OH_InputMethod session hookup on device.
-    pub fn OH_InputMethodProxy_HideKeyboard(proxy: *mut InputMethodProxy) -> i32;
-    /// 上报最新光标位置以驱动候选窗定位。
+    /// 创建不透明 `InputMethod_CursorInfo` 实例(对齐 `inputmethod_cursor_info_capi.h`)。
+    pub fn OH_CursorInfo_Create(
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+    ) -> *mut InputMethodCursorInfo;
+    /// 销毁 `InputMethod_CursorInfo` 实例。
+    pub fn OH_CursorInfo_Destroy(cursor_info: *mut InputMethodCursorInfo);
+    /// 上报最新光标位置以驱动候选窗定位(对齐 `inputmethod_inputmethod_proxy_capi.h`)。
     pub fn OH_InputMethodProxy_NotifyCursorUpdate(
         proxy: *mut InputMethodProxy,
-        cursor_info: *const OhosCursorInfo,
+        cursor_info: *mut InputMethodCursorInfo,
     ) -> i32;
 }
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ace_ndk.z")]
 unsafe extern "C" {
-    /// 设置无障碍元素唯一 ID。
+    /// 设置无障碍元素唯一 ID(对齐 `native_interface_accessibility.h` 的 `int32_t`)。
     pub fn OH_ArkUI_AccessibilityElementInfoSetElementId(
         element: *mut ArkUIAccessibilityElementInfo,
-        element_id: i64,
+        element_id: i32,
     ) -> i32;
     /// 设置无障碍元素组件类型字符串。
     pub fn OH_ArkUI_AccessibilityElementInfoSetComponentType(
@@ -459,22 +404,14 @@ unsafe extern "C" {
         element: *mut ArkUIAccessibilityElementInfo,
         enabled: bool,
     ) -> i32;
-    /// 设置屏幕空间矩形。
+    /// 设置屏幕空间矩形(物理 `px`)。
     pub fn OH_ArkUI_AccessibilityElementInfoSetScreenRect(
         element: *mut ArkUIAccessibilityElementInfo,
-        rect: *const ArkUIA11yRect,
+        rect: *mut ArkUIA11yRect,
     ) -> i32;
-    /// 向无障碍服务异步发送事件通知。
-    #[allow(dead_code)]
-    // pending-hardware: awaits OH_ArkUI_AccessibilityProvider callback registration on device.
-    pub fn OH_ArkUI_SendAccessibilityAsyncEvent(
-        provider: *mut ArkUIAccessibilityProvider,
-        event_info: *mut c_void,
-        callback: Option<unsafe extern "C" fn(error_code: i32)>,
-    );
 }
 
-/// 将安全 [`ImeCursorRect`] 同步给 `OH_InputMethodProxy`。
+/// 将安全 [`ImeCursorRect`] 经 `OH_CursorInfo_Create` 同步给 `OH_InputMethodProxy`。
 ///
 /// # Safety
 /// 调用方须保证 `proxy` 指向有效的 `InputMethodProxy`。
@@ -489,14 +426,9 @@ pub unsafe fn notify_ime_cursor_update(
         });
     }
     rect.validate()?;
-    let info = OhosCursorInfo {
-        left: f64::from(rect.x),
-        top: f64::from(rect.y),
-        width: f64::from(rect.width),
-        height: f64::from(rect.height),
-    };
-    // SAFETY: `proxy` 非空且由调用方保活,`info` 在本次调用期间驻留栈上。
-    let rc = unsafe { OH_InputMethodProxy_NotifyCursorUpdate(proxy, &info) };
+    let guard = CursorInfoGuard::new(rect)?;
+    // SAFETY: `proxy` 非空且由调用方保活,`guard.0` 由 `OH_CursorInfo_Create` 分配并在作用域结束时销毁。
+    let rc = unsafe { OH_InputMethodProxy_NotifyCursorUpdate(proxy, guard.0) };
     if rc != 0 {
         return Err(FormaError::InvalidOperation {
             reason: format!("OH_InputMethodProxy_NotifyCursorUpdate 失败({rc})"),
@@ -505,7 +437,7 @@ pub unsafe fn notify_ime_cursor_update(
     Ok(())
 }
 
-/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`。
+/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`(按 `scale_factor = 1.0`)。
 ///
 /// # Safety
 /// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
@@ -514,9 +446,34 @@ pub unsafe fn write_ohos_a11y_element(
     target: *mut ArkUIAccessibilityElementInfo,
     el: &OhosA11yElement,
 ) -> Result<(), FormaError> {
+    // SAFETY: 透传调用方的 `target` 有效性契约。
+    unsafe { write_ohos_a11y_element_scaled(target, el, 1.0) }
+}
+
+/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`,并按 `scale_factor`
+/// 将逻辑 dp 矩形换算为物理 `px`。
+///
+/// # Safety
+/// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub unsafe fn write_ohos_a11y_element_scaled(
+    target: *mut ArkUIAccessibilityElementInfo,
+    el: &OhosA11yElement,
+    scale_factor: f32,
+) -> Result<(), FormaError> {
     if target.is_null() {
         return Err(FormaError::InvalidOperation {
             reason: "ArkUIAccessibilityElementInfo 为空指针".to_owned(),
+        });
+    }
+    let element_id = packed_element_id_to_i32(el.element_id)?;
+    let scaled_rect = el
+        .rect
+        .map(|raw| scale_a11y_rect_to_px(raw, scale_factor))
+        .transpose()?;
+    if el.rect.is_none() && (!scale_factor.is_finite() || scale_factor <= 0.0) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 无障碍 scale_factor 非法({scale_factor}),必须为正有限数"),
         });
     }
     let comp =
@@ -526,22 +483,42 @@ pub unsafe fn write_ohos_a11y_element(
     let text = CString::new(el.text.as_str()).map_err(|_| FormaError::InvalidOperation {
         reason: "无障碍文本含 NUL 字节".to_owned(),
     })?;
-    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效。
-    unsafe {
-        let _ = OH_ArkUI_AccessibilityElementInfoSetElementId(target, el.element_id as i64);
-        let _ = OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr());
-        let _ = OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr());
-        let _ = OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused);
-        let _ = OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled);
-        if let Some([x, y, w, h]) = el.rect {
-            let rect = ArkUIA11yRect {
-                left_top_x: x.round() as i32,
-                left_top_y: y.round() as i32,
-                right_bottom_x: (x + w).round() as i32,
-                right_bottom_y: (y + h).round() as i32,
-            };
-            let _ = OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &rect);
+    let check_rc = |name: &str, rc: i32| -> Result<(), FormaError> {
+        if rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("{name} 失败({rc})"),
+            });
         }
+        Ok(())
+    };
+    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效,`element_id` 已校验为非负 `i32`。
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetElementId", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetElementId(target, element_id)
+    })?;
+    check_rc(
+        "OH_ArkUI_AccessibilityElementInfoSetComponentType",
+        unsafe { OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr()) },
+    )?;
+    check_rc(
+        "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText",
+        unsafe { OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr()) },
+    )?;
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetFocused", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused)
+    })?;
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetEnabled", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled)
+    })?;
+    if let Some([left_top_x, left_top_y, right_bottom_x, right_bottom_y]) = scaled_rect {
+        let mut rect = ArkUIA11yRect {
+            left_top_x,
+            left_top_y,
+            right_bottom_x,
+            right_bottom_y,
+        };
+        check_rc("OH_ArkUI_AccessibilityElementInfoSetScreenRect", unsafe {
+            OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &mut rect)
+        })?;
     }
     Ok(())
 }
@@ -570,15 +547,22 @@ pub(crate) fn wait_and_close_fence(fence_fd: i32, timeout_ms: i32) -> Result<(),
 }
 
 fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    // Preserve negative timeouts as POSIX infinite wait (`poll(..., -1)`).
+    let deadline =
+        (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
     let mut pfd = PollFd {
         fd: fence_fd,
         events: POLLIN,
         revents: 0,
     };
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let wait_ms = match deadline {
+            None => -1,
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX)
+            }
+        };
         pfd.revents = 0;
         // SAFETY: `pfd` 为栈上有效 `PollFd`,数量恒为 1。
         let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
@@ -597,7 +581,7 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(EINTR) {
-            if Instant::now() < deadline {
+            if deadline.is_none_or(|dl| Instant::now() < dl) {
                 continue;
             }
             return Err(FormaError::InvalidOperation {
@@ -607,5 +591,242 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
         return Err(FormaError::InvalidOperation {
             reason: format!("fence_fd poll 失败({err})"),
         });
+    }
+}
+
+/// 在 OHOS AppSpawn (`normal_hap`) 进程内运行单条 `harmonyos::ffi` 自检用例。
+///
+/// 仅在非默认 feature `ohos-selftest` 下导出;返回 `1` = 通过、`0` = 失败、
+/// `-1` = 索引越界、`-2` = 捕获到 panic(供 `scripts/test-ohos-hap.sh` 经 `dlopen`
+/// 在 SELinux 禁止 `execve` 的沙箱内实测 FFI 守卫)。
+#[cfg(all(target_os = "linux", target_env = "ohos", feature = "ohos-selftest"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn forma_ohos_run_ffi_selftest(index: u32) -> i32 {
+    std::panic::catch_unwind(|| {
+        let res = match index {
+            0 => selftest_wait_and_close_fence_negative_fd(),
+            1 => selftest_wait_fence_fd_negative_fd_times_out(),
+            2 => selftest_null_handle_guards(),
+            3 => selftest_dispatch_a11y_action_guards(),
+            4 => selftest_stride_and_buffer_validation(),
+            _ => return -1,
+        };
+        i32::from(res.is_ok())
+    })
+    .unwrap_or(-2)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
+fn selftest_wait_and_close_fence_negative_fd() -> Result<(), &'static str> {
+    if wait_and_close_fence(-1, 0).is_err() {
+        return Err("wait_and_close_fence(-1, 0) returned Err");
+    }
+    if wait_and_close_fence(-42, -1).is_err() {
+        return Err("wait_and_close_fence(-42, -1) returned Err");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
+fn selftest_wait_fence_fd_negative_fd_times_out() -> Result<(), &'static str> {
+    let Err(err) = wait_fence_fd(-1, 1) else {
+        return Err("wait_fence_fd(-1, 1) unexpectedly succeeded");
+    };
+    if !matches!(err, FormaError::InvalidOperation { .. }) {
+        return Err("wait_fence_fd(-1, 1) returned wrong error variant");
+    }
+    if !err.to_string().contains("超时") {
+        return Err("wait_fence_fd(-1, 1) error message missing timeout text");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
+fn selftest_null_handle_guards() -> Result<(), &'static str> {
+    let rect =
+        ImeCursorRect::new(0.0, 0.0, 2.0, 16.0).map_err(|_| "valid ImeCursorRect rejected")?;
+    let el = OhosA11yElement {
+        element_id: 1u64 << 32,
+        role: 0,
+        component_type: "Button".to_owned(),
+        text: "ok".to_owned(),
+        focused: false,
+        enabled: true,
+        checked: false,
+        expanded: false,
+        selected: false,
+        rect: Some([10.0, 20.0, 100.0, 40.0]),
+    };
+    // SAFETY: Passing null explicitly verifies the null-pointer rejection guards.
+    let (win_res, sh_res, ime_res, a11y_res, a11y_scaled_res) = unsafe {
+        (
+            window_handle_from_raw(ptr::null_mut()),
+            surface_holder_native_window(ptr::null_mut()),
+            notify_ime_cursor_update(ptr::null_mut(), &rect),
+            write_ohos_a11y_element(ptr::null_mut(), &el),
+            write_ohos_a11y_element_scaled(ptr::null_mut(), &el, 3.0),
+        )
+    };
+    if win_res.is_some() || sh_res.is_some() {
+        return Err("null handle unexpectedly returned Some");
+    }
+    if !matches!(ime_res, Err(FormaError::InvalidOperation { .. }))
+        || !matches!(a11y_res, Err(FormaError::InvalidOperation { .. }))
+        || !matches!(a11y_scaled_res, Err(FormaError::InvalidOperation { .. }))
+    {
+        return Err("null IME/a11y guard did not return InvalidOperation");
+    }
+    if !matches!(
+        probe_vulkan_ohos_surface(0),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        probe_vulkan_ohos_surface(0x1000),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("probe_vulkan_ohos_surface did not return InvalidOperation");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
+fn selftest_dispatch_a11y_action_guards() -> Result<(), &'static str> {
+    use crate::harmonyos::ime_a11y::{OhosSemanticAction, a11y_action_code};
+
+    let mapped = dispatch_a11y_action_from_capi(9, a11y_action_code::CLICK, None)
+        .map_err(|_| "CLICK mapping failed")?;
+    if a11y_action_code::CLICK != 0x10
+        || a11y_action_code::SET_TEXT != 0x4000
+        || mapped.node_id != 9
+        || mapped.action != OhosSemanticAction::Press
+    {
+        return Err("CLICK mapping mismatch");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, 0x01, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("legacy CLICK code 0x01 not rejected");
+    }
+    if packed_element_id_to_i32((9u64 << 32) | 1).ok() != Some(9)
+        || packed_element_id_to_i32(((i32::MAX as u64 + 1) << 32) | 1).is_ok()
+    {
+        return Err("packed_element_id_to_i32 guard mismatch");
+    }
+    if scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 3.0).ok() != Some([30, 60, 330, 180])
+        || scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 0.0).is_ok()
+    {
+        return Err("scale_a11y_rect_to_px guard mismatch");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, a11y_action_code::SET_TEXT, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("SET_TEXT without text not rejected");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, 0xDEAD, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("unknown a11y action code not rejected");
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_env = "ohos",
+    any(test, feature = "ohos-selftest")
+))]
+fn selftest_stride_and_buffer_validation() -> Result<(), &'static str> {
+    copy_rgba_rows_by_stride(&[], 0, 0, &mut [], 0).map_err(|_| "zero-sized copy failed")?;
+
+    let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut unaligned_dst = vec![0xCCu8; 20];
+    copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 10)
+        .map_err(|_| "unaligned stride copy failed")?;
+    if unaligned_dst[0..8] != src[0..8]
+        || unaligned_dst[8..10] != [0xCC, 0xCC]
+        || unaligned_dst[10..18] != src[8..16]
+        || unaligned_dst[18..20] != [0xCC, 0xCC]
+    {
+        return Err("unaligned stride copy corrupted bytes");
+    }
+
+    let mut aligned_dst = vec![0x55u8; 128];
+    copy_rgba_rows_by_stride(&src, 2, 2, &mut aligned_dst, 64)
+        .map_err(|_| "64-byte aligned stride copy failed")?;
+    if aligned_dst[0..8] != src[0..8]
+        || aligned_dst[64..72] != src[8..16]
+        || aligned_dst[63] != 0x55
+    {
+        return Err("64-byte aligned stride copy corrupted bytes");
+    }
+
+    if !matches!(
+        copy_rgba_rows_by_stride(&src, u32::MAX, 1, &mut aligned_dst, 64),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, u32::MAX, &mut aligned_dst, 64),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 7),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src[..15], 2, 2, &mut unaligned_dst, 10),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst[..19], 10),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("invalid stride/buffer case was not rejected");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "ohos"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn wait_and_close_fence_negative_fd_is_immediate_noop() {
+        assert_eq!(selftest_wait_and_close_fence_negative_fd(), Ok(()));
+    }
+
+    #[test]
+    fn wait_fence_fd_negative_fd_times_out_without_blocking() {
+        assert_eq!(selftest_wait_fence_fd_negative_fd_times_out(), Ok(()));
+    }
+
+    #[test]
+    fn null_handle_guards_reject_null_pointers_with_error() {
+        assert_eq!(selftest_null_handle_guards(), Ok(()));
+    }
+
+    #[test]
+    fn dispatch_a11y_action_rejects_unknown_code_and_missing_text() {
+        assert_eq!(selftest_dispatch_a11y_action_guards(), Ok(()));
+    }
+
+    #[test]
+    fn stride_and_buffer_dimension_validation_handles_alignment_edge_cases() {
+        assert_eq!(selftest_stride_and_buffer_validation(), Ok(()));
     }
 }

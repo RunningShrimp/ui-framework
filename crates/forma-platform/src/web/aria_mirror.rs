@@ -38,7 +38,7 @@ pub const fn role_to_aria(role: Role) -> &'static str {
         Role::TabPanel => "tabpanel",
         Role::Dialog => "dialog",
         Role::Image => "img",
-        Role::Text => "text",
+        Role::Text => "paragraph",
         Role::Heading => "heading",
         Role::List => "listbox",
         Role::ListItem => "option",
@@ -190,5 +190,11 @@ mod tests {
         assert_eq!(mirror[1].label, "同意");
         assert!(!mirror[1].focused);
         assert_eq!(mirror[1].checked, Some(true));
+    }
+
+    #[test]
+    fn role_to_aria_maps_text_to_valid_wai_aria_role() {
+        assert_eq!(role_to_aria(Role::Text), "paragraph");
+        assert_ne!(role_to_aria(Role::Text), "text");
     }
 }

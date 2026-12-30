@@ -3,6 +3,7 @@ name = "forma-shell-web-demo"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "FormaUI Web 端到端 Workbench v2 宿主(wasm32):WebSurface 输入 → WorkbenchApp → CanvasTarget 呈现"
 publish = false
 
@@ -18,11 +19,15 @@ test = true
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-layout = { path = "../../crates/forma-layout" }
-forma-platform = { path = "../../crates/forma-platform", default-features = false }
+forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 forma-render = { path = "../../crates/forma-render" }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
 forma-workbench = { path = "../forma-workbench", default-features = false }
+
+[features]
+default = []
+embedded-latin-font = ["forma-workbench/embedded-latin-font"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

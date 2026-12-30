@@ -59,7 +59,7 @@ flowchart LR
 | `crates/forma-platform/src/{macos,win32,web}/` | W13 (IME/剪贴板/A11y/Web 瘦身) | W12 (`CVDisplayLink`/DXGI/Wayland VSync 钩子) |
 | `crates/forma-platform/src/linux/` | W13 (Wayland/GTK4 IME/AT-SPI2) | W15 (`ffi.rs` DRM/KMS `ioctl` + `evdev` 热插拔) |
 | `crates/forma-platform/src/harmonyos/` | W14 (全量 OHOS CAPI/PC `2in1`/HMAF) | — |
-| `bindings/forma-uniffi/` & `bindings/forma-ohos-napi/` | W14 (Python wheel + ArkTS NAPI) | W13 (`dispatch_key_v2`), W16 (`publish = false` 移除) |
+| `bindings/forma-uniffi/` & `bindings/forma-ohos-napi/` | W14 (Python wheel + ArkTS NAPI) | W13 (`dispatch_key_modifiers`), W16 (`publish = false` 移除) |
 | `crates/forma-cli/` | W15 (`bake-font`), W14 (HMAF 导出) | W16 (`forma-test` Action 封装) |
 | `apps/`, `examples/forma-embedded-*`, `docs/` | W15 (硬件示例), W16 (双旗舰应用 + 文档治理) | — |
 

@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use forma_design::{PackSpec, embedded_hmi_pack};
 use forma_kernel::{FormaError, Rect, SceneItem};
 use forma_platform::linux::fbdev::{
     EmbeddedDisplayBackend, FbPixelLayout, FbdevSurface, TouchAxisCalibration,
@@ -18,13 +19,12 @@ use hmi_cjk_16::{BitmapFont, HMI_CJK_16};
 const DEFAULT_FALLBACK_WIDTH: u32 = 320;
 const DEFAULT_FALLBACK_HEIGHT: u32 = 240;
 const DEFAULT_FALLBACK_STRIDE: usize = 320 * 4;
-const CLEAR_RGBA: [u8; 4] = [12, 16, 24, 255];
-const STATUS_BAR_HEIGHT: f32 = 40.0;
 const CARD_BASE_WIDTH: f32 = 288.0;
 const CARD_BASE_HEIGHT: f32 = 160.0;
-const INDICATOR_WIDTH: f32 = 24.0;
-const INDICATOR_HEIGHT: f32 = 8.0;
-const INDICATOR_RGBA: [u8; 4] = [88, 190, 255, 255];
+const HMI_TITLE: &str = "FormaUI HMI";
+const HMI_TEMP_LINE: &str = "温度: 24C";
+const HMI_HUMIDITY_LINE: &str = "湿度: 52%";
+const HMI_DEVICE_LINE: &str = "设备: OK";
 const CSV_HEADER: &str =
     "frame_idx,vblank_seq,monotonic_ms,frame_dt_ms,evdev_attached,evdev_events";
 
@@ -253,6 +253,23 @@ fn parse_pointer_coords_debug(debug_repr: &str) -> Option<(f32, f32)> {
     Some((x?, y?))
 }
 
+struct DirectBackendSink<'a> {
+    backend: &'a mut EmbeddedDisplayBackend,
+}
+
+impl DisplaySink for DirectBackendSink<'_> {
+    fn flush_strip(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<(), FormaError> {
+        self.backend.present_rgba_strip(x, y, width, height, pixels)
+    }
+}
+
 struct RgbaFrameSink {
     width: u16,
     rgba: Vec<u8>,
@@ -336,37 +353,50 @@ fn push_baked_text(items: &mut Vec<SceneItem>, x: f32, y: f32, text: &str, color
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn build_hmi_scene(width: u16, height: u16) -> Vec<SceneItem> {
-    build_hmi_scene_frame(width, height, 0)
+fn build_hmi_scene(width: u16, height: u16, pack: &PackSpec) -> Vec<SceneItem> {
+    build_hmi_scene_frame(width, height, 0, pack)
 }
 
-fn build_hmi_scene_frame(width: u16, height: u16, frame_idx: usize) -> Vec<SceneItem> {
+fn build_hmi_scene_frame(
+    width: u16,
+    height: u16,
+    frame_idx: usize,
+    pack: &PackSpec,
+) -> Vec<SceneItem> {
+    let colors = pack.dark.colors;
+    let spacing = pack.dark.spacing;
+    let xs = f32::from(spacing.xs);
+    let sm = f32::from(spacing.sm);
+    let md = f32::from(spacing.md);
+    let lg = f32::from(spacing.lg);
+    let border_w = f32::from(pack.dark.border_width);
+
     let w = f32::from(width);
     let h = f32::from(height);
-    let bar_h = STATUS_BAR_HEIGHT.min(h);
+    let bar_h = (lg * 2.0).min(h);
     let avail_h = (h - bar_h).max(0.0);
 
-    // Preserve 16px side breathing room at 320x240 and center the base 288x160 card on larger modes.
-    let card_w = CARD_BASE_WIDTH.min(if w > 32.0 { w - 32.0 } else { w });
-    let card_h = CARD_BASE_HEIGHT.min(if avail_h > 32.0 {
-        avail_h - 32.0
+    // Keep DLP `md` breathing room at 320x240 and center the 288x160 card on larger modes.
+    let card_w = CARD_BASE_WIDTH.min(if w > md * 2.0 { w - md * 2.0 } else { w });
+    let card_h = CARD_BASE_HEIGHT.min(if avail_h > md * 2.0 {
+        avail_h - md * 2.0
     } else {
         avail_h
     });
     let card_x = ((w - card_w) * 0.5).max(0.0);
     let card_y = bar_h + ((avail_h - card_h) * 0.5).max(0.0);
 
-    let header_x = if w >= 40.0 { 20.0 } else { 0.0 };
+    let header_x = if w >= lg * 2.0 { lg } else { 0.0 };
     let header_y = ((bar_h - 16.0) * 0.5).max(0.0);
 
-    let text_x = card_x + 16.0_f32.min(card_w * 0.1);
-    let line_step = (card_h * 0.25).min(40.0);
+    let text_x = card_x + lg.min(card_w * 0.1);
+    let line_step = (card_h * 0.25).min(lg * 2.0);
     let line_y0 = card_y + (card_h - line_step * 2.0 - 16.0).max(0.0) * 0.5;
 
-    let indicator_h = INDICATOR_HEIGHT.min(card_h);
-    let indicator_w = INDICATOR_WIDTH.min(card_w);
-    let indicator_y =
-        (card_y + card_h - 16.0).clamp(card_y, card_y + (card_h - indicator_h).max(0.0));
+    let indicator_h = sm.min(card_h);
+    let indicator_w = (lg + xs).min(card_w);
+    let indicator_y = (card_y + card_h - sm - indicator_h)
+        .clamp(card_y, card_y + (card_h - indicator_h).max(0.0));
     let max_offset = (card_w - indicator_w).max(0.0);
     let raw_offset = u8::try_from((frame_idx % 64) * 3).unwrap_or(0);
     let indicator_x = card_x + f32::from(raw_offset).min(max_offset);
@@ -379,7 +409,7 @@ fn build_hmi_scene_frame(width: u16, height: u16, frame_idx: usize) -> Vec<Scene
                 width: w,
                 height: bar_h,
             },
-            rgba: [24, 34, 52, 255],
+            rgba: colors.elevated,
             clip: None,
         },
         SceneItem::Rect {
@@ -389,61 +419,69 @@ fn build_hmi_scene_frame(width: u16, height: u16, frame_idx: usize) -> Vec<Scene
                 width: card_w,
                 height: card_h,
             },
-            rgba: [28, 38, 56, 255],
-            clip: None,
-        },
-        SceneItem::Rect {
-            rect: Rect {
-                x: indicator_x,
-                y: indicator_y,
-                width: indicator_w,
-                height: indicator_h,
-            },
-            rgba: INDICATOR_RGBA,
+            rgba: colors.border,
             clip: None,
         },
     ];
-    push_baked_text(
-        &mut items,
-        header_x,
-        header_y,
-        "FormaUI HMI",
-        [235, 242, 255, 255],
-    );
-    push_baked_text(
-        &mut items,
-        text_x,
-        line_y0,
-        "温度: 24C",
-        [120, 210, 255, 255],
-    );
+    if border_w > 0.0 && card_w > border_w * 2.0 && card_h > border_w * 2.0 {
+        items.push(SceneItem::Rect {
+            rect: Rect {
+                x: card_x + border_w,
+                y: card_y + border_w,
+                width: card_w - border_w * 2.0,
+                height: card_h - border_w * 2.0,
+            },
+            rgba: colors.surface,
+            clip: None,
+        });
+    } else {
+        items.push(SceneItem::Rect {
+            rect: Rect {
+                x: card_x,
+                y: card_y,
+                width: card_w,
+                height: card_h,
+            },
+            rgba: colors.surface,
+            clip: None,
+        });
+    }
+    items.push(SceneItem::Rect {
+        rect: Rect {
+            x: indicator_x,
+            y: indicator_y,
+            width: indicator_w,
+            height: indicator_h,
+        },
+        rgba: colors.accent,
+        clip: None,
+    });
+    push_baked_text(&mut items, header_x, header_y, HMI_TITLE, colors.text);
+    push_baked_text(&mut items, text_x, line_y0, HMI_TEMP_LINE, colors.accent);
     push_baked_text(
         &mut items,
         text_x,
         line_y0 + line_step,
-        "湿度: 52%",
-        [140, 240, 190, 255],
+        HMI_HUMIDITY_LINE,
+        pack.dark_ext.success,
     );
     push_baked_text(
         &mut items,
         text_x,
         line_y0 + line_step * 2.0,
-        "设备: OK",
-        [240, 245, 255, 255],
+        HMI_DEVICE_LINE,
+        colors.text,
     );
     items
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn render_hmi_frame(width: u16, height: u16) -> Result<(Vec<u8>, usize), FormaError> {
-    render_hmi_frame_at(width, height, 0)
-}
-
-fn render_hmi_frame_at(
+fn render_hmi_frame_to_sink(
     width: u16,
     height: u16,
     frame_idx: usize,
-) -> Result<(Vec<u8>, usize), FormaError> {
+    pack: &PackSpec,
+    sink: &mut impl DisplaySink,
+) -> Result<usize, FormaError> {
     if width == 0 || height == 0 {
         return Err(invalid_op(format!(
             "HMI 渲染尺寸必须大于零: {width}x{height}"
@@ -456,15 +494,38 @@ fn render_hmi_frame_at(
         strip_height,
         format: PixelFormat::Rgba8888,
     });
-    let mut sink = RgbaFrameSink::new(width, height);
-    let items = build_hmi_scene_frame(width, height, frame_idx);
-    let stats = renderer.render_items(&items, CLEAR_RGBA, None, &mut sink)?;
-    let strips_rendered = usize::try_from(stats.strips_rendered).map_err(|_| {
+    let items = build_hmi_scene_frame(width, height, frame_idx, pack);
+    let stats = renderer.render_items(&items, pack.dark.colors.background, None, sink)?;
+    usize::try_from(stats.strips_rendered).map_err(|_| {
         invalid_op(format!(
             "条带数量超出 usize 范围: {}",
             stats.strips_rendered
         ))
-    })?;
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn render_hmi_frame(
+    width: u16,
+    height: u16,
+    pack: &PackSpec,
+) -> Result<(Vec<u8>, usize), FormaError> {
+    render_hmi_frame_at(width, height, 0, pack)
+}
+
+fn render_hmi_frame_at(
+    width: u16,
+    height: u16,
+    frame_idx: usize,
+    pack: &PackSpec,
+) -> Result<(Vec<u8>, usize), FormaError> {
+    if width == 0 || height == 0 {
+        return Err(invalid_op(format!(
+            "HMI 渲染尺寸必须大于零: {width}x{height}"
+        )));
+    }
+    let mut sink = RgbaFrameSink::new(width, height);
+    let strips_rendered = render_hmi_frame_to_sink(width, height, frame_idx, pack, &mut sink)?;
     Ok((sink.rgba, strips_rendered))
 }
 
@@ -513,6 +574,7 @@ fn main() -> Result<(), FormaError> {
     #[cfg(not(target_os = "linux"))]
     let _ = default_cal;
 
+    let pack = embedded_hmi_pack();
     let mut samples = Vec::with_capacity(args.frames);
     let mut evdev_events_total = 0usize;
     let mut evdev_min_attached: Option<usize> = None;
@@ -526,14 +588,22 @@ fn main() -> Result<(), FormaError> {
 
     for frame_idx in 0..args.frames {
         let frame_start = Instant::now();
-        let (rgba, strips_rendered) = render_hmi_frame_at(render_w, render_h, frame_idx)?;
-        last_strips_rendered = strips_rendered;
-        if frame_idx == 0
+        let (strips_rendered, seq) = if frame_idx == 0
             && let Some(ppm_path) = args.dump_ppm_path.as_deref()
         {
+            let (rgba, strips) = render_hmi_frame_at(render_w, render_h, frame_idx, &pack)?;
             write_ppm_p6(ppm_path, render_w, render_h, &rgba)?;
-        }
-        let seq = backend.present_rgba(disp_w, disp_h, &rgba)?;
+            let seq = backend.present_rgba(disp_w, disp_h, &rgba)?;
+            (strips, seq)
+        } else {
+            let mut sink = DirectBackendSink {
+                backend: &mut backend,
+            };
+            let strips = render_hmi_frame_to_sink(render_w, render_h, frame_idx, &pack, &mut sink)?;
+            let seq = backend.flush_frame()?;
+            (strips, seq)
+        };
+        last_strips_rendered = strips_rendered;
         let frame_done = Instant::now();
 
         let elapsed = t0.elapsed();
@@ -634,38 +704,96 @@ mod tests {
 
     use super::*;
 
-    fn count_foreground_pixels(rgba: &[u8]) -> usize {
+    fn count_foreground_pixels(rgba: &[u8], background: [u8; 4]) -> usize {
         rgba.as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px != CLEAR_RGBA)
+            .filter(|px| **px != background)
             .count()
     }
 
     #[test]
+    fn baked_font_covers_bei_and_all_hmi_labels() {
+        assert!(
+            HMI_CJK_16.glyph('备').is_some(),
+            "HMI_CJK_16 must contain '备' (U+5907)"
+        );
+        for label in [HMI_TITLE, HMI_TEMP_LINE, HMI_HUMIDITY_LINE, HMI_DEVICE_LINE] {
+            for ch in label.chars().filter(|c| *c != ' ') {
+                assert!(
+                    HMI_CJK_16.glyph(ch).is_some(),
+                    "missing glyph '{ch}' (U+{:04X}) in label \"{label}\"",
+                    u32::from(ch)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn render_hmi_frame_320x240_produces_exact_rgba_and_foreground_pixels() {
-        let (rgba, strips) = render_hmi_frame(320, 240).unwrap();
+        let pack = embedded_hmi_pack();
+        let (rgba, strips) = render_hmi_frame(320, 240, &pack).unwrap();
         assert_eq!(rgba.len(), 320 * 240 * 4);
         assert_eq!(strips, 24);
-        assert!(count_foreground_pixels(&rgba) > 0);
+        assert!(count_foreground_pixels(&rgba, pack.dark.colors.background) > 0);
     }
 
     #[test]
     fn render_hmi_frame_1024x768_produces_exact_rgba_and_foreground_pixels() {
-        let (rgba, strips) = render_hmi_frame(1024, 768).unwrap();
+        let pack = embedded_hmi_pack();
+        let (rgba, strips) = render_hmi_frame(1024, 768, &pack).unwrap();
         assert_eq!(rgba.len(), 1024 * 768 * 4);
         assert_eq!(strips, 48);
-        assert!(count_foreground_pixels(&rgba) > 0);
+        assert!(count_foreground_pixels(&rgba, pack.dark.colors.background) > 0);
+    }
+
+    #[test]
+    fn direct_backend_sink_matches_rgba_frame_sink_pixel_for_pixel() {
+        let pack = embedded_hmi_pack();
+        for frame_idx in [0, 3] {
+            let (rgba, rgba_strips) = render_hmi_frame_at(320, 240, frame_idx, &pack).unwrap();
+            let mut expected_xrgb = Vec::with_capacity(rgba.len());
+            for px in rgba.as_chunks::<4>().0 {
+                expected_xrgb.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+            }
+
+            let fb = FbdevSurface::from_memory(320, 240, 320 * 4, FbPixelLayout::Xrgb8888).unwrap();
+            let mut backend = EmbeddedDisplayBackend::Fbdev(fb);
+            let mut sink = DirectBackendSink {
+                backend: &mut backend,
+            };
+            let direct_strips =
+                render_hmi_frame_to_sink(320, 240, frame_idx, &pack, &mut sink).unwrap();
+            assert_eq!(backend.flush_frame().unwrap(), 0);
+            assert_eq!(direct_strips, rgba_strips);
+
+            let EmbeddedDisplayBackend::Fbdev(fb) = backend else {
+                panic!("expected Fbdev backend");
+            };
+            let mem = fb.memory().unwrap();
+            assert_eq!(mem, expected_xrgb.as_slice());
+
+            // Top-left status bar uses `elevated`; bottom-left corner uses `background` in XRGB8888.
+            let elev = pack.dark.colors.elevated;
+            assert_eq!(&mem[0..4], &[elev[2], elev[1], elev[0], 0xFF]);
+            let bg = pack.dark.colors.background;
+            let bottom_left = 239 * 320 * 4;
+            assert_eq!(
+                &mem[bottom_left..bottom_left + 4],
+                &[bg[2], bg[1], bg[0], 0xFF]
+            );
+        }
     }
 
     #[test]
     fn render_hmi_frame_rejects_zero_dimensions() {
+        let pack = embedded_hmi_pack();
         assert!(matches!(
-            render_hmi_frame(0, 240),
+            render_hmi_frame(0, 240, &pack),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            render_hmi_frame(320, 0),
+            render_hmi_frame(320, 0, &pack),
             Err(FormaError::InvalidOperation { .. })
         ));
     }
@@ -733,16 +861,17 @@ mod tests {
 
     #[test]
     fn render_hmi_frame_at_animates_consecutive_frames() {
+        let pack = embedded_hmi_pack();
         assert_eq!(
-            build_hmi_scene(320, 240),
-            build_hmi_scene_frame(320, 240, 0)
+            build_hmi_scene(320, 240, &pack),
+            build_hmi_scene_frame(320, 240, 0, &pack)
         );
-        let f0 = render_hmi_frame_at(320, 240, 0).unwrap();
-        let f1 = render_hmi_frame_at(320, 240, 1).unwrap();
+        let f0 = render_hmi_frame_at(320, 240, 0, &pack).unwrap();
+        let f1 = render_hmi_frame_at(320, 240, 1, &pack).unwrap();
         assert_eq!(f0.1, 24);
         assert_eq!(f1.1, 24);
         assert_ne!(f0.0, f1.0);
-        assert_eq!(f0, render_hmi_frame(320, 240).unwrap());
+        assert_eq!(f0, render_hmi_frame(320, 240, &pack).unwrap());
     }
 
     #[test]

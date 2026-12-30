@@ -3,6 +3,7 @@ name = "forma-android-e2e"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "FormaUI Android NativeActivity E2E cdylib 宿主(从 forma-platform 拆出,ADR-018)"
 publish = false
 build = "build.rs"
@@ -10,12 +11,23 @@ build = "build.rs"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = []
+cjk-fonts = [
+    "forma-platform/cjk-segmentation",
+    "forma-platform/embedded-cjk-font",
+    "forma-runtime/cjk-segmentation",
+    "forma-runtime/embedded-cjk-font",
+    "forma-workbench/cjk-segmentation",
+    "forma-workbench/embedded-cjk-font",
+]
+
 [dependencies]
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
-forma-platform = { path = "../../crates/forma-platform" }
-forma-runtime = { path = "../../crates/forma-runtime" }
-forma-workbench = { path = "../forma-workbench", default-features = false }
+forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
+forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
+forma-workbench = { path = "../forma-workbench", default-features = false, features = ["embedded-latin-font"] }
 
 [lints]
 workspace = true

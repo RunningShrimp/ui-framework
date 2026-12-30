@@ -313,7 +313,10 @@ fn worker_loop(shared: Arc<PoolShared>) {
             }
             continue;
         }
-        (job.run)(&job.token);
+        // 隔离任务 panic,避免单个异常计算任务杀死工作线程导致池永久缩容。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (job.run)(&job.token);
+        }));
     }
 }
 
@@ -325,6 +328,7 @@ pub struct ComputeBridge<T: Send + 'static> {
     events: Arc<Mutex<VecDeque<ComputeEvent<T>>>>,
     signal: Option<AsyncSignal>,
     current_epoch: u64,
+    last_applied_job_id: Option<JobId>,
     active: Vec<JobHandle>,
 }
 
@@ -336,6 +340,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
             events: Arc::new(Mutex::new(VecDeque::new())),
             signal,
             current_epoch: 0,
+            last_applied_job_id: None,
             active: Vec::new(),
         }
     }
@@ -349,6 +354,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
     /// 推进代际号并取消全部旧代际在途任务。
     pub fn advance_epoch(&mut self) -> u64 {
         self.current_epoch = self.current_epoch.wrapping_add(1);
+        self.last_applied_job_id = None;
         for handle in self.active.drain(..) {
             handle.cancel();
         }
@@ -431,6 +437,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
         let next_epoch = self.current_epoch.wrapping_add(1);
         let handle = self.submit_with_epoch(pool, next_epoch, priority, task)?;
         self.current_epoch = next_epoch;
+        self.last_applied_job_id = None;
         for old in self.active.drain(..) {
             old.cancel();
         }
@@ -459,7 +466,15 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 }
                 ComputeEvent::Progress { .. } => None,
             };
-            if ev.epoch() < self.current_epoch {
+            let completed_id = match &ev {
+                ComputeEvent::Completed { id, .. } => Some(*id),
+                ComputeEvent::Progress { .. } | ComputeEvent::Cancelled { .. } => None,
+            };
+            let stale_epoch = ev.epoch() != self.current_epoch;
+            let stale_same_epoch = self
+                .last_applied_job_id
+                .is_some_and(|last_id| ev.id() < last_id);
+            if stale_epoch || stale_same_epoch {
                 if let Some(id) = finished_id {
                     finished_ids.insert(id);
                 }
@@ -480,6 +495,12 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 self.active
                     .retain(|h| !h.token.is_cancelled() && !finished_ids.contains(&h.id));
                 return Err(err);
+            }
+            if let Some(id) = completed_id {
+                self.last_applied_job_id = Some(
+                    self.last_applied_job_id
+                        .map_or(id, |prev| if id > prev { id } else { prev }),
+                );
             }
             if let Some(id) = finished_id {
                 finished_ids.insert(id);
@@ -786,5 +807,77 @@ mod tests {
         assert_eq!(r2.deferred, 0);
         assert!(!h1.token.is_cancelled() && !h2.token.is_cancelled());
         assert_eq!(bridge.active.len(), 0);
+    }
+
+    #[test]
+    fn worker_pool_survives_panicking_job() {
+        let pool = ComputePool::new(1, 4);
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        let _ = bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, _| {
+                panic!("boom from worker task");
+            })
+            .unwrap();
+        let _ = bridge
+            .submit_on(&pool, TaskPriority::Normal, |_, _| 42)
+            .unwrap();
+        drop(pool);
+
+        let mut values = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| {
+            if let ComputeEvent::Completed { value, .. } = ev {
+                values.push(value);
+            }
+        });
+        assert_eq!(report.committed, 1);
+        assert_eq!(values, vec![42]);
+    }
+
+    #[test]
+    fn same_epoch_older_job_cannot_overwrite_newer_completed_job() {
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        {
+            let mut guard = bridge.events.lock().unwrap();
+            guard.push_back(ComputeEvent::Completed {
+                id: JobId(2),
+                epoch: 0,
+                value: 20,
+            });
+            guard.push_back(ComputeEvent::Completed {
+                id: JobId(1),
+                epoch: 0,
+                value: 10,
+            });
+        }
+        let mut values = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| {
+            if let ComputeEvent::Completed { value, .. } = ev {
+                values.push(value);
+            }
+        });
+        assert_eq!((report.committed, report.dropped_stale), (1, 1));
+        assert_eq!(values, vec![20]);
+    }
+
+    #[test]
+    fn mismatched_future_epoch_event_is_dropped_as_stale() {
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        bridge
+            .events
+            .lock()
+            .unwrap()
+            .push_back(ComputeEvent::Completed {
+                id: JobId(1),
+                epoch: 99,
+                value: 999,
+            });
+        let mut values = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| {
+            if let ComputeEvent::Completed { value, .. } = ev {
+                values.push(value);
+            }
+        });
+        assert_eq!((report.committed, report.dropped_stale), (0, 1));
+        assert!(values.is_empty());
     }
 }

@@ -359,7 +359,8 @@ pub fn find_matching_bracket_for_lang(
     let target_line = lines.get(line_idx)?.as_bytes();
     let target_pos = if byte_col < target_line.len() && is_bracket(target_line[byte_col]) {
         byte_col
-    } else if byte_col > 0 && is_bracket(target_line[byte_col - 1]) {
+    } else if byte_col > 0 && byte_col <= target_line.len() && is_bracket(target_line[byte_col - 1])
+    {
         byte_col - 1
     } else {
         return None;
@@ -588,6 +589,16 @@ mod tests {
         assert_eq!(
             find_matching_bracket_for_lang(HighlightLang::Python, &lines, 3, 0),
             Some(((0, 11), (3, 0)))
+        );
+    }
+
+    #[test]
+    fn bracket_matching_handles_byte_col_past_line_end_without_panic() {
+        let lines = vec!["fn f() {}".into()];
+        assert_eq!(find_matching_bracket(&lines, 0, 99), None);
+        assert_eq!(
+            find_matching_bracket(&lines, 0, lines[0].len()),
+            Some(((0, 7), (0, 8)))
         );
     }
 

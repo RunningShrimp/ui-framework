@@ -60,7 +60,7 @@ pub struct CommandSpec {
 }
 
 /// 命令执行上下文。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct CommandContext {
     /// 触发输入来源。
     pub source: InputSource,
@@ -167,13 +167,13 @@ impl CommandRegistry {
         }
     }
 
-    /// 调用指定命令(**不含**一次性台账核销)。
+    /// 调用指定非破坏性命令。
     ///
-    /// **安全提示**:生产调用方(尤其是处理 [`RiskTier::Destructive`] 命令或
-    /// Agent/MCP 工具的宿主)应优先使用 [`CommandRegistry::invoke_with_ledger`],
-    /// 避免绕过 [`HitlLedger::redeem`] 的一次性证明核销与重放防护。
+    /// **安全不变量**:[`RiskTier::Destructive`] 命令在此入口被**无条件拒绝**
+    /// (返回 [`FormaError::HitlApprovalRequired`]),必须经
+    /// [`CommandRegistry::invoke_with_ledger`] 完成台账归属与一次性核销。
     ///
-    /// 校验顺序:查找条目 → `RiskTier::Destructive` 无条件执行 HITL 审批校验
+    /// 校验顺序:查找条目 → `RiskTier::Destructive` 无条件拒绝
     /// (**先于** `enabled` 判断,防止未授权调用探测禁用状态)→ 检查 `enabled` 备忘 →
     /// 执行处理器。
     pub fn invoke(
@@ -218,16 +218,19 @@ impl CommandRegistry {
                 reason: format!("command id={} not found", id.0),
             })?;
 
-        // 必须在读取 enabled 之前执行,避免未授权 Agent 通过错误差异推断命令状态。
-        require_hitl_approval(
-            entry.spec.risk_tier,
-            &entry.spec.name,
-            cmd_ctx.approval.as_ref(),
-        )?;
-
-        if entry.spec.risk_tier == RiskTier::Destructive
-            && let Some(ledger) = ledger
-        {
+        if entry.spec.risk_tier == RiskTier::Destructive {
+            let Some(ledger) = ledger else {
+                // 无台账入口一律拒绝破坏性命令,杜绝跳过一次性核销或跨台账重放。
+                return Err(FormaError::HitlApprovalRequired {
+                    tool: entry.spec.name.clone(),
+                });
+            };
+            // 必须在读取 enabled 之前执行,避免未授权 Agent 通过错误差异推断命令状态。
+            require_hitl_approval(
+                entry.spec.risk_tier,
+                &entry.spec.name,
+                cmd_ctx.approval.as_ref(),
+            )?;
             if let Some(proof) = cmd_ctx.approval.as_ref() {
                 ledger.redeem(proof)?;
             } else {
@@ -331,13 +334,13 @@ mod tests {
 
     #[test]
     fn destructive_with_matching_proof_passes() {
-        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
+        let proof = HitlApprovalProof::new(1, 7, String::from("delete_project"));
         require_hitl_approval(RiskTier::Destructive, "delete_project", Some(&proof)).unwrap();
     }
 
     #[test]
     fn proof_bound_to_another_tool_is_rejected() {
-        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
+        let proof = HitlApprovalProof::new(1, 7, String::from("delete_project"));
         assert!(require_hitl_approval(RiskTier::Destructive, "purge_cache", Some(&proof)).is_err());
     }
 
@@ -477,12 +480,33 @@ mod tests {
             }
         );
 
-        // Issue valid proof via HitlLedger for the wrong tool -> still rejected.
+        // Unledgered `invoke()` MUST unconditionally reject Destructive even with a valid proof.
         let mut ledger = HitlLedger::new();
+        let req = ledger.request_approval("workspace.delete").unwrap();
+        let proof = ledger.confirm(req, InputSource::Human).unwrap();
+        let proof_serial = proof.serial();
+        let err_unledgered = reg
+            .invoke(&id, &ctx, base_ctx(InputSource::Human, Some(proof)))
+            .unwrap_err();
+        assert_eq!(
+            err_unledgered,
+            FormaError::HitlApprovalRequired {
+                tool: String::from("workspace.delete"),
+            }
+        );
+        assert!(ledger.is_outstanding(proof_serial));
+        assert_eq!(runs.get(), 0);
+
+        // Wrong-tool proof rejected via ledgered entry without probing enabled state.
         let wrong_req = ledger.request_approval("other.tool").unwrap();
         let wrong_proof = ledger.confirm(wrong_req, InputSource::Human).unwrap();
         let err_wrong = reg
-            .invoke(&id, &ctx, base_ctx(InputSource::Agent, Some(wrong_proof)))
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(wrong_proof)),
+                &mut ledger,
+            )
             .unwrap_err();
         assert_eq!(
             err_wrong,
@@ -491,19 +515,31 @@ mod tests {
             }
         );
 
-        // Issue valid proof for workspace.delete while disabled -> now leaks InvalidOperation.
-        let req = ledger.request_approval("workspace.delete").unwrap();
-        let proof = ledger.confirm(req, InputSource::Human).unwrap();
+        // Valid proof via invoke_with_ledger while disabled returns InvalidOperation and burns proof.
+        let req_disabled = ledger.request_approval("workspace.delete").unwrap();
+        let proof_disabled = ledger.confirm(req_disabled, InputSource::Human).unwrap();
         let err_disabled = reg
-            .invoke(&id, &ctx, base_ctx(InputSource::Agent, Some(proof.clone())))
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(proof_disabled)),
+                &mut ledger,
+            )
             .unwrap_err();
         assert!(matches!(err_disabled, FormaError::InvalidOperation { .. }));
         assert_eq!(runs.get(), 0);
 
-        // Enable command and invoke with valid proof -> succeeds.
+        // Enable command and invoke with fresh valid proof -> succeeds once.
         enabled_sig.set(true).unwrap();
+        let req_ok = ledger.request_approval("workspace.delete").unwrap();
+        let proof_ok = ledger.confirm(req_ok, InputSource::Human).unwrap();
         let out = reg
-            .invoke(&id, &ctx, base_ctx(InputSource::Agent, Some(proof)))
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(proof_ok)),
+                &mut ledger,
+            )
             .unwrap();
         assert_eq!(out, PayloadValue::Num(1.0));
         assert_eq!(runs.get(), 1);
@@ -630,11 +666,12 @@ mod tests {
         // 2. Wrong-tool proof rejected BEFORE redeem so the other tool's proof is NOT burned.
         let req_other = ledger.request_approval("other.tool").unwrap();
         let other_proof = ledger.confirm(req_other, InputSource::Human).unwrap();
+        let other_serial = other_proof.serial();
         let err_wrong = reg
             .invoke_with_ledger(
                 &id,
                 &ctx,
-                base_ctx(InputSource::Agent, Some(other_proof.clone())),
+                base_ctx(InputSource::Agent, Some(other_proof)),
                 &mut ledger,
             )
             .unwrap_err();
@@ -645,7 +682,7 @@ mod tests {
             }
         );
         assert!(
-            ledger.is_outstanding(other_proof.serial()),
+            ledger.is_outstanding(other_serial),
             "wrong-command call must not burn a valid proof issued for another tool"
         );
         assert_eq!(runs.get(), 0);
@@ -653,39 +690,46 @@ mod tests {
         // 3. Valid proof redeems even before enabled check (no probing with reusable proof).
         let req_disabled = ledger.request_approval("workspace.delete").unwrap();
         let disabled_proof = ledger.confirm(req_disabled, InputSource::Human).unwrap();
+        let disabled_serial = disabled_proof.serial();
         let err_disabled = reg
             .invoke_with_ledger(
                 &id,
                 &ctx,
-                base_ctx(InputSource::Agent, Some(disabled_proof.clone())),
+                base_ctx(InputSource::Agent, Some(disabled_proof)),
                 &mut ledger,
             )
             .unwrap_err();
         assert!(matches!(err_disabled, FormaError::InvalidOperation { .. }));
-        assert!(!ledger.is_outstanding(disabled_proof.serial()));
+        assert!(!ledger.is_outstanding(disabled_serial));
         assert_eq!(runs.get(), 0);
 
-        // 4. Enable command: valid proof executes exactly once; replay MUST fail.
+        // 4. Enable command: valid proof executes exactly once; forged replay with same serial MUST fail.
         enabled_sig.set(true).unwrap();
         let req = ledger.request_approval("workspace.delete").unwrap();
         let proof = ledger.confirm(req, InputSource::Human).unwrap();
+        let proof_serial = proof.serial();
         let out = reg
             .invoke_with_ledger(
                 &id,
                 &ctx,
-                base_ctx(InputSource::Agent, Some(proof.clone())),
+                base_ctx(InputSource::Agent, Some(proof)),
                 &mut ledger,
             )
             .unwrap();
         assert_eq!(out, PayloadValue::Num(1.0));
         assert_eq!(runs.get(), 1);
-        assert!(!ledger.is_outstanding(proof.serial()));
+        assert!(!ledger.is_outstanding(proof_serial));
 
+        let replayed = HitlApprovalProof::new(
+            ledger.ledger_id(),
+            proof_serial,
+            String::from("workspace.delete"),
+        );
         let replay = reg
             .invoke_with_ledger(
                 &id,
                 &ctx,
-                base_ctx(InputSource::Agent, Some(proof)),
+                base_ctx(InputSource::Agent, Some(replayed)),
                 &mut ledger,
             )
             .unwrap_err();

@@ -104,7 +104,7 @@ impl AutoForm {
 
         let mut submit_btn = Button::new(schema.submit_label.clone())
             .action(format!("form:{}:submit", schema.id))
-            .disabled(!meta.submit_allowed && schema.submit_intent != ActionIntent::Destructive);
+            .disabled(!meta.submit_allowed);
         submit_btn = match schema.submit_intent {
             ActionIntent::Primary => submit_btn.variant(TriggerIntent::Primary),
             ActionIntent::Secondary => submit_btn.variant(TriggerIntent::Secondary),

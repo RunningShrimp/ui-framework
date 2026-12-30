@@ -56,6 +56,7 @@
 - `PresentTarget::present` 必须显式携带 `WindowId`；每窗独立持有呈现目标、`PresentPlanner`、AX 增量树与 IME 状态。
 - 平台必须声明 `PlatformCapabilities` 位；未实现能力返回显式 `Err(CapabilityDenied)`，**严禁空操作返回 `Ok(())`**。
 - `unsafe` 严禁放开 crate 级 `allow(unsafe_code)`：仅允许存在于 `forma-platform/src/<os>/ffi.rs`（以及 [ADR-011](./ADR-011-GPU-BACKEND-WGPU-VELLO.md) 登记的 `forma-render/src/gpu_window.rs::create_surface_unsafe` 单点）；**所有 `pub fn` 严禁接收或返回裸指针 `*mut c_void`**。
+- **Wave 27 补充（2026-12-30）**：`crates/forma-cli/src/arch_lint.rs` 为 HarmonyOS C ABI 垫片新增单文件 `bindings/forma-ohos-napi/src/capi.rs` 破例（`is_unsafe_exempt` / `is_ffi_raw_exempt`，封装 12 个 `unsafe extern "C"` 符号并经 `catch_unwind` 隔离），`bindings/forma-ohos-napi/src/lib.rs` 继续严格保持 `#![deny(unsafe_code)]`。
 
 ### 6. 唯一 OS 最低版本与验证矩阵
 

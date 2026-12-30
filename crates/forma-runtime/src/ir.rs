@@ -11,9 +11,9 @@ use std::rc::Rc;
 use forma_design::{BoxShadowSpec, SpringSpec};
 use forma_kernel::{
     Affine2D, AxStates, ColorScheme, CommandId, ContrastMode, Density, EventPhase, EventType,
-    FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId,
-    NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role, RoundedClip, SceneItem,
-    Stroke,
+    FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, Key, KeyChord, KeyModifiers,
+    ListenerId, NodeId, NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role,
+    RoundedClip, SceneItem, Stroke,
 };
 use forma_layout::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -2069,14 +2069,18 @@ fn size_spec_to_dimension(spec: SizeSpec) -> Dimension {
 
 fn callback_event_to_engine_event(event: CallbackEvent) -> Option<EventType> {
     match event {
-        CallbackEvent::Click | CallbackEvent::DoubleClick | CallbackEvent::LongPress => {
-            Some(EventType::Click)
-        }
-        CallbackEvent::Input | CallbackEvent::Submit => Some(EventType::Input),
-        CallbackEvent::HoverEnter | CallbackEvent::HoverLeave | CallbackEvent::Drag => {
-            Some(EventType::PointerMove)
-        }
-        CallbackEvent::Focus | CallbackEvent::Blur => None,
+        CallbackEvent::Click => Some(EventType::Click),
+        CallbackEvent::Input => Some(EventType::Input),
+        // Events without a 1:1 `forma_kernel::EventType` variant must not be silently aliased
+        // to `Click`/`Input`/`PointerMove` (which fires bogus callbacks on unrelated input).
+        CallbackEvent::DoubleClick
+        | CallbackEvent::LongPress
+        | CallbackEvent::Submit
+        | CallbackEvent::HoverEnter
+        | CallbackEvent::HoverLeave
+        | CallbackEvent::Drag
+        | CallbackEvent::Focus
+        | CallbackEvent::Blur => None,
     }
 }
 
@@ -2141,6 +2145,7 @@ pub struct UiCommandExecutor {
     listeners: NodeTable<Vec<ListenerId>>,
     gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
+    unapplied_modifiers: NodeTable<Vec<&'static str>>,
     env_scopes: NodeTable<Vec<EnvOverride>>,
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
     custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
@@ -2167,6 +2172,7 @@ enum ValidatedCommand<'a> {
         id: CommandNodeId,
         mode: ModifierMode,
         folded: Box<FoldedNode>,
+        opacity_explicit: bool,
         existed_before: bool,
     },
     SetText {
@@ -2217,6 +2223,7 @@ impl UiCommandExecutor {
             listeners: NodeTable::new(),
             gesture_dispatch: NodeTable::new(),
             hit_slop: NodeTable::new(),
+            unapplied_modifiers: NodeTable::new(),
             env_scopes: NodeTable::new(),
             command_bindings: NodeTable::new(),
             custom_paint_callbacks: BTreeMap::new(),
@@ -2390,6 +2397,14 @@ impl UiCommandExecutor {
         self.env_scopes.get(node).cloned()
     }
 
+    /// 返回节点最近一次应用时因 `FrameEngine` 尚无对应后端存储而未生效的修饰字段名列表。
+    #[must_use]
+    pub fn unapplied_modifiers(&self, node: NodeId) -> &[&'static str] {
+        self.unapplied_modifiers
+            .get(node)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// 计算强制满足 `EI-01` 最小点击目标下限的有效命中矩形:
     /// `max(rect_dim + slop, min_hit_floor_px)`(中心对齐补齐)。
     #[must_use]
@@ -2450,7 +2465,7 @@ impl UiCommandExecutor {
         for cmd in validated {
             match cmd {
                 ValidatedCommand::CreateNode { id, kind } => {
-                    let node = engine.create_node();
+                    let node = engine.try_create_node()?;
                     self.id_to_node.insert(id, node);
                     self.node_to_id.insert(node, id);
                     self.node_kinds.insert(id, kind);
@@ -2459,10 +2474,18 @@ impl UiCommandExecutor {
                     id,
                     mode,
                     folded,
+                    opacity_explicit,
                     existed_before,
                 } => {
                     let node = self.require_node(id)?;
-                    self.apply_folded_modifiers(engine, node, mode, *folded, existed_before)?;
+                    self.apply_folded_modifiers(
+                        engine,
+                        node,
+                        mode,
+                        *folded,
+                        opacity_explicit,
+                        existed_before,
+                    )?;
                 }
                 ValidatedCommand::SetText {
                     id,
@@ -2743,10 +2766,13 @@ impl UiCommandExecutor {
                     {
                         return Err(invalid_ir("`multiselectable` requires role \"list\""));
                     }
+                    let opacity_explicit =
+                        ops.iter().any(|op| matches!(op, ModifierOp::Opacity(_)));
                     ValidatedCommand::SetModifiers {
                         id: *id,
                         mode: *mode,
                         folded: Box::new(folded),
+                        opacity_explicit,
                         existed_before: !created_in_batch.contains(id),
                     }
                 }
@@ -2978,6 +3004,7 @@ impl UiCommandExecutor {
         node: NodeId,
         mode: ModifierMode,
         folded: FoldedNode,
+        opacity_explicit: bool,
         existed_before: bool,
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
@@ -2994,8 +3021,19 @@ impl UiCommandExecutor {
             engine.set_border(node, None);
             engine.set_shadow(node, None);
             engine.set_custom_paint(node, None);
+            engine.set_opacity(node, 1.0);
+            engine.set_z_index(node, None);
+            engine.set_content_clamp_ch(node, None);
+            engine.set_cursor(node, None);
+            engine.set_focusable(node, None);
+            engine.set_focus_order(node, None);
+            engine.set_ax_live(node, None);
+            engine.set_transitions(node, Vec::new());
+            engine.set_when_state(node, Vec::new());
+            engine.set_agent_actions(node, Vec::new());
             engine.set_action_intent(node, None)?;
             self.hit_slop.remove(node);
+            self.unapplied_modifiers.remove(node);
             Style::default()
         } else {
             engine.style(node).unwrap_or_default()
@@ -3325,6 +3363,92 @@ impl UiCommandExecutor {
             self.env_scopes.insert(node, folded.env_overrides);
         }
 
+        // `FrameEngine` registers shortcuts globally (no per-node unregister API yet).
+        for (chord, command) in folded.shortcuts {
+            engine.register_shortcut(
+                key_chord_name(chord.key),
+                key_chord_modifiers(chord),
+                command,
+            );
+        }
+
+        if mode == ModifierMode::Replace || opacity_explicit {
+            engine.set_opacity(node, folded.opacity);
+        }
+        if let Some(z_index) = folded.z_index {
+            engine.set_z_index(node, Some(z_index));
+        }
+        if let Some(max_ch) = folded.content_clamp_ch {
+            engine.set_content_clamp_ch(node, Some(max_ch));
+        }
+        if let Some(cursor) = folded.cursor {
+            engine.set_cursor(node, Some(cursor));
+        }
+        if let Some(focusable) = folded.focusable {
+            engine.set_focusable(node, Some(focusable));
+        }
+        if let Some(order) = folded.focus_order {
+            engine.set_focus_order(node, Some(order));
+        }
+        if let Some(live) = folded.ax_live {
+            engine.set_ax_live(node, Some(live));
+        }
+        if !folded.transitions.is_empty() {
+            let mut next = if mode == ModifierMode::Append {
+                engine.transitions(node)
+            } else {
+                Vec::new()
+            };
+            next.extend(folded.transitions);
+            engine.set_transitions(node, next);
+        }
+        let mut when_state_unbacked = false;
+        if !folded.when_state.is_empty() {
+            let mut next = if mode == ModifierMode::Append {
+                engine.when_state(node)
+            } else {
+                Vec::new()
+            };
+            next.extend(folded.when_state);
+            when_state_unbacked = FrameEngine::when_state_has_unbacked(&next);
+            engine.set_when_state(node, next);
+        }
+        if !folded.agent_actions.is_empty() {
+            let mut next = if mode == ModifierMode::Append {
+                engine.agent_actions(node)
+            } else {
+                Vec::new()
+            };
+            next.extend(folded.agent_actions);
+            engine.set_agent_actions(node, next);
+        }
+
+        let mut unapplied: Vec<&'static str> = if mode == ModifierMode::Append {
+            self.unapplied_modifiers
+                .get(node)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut record = |name: &'static str| {
+            if !unapplied.contains(&name) {
+                unapplied.push(name);
+            }
+        };
+        if when_state_unbacked {
+            record("when_state");
+        }
+        // `min_hit_floor_px` is already enforced dynamically by `FrameEngine` hit-testing and `effective_hit_rect`.
+        if folded.min_hit_floor_px > engine.adaptive_environment().primary_pointer.min_hit_px() {
+            record("min_hit_floor_px");
+        }
+        if !unapplied.is_empty() {
+            self.unapplied_modifiers.insert(node, unapplied);
+        } else {
+            self.unapplied_modifiers.remove(node);
+        }
+
         Ok(())
     }
 
@@ -3430,11 +3554,47 @@ impl UiCommandExecutor {
             self.listeners.remove(node);
             self.gesture_dispatch.remove(node);
             self.hit_slop.remove(node);
+            self.unapplied_modifiers.remove(node);
             self.env_scopes.remove(node);
             self.command_bindings.remove(node);
         }
         Ok(())
     }
+}
+
+fn key_chord_name(key: Key) -> &'static str {
+    match key {
+        Key::Tab => "tab",
+        Key::Enter => "enter",
+        Key::Space => "space",
+        Key::Escape => "escape",
+        Key::ArrowUp => "arrowup",
+        Key::ArrowDown => "arrowdown",
+        Key::ArrowLeft => "arrowleft",
+        Key::ArrowRight => "arrowright",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+    }
+}
+
+fn key_chord_modifiers(chord: KeyChord) -> KeyModifiers {
+    let mut bits = KeyModifiers::NONE;
+    if chord.primary {
+        bits |= if cfg!(target_os = "macos") {
+            KeyModifiers::META
+        } else {
+            KeyModifiers::CTRL
+        };
+    }
+    if chord.shift {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if chord.alt {
+        bits |= KeyModifiers::ALT;
+    }
+    KeyModifiers::from_bits(bits)
 }
 
 #[cfg(test)]
@@ -5282,5 +5442,651 @@ mod tests {
         let style = engine.style(exec.node_id(root).unwrap()).unwrap();
         assert_eq!(style.overflow.x, Overflow::Hidden);
         assert_eq!(style.overflow.y, Overflow::Scroll);
+    }
+
+    #[test]
+    fn callback_event_mapping_does_not_alias_distinct_events() {
+        assert_eq!(
+            callback_event_to_engine_event(CallbackEvent::Click),
+            Some(EventType::Click)
+        );
+        assert_eq!(
+            callback_event_to_engine_event(CallbackEvent::Input),
+            Some(EventType::Input)
+        );
+        for unmapped in [
+            CallbackEvent::DoubleClick,
+            CallbackEvent::LongPress,
+            CallbackEvent::Submit,
+            CallbackEvent::HoverEnter,
+            CallbackEvent::HoverLeave,
+            CallbackEvent::Drag,
+            CallbackEvent::Focus,
+            CallbackEvent::Blur,
+        ] {
+            assert_eq!(
+                callback_event_to_engine_event(unmapped),
+                None,
+                "{unmapped:?} must not alias an unrelated EventType"
+            );
+        }
+    }
+
+    #[test]
+    fn create_node_batch_rejects_guarded_phase() {
+        use forma_kernel::FramePhase;
+
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        engine.begin_frame_guard().unwrap();
+        engine
+            .advance_phase_guard(FramePhase::ReactiveFlush)
+            .unwrap();
+        engine
+            .advance_phase_guard(FramePhase::TreeAdaptiveResolve)
+            .unwrap();
+        engine
+            .advance_phase_guard(FramePhase::LayoutTextCoPass)
+            .unwrap();
+
+        let root = CommandNodeId(1);
+        let err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommand::CreateNode {
+                        id: root,
+                        kind: NodeKind::View,
+                        key: None,
+                    },
+                    UiCommand::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FormaError::GuardViolation(FramePhase::LayoutTextCoPass)
+        );
+        assert_eq!(exec.node_count(), 0);
+        engine.end_frame_guard();
+    }
+
+    #[test]
+    fn shortcut_modifier_wires_into_frame_engine() {
+        use forma_kernel::InputSource;
+
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+        let cmd = CommandId::from_name("file.confirm");
+        let chord = KeyChord {
+            primary: true,
+            shift: true,
+            alt: true,
+            key: Key::Enter,
+        };
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::Shortcut {
+                        chord,
+                        command: cmd,
+                    }],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let root_node = exec.node_id(root).unwrap();
+        assert!(!exec.unapplied_modifiers(root_node).contains(&"shortcuts"));
+        let expected_mods = key_chord_modifiers(chord);
+        assert_eq!(
+            engine.dispatch_key_modifiers("Enter", expected_mods, true, InputSource::Human),
+            Some(cmd)
+        );
+        assert_eq!(engine.drain_triggered_shortcuts(), vec![cmd]);
+    }
+
+    #[test]
+    fn all_ten_modifier_fields_are_backed_and_cleared_on_replace_and_unmount() {
+        let mut engine = test_engine();
+        let baseline = engine.table_counts();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+        let ops = vec![
+            ModifierOp::ContentClamp { max_ch: 64 },
+            ModifierOp::Opacity(0.5),
+            ModifierOp::ZIndex(3),
+            ModifierOp::WhenState {
+                state: VisualStateSelector::Focused,
+                ops: vec![ModifierOp::Opacity(0.8)],
+            },
+            ModifierOp::AgentAction {
+                name: "export".into(),
+                description: "Export report".into(),
+                risk: RiskTier::ReadOnly,
+            },
+            ModifierOp::Cursor(CursorKind::Pointer),
+            ModifierOp::AxLive(LiveRegion::Polite),
+            ModifierOp::FocusOrder(1),
+            ModifierOp::Focusable(true),
+            ModifierOp::Transition(ModifierTransition::LinearMs {
+                property_mask: TRANSITION_OPACITY,
+                duration_ms: 150,
+            }),
+        ];
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops,
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let root_node = exec.node_id(root).unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+        assert_eq!(engine.content_clamp_ch(root_node), Some(64));
+        assert!((engine.opacity(root_node) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(engine.z_index(root_node), Some(3));
+        assert_eq!(engine.cursor(root_node), Some(CursorKind::Pointer));
+        assert_eq!(engine.ax_live(root_node), Some(LiveRegion::Polite));
+        assert_eq!(engine.focus_order(root_node), Some(1));
+        assert_eq!(engine.focusable(root_node), Some(true));
+        assert_eq!(engine.transitions(root_node).len(), 1);
+        assert_eq!(engine.when_state(root_node).len(), 1);
+        assert_eq!(engine.agent_actions(root_node).len(), 1);
+
+        // Append merges vec fields without duplicating unapplied entries.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![
+                    ModifierOp::Opacity(0.25),
+                    ModifierOp::Cursor(CursorKind::Grab),
+                ],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+        assert!((engine.opacity(root_node) - 0.25).abs() < f32::EPSILON);
+        assert_eq!(engine.cursor(root_node), Some(CursorKind::Grab));
+
+        // Replace with layout-only modifier resets all 10 backed fields.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Width(SizeSpec::Fixed(100.0))],
+            }],
+        )
+        .unwrap();
+        assert_eq!(engine.content_clamp_ch(root_node), None);
+        assert!((engine.opacity(root_node) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(engine.z_index(root_node), None);
+        assert_eq!(engine.cursor(root_node), None);
+        assert_eq!(engine.ax_live(root_node), None);
+        assert_eq!(engine.focus_order(root_node), None);
+        assert_eq!(engine.focusable(root_node), None);
+        assert!(engine.transitions(root_node).is_empty());
+        assert!(engine.when_state(root_node).is_empty());
+        assert!(engine.agent_actions(root_node).is_empty());
+
+        // RemoveSubtree clears every table and generational reuse does not inherit stale state.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![
+                    ModifierOp::ContentClamp { max_ch: 40 },
+                    ModifierOp::Opacity(0.4),
+                    ModifierOp::ZIndex(5),
+                    ModifierOp::Cursor(CursorKind::Grab),
+                    ModifierOp::Focusable(false),
+                    ModifierOp::FocusOrder(-2),
+                    ModifierOp::AxLive(LiveRegion::Assertive),
+                    ModifierOp::Transition(ModifierTransition::LinearMs {
+                        property_mask: TRANSITION_OPACITY,
+                        duration_ms: 80,
+                    }),
+                    ModifierOp::WhenState {
+                        state: VisualStateSelector::Focused,
+                        ops: vec![ModifierOp::Opacity(0.9)],
+                    },
+                    ModifierOp::AgentAction {
+                        name: "delete".into(),
+                        description: "Delete item".into(),
+                        risk: RiskTier::Destructive,
+                    },
+                ],
+            }],
+        )
+        .unwrap();
+        let old_slot = root_node.index;
+        exec.apply_batch(&mut engine, &[UiCommand::RemoveSubtree { id: root }])
+            .unwrap();
+        assert_eq!(engine.table_counts(), baseline);
+
+        let reused = engine.create_node();
+        assert_eq!(reused.index, old_slot);
+        assert_ne!(reused.generation, root_node.generation);
+        assert_eq!(engine.content_clamp_ch(reused), None);
+        assert!((engine.opacity(reused) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(engine.z_index(reused), None);
+        assert_eq!(engine.cursor(reused), None);
+        assert_eq!(engine.focusable(reused), None);
+        assert_eq!(engine.focus_order(reused), None);
+        assert_eq!(engine.ax_live(reused), None);
+        assert!(engine.transitions(reused).is_empty());
+        assert!(engine.when_state(reused).is_empty());
+        assert!(engine.agent_actions(reused).is_empty());
+    }
+
+    #[test]
+    fn frame_engine_consumes_opacity_z_index_clamp_cursor_focus_transitions_and_when_state() {
+        let mut engine = test_engine();
+        let graph = ReactiveGraph::new();
+        let mut exec = UiCommandExecutor::new();
+
+        let root = CommandNodeId(1);
+        let back = CommandNodeId(2);
+        let front = CommandNodeId(3);
+        let text_child = CommandNodeId(4);
+        let extra_focus = CommandNodeId(5);
+        let skip_btn = CommandNodeId(6);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::CreateNode {
+                    id: back,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::CreateNode {
+                    id: front,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::CreateNode {
+                    id: text_child,
+                    kind: NodeKind::Text,
+                    key: None,
+                },
+                UiCommand::CreateNode {
+                    id: extra_focus,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::CreateNode {
+                    id: skip_btn,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(400.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(300.0)),
+                        ModifierOp::Cursor(CursorKind::Grab),
+                        ModifierOp::Transition(ModifierTransition::LinearMs {
+                            property_mask: TRANSITION_OPACITY,
+                            duration_ms: 120,
+                        }),
+                    ],
+                },
+                UiCommand::SetModifiers {
+                    id: back,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(100.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(100.0)),
+                        ModifierOp::ZIndex(10),
+                        ModifierOp::Opacity(0.5),
+                        ModifierOp::Background(ColorSpec::Literal([200, 0, 0, 255])),
+                        ModifierOp::WhenState {
+                            state: VisualStateSelector::Focused,
+                            ops: vec![ModifierOp::Background(ColorSpec::Literal([0, 200, 0, 255]))],
+                        },
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("back".into()),
+                        ModifierOp::FocusOrder(2),
+                    ],
+                },
+                UiCommand::SetModifiers {
+                    id: front,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(100.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(100.0)),
+                        ModifierOp::ZIndex(1),
+                        ModifierOp::Background(ColorSpec::Literal([0, 0, 200, 255])),
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("front".into()),
+                        ModifierOp::FocusOrder(3),
+                    ],
+                },
+                UiCommand::SetModifiers {
+                    id: text_child,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(300.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(20.0)),
+                        ModifierOp::ContentClamp { max_ch: 10 },
+                        ModifierOp::AxLive(LiveRegion::Polite),
+                    ],
+                },
+                UiCommand::SetModifiers {
+                    id: extra_focus,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(20.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(20.0)),
+                        ModifierOp::AxRole(Role::Text),
+                        ModifierOp::AxName("focusable-text".into()),
+                        ModifierOp::Focusable(true),
+                        ModifierOp::FocusOrder(1),
+                    ],
+                },
+                UiCommand::SetModifiers {
+                    id: skip_btn,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(20.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(20.0)),
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("skip".into()),
+                        ModifierOp::Focusable(false),
+                    ],
+                },
+                UiCommand::InsertChild {
+                    parent: root,
+                    child: back,
+                    index: None,
+                },
+                UiCommand::InsertChild {
+                    parent: root,
+                    child: front,
+                    index: None,
+                },
+                UiCommand::InsertChild {
+                    parent: root,
+                    child: text_child,
+                    index: None,
+                },
+                UiCommand::InsertChild {
+                    parent: root,
+                    child: extra_focus,
+                    index: None,
+                },
+                UiCommand::InsertChild {
+                    parent: root,
+                    child: skip_btn,
+                    index: None,
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let root_n = exec.node_id(root).unwrap();
+        let back_n = exec.node_id(back).unwrap();
+        let front_n = exec.node_id(front).unwrap();
+        let text_n = exec.node_id(text_child).unwrap();
+        let extra_n = exec.node_id(extra_focus).unwrap();
+        let skip_n = exec.node_id(skip_btn).unwrap();
+        // Overlap back and front at (0, 0) via absolute positioning (ModifierOp::Margin forbids negatives).
+        engine
+            .set_style_mut(front_n, |s| s.position = forma_layout::Position::Absolute)
+            .unwrap();
+        engine
+            .set_style_mut(back_n, |s| s.position = forma_layout::Position::Absolute)
+            .unwrap();
+
+        engine.tick(&graph, root_n).unwrap();
+
+        // z_index: back (10) paints after front (1) and wins hit testing on overlap.
+        assert!(engine.paint_order(back_n).unwrap() > engine.paint_order(front_n).unwrap());
+        assert_eq!(
+            engine
+                .hit_test_scrolled(root_n, Point { x: 10.0, y: 10.0 })
+                .unwrap(),
+            Some(back_n)
+        );
+
+        // opacity: back fill alpha is multiplied by 0.5.
+        let scene = engine.record_scene(root_n).unwrap();
+        assert!(
+            scene.items.iter().any(|item| matches!(
+                item,
+                SceneItem::Rect { rgba, .. } if rgba[0] == 200 && rgba[1] == 0 && rgba[3] == 128
+            )),
+            "expected half-alpha rect for back node, got {:?}",
+            scene.items
+        );
+
+        // when_state: focusing `back` switches fill color to green (still multiplied by 0.5 opacity).
+        engine.set_focus(Some(back_n)).unwrap();
+        let focused_scene = engine.record_scene(root_n).unwrap();
+        assert!(
+            focused_scene.items.iter().any(|item| matches!(
+                item,
+                SceneItem::Rect { rgba, .. } if rgba[0] == 0 && rgba[1] == 200 && rgba[3] == 128
+            )),
+            "expected focused when_state green fill, got {:?}",
+            focused_scene.items
+        );
+
+        // content_clamp_ch: 10ch * 16px * 0.6 = 96px caps width from 300px.
+        let clamped_rect = engine.world_rect(text_n).unwrap();
+        assert!(
+            clamped_rect.width <= 96.5,
+            "expected clamped width <= 96.5, got {}",
+            clamped_rect.width
+        );
+
+        // cursor inheritance via effective_cursor.
+        assert_eq!(engine.effective_cursor(text_n), CursorKind::Grab);
+
+        // focusable + focus_order: extra (1) -> back (2) -> front (3), skipping skip_btn (false).
+        engine.set_focus(None).unwrap();
+        engine.focus_step(root_n, true).unwrap();
+        assert_eq!(engine.focus(), Some(extra_n));
+        engine.focus_step(root_n, true).unwrap();
+        assert_eq!(engine.focus(), Some(back_n));
+        engine.focus_step(root_n, true).unwrap();
+        assert_eq!(engine.focus(), Some(front_n));
+        engine.focus_step(root_n, true).unwrap();
+        assert_eq!(engine.focus(), Some(extra_n));
+        assert_ne!(engine.focus(), Some(skip_n));
+
+        // ax_live query.
+        assert_eq!(engine.ax_live_entries(), vec![(text_n, LiveRegion::Polite)]);
+
+        // transitions: root declared TRANSITION_OPACITY only (no spatial offset).
+        engine.begin_enter_transition(root_n);
+        assert!(engine.motion_active());
+        engine.step_motion(0.016);
+        let root_rect = engine.world_rect(root_n).unwrap();
+        assert_eq!(root_rect.y, 0.0);
+    }
+
+    #[test]
+    fn append_opacity_one_resets_prior_translucent_opacity() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::Opacity(0.4)],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+        let root_node = exec.node_id(root).unwrap();
+        assert!((engine.opacity(root_node) - 0.4).abs() < f32::EPSILON);
+
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![ModifierOp::Opacity(1.0)],
+            }],
+        )
+        .unwrap();
+        assert!(
+            (engine.opacity(root_node) - 1.0).abs() < f32::EPSILON,
+            "expected Append([Opacity(1.0)]) to reset opacity, got {}",
+            engine.opacity(root_node)
+        );
+
+        // Append without Opacity must preserve existing opacity.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::Opacity(0.3)],
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::ZIndex(2)],
+                },
+            ],
+        )
+        .unwrap();
+        assert!((engine.opacity(root_node) - 0.3).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn when_state_surfaces_unbacked_selectors_and_ops_truthfully() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+
+        // Backed selector + backed visual op reports empty unapplied_modifiers.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::WhenState {
+                        state: VisualStateSelector::Focused,
+                        ops: vec![
+                            ModifierOp::Opacity(0.8),
+                            ModifierOp::Background(ColorSpec::Literal([10, 20, 30, 255])),
+                            ModifierOp::CornerRadius(RadiusSpec::Explicit([4.0; 4])),
+                        ],
+                    }],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+        let root_node = exec.node_id(root).unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+
+        // Unbacked selector (Hovered / Pressed / Error) honestly surfaces "when_state".
+        for selector in [
+            VisualStateSelector::Hovered,
+            VisualStateSelector::Pressed,
+            VisualStateSelector::Error,
+        ] {
+            exec.apply_batch(
+                &mut engine,
+                &[UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::WhenState {
+                        state: selector,
+                        ops: vec![ModifierOp::Opacity(0.6)],
+                    }],
+                }],
+            )
+            .unwrap();
+            assert!(
+                exec.unapplied_modifiers(root_node).contains(&"when_state"),
+                "expected {selector:?} to surface unapplied \"when_state\""
+            );
+        }
+
+        // Backed selector with an unbacked inner op also honestly surfaces "when_state".
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::WhenState {
+                    state: VisualStateSelector::Focused,
+                    ops: vec![ModifierOp::ZIndex(5)],
+                }],
+            }],
+        )
+        .unwrap();
+        assert!(exec.unapplied_modifiers(root_node).contains(&"when_state"));
+
+        // Replacing with a backed rule clears "when_state".
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::WhenState {
+                    state: VisualStateSelector::Disabled,
+                    ops: vec![ModifierOp::Opacity(0.5)],
+                }],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
     }
 }

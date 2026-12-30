@@ -16,7 +16,9 @@ use forma_runtime::{FrameEngine, Size};
 use serde_json::{Value, json};
 
 use crate::CliError;
-use crate::attach::{AttachTarget, send_mcp_batch, send_tool_call, unwrap_tool_json};
+use crate::attach::{
+    AttachTarget, parse_audit_violations, send_mcp_batch, send_tool_call, unwrap_tool_json,
+};
 use crate::inspect::{DEFAULT_STORY, build_story, build_story_on};
 
 /// Default upper bound on diagnostic output characters (`<2k tokens`).
@@ -139,7 +141,7 @@ pub fn validate(cfg: &TestConfig) -> Result<(), String> {
 /// Resolve a single DLP pack specification by ID without silent fallback.
 pub(crate) fn resolve_dlp_spec(id: &str) -> Result<PackSpec, FormaError> {
     if let Some(spec) = pack_spec(id) {
-        return Ok(spec.clone());
+        return Ok(spec);
     }
     if id == "embedded-hmi" {
         return Ok(embedded_hmi_pack());
@@ -520,15 +522,9 @@ fn run_attached_matrix_cell(
 }
 
 fn extract_violation_values(result: &Value) -> Result<Vec<Value>, FormaError> {
-    match result {
-        Value::Array(items) => Ok(items.clone()),
-        _ => match result.get("violations") {
-            Some(Value::Array(items)) => Ok(items.clone()),
-            _ => Err(FormaError::InvalidOperation {
-                reason: "attach audit reply missing `violations` array".into(),
-            }),
-        },
-    }
+    parse_audit_violations(result).map_err(|err| FormaError::InvalidOperation {
+        reason: err.message,
+    })
 }
 
 fn format_bounded_single_json(
@@ -911,7 +907,8 @@ mod tests {
     #[test]
     fn matrix_dlp_sweeps_seven_platform_dlps_by_default_and_opt_in_extras() {
         assert_eq!(DEFAULT_MATRIX_DLPS.len(), 7);
-        let builtin_ids: Vec<&str> = builtin_specs().iter().map(|s| s.id.as_str()).collect();
+        let specs = builtin_specs();
+        let builtin_ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         for id in DEFAULT_MATRIX_DLPS {
             assert!(builtin_ids.contains(&id), "missing `{id}` in builtin_specs");
         }
@@ -1001,7 +998,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn attached_matrix_dlp_sends_color_scheme_for_each_cell() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{Read, Write};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
         use std::path::PathBuf;
@@ -1014,36 +1011,29 @@ mod tests {
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
             let mut seen_schemes = Vec::new();
-            for _ in 0..expected_cells {
+            for _ in 0..(expected_cells * 3) {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-                let mut init_line = String::new();
-                reader.read_line(&mut init_line).unwrap();
-                let init_req: Value = serde_json::from_str(&init_line).unwrap();
-                assert_eq!(init_req["jsonrpc"], "2.0");
-                assert_eq!(init_req["method"], "initialize");
-                writeln!(
-                    stream,
-                    "{}",
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": init_req["id"],
-                        "result": { "protocolVersion": "2025-03-26" }
-                    })
-                )
-                .unwrap();
-                stream.flush().unwrap();
-
-                for _ in 0..2 {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let req: Value = serde_json::from_str(&line).unwrap();
-                    assert_eq!(req["jsonrpc"], "2.0");
-                    assert_eq!(req["method"], "tools/call");
-                    let name = req["params"]["name"].as_str().unwrap();
-                    let result = if name == TOOL_SET_ADAPTIVE_ENV {
-                        let scheme = req["params"]["arguments"]["color_scheme"]
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let req = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "unexpected EOF on HTTP request");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some((parsed, _)) = forma_ax::http::parse_request(&buf).unwrap() {
+                        break parsed;
+                    }
+                };
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/mcp");
+                let rpc: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(rpc["jsonrpc"], "2.0");
+                let result = if rpc["method"] == "initialize" {
+                    json!({ "protocolVersion": "2025-03-26" })
+                } else {
+                    assert_eq!(rpc["method"], "tools/call");
+                    let name = rpc["params"]["name"].as_str().unwrap();
+                    if name == TOOL_SET_ADAPTIVE_ENV {
+                        let scheme = rpc["params"]["arguments"]["color_scheme"]
                             .as_str()
                             .unwrap()
                             .to_owned();
@@ -1051,19 +1041,26 @@ mod tests {
                         json!({})
                     } else {
                         assert_eq!(name, TOOL_AUDIT_ERGONOMICS);
+                        let envelope = json!({
+                            "checked": 1,
+                            "violations": "[]",
+                            "boundary": crate::attach::UI_STATE_BOUNDARY,
+                        })
+                        .to_string();
                         json!({
-                            "content": [{ "type": "text", "text": "[]" }],
+                            "content": [{ "type": "text", "text": envelope }],
                             "isError": false
                         })
-                    };
-                    let reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": req["id"],
-                        "result": result,
-                    });
-                    writeln!(stream, "{reply}").unwrap();
-                    stream.flush().unwrap();
-                }
+                    }
+                };
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": result,
+                });
+                let resp = forma_ax::http::response("200 OK", reply.to_string().as_bytes());
+                stream.write_all(&resp).unwrap();
+                stream.flush().unwrap();
             }
             seen_schemes
         });

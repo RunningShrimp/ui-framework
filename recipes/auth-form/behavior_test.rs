@@ -4,9 +4,13 @@
 
 use forma_design::FieldKind;
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::{state, ...};`.
-use super::state::{AuthFormState, auth_form_schema};
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::state::{AuthFormState, auth_form_schema};
 
 #[test]
 fn auth_form_schema_toggles_secret_and_mfa_otp() {

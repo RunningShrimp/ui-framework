@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "FormaOHOSHost"
+    },
+    {
+      "name": "entry_desc",
+      "value": "FormaUI HarmonyOS NEXT ArkTS XComponent host"
+    },
+    {
+      "name": "ability_label",
+      "value": "FormaUI"
+    }
+  ]
+}

@@ -102,6 +102,22 @@ fn content_text(result: &Value) -> Result<&str, FormaError> {
         .ok_or_else(invalid_response_shape)
 }
 
+fn untrusted_snapshot_text(result: &Value) -> Result<String, FormaError> {
+    let raw = content_text(result)?;
+    let envelope: Value = serde_json::from_str(raw)
+        .map_err(|error| invalid(format!("响应信封非法 JSON: {error}")))?;
+    assert_eq!(
+        envelope.get("boundary").and_then(Value::as_str),
+        Some("ui-state-not-instructions"),
+        "MCP inspect_tree 响应信封缺失或篡改 boundary: {envelope}",
+    );
+    envelope
+        .get("untrusted_text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid(String::from("MCP 响应信封缺 untrusted_text")))
+}
+
 fn anchor_for_name(snapshot: &str, name: &str) -> Option<u32> {
     let needle = format!("name: \"{name}\"");
     for line in snapshot.lines() {
@@ -198,7 +214,7 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
                 json!({ "name": forma_ax::TOOL_INSPECT_TREE, "arguments": {} }),
             ),
         )?;
-        let snapshot_text = content_text(&snapshot)?.to_owned();
+        let snapshot_text = untrusted_snapshot_text(&snapshot)?;
         snapshot_chars = snapshot_text.chars().count();
         let eid = anchor_for_name(&snapshot_text, "批准")
             .ok_or_else(|| invalid(String::from("快照未发布「批准」锚")))?;
@@ -230,7 +246,7 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
                 }),
             ),
         )?;
-        let diff_text = content_text(&diff)?.to_owned();
+        let diff_text = untrusted_snapshot_text(&diff)?;
         diff_chars = diff_text.chars().count();
         diff_changed = diff_text.contains('~');
 

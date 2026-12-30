@@ -431,16 +431,16 @@ pub(crate) fn invoke_agent_action(
         out.insert("approval_required".into(), PayloadValue::Bool(true));
         out.insert("request_id".into(), PayloadValue::Num(id.0 as f64));
         out.insert("action".into(), PayloadValue::Str(action.into()));
-        out.insert(
-            "boundary".into(),
-            PayloadValue::Str(UI_STATE_BOUNDARY.into()),
-        );
     } else {
         let result = ctx.actions.invoke(action, &call_payload)?;
         out.insert("executed".into(), PayloadValue::Bool(true));
         out.insert("action".into(), PayloadValue::Str(action.into()));
         out.insert("result".into(), result);
     }
+    out.insert(
+        "boundary".into(),
+        PayloadValue::Str(UI_STATE_BOUNDARY.into()),
+    );
     Ok(PayloadValue::Map(out))
 }
 
@@ -461,6 +461,10 @@ pub(crate) fn invoke_agent_action_approved(
         ("executed".into(), PayloadValue::Bool(true)),
         ("action".into(), PayloadValue::Str(action.into())),
         ("result".into(), result),
+        (
+            "boundary".into(),
+            PayloadValue::Str(UI_STATE_BOUNDARY.into()),
+        ),
     ])))
 }
 

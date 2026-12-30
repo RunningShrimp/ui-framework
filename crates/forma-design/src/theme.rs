@@ -234,8 +234,7 @@ impl Theme {
         let dlp_id = if high_contrast {
             "high-contrast"
         } else if matches!(platform, Platform::Ios) {
-            // `Platform::Ios.profile().dlp_id` stays bound to the legacy `dlp-apple-hig`
-            // alias for frozen matrix tests, while `Theme` selects the dedicated iOS spec.
+            // `Platform::Ios.profile().dlp_id` now returns `"apple-hig-ios"`.
             "apple-hig-ios"
         } else {
             platform.profile().dlp_id
@@ -666,12 +665,21 @@ impl Theme {
                     clip: None,
                 });
                 if checked {
-                    if let Some(check) = IconRegistry::with_builtins().to_scene_item(
+                    #[cfg(feature = "std")]
+                    let check_item = IconRegistry::builtins().to_scene_item(
                         IconId::Check,
                         rect,
                         on_accent,
                         None,
-                    ) {
+                    );
+                    #[cfg(not(feature = "std"))]
+                    let check_item = IconRegistry::with_builtins().to_scene_item(
+                        IconId::Check,
+                        rect,
+                        on_accent,
+                        None,
+                    );
+                    if let Some(check) = check_item {
                         items.push(check);
                     }
                 } else if indeterminate {
@@ -802,9 +810,13 @@ impl Theme {
                     } else {
                         border
                     };
-                    if let Some(item) = IconRegistry::with_builtins()
-                        .to_scene_item(icon, icon_rect, icon_color, None)
-                    {
+                    #[cfg(feature = "std")]
+                    let icon_item =
+                        IconRegistry::builtins().to_scene_item(icon, icon_rect, icon_color, None);
+                    #[cfg(not(feature = "std"))]
+                    let icon_item = IconRegistry::with_builtins()
+                        .to_scene_item(icon, icon_rect, icon_color, None);
+                    if let Some(item) = icon_item {
                         items.push(item);
                     }
                 }

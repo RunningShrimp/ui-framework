@@ -27,6 +27,12 @@ pub use canvas::{CanvasTarget, WebGpuCanvasTarget};
 #[cfg(target_arch = "wasm32")]
 pub use fuic_host::{drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host};
 
+#[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+pub use fuic_host::{
+    attach_fuic_canvas, dispatch_fuic_key, dispatch_fuic_pointer, register_fuic_font,
+    render_fuic_frame,
+};
+
 #[cfg(target_arch = "wasm32")]
 pub use web_surface::WebSurface;
 

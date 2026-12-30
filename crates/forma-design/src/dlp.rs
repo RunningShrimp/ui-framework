@@ -1237,19 +1237,25 @@ fn build_builtin_specs() -> Vec<PackSpec> {
     ]
 }
 
-/// 全部 11 套内置 [`PackSpec`] 静态表(启用 `std` 时通过 `OnceLock` 缓存)。
 #[cfg(feature = "std")]
-#[must_use]
-pub fn builtin_specs() -> &'static [PackSpec] {
+fn cached_builtin_specs() -> &'static [PackSpec] {
     static SPECS: OnceLock<Vec<PackSpec>> = OnceLock::new();
     SPECS.get_or_init(build_builtin_specs)
 }
 
-/// 全部 11 套内置 [`PackSpec`] 表(`no_std` 模式按需构造,无静态缓存)。
-#[cfg(not(feature = "std"))]
+/// 全部 11 套内置 [`PackSpec`] 表(`std` / `no_std` 签名统一)。
+///
+/// 启用 `std` 时从内部 `OnceLock` 静态缓存克隆;`no_std` 模式按需构造。
 #[must_use]
 pub fn builtin_specs() -> Vec<PackSpec> {
-    build_builtin_specs()
+    #[cfg(feature = "std")]
+    {
+        cached_builtin_specs().to_vec()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        build_builtin_specs()
+    }
 }
 
 /// 按规范 ID 或历史别名查找内置 [`PackSpec`](`std` / `no_std` 通用,按值克隆)。
@@ -1257,35 +1263,12 @@ pub(crate) fn find_builtin_spec_owned(id: &str) -> Option<PackSpec> {
     if matches!(id, "embedded-hmi" | "dlp-embedded-hmi") {
         return Some(embedded_hmi_pack());
     }
-    #[cfg(feature = "std")]
-    {
-        pack_spec(id).cloned()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        builtin_specs()
-            .into_iter()
-            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
-    }
+    pack_spec(id)
 }
 
 /// 按规范 ID 或历史别名查找内置包的解剖与焦点样式(`std` / `no_std` 通用)。
 pub(crate) fn find_builtin_anatomy(id: &str) -> Option<(Anatomy, FocusKind)> {
-    if matches!(id, "embedded-hmi" | "dlp-embedded-hmi") {
-        let hmi = embedded_hmi_pack();
-        return Some((hmi.anatomy, hmi.focus_style.kind));
-    }
-    #[cfg(feature = "std")]
-    {
-        pack_spec(id).map(|s| (s.anatomy, s.focus_style.kind))
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        builtin_specs()
-            .into_iter()
-            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
-            .map(|s| (s.anatomy, s.focus_style.kind))
-    }
+    find_builtin_spec_owned(id).map(|s| (s.anatomy, s.focus_style.kind))
 }
 
 /// 独立嵌入式 HMI 深色高对比皮肤包构造器(不改动 11 套内置表长度)。
@@ -1365,13 +1348,24 @@ pub fn embedded_hmi_pack() -> PackSpec {
     }
 }
 
-/// 按规范 ID 或历史别名查内置 [`PackSpec`]。
-#[cfg(feature = "std")]
+/// 按规范 ID 或历史别名查内置 [`PackSpec`](`std` / `no_std` 签名统一)。
+///
+/// 启用 `std` 时仅克隆命中的条目;`no_std` 模式按需构造并取出命中项。
 #[must_use]
-pub fn pack_spec(id: &str) -> Option<&'static PackSpec> {
-    builtin_specs()
-        .iter()
-        .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
+pub fn pack_spec(id: &str) -> Option<PackSpec> {
+    #[cfg(feature = "std")]
+    {
+        cached_builtin_specs()
+            .iter()
+            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
+            .cloned()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        build_builtin_specs()
+            .into_iter()
+            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
+    }
 }
 
 /// 两色对比度(1.0..=21.0;委托内核唯一实现)。
@@ -1531,7 +1525,7 @@ mod tests {
 
     #[test]
     fn all_builtin_and_hmi_packs_meet_accent_contrast_and_line_height() {
-        let mut specs: Vec<PackSpec> = builtin_specs().to_vec();
+        let mut specs: Vec<PackSpec> = builtin_specs();
         specs.push(embedded_hmi_pack());
         let mut failures = Vec::new();
         for spec in &specs {

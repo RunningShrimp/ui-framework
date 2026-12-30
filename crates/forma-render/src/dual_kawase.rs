@@ -82,6 +82,7 @@ struct CompositeParams {
 };
 
 @group(0) @binding(2) var<uniform> comp: CompositeParams;
+@group(0) @binding(3) var orig_tex: texture_2d<f32>;
 
 fn rrect_coverage(px: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     let half_size = rect.zw * 0.5;
@@ -114,10 +115,16 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let blurred = textureSample(src_tex, src_samp, in.uv);
+    let dims = vec2<i32>(textureDimensions(orig_tex));
+    let coord = clamp(vec2<i32>(floor(p)), vec2<i32>(0), dims - vec2<i32>(1));
+    let orig = textureLoad(orig_tex, coord, 0);
     let tint_a = comp.tint.a;
     let out_pm = comp.tint.rgb * tint_a + blurred.rgb * (1.0 - tint_a);
     let out_a = tint_a + blurred.a * (1.0 - tint_a);
-    return vec4<f32>(out_pm * cov, out_a * cov);
+    // Lerp directly against the pre-blur snapshot by rounded-rect coverage so
+    // translucent glass does not double-blend sharp unblurred pixels underneath.
+    let inv = 1.0 - cov;
+    return vec4<f32>(out_pm * cov + orig.rgb * inv, out_a * cov + orig.a * inv);
 }
 "#;
 
@@ -134,14 +141,16 @@ pub(crate) struct DualKawasePipelines {
     pool: HashMap<(u32, u32, u32), wgpu::Texture>,
     /// 叠加分段用透明临时纹理。
     pub(crate) overlay_tex: Option<wgpu::Texture>,
+    /// 模糊前目标快照纹理（用于按圆角覆盖率精确 lerp，避免半透明玻璃二次混合锐利背景）。
+    orig_tex: Option<wgpu::Texture>,
     /// 复用 uniform 缓冲（每 Pass 槽位独立，防止同 Encoder 内 `write_buffer` 相互覆盖）。
     blur_uniforms: Vec<wgpu::Buffer>,
     comp_uniforms: Vec<wgpu::Buffer>,
 }
 
 impl DualKawasePipelines {
-    /// 构建 Dual-Kawase 管线；适配器启用 `wgpu::Features::PIPELINE_CACHE` 时透传 `cache`。
-    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    /// 构建 Dual-Kawase 管线。
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forma-dual-kawase-shader"),
             source: wgpu::ShaderSource::Wgsl(DUAL_KAWASE_WGSL.into()),
@@ -190,7 +199,47 @@ impl DualKawasePipelines {
             })
         };
         let blur_bgl = make_bgl("forma-dual-kawase-blur-bgl", 16);
-        let comp_bgl = make_bgl("forma-dual-kawase-comp-bgl", 64);
+        let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("forma-dual-kawase-comp-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: core::num::NonZeroU64::new(64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let make_pipe = |label, bgl: &wgpu::BindGroupLayout, entry: &str, blend| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -220,7 +269,7 @@ impl DualKawasePipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache,
+                cache: None,
             })
         };
         let downsample = make_pipe("forma-dk-down", &blur_bgl, "fs_downsample", None);
@@ -231,12 +280,7 @@ impl DualKawasePipelines {
             "fs_blit",
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
-        let composite = make_pipe(
-            "forma-dk-comp",
-            &comp_bgl,
-            "fs_composite",
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
+        let composite = make_pipe("forma-dk-comp", &comp_bgl, "fs_composite", None);
         Self {
             sampler,
             blur_bgl,
@@ -247,6 +291,7 @@ impl DualKawasePipelines {
             composite,
             pool: HashMap::new(),
             overlay_tex: None,
+            orig_tex: None,
             blur_uniforms: Vec::new(),
             comp_uniforms: Vec::new(),
         }
@@ -255,6 +300,7 @@ impl DualKawasePipelines {
     /// 释放全部缓存纹理（尺寸变化或窗口缩放时调用）。
     pub(crate) fn clear_pool(&mut self) {
         self.overlay_tex = None;
+        self.orig_tex = None;
         self.pool.clear();
     }
 
@@ -381,9 +427,39 @@ impl DualKawasePipelines {
             mips.push((self.pool_texture(device, mw, mh, lvl), mw, mh));
         }
 
+        let orig_tex = match self.orig_tex.as_ref() {
+            Some(t) if t.width() == w && t.height() == h => t.clone(),
+            _ => {
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("forma-dk-orig"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                self.orig_tex = Some(t.clone());
+                t
+            }
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("forma-dk-encoder"),
         });
+        encoder.copy_texture_to_texture(
+            target.as_image_copy(),
+            orig_tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         let run_blur_pass = |blur_bgl: &wgpu::BindGroupLayout,
                              sampler: &wgpu::Sampler,
                              encoder: &mut wgpu::CommandEncoder,
@@ -434,7 +510,7 @@ impl DualKawasePipelines {
 
         for lvl in 0..iterations as usize {
             let (src_tex, sw, sh) = if lvl == 0 {
-                (target, w, h)
+                (&orig_tex, w, h)
             } else {
                 (&mips[lvl].0, mips[lvl].1, mips[lvl].2)
             };
@@ -510,6 +586,7 @@ impl DualKawasePipelines {
         let src_view = mips[0]
             .0
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let orig_view = orig_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("forma-dk-comp-bg"),
@@ -526,6 +603,10 @@ impl DualKawasePipelines {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: comp_ubo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&orig_view),
                 },
             ],
         });

@@ -142,6 +142,10 @@ impl DisplaySink for FramebufferSink {
             PixelFormat::Rgb565Le | PixelFormat::Rgb565Be => usize::from(x) * 2,
             PixelFormat::Rgba8888 => usize::from(x) * 4,
         };
+        let row_avail = dst_stride.saturating_sub(x_byte_off);
+        if row_avail == 0 {
+            return Ok(());
+        }
         for row in 0..usize::from(height) {
             let dst_y = usize::from(y) + row;
             if dst_y >= usize::from(self.height) {
@@ -150,6 +154,7 @@ impl DisplaySink for FramebufferSink {
             let src_start = row * src_stride;
             let dst_start = dst_y * dst_stride + x_byte_off;
             let copy_len = src_stride
+                .min(row_avail)
                 .min(pixels.len().saturating_sub(src_start))
                 .min(self.data.len().saturating_sub(dst_start));
             if copy_len > 0 {

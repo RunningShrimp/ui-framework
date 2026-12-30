@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser};
 use forma_design::{IconId, load_dtcg_json, pack_spec};
@@ -646,13 +648,16 @@ fn check_deps(
     Ok((missing_tokens, missing_icons))
 }
 
-/// Replace `{{SLICE}}` placeholders only in `SKILL.md`, JSON manifests, Markdown docs,
-/// and Rust line/block comments (never inside code, normal strings, raw strings, or char literals).
+/// Replace `{{SLICE}}` placeholders in `SKILL.md`, JSON manifests, Markdown docs, and Rust
+/// line/block comments; for `RecipeFileKind::Test` files, also rewrite `{{CRATE}}`, `{{SLICE}}`,
+/// and `use super::` into `<crate_ident>::features::<slice>::` so ejected `tests/<slice>_behavior.rs`
+/// compiles standalone without `super::`.
 fn substitute_slice_safely(
     content: &str,
     kind: RecipeFileKind,
     path: &Path,
     slice: &str,
+    target_crate: &str,
 ) -> String {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if kind == RecipeFileKind::Skill
@@ -664,7 +669,49 @@ fn substitute_slice_safely(
     if !ext.eq_ignore_ascii_case("rs") {
         return content.to_owned();
     }
-    substitute_rust_comments(content, slice)
+    let test_crate = (kind == RecipeFileKind::Test).then_some(target_crate);
+    substitute_rust_placeholders(content, slice, test_crate)
+}
+
+fn detect_target_crate_ident(target_canon: &Path) -> String {
+    let Ok(cargo_path) = ensure_contained(target_canon, Path::new("Cargo.toml"), "Cargo.toml")
+    else {
+        return "app".to_owned();
+    };
+    let Ok(raw) = fs::read_to_string(&cargo_path) else {
+        return "app".to_owned();
+    };
+    let mut in_package = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+        let ident = sanitize_rust_slice(cleaned);
+        let valid = !ident.is_empty()
+            && ident
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if valid {
+            return ident;
+        }
+    }
+    "app".to_owned()
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -696,11 +743,21 @@ fn try_raw_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn substitute_rust_comments(content: &str, slice: &str) -> String {
+fn substitute_rust_placeholders(content: &str, slice: &str, test_crate: Option<&str>) -> String {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0usize;
+    let mut in_path_attr = false;
+    let use_super = b"use super::";
+    let super_replacement = test_crate.map(|c| format!("use {c}::features::{slice}::"));
+    let replace_comment = |segment: &str| {
+        let s = segment.replace("{{SLICE}}", slice);
+        match test_crate {
+            Some(c) => s.replace("{{CRATE}}", c),
+            None => s,
+        }
+    };
 
     while i < len {
         // Line comment: `// ...` until newline or EOF.
@@ -713,7 +770,7 @@ fn substitute_rust_comments(content: &str, slice: &str) -> String {
             if i < len && bytes[i] == b'\n' {
                 i += 1;
             }
-            out.push_str(&content[start..i].replace("{{SLICE}}", slice));
+            out.push_str(&replace_comment(&content[start..i]));
             continue;
         }
 
@@ -733,7 +790,7 @@ fn substitute_rust_comments(content: &str, slice: &str) -> String {
                     i += 1;
                 }
             }
-            out.push_str(&content[start..i].replace("{{SLICE}}", slice));
+            out.push_str(&replace_comment(&content[start..i]));
             continue;
         }
 
@@ -751,7 +808,12 @@ fn substitute_rust_comments(content: &str, slice: &str) -> String {
                 }
                 i += 1;
             }
-            out.push_str(&content[start..i]);
+            let lit = &content[start..i];
+            if test_crate.is_some() && in_path_attr {
+                out.push_str(&lit.replace("{{SLICE}}", slice));
+            } else {
+                out.push_str(lit);
+            }
             continue;
         }
 
@@ -774,7 +836,18 @@ fn substitute_rust_comments(content: &str, slice: &str) -> String {
                 }
                 i += 1;
             }
-            out.push_str(&content[start..i]);
+            let lit = &content[start..i];
+            if test_crate.is_some() && in_path_attr {
+                let rewritten = lit.replace("{{SLICE}}", slice);
+                // Re-point in-repo `#[path = "mod.rs"]` to the ejected slice module under `tests/`.
+                if rewritten == "\"mod.rs\"" {
+                    out.push_str(&format!("\"../src/features/{slice}/mod.rs\""));
+                } else {
+                    out.push_str(&rewritten);
+                }
+            } else {
+                out.push_str(lit);
+            }
             continue;
         }
 
@@ -802,6 +875,30 @@ fn substitute_rust_comments(content: &str, slice: &str) -> String {
             out.push('\'');
             i += 1;
             continue;
+        }
+
+        if let (Some(c), Some(repl)) = (test_crate, super_replacement.as_deref()) {
+            if bytes[i..].starts_with(b"#[path") {
+                in_path_attr = true;
+            } else if in_path_attr && bytes[i] == b']' {
+                in_path_attr = false;
+            }
+            let at_word_start = i == 0 || !is_ident_byte(bytes[i - 1]);
+            if at_word_start && bytes[i..].starts_with(use_super) {
+                out.push_str(repl);
+                i += use_super.len();
+                continue;
+            }
+            if bytes[i..].starts_with(b"{{SLICE}}") {
+                out.push_str(slice);
+                i += b"{{SLICE}}".len();
+                continue;
+            }
+            if bytes[i..].starts_with(b"{{CRATE}}") {
+                out.push_str(c);
+                i += b"{{CRATE}}".len();
+                continue;
+            }
         }
 
         // Emit one UTF-8 character verbatim.
@@ -847,6 +944,153 @@ fn resolve_catalog_dir(
 
 fn sanitize_rust_slice(raw: &str) -> String {
     raw.replace('-', "_")
+}
+
+static NEXT_ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic_no_symlink(
+    target_canon: &Path,
+    dest_path: &Path,
+    content: &str,
+    overwrite: bool,
+) -> Result<(), CliError> {
+    let parent = dest_path.parent().ok_or_else(|| {
+        CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "destination `{}` has no parent directory",
+                dest_path.display()
+            ),
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!("create parent directory `{}`: {err}", parent.display()),
+        )
+    })?;
+    // Re-verify parent containment right before creating the file to close symlink races.
+    let parent_canon = fs::canonicalize(parent).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!("resolve parent directory `{}`: {err}", parent.display()),
+        )
+    })?;
+    if !parent_canon.starts_with(target_canon) {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "destination parent `{}` escapes target root `{}`",
+                parent.display(),
+                target_canon.display()
+            ),
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(dest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CliError::new(
+                EXIT_SECURITY,
+                format!(
+                    "refusing to overwrite symlink destination `{}`",
+                    dest_path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!(
+                    "destination `{}` is a directory and cannot be overwritten",
+                    dest_path.display()
+                ),
+            ));
+        }
+        if !overwrite {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!(
+                    "destination `{}` already exists (pass --overwrite to replace)",
+                    dest_path.display()
+                ),
+            ));
+        }
+    }
+
+    if !overwrite {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest_path)
+            .map_err(|err| {
+                CliError::new(
+                    EXIT_IO,
+                    format!("create recipe file `{}`: {err}", dest_path.display()),
+                )
+            })?;
+        file.write_all(content.as_bytes()).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("write recipe file `{}`: {err}", dest_path.display()),
+            )
+        })?;
+        return Ok(());
+    }
+
+    // Write to a fresh temp file in the same parent dir and atomically rename: POSIX rename(2)
+    // replaces the directory entry without following a symlink swapped into `dest_path`.
+    let seq = NEXT_ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = parent_canon.join(format!(".forma-tmp-{}-{seq}-{nanos}", std::process::id()));
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("create temp file `{}`: {err}", tmp_path.display()),
+            )
+        })?;
+    if let Err(err) = tmp.write_all(content.as_bytes()).and_then(|()| tmp.flush()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("write temp file `{}`: {err}", tmp_path.display()),
+        ));
+    }
+    drop(tmp);
+    // Final symlink check right before rename; rename itself still never follows `dest_path`.
+    if let Ok(meta) = fs::symlink_metadata(dest_path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "refusing to overwrite symlink destination `{}`",
+                dest_path.display()
+            ),
+        ));
+    }
+    let file_name = dest_path.file_name().ok_or_else(|| {
+        let _ = fs::remove_file(&tmp_path);
+        CliError::new(
+            EXIT_SECURITY,
+            format!("destination `{}` has no file name", dest_path.display()),
+        )
+    })?;
+    let final_dest = parent_canon.join(file_name);
+    if let Err(err) = fs::rename(&tmp_path, &final_dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("replace recipe file `{}`: {err}", final_dest.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Install a validated `recipe.json` v1 recipe into `opts.target_root`.
@@ -908,6 +1152,7 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
         .unwrap_or(&manifest.recipe.default_slice);
     validate_identifier(raw_slice, "slice")?;
     let slice = sanitize_rust_slice(raw_slice);
+    let target_crate = detect_target_crate_ident(&target_canon);
 
     let (missing_tokens, missing_icons) = check_deps(&manifest, &target_canon)?;
 
@@ -993,6 +1238,15 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
         let dest_path = ensure_contained(&target_canon, &dest_rel, "file.dest")?;
 
         if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::new(
+                    EXIT_SECURITY,
+                    format!(
+                        "refusing to overwrite symlink destination `{}`",
+                        dest_rel.display()
+                    ),
+                ));
+            }
             if meta.is_dir() {
                 return Err(CliError::new(
                     EXIT_IO,
@@ -1019,7 +1273,8 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
                 format!("read recipe file `{}`: {err}", src_canon.display()),
             )
         })?;
-        let transformed = substitute_slice_safely(&content, file.kind, &src_canon, &slice);
+        let transformed =
+            substitute_slice_safely(&content, file.kind, &src_canon, &slice, &target_crate);
 
         written_files.push(dest_rel.display().to_string());
         planned.push((dest_path, transformed));
@@ -1044,39 +1299,7 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
     }
 
     for (dest_path, transformed) in &planned {
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                CliError::new(
-                    EXIT_IO,
-                    format!("create parent directory `{}`: {err}", parent.display()),
-                )
-            })?;
-        }
-        if opts.overwrite {
-            fs::write(dest_path, transformed).map_err(|err| {
-                CliError::new(
-                    EXIT_IO,
-                    format!("write recipe file `{}`: {err}", dest_path.display()),
-                )
-            })?;
-        } else {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest_path)
-                .map_err(|err| {
-                    CliError::new(
-                        EXIT_IO,
-                        format!("create recipe file `{}`: {err}", dest_path.display()),
-                    )
-                })?;
-            file.write_all(transformed.as_bytes()).map_err(|err| {
-                CliError::new(
-                    EXIT_IO,
-                    format!("write recipe file `{}`: {err}", dest_path.display()),
-                )
-            })?;
-        }
+        write_atomic_no_symlink(&target_canon, dest_path, transformed, opts.overwrite)?;
     }
 
     let mut audit_ran = false;
@@ -1212,7 +1435,7 @@ pub fn run_add(opts: &RecipeInstallOptions) -> Result<(String, i32), CliError> {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1584,9 +1807,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(collision_err.code, EXIT_IO, "{}", collision_err.message);
 
-        // 4. With --overwrite and an explicit 0600 Unix MCP JSON-RPC 2.0 host running real audit_with.
+        // 4. With --overwrite and an explicit 0600 Unix HTTP/1.1 MCP host running real audit_with.
         #[cfg(unix)]
         {
+            use std::io::Read;
             use std::os::unix::fs::PermissionsExt;
             use std::os::unix::net::UnixListener;
 
@@ -1595,47 +1819,54 @@ mod tests {
             let listener = UnixListener::bind(&sock_path).unwrap();
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
             let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-                let mut init_line = String::new();
-                reader.read_line(&mut init_line).unwrap();
-                let init_req: Value = serde_json::from_str(&init_line).unwrap();
-                assert_eq!(init_req["jsonrpc"], "2.0");
-                assert_eq!(init_req["method"], "initialize");
-                writeln!(
-                    stream,
-                    "{}",
-                    serde_json::json!({
+                for idx in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let req = loop {
+                        let n = stream.read(&mut chunk).unwrap();
+                        assert!(n > 0, "unexpected EOF on HTTP request {idx}");
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some((parsed, _)) = forma_ax::http::parse_request(&buf).unwrap() {
+                            break parsed;
+                        }
+                    };
+                    assert_eq!(req.method, "POST");
+                    assert_eq!(req.path, "/mcp");
+                    let rpc: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(rpc["jsonrpc"], "2.0");
+                    let result = if idx == 0 {
+                        assert_eq!(rpc["method"], "initialize");
+                        serde_json::json!({ "protocolVersion": "2025-03-26" })
+                    } else {
+                        assert_eq!(rpc["method"], "tools/call");
+                        assert_eq!(rpc["params"]["name"], forma_ax::TOOL_AUDIT_ERGONOMICS);
+                        let min_px = rpc["params"]["arguments"]["min_target_px"]
+                            .as_f64()
+                            .unwrap_or(24.0) as f32;
+                        let (engine, _root) =
+                            crate::inspect::build_story(crate::inspect::DEFAULT_STORY, 4).unwrap();
+                        let report = audit_with(&engine, min_px);
+                        let envelope = serde_json::json!({
+                            "checked": report.checked,
+                            "violations": report.violations_json(),
+                            "boundary": crate::attach::UI_STATE_BOUNDARY,
+                        })
+                        .to_string();
+                        serde_json::json!({
+                            "content": [{ "type": "text", "text": envelope }],
+                            "isError": false,
+                        })
+                    };
+                    let reply = serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": init_req["id"],
-                        "result": { "protocolVersion": "2025-03-26" }
-                    })
-                )
-                .unwrap();
-                stream.flush().unwrap();
-
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(req["jsonrpc"], "2.0");
-                assert_eq!(req["method"], "tools/call");
-                assert_eq!(req["params"]["name"], forma_ax::TOOL_AUDIT_ERGONOMICS);
-                let min_px = req["params"]["arguments"]["min_target_px"]
-                    .as_f64()
-                    .unwrap_or(24.0) as f32;
-
-                let (engine, _root) =
-                    crate::inspect::build_story(crate::inspect::DEFAULT_STORY, 4).unwrap();
-                let report = audit_with(&engine, min_px);
-                let result: Value = serde_json::from_str(&report.to_json()).unwrap();
-                let reply = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": result,
-                });
-                writeln!(stream, "{reply}").unwrap();
-                stream.flush().unwrap();
+                        "id": rpc["id"],
+                        "result": result,
+                    });
+                    let resp = forma_ax::http::response("200 OK", reply.to_string().as_bytes());
+                    stream.write_all(&resp).unwrap();
+                    stream.flush().unwrap();
+                }
             });
 
             let audited_report = install_recipe(&RecipeInstallOptions {
@@ -1680,8 +1911,13 @@ mod tests {
             "/* outer /* inner {{SLICE}} */ still {{SLICE}} */ let after = \"{{SLICE}}\"; /* tail {{SLICE}} */",
         ]
         .join("\n");
-        let out =
-            substitute_slice_safely(&src, RecipeFileKind::Source, Path::new("mod.rs"), "orders");
+        let out = substitute_slice_safely(
+            &src,
+            RecipeFileKind::Source,
+            Path::new("mod.rs"),
+            "orders",
+            "demo_app",
+        );
         assert!(out.contains("pub mod {{SLICE}};"), "{out}");
         assert!(out.contains("// comment orders"), "{out}");
         assert!(out.contains("/* block orders */"), "{out}");
@@ -1979,5 +2215,149 @@ mod tests {
             kits_mod.contains("recipes/ai-chat-stream/behavior_test.rs"),
             "kits/mod.rs must wire recipes/ai-chat-stream/behavior_test.rs under #[cfg(test)]"
         );
+    }
+
+    #[test]
+    fn substitute_test_rewrites_super_and_slice_for_standalone_ejection() {
+        let src = concat!(
+            "//! Test for {{SLICE}}\n",
+            "#[path = \"../src/features/{{SLICE}}/mod.rs\"]\n",
+            "use super::state::ItemState;\n",
+            "use {{CRATE}}::features::{{SLICE}}::View;\n",
+            "let msg = \"use super::literal {{SLICE}}\";\n",
+        );
+        let out = substitute_slice_safely(
+            src,
+            RecipeFileKind::Test,
+            Path::new("behavior_test.rs"),
+            "billing",
+            "my_app",
+        );
+        assert!(out.contains("//! Test for billing"), "{out}");
+        assert!(
+            out.contains("#[path = \"../src/features/billing/mod.rs\"]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("use my_app::features::billing::state::ItemState;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("use my_app::features::billing::View;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let msg = \"use super::literal {{SLICE}}\";"),
+            "{out}"
+        );
+
+        let target = temp_dir("crate-name");
+        write_file(
+            &target.join("Cargo.toml"),
+            "[package]\nname = \"my-demo-app\"\nversion = \"0.1.0\"\n",
+        );
+        let target_canon = fs::canonicalize(&target).unwrap();
+        assert_eq!(detect_target_crate_ident(&target_canon), "my_demo_app");
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn substitute_test_rewrites_local_mod_rs_path_for_ejection() {
+        let src = concat!(
+            "#[path = \"mod.rs\"]\n",
+            "mod recipe;\n",
+            "let literal = \"mod.rs\";\n",
+        );
+        let test_out = substitute_slice_safely(
+            src,
+            RecipeFileKind::Test,
+            Path::new("behavior_test.rs"),
+            "auth_form",
+            "my_app",
+        );
+        assert!(
+            test_out.contains("#[path = \"../src/features/auth_form/mod.rs\"]"),
+            "{test_out}"
+        );
+        assert!(test_out.contains("let literal = \"mod.rs\";"), "{test_out}");
+
+        let src_out = substitute_slice_safely(
+            src,
+            RecipeFileKind::Source,
+            Path::new("mod.rs"),
+            "auth_form",
+            "my_app",
+        );
+        assert!(src_out.contains("#[path = \"mod.rs\"]"), "{src_out}");
+
+        // End-to-end ejection of real `recipes/auth-form` with `--slice auth-form`.
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root");
+        let target = temp_dir("eject-auth-form");
+        let report = install_recipe(&RecipeInstallOptions {
+            recipe_id: "auth-form".into(),
+            target_root: target.clone(),
+            slice_override: Some("auth-form".into()),
+            catalog_dir: Some(repo_root.join("recipes")),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .expect("eject auth-form");
+        assert!(
+            report
+                .written_files
+                .iter()
+                .any(|p| p == "src/features/auth_form/mod.rs")
+        );
+        assert!(target.join("src/features/auth_form/mod.rs").exists());
+        let ejected_test = fs::read_to_string(target.join("tests/auth_form_behavior.rs"))
+            .expect("ejected tests/auth_form_behavior.rs");
+        assert!(
+            ejected_test.contains("#[path = \"../src/features/auth_form/mod.rs\"]"),
+            "{ejected_test}"
+        );
+        assert!(
+            !ejected_test.contains("\n#[path = \"mod.rs\"]"),
+            "{ejected_test}"
+        );
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_rejects_symlink_destination_without_modifying_target() {
+        let catalog = temp_dir("sym-ow-cat");
+        let target = temp_dir("sym-ow-tgt");
+        let manifest = valid_manifest("sym-ow");
+        write_basic_recipe(&catalog, "sym-ow", &manifest);
+
+        let secret = target.join("secret.rs");
+        write_file(&secret, "ORIGINAL_SECRET");
+        let dest_dir = target.join("src/features/items");
+        fs::create_dir_all(&dest_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, dest_dir.join("mod.rs")).unwrap();
+
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "sym-ow".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: true,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "ORIGINAL_SECRET");
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
     }
 }

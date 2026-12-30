@@ -1,13 +1,20 @@
 //! FormaUI iOS 平台后端(ADR-008 / `SPEC-04-R2`)。
 //!
 //! 分层:
-//! - [`ffi`]:CoreVideo/CoreFoundation 绑定的全部 `unsafe`(ADR-008 受控破例);
+//! - [`ffi`]:CoreVideo/CoreFoundation 与 Metal `GpuWindowBackend` 挂接的全部 `unsafe`(ADR-008 受控破例);
 //! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`IOSurface`-backed `CVPixelBuffer`
-//!   呈现(成对 `CVPixelBufferRelease`,杜绝泄漏);
+//!   呈现(成对 `CVPixelBufferRelease`,杜绝泄漏)与 Metal `SceneDirect` 直通;
 //! - [`keymap`]:`UIKeyboardHIDUsage` → `Option<NativeKey>` 纯映射(未知键返回 `None`)。
 //!
 //! 非 iOS 目标编译为空壳,签名与目标 OS 保持一致,未实现能力返回
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
+
+use std::collections::VecDeque;
+
+use forma_kernel::{AxStates, ColorScheme, ContrastMode, FormaError, NodeId, Role};
+use forma_runtime::AxAction;
+
+use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
 pub mod keymap;
 
@@ -26,6 +33,279 @@ pub use stub::{IosSurface, POLL_INTERVAL};
 
 /// 本平台后端是否在当前目标可用(非 iOS 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "ios");
+
+/// iOS 辅助事件队列(环境偏好、VoiceOver 反向动作)FIFO 容量上限。
+pub const MAX_IOS_SIDE_QUEUE: usize = 256;
+
+/// iOS 安全区四边内边距(逻辑点 pt,非负有限值)。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IosSafeInsets {
+    /// 顶部安全区(状态栏/刘海/灵动岛)。
+    pub top: f32,
+    /// 右侧安全区。
+    pub right: f32,
+    /// 底部安全区(Home Indicator/软键盘)。
+    pub bottom: f32,
+    /// 左侧安全区。
+    pub left: f32,
+}
+
+impl IosSafeInsets {
+    /// 全零安全区。
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// 校验四边内边距均为有限非负数。
+    ///
+    /// # Errors
+    /// 存在 NaN/无穷/负值时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        for (label, value) in [
+            ("top", self.top),
+            ("right", self.right),
+            ("bottom", self.bottom),
+            ("left", self.left),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("iOS safe area {label} inset is invalid ({value})"),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// iOS 系统环境偏好变更事件(复用 `forma_kernel` 枚举)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IosEnvironmentEvent {
+    /// 配色方案变化(`UITraitCollection.userInterfaceStyle`)。
+    ColorSchemeChanged(ColorScheme),
+    /// 对比度模式变化(`UIAccessibilityDarkerSystemColorsEnabled`)。
+    ContrastModeChanged(ContrastMode),
+    /// 减少动效开关变化(`UIAccessibilityIsReduceMotionEnabled`)。
+    ReducedMotionChanged(bool),
+}
+
+/// 映射后的 iOS VoiceOver / `UIAccessibility` 元素快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct IosAxElement {
+    /// 打包节点 ID(`index << 32 | generation`)。
+    pub id: u64,
+    /// `forma_kernel::Role as u8` 原始角色字节。
+    pub role: u8,
+    /// `UIAccessibility` 特征名。
+    pub trait_name: &'static str,
+    /// 无障碍标签(UTF-8)。
+    pub label: String,
+    /// 原始 `AxStates` 位集。
+    pub states: u16,
+    /// 是否聚焦。
+    pub focused: bool,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 是否勾选/选中。
+    pub checked: bool,
+    /// 行动意图(`ActionIntent as u8`)。
+    pub intent: u8,
+    /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑点)。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// 将 `forma_kernel::Role as u8` 映射为 iOS VoiceOver 语义特征名。
+#[must_use]
+pub const fn ios_ax_trait_name(role: u8) -> &'static str {
+    if role == Role::Button as u8 {
+        "button"
+    } else if role == Role::TextInput as u8 {
+        "textField"
+    } else if role == Role::Switch as u8 {
+        "switch"
+    } else if role == Role::Checkbox as u8 {
+        "checkbox"
+    } else if role == Role::Radio as u8 {
+        "radio"
+    } else if role == Role::Link as u8 {
+        "link"
+    } else if role == Role::Slider as u8 {
+        "adjustable"
+    } else if role == Role::Tab as u8 {
+        "tab"
+    } else if role == Role::TabPanel as u8 {
+        "tabPanel"
+    } else if role == Role::TabList as u8 {
+        "tabBar"
+    } else if role == Role::Dialog as u8 {
+        "modal"
+    } else if role == Role::Image as u8 {
+        "image"
+    } else if role == Role::Text as u8 {
+        "staticText"
+    } else if role == Role::Heading as u8 {
+        "header"
+    } else if role == Role::List as u8 {
+        "list"
+    } else if role == Role::ListItem as u8 {
+        "listItem"
+    } else if role == Role::Navigation as u8 {
+        "navigation"
+    } else if role == Role::ProgressBar as u8 {
+        "updatesFrequently"
+    } else if role == Role::Alert as u8 {
+        "alert"
+    } else if role == Role::Menu as u8 {
+        "menu"
+    } else if role == Role::MenuItem as u8 {
+        "menuItem"
+    } else if role == Role::Tree as u8 {
+        "tree"
+    } else if role == Role::Grid as u8 {
+        "grid"
+    } else if role == Role::ComboBox as u8 {
+        "comboBox"
+    } else if role == Role::Tooltip as u8 {
+        "tooltip"
+    } else if role == Role::Status as u8 {
+        "status"
+    } else {
+        "none"
+    }
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
+    if queue.len() >= MAX_IOS_SIDE_QUEUE {
+        let _ = queue.pop_front();
+    }
+    queue.push_back(item);
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn validate_scale_factor(scale: f32) -> Result<f32, FormaError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("iOS scale_factor must be finite and positive, got {scale}"),
+        });
+    }
+    Ok(scale)
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "ios", feature = "gpu"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn ios_physical_dims(width: f32, height: f32, scale: f32) -> Option<(u16, u16)> {
+    if !width.is_finite()
+        || !height.is_finite()
+        || !scale.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || scale <= 0.0
+    {
+        return None;
+    }
+    let pw = (width * scale).round();
+    let ph = (height * scale).round();
+    if !pw.is_finite() || !ph.is_finite() || pw < 1.0 || ph < 1.0 {
+        return None;
+    }
+    let w = (pw as u32).min(u32::from(u16::MAX)) as u16;
+    let h = (ph as u32).min(u32::from(u16::MAX)) as u16;
+    Some((w, h))
+}
+
+/// 纯安全 iOS 宿主桥接状态(安全区、环境偏好有界队列、VoiceOver/AccessKit 快照)。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IosHostState {
+    safe_area: IosSafeInsets,
+    env_events: VecDeque<IosEnvironmentEvent>,
+    ax_elements: Vec<IosAxElement>,
+    ax_focus: Option<u64>,
+    semantic_actions: VecDeque<(u64, AxAction)>,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+impl IosHostState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            safe_area: IosSafeInsets::ZERO,
+            env_events: VecDeque::new(),
+            ax_elements: Vec::new(),
+            ax_focus: None,
+            semantic_actions: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn set_safe_area(&mut self, insets: IosSafeInsets) -> Result<(), FormaError> {
+        insets.validate()?;
+        self.safe_area = insets;
+        Ok(())
+    }
+
+    pub(crate) const fn safe_area(&self) -> IosSafeInsets {
+        self.safe_area
+    }
+
+    pub(crate) fn push_environment_event(&mut self, event: IosEnvironmentEvent) {
+        push_bounded(&mut self.env_events, event);
+    }
+
+    pub(crate) fn take_environment_events(&mut self) -> Vec<IosEnvironmentEvent> {
+        self.env_events.drain(..).collect()
+    }
+
+    pub(crate) fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        let Some(decoded) = decode_tree_update(bytes) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+            });
+        };
+        merge_ax_update(
+            &mut self.ax_elements,
+            &mut self.ax_focus,
+            &decoded,
+            |node| IosAxElement {
+                id: node.id,
+                role: node.role,
+                trait_name: ios_ax_trait_name(node.role),
+                label: node.name.clone(),
+                states: node.states,
+                focused: (node.states & AxStates::FOCUSED.bits()) != 0,
+                enabled: (node.states & AxStates::DISABLED.bits()) == 0,
+                checked: (node.states & AxStates::CHECKED.bits()) != 0,
+                intent: node.intent,
+                rect: node.rect,
+            },
+            |el| el.id,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn accessibility_elements(&self) -> Vec<IosAxElement> {
+        self.ax_elements.clone()
+    }
+
+    pub(crate) const fn accessibility_focus(&self) -> Option<u64> {
+        self.ax_focus
+    }
+
+    pub(crate) fn push_semantic_action(&mut self, raw_node_id: u64, action: AxAction) {
+        push_bounded(&mut self.semantic_actions, (raw_node_id, action));
+    }
+
+    pub(crate) fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        let live: Vec<u64> = self.ax_elements.iter().map(|el| el.id).collect();
+        self.semantic_actions
+            .drain(..)
+            .filter_map(|(raw_id, action)| {
+                crate::resolve_a11y_reverse_action(raw_id, &live, action)
+            })
+            .collect()
+    }
+}
 
 #[cfg(not(target_os = "ios"))]
 mod stub {
@@ -116,5 +396,178 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn ios_safe_area_rejects_negative_and_non_finite_without_overwriting() {
+        let mut host = super::IosHostState::new();
+        let initial = super::IosSafeInsets {
+            top: 47.0,
+            right: 0.0,
+            bottom: 34.0,
+            left: 0.0,
+        };
+        host.set_safe_area(initial).unwrap();
+        assert_eq!(host.safe_area(), initial);
+
+        for bad in [
+            super::IosSafeInsets {
+                top: -1.0,
+                ..initial
+            },
+            super::IosSafeInsets {
+                right: f32::NAN,
+                ..initial
+            },
+            super::IosSafeInsets {
+                bottom: f32::INFINITY,
+                ..initial
+            },
+            super::IosSafeInsets {
+                left: f32::NEG_INFINITY,
+                ..initial
+            },
+        ] {
+            assert!(matches!(
+                host.set_safe_area(bad),
+                Err(forma_kernel::FormaError::InvalidOperation { .. })
+            ));
+            assert_eq!(host.safe_area(), initial);
+        }
+    }
+
+    #[test]
+    fn ios_scale_factor_and_physical_dims_validate_bounds() {
+        for bad in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                super::validate_scale_factor(bad),
+                Err(forma_kernel::FormaError::InvalidOperation { .. })
+            ));
+            assert_eq!(super::ios_physical_dims(100.0, 200.0, bad), None);
+        }
+        assert_eq!(super::validate_scale_factor(3.0).unwrap(), 3.0);
+        assert_eq!(super::ios_physical_dims(0.0, 100.0, 2.0), None);
+        assert_eq!(super::ios_physical_dims(100.0, 0.0, 2.0), None);
+        assert_eq!(super::ios_physical_dims(f32::NAN, 100.0, 2.0), None);
+        assert_eq!(
+            super::ios_physical_dims(100.0, 200.0, 3.0),
+            Some((300, 600))
+        );
+        assert_eq!(
+            super::ios_physical_dims(100_000.0, 100_000.0, 2.0),
+            Some((u16::MAX, u16::MAX))
+        );
+    }
+
+    #[test]
+    fn ios_environment_event_queue_is_bounded_fifo_256() {
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        let mut host = super::IosHostState::new();
+        host.push_environment_event(super::IosEnvironmentEvent::ColorSchemeChanged(
+            ColorScheme::Dark,
+        ));
+        host.push_environment_event(super::IosEnvironmentEvent::ContrastModeChanged(
+            ContrastMode::High,
+        ));
+        for i in 0..super::MAX_IOS_SIDE_QUEUE {
+            host.push_environment_event(super::IosEnvironmentEvent::ReducedMotionChanged(
+                i % 2 == 0,
+            ));
+        }
+        let drained = host.take_environment_events();
+        assert_eq!(drained.len(), super::MAX_IOS_SIDE_QUEUE);
+        // The two oldest events (ColorSchemeChanged + ContrastModeChanged) were evicted.
+        assert_eq!(
+            drained[0],
+            super::IosEnvironmentEvent::ReducedMotionChanged(true)
+        );
+        assert_eq!(
+            drained[super::MAX_IOS_SIDE_QUEUE - 1],
+            super::IosEnvironmentEvent::ReducedMotionChanged(false)
+        );
+        assert!(host.take_environment_events().is_empty());
+    }
+
+    #[test]
+    fn ios_accesskit_decodes_merges_removes_focus_and_bounds_semantic_actions() {
+        use forma_kernel::{AccessibilityTree, AxStates, NodeId, Rect, Role};
+        use forma_runtime::{AxAction, encode_tree_update};
+
+        let n1 = NodeId {
+            index: 1,
+            generation: 3,
+        };
+        let n2 = NodeId {
+            index: 2,
+            generation: 5,
+        };
+        let packed1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+        let packed2 = (u64::from(n2.index) << 32) | u64::from(n2.generation);
+
+        let mut tree = AccessibilityTree::default();
+        tree.register(n1, Role::Button, "保存").unwrap();
+        tree.update_states(n1, AxStates::FOCUSED).unwrap();
+        tree.update_rect(
+            n1,
+            Rect {
+                x: 8.0,
+                y: 12.0,
+                width: 96.0,
+                height: 44.0,
+            },
+        )
+        .unwrap();
+        tree.register(n2, Role::Switch, "深色模式").unwrap();
+        tree.update_states(n2, AxStates::CHECKED).unwrap();
+        tree.set_focus(Some(n1)).unwrap();
+        let initial_bytes = encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        let mut host = super::IosHostState::new();
+        host.apply_accesskit(&initial_bytes).unwrap();
+        assert_eq!(host.accessibility_focus(), Some(packed1));
+        let els = host.accessibility_elements();
+        assert_eq!(els.len(), 2);
+        assert_eq!(els[0].trait_name, "button");
+        assert_eq!(els[0].label, "保存");
+        assert!(els[0].focused);
+        assert!(els[0].enabled);
+        assert_eq!(els[0].rect, Some([8.0, 12.0, 96.0, 44.0]));
+        assert_eq!(els[1].trait_name, "switch");
+        assert!(els[1].checked);
+
+        // Corrupt payload must fail without mutating the snapshot.
+        assert!(matches!(
+            host.apply_accesskit(&[0xFF, 0x00]),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(host.accessibility_elements().len(), 2);
+        assert_eq!(host.accessibility_focus(), Some(packed1));
+
+        // Remove focused node n1 -> focus clears while n2 stays intact.
+        tree.unregister(n1).unwrap();
+        let remove_bytes = encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        host.apply_accesskit(&remove_bytes).unwrap();
+        assert_eq!(host.accessibility_focus(), None);
+        assert_eq!(host.accessibility_elements().len(), 1);
+        assert_eq!(host.accessibility_elements()[0].id, packed2);
+
+        // Semantic action queue: bounded FIFO 256, stale node IDs filtered on take.
+        host.push_semantic_action(packed1, AxAction::Press);
+        for i in 0..(super::MAX_IOS_SIDE_QUEUE + 5) {
+            host.push_semantic_action(packed2, AxAction::SetValue(format!("v{i}")));
+        }
+        let actions = host.take_semantic_actions();
+        assert_eq!(actions.len(), super::MAX_IOS_SIDE_QUEUE);
+        assert_eq!(actions[0], (n2, AxAction::SetValue("v5".to_owned())));
+        assert_eq!(
+            actions[super::MAX_IOS_SIDE_QUEUE - 1],
+            (n2, AxAction::SetValue("v260".to_owned()))
+        );
+        assert!(host.take_semantic_actions().is_empty());
+
+        // Stale-only action is filtered cleanly.
+        host.push_semantic_action(packed1, AxAction::Press);
+        assert!(host.take_semantic_actions().is_empty());
     }
 }

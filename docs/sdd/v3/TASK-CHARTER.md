@@ -47,7 +47,7 @@
 | `crates/forma-ax` | L4 | 18,078 | `server.rs` 已瘦身至 **376 LOC**；零 iframe A2UI 1.0/AG-UI/`ui://`、`EI-07`/`EI-08`、MCP `resources/*` + SSE、5 协议投影已落地 |
 | `crates/forma-cli` | L4 | 12,941 | 已具备 **13** 命令：`mcp`/`attach`/`inspect`/`audit`/`capture`/`bench`/`arch-lint`/`size-report`/`new`/`dev`/`add`/`test`/`codegen-ir` |
 | `bindings/forma-uniffi` | 外围 | 5,247 | `sync_tree`/`apply_fuic_v2`/`drain_events_v2`/`set_action_handler` 已落地；`dispatch_key` 仍仅收 `shift: bool` |
-| **合计** | — | **146,341** | `[workspace.package]` 已设 `license = "MIT OR Apache-2.0"`、`edition = "2024"`、`rust-version = "1.92"` |
+| **合计** | — | **146,341** | `[workspace.package]` 已设 `license = "MIT OR Apache-2.0"`、`edition = "2024"`、`rust-version = "1.96"`（Wave 21 按实测 MSRV 上调） |
 
 ### 2.2 调研报告 P0–P2 完成度核对
 
@@ -78,7 +78,7 @@
 | `W12-WP3` | W12 | `SPEC-V3-01` | `R3` | `forma-render`, `forma-runtime`, `DEPENDENCY-REGISTRY.md` | `W12-WP2` | GPU Eng | 跨端 `GpuSurfaceSource` + `PipelineCache` + `vello_hybrid` 评估/特性开关 + `PresentPlanner::decide` 接线 |
 | `W12-WP4` | W12 | `SPEC-V3-01` | `R4` | `forma-render`, `forma-platform` | `W12-WP3` | GPU/Platform Eng | Dual-Kawase 模糊像素单测 + macOS/Win32/Wayland 120 Hz VSync 节拍单测 |
 | `W12-WP5` | W12 | `SPEC-V3-01` | `R5`, `R6` | `forma-runtime/src/engine/*`, `forma-layout` | `558a51a` | Core Eng | `engine/*.rs` 单文件均 `<= 900` LOC + DPR 感知 `round_layout` 物理像素断言通过 |
-| `W13-WP1` | W13 | `SPEC-V3-02` | `R1` | `forma-kernel`, `forma-runtime`, `forma-platform`, `forma-uniffi` | `W12-WP5` | Input Eng | `KeyModifiers`/右键/多指单测 + `FormaSession::dispatch_key_v2` 绿 |
+| `W13-WP1` | W13 | `SPEC-V3-02` | `R1` | `forma-kernel`, `forma-runtime`, `forma-platform`, `forma-uniffi` | `W12-WP5` | Input Eng | `KeyModifiers`/右键/多指单测 + `FormaSession::dispatch_key_modifiers` 绿 |
 | `W13-WP2` | W13 | `SPEC-V3-02` | `R2` | `forma-platform/{macos,win32,linux}` | `W13-WP1` | Platform Eng | `NSTextInputClient` / `WM_IME_COMPOSITION` / `GtkIMContext`+`text-input-v3` 组合与候选框测试 |
 | `W13-WP3` | W13 | `SPEC-V3-02` | `R3` | `forma-kernel`, `forma-platform/{macos,win32,linux}` | `W13-WP1` | Platform Eng | 剪贴板往返 + 文件对话框桥接与能力门禁测试绿 |
 | `W13-WP4` | W13 | `SPEC-V3-02` | `R4` | `forma-runtime`, `forma-platform/{macos,win32,linux}` | `W12-WP5` | A11y Eng | P7 AccessKit v3 矩形同步 + UIA / AT-SPI2 / VoiceOver 反向动作测试绿 |

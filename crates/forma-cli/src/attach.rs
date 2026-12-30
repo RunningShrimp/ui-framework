@@ -1,5 +1,6 @@
-//! `forma attach`: single standard MCP JSON-RPC 2.0 client over HTTP `POST /mcp`,
-//! loopback TCP, `0600` Unix domain socket, or stdio child driver (`SPEC-V2-05-R3`).
+//! `forma attach`: single standard MCP JSON-RPC 2.0 client over HTTP/1.1 `POST /mcp`
+//! on loopback TCP (`http://` / `tcp://`), `0600` Unix domain sockets (`unix://`), or stdio
+//! child drivers (`SPEC-V2-05-R3`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -11,7 +12,6 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use forma_ax::{TOOL_AUDIT_ERGONOMICS, TOOL_INSPECT_TREE, TOOL_QUERY_TELEMETRY};
-use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -20,11 +20,9 @@ use crate::{
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-/// Maximum NDJSON frame line size in bytes (1 MiB, matches `forma_ax::http::MAX_BODY_BYTES`).
+/// Maximum HTTP JSON-RPC body size in bytes (1 MiB, matches `forma_ax::http::MAX_BODY_BYTES`).
 pub const MAX_PROTOCOL_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
-/// Current [`SignalSnapshotWire`] schema version (mirrors `forma-runtime-ts`).
-pub const SIGNAL_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
-/// Default environment variable carrying the Bearer token for `tcp://` attach targets.
+/// Default environment variable carrying the Bearer token for attach targets.
 pub const DEFAULT_ATTACH_TOKEN_ENV: &str = "FORMA_ATTACH_TOKEN";
 /// Untrusted UI state framing marker (governance §2.2).
 pub const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
@@ -34,7 +32,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shared target selector flags (`--attach`, `--bin`, `--story`, `--token-env`, `--arg`).
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TargetArgs {
-    /// Attach over `unix://<path>` or loopback `tcp://<host:port>`.
+    /// Attach over `unix://<path>` or loopback `http://<host:port>` / `tcp://<host:port>`.
     #[arg(long = "attach", value_name = "URI")]
     pub attach: Option<String>,
     /// Headless driver executable speaking MCP JSON-RPC 2.0 over stdio.
@@ -69,9 +67,12 @@ pub struct AttachArgs {
     /// Loopback endpoint (`127.0.0.1:PORT`, `localhost:PORT`, or `[::1]:PORT`).
     #[arg(long = "addr", value_name = "HOST:PORT")]
     pub addr: String,
-    /// Bearer authentication token.
+    /// Environment variable holding the Bearer authentication token (preferred).
+    #[arg(long = "token-env", value_name = "VAR")]
+    pub token_env: Option<String>,
+    /// Bearer authentication token (deprecated: prefer `--token-env <VAR>`).
     #[arg(long = "token", value_name = "TOKEN")]
-    pub token: String,
+    pub token: Option<String>,
     /// MCP action to execute against the attached server.
     #[command(subcommand)]
     pub action: AttachSubcommand,
@@ -127,62 +128,6 @@ pub enum AttachTarget {
         /// Optional external driver binary hosting the story.
         driver: Option<PathBuf>,
     },
-}
-
-/// Wire snapshot of keyed reactive signals exchanged during hot reload (`SPEC-V2-05` §3.2.3).
-///
-/// Mirrors `crates/forma-runtime-ts/src/hot_reload.rs` without adding a `forma-runtime-ts` edge.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignalSnapshotWire {
-    /// Snapshot schema version (currently [`SIGNAL_SNAPSHOT_SCHEMA_VERSION`]).
-    pub schema_version: u32,
-    /// Stable entries keyed by `(scope_id, key)`.
-    pub entries: Vec<SignalEntryWire>,
-}
-
-impl SignalSnapshotWire {
-    /// Create an empty snapshot tagged with [`SIGNAL_SNAPSHOT_SCHEMA_VERSION`].
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            schema_version: SIGNAL_SNAPSHOT_SCHEMA_VERSION,
-            entries: Vec::new(),
-        }
-    }
-}
-
-/// Single keyed reactive signal entry in [`SignalSnapshotWire`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignalEntryWire {
-    /// Owner/scope identifier (stringified owner ID or explicit scope name).
-    #[serde(deserialize_with = "deserialize_scope_id")]
-    pub scope_id: String,
-    /// Stable signal key within [`Self::scope_id`].
-    pub key: String,
-    /// JSON-encoded value (scalars, arrays, plain objects).
-    pub value_json: String,
-    /// Type fingerprint (`null`, `boolean`, `number`, `string`, `array`, `object`).
-    pub type_tag: String,
-}
-
-/// Accepts either string or numeric `scope_id` from JS (`forma.js` defaults to numeric owner ID).
-fn deserialize_scope_id<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum ScopeId {
-        String(String),
-        Unsigned(u64),
-        Signed(i64),
-    }
-
-    match ScopeId::deserialize(deserializer)? {
-        ScopeId::String(s) => Ok(s),
-        ScopeId::Unsigned(n) => Ok(n.to_string()),
-        ScopeId::Signed(n) => Ok(n.to_string()),
-    }
 }
 
 /// `forma attach` action.
@@ -246,7 +191,7 @@ pub fn resolve_target(parsed: &TargetArgs) -> Result<AttachTarget, CliError> {
     }
     Err(CliError::new(
         EXIT_USAGE,
-        "missing target: pass --attach <unix://|tcp://>, --bin <path>, or --story <id>",
+        "missing target: pass --attach <unix://|http://|tcp://>, --bin <path>, or --story <id>",
     ))
 }
 
@@ -273,6 +218,19 @@ pub fn parse_target_args(args: &[String]) -> Result<AttachTarget, CliError> {
     resolve_target(&parsed.target)
 }
 
+fn strip_optional_mcp_path(authority_and_path: &str) -> Result<&str, CliError> {
+    let Some((authority, rest)) = authority_and_path.split_once('/') else {
+        return Ok(authority_and_path);
+    };
+    if rest.is_empty() || rest == "mcp" {
+        Ok(authority)
+    } else {
+        Err(CliError::usage(format!(
+            "unsupported --attach HTTP path `/{rest}` (expected `/` or `/mcp`)"
+        )))
+    }
+}
+
 fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget, CliError> {
     if let Some(raw_path) = uri.strip_prefix("unix://") {
         if raw_path.trim().is_empty() {
@@ -290,14 +248,22 @@ fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget
         }
         let token = match token_env {
             Some(var) => Some(read_non_empty_env(&var)?),
-            None => None,
+            None => std::env::var(DEFAULT_ATTACH_TOKEN_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         };
         return Ok(AttachTarget::UnixSocket { path, token });
     }
 
-    if let Some(addr) = uri.strip_prefix("tcp://") {
+    let tcp_rest = uri
+        .strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("tcp://"));
+    if let Some(raw_addr) = tcp_rest {
+        let addr = strip_optional_mcp_path(raw_addr)?;
         if addr.trim().is_empty() {
-            return Err(CliError::usage("tcp:// attach URI requires <host:port>"));
+            return Err(CliError::usage(
+                "http:// / tcp:// attach URI requires <host:port>",
+            ));
         }
         let _ = resolve_loopback(addr)?;
         return Ok(AttachTarget::LoopbackTcp {
@@ -307,7 +273,7 @@ fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget
     }
 
     Err(CliError::usage(format!(
-        "unsupported --attach URI `{uri}` (expected unix://<path> or tcp://<host:port>)"
+        "unsupported --attach URI `{uri}` (expected unix://<path>, http://<host:port>, or tcp://<host:port>)"
     )))
 }
 
@@ -327,20 +293,44 @@ fn read_non_empty_env(var_name: &str) -> Result<String, CliError> {
     Ok(token)
 }
 
-/// Convert parsed [`AttachArgs`] into [`AttachConfig`].
-#[must_use]
-pub fn config_from_args(args: AttachArgs) -> AttachConfig {
+/// Convert parsed [`AttachArgs`] into [`AttachConfig`], preferring `--token-env` over deprecated `--token`.
+pub fn config_from_args(args: AttachArgs) -> Result<AttachConfig, CliError> {
+    let token = match (args.token_env, args.token) {
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "pass either --token-env <VAR> or --token <TOKEN>, not both",
+            ));
+        }
+        (Some(var), None) => read_non_empty_env(&var)?,
+        (None, Some(tok)) => {
+            eprintln!(
+                "forma attach: warning: --token exposes secrets in argv; prefer --token-env <VAR>"
+            );
+            tok
+        }
+        (None, None) => std::env::var(DEFAULT_ATTACH_TOKEN_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                CliError::new(
+                    EXIT_AUTH,
+                    format!(
+                        "missing bearer token: pass --token-env <VAR> (or set {DEFAULT_ATTACH_TOKEN_ENV})"
+                    ),
+                )
+            })?,
+    };
     let action = match args.action {
         AttachSubcommand::Inspect => AttachAction::Inspect,
         AttachSubcommand::Audit => AttachAction::Audit,
         AttachSubcommand::Telemetry => AttachAction::Telemetry,
         AttachSubcommand::Call { tool, args_json } => AttachAction::Call { tool, args_json },
     };
-    AttachConfig {
+    Ok(AttachConfig {
         addr: args.addr,
-        token: args.token,
+        token,
         action,
-    }
+    })
 }
 
 /// Parse `forma attach` subcommand arguments via `clap`.
@@ -354,7 +344,7 @@ pub fn parse_args(args: &[String]) -> Result<AttachConfig, CliError> {
 
     let parsed = Wrapper::try_parse_from(args)
         .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
-    Ok(config_from_args(parsed.args))
+    config_from_args(parsed.args)
 }
 
 /// Validate that `addr` resolves strictly to a loopback IP and return the [`SocketAddr`].
@@ -481,6 +471,36 @@ pub(crate) fn unwrap_tool_json(result: &Value) -> Value {
         return parsed;
     }
     result.clone()
+}
+
+/// Parse ergonomics violations from either a direct JSON array or `forma-ax`'s stringified
+/// `violations` field inside the unwrapped tool envelope.
+pub(crate) fn parse_audit_violations(result: &Value) -> Result<Vec<Value>, CliError> {
+    match result {
+        Value::Array(items) => Ok(items.clone()),
+        _ => match result.get("violations") {
+            Some(Value::Array(items)) => Ok(items.clone()),
+            Some(Value::String(raw)) => {
+                let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+                    CliError::new(
+                        EXIT_IO,
+                        format!("attach audit reply `violations` string is not valid JSON: {err}"),
+                    )
+                })?;
+                match parsed {
+                    Value::Array(items) => Ok(items),
+                    _ => Err(CliError::new(
+                        EXIT_IO,
+                        "attach audit reply `violations` JSON string must decode to an array",
+                    )),
+                }
+            }
+            _ => Err(CliError::new(
+                EXIT_IO,
+                "attach audit reply missing `violations` field",
+            )),
+        },
+    }
 }
 
 /// Send a single MCP JSON-RPC 2.0 request to `target` (running `initialize` first on session open).
@@ -665,29 +685,32 @@ impl Drop for PersistentDriver {
     }
 }
 
-/// Stateful single-session MCP JSON-RPC 2.0 transport shared across sequential calls.
+/// Stateful single-session MCP JSON-RPC 2.0 transport matching `forma_ax::LiveAxBridge`.
 ///
-/// Performs the MCP `initialize` handshake automatically on [`Self::connect`] so every
-/// subsequent call operates against an initialized live session.
+/// Uses HTTP/1.1 `POST /mcp` with Bearer auth for both loopback TCP and `0600` Unix domain
+/// sockets, and NDJSON over stdin/stdout for headless child drivers. Performs `initialize`
+/// automatically on [`Self::connect`].
 pub enum ProtocolSession {
-    /// Persistent loopback TCP NDJSON connection.
-    Tcp {
-        /// Buffered reader over the cloned TCP stream.
-        reader: BufReader<TcpStream>,
-        /// Writer handle for the TCP stream.
-        writer: TcpStream,
+    /// HTTP/1.1 `POST /mcp` loopback TCP session.
+    HttpTcp {
+        /// Validated loopback socket address.
+        addr: SocketAddr,
+        /// Formatted `Host` header (`host:port` or `[::1]:port`).
+        host: String,
+        /// Bearer authentication token.
+        token: String,
         /// Monotonic request identifier within this session.
         next_id: u64,
         /// Cached `initialize` result from session handshake.
         init_result: Value,
     },
-    /// Persistent `0600` Unix domain socket NDJSON connection.
+    /// HTTP/1.1 `POST /mcp` over a `0600` Unix domain socket.
     #[cfg(unix)]
-    Unix {
-        /// Buffered reader over the cloned Unix stream.
-        reader: BufReader<std::os::unix::net::UnixStream>,
-        /// Writer handle for the Unix stream.
-        writer: std::os::unix::net::UnixStream,
+    HttpUnix {
+        /// Validated Unix domain socket path.
+        path: PathBuf,
+        /// Optional Bearer authentication token.
+        token: Option<String>,
         /// Monotonic request identifier within this session.
         next_id: u64,
         /// Cached `initialize` result from session handshake.
@@ -702,23 +725,43 @@ pub enum ProtocolSession {
     },
 }
 
+fn format_host_header(socket: SocketAddr) -> String {
+    if socket.ip().is_ipv6() {
+        format!("[{}]:{}", socket.ip(), socket.port())
+    } else {
+        format!("{}:{}", socket.ip(), socket.port())
+    }
+}
+
+fn validate_bearer_token(token: &str) -> Result<(), CliError> {
+    if token.trim().is_empty() {
+        return Err(CliError::new(EXIT_AUTH, "bearer token must not be empty"));
+    }
+    if token.contains('\r') || token.contains('\n') {
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "bearer token must not contain CR or LF characters",
+        ));
+    }
+    Ok(())
+}
+
 impl ProtocolSession {
-    /// Open a persistent session to `target` and complete the MCP `initialize` handshake.
+    /// Open a session to `target` and complete the MCP `initialize` handshake.
     pub fn connect(target: &AttachTarget) -> Result<Self, CliError> {
         let mut session = match target {
-            AttachTarget::UnixSocket { path, token: None } => Self::connect_unix(path)?,
-            AttachTarget::UnixSocket { token: Some(_), .. } => {
-                return Err(CliError::new(
-                    EXIT_AUTH,
-                    "raw NDJSON unix:// transport does not support Bearer tokens; omit --token-env (rely on 0600 socket permissions) or use HTTP POST /mcp",
-                ));
-            }
-            AttachTarget::LoopbackTcp { addr, .. } => {
-                let _ = resolve_loopback(addr)?;
-                return Err(CliError::new(
-                    EXIT_AUTH,
-                    "raw NDJSON tcp:// transport cannot send Bearer tokens; use HTTP POST /mcp (e.g. `forma attach --addr <host:port> --token <token>`)",
-                ));
+            AttachTarget::UnixSocket { path, token } => Self::connect_unix(path, token.clone())?,
+            AttachTarget::LoopbackTcp { addr, token_env } => {
+                let socket = resolve_loopback(addr)?;
+                let token = read_non_empty_env(token_env)?;
+                validate_bearer_token(&token)?;
+                Self::HttpTcp {
+                    addr: socket,
+                    host: format_host_header(socket),
+                    token,
+                    next_id: 1,
+                    init_result: Value::Null,
+                }
             }
             AttachTarget::HeadlessDriver { binary, args } => Self::Driver {
                 driver: PersistentDriver::spawn(binary, args)?,
@@ -746,32 +789,26 @@ impl ProtocolSession {
     }
 
     #[cfg(unix)]
-    fn connect_unix(path: &Path) -> Result<Self, CliError> {
-        use std::os::unix::net::UnixStream;
-
+    fn connect_unix(path: &Path, token: Option<String>) -> Result<Self, CliError> {
         forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
             forma_kernel::FormaError::CapabilityDenied { .. } => {
                 CliError::new(EXIT_SECURITY, err.to_string())
             }
             other => CliError::new(EXIT_IO, other.to_string()),
         })?;
-        let stream = UnixStream::connect(path)
-            .map_err(|err| CliError::new(EXIT_IO, format!("connect {}: {err}", path.display())))?;
-        let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-        let reader_stream = stream
-            .try_clone()
-            .map_err(|err| CliError::new(EXIT_IO, format!("clone unix stream: {err}")))?;
-        Ok(Self::Unix {
-            reader: BufReader::new(reader_stream),
-            writer: stream,
+        if let Some(ref tok) = token {
+            validate_bearer_token(tok)?;
+        }
+        Ok(Self::HttpUnix {
+            path: path.to_path_buf(),
+            token,
             next_id: 1,
             init_result: Value::Null,
         })
     }
 
     #[cfg(not(unix))]
-    fn connect_unix(_path: &Path) -> Result<Self, CliError> {
+    fn connect_unix(_path: &Path, _token: Option<String>) -> Result<Self, CliError> {
         Err(CliError::new(
             EXIT_USAGE,
             "unix:// attach targets are not supported on this platform",
@@ -780,9 +817,9 @@ impl ProtocolSession {
 
     fn set_init_result(&mut self, value: Value) {
         match self {
-            Self::Tcp { init_result, .. } => *init_result = value,
+            Self::HttpTcp { init_result, .. } => *init_result = value,
             #[cfg(unix)]
-            Self::Unix { init_result, .. } => *init_result = value,
+            Self::HttpUnix { init_result, .. } => *init_result = value,
             Self::Driver { init_result, .. } => *init_result = value,
         }
     }
@@ -791,36 +828,47 @@ impl ProtocolSession {
     #[must_use]
     pub fn init_result(&self) -> &Value {
         match self {
-            Self::Tcp { init_result, .. } => init_result,
+            Self::HttpTcp { init_result, .. } => init_result,
             #[cfg(unix)]
-            Self::Unix { init_result, .. } => init_result,
+            Self::HttpUnix { init_result, .. } => init_result,
             Self::Driver { init_result, .. } => init_result,
         }
     }
 
-    /// Send one MCP JSON-RPC 2.0 request over the active session connection/process.
+    /// Send one MCP JSON-RPC 2.0 request over the active session transport.
     pub fn send_request(&mut self, method: &str, params: Value) -> Result<Value, CliError> {
         match self {
-            Self::Tcp {
-                reader,
-                writer,
+            Self::HttpTcp {
+                addr,
+                host,
+                token,
                 next_id,
                 ..
             } => {
                 let id = *next_id;
                 *next_id = next_id.saturating_add(1);
-                exchange_ndjson(reader, writer, id, method, &params)
+                let frame = encode_jsonrpc_request(id, method, &params)?;
+                let body = String::from_utf8(frame)
+                    .map_err(|err| CliError::usage(format!("JSON-RPC request not UTF-8: {err}")))?;
+                let (status, reply_body) = post_mcp(*addr, host, token, &body)?;
+                check_http_status(method, status, &reply_body)?;
+                decode_jsonrpc_response(&reply_body, id)
             }
             #[cfg(unix)]
-            Self::Unix {
-                reader,
-                writer,
+            Self::HttpUnix {
+                path,
+                token,
                 next_id,
                 ..
             } => {
                 let id = *next_id;
                 *next_id = next_id.saturating_add(1);
-                exchange_ndjson(reader, writer, id, method, &params)
+                let frame = encode_jsonrpc_request(id, method, &params)?;
+                let body = String::from_utf8(frame)
+                    .map_err(|err| CliError::usage(format!("JSON-RPC request not UTF-8: {err}")))?;
+                let (status, reply_body) = post_mcp_unix(path, token.as_deref(), &body)?;
+                check_http_status(method, status, &reply_body)?;
+                decode_jsonrpc_response(&reply_body, id)
             }
             Self::Driver { driver, .. } => driver.send_request(method, params),
         }
@@ -834,59 +882,48 @@ impl ProtocolSession {
     }
 }
 
-fn exchange_ndjson<R: BufRead, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    id: u64,
-    method: &str,
-    params: &Value,
-) -> Result<Value, CliError> {
-    let frame = encode_jsonrpc_request(id, method, params)?;
-    writer
-        .write_all(&frame)
-        .map_err(|err| CliError::new(EXIT_IO, format!("write JSON-RPC `{method}`: {err}")))?;
-    writer
-        .flush()
-        .map_err(|err| CliError::new(EXIT_IO, format!("flush JSON-RPC `{method}`: {err}")))?;
-    let line = read_bounded_line(reader)?;
-    decode_jsonrpc_response(&line, id)
-}
-
-/// Convenience helper for sending a typed `hot_reload` snapshot restore request.
-pub fn send_restore_signals(
-    target: &AttachTarget,
-    snapshot: &SignalSnapshotWire,
-) -> Result<Value, CliError> {
-    send_mcp_request(
-        target,
-        "hot_reload.restore_signals",
-        json!({ "snapshot": snapshot }),
-    )
-}
-
-fn post_mcp(
-    addr: SocketAddr,
-    host: &str,
-    token: &str,
-    body: &str,
-) -> Result<(u16, String), CliError> {
-    if token.contains('\r') || token.contains('\n') {
+fn check_http_status(context: &str, status: u16, body: &str) -> Result<(), CliError> {
+    if status == 401 {
+        return Err(CliError::new(EXIT_AUTH, format!("unauthorized: {body}")));
+    }
+    if status == 403 {
+        return Err(CliError::new(EXIT_SECURITY, format!("forbidden: {body}")));
+    }
+    if status != 200 {
         return Err(CliError::new(
-            EXIT_AUTH,
-            "bearer token must not contain CR or LF characters",
+            EXIT_GATE,
+            format!("{context} failed with HTTP {status}: {body}"),
         ));
     }
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|err| CliError::new(EXIT_IO, format!("connect {addr}: {err}")))?;
-    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-    let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+    Ok(())
+}
+
+fn write_and_read_http_mcp<S: Read + Write>(
+    stream: &mut S,
+    host: Option<&str>,
+    token: Option<&str>,
+    body: &str,
+    label: &str,
+) -> Result<(u16, String), CliError> {
+    let mut req = String::from("POST /mcp HTTP/1.1\r\n");
+    if let Some(h) = host {
+        req.push_str("Host: ");
+        req.push_str(h);
+        req.push_str("\r\n");
+    }
+    if let Some(tok) = token {
+        validate_bearer_token(tok)?;
+        req.push_str("Authorization: Bearer ");
+        req.push_str(tok);
+        req.push_str("\r\n");
+    }
+    req.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
-    );
+    ));
     stream
         .write_all(req.as_bytes())
-        .map_err(|err| CliError::new(EXIT_IO, format!("write {addr}: {err}")))?;
+        .map_err(|err| CliError::new(EXIT_IO, format!("write {label}: {err}")))?;
     let max_reply_bytes = forma_ax::http::MAX_HEADER_BYTES
         .saturating_add(forma_ax::http::MAX_BODY_BYTES)
         .saturating_add(4);
@@ -894,7 +931,7 @@ fn post_mcp(
     stream
         .take(max_reply_bytes.saturating_add(1) as u64)
         .read_to_end(&mut raw_bytes)
-        .map_err(|err| CliError::new(EXIT_IO, format!("read {addr}: {err}")))?;
+        .map_err(|err| CliError::new(EXIT_IO, format!("read {label}: {err}")))?;
     if raw_bytes.len() > max_reply_bytes {
         return Err(CliError::new(
             EXIT_SECURITY,
@@ -902,7 +939,7 @@ fn post_mcp(
         ));
     }
     let raw = String::from_utf8(raw_bytes)
-        .map_err(|err| CliError::new(EXIT_IO, format!("read {addr}: {err}")))?;
+        .map_err(|err| CliError::new(EXIT_IO, format!("read {label}: {err}")))?;
     let (head, body_out) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| CliError::new(EXIT_IO, "malformed HTTP response"))?;
@@ -915,17 +952,53 @@ fn post_mcp(
     Ok((status, body_out.to_owned()))
 }
 
+fn post_mcp(
+    addr: SocketAddr,
+    host: &str,
+    token: &str,
+    body: &str,
+) -> Result<(u16, String), CliError> {
+    validate_bearer_token(token)?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|err| CliError::new(EXIT_IO, format!("connect {addr}: {err}")))?;
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    write_and_read_http_mcp(
+        &mut stream,
+        Some(host),
+        Some(token),
+        body,
+        &addr.to_string(),
+    )
+}
+
+#[cfg(unix)]
+fn post_mcp_unix(path: &Path, token: Option<&str>, body: &str) -> Result<(u16, String), CliError> {
+    use std::os::unix::net::UnixStream;
+
+    // Re-check socket type and 0600 permissions on every request to avoid connect-time TOCTOU.
+    forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
+        forma_kernel::FormaError::CapabilityDenied { .. } => {
+            CliError::new(EXIT_SECURITY, err.to_string())
+        }
+        other => CliError::new(EXIT_IO, other.to_string()),
+    })?;
+    if let Some(tok) = token {
+        validate_bearer_token(tok)?;
+    }
+    let mut stream = UnixStream::connect(path)
+        .map_err(|err| CliError::new(EXIT_IO, format!("connect {}: {err}", path.display())))?;
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    // Omit `Host` so `LiveAxBridge` substitutes its configured host for both Unix-only and dual listeners.
+    write_and_read_http_mcp(&mut stream, None, token, body, &path.display().to_string())
+}
+
 /// Execute `forma attach`: verify loopback address, perform `initialize`, then call MCP tool.
 pub fn run(config: &AttachConfig) -> Result<(String, i32), CliError> {
-    if config.token.trim().is_empty() {
-        return Err(CliError::new(EXIT_AUTH, "bearer token must not be empty"));
-    }
+    validate_bearer_token(&config.token)?;
     let socket = resolve_loopback(&config.addr)?;
-    let host = if socket.ip().is_ipv6() {
-        format!("[{}]:{}", socket.ip(), socket.port())
-    } else {
-        format!("{}:{}", socket.ip(), socket.port())
-    };
+    let host = format_host_header(socket);
     let init_req = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -934,24 +1007,8 @@ pub fn run(config: &AttachConfig) -> Result<(String, i32), CliError> {
     })
     .to_string();
     let (init_status, init_body) = post_mcp(socket, &host, &config.token, &init_req)?;
-    if init_status == 401 {
-        return Err(CliError::new(
-            EXIT_AUTH,
-            format!("unauthorized: {init_body}"),
-        ));
-    }
-    if init_status == 403 {
-        return Err(CliError::new(
-            EXIT_SECURITY,
-            format!("forbidden: {init_body}"),
-        ));
-    }
-    if init_status != 200 {
-        return Err(CliError::new(
-            EXIT_GATE,
-            format!("initialize failed with HTTP {init_status}: {init_body}"),
-        ));
-    }
+    check_http_status("initialize", init_status, &init_body)?;
+    let _ = decode_jsonrpc_response(&init_body, 1)?;
 
     let (tool, args_json) = match &config.action {
         AttachAction::Inspect => (TOOL_INSPECT_TREE, "{}"),
@@ -959,25 +1016,23 @@ pub fn run(config: &AttachConfig) -> Result<(String, i32), CliError> {
         AttachAction::Telemetry => (TOOL_QUERY_TELEMETRY, "{}"),
         AttachAction::Call { tool, args_json } => (tool.as_str(), args_json.as_str()),
     };
-    let payload = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":{},"arguments":{args_json}}}}}"#,
-        serde_json::to_string(tool)
-            .map_err(|err| CliError::usage(format!("invalid tool name: {err}")))?
-    );
-    let (status, body) = post_mcp(socket, &host, &config.token, &payload)?;
-    if status == 401 {
-        return Err(CliError::new(EXIT_AUTH, format!("unauthorized: {body}")));
-    }
-    if status != 200 {
-        return Err(CliError::new(
-            EXIT_GATE,
-            format!("tool call failed with HTTP {status}: {body}"),
-        ));
-    }
-    let exit = if body.contains("\"error\"") || body.contains("\"isError\":true") {
-        EXIT_GATE
-    } else {
-        EXIT_OK
+    let parsed_args: Value = serde_json::from_str(args_json)
+        .map_err(|err| CliError::usage(format!("invalid JSON tool arguments: {err}")))?;
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": parsed_args,
+        },
+    })
+    .to_string();
+    let (status, body) = post_mcp(socket, &host, &config.token, &call_req)?;
+    check_http_status("tool call", status, &body)?;
+    let exit = match decode_jsonrpc_response(&body, 2) {
+        Ok(result) if result.get("isError").and_then(Value::as_bool) != Some(true) => EXIT_OK,
+        Ok(_) | Err(_) => EXIT_GATE,
     };
     Ok((format!("{body}\n"), exit))
 }
@@ -1088,6 +1143,25 @@ mod tests {
             parse_target_args(&["--attach".into(), "tcp://10.0.0.1:9000".into()]).unwrap_err();
         assert_eq!(err.code, EXIT_SECURITY);
 
+        let http_err =
+            parse_target_args(&["--attach".into(), "http://10.0.0.1:9000/mcp".into()]).unwrap_err();
+        assert_eq!(http_err.code, EXIT_SECURITY);
+
+        let bad_path =
+            parse_target_args(&["--attach".into(), "http://127.0.0.1:9000/other".into()])
+                .unwrap_err();
+        assert_eq!(bad_path.code, EXIT_USAGE);
+
+        let ok_http =
+            parse_target_args(&["--attach".into(), "http://127.0.0.1:9000/mcp".into()]).unwrap();
+        assert_eq!(
+            ok_http,
+            AttachTarget::LoopbackTcp {
+                addr: "127.0.0.1:9000".into(),
+                token_env: DEFAULT_ATTACH_TOKEN_ENV.into(),
+            }
+        );
+
         let tcp_err = send_mcp_request(
             &AttachTarget::LoopbackTcp {
                 addr: "127.0.0.1:9".into(),
@@ -1099,26 +1173,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(tcp_err.code, EXIT_AUTH);
         assert!(
-            tcp_err.message.contains("HTTP POST /mcp"),
+            tcp_err
+                .message
+                .contains("FORMA_DEFINITELY_UNSET_ATTACH_TOKEN_XYZ"),
             "{}",
             tcp_err.message
         );
 
-        let unix_tok_err = send_mcp_request(
-            &AttachTarget::UnixSocket {
-                path: PathBuf::from("/tmp/unused-forma.sock"),
-                token: Some("secret".into()),
-            },
-            "ping",
-            json!({}),
-        )
+        let both_err = parse_args(&[
+            "--addr".into(),
+            "127.0.0.1:9000".into(),
+            "--token-env".into(),
+            "SOME_VAR".into(),
+            "--token".into(),
+            "plain".into(),
+            "inspect".into(),
+        ])
         .unwrap_err();
-        assert_eq!(unix_tok_err.code, EXIT_AUTH);
-        assert!(
-            unix_tok_err.message.contains("HTTP POST /mcp"),
-            "{}",
-            unix_tok_err.message
-        );
+        assert_eq!(both_err.code, EXIT_USAGE);
 
         #[cfg(unix)]
         {
@@ -1139,14 +1211,25 @@ mod tests {
     }
 
     #[test]
-    fn signal_snapshot_wire_deserializes_string_and_numeric_scope_ids() {
-        let raw = r#"{"schema_version":1,"entries":[{"scope_id":42,"key":"count","value_json":"1","type_tag":"number"},{"scope_id":"main","key":"title","value_json":"\"hi\"","type_tag":"string"},{"scope_id":-7,"key":"flag","value_json":"true","type_tag":"boolean"}]}"#;
-        let snap: SignalSnapshotWire = serde_json::from_str(raw).unwrap();
-        assert_eq!(snap.schema_version, SIGNAL_SNAPSHOT_SCHEMA_VERSION);
-        assert_eq!(snap.entries.len(), 3);
-        assert_eq!(snap.entries[0].scope_id, "42");
-        assert_eq!(snap.entries[1].scope_id, "main");
-        assert_eq!(snap.entries[2].scope_id, "-7");
+    fn parse_audit_violations_accepts_array_and_stringified_json_array() {
+        let arr = json!({ "checked": 2, "violations": [{ "invariant": "EI-01" }] });
+        assert_eq!(parse_audit_violations(&arr).unwrap().len(), 1);
+
+        let stringified = json!({
+            "checked": 2,
+            "violations": "[{\"invariant\":\"EI-02\"},{\"invariant\":\"EI-04\"}]",
+            "boundary": UI_STATE_BOUNDARY,
+        });
+        assert_eq!(parse_audit_violations(&stringified).unwrap().len(), 2);
+
+        let bad_str = json!({ "checked": 1, "violations": "not-json" });
+        assert_eq!(parse_audit_violations(&bad_str).unwrap_err().code, EXIT_IO);
+
+        let non_array_str = json!({ "checked": 1, "violations": "{\"a\":1}" });
+        assert_eq!(
+            parse_audit_violations(&non_array_str).unwrap_err().code,
+            EXIT_IO
+        );
     }
 
     #[test]

@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "bindings/forma-uniffi",
     "crates/*",
     "examples/android-e2e",
     "examples/forma-acceptance-app",
@@ -16,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]

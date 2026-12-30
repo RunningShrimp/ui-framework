@@ -202,22 +202,85 @@ impl OhosImeBridge {
     }
 }
 
-/// OHOS `ArkUI_AccessibilityActionType` 稳定操作码(对应 NDK 枚举)。
+/// OHOS `ArkUI_Accessibility_ActionType` 稳定操作码(对齐 NDK `native_interface_accessibility.h`)。
 pub mod a11y_action_code {
     /// 点击激活(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_CLICK`)。
-    pub const CLICK: u32 = 1 << 0;
+    pub const CLICK: u32 = 0x0000_0010;
     /// 长按激活(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_LONG_CLICK`)。
-    pub const LONG_CLICK: u32 = 1 << 1;
-    /// 获取无障碍焦点。
-    pub const GAIN_FOCUS: u32 = 1 << 2;
-    /// 清除无障碍焦点。
-    pub const CLEAR_FOCUS: u32 = 1 << 3;
-    /// 向前滚动。
-    pub const SCROLL_FORWARD: u32 = 1 << 4;
-    /// 向后滚动。
-    pub const SCROLL_BACKWARD: u32 = 1 << 5;
-    /// 设置文本内容。
-    pub const SET_TEXT: u32 = 1 << 6;
+    pub const LONG_CLICK: u32 = 0x0000_0020;
+    /// 获取无障碍焦点(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_GAIN_ACCESSIBILITY_FOCUS`)。
+    pub const GAIN_FOCUS: u32 = 0x0000_0040;
+    /// 清除无障碍焦点(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_CLEAR_ACCESSIBILITY_FOCUS`)。
+    pub const CLEAR_FOCUS: u32 = 0x0000_0080;
+    /// 向前滚动(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_FORWARD`)。
+    pub const SCROLL_FORWARD: u32 = 0x0000_0100;
+    /// 向后滚动(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SCROLL_BACKWARD`)。
+    pub const SCROLL_BACKWARD: u32 = 0x0000_0200;
+    /// 设置文本内容(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_SET_TEXT`)。
+    pub const SET_TEXT: u32 = 0x0000_4000;
+}
+
+/// 将无障碍节点 ID 安全转换为 `OH_ArkUI_AccessibilityElementInfoSetElementId` 所需的非负 `i32`。
+///
+/// # Errors
+/// 超过 `i32::MAX` 时返回 [`FormaError::InvalidOperation`],拒绝静默截断造成节点 ID 碰撞。
+pub fn element_id_to_i32(element_id: u64) -> Result<i32, FormaError> {
+    i32::try_from(element_id).map_err(|_| {
+        invalid_ime_a11y(format!(
+            "OHOS 无障碍 element_id={element_id:#x} 超出 int32_t 上限({:#x}),拒绝静默截断",
+            i32::MAX
+        ))
+    })
+}
+
+/// 从 AccessKit v3 打包 ID(`index << 32 | generation`)提取非负 `i32` 节点索引。
+///
+/// 同一存活树内各节点竞技场 `index` 唯一;`OhosA11yElement.element_id` 仍保留完整 64 位以维持
+/// 增量合并与代际校验,写入 ArkUI `int32_t` 接口时在此处执行溢出拒绝。
+///
+/// # Errors
+/// `index > i32::MAX` 时返回 [`FormaError::InvalidOperation`]。
+pub fn packed_element_id_to_i32(packed_id: u64) -> Result<i32, FormaError> {
+    element_id_to_i32(packed_id >> 32)
+}
+
+/// 将逻辑 dp 矩形 `[x, y, width, height]` 按 `scale_factor` 换算为物理 px
+/// `[left_top_x, left_top_y, right_bottom_x, right_bottom_y]`。
+///
+/// # Errors
+/// `scale_factor` 非有限/非正、矩形分量非有限、宽高为负或换算结果超出 `i32` 范围时返回
+/// [`FormaError::InvalidOperation`]。
+pub fn scale_a11y_rect_to_px(rect: [f32; 4], scale_factor: f32) -> Result<[i32; 4], FormaError> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err(invalid_ime_a11y(format!(
+            "OHOS 无障碍 scale_factor 非法({scale_factor}),必须为正有限数"
+        )));
+    }
+    let [x, y, w, h] = rect;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return Err(invalid_ime_a11y("OHOS 无障碍矩形含非有限浮点分量"));
+    }
+    if w < 0.0 || h < 0.0 {
+        return Err(invalid_ime_a11y("OHOS 无障碍矩形宽高不可为负"));
+    }
+    let scale = f64::from(scale_factor);
+    let to_i32_px = |logical: f64, label: &str| -> Result<i32, FormaError> {
+        let px = (logical * scale).round();
+        if !px.is_finite() || px < f64::from(i32::MIN) || px > f64::from(i32::MAX) {
+            return Err(invalid_ime_a11y(format!(
+                "OHOS 无障碍矩形 {label}={px} 超出 int32_t 范围"
+            )));
+        }
+        Ok(px as i32)
+    };
+    let lx = f64::from(x);
+    let ly = f64::from(y);
+    Ok([
+        to_i32_px(lx, "left_top_x")?,
+        to_i32_px(ly, "left_top_y")?,
+        to_i32_px(lx + f64::from(w), "right_bottom_x")?,
+        to_i32_px(ly + f64::from(h), "right_bottom_y")?,
+    ])
 }
 
 /// 映射自 OHOS 无障碍反向操作的语义动作(对齐 `SPEC-V3-03-R2`)。
@@ -544,5 +607,77 @@ mod tests {
         );
         assert!(map_ohos_a11y_action(elements[0].element_id, 0xFFFF, None).is_err());
         assert!(ax_bridge.apply_v3_update(&[0xFF]).is_err());
+    }
+
+    #[test]
+    fn a11y_action_codes_match_ndk_api26_and_reject_old_bit_positions() {
+        assert_eq!(a11y_action_code::CLICK, 0x10);
+        assert_eq!(a11y_action_code::LONG_CLICK, 0x20);
+        assert_eq!(a11y_action_code::GAIN_FOCUS, 0x40);
+        assert_eq!(a11y_action_code::CLEAR_FOCUS, 0x80);
+        assert_eq!(a11y_action_code::SCROLL_FORWARD, 0x100);
+        assert_eq!(a11y_action_code::SCROLL_BACKWARD, 0x200);
+        assert_eq!(a11y_action_code::SET_TEXT, 0x4000);
+
+        let id = (7u64 << 32) | 2;
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x10, None).unwrap().action,
+            OhosSemanticAction::Press
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x20, None).unwrap().action,
+            OhosSemanticAction::LongPress
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x40, None).unwrap().action,
+            OhosSemanticAction::Focus
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x80, None).unwrap().action,
+            OhosSemanticAction::ClearFocus
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x100, None).unwrap().action,
+            OhosSemanticAction::ScrollForward
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x200, None).unwrap().action,
+            OhosSemanticAction::ScrollBackward
+        );
+        assert_eq!(
+            map_ohos_a11y_action(id, 0x4000, Some("hi".to_owned()))
+                .unwrap()
+                .action,
+            OhosSemanticAction::SetText("hi".to_owned())
+        );
+        for legacy in [1u32, 2, 4, 8] {
+            assert!(map_ohos_a11y_action(id, legacy, None).is_err());
+        }
+    }
+
+    #[test]
+    fn element_id_and_scaled_rect_helpers_reject_overflow_and_invalid_scale() {
+        assert_eq!(element_id_to_i32(0).unwrap(), 0);
+        assert_eq!(element_id_to_i32(i32::MAX as u64).unwrap(), i32::MAX);
+        assert!(element_id_to_i32(i32::MAX as u64 + 1).is_err());
+        assert!(element_id_to_i32((7u64 << 32) | 2).is_err());
+
+        assert_eq!(packed_element_id_to_i32((7u64 << 32) | 2).unwrap(), 7);
+        assert_eq!(
+            packed_element_id_to_i32(((i32::MAX as u64) << 32) | 9).unwrap(),
+            i32::MAX
+        );
+        assert!(packed_element_id_to_i32(((i32::MAX as u64 + 1) << 32) | 1).is_err());
+
+        assert_eq!(
+            scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 3.0).unwrap(),
+            [30, 60, 330, 180]
+        );
+        for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(scale_a11y_rect_to_px([0.0, 0.0, 10.0, 10.0], bad_scale).is_err());
+        }
+        assert!(scale_a11y_rect_to_px([0.0, 0.0, -1.0, 10.0], 2.0).is_err());
+        assert!(scale_a11y_rect_to_px([f32::NAN, 0.0, 10.0, 10.0], 2.0).is_err());
+        assert!(scale_a11y_rect_to_px([1e12, 0.0, 10.0, 10.0], 2.0).is_err());
     }
 }

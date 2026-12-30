@@ -7,9 +7,13 @@ use forma_layout::Size;
 use forma_runtime::FrameEngine;
 use forma_rust_dsl::prelude::{View, mount, sync_semantics};
 
-// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
-// `use <your_crate>::features::{{SLICE}}::*;`.
-use super::{MarkdownBlock, MarkdownView, parse_inline_markdown, parse_markdown_blocks};
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `#[path = "mod.rs"]`
+// with `#[path = "../src/features/{{SLICE}}/mod.rs"]` (or replace `mod recipe;`
+// with `use <your_crate>::features::{{SLICE}} as recipe;`).
+#[allow(dead_code, unused_imports)]
+#[path = "mod.rs"]
+mod recipe;
+use recipe::{MarkdownBlock, MarkdownView, parse_inline_markdown, parse_markdown_blocks};
 
 #[test]
 fn markdown_inline_spans_preserved() {

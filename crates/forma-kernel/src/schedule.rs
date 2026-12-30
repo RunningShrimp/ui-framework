@@ -173,7 +173,7 @@ pub fn run_layout_passes(mut pass_fn: impl FnMut(u32) -> PassOutcome) -> Result<
         rounds += 1;
         match pass_fn(rounds) {
             PassOutcome::Stable => return Ok(rounds),
-            PassOutcome::Changed(delta) if delta <= crate::LAYOUT_HYSTERESIS_DP => {
+            PassOutcome::Changed(delta) if (0.0..=crate::LAYOUT_HYSTERESIS_DP).contains(&delta) => {
                 return Ok(rounds);
             }
             PassOutcome::Changed(_) if rounds >= MAX_LAYOUT_PASSES => {
@@ -237,6 +237,24 @@ mod tests {
         let err = run_layout_passes(|_| PassOutcome::Changed(100.0)).unwrap_err();
         assert_eq!(
             err,
+            FormaError::LayoutThrash {
+                passes: MAX_LAYOUT_PASSES
+            }
+        );
+    }
+
+    #[test]
+    fn layout_passes_do_not_converge_on_negative_or_nan_delta() {
+        let neg_err = run_layout_passes(|_| PassOutcome::Changed(-1.0)).unwrap_err();
+        assert_eq!(
+            neg_err,
+            FormaError::LayoutThrash {
+                passes: MAX_LAYOUT_PASSES
+            }
+        );
+        let nan_err = run_layout_passes(|_| PassOutcome::Changed(f32::NAN)).unwrap_err();
+        assert_eq!(
+            nan_err,
             FormaError::LayoutThrash {
                 passes: MAX_LAYOUT_PASSES
             }

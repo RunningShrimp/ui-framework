@@ -29,16 +29,46 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64) HOST_TAG=linux-aarch64 ;;
   Darwin-arm64) HOST_TAG=darwin-x86_64 ;; # NDK 提供通用 darwin 工具链
 esac
-TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+TOOLCHAIN_ROOT="$NDK/toolchains/llvm/prebuilt/$HOST_TAG"
+TOOLCHAIN="$TOOLCHAIN_ROOT/bin"
+SYSROOT="$TOOLCHAIN_ROOT/sysroot"
 CC_BIN="$TOOLCHAIN/${TARGET}${API}-clang"
 if [[ ! -x "$CC_BIN" ]]; then
   echo "check-android: ERROR 找不到 $CC_BIN(NDK=$NDK)" >&2
   exit 1
 fi
 
-echo "check-android: NDK=$NDK API=$API"
+# rquickjs-sys 0.9.0 does not ship pregenerated aarch64-linux-android bindings,
+# so Android builds enable `rquickjs/bindgen` and need libclang + NDK sysroot args.
+if [[ -z "${LIBCLANG_PATH:-}" ]]; then
+  for candidate in \
+    "$TOOLCHAIN_ROOT/lib" \
+    "/opt/homebrew/opt/llvm/lib" \
+    "/usr/local/opt/llvm/lib" \
+    "/Library/Developer/CommandLineTools/usr/lib" \
+    "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+    /usr/lib/llvm-*/lib; do
+    if [[ -f "$candidate/libclang.dylib" || -f "$candidate/libclang.so" ]]; then
+      export LIBCLANG_PATH="$candidate"
+      break
+    fi
+  done
+fi
+if [[ -z "${LIBCLANG_PATH:-}" ]]; then
+  echo "check-android: ERROR 未找到 libclang(请设置 LIBCLANG_PATH)" >&2
+  exit 1
+fi
+
+BINDGEN_SYSROOT_ARGS="--target=${TARGET}${API} --sysroot=$SYSROOT"
+if [[ -n "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]]; then
+  export BINDGEN_EXTRA_CLANG_ARGS="$BINDGEN_EXTRA_CLANG_ARGS $BINDGEN_SYSROOT_ARGS"
+else
+  export BINDGEN_EXTRA_CLANG_ARGS="$BINDGEN_SYSROOT_ARGS"
+fi
+
+echo "check-android: NDK=$NDK API=$API LIBCLANG_PATH=$LIBCLANG_PATH"
 export CC_aarch64_linux_android="$CC_BIN"
 export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_BIN"
 cargo check -q -p forma-runtime-ts --target "$TARGET"
-echo "check-android: OK(runtime-ts 在 $TARGET 上通过 C 工具链检查)"
+echo "check-android: OK(runtime-ts 在 $TARGET 上通过 C 工具链与 bindgen 检查)"

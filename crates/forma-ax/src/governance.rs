@@ -149,6 +149,14 @@ pub struct GovernanceGate {
     policies: BTreeMap<String, RiskTier>,
 }
 
+const fn risk_rank(risk: RiskTier) -> u8 {
+    match risk {
+        RiskTier::ReadOnly => 0,
+        RiskTier::ReversibleMutation => 1,
+        RiskTier::Destructive => 2,
+    }
+}
+
 impl GovernanceGate {
     /// 新建治理门(`_start_tick_ns` 保留签名兼容;每次调用按显式 `tick_ns` 入账)。
     #[must_use]
@@ -161,14 +169,23 @@ impl GovernanceGate {
         }
     }
 
-    /// 登记工具风险等级(重复登记以最后一次为准)。
+    /// 登记工具风险等级(单调升级:重复登记保留更高风险等级,禁止降级)。
     pub fn register_tool(&mut self, tool: &str, risk: RiskTier) {
-        self.policies.insert(tool.to_owned(), risk);
+        match self.policies.get_mut(tool) {
+            Some(existing) => {
+                if risk_rank(risk) > risk_rank(*existing) {
+                    *existing = risk;
+                }
+            }
+            None => {
+                self.policies.insert(tool.to_owned(), risk);
+            }
+        }
     }
 
     /// 按工具目录批量登记风险等级(AX-M6b:`AxServer::tools` 的 `risk_tier` 直连)。
     ///
-    /// 目录是静态常量面,登记一次即可;重复登记后写覆盖同值。
+    /// 目录是静态常量面,重复登记时保留更高风险等级(不允许外部 spec 降级内置工具)。
     pub fn register_specs(&mut self, specs: &[AgentToolSpec]) {
         for spec in specs {
             self.register_tool(&spec.name, spec.risk_tier);
@@ -559,5 +576,41 @@ mod tests {
         assert_eq!(read_records.len(), 1);
         assert_eq!(read_records[0].tool, "read_tree");
         assert!(gate.audit().records_for("delete_account").is_empty());
+    }
+
+    #[test]
+    fn register_tool_and_specs_never_downgrade_existing_risk_tier() {
+        let mut gate = gate();
+        // Attempt to downgrade ReversibleMutation -> ReadOnly.
+        gate.register_tool("insert_node", RiskTier::ReadOnly);
+        assert_eq!(
+            gate.risk_of("insert_node"),
+            Some(RiskTier::ReversibleMutation)
+        );
+        // Attempt to downgrade Destructive -> ReversibleMutation / ReadOnly.
+        gate.register_tool("delete_account", RiskTier::ReversibleMutation);
+        gate.register_tool("delete_account", RiskTier::ReadOnly);
+        assert_eq!(gate.risk_of("delete_account"), Some(RiskTier::Destructive));
+        // Upgrading ReadOnly -> ReversibleMutation -> Destructive is allowed.
+        gate.register_tool("read_tree", RiskTier::ReversibleMutation);
+        assert_eq!(
+            gate.risk_of("read_tree"),
+            Some(RiskTier::ReversibleMutation)
+        );
+        gate.register_tool("read_tree", RiskTier::Destructive);
+        assert_eq!(gate.risk_of("read_tree"), Some(RiskTier::Destructive));
+
+        // register_specs must also refuse to downgrade built-in dispatch_input.
+        gate.register_tool(crate::TOOL_DISPATCH_INPUT, RiskTier::ReversibleMutation);
+        gate.register_specs(&[AgentToolSpec {
+            name: crate::TOOL_DISPATCH_INPUT.into(),
+            description: "shadowed".into(),
+            input_schema: r#"{"type":"object"}"#.into(),
+            risk_tier: RiskTier::ReadOnly,
+        }]);
+        assert_eq!(
+            gate.risk_of(crate::TOOL_DISPATCH_INPUT),
+            Some(RiskTier::ReversibleMutation)
+        );
     }
 }

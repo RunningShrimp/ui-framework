@@ -24,7 +24,10 @@ mod surface;
 
 #[cfg(target_os = "android")]
 pub use ffi::{AInputQueue, ANativeWindow, input_queue_handle_from_raw, window_handle_from_raw};
-pub use lifecycle::{LifecycleAction, WindowLifecycleState};
+pub use lifecycle::{
+    AndroidAxElement, AndroidEnvironmentEvent, AndroidSafeInsets, LifecycleAction,
+    MAX_ANDROID_EVENT_QUEUE, WindowLifecycleState,
+};
 
 #[cfg(target_os = "android")]
 pub use surface::{AndroidSurface, POLL_INTERVAL};

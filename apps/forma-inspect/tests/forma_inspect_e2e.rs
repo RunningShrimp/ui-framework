@@ -43,7 +43,14 @@ fn send_self_mcp_rpc(
         .set_read_timeout(Some(Duration::from_millis(1000)))
         .unwrap();
     client.write_all(req.as_bytes()).unwrap();
-    let served = host.poll_once(graph, engine, root, hitl).unwrap();
+    let mut served = 0usize;
+    for _ in 0..100 {
+        served += host.poll_once(graph, engine, root, hitl).unwrap();
+        if served >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(served, 1, "expected bridge to serve 1 MCP request");
     let mut raw = Vec::new();
     client.read_to_end(&mut raw).unwrap();
@@ -389,7 +396,8 @@ fn responsive_modes_a2ui_sandbox_and_sse_coalescer_work() {
     let report = validate_a2ui_jsonl(
         "{\"type\":\"Script\",\"src\":\"evil\"}\n{\"type\":\"Button\",\"label\":\"Delete\",\"destructive\":true}\n",
     );
-    assert_eq!(report.accepted_nodes, 1);
+    assert_eq!(report.accepted_nodes, 0);
+    assert!(report.preview_labels.is_empty());
     assert!(
         report
             .diagnostics

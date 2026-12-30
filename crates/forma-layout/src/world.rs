@@ -35,6 +35,9 @@ fn unpack(id: TaffyNodeId) -> NodeId {
     }
 }
 
+/// Fixed-size LRU cache capacity for sibling cursor traversal on nested containers.
+const CHILD_CURSOR_CAP: usize = 16;
+
 /// 树 + 风格表 + 缓存表的三方借用合体,实现全部 Taffy 树 Trait。
 pub(crate) struct LayoutWorld<'a, 'b> {
     tree: &'a NodeArena,
@@ -43,8 +46,8 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
-    /// 单父节点兄弟链游标缓存:Taffy 按序调用 `get_child_id(p, 0..n)` 时保持 O(1) 且零堆分配。
-    child_cursor: RefCell<Option<(NodeId, usize, NodeId)>>,
+    /// 多槽 LRU 兄弟链游标缓存:嵌套容器交替调用 `get_child_id` 时避免 O(N^2) 回扫且零堆分配。
+    child_cursor: RefCell<[Option<(NodeId, usize, NodeId)>; CHILD_CURSOR_CAP]>,
     /// 遍历途中 `first_child()/next_sibling()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
     /// `run_layout` 收口成 `Err(FormaError::StaleNode)`。
     broken: Cell<bool>,
@@ -84,20 +87,21 @@ impl LayoutWorld<'_, '_> {
     }
 
     fn child_id_at(&self, parent: NodeId, index: usize) -> Option<NodeId> {
-        let mut slot = self.child_cursor.borrow_mut();
-        let (mut cur_idx, mut cur) = match *slot {
-            Some((cached_parent, cached_idx, cached_node))
-                if cached_parent == parent && cached_idx <= index =>
-            {
-                (cached_idx, cached_node)
-            }
+        let mut slots = self.child_cursor.borrow_mut();
+        let hit_pos = slots
+            .iter()
+            .position(|entry| matches!(entry, Some((p, _, _)) if *p == parent));
+        let (mut cur_idx, mut cur) = match hit_pos.and_then(|i| slots[i]) {
+            Some((_, cached_idx, cached_node)) if cached_idx <= index => (cached_idx, cached_node),
             _ => (0, self.tree.first_child(parent).ok()??),
         };
         while cur_idx < index {
             cur = self.tree.next_sibling(cur).ok()??;
             cur_idx += 1;
         }
-        *slot = Some((parent, cur_idx, cur));
+        let move_from = hit_pos.unwrap_or(CHILD_CURSOR_CAP - 1);
+        slots[..=move_from].rotate_right(1);
+        slots[0] = Some((parent, cur_idx, cur));
         Some(cur)
     }
 
@@ -119,8 +123,8 @@ impl LayoutWorld<'_, '_> {
             self,
             pack(root),
             Size {
-                width: AvailableSpace::Definite(available_w),
-                height: AvailableSpace::Definite(available_h),
+                width: sanitize_available(available_w),
+                height: sanitize_available(available_h),
             },
         );
         let scale = if scale_factor > 0.0 && scale_factor.is_finite() {
@@ -208,9 +212,9 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
             let kernel_id = world.kernel_id(node_id);
             let display = world.style_ref(kernel_id).display;
 
-            // Display::None:零布局,不递归(隐藏子树)。
+            // Display::None:零布局,不递归(隐藏子树),并递归清零后代旧缓存。
             if display == Display::None {
-                world.cache.unrounded.insert(kernel_id, Layout::new());
+                zero_subtree_layouts(world.tree, world.cache, kernel_id);
                 return LayoutOutput::from_outer_size(Size::ZERO);
             }
             // 叶子:桥有文本载荷则文本驱动测量(L-M3);否则样式驱动(空测量,L-M1 路径)。
@@ -241,17 +245,20 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                                         AvailableSpace::Definite(w) => Some(w),
                                         _ => None,
                                     })
-                                    .filter(|w| *w > 0.0);
+                                    .filter(|w| w.is_finite() && *w > 0.0);
                                 used_width = width;
                                 bridge.measure(&query, width)
                             };
                             Size {
-                                width: w,
-                                height: h,
+                                width: sanitize_dim(w),
+                                height: sanitize_dim(h),
                             }
                         },
                     );
-                    if let Some(baseline_y) = bridge.measure_baseline(&query, used_width) {
+                    if let Some(baseline_y) = bridge
+                        .measure_baseline(&query, used_width)
+                        .filter(|b| b.is_finite() && *b >= 0.0)
+                    {
                         out.first_baselines.y = Some(baseline_y);
                     }
                     return out;
@@ -446,6 +453,37 @@ fn round_f32(value: f32) -> f32 {
     }
 }
 
+#[inline]
+fn sanitize_available(v: f32) -> AvailableSpace {
+    if v.is_finite() {
+        AvailableSpace::Definite(v.max(0.0))
+    } else if v.is_infinite() && v > 0.0 {
+        AvailableSpace::MaxContent
+    } else {
+        AvailableSpace::Definite(0.0)
+    }
+}
+
+#[inline]
+fn sanitize_dim(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+fn zero_subtree_layouts(tree: &NodeArena, cache: &mut LayoutCacheTable, root: NodeId) {
+    let zero = Layout::new();
+    let mut stack = alloc::vec![root];
+    while let Some(id) = stack.pop() {
+        cache.unrounded.insert(id, zero);
+        cache.final_layout.insert(id, zero);
+        cache.measure_clear(id);
+        let mut child = tree.first_child(id).ok().flatten();
+        while let Some(c) = child {
+            stack.push(c);
+            child = tree.next_sibling(c).ok().flatten();
+        }
+    }
+}
+
 /// 按物理像素网格(`1.0 / scale_factor` dp)执行累计坐标取整。
 ///
 /// 直接读取 `unrounded` 而非覆盖已取整结果,避免非整数 DPR 下的二次取整误差;
@@ -467,8 +505,8 @@ fn round_layout_scaled(world: &mut LayoutWorld<'_, '_>, root: NodeId, scale_fact
         let cumulative_x = parent_x + unrounded.location.x;
         let cumulative_y = parent_y + unrounded.location.y;
 
-        layout.location.x = snap(unrounded.location.x);
-        layout.location.y = snap(unrounded.location.y);
+        layout.location.x = diff(cumulative_x, parent_x);
+        layout.location.y = diff(cumulative_y, parent_y);
         layout.size.width = diff(cumulative_x + unrounded.size.width, cumulative_x);
         layout.size.height = diff(cumulative_y + unrounded.size.height, cumulative_y);
         layout.scrollbar_size.width = snap(unrounded.scrollbar_size.width);
@@ -577,7 +615,7 @@ pub fn run_layout_with_text_dpr(
         default_style: Style::default(),
         cache,
         leaf_bridge,
-        child_cursor: RefCell::new(None),
+        child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
         broken: Cell::new(false),
     };
     world.compute_with_scale(root, viewport.width, viewport.height, scale_factor)
@@ -1164,7 +1202,7 @@ mod tests {
             default_style: Style::default(),
             cache: &mut cache,
             leaf_bridge: None,
-            child_cursor: RefCell::new(None),
+            child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
             broken: Cell::new(false),
         };
         let ids: Vec<_> = world.child_ids(pack(root)).map(unpack).collect();
@@ -1233,7 +1271,7 @@ mod tests {
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
-                child_cursor: RefCell::new(None),
+                child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
             world.compute_with_scale(root, 100.0, 60.0, scale).unwrap();
@@ -1263,7 +1301,7 @@ mod tests {
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
-                child_cursor: RefCell::new(None),
+                child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
             world
@@ -1284,6 +1322,225 @@ mod tests {
             }
             assert_eq!(layout.size.width, 33.0);
             assert_eq!(layout.location.y, 10.0);
+        }
+    }
+
+    #[test]
+    fn round_layout_scaled_eliminates_seam_between_adjacent_siblings() {
+        let mut tree = NodeArena::new();
+        let root = tree.create_node();
+        let parent = tree.create_node();
+        let c0 = tree.create_node();
+        let c1 = tree.create_node();
+        tree.insert_child(root, parent, InsertPos::Append).unwrap();
+        tree.insert_child(parent, c0, InsertPos::Append).unwrap();
+        tree.insert_child(parent, c1, InsertPos::Append).unwrap();
+        let styles = StyleTable::new();
+        let mut cache = LayoutCacheTable::new();
+        cache.unrounded.insert(
+            root,
+            Layout {
+                size: Size {
+                    width: 100.0,
+                    height: 50.0,
+                },
+                ..Layout::new()
+            },
+        );
+        cache.unrounded.insert(
+            parent,
+            Layout {
+                location: taffy::Point { x: 0.3, y: 0.3 },
+                size: Size {
+                    width: 20.6,
+                    height: 10.0,
+                },
+                ..Layout::new()
+            },
+        );
+        cache.unrounded.insert(
+            c0,
+            Layout {
+                location: taffy::Point { x: 0.0, y: 0.0 },
+                size: Size {
+                    width: 10.3,
+                    height: 10.0,
+                },
+                ..Layout::new()
+            },
+        );
+        cache.unrounded.insert(
+            c1,
+            Layout {
+                location: taffy::Point { x: 10.3, y: 0.0 },
+                size: Size {
+                    width: 10.3,
+                    height: 10.0,
+                },
+                ..Layout::new()
+            },
+        );
+        let mut world = LayoutWorld {
+            tree: &tree,
+            styles: &styles,
+            default_style: Style::default(),
+            cache: &mut cache,
+            leaf_bridge: None,
+            child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
+            broken: Cell::new(false),
+        };
+        round_layout_scaled(&mut world, root, 2.0);
+        let l0 = cache.final_layout(c0).unwrap();
+        let l1 = cache.final_layout(c1).unwrap();
+        assert_eq!(
+            l0.location.x + l0.size.width,
+            l1.location.x,
+            "adjacent siblings must meet with zero seam/overlap"
+        );
+    }
+
+    #[test]
+    fn display_none_clears_stale_descendant_layouts() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        let container = tree.create_node();
+        let child = tree.create_node();
+        tree.insert_child(root, container, InsertPos::Append)
+            .unwrap();
+        tree.insert_child(container, child, InsertPos::Append)
+            .unwrap();
+        styles.insert(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        );
+        styles.insert(
+            container,
+            Style {
+                display: Display::Flex,
+                size: Size {
+                    width: Dimension::length(60.0),
+                    height: Dimension::length(40.0),
+                },
+                ..Style::default()
+            },
+        );
+        styles.insert(
+            child,
+            Style {
+                size: Size {
+                    width: Dimension::length(30.0),
+                    height: Dimension::length(20.0),
+                },
+                ..Style::default()
+            },
+        );
+        let mut cache = LayoutCacheTable::new();
+        run_layout(
+            &tree,
+            root,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+            &styles,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(cache.final_layout(child).unwrap().size.width, 30.0);
+
+        styles.insert(
+            container,
+            Style {
+                display: Display::None,
+                ..Style::default()
+            },
+        );
+        run_layout_with_text(
+            &tree,
+            root,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+            &styles,
+            &mut cache,
+            None,
+            Some(&[container]),
+        )
+        .unwrap();
+        assert_eq!(cache.final_layout(child).unwrap().size, Size::ZERO);
+        assert_eq!(
+            cache.unrounded.get(child).copied().unwrap().size,
+            Size::ZERO
+        );
+    }
+
+    #[test]
+    fn compute_with_scale_sanitizes_non_finite_and_negative_inputs() {
+        struct BadLeafBridge;
+        impl LeafTextBridge for BadLeafBridge {
+            fn leaf_text(&mut self, _node: NodeId) -> Option<crate::leaf::LeafText> {
+                Some(crate::leaf::LeafText {
+                    content: alloc::string::String::from("bad"),
+                    font_size: 14.0,
+                    weight: 400,
+                    line_height_px: None,
+                    spans: Vec::new(),
+                    multiline: false,
+                })
+            }
+
+            fn measure(
+                &mut self,
+                _query: &crate::leaf::LeafText,
+                _available_width: Option<f32>,
+            ) -> (f32, f32) {
+                (f32::NAN, -10.0)
+            }
+
+            fn measure_min_content(&mut self, _query: &crate::leaf::LeafText) -> (f32, f32) {
+                (f32::INFINITY, f32::NEG_INFINITY)
+            }
+        }
+
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        let leaf_id = tree.create_node();
+        tree.insert_child(root, leaf_id, InsertPos::Append).unwrap();
+        styles.insert(root, Style::default());
+        styles.insert(leaf_id, Style::default());
+
+        for (w, h) in [
+            (f32::NAN, f32::NAN),
+            (-50.0, -20.0),
+            (f32::INFINITY, f32::NEG_INFINITY),
+        ] {
+            let mut cache = LayoutCacheTable::new();
+            let mut bridge = BadLeafBridge;
+            run_layout_with_text(
+                &tree,
+                root,
+                Size {
+                    width: w,
+                    height: h,
+                },
+                &styles,
+                &mut cache,
+                Some(&mut bridge),
+                None,
+            )
+            .unwrap();
+            let l = cache.final_layout(leaf_id).unwrap();
+            assert!(l.size.width.is_finite() && l.size.width >= 0.0);
+            assert!(l.size.height.is_finite() && l.size.height >= 0.0);
         }
     }
 }

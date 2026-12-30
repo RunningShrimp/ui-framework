@@ -265,6 +265,8 @@ fn step_quad(path: &mut Path, cur: &mut (f32, f32), p1: (f32, f32), hw: f32) {
 #[derive(Clone, Debug, Default)]
 pub struct IconRegistry {
     custom: BTreeMap<u32, IconPath>,
+    #[cfg(feature = "std")]
+    builtin_cache: BTreeMap<IconId, IconPath>,
 }
 
 impl IconRegistry {
@@ -272,6 +274,30 @@ impl IconRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         Self::default()
+    }
+
+    /// 返回进程级缓存的 25 个预解析内置图标注册表(零重复 DSL 解析)。
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn builtins() -> &'static Self {
+        static BUILTINS: std::sync::OnceLock<IconRegistry> = std::sync::OnceLock::new();
+        BUILTINS.get_or_init(|| {
+            let mut reg = Self::default();
+            for id in IconId::BUILTINS {
+                if let Some(spec) = icon_spec(id) {
+                    reg.builtin_cache.insert(
+                        id,
+                        IconPath {
+                            view_box: 24.0,
+                            commands: Cow::Owned(expand_spec(spec)),
+                            filled: true,
+                            stroke_width: 0.0,
+                        },
+                    );
+                }
+            }
+            reg
+        })
     }
 
     /// 注册或覆盖自定义图标(`IconId::Custom(id)`)。
@@ -284,12 +310,18 @@ impl IconRegistry {
     pub fn get(&self, id: IconId) -> Option<IconPath> {
         match id {
             IconId::Custom(cid) => self.custom.get(&cid).cloned(),
-            other => Some(IconPath {
-                view_box: 24.0,
-                commands: Cow::Owned(expand_spec(icon_spec(other)?)),
-                filled: true,
-                stroke_width: 0.0,
-            }),
+            other => {
+                #[cfg(feature = "std")]
+                if let Some(cached) = self.builtin_cache.get(&other) {
+                    return Some(cached.clone());
+                }
+                Some(IconPath {
+                    view_box: 24.0,
+                    commands: Cow::Owned(expand_spec(icon_spec(other)?)),
+                    filled: true,
+                    stroke_width: 0.0,
+                })
+            }
         }
     }
 
@@ -302,7 +334,23 @@ impl IconRegistry {
         rgba: [u8; 4],
         clip: Option<Rect>,
     ) -> Option<SceneItem> {
-        let icon = self.get(id)?;
+        #[cfg(feature = "std")]
+        let cached_ref = match id {
+            IconId::Custom(cid) => self.custom.get(&cid),
+            other => self.builtin_cache.get(&other),
+        };
+        #[cfg(not(feature = "std"))]
+        let cached_ref = match id {
+            IconId::Custom(cid) => self.custom.get(&cid),
+            _ => None,
+        };
+        let owned_fallback;
+        let icon = if let Some(icon) = cached_ref {
+            icon
+        } else {
+            owned_fallback = self.get(id)?;
+            &owned_fallback
+        };
         let s = rect.width.min(rect.height);
         if !icon.view_box.is_finite() || icon.view_box <= 0.0 || !s.is_finite() || s <= 0.0 {
             return None;
