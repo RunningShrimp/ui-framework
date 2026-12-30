@@ -114,6 +114,12 @@ web-sys = { version = "0.3", features = [
     "TouchList",
     "Performance",
     "WebGlContextEvent",
+    "WebGl2RenderingContext",
+    "WebGlProgram",
+    "WebGlShader",
+    "WebGlTexture",
+    "WebGlUniformLocation",
+    "WebGlVertexArrayObject",
 ] }
 
 [[test]]

@@ -50,23 +50,60 @@ pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 /// 禁止依赖 OS 字体绘制 `⌘`/`⌥`/`✓` 等易产生 tofu 的符号。
 pub const WEB_PREFER_VECTOR_ICONS: bool = true;
 
-/// Web 渲染后端选择结果（WebGPU 优先，缺失时无感回退 Canvas2D）。
+/// Web 画布渲染后端协商结果（`WebGPU` → `WebGL2` → `Canvas2d`，`SPEC-V4-03-R3`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebRenderBackendKind {
-    /// 浏览器存在可用 `navigator.gpu`。
+pub enum WebCanvasBackend {
+    /// 浏览器存在可用 `navigator.gpu` 且完成 `adapter`/`device`/管线与画布上下文初始化。
     WebGpu,
-    /// 回退 Canvas2D 像素提交。
+    /// 浏览器支持 `WebGL2RenderingContext` 且完成全屏纹理着色管线初始化。
+    WebGl2,
+    /// 回退至原生 `devicePixelRatio` 的 `CanvasRenderingContext2d` 像素提交。
     Canvas2d,
 }
 
-/// 根据 `navigator.gpu` 探测结果选择 Web 渲染后端（零异常回退）。
-#[must_use]
-pub const fn select_web_render_backend(has_webgpu: bool) -> WebRenderBackendKind {
-    if has_webgpu {
-        WebRenderBackendKind::WebGpu
-    } else {
-        WebRenderBackendKind::Canvas2d
+impl WebCanvasBackend {
+    /// 返回稳定的小写诊断标签（`"webgpu"` / `"webgl2"` / `"canvas2d"`）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebGpu => "webgpu",
+            Self::WebGl2 => "webgl2",
+            Self::Canvas2d => "canvas2d",
+        }
     }
+}
+
+/// 兼容别名：保留既有 `WebRenderBackendKind` 导入名（`ADR-017` 单一枚举真源）。
+pub type WebRenderBackendKind = WebCanvasBackend;
+
+/// 将 `devicePixelRatio` 规范化到 `[1.0, 4.0]`（非有限值回退 `1.0`）。
+#[must_use]
+pub const fn sanitize_dpr(dpr: f64) -> f64 {
+    if !dpr.is_finite() || dpr < 1.0 {
+        1.0
+    } else if dpr > 4.0 {
+        4.0
+    } else {
+        dpr
+    }
+}
+
+/// 根据真实能力探测结果选择 Web 画布渲染后端（纯函数，全平台可测；`SPEC-V4-03-R3`）。
+#[must_use]
+pub const fn select_web_canvas_backend(has_webgpu: bool, has_webgl2: bool) -> WebCanvasBackend {
+    if has_webgpu {
+        WebCanvasBackend::WebGpu
+    } else if has_webgl2 {
+        WebCanvasBackend::WebGl2
+    } else {
+        WebCanvasBackend::Canvas2d
+    }
+}
+
+/// 兼容既有二值选择辅助函数（委托 [`select_web_canvas_backend`]）。
+#[must_use]
+pub const fn select_web_render_backend(has_webgpu: bool) -> WebCanvasBackend {
+    select_web_canvas_backend(has_webgpu, false)
 }
 
 /// `window.matchMedia` 监听的标准媒体查询集合。
@@ -252,7 +289,7 @@ pub fn backing_size(
     logical_height: f32,
     device_pixel_ratio: f64,
 ) -> (u32, u32) {
-    let dpr = device_pixel_ratio.clamp(1.0, 4.0);
+    let dpr = sanitize_dpr(device_pixel_ratio);
     let scale = |v: f32| -> u32 {
         let px = (v.max(0.0) as f64 * dpr).round();
         if px < 1.0 {
@@ -343,5 +380,50 @@ mod tests {
         assert!(state.last_message().is_empty());
         assert!(state.take_restored());
         assert!(!state.take_restored());
+    }
+
+    #[test]
+    fn web_canvas_negotiation_does_not_force_canvas2d() {
+        assert_eq!(
+            super::select_web_canvas_backend(true, true),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(true, false),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(false, true),
+            super::WebCanvasBackend::WebGl2
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(false, false),
+            super::WebCanvasBackend::Canvas2d
+        );
+        assert_eq!(super::WebCanvasBackend::WebGpu.as_str(), "webgpu");
+        assert_eq!(super::WebCanvasBackend::WebGl2.as_str(), "webgl2");
+        assert_eq!(super::WebCanvasBackend::Canvas2d.as_str(), "canvas2d");
+        assert_eq!(
+            super::select_web_render_backend(true),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_render_backend(false),
+            super::WebCanvasBackend::Canvas2d
+        );
+    }
+
+    #[test]
+    fn backing_size_sanitizes_non_finite_and_fractional_dpr() {
+        assert_eq!(super::sanitize_dpr(f64::NAN), 1.0);
+        assert_eq!(super::sanitize_dpr(f64::INFINITY), 1.0);
+        assert_eq!(super::sanitize_dpr(f64::NEG_INFINITY), 1.0);
+        assert_eq!(super::sanitize_dpr(0.25), 1.0);
+        assert_eq!(super::sanitize_dpr(8.0), 4.0);
+        assert_eq!(super::sanitize_dpr(1.5), 1.5);
+        assert_eq!(backing_size(1120.0, 700.0, f64::NAN), (1120, 700));
+        assert_eq!(backing_size(1120.0, 700.0, f64::INFINITY), (1120, 700));
+        assert_eq!(backing_size(1120.0, 700.0, 1.5), (1680, 1050));
+        assert_eq!(backing_size(1120.0, 700.0, 2.0), (2240, 1400));
     }
 }

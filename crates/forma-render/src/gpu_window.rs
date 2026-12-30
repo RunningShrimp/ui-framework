@@ -78,13 +78,14 @@ fn probe_from_adapter_types(types: &[wgpu::DeviceType]) -> GpuProbeResult {
 
 /// 执行真实 `wgpu` 适配器探测（SPEC-V4-01-R2；仅非 `wasm32` `feature = "gpu"` 编译）。
 ///
-/// 优先枚举 `Backends::PRIMARY`；若为空则复用 `common::request_adapter_with_fallback`
+/// 优先枚举 `crate::gpu::selected_backends`；若为空则复用 `common::request_adapter_with_fallback`
 /// 发现 WARP / Lavapipe 等软件光栅适配器。无缓存；高频热路径应走 `forma-platform::common::cached_gpu_probe`。
 #[must_use]
 pub fn probe_gpu_capabilities() -> GpuProbeResult {
     let instance = crate::common::create_wgpu_instance();
+    let backends = crate::gpu::selected_backends(true, cfg!(target_arch = "wasm32"));
     // Note: `pollster::block_on` is non-wasm only; `gpu_window.rs` requires `feature = "gpu"` (disabled on wasm32).
-    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
     if !adapters.is_empty() {
         let types: Vec<wgpu::DeviceType> =
             adapters.iter().map(|a| a.get_info().device_type).collect();

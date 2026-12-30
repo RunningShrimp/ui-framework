@@ -18,18 +18,64 @@ CHROME_PID=""
 step() { echo "[web-e2e] $*"; }
 die() { echo "[web-e2e] FAIL: $*" >&2; exit 1; }
 
-cleanup() {
+stop_chrome() {
   if [[ -n "$CHROME_PID" ]]; then
     kill "$CHROME_PID" >/dev/null 2>&1 || true
     wait "$CHROME_PID" 2>/dev/null || true
     CHROME_PID=""
   fi
+}
+
+cleanup() {
+  stop_chrome
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
   fi
   rm -rf "$WORK"
+}
+
+alloc_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+wait_for_url() {
+  local url="$1"
+  local label="$2"
+  python3 - "$url" "$label" <<'PY'
+import sys, time, urllib.request
+url, label = sys.argv[1], sys.argv[2]
+for _ in range(100):
+    try:
+        with urllib.request.urlopen(url, timeout=1) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception:
+        time.sleep(0.1)
+sys.stderr.write(f"timed out waiting for {label}: {url}\n")
+sys.exit(1)
+PY
+}
+
+launch_chrome() {
+  local profile_dir="$1"
+  local cdp_port="$2"
+  shift 2
+  mkdir -p "$profile_dir"
+  "$CHROME" \
+    --headless=new \
+    --no-sandbox \
+    --no-first-run \
+    --no-default-browser-check \
+    --disable-background-networking \
+    --user-data-dir="$profile_dir" \
+    --remote-debugging-address=127.0.0.1 \
+    --remote-debugging-port="$cdp_port" \
+    "$@" \
+    about:blank >/dev/null 2>&1 &
+  CHROME_PID=$!
+  wait_for_url "http://127.0.0.1:${cdp_port}/json/version" "Chrome CDP (${cdp_port})"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -82,6 +128,7 @@ mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
 "$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
 
 BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
+BG_JS="$WORK/pkg/forma_shell_web_demo.js"
 OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
 [[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
 
@@ -97,12 +144,14 @@ OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
 
 RAW_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
 OPT_BYTES=$(wc -c < "$OPT_WASM" | tr -d ' ')
+JS_BYTES=$(wc -c < "$BG_JS" | tr -d ' ')
 RAW_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
 OPT_GZ9=$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d ' ')
+JS_GZ9=$(gzip -9 -c "$BG_JS" | wc -c | tr -d ' ')
 RAW_HEADROOM=$((MAX_GZ_BYTES - RAW_GZ9))
 OPT_HEADROOM=$((MAX_GZ_BYTES - OPT_GZ9))
 
-step "wasm sizes: raw=${RAW_BYTES} B (gz9=${RAW_GZ9} B, headroom=${RAW_HEADROOM} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B, headroom=${OPT_HEADROOM} B)"
+step "wasm sizes: raw=${RAW_BYTES} B (gz9=${RAW_GZ9} B, headroom=${RAW_HEADROOM} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B, headroom=${OPT_HEADROOM} B); js=${JS_BYTES} B (gz9=${JS_GZ9} B)"
 if (( RAW_GZ9 >= MAX_GZ_BYTES )); then
   die "raw_gz9 ($RAW_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
 fi
@@ -115,60 +164,30 @@ cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
 cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
 
-# ── 2. Start local static server + headless Chrome on ephemeral localhost ports ──
-step "3/5 launch static server & headless Chrome"
-read -r HTTP_PORT CDP_PORT < <(python3 -c '
-import socket
-s1 = socket.socket(); s1.bind(("127.0.0.1", 0))
-s2 = socket.socket(); s2.bind(("127.0.0.1", 0))
-print(s1.getsockname()[1], s2.getsockname()[1])
-s1.close(); s2.close()
-')
+# ── 2. Start local static server + headless Chrome Pass 1 (WebGPU/WebGL2, DPR=1) ──
+step "3/5 launch static server & headless Chrome pass 1 (webgpu,webgl2 @ DPR=1)"
+HTTP_PORT=$(alloc_port)
+CDP_PORT=$(alloc_port)
 
 python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
 SERVER_PID=$!
+wait_for_url "http://127.0.0.1:${HTTP_PORT}/index.html" "static server"
 
-"$CHROME" \
-  --headless=new \
-  --disable-gpu \
-  --no-sandbox \
-  --no-first-run \
-  --no-default-browser-check \
-  --disable-background-networking \
-  --user-data-dir="$WORK/chrome-profile" \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port="$CDP_PORT" \
-  about:blank >/dev/null 2>&1 &
-CHROME_PID=$!
+GPU_CHROME_FLAGS=()
+if [[ "$(uname -s)" == "Linux" ]]; then
+  GPU_CHROME_FLAGS=(--disable-gpu --enable-unsafe-swiftshader --use-gl=angle --use-angle=swiftshader-webgl)
+fi
+launch_chrome "$WORK/chrome-profile" "$CDP_PORT" ${GPU_CHROME_FLAGS[@]+"${GPU_CHROME_FLAGS[@]}"}
 
-python3 - "$HTTP_PORT" "$CDP_PORT" <<'PY'
-import sys, time, urllib.request
-http_port, cdp_port = sys.argv[1], sys.argv[2]
-for url, label in [
-    (f"http://127.0.0.1:{http_port}/index.html", "static server"),
-    (f"http://127.0.0.1:{cdp_port}/json/version", "Chrome CDP"),
-]:
-    ok = False
-    for _ in range(100):
-        try:
-            with urllib.request.urlopen(url, timeout=1) as resp:
-                if resp.status == 200:
-                    ok = True
-                    break
-        except Exception:
-            time.sleep(0.1)
-    if not ok:
-        sys.stderr.write(f"timed out waiting for {label}: {url}\n")
-        sys.exit(1)
-PY
-
-# ── 3. Run existing CDP E2E + extra font/hash/console assertions ──
-step "4/5 run tests/e2e/e2e.mjs + CDP hardening/hash/console checks"
+# ── 3. Run existing CDP E2E (Pass 1) + extra font/hash/console assertions ──
+step "4/5 run tests/e2e/e2e.mjs pass 1 (EXPECT_BACKEND=webgpu,webgl2, E2E_DPR=1) + CDP hardening/hash/console checks"
 E2E_OUT=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
   CDP_PORT="$CDP_PORT" \
+  E2E_DPR=1 \
+  EXPECT_BACKEND="webgpu,webgl2" \
   node "$REPO_ROOT/tests/e2e/e2e.mjs")
 echo "$E2E_OUT"
-echo "$E2E_OUT" | grep -q "E2E PASS" || die "tests/e2e/e2e.mjs did not print E2E PASS"
+echo "$E2E_OUT" | grep -q "E2E PASS" || die "pass 1 tests/e2e/e2e.mjs did not print E2E PASS"
 
 HTTP_PORT="$HTTP_PORT" CDP_PORT="$CDP_PORT" node --input-type=module <<'JS'
 const httpPort = Number(process.env.HTTP_PORT);
@@ -339,6 +358,21 @@ try {
   ws?.close();
 }
 JS
+
+stop_chrome
+
+# ── 3b. Pass 2: forced Canvas2d fallback at E2E_DPR=2 (fresh profile & CDP port) ──
+step "4b/5 run tests/e2e/e2e.mjs pass 2 (EXPECT_BACKEND=canvas2d, E2E_DPR=2)"
+CDP_PORT_2=$(alloc_port)
+launch_chrome "$WORK/chrome-profile-2" "$CDP_PORT_2" --disable-gpu --disable-webgl --disable-webgl2
+E2E_OUT_2=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
+  CDP_PORT="$CDP_PORT_2" \
+  E2E_DPR=2 \
+  EXPECT_BACKEND="canvas2d" \
+  node "$REPO_ROOT/tests/e2e/e2e.mjs")
+echo "$E2E_OUT_2"
+echo "$E2E_OUT_2" | grep -q "E2E PASS" || die "pass 2 tests/e2e/e2e.mjs did not print E2E PASS"
+stop_chrome
 
 # ── 4. Run packages/forma-ts tests ──
 step "5/5 npm --prefix packages/forma-ts test"

@@ -13,13 +13,34 @@ use std::sync::Arc;
 use crate::dual_kawase::DualKawasePipelines;
 use forma_kernel::FormaError;
 
-/// GPU 后端就绪探针(M1):枚举主后端(Metal/Vulkan/GL)适配器,
+/// 根据 `gles` 可用性与目标平台(`wasm32`)选择启用的 `wgpu::Backends`（`SPEC-V4-03-R3`）。
+///
+/// - `wasm32`: 优先纳入 `BROWSER_WEBGPU`；`gles_enabled == true` 时同时纳入 `GL`（WebGL2）。
+/// - 原生平台: 保留 `PRIMARY`（Vulkan / Metal / DX12）；`gles_enabled == true` 时同时纳入 `GL`。
+#[must_use]
+pub const fn selected_backends(gles_enabled: bool, is_wasm: bool) -> wgpu::Backends {
+    if is_wasm {
+        if gles_enabled {
+            wgpu::Backends::BROWSER_WEBGPU.union(wgpu::Backends::GL)
+        } else {
+            wgpu::Backends::BROWSER_WEBGPU
+        }
+    } else if gles_enabled {
+        wgpu::Backends::PRIMARY.union(wgpu::Backends::GL)
+    } else {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+/// GPU 后端就绪探针(M1):按 [`selected_backends`] 枚举适配器
+/// (原生 Vulkan/Metal/DX12/GL,`wasm32` WebGPU/WebGL2)，
 /// 有可用适配器才报告就绪——CI 无 GPU 环境如实返回 false,
 /// 阶梯决策(`ladder::decide`)据此落 Level 2,不 panic、不误报。
 #[must_use]
 pub fn gpu_available() -> bool {
     let instance = crate::common::create_wgpu_instance();
-    !pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY)).is_empty()
+    let backends = selected_backends(true, cfg!(target_arch = "wasm32"));
+    !pollster::block_on(instance.enumerate_adapters(backends)).is_empty()
 }
 
 /// 惰性 GPU→CPU 回读缓存(`submit_frame` 仅置 `dirty`,避免同步 stall)。
@@ -1807,5 +1828,30 @@ mod tests {
             "translucent glass must preserve green ~64 without double-blending, got {:?}",
             &out[i..i + 4]
         );
+    }
+
+    #[test]
+    fn selected_backends_enables_webgl2_and_webgpu_on_wasm() {
+        use super::selected_backends;
+
+        let wasm_gles = selected_backends(true, true);
+        assert!(wasm_gles.contains(wgpu::Backends::BROWSER_WEBGPU));
+        assert!(wasm_gles.contains(wgpu::Backends::GL));
+        assert_eq!(
+            wasm_gles,
+            wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
+        );
+
+        let wasm_no_gles = selected_backends(false, true);
+        assert!(wasm_no_gles.contains(wgpu::Backends::BROWSER_WEBGPU));
+        assert!(!wasm_no_gles.contains(wgpu::Backends::GL));
+
+        let native_gles = selected_backends(true, false);
+        assert!(native_gles.contains(wgpu::Backends::PRIMARY));
+        assert!(native_gles.contains(wgpu::Backends::GL));
+
+        let native_no_gles = selected_backends(false, false);
+        assert_eq!(native_no_gles, wgpu::Backends::PRIMARY);
+        assert!(!native_no_gles.contains(wgpu::Backends::GL));
     }
 }

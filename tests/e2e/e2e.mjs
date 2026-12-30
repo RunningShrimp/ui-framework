@@ -1,16 +1,23 @@
 #!/usr/bin/env node
 // FormaUI Web 端到端 E2E(无第三方依赖):CDP 驱动 headless Chrome,
-// 真实指针/键盘事件 → wasm demo → 断言计数、事件队列、焦点。
+// 真实指针/键盘事件 → wasm demo → 断言后端协商、原生 DPR、事件队列、焦点与真实 PNG 合成像素。
 //
 // 依赖:Node ≥ 22(全局 WebSocket/fetch)、Chrome(`CHROME_BIN` 或 PATH 上的 google-chrome/chromium)。
 // 用法:先起静态服务器(端口 8080)+ headless Chrome(调试端口 9222),
 // 再 `node tests/e2e/e2e.mjs`。
-// 环境变量:E2E_URL / CDP_PORT / E2E_TIMEOUT_MS / E2E_SCREENSHOT。
+// 环境变量:E2E_URL / CDP_PORT / E2E_TIMEOUT_MS / E2E_SCREENSHOT / E2E_DPR / EXPECT_BACKEND。
+
+import { inflateSync } from "node:zlib";
 
 const URL_UNDER_TEST = process.env.E2E_URL ?? "http://127.0.0.1:8080/";
 const CDP_PORT = Number(process.env.CDP_PORT ?? 9222);
 const TIMEOUT_MS = Number(process.env.E2E_TIMEOUT_MS ?? 20000);
 const SCREENSHOT = process.env.E2E_SCREENSHOT ?? "";
+const E2E_DPR = Number(process.env.E2E_DPR ?? 1);
+const EXPECT_BACKEND = (process.env.EXPECT_BACKEND ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 let ws;
 let nextId = 1;
@@ -71,6 +78,137 @@ function assert(cond, message) {
   if (!cond) throw new Error(`断言失败: ${message}`);
 }
 
+function paeth(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePng(buf) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert(buf.length >= 8 && buf.subarray(0, 8).equals(sig), "PNG 文件头无效");
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idatChunks = [];
+
+  while (offset + 8 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    assert(dataEnd + 4 <= buf.length, `PNG chunk ${type} 越界`);
+    const data = buf.subarray(dataStart, dataEnd);
+    if (type === "IHDR") {
+      assert(length === 13, `IHDR 长度异常: ${length}`);
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === "IDAT") {
+      idatChunks.push(data);
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  assert(width > 0 && height > 0, `PNG 尺寸无效: ${width}x${height}`);
+  assert(bitDepth === 8, `不支持的 PNG bitDepth=${bitDepth}`);
+  assert(colorType === 2 || colorType === 6, `不支持的 PNG colorType=${colorType}`);
+  assert(interlace === 0, `不支持隔行 PNG interlace=${interlace}`);
+  assert(idatChunks.length > 0, "PNG 缺少 IDAT");
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  assert(raw.length === height * (stride + 1), `PNG 解压长度异常: ${raw.length}`);
+
+  const pixels = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const rowIn = y * (stride + 1);
+    const filter = raw[rowIn];
+    const rowOut = y * stride;
+    const prevOut = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[rowIn + 1 + x];
+      const left = x >= bpp ? pixels[rowOut + x - bpp] : 0;
+      const up = y > 0 ? pixels[prevOut + x] : 0;
+      const upLeft = y > 0 && x >= bpp ? pixels[prevOut + x - bpp] : 0;
+      let recon;
+      switch (filter) {
+        case 0:
+          recon = val;
+          break;
+        case 1:
+          recon = (val + left) & 0xff;
+          break;
+        case 2:
+          recon = (val + up) & 0xff;
+          break;
+        case 3:
+          recon = (val + ((left + up) >> 1)) & 0xff;
+          break;
+        case 4:
+          recon = (val + paeth(left, up, upLeft)) & 0xff;
+          break;
+        default:
+          throw new Error(`不支持的 PNG filter=${filter}`);
+      }
+      pixels[rowOut + x] = recon;
+    }
+  }
+  return { width, height, bpp, pixels };
+}
+
+function sampleStageRgb(png, rect, viewport) {
+  const sx = png.width / viewport.w;
+  const sy = png.height / viewport.h;
+  const inset = 24;
+  const x0 = Math.max(0, Math.round((rect.x + inset) * sx));
+  const x1 = Math.min(png.width - 1, Math.round((rect.x + rect.w - inset) * sx));
+  const y0 = Math.max(0, Math.round((rect.y + inset) * sy));
+  const y1 = Math.min(png.height - 1, Math.round((rect.y + rect.h - inset) * sy));
+  assert(x1 > x0 && y1 > y0, "PNG #stage 采样区域无效");
+
+  const samples = [];
+  const distinct = new Set();
+  const cols = 16;
+  const rows = 10;
+  for (let r = 0; r < rows; r++) {
+    const py = Math.round(y0 + ((y1 - y0) * r) / (rows - 1));
+    for (let c = 0; c < cols; c++) {
+      const px = Math.round(x0 + ((x1 - x0) * c) / (cols - 1));
+      const idx = (py * png.width + px) * png.bpp;
+      const rgb = [png.pixels[idx], png.pixels[idx + 1], png.pixels[idx + 2]];
+      samples.push(rgb);
+      distinct.add(`${rgb[0]},${rgb[1]},${rgb[2]}`);
+    }
+  }
+  return { samples, distinctCount: distinct.size };
+}
+
+async function captureStageSamples(sessionId, rect, viewport) {
+  await evaluate(
+    sessionId,
+    "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+  );
+  const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
+  const pngBuf = Buffer.from(shot.data, "base64");
+  const png = decodePng(pngBuf);
+  const sampled = sampleStageRgb(png, rect, viewport);
+  return { pngBuf, png, ...sampled };
+}
+
 async function connect() {
   const version = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
   const { webSocketDebuggerUrl } = await version.json();
@@ -83,12 +221,13 @@ async function connect() {
 }
 
 async function main() {
+  assert(Number.isFinite(E2E_DPR) && E2E_DPR >= 1 && E2E_DPR <= 4, `E2E_DPR 无效: ${E2E_DPR}`);
   await connect();
   const { targetId } = await send("Target.createTarget", { url: URL_UNDER_TEST });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   await send(
     "Emulation.setDeviceMetricsOverride",
-    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false },
+    { width: 1280, height: 900, deviceScaleFactor: E2E_DPR, mobile: false },
     sessionId,
   );
   await send("Page.enable", {}, sessionId);
@@ -100,23 +239,52 @@ async function main() {
     "demo 启动(ready 标记)",
   );
 
-  const rect = await evaluate(
+  const metrics = await evaluate(
     sessionId,
     `(() => { const r = document.getElementById('stage').getBoundingClientRect();
-        return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`,
+        return {
+          rect: { x: r.x, y: r.y, w: r.width, h: r.height },
+          viewport: { w: window.innerWidth, h: window.innerHeight },
+          hasLegacyBuffer: document.getElementById('forma-logical-buffer') !== null,
+        }; })()`,
   );
+  const { rect, viewport } = metrics;
   assert(rect.w > 0 && rect.h > 0, "画布可见");
+  assert(metrics.hasLegacyBuffer === false, "不应再存在 #forma-logical-buffer 离屏拉伸画布");
   const scaleX = rect.w / 1120;
   const scaleY = rect.h / 700;
 
-  // 1) 读取真实导出的 Workbench 调试探针与无障碍节点数。
+  // 1) 读取真实导出的 Workbench 调试探针、协商后端、DPR 与后备缓冲尺寸。
   const initialHash = await evaluate(sessionId, "window.__forma.debug_hash()");
   assert(typeof initialHash === "string" && initialHash.startsWith("#"), `路由 hash 异常: ${initialHash}`);
   const axCount = await evaluate(sessionId, "window.__forma.debug_ax_count()");
   assert(axCount > 0, `AX 节点数应 > 0: ${axCount}`);
   const initialStats = await evaluate(sessionId, "JSON.parse(window.__forma.debug_stats())");
   assert(initialStats.active_case && initialStats.hash === initialHash, `运行态快照异常: ${JSON.stringify(initialStats)}`);
-  console.log(`PASS 初始状态 case=${initialStats.active_case} ax=${axCount} hash=${initialHash}`);
+  assert(
+    ["webgpu", "webgl2", "canvas2d"].includes(initialStats.backend),
+    `未知后端标签: ${JSON.stringify(initialStats.backend)}`,
+  );
+  if (EXPECT_BACKEND.length > 0) {
+    assert(
+      EXPECT_BACKEND.includes(initialStats.backend),
+      `后端 ${initialStats.backend} 不在期望列表 [${EXPECT_BACKEND.join(",")}] 中`,
+    );
+  }
+  assert(
+    Math.abs(initialStats.dpr - E2E_DPR) <= 1e-3,
+    `DPR 不匹配: stats=${initialStats.dpr} expected=${E2E_DPR}`,
+  );
+  const [bw, bh] = initialStats.backing.split("x").map(Number);
+  const expBw = Math.round(1120 * E2E_DPR);
+  const expBh = Math.round(700 * E2E_DPR);
+  assert(
+    Math.abs(bw - expBw) <= 1 && Math.abs(bh - expBh) <= 1,
+    `backing 尺寸不匹配: stats=${initialStats.backing} expected=${expBw}x${expBh}`,
+  );
+  console.log(
+    `PASS 初始状态 backend=${initialStats.backend} dpr=${initialStats.dpr} backing=${initialStats.backing} case=${initialStats.active_case} ax=${axCount} hash=${initialHash}`,
+  );
 
   // 2) 通过真实导出 API 测试搜索查询往返与复位。
   await evaluate(sessionId, `window.__forma.debug_set_search_query("button")`);
@@ -126,6 +294,14 @@ async function main() {
   const queryReset = await evaluate(sessionId, "window.__forma.debug_search_query()");
   assert(queryReset === "", `搜索查询复位失败: ${JSON.stringify(queryReset)}`);
   console.log("PASS 搜索查询读写与复位");
+
+  // 2.5) 主题点击前截取真实合成器 PNG 并校验非空白/多色 RGB 方差。
+  const preShot = await captureStageSamples(sessionId, rect, viewport);
+  assert(
+    preShot.distinctCount >= 3,
+    `点击前 #stage 采样颜色过少(疑似白屏/纯色): distinct=${preShot.distinctCount}`,
+  );
+  const prePresent = await evaluate(sessionId, "JSON.parse(window.__forma.debug_present_stats())");
 
   // 3) 真实指针点击主题切换动作(wb:theme),断言主题状态更新与 hash 同步。
   const themeCenter = await evaluate(sessionId, `window.__forma.debug_action_center("wb:theme")`);
@@ -143,8 +319,8 @@ async function main() {
   const initialTheme = initialStats.theme;
   await waitFor(
     sessionId,
-    `JSON.parse(window.__forma.debug_stats()).theme !== ${JSON.stringify(initialTheme)}`,
-    "点击 wb:theme 切换主题",
+    `JSON.parse(window.__forma.debug_stats()).theme !== ${JSON.stringify(initialTheme)} && JSON.parse(window.__forma.debug_present_stats()).full > ${prePresent.full}`,
+    "点击 wb:theme 切换主题并重绘",
   );
   const afterStats = await evaluate(sessionId, "JSON.parse(window.__forma.debug_stats())");
   assert(afterStats.hash === (await evaluate(sessionId, "window.__forma.debug_hash()")), "hash 与 stats 不一致");
@@ -185,24 +361,31 @@ async function main() {
   assert(typeof postTabHash === "string" && postTabHash.startsWith("#"), `Tab 后 hash 异常: ${postTabHash}`);
   console.log("PASS Tab 键盘事件派发与排空");
 
-  // 7) 画布已呈现非空白像素(按实际 backing buffer 尺寸采样多个位置)。
-  const nonBlank = await evaluate(
-    sessionId,
-    `(() => { const c = document.getElementById('stage');
-        const ctx = c.getContext('2d');
-        const w = c.width, h = c.height;
-        const sample = ctx.getImageData(0, 0, Math.min(w, 64), Math.min(h, 64)).data;
-        const mid = ctx.getImageData(Math.floor(w * 0.5), Math.floor(h * 0.5), 1, 1).data;
-        let opaque = 0;
-        for (let i = 3; i < sample.length; i += 4) if (sample[i] >= 250) opaque++;
-        return { opaque, mid: Array.from(mid) }; })()`,
+  // 7) 主题切换后真实 PNG 合成像素校验(兼容 WebGPU/WebGL2/Canvas2d 全部后端)。
+  const postShot = await captureStageSamples(sessionId, rect, viewport);
+  assert(
+    postShot.distinctCount >= 3,
+    `点击后 #stage 采样颜色过少(疑似白屏/纯色): distinct=${postShot.distinctCount}`,
   );
-  assert(nonBlank.opaque > 0 && nonBlank.mid[3] >= 250, `画布渲染异常: ${JSON.stringify(nonBlank)}`);
+  let changedPixels = 0;
+  for (let i = 0; i < preShot.samples.length; i++) {
+    const a = preShot.samples[i];
+    const b = postShot.samples[i];
+    if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2]) {
+      changedPixels++;
+    }
+  }
+  assert(
+    changedPixels > 0,
+    `wb:theme 点击前后 #stage 合成 RGB 像素未变化(backend=${initialStats.backend}, png=${postShot.png.width}x${postShot.png.height})`,
+  );
+  console.log(
+    `PASS PNG 合成校验 backend=${initialStats.backend} png=${postShot.png.width}x${postShot.png.height} distinct=${preShot.distinctCount}->${postShot.distinctCount} theme_rgb_delta_px=${changedPixels}/${preShot.samples.length}`,
+  );
 
   if (SCREENSHOT) {
-    const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId);
     const { writeFile } = await import("node:fs/promises");
-    await writeFile(SCREENSHOT, Buffer.from(shot.data, "base64"));
+    await writeFile(SCREENSHOT, postShot.pngBuf);
     console.log(`INFO 截图 → ${SCREENSHOT}`);
   }
 

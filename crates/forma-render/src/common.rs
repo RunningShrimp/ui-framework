@@ -498,7 +498,7 @@ pub(crate) fn scene_item_region(item: &SceneItem) -> Option<(Rect, Option<Rect>)
 #[cfg(feature = "gpu")]
 pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
+        backends: crate::gpu::selected_backends(true, cfg!(target_arch = "wasm32")),
         flags: wgpu::InstanceFlags::default(),
         backend_options: wgpu::BackendOptions::default(),
         display: None,
@@ -506,7 +506,7 @@ pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
     })
 }
 
-/// Requests a headless `wgpu::Adapter` on `Backends::PRIMARY`, retrying with
+/// Requests a headless `wgpu::Adapter` on `crate::gpu::selected_backends`, retrying with
 /// `force_fallback_adapter: true` so software adapters (WARP / Lavapipe) are discovered.
 /// Returns the primary `RequestAdapterError` if both attempts fail.
 #[cfg(feature = "gpu")]

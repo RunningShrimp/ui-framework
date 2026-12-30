@@ -149,7 +149,9 @@ impl WebSurface {
 
         let width = Rc::new(Cell::new(canvas.client_width().max(1) as u32));
         let height = Rc::new(Cell::new(canvas.client_height().max(1) as u32));
-        let scale = Rc::new(Cell::new(sanitize_scale(window.device_pixel_ratio())));
+        let scale = Rc::new(Cell::new(crate::web::sanitize_dpr(
+            window.device_pixel_ratio(),
+        )));
         let focused = Rc::new(Cell::new(true));
         let open = Rc::new(Cell::new(true));
         let composing = Rc::new(Cell::new(false));
@@ -397,7 +399,7 @@ impl WebSurface {
                 move |_event: web_sys::Event| {
                     let w = canvas.client_width().max(1) as u32;
                     let h = canvas.client_height().max(1) as u32;
-                    let s = sanitize_scale(window_scale());
+                    let s = crate::web::sanitize_dpr(window_scale());
                     width.set(w);
                     height.set(h);
                     scale.set(s);
@@ -615,7 +617,8 @@ impl Surface for WebSurface {
         self.open.set(true);
         self.width.set(spec.width.max(1));
         self.height.set(spec.height.max(1));
-        self.scale.set(sanitize_scale(f64::from(spec.scale_factor)));
+        self.scale
+            .set(crate::web::sanitize_dpr(f64::from(spec.scale_factor)));
         self.queues
             .borrow_mut()
             .events
@@ -690,15 +693,6 @@ fn window_scale() -> f64 {
     web_sys::window()
         .map(|window| window.device_pixel_ratio())
         .unwrap_or(1.0)
-}
-
-/// 设备像素比钳制到 `[1, 4]`(与 `crate::web::backing_size` 一致,防零/NaN)。
-fn sanitize_scale(scale: f64) -> f64 {
-    if scale.is_finite() {
-        scale.clamp(1.0, 4.0)
-    } else {
-        1.0
-    }
 }
 
 fn push_input(queues: &Rc<RefCell<Queues>>, event_type: EventType, x: f64, y: f64, delta: f32) {
