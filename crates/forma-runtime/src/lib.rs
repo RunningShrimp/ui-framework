@@ -27,6 +27,7 @@ pub mod platform;
 pub mod present;
 pub mod reactor;
 mod render;
+pub mod router;
 mod scene;
 mod state_store;
 pub mod surface;
@@ -102,6 +103,11 @@ pub use reactor::{
     ReactorTickStats, ReactorWaiter, ReactorWaker, TimerHeap, TimerId, VirtualWaiter, WakeReason,
 };
 pub use render::NullBackend;
+pub use router::{
+    GuardDecision, MAX_ROUTE_DEPTH, MAX_ROUTE_REDIRECTS, MAX_ROUTE_STACK_DEPTH, MAX_ROUTER_PARAMS,
+    NavigationOutcome, RouteContext, RouteDefinition, RouteGuard, RouteMatch, Router,
+    join_route_pattern, normalize_route,
+};
 pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 pub use text_edit::MAX_EDIT_HISTORY;

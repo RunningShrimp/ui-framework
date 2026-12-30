@@ -1958,3 +1958,15 @@ fn wayland_png_only_offer_respects_clipboard_png_feature() {
         Some("image/bmp")
     );
 }
+
+#[test]
+fn platform_capabilities_never_fake_ok() {
+    use forma_runtime::{PlatformCapabilities, Surface};
+
+    let mut s = WaylandWindowSurface::new();
+    let caps = s.capabilities();
+    assert!(caps.is_empty());
+    assert!(!caps.contains(PlatformCapabilities::FILE_DIALOG));
+    assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
+    crate::shell::assert_all_os_shell_denied(&mut s);
+}

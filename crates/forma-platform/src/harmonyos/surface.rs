@@ -542,6 +542,8 @@ impl Default for HarmonyosSurface {
     }
 }
 
+impl crate::shell::OsShell for HarmonyosSurface {}
+
 impl Surface for HarmonyosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         let Some(pending) = self.pending_window.take() else {

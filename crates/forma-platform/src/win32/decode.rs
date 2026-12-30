@@ -492,6 +492,74 @@ pub fn physical_to_logical(px: i32, dpi: u32) -> f32 {
     px as f32 / scale_from_dpi(dpi)
 }
 
+/// Convert physical Win32 client coordinates `(x, y)` to logical dp using [`scale_from_dpi`].
+#[must_use]
+pub fn logical_point_from_physical(x: i32, y: i32, dpi: u32) -> (f32, f32) {
+    (physical_to_logical(x, dpi), physical_to_logical(y, dpi))
+}
+
+/// Convert physical Win32 client size `(w, h)` to logical dp using [`scale_from_dpi`].
+#[must_use]
+pub fn logical_size_from_physical(w: i32, h: i32, dpi: u32) -> forma_kernel::Size<f32> {
+    let scale = scale_from_dpi(dpi);
+    forma_kernel::Size {
+        width: w.max(0) as f32 / scale,
+        height: h.max(0) as f32 / scale,
+    }
+}
+
+/// Parse an ASCII global hotkey descriptor (e.g. `"Ctrl+Alt+K"`) into Win32 `(modifiers, vk)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn parse_win32_hotkey(shortcut: &str) -> Option<(u32, u32)> {
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_WIN: u32 = 0x0008;
+    let mut parts: Vec<&str> = shortcut.split('+').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let key = parts.pop()?;
+    let mut mods = 0u32;
+    for tok in parts {
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL,
+            "alt" | "option" => mods |= MOD_ALT,
+            "shift" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" | "cmd" => mods |= MOD_WIN,
+            _ => return None,
+        }
+    }
+    if mods == 0 {
+        return None;
+    }
+    let vk = if key.len() == 1 {
+        let b = key.as_bytes()[0].to_ascii_uppercase();
+        if b.is_ascii_alphanumeric() {
+            u32::from(b)
+        } else {
+            return None;
+        }
+    } else if let Some(rest) = key.strip_prefix('F').or_else(|| key.strip_prefix('f')) {
+        let n: u32 = rest.parse().ok()?;
+        if (1..=12).contains(&n) {
+            0x70 + (n - 1)
+        } else {
+            return None;
+        }
+    } else {
+        match key.to_ascii_lowercase().as_str() {
+            "space" => 0x20,
+            "enter" | "return" => 0x0D,
+            "escape" | "esc" => 0x1B,
+            "tab" => 0x09,
+            _ => return None,
+        }
+    };
+    Some((mods, vk))
+}
+
 /// 解析 `ImmGetCompositionStringW` 返回的字节长度。
 ///
 /// `bytes < 0` 表示无数据或错误(`None`);`bytes == 0` 返回 `Some(0)` 以表示空预编辑串,
@@ -1432,5 +1500,74 @@ mod tests {
         assert_eq!(decode_bounded_utf16_z(&with_nul, 16), "hi");
         let long: Vec<u16> = "abcdef".encode_utf16().collect();
         assert_eq!(decode_bounded_utf16_z(&long, 3), "abc");
+    }
+
+    #[test]
+    fn win32_chrome_nchittest_dpi_scaling_helper() {
+        use forma_kernel::{
+            BackdropKind, ChromeHitZone, Rect, ResizeEdge, WindowChromeSpec,
+            resolve_chrome_hit_zone,
+        };
+
+        let spec = WindowChromeSpec {
+            title: "DPI".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        };
+        let interactive = [Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }];
+        for (dpi, expected_scale) in [(96u32, 1.0f32), (120, 1.25), (144, 1.5), (192, 2.0)] {
+            assert!((scale_from_dpi(dpi) - expected_scale).abs() < 1e-6);
+            let phys_w = (800.0 * expected_scale) as i32;
+            let phys_h = (600.0 * expected_scale) as i32;
+            let size = logical_size_from_physical(phys_w, phys_h, dpi);
+            // Physical point inside logical interactive button (50, 20) -> Client.
+            let btn_pt = logical_point_from_physical(
+                (50.0 * expected_scale) as i32,
+                (20.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, btn_pt, &interactive),
+                ChromeHitZone::Client
+            );
+            // Physical point inside logical drag region (300, 20) -> Drag.
+            let drag_pt = logical_point_from_physical(
+                (300.0 * expected_scale) as i32,
+                (20.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, drag_pt, &interactive),
+                ChromeHitZone::Drag
+            );
+            // Physical point in corner resize border (2, 2) -> Resize(TopLeft).
+            let edge_pt = logical_point_from_physical(
+                (2.0 * expected_scale) as i32,
+                (2.0 * expected_scale) as i32,
+                dpi,
+            );
+            assert_eq!(
+                resolve_chrome_hit_zone(&spec, size, edge_pt, &interactive),
+                ChromeHitZone::Resize(ResizeEdge::TopLeft)
+            );
+        }
+        assert_eq!(
+            parse_win32_hotkey("Ctrl+Alt+K"),
+            Some((0x0002 | 0x0001, b'K' as u32))
+        );
+        assert_eq!(parse_win32_hotkey("Invalid"), None);
     }
 }

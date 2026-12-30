@@ -354,6 +354,8 @@ impl Default for AndroidSurface {
     }
 }
 
+impl crate::shell::OsShell for AndroidSurface {}
+
 impl Surface for AndroidSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         let Some(window) = self.pending_window.take() else {

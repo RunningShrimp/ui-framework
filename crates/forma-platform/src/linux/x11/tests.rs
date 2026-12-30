@@ -1827,3 +1827,48 @@ fn x11_xdnd_png_only_offer_respects_clipboard_png_feature() {
         assert!(st.xdnd_finished_sent);
     }
 }
+
+#[test]
+fn platform_capabilities_never_fake_ok() {
+    use forma_kernel::{BackdropKind, Rect, WindowChromeSpec};
+    use forma_runtime::Surface;
+
+    use crate::shell::OsShell;
+
+    let server = MockX11Server::start(default_mock_config());
+    let mut s = server.connect();
+    let caps = s.capabilities();
+    assert!(caps.contains(forma_runtime::PlatformCapabilities::WINDOW_CHROME));
+    crate::shell::assert_all_os_shell_denied(&mut s);
+
+    // Verify _NET_WM_MOVERESIZE is denied when pointer sits over an interactive button inside drag_regions.
+    let id = s.open(&WindowSpec::new("Chrome", 400, 300)).unwrap();
+    s.apply_window_chrome(
+        id,
+        &WindowChromeSpec {
+            title: "Chrome".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        },
+    )
+    .unwrap();
+    s.set_chrome_interactive_rects(
+        id,
+        &[Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 80.0,
+            height: 40.0,
+        }],
+    )
+    .unwrap();
+    assert!(s.begin_interactive_move(id).is_err());
+}

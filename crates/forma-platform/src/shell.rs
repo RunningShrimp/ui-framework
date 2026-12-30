@@ -1,0 +1,732 @@
+//! Unified desktop/OS shell integration trait, specs, and sound RAII handles (`SPEC-V4-04-R5`).
+//!
+//! Safety and ownership model:
+//! - Zero `unsafe` code.
+//! - [`TrayHandle`] and [`GlobalHotkeyHandle`] store **no** raw pointers and **no** `!Send` OS
+//!   objects. Explicit teardown runs through [`OsShell::remove_tray`] and
+//!   [`OsShell::unregister_global_hotkey`], returning real [`Result<(), FormaError>`].
+//! - Dropping a handle from any thread without explicit removal queues its `u64` ID onto the
+//!   owning surface's `Arc<Mutex<Vec<u64>>>`, drained safely on the owner thread.
+
+use std::sync::{Arc, Mutex};
+
+use forma_kernel::{FormaError, Rect, WindowChromeSpec};
+use forma_runtime::{WindowId, capability_denied};
+
+/// Maximum UTF-8 byte length for a notification title.
+pub const MAX_NOTIFICATION_TITLE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for a notification body.
+pub const MAX_NOTIFICATION_BODY_BYTES: usize = 4096;
+/// Maximum UTF-8 byte length for a global hotkey shortcut string.
+pub const MAX_GLOBAL_HOTKEY_BYTES: usize = 64;
+/// Maximum allowed extension filter entries in a save dialog.
+pub const MAX_SAVE_DIALOG_EXTENSIONS: usize = 64;
+
+fn invalid(reason: impl Into<String>) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: reason.into(),
+    }
+}
+
+/// System tray item creation specification (`SPEC-V4-04-R5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraySpec {
+    /// Accessibility / tooltip label.
+    pub tooltip: String,
+    /// Optional short text title displayed in status bar (e.g. macOS menu bar).
+    pub title: Option<String>,
+}
+
+/// Owned handle for a live OS tray item.
+///
+/// Contains only a stable `u64` identifier and an optional `Arc<Mutex<Vec<u64>>>` deferred
+/// removal queue — never a `!Send` OS object or raw pointer.
+#[derive(Debug)]
+pub struct TrayHandle {
+    id: u64,
+    removed: bool,
+    pending_remove: Option<Arc<Mutex<Vec<u64>>>>,
+}
+
+impl TrayHandle {
+    /// Construct a handle linked to `pending_remove` (for platform backends and unit tests).
+    #[must_use]
+    pub fn new(id: u64, pending_remove: Option<Arc<Mutex<Vec<u64>>>>) -> Self {
+        Self {
+            id,
+            removed: false,
+            pending_remove,
+        }
+    }
+
+    /// Stable tray identifier within its owning surface.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Mark explicitly removed after [`OsShell::remove_tray`] succeeds so `Drop` skips enqueue.
+    pub fn mark_removed(&mut self) {
+        self.removed = true;
+        self.pending_remove = None;
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        if !self.removed
+            && let Some(queue) = self.pending_remove.take()
+            && let Ok(mut guard) = queue.lock()
+        {
+            guard.push(self.id);
+        }
+    }
+}
+
+/// Global hotkey registration specification (`SPEC-V4-04-R5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalHotkeySpec {
+    /// Shortcut descriptor such as `"Ctrl+Alt+K"` or `"Cmd+Shift+P"`.
+    pub shortcut: String,
+}
+
+impl GlobalHotkeySpec {
+    /// Validate syntax, ASCII-only charset, length cap, and modifier+key structure.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `shortcut` is empty, non-ASCII, contains
+    /// control chars, exceeds [`MAX_GLOBAL_HOTKEY_BYTES`], or lacks a modifier+key pair.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        let s = self.shortcut.trim();
+        if s.is_empty() {
+            return Err(invalid("global hotkey shortcut must not be empty"));
+        }
+        if s.len() > MAX_GLOBAL_HOTKEY_BYTES {
+            return Err(invalid(format!(
+                "global hotkey shortcut exceeds {MAX_GLOBAL_HOTKEY_BYTES} bytes"
+            )));
+        }
+        if !s.is_ascii() || s.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(invalid("global hotkey shortcut must be printable ASCII"));
+        }
+        let parts: Vec<&str> = s.split('+').map(str::trim).collect();
+        if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+            return Err(invalid(
+                "global hotkey shortcut must specify at least one modifier and key separated by '+'",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Owned handle for a registered OS global hotkey.
+///
+/// Uses the same sound `u64` ID + `Arc<Mutex<Vec<u64>>>` deferred-cleanup pattern as [`TrayHandle`].
+#[derive(Debug)]
+pub struct GlobalHotkeyHandle {
+    id: u64,
+    shortcut: String,
+    removed: bool,
+    pending_remove: Option<Arc<Mutex<Vec<u64>>>>,
+}
+
+impl GlobalHotkeyHandle {
+    /// Construct a handle linked to `pending_remove`.
+    #[must_use]
+    pub fn new(id: u64, shortcut: String, pending_remove: Option<Arc<Mutex<Vec<u64>>>>) -> Self {
+        Self {
+            id,
+            shortcut,
+            removed: false,
+            pending_remove,
+        }
+    }
+
+    /// Stable hotkey identifier within its owning surface.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Registered shortcut descriptor.
+    #[must_use]
+    pub fn shortcut(&self) -> &str {
+        &self.shortcut
+    }
+
+    /// Mark explicitly unregistered after [`OsShell::unregister_global_hotkey`] succeeds.
+    pub fn mark_removed(&mut self) {
+        self.removed = true;
+        self.pending_remove = None;
+    }
+}
+
+impl Drop for GlobalHotkeyHandle {
+    fn drop(&mut self) {
+        if !self.removed
+            && let Some(queue) = self.pending_remove.take()
+            && let Ok(mut guard) = queue.lock()
+        {
+            guard.push(self.id);
+        }
+    }
+}
+
+/// Native popup/panel semantic kind (`SPEC-V4-04-R5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NativePopupKind {
+    /// Context/dropdown menu popup.
+    #[default]
+    Menu,
+    /// Anchored popover panel.
+    Popover,
+    /// Hover tooltip panel.
+    Tooltip,
+}
+
+/// Native OS popup window creation specification (`SPEC-V4-04-R5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativePopupSpec {
+    /// Popup semantic kind.
+    pub kind: NativePopupKind,
+    /// Anchor rectangle relative to the parent window (logical dp).
+    pub anchor: Rect,
+    /// Logical width in dp (must be `>= 1`).
+    pub width: u32,
+    /// Logical height in dp (must be `>= 1`).
+    pub height: u32,
+    /// Request an interactive pointer grab where supported.
+    pub grab: bool,
+}
+
+/// Handle returned by [`OsShell::open_popup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativePopupHandle {
+    /// Created child window identifier.
+    pub window: WindowId,
+    /// Parent window identifier.
+    pub parent: WindowId,
+}
+
+/// Native save-file dialog specification (`SPEC-V4-04-R5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveFileDialogSpec {
+    /// Dialog title text.
+    pub title: String,
+    /// Optional suggested file name.
+    pub default_name: Option<String>,
+    /// Optional initial directory path.
+    pub default_dir: Option<String>,
+    /// Allowed extension filters (without or with leading `.`).
+    pub extensions: Vec<String>,
+    /// Prompt before overwriting an existing file.
+    pub overwrite_prompt: bool,
+}
+
+impl SaveFileDialogSpec {
+    /// Validate title, control characters, NUL bytes, and extension count caps.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on empty title, control chars, NUL bytes,
+    /// or more than [`MAX_SAVE_DIALOG_EXTENSIONS`] extensions.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if self.title.trim().is_empty() {
+            return Err(invalid("save dialog title must not be empty"));
+        }
+        if self.title.chars().any(char::is_control) {
+            return Err(invalid("save dialog title contains control characters"));
+        }
+        if let Some(name) = self.default_name.as_deref()
+            && name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "save dialog default_name contains control characters",
+            ));
+        }
+        if let Some(dir) = self.default_dir.as_deref()
+            && dir.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "save dialog default_dir contains control characters",
+            ));
+        }
+        if self.extensions.len() > MAX_SAVE_DIALOG_EXTENSIONS {
+            return Err(invalid(format!(
+                "save dialog extensions exceed {MAX_SAVE_DIALOG_EXTENSIONS}"
+            )));
+        }
+        for ext in &self.extensions {
+            if ext.chars().any(char::is_control) || ext.contains('\0') {
+                return Err(invalid("save dialog extension contains control characters"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Native OS notification specification (`SPEC-V4-04-R5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationSpec {
+    /// Optional stable identifier for deduplication/replacement.
+    pub id: String,
+    /// Notification title (required, `<= 256` bytes).
+    pub title: String,
+    /// Notification body text (`<= 4096` bytes).
+    pub body: String,
+    /// Optional subtitle text.
+    pub subtitle: Option<String>,
+    /// Suppress notification sound when supported.
+    pub silent: bool,
+}
+
+impl NotificationSpec {
+    /// Validate required title, byte limits, and control characters in `id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on invalid or oversized notification fields.
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if self.id.chars().any(char::is_control) {
+            return Err(invalid("notification id contains control characters"));
+        }
+        if self.title.trim().is_empty() {
+            return Err(invalid("notification title must not be empty"));
+        }
+        if self.title.len() > MAX_NOTIFICATION_TITLE_BYTES {
+            return Err(invalid(format!(
+                "notification title exceeds {MAX_NOTIFICATION_TITLE_BYTES} bytes"
+            )));
+        }
+        if self.title.chars().any(char::is_control) {
+            return Err(invalid("notification title contains control characters"));
+        }
+        if self.body.len() > MAX_NOTIFICATION_BODY_BYTES {
+            return Err(invalid(format!(
+                "notification body exceeds {MAX_NOTIFICATION_BODY_BYTES} bytes"
+            )));
+        }
+        if self.body.contains('\0') {
+            return Err(invalid("notification body contains NUL byte"));
+        }
+        if let Some(sub) = self.subtitle.as_deref()
+            && sub.contains('\0')
+        {
+            return Err(invalid("notification subtitle contains NUL byte"));
+        }
+        Ok(())
+    }
+}
+
+/// System permission category queried via [`OsShell::query_permission`] / [`OsShell::request_permission`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PermissionKind {
+    /// Desktop/OS notification delivery permission.
+    Notifications,
+    /// Microphone audio capture permission.
+    Microphone,
+    /// Camera video capture permission.
+    Camera,
+    /// Geolocation access permission.
+    Location,
+    /// User-selected filesystem access permission.
+    FileAccess,
+}
+
+/// Reported OS permission authorization state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PermissionStatus {
+    /// Permission granted by the user or OS.
+    Granted,
+    /// Permission explicitly denied.
+    Denied,
+    /// User has not yet been prompted.
+    PromptRequired,
+    /// Capability restricted by OS policy or sandbox.
+    Restricted,
+}
+
+/// Unified desktop/OS shell integration trait (`SPEC-V4-04-R5`, `PC-05`, `PC-10`).
+///
+/// All methods default to [`FormaError::CapabilityDenied`] so unsupported backends and stubs
+/// never fake `Ok(())`.
+pub trait OsShell {
+    /// Apply window chrome specification (decorations, transparent titlebar, drag regions,
+    /// resize border, backdrop) to `window`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `WINDOW_CHROME` is unsupported.
+    fn apply_window_chrome(
+        &mut self,
+        _window: WindowId,
+        _spec: &WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "window_chrome",
+            "window chrome not supported on this platform",
+        ))
+    }
+
+    /// Update live interactive client hit rects (logical dp) that must yield clicks instead of
+    /// triggering OS window drag.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `WINDOW_CHROME` is unsupported.
+    fn set_chrome_interactive_rects(
+        &mut self,
+        _window: WindowId,
+        _rects: &[Rect],
+    ) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "window_chrome",
+            "chrome interactive rects not supported on this platform",
+        ))
+    }
+
+    /// Open a native popup/panel attached to `parent`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `NATIVE_POPUP` is unsupported.
+    fn open_popup(
+        &mut self,
+        _parent: WindowId,
+        _spec: &NativePopupSpec,
+    ) -> Result<NativePopupHandle, FormaError> {
+        Err(capability_denied(
+            "native_popup",
+            "native popups not supported on this platform",
+        ))
+    }
+
+    /// Create a native system tray item.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `SYSTEM_TRAY` is unsupported.
+    fn create_tray(&mut self, _spec: &TraySpec) -> Result<TrayHandle, FormaError> {
+        Err(capability_denied(
+            "system_tray",
+            "system tray not supported on this platform",
+        ))
+    }
+
+    /// Explicitly remove a live tray item synchronously on the owner thread.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `SYSTEM_TRAY` is unsupported.
+    fn remove_tray(&mut self, _handle: TrayHandle) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "system_tray",
+            "system tray not supported on this platform",
+        ))
+    }
+
+    /// Register a system-wide global hotkey.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `GLOBAL_HOTKEY` is unsupported.
+    fn register_global_hotkey(
+        &mut self,
+        _spec: &GlobalHotkeySpec,
+    ) -> Result<GlobalHotkeyHandle, FormaError> {
+        Err(capability_denied(
+            "global_hotkey",
+            "global hotkeys not supported on this platform",
+        ))
+    }
+
+    /// Explicitly unregister a global hotkey synchronously on the owner thread.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `GLOBAL_HOTKEY` is unsupported.
+    fn unregister_global_hotkey(&mut self, _handle: GlobalHotkeyHandle) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "global_hotkey",
+            "global hotkeys not supported on this platform",
+        ))
+    }
+
+    /// Present a native save-file dialog (`authorized == false` returns `CapabilityDenied`).
+    ///
+    /// Returns `Ok(None)` when the user cancels.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unauthorized or `FILE_DIALOG` is unsupported.
+    fn save_file_dialog(
+        &mut self,
+        _authorized: bool,
+        _spec: &SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        Err(capability_denied(
+            "file_dialog",
+            "save file dialog not supported on this platform",
+        ))
+    }
+
+    /// Send a native OS notification.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `NOTIFICATIONS` is unsupported.
+    fn send_notification(&mut self, _spec: &NotificationSpec) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "notifications",
+            "OS notifications not supported on this platform",
+        ))
+    }
+
+    /// Query current OS permission status.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `PERMISSIONS` is unsupported.
+    fn query_permission(&self, _kind: PermissionKind) -> Result<PermissionStatus, FormaError> {
+        Err(capability_denied(
+            "permissions",
+            "permission query not supported on this platform",
+        ))
+    }
+
+    /// Request an OS permission prompt.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `PERMISSIONS` is unsupported.
+    fn request_permission(
+        &mut self,
+        _kind: PermissionKind,
+    ) -> Result<PermissionStatus, FormaError> {
+        Err(capability_denied(
+            "permissions",
+            "permission request not supported on this platform",
+        ))
+    }
+}
+
+/// Shared test assertion verifying that every [`OsShell`] method on an unsupported surface
+/// returns [`FormaError::CapabilityDenied`].
+#[cfg(test)]
+pub(crate) fn assert_all_os_shell_denied<S: OsShell + forma_runtime::Surface>(surface: &mut S) {
+    use forma_runtime::PlatformCapabilities;
+
+    let caps = surface.capabilities();
+    let chrome = WindowChromeSpec::with_title("t");
+    if !caps.contains(PlatformCapabilities::WINDOW_CHROME) {
+        assert!(matches!(
+            surface.apply_window_chrome(WindowId(1), &chrome),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.set_chrome_interactive_rects(WindowId(1), &[]),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::NATIVE_POPUP) {
+        assert!(matches!(
+            surface.open_popup(
+                WindowId(1),
+                &NativePopupSpec {
+                    kind: NativePopupKind::Menu,
+                    anchor: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    width: 100,
+                    height: 80,
+                    grab: false,
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::SYSTEM_TRAY) {
+        assert!(matches!(
+            surface.create_tray(&TraySpec::default()),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.remove_tray(TrayHandle::new(1, None)),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::GLOBAL_HOTKEY) {
+        assert!(matches!(
+            surface.register_global_hotkey(&GlobalHotkeySpec {
+                shortcut: "Ctrl+K".to_owned(),
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.unregister_global_hotkey(GlobalHotkeyHandle::new(1, "Ctrl+K".to_owned(), None)),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::FILE_DIALOG) {
+        assert!(matches!(
+            surface.save_file_dialog(
+                true,
+                &SaveFileDialogSpec {
+                    title: "Save".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::NOTIFICATIONS) {
+        assert!(matches!(
+            surface.send_notification(&NotificationSpec {
+                title: "Hi".to_owned(),
+                body: "Body".to_owned(),
+                ..Default::default()
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::PERMISSIONS) {
+        assert!(matches!(
+            surface.query_permission(PermissionKind::Notifications),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.request_permission(PermissionKind::Notifications),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn tray_and_hotkey_handle_drop_queues_id_cross_thread() {
+        let tray_q = Arc::new(Mutex::new(Vec::new()));
+        let hotkey_q = Arc::new(Mutex::new(Vec::new()));
+
+        let tray = TrayHandle::new(42, Some(Arc::clone(&tray_q)));
+        let removed_tray = TrayHandle::new(99, Some(Arc::clone(&tray_q)));
+        let mut explicit_tray = removed_tray;
+        explicit_tray.mark_removed();
+
+        let hotkey =
+            GlobalHotkeyHandle::new(7, "Ctrl+Alt+K".to_owned(), Some(Arc::clone(&hotkey_q)));
+        let mut explicit_hotkey =
+            GlobalHotkeyHandle::new(8, "Ctrl+Shift+P".to_owned(), Some(Arc::clone(&hotkey_q)));
+        explicit_hotkey.mark_removed();
+
+        let t = std::thread::spawn(move || {
+            drop(tray);
+            drop(explicit_tray);
+            drop(hotkey);
+            drop(explicit_hotkey);
+        });
+        t.join().unwrap();
+
+        assert_eq!(*tray_q.lock().unwrap(), vec![42]);
+        assert_eq!(*hotkey_q.lock().unwrap(), vec![7]);
+    }
+
+    #[test]
+    fn save_dialog_notification_and_hotkey_validation_rejects_bad_inputs() {
+        // Save dialog validation
+        assert!(
+            SaveFileDialogSpec {
+                title: "Save File".to_owned(),
+                default_name: Some("out.txt".to_owned()),
+                extensions: vec!["txt".to_owned()],
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(SaveFileDialogSpec::default().validate().is_err());
+        assert!(
+            SaveFileDialogSpec {
+                title: "Bad\0Title".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            SaveFileDialogSpec {
+                title: "TooMany".to_owned(),
+                extensions: vec!["txt".to_owned(); MAX_SAVE_DIALOG_EXTENSIONS + 1],
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Notification validation
+        assert!(
+            NotificationSpec {
+                id: "n1".to_owned(),
+                title: "Hello".to_owned(),
+                body: "World".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            NotificationSpec {
+                title: " ".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NotificationSpec {
+                id: "bad\nid".to_owned(),
+                title: "Ok".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NotificationSpec {
+                title: "a".repeat(MAX_NOTIFICATION_TITLE_BYTES + 1),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NotificationSpec {
+                title: "Ok".to_owned(),
+                body: "b".repeat(MAX_NOTIFICATION_BODY_BYTES + 1),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        // Global hotkey validation
+        assert!(
+            GlobalHotkeySpec {
+                shortcut: "Ctrl+Alt+K".to_owned(),
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad in ["", "K", "Ctrl+", "+K", "Ctrl+ß", "Ctrl+\nK"] {
+            assert!(
+                GlobalHotkeySpec {
+                    shortcut: bad.to_owned(),
+                }
+                .validate()
+                .is_err(),
+                "hotkey `{bad}` should fail validation"
+            );
+        }
+        assert!(
+            GlobalHotkeySpec {
+                shortcut: format!("Ctrl+{}", "A".repeat(MAX_GLOBAL_HOTKEY_BYTES)),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

@@ -45,6 +45,7 @@ struct WmAtoms {
     net_wm_state_max_v: u32,
     net_wm_state_max_h: u32,
     net_wm_state_fullscreen: u32,
+    net_wm_moveresize: u32,
 }
 
 impl WmAtoms {
@@ -59,6 +60,7 @@ impl WmAtoms {
             net_wm_state_max_v: conn.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")?,
             net_wm_state_max_h: conn.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ")?,
             net_wm_state_fullscreen: conn.intern_atom("_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_moveresize: conn.intern_atom("_NET_WM_MOVERESIZE")?,
         })
     }
 }
@@ -79,6 +81,7 @@ struct X11WindowEntry {
     phys_height: u32,
     scale_factor: f32,
     last_pointer: (f32, f32),
+    last_root_pointer: (i16, i16),
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     shm: Option<ShmState>,
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -107,6 +110,7 @@ pub struct X11Surface {
     xim: XimState,
     drop_events: Vec<X11DropEvent>,
     drag_trackers: BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
+    chrome_specs: BTreeMap<WindowId, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
     present_mode: X11PresentMode,
     // Populated during `connect()` so `PresentTarget::supports_scene_direct(&self)` stays pure `&self`.
     #[cfg_attr(
@@ -175,6 +179,7 @@ impl X11Surface {
             xim: XimState::new(),
             drop_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
+            chrome_specs: BTreeMap::new(),
             present_mode: X11PresentMode::PutImage,
             vulkan_xcb_probe,
             #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
@@ -257,6 +262,45 @@ impl X11Surface {
         ev[24..28].copy_from_slice(&1u32.to_le_bytes()); // source indication: app
         let root = self.conn.setup.root_window;
         // SubstructureRedirect | SubstructureNotify
+        self.conn.send_event(root, (1 << 19) | (1 << 20), &ev)
+    }
+
+    /// Triggers EWMH `_NET_WM_MOVERESIZE` interactive move guarded by `resolve_chrome_hit_zone`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is closed, pointer is outside a drag
+    /// region, or socket write fails.
+    pub fn begin_interactive_move(&mut self, id: WindowId) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let Some(entry) = self.windows.get(&id) else {
+            return Err(invalid_op("X11 window not found"));
+        };
+        let (root_x, root_y) = entry.last_root_pointer;
+        let pointer = entry.last_pointer;
+        let scale = entry.scale_factor.max(0.5);
+        let size = forma_kernel::Size {
+            width: entry.phys_width as f32 / scale,
+            height: entry.phys_height as f32 / scale,
+        };
+        if let Some((spec, interactive)) = self.chrome_specs.get(&id) {
+            let zone = forma_kernel::resolve_chrome_hit_zone(spec, size, pointer, interactive);
+            if zone != forma_kernel::ChromeHitZone::Drag {
+                return Err(invalid_op(
+                    "X11 interactive move denied outside drag region",
+                ));
+            }
+        }
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&self.wm_atoms.net_wm_moveresize.to_le_bytes());
+        ev[12..16].copy_from_slice(&i32::from(root_x).to_le_bytes());
+        ev[16..20].copy_from_slice(&i32::from(root_y).to_le_bytes());
+        ev[20..24].copy_from_slice(&8u32.to_le_bytes()); // _NET_WM_MOVERESIZE_MOVE
+        ev[24..28].copy_from_slice(&1u32.to_le_bytes()); // button 1
+        ev[28..32].copy_from_slice(&1u32.to_le_bytes()); // source indication: app
+        let root = self.conn.setup.root_window;
         self.conn.send_event(root, (1 << 19) | (1 << 20), &ev)
     }
 
@@ -481,6 +525,8 @@ impl X11Surface {
             EV_BUTTON_PRESS | EV_BUTTON_RELEASE => {
                 let detail = pkt[1];
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
+                let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
                 let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
                 let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
                 let state = u16::from_le_bytes([pkt[28], pkt[29]]);
@@ -497,6 +543,7 @@ impl X11Surface {
                 let x = f32::from(ex) / entry.scale_factor;
                 let y = f32::from(ey) / entry.scale_factor;
                 entry.last_pointer = (x, y);
+                entry.last_root_pointer = (rx, ry);
                 if decoded.scroll_delta_x.is_some() || decoded.scroll_delta_y.is_some() {
                     let delta = ScrollDelta {
                         dx: decoded.scroll_delta_x.unwrap_or(0.0),
@@ -522,6 +569,8 @@ impl X11Surface {
             }
             EV_MOTION_NOTIFY => {
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
+                let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
                 let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
                 let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
                 let Some(id) = self.find_window_by_xid(wid) else {
@@ -531,6 +580,7 @@ impl X11Surface {
                     let x = f32::from(ex) / entry.scale_factor;
                     let y = f32::from(ey) / entry.scale_factor;
                     entry.last_pointer = (x, y);
+                    entry.last_root_pointer = (rx, ry);
                     self.core
                         .push_native(NativeEvent::PointerMoved { id, x, y });
                 }
@@ -878,6 +928,7 @@ impl Surface for X11Surface {
                 phys_height: phys_h,
                 scale_factor: scale,
                 last_pointer: (0.0, 0.0),
+                last_root_pointer: (0, 0),
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 shm: None,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -936,6 +987,7 @@ impl Surface for X11Surface {
             // 3. Free GC and DestroyWindow.
             self.xdnd.remove_window(entry.window_id);
             self.drag_trackers.remove(&id);
+            self.chrome_specs.remove(&id);
             let _ = self.conn.free_gc(entry.gc_id);
             let _ = self.conn.destroy_window(entry.window_id);
         }
@@ -973,7 +1025,9 @@ impl Surface for X11Surface {
     fn capabilities(&self) -> PlatformCapabilities {
         let base = PlatformCapabilities::PRESENT_PIXELS
             .union(PlatformCapabilities::MULTI_WINDOW)
-            .union(PlatformCapabilities::CLIPBOARD);
+            .union(PlatformCapabilities::CLIPBOARD)
+            .union(PlatformCapabilities::WINDOW_CHROME)
+            .union(crate::linux::portal_shell_caps());
         if self.cursor_font.is_some() {
             base.union(PlatformCapabilities::CURSOR)
         } else {
@@ -999,6 +1053,87 @@ impl Surface for X11Surface {
             new_cid
         };
         self.conn.set_window_cursor_xid(wid, cid)
+    }
+}
+
+impl crate::shell::OsShell for X11Surface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        self.set_title(window, &spec.title)?;
+        self.set_decorations(window, spec.decorations)?;
+        self.client_side_decorations = !spec.decorations;
+        let entry = self
+            .chrome_specs
+            .entry(window)
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.0 = spec.clone();
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[Rect],
+    ) -> Result<(), FormaError> {
+        let _ = self.live_window_xid(window)?;
+        let entry = self
+            .chrome_specs
+            .entry(window)
+            .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
+        entry.1 = rects.to_vec();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::save_file_chooser(spec);
+            }
+        }
+        Err(capability_denied(
+            "file_dialog",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        spec.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::add_notification(spec);
+            }
+        }
+        Err(capability_denied(
+            "notifications",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
     }
 }
 

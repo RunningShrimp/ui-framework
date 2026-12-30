@@ -48,6 +48,13 @@ use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 /// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
+/// Returns the desktop shell capabilities exposed by the Web backend (none of the native OS
+/// chrome, tray, global hotkey, save dialog, popup, notification, or permission APIs).
+#[must_use]
+pub const fn web_shell_capabilities() -> forma_runtime::PlatformCapabilities {
+    forma_runtime::PlatformCapabilities::NONE
+}
+
 /// 查询浏览器首选区域（`navigator.languages[0]` → `navigator.language` → `"en-US"`）。
 #[must_use]
 pub fn query_system_locale() -> String {
@@ -555,5 +562,20 @@ mod tests {
         assert!(css.contains("top:70.0px;"), "css={css}");
         assert!(css.contains("width:1.0px;"), "css={css}");
         assert!(css.contains("height:10.0px;"), "css={css}");
+    }
+
+    #[test]
+    fn platform_capabilities_never_fake_ok() {
+        use forma_runtime::PlatformCapabilities;
+
+        let caps = super::web_shell_capabilities();
+        let forbidden = PlatformCapabilities::WINDOW_CHROME
+            | PlatformCapabilities::SYSTEM_TRAY
+            | PlatformCapabilities::GLOBAL_HOTKEY
+            | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::NATIVE_POPUP
+            | PlatformCapabilities::NOTIFICATIONS
+            | PlatformCapabilities::PERMISSIONS;
+        assert_eq!(caps.bits() & forbidden.bits(), 0);
     }
 }

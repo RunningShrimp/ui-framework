@@ -87,6 +87,8 @@ macro_rules! unsupported_surface {
             }
         }
 
+        impl $crate::shell::OsShell for $name {}
+
         impl forma_runtime::PresentTarget for $name {
             fn size(&self, _window: forma_runtime::WindowId) -> Option<forma_runtime::Size<f32>> {
                 None

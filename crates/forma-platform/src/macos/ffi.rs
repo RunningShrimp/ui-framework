@@ -27,15 +27,15 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel}
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace,
-    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
-    NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
-    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSTextInputClient, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask,
+    NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage,
+    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
+    NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
+    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
+    NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -1658,6 +1658,29 @@ pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> 
     run_open_panel_dialog(mtm, &dialog_req)
 }
 
+fn filter_dialog_paths_by_extensions(paths: Vec<String>, extensions: &[String]) -> Vec<String> {
+    paths
+        .into_iter()
+        .map(|path| {
+            std::fs::canonicalize(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path)
+        })
+        .filter(|path| {
+            extensions.is_empty()
+                || std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        extensions
+                            .iter()
+                            .map(|allowed| allowed.trim_start_matches('.'))
+                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                    })
+        })
+        .collect()
+}
+
 /// 弹一次带标题与扩展名过滤的原生 `NSOpenPanel`（取消/失败返回空表）。
 pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogRequest) -> Vec<String> {
     let panel = NSOpenPanel::openPanel(mtm);
@@ -1670,26 +1693,141 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
         return Vec::new();
     }
     let urls = panel.URLs();
-    urls.iter()
+    let paths: Vec<String> = urls
+        .iter()
         .filter_map(|url| url.path().map(|path| path.to_string()))
-        .map(|path| {
-            std::fs::canonicalize(&path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(path)
-        })
-        .filter(|path| {
-            req.extensions.is_empty()
-                || std::path::Path::new(path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        req.extensions
-                            .iter()
-                            .map(|allowed| allowed.trim_start_matches('.'))
-                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
-                    })
-        })
-        .collect()
+        .collect();
+    filter_dialog_paths_by_extensions(paths, &req.extensions)
+}
+
+/// Present a modal `NSSavePanel` on the main thread, reusing post-modal extension filtering
+/// (avoids deprecated `setAllowedFileTypes:`).
+pub(crate) fn run_save_panel_dialog(
+    mtm: MainThreadMarker,
+    spec: &crate::shell::SaveFileDialogSpec,
+) -> Option<String> {
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(&spec.title)));
+    if let Some(name) = spec.default_name.as_deref()
+        && !name.is_empty()
+    {
+        panel.setNameFieldStringValue(&NSString::from_str(name));
+    }
+    if let Some(dir) = spec.default_dir.as_deref()
+        && !dir.is_empty()
+    {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(dir));
+        panel.setDirectoryURL(Some(&url));
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    let url = panel.URL()?;
+    let path = url.path()?.to_string();
+    filter_dialog_paths_by_extensions(vec![path], &spec.extensions)
+        .into_iter()
+        .next()
+}
+
+/// Apply bidirectional window chrome flags (always disables `isMovableByWindowBackground`).
+pub(crate) fn apply_window_chrome_flags(window: &NSWindow, spec: &forma_kernel::WindowChromeSpec) {
+    let mut style = window.styleMask();
+    if !spec.decorations {
+        style |= NSWindowStyleMask::FullSizeContentView;
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    } else if spec.transparent_titlebar {
+        style |= NSWindowStyleMask::FullSizeContentView;
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+    } else {
+        style.remove(NSWindowStyleMask::FullSizeContentView);
+        window.setStyleMask(style);
+        window.setTitlebarAppearsTransparent(false);
+        window.setTitleVisibility(NSWindowTitleVisibility::Visible);
+    }
+    window.setMovableByWindowBackground(false);
+}
+
+/// Trigger native macOS window drag for `event` (caller suppresses `PointerDown`).
+pub(crate) fn perform_window_drag(window: &NSWindow, event: &NSEvent) {
+    window.performWindowDragWithEvent(event);
+}
+
+/// Create a borderless floating `NSPanel` popup owned by `Retained<NSWindow>` (safe Drop).
+pub(crate) fn create_popup_panel(
+    mtm: MainThreadMarker,
+    window_id: u64,
+    width: f32,
+    height: f32,
+    x: f64,
+    y: f64,
+) -> Result<NativeWindowParts, FormaError> {
+    if width < 1.0 || height < 1.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "popup dimensions must be >= 1".to_owned(),
+        });
+    }
+    let rect = NSRect {
+        origin: NSPoint { x, y },
+        size: NSSize {
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+    };
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
+        mtm.alloc::<NSPanel>(),
+        rect,
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setFloatingPanel(true);
+    // SAFETY: `Retained` exclusively owns `panel`; disabling auto-release prevents double-free on close.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    let content_frame = NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: rect.size,
+    };
+    let content_view = FormaContentView::new(mtm, window_id, content_frame);
+    let container: Retained<NSView> = Retained::into_super(content_view);
+    let view = NSImageView::new(mtm);
+    view.setImageScaling(NSImageScaling::ScaleNone);
+    view.setFrame(content_frame);
+    container.addSubview(&view);
+    panel.setContentView(Some(&container));
+    panel.orderFrontRegardless();
+    let window: Retained<NSWindow> = Retained::into_super(panel);
+    Ok((window, container, view))
+}
+
+/// Create an `NSStatusItem` on the system menu bar (main-thread only).
+pub(crate) fn create_status_item(
+    mtm: MainThreadMarker,
+    spec: &crate::shell::TraySpec,
+) -> Result<Retained<NSStatusItem>, FormaError> {
+    const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
+    let bar = NSStatusBar::systemStatusBar();
+    let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
+    if let Some(button) = item.button(mtm) {
+        if let Some(title) = spec.title.as_deref() {
+            let as_button: &NSButton = &button;
+            as_button.setTitle(&NSString::from_str(title));
+        }
+        if !spec.tooltip.is_empty() {
+            button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));
+        }
+    }
+    Ok(item)
+}
+
+/// Remove an `NSStatusItem` from the system menu bar (caller guarantees `MainThreadMarker`).
+pub(crate) fn remove_status_item(_mtm: MainThreadMarker, item: &NSStatusItem) {
+    let bar = NSStatusBar::systemStatusBar();
+    bar.removeStatusItem(item);
 }
 
 /// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为

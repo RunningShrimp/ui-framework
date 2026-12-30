@@ -28,6 +28,8 @@ linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]
 linux-x11 = []
 # 零新增外依纯 Rust Linux AT-SPI2 D-Bus 1.0 二进制线协议无障碍桥接。
 linux-atspi = []
+# 零新增外依纯 Rust Linux XDG Desktop Portal D-Bus 1.0 后端（默认关闭，不进入 WASM/OHOS）。
+linux-portal = []
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
 # 仅限 OHOS AppSpawn 自检(scripts/test-ohos-hap.sh)导出 forma_ohos_run_ffi_selftest(零新增外依)。
@@ -57,7 +59,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSEnumerator", "NSRunLoop", "NSRange", "NSAttributedString", "NSURL", "NSDictionary", "NSValue"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSCursor", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSButton", "NSCursor", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSPasteboard", "NSPasteboardItem", "NSDragging", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 

@@ -89,35 +89,41 @@ use windows_sys::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
-    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_NOCHANGEDIR, OPENFILENAMEW,
+    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
-    GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{
+    DROPFILES, DragQueryFileW, HDROP, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
-    GetClientRect, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
-    IDC_SIZENS, IDC_SIZEWE, LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG,
-    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETHIGHCONTRAST, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetMenu, SetWindowPos, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetClientRect, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, IsZoomed, LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetMenu, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -2113,6 +2119,272 @@ fn push(id: u64, kind: RawKind) {
     UI.with(|ui| ui.borrow_mut().queue.push_back(RawEvent { id, kind }));
 }
 
+#[derive(Clone)]
+struct WindowChromeCache {
+    spec: forma_kernel::WindowChromeSpec,
+    interactive_rects: Vec<forma_kernel::Rect>,
+}
+
+thread_local! {
+    // Isolated from `UI` RefCell so SetWindowPos(SWP_FRAMECHANGED) re-entering WM_NCCALCSIZE never panics.
+    static CHROME_STATE: RefCell<BTreeMap<isize, WindowChromeCache>> = const { RefCell::new(BTreeMap::new()) };
+    static HOTKEY_EVENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    let mut idx = 0usize;
+    for unit in text.encode_utf16() {
+        if idx + 1 >= N {
+            break;
+        }
+        dst[idx] = unit;
+        idx += 1;
+    }
+    dst[idx] = 0;
+}
+
+pub(crate) fn apply_window_chrome_cache(hwnd: isize, spec: &forma_kernel::WindowChromeSpec) {
+    CHROME_STATE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            let entry = map.entry(hwnd).or_insert_with(|| WindowChromeCache {
+                spec: spec.clone(),
+                interactive_rects: Vec::new(),
+            });
+            entry.spec = spec.clone();
+        }
+    });
+    if !is_hwnd_live(hwnd) {
+        return;
+    }
+    // SAFETY: hwnd verified live via is_hwnd_live; zero-sized reposition triggers WM_NCCALCSIZE.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd as HWND,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub(crate) fn set_chrome_interactive_rects(hwnd: isize, rects: &[forma_kernel::Rect]) {
+    CHROME_STATE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            let entry = map.entry(hwnd).or_insert_with(|| WindowChromeCache {
+                spec: forma_kernel::WindowChromeSpec::default(),
+                interactive_rects: Vec::new(),
+            });
+            entry.interactive_rects = rects.to_vec();
+        }
+    });
+}
+
+pub(crate) fn create_popup_window(
+    parent_hwnd: isize,
+    id: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<isize, FormaError> {
+    let class_name = wide("FormaUIWin32Window");
+    // SAFETY: no pointer arguments; returns current module HINSTANCE.
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+    // SAFETY: class_name is NUL-terminated for the call; parent_hwnd is either 0 or live owner HWND.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            width.max(1).min(i32::MAX as u32) as i32,
+            height.max(1).min(i32::MAX as u32) as i32,
+            parent_hwnd as HWND,
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "CreateWindowExW popup failed".to_owned(),
+        });
+    }
+    UI.with(|ui| {
+        ui.borrow_mut().windows.insert(hwnd as isize, id);
+    });
+    Ok(hwnd as isize)
+}
+
+pub(crate) fn save_file_dialog(
+    hwnd: isize,
+    spec: &crate::shell::SaveFileDialogSpec,
+) -> Result<Option<String>, FormaError> {
+    let mut buf = vec![0u16; 32_768];
+    if let Some(name) = spec.default_name.as_deref() {
+        let mut idx = 0usize;
+        for u in name.encode_utf16() {
+            if idx + 1 >= buf.len() {
+                break;
+            }
+            buf[idx] = u;
+            idx += 1;
+        }
+    }
+    let title = wide(&spec.title);
+    let initial_dir = spec.default_dir.as_deref().map(wide);
+    let cleaned_exts: Vec<String> = spec
+        .extensions
+        .iter()
+        .map(|ext| ext.trim_start_matches('.').to_owned())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let filter_units = if cleaned_exts.is_empty() {
+        None
+    } else {
+        let patterns: Vec<String> = cleaned_exts.iter().map(|ext| format!("*.{ext}")).collect();
+        let mut units: Vec<u16> = "Allowed Files".encode_utf16().collect();
+        units.push(0);
+        units.extend(patterns.join(";").encode_utf16());
+        units.push(0);
+        units.push(0);
+        Some(units)
+    };
+    let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if spec.overwrite_prompt {
+        flags |= OFN_OVERWRITEPROMPT;
+    }
+    // SAFETY: OPENFILENAMEW is plain C data; zeroed sets unused pointers/flags to null/0.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd as HWND;
+    ofn.lpstrFilter = filter_units.as_ref().map_or(null(), |u| u.as_ptr());
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrInitialDir = initial_dir.as_ref().map_or(null(), |u| u.as_ptr());
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = flags;
+    // SAFETY: all pointers reference local buffers alive throughout GetSaveFileNameW.
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        // SAFETY: CommDlgExtendedError reads thread-local dialog status.
+        let code = unsafe { CommDlgExtendedError() };
+        if code == 0 {
+            return Ok(None);
+        }
+        return Err(FormaError::InvalidOperation {
+            reason: format!("GetSaveFileNameW failed (code={code})"),
+        });
+    }
+    let path = buf
+        .split(|&u| u == 0)
+        .next()
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default();
+    Ok((!path.is_empty()).then_some(path))
+}
+
+pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused handles and buffers.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    nid.uFlags = NIF_TIP;
+    copy_utf16_fixed(&mut nid.szTip, tooltip);
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_ADD) failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_DELETE) failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn send_balloon_notification(
+    hwnd: isize,
+    uid: u32,
+    title: &str,
+    body: &str,
+) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    copy_utf16_fixed(&mut nid.szInfoTitle, title);
+    copy_utf16_fixed(&mut nid.szInfo, body);
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_MODIFY) notification failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn register_global_hotkey(
+    hwnd: isize,
+    id: i32,
+    shortcut: &str,
+) -> Result<(), FormaError> {
+    let Some((mods, vk)) = crate::win32::decode::parse_win32_hotkey(shortcut) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported Win32 hotkey shortcut `{shortcut}`"),
+        });
+    };
+    // SAFETY: hwnd is caller-owned window (or 0 for thread queue); mods/vk validated above.
+    if unsafe { RegisterHotKey(hwnd as HWND, id, mods, vk) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("RegisterHotKey failed for `{shortcut}`"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn unregister_global_hotkey(hwnd: isize, id: i32) -> Result<(), FormaError> {
+    // SAFETY: matches a prior RegisterHotKey call on the same owner thread/hwnd.
+    if unsafe { UnregisterHotKey(hwnd as HWND, id) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("UnregisterHotKey failed for id {id}"),
+        });
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn drain_hotkey_events() -> Vec<i32> {
+    HOTKEY_EVENTS.with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    })
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2127,6 +2399,89 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: 回调只在消息泵线程执行,所有指针来自系统传入的合法消息参数。
         unsafe {
             match msg {
+                WM_NCCALCSIZE => {
+                    let cache = CHROME_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|m| m.get(&(hwnd as isize)).cloned())
+                    });
+                    if let Some(cache) = cache
+                        && !cache.spec.decorations
+                        && wparam != 0
+                    {
+                        // SAFETY: Win32 guarantees lparam points to a valid NCCALCSIZE_PARAMS when wparam != 0.
+                        let params = lparam as *mut NCCALCSIZE_PARAMS;
+                        if !params.is_null() && IsZoomed(hwnd) != 0 {
+                            let raw_dpi = GetDpiForWindow(hwnd);
+                            let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+                            let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            (*params).rgrc[0].left += frame_x;
+                            (*params).rgrc[0].top += frame_y;
+                            (*params).rgrc[0].right -= frame_x;
+                            (*params).rgrc[0].bottom -= frame_y;
+                        }
+                        return 0;
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_NCHITTEST => {
+                    let cache = CHROME_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|m| m.get(&(hwnd as isize)).cloned())
+                    });
+                    if let Some(cache) = cache
+                        && (!cache.spec.decorations || cache.spec.transparent_titlebar)
+                    {
+                        let mut pt = POINT {
+                            x: signed_loword(lparam),
+                            y: signed_hiword(lparam),
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let raw_dpi = GetDpiForWindow(hwnd);
+                        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+                        let logical_pt =
+                            crate::win32::decode::logical_point_from_physical(pt.x, pt.y, dpi);
+                        let logical_size = crate::win32::decode::logical_size_from_physical(
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            dpi,
+                        );
+                        return match forma_kernel::resolve_chrome_hit_zone(
+                            &cache.spec,
+                            logical_size,
+                            logical_pt,
+                            &cache.interactive_rects,
+                        ) {
+                            forma_kernel::ChromeHitZone::Client => HTCLIENT as LRESULT,
+                            forma_kernel::ChromeHitZone::Drag => HTCAPTION as LRESULT,
+                            forma_kernel::ChromeHitZone::Resize(edge) => match edge {
+                                forma_kernel::ResizeEdge::Top => HTTOP as LRESULT,
+                                forma_kernel::ResizeEdge::Bottom => HTBOTTOM as LRESULT,
+                                forma_kernel::ResizeEdge::Left => HTLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::Right => HTRIGHT as LRESULT,
+                                forma_kernel::ResizeEdge::TopLeft => HTTOPLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::TopRight => HTTOPRIGHT as LRESULT,
+                                forma_kernel::ResizeEdge::BottomLeft => HTBOTTOMLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::BottomRight => HTBOTTOMRIGHT as LRESULT,
+                            },
+                        };
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_HOTKEY => {
+                    HOTKEY_EVENTS.with(|cell| {
+                        if let Ok(mut q) = cell.try_borrow_mut() {
+                            q.push(wparam as i32);
+                        }
+                    });
+                    0
+                }
                 WM_SIZE => {
                     let mut rect: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rect);
@@ -2192,6 +2547,11 @@ unsafe extern "system" fn wnd_proc(
                 WM_DESTROY => {
                     revoke_drop_target_idempotent(hwnd as isize);
                     clear_uia_snapshot(hwnd as isize);
+                    CHROME_STATE.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.remove(&(hwnd as isize));
+                        }
+                    });
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
                         // Windows destroys any HMENU currently attached to hwnd during WM_DESTROY,

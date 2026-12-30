@@ -223,6 +223,7 @@ mod tests {
             s.push_drag_drop_event(forma_kernel::DragDropEvent::Leave),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        crate::shell::assert_all_os_shell_denied(&mut s);
         assert!(s.drain_drag_drop_events().is_empty());
     }
 }

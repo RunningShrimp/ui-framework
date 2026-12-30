@@ -702,12 +702,8 @@ mod tests {
     #[test]
     fn window_chrome_requests_keep_only_last_on_drain() {
         let bridge = MacShellBridge::default();
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "First".to_owned(),
-        });
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "Second".to_owned(),
-        });
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("First"));
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("Second"));
         assert_eq!(
             bridge.take_window_chrome().map(|s| s.title),
             Some("Second".to_owned())

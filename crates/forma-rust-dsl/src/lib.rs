@@ -21,9 +21,11 @@ pub mod widgets;
 pub use app::{MountedApp, TestApp};
 pub use context::{AgentActionMeta, Binding, MemoHandle, SignalHandle, ViewContext};
 pub use form::{AsyncFieldValidator, FieldBinding, FormController, FormMeta};
+pub use forma_kernel::{BackdropKind, ChromeHitZone, ResizeEdge, WindowChromeSpec};
 pub use forma_runtime::{
-    CallbackEvent, CallbackId, ColorSpec, ControlSkinSpec, CustomPaint, Insets, Modifier,
-    ModifierOp, RadiusSpec, SizeSpec, Theme,
+    CallbackEvent, CallbackId, ColorSpec, ControlSkinSpec, CustomPaint, GuardDecision, Insets,
+    Modifier, ModifierOp, NavigationOutcome, RadiusSpec, RouteContext, RouteDefinition, RouteGuard,
+    RouteMatch, Router, SizeSpec, Theme,
 };
 pub use mount::{
     ActionRef, AgentActionRef, GestureCallbackRef, Mounted, Semantic, active_drag_for_action, bind,
@@ -75,6 +77,11 @@ pub mod prelude {
         input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text,
         title, unmount, update,
     };
-    pub use forma_kernel::{FormaError, RiskTier, Role};
-    pub use forma_runtime::FrameEngine;
+    pub use forma_kernel::{
+        BackdropKind, ChromeHitZone, FormaError, ResizeEdge, RiskTier, Role, WindowChromeSpec,
+    };
+    pub use forma_runtime::{
+        FrameEngine, GuardDecision, NavigationOutcome, RouteContext, RouteDefinition, RouteGuard,
+        RouteMatch, Router,
+    };
 }

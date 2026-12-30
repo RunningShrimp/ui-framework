@@ -57,3 +57,22 @@ pub fn query_system_locale() -> String {
         crate::common::locale::FALLBACK_LOCALE.to_owned()
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    /// Real `MacSurface` capability honesty check; non-macOS hosts cannot instantiate AppKit
+    /// `MainThreadMarker`, and `cargo test` worker threads on macOS also skip if off main thread.
+    #[test]
+    fn platform_capabilities_never_fake_ok() {
+        let Some(mtm) = super::MainThreadMarker::new() else {
+            eprintln!(
+                "skipping MacSurface::new test off main thread (covered by macos_main_thread)"
+            );
+            return;
+        };
+        let mut s = super::MacSurface::new(mtm);
+        crate::shell::assert_all_os_shell_denied(&mut s);
+    }
+}

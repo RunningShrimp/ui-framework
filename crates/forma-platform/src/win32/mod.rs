@@ -342,5 +342,6 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        crate::shell::assert_all_os_shell_denied(&mut s);
     }
 }

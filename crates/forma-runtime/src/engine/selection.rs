@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use forma_design::MotionPhysicsTable;
 use forma_kernel::{
-    AxStates, CommandId, EventType, FormaError, Key, NodeId, NodeTable, PointerPrecision, Rect,
-    Role, is_anchor,
+    AxStates, ChromeHitZone, CommandId, EventType, FormaError, Key, NodeId, NodeTable,
+    PointerPrecision, Rect, Role, WindowChromeSpec, is_anchor, rect_contains_point,
+    resolve_chrome_hit_zone,
 };
-use forma_layout::{Overflow, Point};
+use forma_layout::{Display, Overflow, Point};
 
 use super::{EngineInput, FrameEngine, OverlayEntry, OverlayKind};
 use crate::geometry::GeometryIndex;
@@ -117,6 +118,233 @@ impl FrameEngine {
             &temp
         };
         Ok(self.hit_test_in_geometry(geom, min_hit, point))
+    }
+
+    fn is_chrome_node_visible(&self, node: NodeId, node_alpha: f32) -> bool {
+        if !node_alpha.is_finite() || node_alpha <= 0.0 {
+            return false;
+        }
+        // GeometryIndex::rebuild inserts Display::None nodes before skipping their children.
+        let mut cur = Some(node);
+        for _ in 0..256 {
+            let Some(n) = cur else {
+                break;
+            };
+            if self
+                .scene
+                .styles
+                .get(n)
+                .is_some_and(|s| s.display == Display::None)
+            {
+                return false;
+            }
+            cur = self.scene.tree.parent(n).ok().flatten();
+        }
+        true
+    }
+
+    fn chrome_node_rect(
+        &self,
+        node: NodeId,
+        world_rect: Rect,
+        clip_rect: Option<Rect>,
+        min_hit_px: f32,
+        expand_if_interactive: bool,
+    ) -> Option<Rect> {
+        let candidate =
+            if expand_if_interactive && self.ax.role(node).is_ok_and(Role::is_interactive) {
+                expand_hit_slop(world_rect, min_hit_px)
+            } else {
+                world_rect
+            };
+        if !candidate.x.is_finite()
+            || !candidate.y.is_finite()
+            || !candidate.width.is_finite()
+            || !candidate.height.is_finite()
+            || candidate.width <= 0.0
+            || candidate.height <= 0.0
+        {
+            return None;
+        }
+        match clip_rect {
+            Some(clip) => candidate.intersect(clip),
+            None => Some(candidate),
+        }
+    }
+
+    fn has_interactive_or_overlay_ancestor(&self, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        for _ in 0..256 {
+            let Some(n) = cur else {
+                return false;
+            };
+            if self.ax.role(n).is_ok_and(Role::is_interactive)
+                || self.overlay_stack.iter().any(|e| e.node == n)
+            {
+                return true;
+            }
+            cur = self.scene.tree.parent(n).ok().flatten();
+        }
+        false
+    }
+
+    /// Collect visible, unclipped, non-zero-opacity interactive hit rects (plus active overlay
+    /// subtrees via `overlay_geometry`) matching `hit_test_in_geometry` / `hit_test_overlay_entry`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `root` is invalid.
+    pub fn interactive_hit_rects(&self, root: NodeId) -> Result<Vec<Rect>, FormaError> {
+        self.scene.tree.flags(root)?;
+        let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
+        let temp;
+        let geom = if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
+            &self.geometry
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
+            );
+            temp = built;
+            &temp
+        };
+        let mut rects = Vec::new();
+        for entry in self.overlay_stack.iter().rev() {
+            let Ok(subtree) = self.scene.collect_subtree(entry.node) else {
+                continue;
+            };
+            let mut subtree_set = NodeTable::new();
+            for n in subtree {
+                subtree_set.insert(n, ());
+            }
+            let mut scratch = None;
+            let ogeom = self.overlay_geometry(entry.node, geom, &mut scratch);
+            for &node in ogeom.paint_order().iter().rev() {
+                if subtree_set.get(node).is_none() {
+                    continue;
+                }
+                let Some(ge) = ogeom.get(node) else {
+                    continue;
+                };
+                if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                    continue;
+                }
+                if let Some(rect) =
+                    self.chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                {
+                    rects.push(rect);
+                }
+            }
+        }
+        for &node in geom.paint_order().iter().rev() {
+            if !self.ax.role(node).is_ok_and(Role::is_interactive) {
+                continue;
+            }
+            let Some(ge) = geom.get(node) else {
+                continue;
+            };
+            if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                continue;
+            }
+            if let Some(rect) =
+                self.chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+            {
+                rects.push(rect);
+            }
+        }
+        Ok(rects)
+    }
+
+    /// Resolve chrome hit zone while skipping `Display::None`, zero-opacity, and clipped-out
+    /// nodes even when positioned above a visible interactive button or active overlay.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `root` is invalid.
+    pub fn resolve_chrome_hit(
+        &self,
+        root: NodeId,
+        spec: &WindowChromeSpec,
+        point: Point<f32>,
+    ) -> Result<ChromeHitZone, FormaError> {
+        self.scene.tree.flags(root)?;
+        let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
+        let temp;
+        let geom = if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
+            &self.geometry
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
+            );
+            temp = built;
+            &temp
+        };
+        for entry in self.overlay_stack.iter().rev() {
+            let Ok(subtree) = self.scene.collect_subtree(entry.node) else {
+                continue;
+            };
+            let mut subtree_set = NodeTable::new();
+            for n in subtree {
+                subtree_set.insert(n, ());
+            }
+            let mut scratch = None;
+            let ogeom = self.overlay_geometry(entry.node, geom, &mut scratch);
+            for &node in ogeom.paint_order().iter().rev() {
+                if subtree_set.get(node).is_none() {
+                    continue;
+                }
+                let Some(ge) = ogeom.get(node) else {
+                    continue;
+                };
+                if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                    continue;
+                }
+                if self
+                    .chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                    .is_some_and(|r| rect_contains_point(r, point.x, point.y))
+                {
+                    return Ok(ChromeHitZone::Client);
+                }
+            }
+        }
+        // Scan paint order directly so invisible/clipped nodes above a visible button cannot mask it.
+        for &node in geom.paint_order().iter().rev() {
+            let Some(ge) = geom.get(node) else {
+                continue;
+            };
+            if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                continue;
+            }
+            if !self.has_interactive_or_overlay_ancestor(node) {
+                continue;
+            }
+            if self
+                .chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                .is_some_and(|r| rect_contains_point(r, point.x, point.y))
+            {
+                return Ok(ChromeHitZone::Client);
+            }
+        }
+        Ok(resolve_chrome_hit_zone(
+            spec,
+            forma_kernel::Size {
+                width: self.viewport.width,
+                height: self.viewport.height,
+            },
+            (point.x, point.y),
+            &[],
+        ))
     }
 
     fn hit_test_overlay_entry(

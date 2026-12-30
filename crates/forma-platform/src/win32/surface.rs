@@ -64,6 +64,11 @@ pub struct Win32Surface {
     clipboard_authorized: bool,
     file_dialog_authorized: bool,
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    tray_items: BTreeMap<u64, (isize, u32)>,
+    hotkey_items: BTreeMap<u64, (isize, i32)>,
+    next_shell_id: u64,
+    pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -98,6 +103,11 @@ impl Default for Win32Surface {
             clipboard_authorized: true,
             file_dialog_authorized: false,
             drag_trackers: BTreeMap::new(),
+            tray_items: BTreeMap::new(),
+            hotkey_items: BTreeMap::new(),
+            next_shell_id: 1,
+            pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             _not_send_sync: PhantomData,
         }
     }
@@ -117,6 +127,13 @@ impl std::fmt::Debug for Win32Surface {
 
 impl Drop for Win32Surface {
     fn drop(&mut self) {
+        self.drain_shell_removals();
+        for (_id, (hwnd, uid)) in core::mem::take(&mut self.tray_items) {
+            let _ = ffi::remove_tray_icon(hwnd, uid);
+        }
+        for (_id, (hwnd, hkid)) in core::mem::take(&mut self.hotkey_items) {
+            let _ = ffi::unregister_global_hotkey(hwnd, hkid);
+        }
         // Release GPU surfaces before destroying any owning HWNDs.
         #[cfg(feature = "gpu")]
         {
@@ -129,6 +146,28 @@ impl Drop for Win32Surface {
 }
 
 impl Win32Surface {
+    fn drain_shell_removals(&mut self) {
+        let tray_ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in tray_ids {
+            if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
+                let _ = ffi::remove_tray_icon(hwnd, uid);
+            }
+        }
+        let hotkey_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in hotkey_ids {
+            if let Some((hwnd, hkid)) = self.hotkey_items.remove(&id) {
+                let _ = ffi::unregister_global_hotkey(hwnd, hkid);
+            }
+        }
+    }
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
@@ -685,6 +724,7 @@ impl Surface for Win32Surface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        self.drain_shell_removals();
         self.pump_os();
         self.core.drain_events()
     }
@@ -740,7 +780,13 @@ impl Surface for Win32Surface {
             | PlatformCapabilities::CLIPBOARD
             | PlatformCapabilities::NATIVE_MENU
             | PlatformCapabilities::ACCESSIBILITY
-            | PlatformCapabilities::CURSOR;
+            | PlatformCapabilities::CURSOR
+            | PlatformCapabilities::WINDOW_CHROME
+            | PlatformCapabilities::NATIVE_POPUP
+            | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::GLOBAL_HOTKEY
+            | PlatformCapabilities::SYSTEM_TRAY
+            | PlatformCapabilities::NOTIFICATIONS;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -752,6 +798,145 @@ impl Surface for Win32Surface {
         let hwnd = self.core.open_handle(id, "Win32")?;
         ffi::set_window_cursor(hwnd, cursor);
         Ok(())
+    }
+}
+
+impl crate::shell::OsShell for Win32Surface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        let _ = self.core.set_title_checked(window, &spec.title, "Win32")?;
+        ffi::set_title(hwnd, &spec.title);
+        ffi::apply_window_chrome_cache(hwnd, spec);
+        let _ = self.set_backdrop(window, spec.backdrop);
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::set_chrome_interactive_rects(hwnd, rects);
+        Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        let parent_hwnd = self.core.open_handle(parent, "Win32")?;
+        let win_spec = WindowSpec::new("", spec.width.max(1), spec.height.max(1));
+        let id = self.core.insert_window(0, &win_spec, false);
+        let x = spec.anchor.x.round() as i32;
+        let y = (spec.anchor.y + spec.anchor.height).round() as i32;
+        let hwnd = ffi::create_popup_window(parent_hwnd, id.0, x, y, spec.width, spec.height)?;
+        if let Some(entry) = self.core.get_mut(id) {
+            entry.handle = hwnd;
+        }
+        self.open_windows.insert(id.0, hwnd);
+        Ok(crate::shell::NativePopupHandle { window: id, parent })
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        let Some(first_id) = self.first_open_window() else {
+            return Err(FormaError::InvalidOperation {
+                reason: "Win32 tray requires an open owner window".to_owned(),
+            });
+        };
+        let hwnd = self.core.open_handle(first_id, "Win32")?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let uid = (id & 0xFFFF_FFFF) as u32;
+        ffi::create_tray_icon(hwnd, uid, &spec.tooltip)?;
+        self.tray_items.insert(id, (hwnd, uid));
+        Ok(crate::shell::TrayHandle::new(
+            id,
+            Some(std::sync::Arc::clone(&self.pending_tray_removals)),
+        ))
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hwnd, uid)) = self.tray_items.remove(&id) {
+            ffi::remove_tray_icon(hwnd, uid)?;
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        let hwnd = self
+            .first_open_window()
+            .and_then(|w| self.handle(w))
+            .unwrap_or(0);
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        let hkid = (id & 0x7FFF_FFFF) as i32;
+        ffi::register_global_hotkey(hwnd, hkid, &spec.shortcut)?;
+        self.hotkey_items.insert(id, (hwnd, hkid));
+        Ok(crate::shell::GlobalHotkeyHandle::new(
+            id,
+            spec.shortcut.clone(),
+            Some(std::sync::Arc::clone(&self.pending_hotkey_removals)),
+        ))
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hwnd, hkid)) = self.hotkey_items.remove(&id) {
+            ffi::unregister_global_hotkey(hwnd, hkid)?;
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        let hwnd = self
+            .first_open_window()
+            .and_then(|w| self.handle(w))
+            .unwrap_or(0);
+        ffi::save_file_dialog(hwnd, spec)
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        spec.validate()?;
+        let Some((&(hwnd, uid))) = self.tray_items.values().next() else {
+            return Err(forma_runtime::capability_denied(
+                "notifications",
+                "Win32 balloon notification requires an active tray item",
+            ));
+        };
+        ffi::send_balloon_notification(hwnd, uid, &spec.title, &spec.body)
     }
 }
 
@@ -788,6 +973,7 @@ impl PresentTarget for Win32Surface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        self.drain_shell_removals();
         let pixels = match frame {
             PresentFrame::CpuPixels { pixels, .. } => pixels,
             PresentFrame::SceneDirect {

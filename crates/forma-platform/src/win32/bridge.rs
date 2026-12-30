@@ -77,7 +77,7 @@ type PickerResultMap = BTreeMap<u64, Vec<String>>;
 pub struct Win32ShellBridge {
     active_window: Mutex<Option<WindowId>>,
     active_hwnd: AtomicIsize,
-    title_requests: Mutex<Vec<String>>,
+    pending_chrome: Mutex<Option<WindowChromeSpec>>,
     backdrops: Mutex<BackdropQueue>,
     menu_requests: Mutex<Vec<CommandTree>>,
     picker_requests: Mutex<PickerRequestQueue>,
@@ -102,7 +102,7 @@ impl Default for Win32ShellBridge {
         Self {
             active_window: Mutex::default(),
             active_hwnd: AtomicIsize::new(0),
-            title_requests: Mutex::default(),
+            pending_chrome: Mutex::default(),
             backdrops: Mutex::default(),
             menu_requests: Mutex::default(),
             picker_requests: Mutex::default(),
@@ -144,8 +144,8 @@ impl Win32ShellBridge {
         if let Some(id) = target {
             self.active_hwnd
                 .store(surface.handle(id).unwrap_or(0), Ordering::Relaxed);
-            if let Some(title) = self.take_last_title() {
-                let _ = surface.set_title(id, &title);
+            if let Some(spec) = self.take_window_chrome() {
+                let _ = crate::shell::OsShell::apply_window_chrome(surface, id, &spec);
             }
             for (_region, _radius, material) in self.take_backdrops() {
                 let _ = surface.set_backdrop(id, material);
@@ -242,10 +242,16 @@ impl Win32ShellBridge {
         self.picker_results.lock().ok()?.remove(&request_id)
     }
 
-    /// 取走最后一条挂起的标题同步请求(覆盖式,仅保留最新)。
+    /// 取走最后一条挂起的窗口壳层规格(覆盖式,仅保留最新)。
+    #[must_use]
+    pub fn take_window_chrome(&self) -> Option<WindowChromeSpec> {
+        self.pending_chrome.lock().ok()?.take()
+    }
+
+    /// 取走最后一条挂起的标题同步请求(委托 [`Self::take_window_chrome`])。
     #[must_use]
     pub fn take_last_title(&self) -> Option<String> {
-        self.title_requests.lock().ok()?.pop()
+        self.take_window_chrome().map(|spec| spec.title)
     }
 
     /// 取走最后一条挂起的菜单同步请求(覆盖式,仅保留最新)。
@@ -403,10 +409,9 @@ impl Win32ShellBridge {
 
 impl OsShellBridge for Win32ShellBridge {
     fn sync_window_chrome(&self, spec: &WindowChromeSpec) {
-        // 窗口标题是覆盖式状态:连续同步只保留最后一条。
-        if let Ok(mut q) = self.title_requests.lock() {
-            q.clear();
-            q.push(spec.title.clone());
+        // 窗口壳层是覆盖式状态:连续同步只保留最后一条。
+        if let Ok(mut slot) = self.pending_chrome.lock() {
+            *slot = Some(spec.clone());
         }
     }
 
@@ -627,12 +632,8 @@ mod tests {
     #[test]
     fn title_menu_and_backdrop_intents_queue_with_expected_semantics() {
         let bridge = Win32ShellBridge::default();
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "First".to_owned(),
-        });
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "Second".to_owned(),
-        });
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("First"));
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("Second"));
         assert_eq!(bridge.take_last_title().as_deref(), Some("Second"));
         assert_eq!(bridge.take_last_title(), None);
 

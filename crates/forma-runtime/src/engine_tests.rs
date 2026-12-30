@@ -7447,3 +7447,254 @@ fn text_editor_word_delete_shortcuts_support_undo_and_redo() {
         Some("one two")
     );
 }
+
+#[test]
+fn chrome_drag_region_yields_to_interactive_button() {
+    use forma_kernel::{BackdropKind, ChromeHitZone, Rect, ResizeEdge, Role, WindowChromeSpec};
+    use forma_layout::{Dimension, Display, LengthPercentageAuto, Overflow, Position};
+
+    let abs = |left: f32, top: f32, width: f32, height: f32| forma_layout::Style {
+        position: Position::Absolute,
+        inset: forma_layout::Rect {
+            left: LengthPercentageAuto::length(left),
+            top: LengthPercentageAuto::length(top),
+            ..forma_layout::Rect::auto()
+        },
+        size: Size {
+            width: Dimension::length(width),
+            height: Dimension::length(height),
+        },
+        ..forma_layout::Style::default()
+    };
+
+    let mut engine = FrameEngine::new(Size {
+        width: 800.0,
+        height: 600.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(800.0),
+                    height: Dimension::length(600.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    // Interactive button overlapping drag region (20..100, 6..34) with a non-interactive Text child.
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.set_style(btn, abs(20.0, 6.0, 80.0, 28.0)).unwrap();
+    engine.register_ax(btn, Role::Button, "Close").unwrap();
+
+    let label = engine.create_node();
+    engine.insert_child(btn, label, InsertPos::Append).unwrap();
+    engine.set_style(label, abs(8.0, 6.0, 40.0, 16.0)).unwrap();
+    engine.register_ax(label, Role::Text, "Close").unwrap();
+
+    // Invisible (opacity=0) and Display::None non-interactive shields positioned ABOVE the visible
+    // Close button must NOT mask the interactive button beneath them.
+    let shield_hidden = engine.create_node();
+    engine
+        .insert_child(root, shield_hidden, InsertPos::Append)
+        .unwrap();
+    let mut hidden_shield_style = abs(15.0, 4.0, 90.0, 32.0);
+    hidden_shield_style.display = Display::None;
+    engine
+        .set_style(shield_hidden, hidden_shield_style)
+        .unwrap();
+    let shield_alpha0 = engine.create_node();
+    engine
+        .insert_child(root, shield_alpha0, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(shield_alpha0, abs(15.0, 4.0, 90.0, 32.0))
+        .unwrap();
+    engine.set_opacity(shield_alpha0, 0.0);
+
+    // Display::None button over drag region MUST NOT block dragging.
+    let hidden_btn = engine.create_node();
+    engine
+        .insert_child(root, hidden_btn, InsertPos::Append)
+        .unwrap();
+    let mut hidden_btn_style = abs(150.0, 6.0, 80.0, 28.0);
+    hidden_btn_style.display = Display::None;
+    engine.set_style(hidden_btn, hidden_btn_style).unwrap();
+    engine
+        .register_ax(hidden_btn, Role::Button, "Hidden")
+        .unwrap();
+
+    // Zero-opacity button over drag region MUST NOT block dragging.
+    let transparent_btn = engine.create_node();
+    engine
+        .insert_child(root, transparent_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(transparent_btn, abs(240.0, 6.0, 80.0, 28.0))
+        .unwrap();
+    engine.set_opacity(transparent_btn, 0.0);
+    engine
+        .register_ax(transparent_btn, Role::Button, "Transparent")
+        .unwrap();
+
+    // Button clipped outside overflow: Hidden parent over drag region MUST NOT block dragging.
+    let clip_parent = engine.create_node();
+    engine
+        .insert_child(root, clip_parent, InsertPos::Append)
+        .unwrap();
+    let mut clip_style = abs(400.0, 6.0, 30.0, 28.0);
+    clip_style.overflow = Point {
+        x: Overflow::Hidden,
+        y: Overflow::Hidden,
+    };
+    engine.set_style(clip_parent, clip_style).unwrap();
+    let clipped_btn = engine.create_node();
+    engine
+        .insert_child(clip_parent, clipped_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(clipped_btn, abs(80.0, 0.0, 60.0, 28.0))
+        .unwrap();
+    engine
+        .register_ax(clipped_btn, Role::Button, "Clipped")
+        .unwrap();
+
+    // Active overlay over drag region MUST yield Client.
+    let overlay = engine.create_node();
+    engine
+        .insert_child(root, overlay, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(overlay, abs(580.0, 4.0, 100.0, 32.0))
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+
+    // Small 16x16 button to verify Coarse hit slop expands hit rect.
+    let tiny_btn = engine.create_node();
+    engine
+        .insert_child(root, tiny_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(tiny_btn, abs(700.0, 12.0, 16.0, 16.0))
+        .unwrap();
+    engine.register_ax(tiny_btn, Role::Button, "Tiny").unwrap();
+
+    let graph = ReactiveGraph::new();
+    let _ = engine.tick(&graph, root).unwrap();
+
+    let spec = WindowChromeSpec {
+        title: "Frameless".to_owned(),
+        decorations: false,
+        transparent_titlebar: true,
+        drag_regions: vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 40.0,
+        }],
+        resize_border_px: 6.0,
+        backdrop: BackdropKind::Mica,
+    };
+
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 50.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 35.0, y: 18.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 350.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 2.0, y: 2.0 })
+            .unwrap(),
+        ChromeHitZone::Resize(ResizeEdge::TopLeft)
+    );
+    // Hidden, zero-opacity, and clipped buttons must NOT block drag.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 180.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 270.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 500.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    // Active overlay must return Client.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 610.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    // NaN point and native-decorated spec return Client.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(
+                root,
+                &spec,
+                Point {
+                    x: f32::NAN,
+                    y: 10.0,
+                }
+            )
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    let native_spec = WindowChromeSpec::with_title("Native");
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &native_spec, Point { x: 350.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+
+    // Verify Coarse hit slop expands the 16x16 button rect (center 708, 20; 44dp slop reaches x=690).
+    let mut env = engine.adaptive_environment();
+    env.primary_pointer = forma_kernel::PointerPrecision::Coarse;
+    engine.set_adaptive_environment(env).unwrap();
+    let rects = engine.interactive_hit_rects(root).unwrap();
+    assert!(
+        rects
+            .iter()
+            .any(|r| forma_kernel::rect_contains_point(*r, 690.0, 20.0)),
+        "coarse hit slop rect should cover (690, 20): {rects:?}"
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 690.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+}

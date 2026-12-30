@@ -12,9 +12,19 @@
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
 
 pub mod atspi_dbus;
+pub(crate) mod dbus_wire;
 pub mod fbdev;
 pub mod hotplug;
 pub mod keymap;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ),
+    test
+))]
+pub mod portal;
 pub mod wayland;
 pub mod x11;
 
@@ -45,6 +55,27 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
     target_os = "linux",
     any(feature = "gtk", feature = "gtk-ffi")
 ));
+
+/// Returns `FILE_DIALOG | NOTIFICATIONS` only when compiled with `linux-portal` on non-OHOS Linux
+/// **and** `DBUS_SESSION_BUS_ADDRESS` resolves to an existing Unix socket.
+#[cfg_attr(
+    not(any(feature = "linux-wayland", feature = "linux-x11")),
+    allow(dead_code)
+)]
+pub(crate) fn portal_shell_caps() -> forma_runtime::PlatformCapabilities {
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        if portal::is_session_bus_reachable() {
+            return forma_runtime::PlatformCapabilities::FILE_DIALOG
+                | forma_runtime::PlatformCapabilities::NOTIFICATIONS;
+        }
+    }
+    forma_runtime::PlatformCapabilities::NONE
+}
 
 /// 查询 Linux 系统区域（POSIX `LC_ALL` → `LC_MESSAGES` → `LANG` → `"en-US"`）。
 #[must_use]
@@ -143,5 +174,6 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        crate::shell::assert_all_os_shell_denied(&mut s);
     }
 }

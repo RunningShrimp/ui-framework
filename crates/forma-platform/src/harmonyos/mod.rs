@@ -243,6 +243,7 @@ mod tests {
             Err(FormaError::CapabilityDenied { .. })
         ));
         assert!(s.drain_drag_drop_events().is_empty());
+        crate::shell::assert_all_os_shell_denied(&mut s);
         assert!(matches!(
             crate::harmonyos::pc_ffi::validate_udmf_drag_allowed(
                 crate::harmonyos::HarmonyFormFactor::Mobile

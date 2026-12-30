@@ -22,6 +22,7 @@ const MAX_HISTORY_ENTRIES: usize = 256;
 /// Canonical root route.
 const ROOT_ROUTE: &str = "/";
 
+#[cfg(target_arch = "wasm32")]
 fn invalid(reason: &str) -> FormaError {
     FormaError::InvalidOperation {
         reason: reason.to_owned(),
@@ -48,31 +49,7 @@ fn invalid(reason: &str) -> FormaError {
 /// Returns [`FormaError::InvalidOperation`] if `raw` contains control characters,
 /// is protocol-relative (`//...`, `/\...`, `\...`), or carries a URI scheme prefix.
 pub fn normalize_route(raw: &str) -> Result<String, FormaError> {
-    if raw.chars().any(char::is_control) {
-        return Err(invalid("route contains control characters"));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == ROOT_ROUTE {
-        return Ok(String::from(ROOT_ROUTE));
-    }
-    if let Some(rest) = trimmed.strip_prefix('#') {
-        if rest.trim().is_empty() {
-            return Ok(String::from(ROOT_ROUTE));
-        }
-        return Ok(trimmed.to_owned());
-    }
-    if trimmed.starts_with("//") || trimmed.starts_with("/\\") || trimmed.starts_with('\\') {
-        return Err(invalid("protocol-relative route rejected"));
-    }
-    let prefix_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
-    if trimmed.get(..prefix_end).is_some_and(|p| p.contains(':')) {
-        return Err(invalid("absolute URI scheme rejected in route"));
-    }
-    if trimmed.starts_with('/') {
-        Ok(trimmed.to_owned())
-    } else {
-        Ok(format!("/{trimmed}"))
-    }
+    forma_runtime::router::normalize_route(raw)
 }
 
 /// Compose a canonical route string from `window.location` parts.

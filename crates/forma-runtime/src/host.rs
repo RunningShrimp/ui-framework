@@ -194,9 +194,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
     pub fn open_window(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         let id = self.surface.open(spec)?;
         if let Some(bridge) = &self.bridge {
-            bridge.sync_window_chrome(&WindowChromeSpec {
-                title: spec.title.clone(),
-            });
+            bridge.sync_window_chrome(&WindowChromeSpec::with_title(spec.title.clone()));
         }
         Ok(id)
     }

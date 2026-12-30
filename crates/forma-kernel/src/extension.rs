@@ -443,13 +443,6 @@ pub trait RenderBackend: Send + Sync {
 // 2. OsShellBridge
 // ---------------------------------------------------------------------------
 
-/// 窗口装饰规格(M1 占位)。
-#[derive(Clone, Debug)]
-pub struct WindowChromeSpec {
-    /// 窗口标题。
-    pub title: String,
-}
-
 /// 原生合成器背景材质(自适应规范 §6.1 同源词汇子集)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NativeBackdrop {
@@ -459,6 +452,182 @@ pub enum NativeBackdrop {
     Acrylic,
     /// Windows Mica。
     Mica,
+}
+
+/// Native compositor backdrop material vocabulary (`ADR-017` alias of [`NativeBackdrop`]).
+pub type BackdropKind = NativeBackdrop;
+
+/// Window edge or corner hit zone for client-side resize (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ResizeEdge {
+    /// Top border resize handle.
+    Top,
+    /// Bottom border resize handle.
+    Bottom,
+    /// Left border resize handle.
+    Left,
+    /// Right border resize handle.
+    Right,
+    /// Top-left corner resize handle.
+    TopLeft,
+    /// Top-right corner resize handle.
+    TopRight,
+    /// Bottom-left corner resize handle.
+    BottomLeft,
+    /// Bottom-right corner resize handle.
+    BottomRight,
+}
+
+/// Resolved window chrome hit-test zone (`SPEC-V4-04-R5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ChromeHitZone {
+    /// Normal app client content (interactive buttons and overlays always win).
+    Client,
+    /// OS window move/drag handle (`HTCAPTION` / `performWindowDragWithEvent:` / `xdg_toplevel::move`).
+    Drag,
+    /// OS window resize handle (`HTTOPLEFT`..`HTBOTTOMRIGHT` / `xdg_toplevel::resize`).
+    Resize(ResizeEdge),
+}
+
+/// Unified desktop window chrome specification (`SPEC-V4-04-R5`).
+///
+/// `Clone, Debug, PartialEq` (intentionally not `Copy` due to `title` and `drag_regions`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowChromeSpec {
+    /// Window title text.
+    pub title: String,
+    /// `true` for OS titlebar/frame; `false` for frameless client-side chrome.
+    pub decorations: bool,
+    /// `true` to extend content under a transparent titlebar (keeps OS controls on macOS).
+    pub transparent_titlebar: bool,
+    /// Logical drag rects (top-left origin, dp). Interactive rects always win over these.
+    pub drag_regions: Vec<Rect>,
+    /// Logical resize border thickness (dp) when `!decorations`.
+    pub resize_border_px: f32,
+    /// Compositor backdrop material (`None` / `Acrylic` / `Mica`).
+    pub backdrop: BackdropKind,
+}
+
+impl Default for WindowChromeSpec {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            decorations: true,
+            transparent_titlebar: false,
+            drag_regions: Vec::new(),
+            resize_border_px: 0.0,
+            backdrop: BackdropKind::None,
+        }
+    }
+}
+
+impl WindowChromeSpec {
+    /// Construct chrome spec with default native decorations and `title`.
+    #[must_use]
+    pub fn with_title(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Resolve chrome hit zone against `window_size` and live `interactive_rects`.
+    #[must_use]
+    pub fn hit_test_chrome(
+        &self,
+        window_size: Size<f32>,
+        point: (f32, f32),
+        interactive_rects: &[Rect],
+    ) -> ChromeHitZone {
+        resolve_chrome_hit_zone(self, window_size, point, interactive_rects)
+    }
+}
+
+/// Finite, positive-area half-open hit check matching `forma_runtime::input::rect_contains`.
+#[must_use]
+pub fn rect_contains_point(rect: Rect, x: f32, y: f32) -> bool {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return false;
+    }
+    x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height
+}
+
+/// Resolve window chrome hit-test zone (`SPEC-V4-04-R5`).
+///
+/// Precedence:
+/// 1. Non-finite or out-of-bounds point/window size -> [`ChromeHitZone::Client`].
+/// 2. Any hit inside `interactive_rects` -> [`ChromeHitZone::Client`].
+/// 3. `!spec.decorations && spec.resize_border_px > 0.0` (clamped `<= 0.5 * min(w, h)`) -> [`ChromeHitZone::Resize`].
+/// 4. `(!spec.decorations || spec.transparent_titlebar)` and point in `spec.drag_regions` -> [`ChromeHitZone::Drag`].
+/// 5. Otherwise [`ChromeHitZone::Client`].
+#[must_use]
+pub fn resolve_chrome_hit_zone(
+    spec: &WindowChromeSpec,
+    window_size: Size<f32>,
+    point: (f32, f32),
+    interactive_rects: &[Rect],
+) -> ChromeHitZone {
+    let (x, y) = point;
+    let w = window_size.width;
+    let h = window_size.height;
+    if !w.is_finite()
+        || !h.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || x < 0.0
+        || y < 0.0
+        || x >= w
+        || y >= h
+    {
+        return ChromeHitZone::Client;
+    }
+    if interactive_rects
+        .iter()
+        .any(|rect| rect_contains_point(*rect, x, y))
+    {
+        return ChromeHitZone::Client;
+    }
+    if !spec.decorations && spec.resize_border_px.is_finite() && spec.resize_border_px > 0.0 {
+        let max_border = 0.5 * w.min(h);
+        let border = spec.resize_border_px.min(max_border);
+        let left = x < border;
+        let right = x >= w - border;
+        let top = y < border;
+        let bottom = y >= h - border;
+        let edge = match (top, bottom, left, right) {
+            (true, _, true, _) => Some(ResizeEdge::TopLeft),
+            (true, _, _, true) => Some(ResizeEdge::TopRight),
+            (_, true, true, _) => Some(ResizeEdge::BottomLeft),
+            (_, true, _, true) => Some(ResizeEdge::BottomRight),
+            (true, _, _, _) => Some(ResizeEdge::Top),
+            (_, true, _, _) => Some(ResizeEdge::Bottom),
+            (_, _, true, _) => Some(ResizeEdge::Left),
+            (_, _, _, true) => Some(ResizeEdge::Right),
+            _ => None,
+        };
+        if let Some(edge) = edge {
+            return ChromeHitZone::Resize(edge);
+        }
+    }
+    if (!spec.decorations || spec.transparent_titlebar)
+        && spec
+            .drag_regions
+            .iter()
+            .any(|rect| rect_contains_point(*rect, x, y))
+    {
+        return ChromeHitZone::Drag;
+    }
+    ChromeHitZone::Client
 }
 
 /// 菜单命令树(M2,E-M12m):规范 platform-design-languages §3.4「全局菜单栏委托 OS 壳层」

@@ -1177,6 +1177,18 @@ impl WaylandDecorationState {
         }
     }
 
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn on_request_client_side(&mut self) {
+        if self.manager_available {
+            self.requested_mode = WaylandDecorationMode::ClientSide;
+        } else {
+            self.configured_mode = WaylandDecorationMode::ClientSide;
+        }
+    }
+
     pub(super) fn on_configure(&mut self, mode: WaylandDecorationMode) -> WaylandDecorationMode {
         if !self.manager_available {
             self.configured_mode = WaylandDecorationMode::ClientSide;

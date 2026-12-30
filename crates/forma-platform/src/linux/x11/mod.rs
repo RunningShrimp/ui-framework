@@ -226,3 +226,17 @@ mod stub {
         }
     }
 }
+
+#[cfg(all(test, not(all(unix, feature = "linux-x11"))))]
+mod stub_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn platform_capabilities_never_fake_ok() {
+        use forma_runtime::Surface;
+
+        let mut s = super::X11Surface;
+        assert!(s.capabilities().is_empty());
+        crate::shell::assert_all_os_shell_denied(&mut s);
+    }
+}

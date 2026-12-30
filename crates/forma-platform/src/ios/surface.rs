@@ -492,6 +492,8 @@ impl Default for IosSurface {
     }
 }
 
+impl crate::shell::OsShell for IosSurface {}
+
 impl Surface for IosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         if self.active_window.is_some() {

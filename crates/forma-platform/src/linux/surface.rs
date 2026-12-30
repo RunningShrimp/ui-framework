@@ -241,6 +241,8 @@ impl Default for LinuxSurface {
     }
 }
 
+impl crate::shell::OsShell for LinuxSurface {}
+
 impl Surface for LinuxSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         self.ensure_init();

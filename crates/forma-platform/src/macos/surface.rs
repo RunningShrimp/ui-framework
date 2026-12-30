@@ -96,6 +96,14 @@ pub struct MacSurface {
     pending_ime_events: Vec<ImeEvent>,
     /// 每窗口跨应用拖放状态机与事件队列。
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    /// 每窗口装饰规格与实时可交互命中矩形（逻辑 dp）。
+    chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
+    /// 活跃系统菜单栏状态项。
+    tray_items: BTreeMap<u64, Retained<objc2_app_kit::NSStatusItem>>,
+    /// 壳层句柄 ID 递增器。
+    next_shell_id: u64,
+    /// 跨线程 `TrayHandle::drop` 入队的待销毁 ID，主线程消费。
+    pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
@@ -283,6 +291,10 @@ impl MacSurface {
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
+            chrome_specs: BTreeMap::new(),
+            tray_items: BTreeMap::new(),
+            next_shell_id: 1,
+            pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
             #[cfg(feature = "gpu")]
@@ -457,7 +469,7 @@ impl MacSurface {
         ffi::read_accessibility_snapshot(self.mtm)
     }
 
-    /// 应用窗口壳层规格（标题）到当前活动且已打开的窗口；若无可用窗口返回 `false`。
+    /// 应用窗口壳层规格（标题、无边框/透明标题栏、拖拽区与背景材质）到当前活动窗口。
     pub fn apply_window_chrome(&mut self, spec: &forma_kernel::WindowChromeSpec) -> bool {
         let Some(id) = self.active else {
             return false;
@@ -465,7 +477,7 @@ impl MacSurface {
         if !self.is_open(id) {
             return false;
         }
-        self.set_title(id, &spec.title).is_ok()
+        <Self as crate::shell::OsShell>::apply_window_chrome(self, id, spec).is_ok()
     }
 
     /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
@@ -689,6 +701,20 @@ impl MacSurface {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
+                if ffi::event_type(event) == NSEventType::LeftMouseDown
+                    && let Some((spec, interactive_rects)) = self.chrome_specs.get(&id.0)
+                {
+                    let size = forma_kernel::Size {
+                        width: window.width,
+                        height: window.height,
+                    };
+                    if forma_kernel::resolve_chrome_hit_zone(spec, size, (x, y), interactive_rects)
+                        == forma_kernel::ChromeHitZone::Drag
+                    {
+                        ffi::perform_window_drag(&window.window, event);
+                        return;
+                    }
+                }
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, true));
@@ -1039,8 +1065,32 @@ impl MacSurface {
     }
 }
 
+impl MacSurface {
+    fn drain_tray_removals(&mut self) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in ids {
+            if let Some(item) = self.tray_items.remove(&id) {
+                ffi::remove_status_item(mtm, &item);
+            }
+        }
+    }
+}
+
 impl Drop for MacSurface {
     fn drop(&mut self) {
+        self.drain_tray_removals();
+        if let Some(mtm) = MainThreadMarker::new() {
+            for (_id, item) in core::mem::take(&mut self.tray_items) {
+                ffi::remove_status_item(mtm, &item);
+            }
+        }
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
         let on_main = MainThreadMarker::new().is_some();
@@ -1112,6 +1162,7 @@ impl Surface for MacSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        self.drain_tray_removals();
         self.pump_os();
         self.pending_shell.drain(..).collect()
     }
@@ -1144,6 +1195,7 @@ impl Surface for MacSurface {
             ffi::clear_ime_state_for_window(id.0, !any_open);
             ffi::clear_drag_drop_events_for_window(id.0);
             self.drag_trackers.remove(&id.0);
+            self.chrome_specs.remove(&id.0);
         }
         if self.active == Some(id) {
             self.active = self
@@ -1209,7 +1261,11 @@ impl Surface for MacSurface {
             | PlatformCapabilities::ACCESSIBILITY
             | PlatformCapabilities::NATIVE_MENU
             | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::CURSOR;
+            | PlatformCapabilities::CURSOR
+            | PlatformCapabilities::WINDOW_CHROME
+            | PlatformCapabilities::NATIVE_POPUP
+            | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::SYSTEM_TRAY;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -1225,6 +1281,131 @@ impl Surface for MacSurface {
         }
         ffi::set_cursor(self.mtm, cursor);
         Ok(())
+    }
+}
+
+impl crate::shell::OsShell for MacSurface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        let Some(win) = self.windows.get(&window.0) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        };
+        if !win.open {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口已关闭".to_owned(),
+            });
+        }
+        ffi::apply_window_chrome_flags(&win.window, spec);
+        self.set_title(window, &spec.title)?;
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.0 = spec.clone();
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        if !self.windows.get(&window.0).is_some_and(|w| w.open) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
+        entry.1 = rects.to_vec();
+        Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        let Some(parent_win) = self.windows.get(&parent.0).filter(|w| w.open) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "父窗口未打开".to_owned(),
+            });
+        };
+        let parent_frame = parent_win.window.frame();
+        let x = parent_frame.origin.x + f64::from(spec.anchor.x);
+        let y = parent_frame.origin.y + parent_frame.size.height
+            - f64::from(spec.anchor.y + spec.anchor.height + spec.height as f32);
+        let scale = parent_win.scale;
+        let id = ffi::alloc_window_id();
+        let (window, container, view) =
+            ffi::create_popup_panel(self.mtm, id, spec.width as f32, spec.height as f32, x, y)?;
+        self.windows.insert(
+            id,
+            MacWindow {
+                #[cfg(feature = "gpu")]
+                gpu_backend: None,
+                window,
+                container,
+                view,
+                effect: None,
+                gpu_layer: None,
+                width: spec.width as f32,
+                height: spec.height as f32,
+                scale,
+                focused: false,
+                open: true,
+                pending_damage: None,
+            },
+        );
+        Ok(crate::shell::NativePopupHandle {
+            window: WindowId(id),
+            parent,
+        })
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        let item = ffi::create_status_item(self.mtm, spec)?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        self.tray_items.insert(id, item);
+        Ok(crate::shell::TrayHandle::new(
+            id,
+            Some(std::sync::Arc::clone(&self.pending_tray_removals)),
+        ))
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some(item) = self.tray_items.remove(&id) {
+            ffi::remove_status_item(self.mtm, &item);
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        Ok(ffi::run_save_panel_dialog(self.mtm, spec))
     }
 }
 
@@ -1278,6 +1459,7 @@ impl PresentTarget for MacSurface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        self.drain_tray_removals();
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { scene, damage, .. } => {

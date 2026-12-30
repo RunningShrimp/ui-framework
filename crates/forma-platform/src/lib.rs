@@ -111,10 +111,18 @@ pub mod ios;
 pub mod linux;
 /// macOS Cocoa/AppKit 平台后端。
 pub mod macos;
+/// Unified desktop/OS shell integration trait, specs, and sound RAII handles (`SPEC-V4-04-R5`).
+pub mod shell;
 /// Web Canvas2D/WebGPU 平台后端(零 `unsafe`)。
 pub mod web;
 /// Windows Win32 平台后端。
 pub mod win32;
+
+pub use shell::{
+    GlobalHotkeyHandle, GlobalHotkeySpec, NativePopupHandle, NativePopupKind, NativePopupSpec,
+    NotificationSpec, OsShell, PermissionKind, PermissionStatus, SaveFileDialogSpec, TrayHandle,
+    TraySpec,
+};
 
 /// 查询当前宿主系统区域（规范化非空 BCP 47 标签，如 `"en-US"`、`"zh-CN"`、`"ar-SA"`）。
 #[must_use]

@@ -355,6 +355,7 @@ pub struct WaylandWindowSurface {
     file_dialog_authorized: bool,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     pending_ime_events: Vec<ImeEvent>,
+    chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
     #[cfg(feature = "linux-atspi")]
     atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
     #[cfg(feature = "linux-atspi")]
@@ -397,6 +398,7 @@ impl WaylandWindowSurface {
             file_dialog_authorized: false,
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
+            chrome_specs: BTreeMap::new(),
             #[cfg(feature = "linux-atspi")]
             atspi_bridge: None,
             #[cfg(feature = "linux-atspi")]
@@ -560,7 +562,8 @@ impl WaylandWindowSurface {
                     reason: format!("Wayland window {id:?} not open"),
                 });
             }
-            wire.begin_interactive_move(id)
+            let chrome = self.chrome_specs.get(&id.0);
+            wire.begin_interactive_move(id, chrome)
         }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
         {
@@ -911,9 +914,19 @@ impl WaylandWindowSurface {
     /// 未授权或当前无 Portal 会话时返回 [`FormaError::CapabilityDenied`]。
     pub fn open_file_dialog(&self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
         crate::guard_file_dialog(self.file_dialog_authorized, req)?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return Ok(crate::linux::portal::open_file_chooser(req)?.unwrap_or_default());
+            }
+        }
         Err(forma_runtime::capability_denied(
             "file_dialog",
-            "XDG desktop portal transport pending-hardware",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
         ))
     }
 
@@ -1171,6 +1184,7 @@ impl Surface for WaylandWindowSurface {
             #[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
             self.gpu_backends.remove(&sub_id.0);
             self.frame_pacers.remove(&sub_id.0);
+            self.chrome_specs.remove(&sub_id.0);
             let _ = self.core.close_window_checked(sub_id, "Wayland");
         }
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
@@ -1209,9 +1223,13 @@ impl Surface for WaylandWindowSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
+        let portal_caps = crate::linux::portal_shell_caps();
         if self.is_compositor_connected() {
-            let mut caps =
-                PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+            let mut caps = PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::MULTI_WINDOW
+                | PlatformCapabilities::WINDOW_CHROME
+                | PlatformCapabilities::NATIVE_POPUP
+                | portal_caps;
             if self.protocol.text_input_v3 && self.protocol.seat {
                 caps |= PlatformCapabilities::IME;
             }
@@ -1258,6 +1276,137 @@ impl Surface for WaylandWindowSurface {
                 "Wayland cursor requires linux-wayland feature on Linux",
             ))
         }
+    }
+}
+
+impl crate::shell::OsShell for WaylandWindowSurface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "window_chrome",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        self.set_title(window, &spec.title)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.set_window_decorations(window, spec.decorations)?;
+        }
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.0 = spec.clone();
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[Rect],
+    ) -> Result<(), FormaError> {
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "window_chrome",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        if !self.core.is_open(window) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("Wayland window {window:?} not open"),
+            });
+        }
+        let entry = self
+            .chrome_specs
+            .entry(window.0)
+            .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
+        entry.1 = rects.to_vec();
+        Ok(())
+    }
+
+    fn open_popup(
+        &mut self,
+        parent: WindowId,
+        spec: &crate::shell::NativePopupSpec,
+    ) -> Result<crate::shell::NativePopupHandle, FormaError> {
+        let wl_spec = WaylandPopupSpec {
+            anchor_rect: spec.anchor,
+            width: spec.width,
+            height: spec.height,
+            anchor: WaylandPopupAnchor::BottomLeft,
+            gravity: WaylandPopupGravity::BottomRight,
+            offset_x: 0,
+            offset_y: 0,
+            constraint_adjustment: 0,
+            grab: spec.grab,
+        };
+        let window = Self::open_popup(self, parent, &wl_spec)?;
+        Ok(crate::shell::NativePopupHandle { window, parent })
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::save_file_chooser(spec);
+            }
+        }
+        Err(forma_runtime::capability_denied(
+            "file_dialog",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        spec.validate()?;
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "notifications",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::add_notification(spec);
+            }
+        }
+        Err(forma_runtime::capability_denied(
+            "notifications",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
     }
 }
 

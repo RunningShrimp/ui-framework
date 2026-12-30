@@ -287,9 +287,7 @@ mod imp {
         let bridge = MacShellBridge::default();
 
         // Chrome queued before a window opens stays pending until drain_into finds an open window.
-        bridge.sync_window_chrome(&WindowChromeSpec {
-            title: "Wave25B2 Title".to_owned(),
-        });
+        bridge.sync_window_chrome(&WindowChromeSpec::with_title("Wave25B2 Title"));
         bridge.drain_into(&mut surface);
         assert_eq!(
             bridge.take_environment_signals().len(),
@@ -556,6 +554,108 @@ mod imp {
         surface.close(id2).expect("close window 2");
     }
 
+    fn macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm: MainThreadMarker) {
+        use forma_platform::shell::{GlobalHotkeySpec, NotificationSpec, OsShell, PermissionKind};
+        use forma_runtime::PlatformCapabilities;
+        use objc2_app_kit::NSWindowStyleMask;
+
+        let mut surface = MacSurface::new(mtm);
+        let caps = surface.capabilities();
+        assert!(caps.contains(PlatformCapabilities::WINDOW_CHROME));
+        assert!(caps.contains(PlatformCapabilities::NATIVE_POPUP));
+        assert!(caps.contains(PlatformCapabilities::FILE_DIALOG));
+        assert!(caps.contains(PlatformCapabilities::SYSTEM_TRAY));
+        assert!(!caps.contains(PlatformCapabilities::GLOBAL_HOTKEY));
+        assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
+        assert!(!caps.contains(PlatformCapabilities::PERMISSIONS));
+        assert!(matches!(
+            surface.register_global_hotkey(&GlobalHotkeySpec {
+                shortcut: "Cmd+K".to_owned(),
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.send_notification(&NotificationSpec {
+                title: "Hi".to_owned(),
+                body: "Body".to_owned(),
+                ..Default::default()
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.query_permission(PermissionKind::Notifications),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let id = surface
+            .open(&WindowSpec::new("ChromeToggle", 400, 300))
+            .expect("open window");
+        let frameless = WindowChromeSpec {
+            title: "Frameless".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: NativeBackdrop::None,
+        };
+        OsShell::apply_window_chrome(&mut surface, id, &frameless).unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            assert!(
+                win.window
+                    .styleMask()
+                    .contains(NSWindowStyleMask::FullSizeContentView)
+            );
+            assert!(win.window.titlebarAppearsTransparent());
+            assert!(!win.window.isMovableByWindowBackground());
+        }
+        // Toggle back to native decorations: FullSizeContentView and transparent titlebar clear.
+        OsShell::apply_window_chrome(&mut surface, id, &WindowChromeSpec::with_title("Restored"))
+            .unwrap();
+        {
+            let win = surface.window_state(id).unwrap();
+            assert!(
+                !win.window
+                    .styleMask()
+                    .contains(NSWindowStyleMask::FullSizeContentView)
+            );
+            assert!(!win.window.titlebarAppearsTransparent());
+            assert!(!win.window.isMovableByWindowBackground());
+            assert_eq!(win.window.title().to_string(), "Restored");
+        }
+        // Re-apply frameless + interactive button rect; click on button MUST emit PointerDown,
+        // click on bare drag strip MUST be suppressed (no PointerDown).
+        OsShell::apply_window_chrome(&mut surface, id, &frameless).unwrap();
+        surface
+            .set_chrome_interactive_rects(
+                id,
+                &[Rect {
+                    x: 20.0,
+                    y: 6.0,
+                    width: 80.0,
+                    height: 28.0,
+                }],
+            )
+            .unwrap();
+        let _ = surface.take_native();
+        // Window height is 300, AppKit y_up=280 maps to logical y=20 (inside drag & button).
+        assert!(surface.translate_mouse_event_for_test(true, 50.0, 280.0, 1.0));
+        let btn_evs = surface.take_native();
+        assert_eq!(btn_evs.len(), 1, "button click must not be suppressed");
+        assert!(surface.translate_mouse_event_for_test(true, 250.0, 280.0, 1.0));
+        let drag_evs = surface.take_native();
+        assert!(
+            drag_evs.is_empty(),
+            "drag-region LeftMouseDown must suppress PointerDown: {drag_evs:?}"
+        );
+        surface.close(id).unwrap();
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -594,6 +694,9 @@ mod imp {
         passed += 1;
 
         macos_dragging_destination_event_sequence(mtm);
+        passed += 1;
+
+        macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

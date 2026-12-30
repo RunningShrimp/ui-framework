@@ -974,6 +974,8 @@ impl WebSurface {
     }
 }
 
+impl crate::shell::OsShell for WebSurface {}
+
 impl Surface for WebSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         if self.open.get() {

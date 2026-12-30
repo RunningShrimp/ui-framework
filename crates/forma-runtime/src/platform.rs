@@ -45,6 +45,20 @@ impl PlatformCapabilities {
     pub const UDMF_DRAG_DROP: Self = Self(1 << 10);
     /// 支持原生 OS 光标形状同步（`SPEC-V4-04-R1`）。
     pub const CURSOR: Self = Self(1 << 11);
+    /// 支持无边框窗口装饰、拖拽区与客户区缩放命中（`SPEC-V4-04-R5`）。
+    pub const WINDOW_CHROME: Self = Self(1 << 12);
+    /// 支持原生系统托盘图标创建与销毁（`SPEC-V4-04-R5`）。
+    pub const SYSTEM_TRAY: Self = Self(1 << 13);
+    /// 支持原生全局快捷键注册与注销（`SPEC-V4-04-R5`）。
+    pub const GLOBAL_HOTKEY: Self = Self(1 << 14);
+    /// 支持原生保存/打开文件对话框（`SPEC-V4-04-R5`）。
+    pub const FILE_DIALOG: Self = Self(1 << 15);
+    /// 支持原生系统通知发送（`SPEC-V4-04-R5`）。
+    pub const NOTIFICATIONS: Self = Self(1 << 16);
+    /// 支持原生系统权限查询与请求（`SPEC-V4-04-R5`）。
+    pub const PERMISSIONS: Self = Self(1 << 17);
+    /// 支持原生弹出窗口/面板（`SPEC-V4-04-R5`）。
+    pub const NATIVE_POPUP: Self = Self(1 << 18);
 
     /// 从原始位值构造。
     #[must_use]
