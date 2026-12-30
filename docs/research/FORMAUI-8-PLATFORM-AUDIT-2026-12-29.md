@@ -2,7 +2,7 @@
 
 > **基线提交**: `7cbc80d`（分支 `feat/wave24-8-platform-p0-and-capabilities`，承接 Wave 23 v1.0 契约锁定）
 > **关联文档**: [`README.md`](../../README.md) · [`FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md`](FORMAUI-CRITICAL-ARCHITECTURE-REVIEW-2026-12-29.md) · [`RELEASE-SIGN-OFF.md`](../acceptance/RELEASE-SIGN-OFF.md)（历史归档） · [`2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md`](../superpowers/plans/2026-12-29-wave-24-8-platform-p0-hemostasis-and-capability-plan.md)
-> **审计口径**: 以当前 `HEAD 7cbc80d` 源码、`Cargo.toml`/`Cargo.lock`、SDK 头文件与实测产物为准；单元测试、模拟器与虚拟机验证**不等同于**真机/物理板/商店签名 GA。下文 §1–§5 保留 Wave 24 之前的 `7cbc80d` 基线表与根因分析，**Wave 25–34 增量收敛与实测见 §6–§15（Wave 25 §6 / Wave 26 §7 / Wave 27 §8 / Wave 28 §9 / Wave 29 §10 / Wave 30 §11 / Wave 31 §12 / Wave 32 §13 / Wave 33 §14 / Wave 34 §15）**。
+> **审计口径**: 以当前 `HEAD 7cbc80d` 源码、`Cargo.toml`/`Cargo.lock`、SDK 头文件与实测产物为准；单元测试、模拟器与虚拟机验证**不等同于**真机/物理板/商店签名 GA。下文 §1–§5 保留 Wave 24 之前的 `7cbc80d` 基线表与根因分析，**Wave 25–35 增量收敛与实测见 §6–§16（Wave 25 §6 / Wave 26 §7 / Wave 27 §8 / Wave 28 §9 / Wave 29 §10 / Wave 30 §11 / Wave 31 §12 / Wave 32 §13 / Wave 33 §14 / Wave 34 §15 / Wave 35 §16）**。
 
 ---
 
@@ -254,3 +254,51 @@
 
 - **未在 Wave 34 重跑的活体 VM/模拟器站**：**Windows 11 Prism** 与 **iOS Simulator** 沿用 **§13**；**Ubuntu `26.04 ARM64` Wayland** 与 **Android 15 AVD** 沿用 **§14**（`gates-linux` 容器与 `android-ndk` NDK 冒烟已于 Station 1 通过，但不替代活体合成器/AVD 运行）。
 - **门禁与分级口径**：**`Final Post-Docs Gate: pending`**（于本 docs 提交时）；维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**；`napi-ohos`/`napi-derive-ohos` 登记、Wayland GPU `SceneDirect`、物理硅片与商业 AGC 签收仍开放。
+
+---
+
+## 16. Wave 35 — 发布就绪门禁、`crates.io` 打包校验与 `local-ci.sh` 收敛（`d46038d` / `5b7bcda` / `2738de2` / `df80111`）
+
+> **审查与关联文档**：Wave 35A（`d46038d`：[Wave 35 计划文档](../superpowers/plans/2026-12-30-wave-35-release-readiness-packaging-and-signoff.md)）→ 35B（`5b7bcda`：新增 `scripts/check-release.sh`、对齐工作流/元数据并起草 [`RELEASE-READINESS-V0.1.md`](../acceptance/RELEASE-READINESS-V0.1.md)）→ 35B-Fix（`2738de2`：`grep` 失败即闭环与离线 `cargo metadata`，独立复审 **`APPROVE`**，`0 Critical / 0 Important`）→ 35C-Fix（`df80111`：`--exclude-lockfile`，`+2/-1`）。以下本地 CI、打包与模拟/容器验证数据**不构成**物理真机硅片或商业 AGC 签收（**not 8/8 GA; `pending-physical-board / pending-commercial-agc`**）。
+
+### Station 1：`bash scripts/check-release.sh`（`df80111`，exit `0`，`43s`）
+
+| 检查项 | 状态 | 实测结果 |
+| --- | :---: | --- |
+| **1/6** OSS Governance & Agent Discovery | `PASS` | `8` 个治理文件非空；`.well-known/skills/index.json` `11` 个 skill 路径全部存在；`action.yml` YAML 合法（`name=forma-test`）；`AGENTS.md=2,841/3,000` 字符；`forma-kernel=8,457/15,000` LOC |
+| **2/6** Dependency License & Isolation | `PASS` | 审计 `284` 个依赖包（`missing=0`, `rejected=0`, `uniffi=0`, `mpl=0`, `dual_notes=1`: `self_cell 1.3.0: Apache-2.0 OR GPL-2.0-only`）；根 `Cargo.lock` `uniffi=0` |
+| **3/6** Topological `crates.io` Tarball Packaging（`--exclude-lockfile`） | `PASS` | `11` 个核心 crate 全部 `< 10,485,760 B`，总计 **`3,180,511 B`**；独立编译校验 `cargo package --offline --allow-dirty -p forma-kernel` PASS（`22` files, `77.4 KiB` compressed, `0.22s`） |
+| **4/6** Flagship Release Budget & HIL | `PASS` | `apps/forma-inspect`（`Cargo.toml` 已设 `strip = "symbols"`）`pre_strip_bytes=3,447,968`, `stripped=3,448,000`（`+32 B` macOS `strip` Mach-O padding/re-sign，`< 8,388,608`，`0` 编译警告，`31.64s`）；HIL `python3 -m unittest discover -s apps/forma-hmi-twin/hil -v`：`Ran 5 tests in 3.227s — OK (skipped=1)`（`4 passed`, `1` honest skip `pending-native-build`） |
+| **5/6** DX CLI User-Journey Smoke | `PASS` | `forma test --matrix-dlp`（`84 runs across 7 DLPs, 0 violations`）；`forma arch-lint`（`clean (11 crates checked, 0 violations)`）；`forma codegen-ir --check` OK；`forma new release-smoke` + `forma add settings-shell --no-verify`（`5 files`，已由 trap 清理） |
+| **6/6** `v1.0` Contract Freeze | `PASS` | `forma-parity::v1_contract_freeze`：`8 passed; 0 failed; 0 ignored`（`0.46s`） |
+| **卫生检查** | `PASS` | 干净 `git status -sb`，精确 `4` 个受跟踪 `Cargo.lock`，`0` 个残留临时目录 |
+
+**11 核心 crate `.crate` 精确字节数（`df80111`，总计 `3,180,511 B`）**：
+
+| Crate | `.crate` 字节数 | Crate | `.crate` 字节数 |
+| --- | ---: | --- | ---: |
+| `forma-kernel-0.1.0.crate` | `79,197` | `forma-platform-0.1.0.crate` | `290,692` |
+| `forma-layout-0.1.0.crate` | `21,129` | `forma-rust-dsl-0.1.0.crate` | `159,755` |
+| `forma-text-0.1.0.crate` | `1,889,352` | `forma-runtime-ts-0.1.0.crate` | `38,056` |
+| `forma-render-0.1.0.crate` | `70,683` | `forma-ax-0.1.0.crate` | `153,179` |
+| `forma-design-0.1.0.crate` | `107,099` | `forma-cli-0.1.0.crate` | `132,410` |
+| `forma-runtime-0.1.0.crate` | `238,959` | **总计（11 crates）** | **`3,180,511`** |
+
+### Station 2：全量 `bash scripts/local-ci.sh`（未传 `--skip-*`，`df80111`，exit `0`，`186s` / `3m6s`）
+
+| 阶段 | 状态 | 耗时 | 关键输出 |
+| --- | :---: | :---: | --- |
+| `lint` | `PASS` | `1s` | `actionlint` OK、`shellcheck -S warning` `9` 脚本 OK、`AGENTS.md 2,841/3,000`、`forma-kernel 8,457/15,000`、`uniffi 0` |
+| `gates-macos` | `PASS` | `93s` | `gate.sh` PASS（workspace `57` suites `1,473/0`、`forma-render --features gpu` `49/0`、`g2` 可复现构建 PASS、治理审计冒烟 `records=1, segments=1, chain=valid`）；`forma-platform` lib `181/0`、`backdrop 2/0`、`macos_ime 3/0`；`forma-design 107/0`；`forma-text 33/0`；`check-ios-sim` default（`swift test 8/0`、Swift 6 typecheck、`aarch64-apple-ios-sim` check）；`forma-ts 6/0` |
+| `gates-linux` | `PASS` | `57s` | `SUMMARY: rc1=0 rc2=0 rc3=0 rc4=0 rc5=0 rc6=0 rc7=0 rc8=0`；`61` suites `1,715/0`（workspace `1,429/0`、`forma-platform linux-wayland,fbdev` `146/0`、`forma-render --features gpu` OK [`rc3`]、`workbench`/`hmi-twin`/`inspect` `--features linux-wayland` OK [`rc4`–`rc6`]、`design 107/0`、`text 33/0`） |
+| `android-ndk` | `PASS` | `8s` | `NDK=27.2.12479018 API=24`, `check-android: OK` |
+| `cross-check` | `PASS` | `20s` | `23 crate-slots × 5` 平台检查线（含 `linux-gnu gtk-ffi (podman)`） |
+| `standalone` | `PASS` | `7s` | `22` suites `132/0`（`inspect 44`、`hmi-twin console 17 / device 15`、`ohos-napi 9`、`uniffi 29`、`mcu 9`、`rpi 9`） |
+| `embedded` | `PASS` | `0s` | `3` 个目标（`thumbv8m.main-none-eabihf`、`thumbv7em-none-eabihf`、`riscv32imac-unknown-none-elf`），每目标 `4` 个 `.rlib` 产物；`[embedded] non-GNU size detected; reporting artifact byte lengths`（**`0` 个 BSD `size -t` 报错**） |
+
+- **告警与卫生**：**`0` Rust/clippy warnings**、**`0` Rust errors**、**`0` actionlint/shellcheck warnings**、**`0` BSD `size -t` errors**（仅 `1` 条非 Rust `npm warn Unknown env config "disturl"`）；干净 `git status -sb`，精确 `4` 个受跟踪 `Cargo.lock`，`0` 个本轮残留临时目录。
+
+### 实证发现（打包与发布镜像）与沿用边界
+
+- **离线打包与镜像经验（实测 Test B1）**：`--exclude-lockfile` 仅用于未发布兄弟 crate 的离线预发布打包校验（`scripts/check-release.sh` Check 3）；**真实执行 `cargo publish` 时切勿传 `--exclude-lockfile`**。若维护者本机 Cargo 配置将 `crates-io` 替换为镜像（如 `ustc`），发布时须显式传 `--registry crates-io`。
+- **沿用基线与诚实边界**：活体 **HarmonyOS NEXT / iOS Simulator / Android 15 AVD / Ubuntu Wayland / Windows 11 Prism / Web E2E** 实测结果沿用 **Wave 32–34（§13–§15）**；本波未重跑活体虚拟机/模拟器，亦未执行 `git push` / PR / `git tag` / `cargo publish`。状态维持 **not 8/8 GA; `pending-physical-board / pending-commercial-agc`**。
