@@ -2419,7 +2419,7 @@ fn query_telemetry_reports_structural_memory_watermark() {
         field(memory, "retained_scene_bytes"),
         PayloadValue::Num(_)
     ));
-    assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Null);
+    assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Num(0.0));
 }
 
 // E-M8:默认令牌集下强调色按钮的焦点环按 EI-04 回退取色,审计保持合格。

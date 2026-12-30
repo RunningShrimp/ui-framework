@@ -938,9 +938,27 @@ impl GpuBackend {
     }
 }
 
+impl GpuBackend {
+    /// Live `wgpu` GPU bytes allocated by offscreen, staging, and Dual-Kawase blur resources.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        let offscreen = self.offscreen.as_ref().map_or(0u64, |t| {
+            crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
+        });
+        let staging = self.staging.as_ref().map_or(0u64, wgpu::Buffer::size);
+        offscreen
+            .saturating_add(staging)
+            .saturating_add(self.blur.allocated_bytes())
+    }
+}
+
 impl forma_kernel::RenderBackend for GpuBackend {
     fn backend_kind(&self) -> forma_kernel::BackendKind {
         forma_kernel::BackendKind::WgpuGpu
+    }
+
+    fn gpu_memory_bytes(&self) -> Option<u64> {
+        Some(self.allocated_bytes())
     }
 
     fn capabilities(&self) -> forma_kernel::RenderCapabilities {
@@ -1835,5 +1853,39 @@ mod tests {
         let native_no_gles = selected_backends(false, false);
         assert_eq!(native_no_gles, wgpu::Backends::PRIMARY);
         assert!(!native_no_gles.contains(wgpu::Backends::GL));
+    }
+
+    #[test]
+    fn gpu_backend_allocated_bytes_reports_live_vram() {
+        use forma_kernel::RenderBackend;
+
+        if !super::gpu_available() {
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        assert_eq!(gpu.allocated_bytes(), 0);
+        assert_eq!(gpu.gpu_memory_bytes(), Some(0));
+
+        let frame = forma_kernel::RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![forma_kernel::SceneItem::Rect {
+                rect: forma_kernel::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                rgba: [10, 20, 30, 255],
+                clip: None,
+            }],
+        };
+        gpu.submit_frame(&frame).expect("submit");
+        let allocated = gpu.allocated_bytes();
+        let min_expected = 64u64 * 64 * 4 * 2;
+        assert!(
+            allocated >= min_expected,
+            "expected offscreen + staging >= {min_expected}, got {allocated}"
+        );
+        assert_eq!(gpu.gpu_memory_bytes(), Some(allocated));
     }
 }

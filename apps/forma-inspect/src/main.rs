@@ -122,6 +122,48 @@ fn print_usage() {
     );
 }
 
+fn backend_label(kind: forma_kernel::BackendKind) -> &'static str {
+    match kind {
+        forma_kernel::BackendKind::WgpuGpu => "wgpu_gpu",
+        forma_kernel::BackendKind::VelloCpuHeadless => "cpu",
+        forma_kernel::BackendKind::Custom => "custom",
+    }
+}
+
+fn current_rss_mb() -> f32 {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return 0.0;
+    }
+    let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") else {
+        return 0.0;
+    };
+    let Some(kib) = text
+        .lines()
+        .find(|line| line.starts_with("Rss:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<f64>().ok())
+    else {
+        return 0.0;
+    };
+    (kib / 1024.0) as f32
+}
+
+fn sync_engine_telemetry(engine: &FrameEngine, state: &mut InspectAppState) {
+    let mem = engine.memory_watermark();
+    state.session.frame_ms = engine.telemetry().frame_last_ns() as f32 / 1_000_000.0;
+    state.session.rss_mb = current_rss_mb();
+    state.session.gpu_bytes = mem.gpu_bytes.unwrap_or(0);
+    state.session.backend = backend_label(mem.backend).to_owned();
+    state.session.profiler = engine.profiler_snapshot();
+    state.session.node_count = engine.ax().len();
+    #[cfg(feature = "mcp")]
+    {
+        let snap =
+            forma_ax::render_compact_from(engine.tree(), engine.ax(), None, |n| engine.hit_rect(n));
+        state.session.tokens_used = snap.token_estimate();
+    }
+}
+
 fn run_headless_demo(width: f32, height: f32) -> Result<String, FormaError> {
     let mut state = InspectAppState::demo()?;
     state.viewport_width = width;
@@ -130,6 +172,7 @@ fn run_headless_demo(width: f32, height: f32) -> Result<String, FormaError> {
     let graph = ReactiveGraph::new();
     let mounted = mount_inspect_app(&mut engine, &state)?;
     let _report = engine.tick(&graph, mounted.root)?;
+    sync_engine_telemetry(&engine, &mut state);
 
     #[cfg(feature = "mcp")]
     let (anchors, tokens, violations) = {
@@ -146,8 +189,14 @@ fn run_headless_demo(width: f32, height: f32) -> Result<String, FormaError> {
     let (anchors, tokens, violations) = (mounted.semantics.len() as u32, 0u32, 0usize);
 
     Ok(format!(
-        "forma-inspect headless OK | mode={:?} | anchors={anchors} | tokens={tokens} | ei_violations={violations}",
-        state.responsive_mode()
+        "forma-inspect headless OK | mode={:?} | anchors={anchors} | tokens={tokens} | ei_violations={violations} | frame_ms={:.3} | backend={} | gpu_bytes={} | reactive_evals={} | render_batches={} | draw_calls={}",
+        state.responsive_mode(),
+        state.session.frame_ms,
+        state.session.backend,
+        state.session.gpu_bytes,
+        state.session.profiler.reactive_eval_count,
+        state.session.profiler.render_batches,
+        state.session.profiler.draw_calls,
     ))
 }
 
@@ -306,6 +355,7 @@ fn run_self_mcp(
     let graph = ReactiveGraph::new();
     let mounted = mount_inspect_app(&mut engine, &state)?;
     let _ = engine.tick(&graph, mounted.root)?;
+    sync_engine_telemetry(&engine, &mut state);
 
     let started = Instant::now();
     let mut polls = 0usize;
@@ -346,14 +396,60 @@ fn run_self_mcp(
     )
 ))]
 mod inspect_gui {
+    use forma_inspect::ui::overlay_pane::active_layer_summary;
     use forma_inspect::ui::{InspectAppState, mount_inspect_app};
-    use forma_kernel::{FormaError, PixelBuffer, ReactiveGraph};
+    use forma_kernel::{FormaError, NodeId, PixelBuffer, ReactiveGraph, Role};
     use forma_layout::Size;
     use forma_render::CpuBackend;
     use forma_runtime::FrameEngine;
     use forma_rust_dsl::Mounted;
 
-    use crate::{MAX_DIM, MIN_WINDOW_DIM};
+    use crate::{MAX_DIM, MIN_WINDOW_DIM, sync_engine_telemetry};
+
+    #[cfg(feature = "mcp")]
+    type OverlayTag = (String, [i32; 4], bool);
+
+    #[derive(Default)]
+    struct TelemetryLabelIds {
+        overlay_frame: Option<NodeId>,
+        status_frame: Option<NodeId>,
+        status_rss: Option<NodeId>,
+        status_nodes: Option<NodeId>,
+        status_tokens: Option<NodeId>,
+        status_backend_gpu: Option<NodeId>,
+        profiler_backend_gpu: Option<NodeId>,
+        profiler_reactive: Option<NodeId>,
+        profiler_render: Option<NodeId>,
+    }
+
+    impl TelemetryLabelIds {
+        fn resolve(engine: &FrameEngine) -> Self {
+            let mut ids = Self::default();
+            engine.leaf_texts().for_each(|node, leaf| {
+                let text = leaf.content.as_str();
+                if text.starts_with("Frame ") && text.contains(" | ") {
+                    ids.overlay_frame = Some(node);
+                } else if text.starts_with("Frame ") {
+                    ids.status_frame = Some(node);
+                } else if text.starts_with("RSS ") {
+                    ids.status_rss = Some(node);
+                } else if text.starts_with("Nodes ") {
+                    ids.status_nodes = Some(node);
+                } else if text.starts_with("Tokens ") {
+                    ids.status_tokens = Some(node);
+                } else if text.contains(" GPU ") && text.ends_with('B') {
+                    ids.status_backend_gpu = Some(node);
+                } else if text.starts_with("Backend: ") {
+                    ids.profiler_backend_gpu = Some(node);
+                } else if text.starts_with("Reactive: ") {
+                    ids.profiler_reactive = Some(node);
+                } else if text.starts_with("Render: ") {
+                    ids.profiler_render = Some(node);
+                }
+            });
+            ids
+        }
+    }
 
     fn backend_dims(width: u32, height: u32) -> (u16, u16) {
         let bw = u16::try_from(width.max(1)).unwrap_or(u16::MAX);
@@ -374,38 +470,12 @@ mod inspect_gui {
 
     /// Persistent `FrameEngine` + `CpuBackend` session for interactive `Forma-Inspect` GUI frames.
     pub(super) struct InspectGuiSession {
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "windows",
-            all(
-                target_os = "linux",
-                not(target_env = "ohos"),
-                feature = "linux-wayland"
-            )
-        ))]
         state: InspectAppState,
         engine: FrameEngine,
         mounted: Mounted,
         graph: ReactiveGraph,
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "windows",
-            all(
-                target_os = "linux",
-                not(target_env = "ohos"),
-                feature = "linux-wayland"
-            )
-        ))]
+        telemetry_labels: TelemetryLabelIds,
         width: u32,
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "windows",
-            all(
-                target_os = "linux",
-                not(target_env = "ohos"),
-                feature = "linux-wayland"
-            )
-        ))]
         height: u32,
     }
 
@@ -426,46 +496,153 @@ mod inspect_gui {
             let mounted = mount_inspect_app(&mut engine, &state)?;
             let graph = ReactiveGraph::new();
             let _ = engine.tick(&graph, mounted.root)?;
-            Ok(Self {
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    all(
-                        target_os = "linux",
-                        not(target_env = "ohos"),
-                        feature = "linux-wayland"
-                    )
-                ))]
+            let telemetry_labels = TelemetryLabelIds::resolve(&engine);
+            let mut session = Self {
                 state,
                 engine,
                 mounted,
                 graph,
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    all(
-                        target_os = "linux",
-                        not(target_env = "ohos"),
-                        feature = "linux-wayland"
-                    )
-                ))]
+                telemetry_labels,
                 width,
-                #[cfg(any(
-                    target_os = "macos",
-                    target_os = "windows",
-                    all(
-                        target_os = "linux",
-                        not(target_env = "ohos"),
-                        feature = "linux-wayland"
-                    )
-                ))]
                 height,
-            })
+            };
+            session.sync_live_telemetry();
+            if session.apply_telemetry_labels() {
+                // Rasterize updated live labels without overwriting primary-frame metrics.
+                let _ = session.engine.tick(&session.graph, session.mounted.root)?;
+            }
+            Ok(session)
+        }
+
+        fn sync_live_telemetry(&mut self) {
+            sync_engine_telemetry(&self.engine, &mut self.state);
+        }
+
+        fn apply_telemetry_labels(&mut self) -> bool {
+            let s = &self.state.session;
+            let updates = [
+                (
+                    self.telemetry_labels.overlay_frame,
+                    format!(
+                        "Frame {:.1} ms | {}x{} | layers: {}",
+                        s.frame_ms,
+                        self.state.viewport_width as u32,
+                        self.state.viewport_height as u32,
+                        active_layer_summary(self.state.overlays),
+                    ),
+                ),
+                (
+                    self.telemetry_labels.status_frame,
+                    format!("Frame {:.1}ms", s.frame_ms),
+                ),
+                (
+                    self.telemetry_labels.status_rss,
+                    format!("RSS {:.1}MB", s.rss_mb),
+                ),
+                (
+                    self.telemetry_labels.status_nodes,
+                    format!("Nodes {}/{}", s.node_count, s.node_budget),
+                ),
+                (
+                    self.telemetry_labels.status_tokens,
+                    format!("Tokens {}/{}", s.tokens_used, s.token_budget),
+                ),
+                (
+                    self.telemetry_labels.status_backend_gpu,
+                    format!("{} GPU {}B", s.backend, s.gpu_bytes),
+                ),
+                (
+                    self.telemetry_labels.profiler_backend_gpu,
+                    format!("Backend: {} | GPU: {} B", s.backend, s.gpu_bytes),
+                ),
+                (
+                    self.telemetry_labels.profiler_reactive,
+                    format!(
+                        "Reactive: {} evals / {} us",
+                        s.profiler.reactive_eval_count, s.profiler.reactive_duration_us
+                    ),
+                ),
+                (
+                    self.telemetry_labels.profiler_render,
+                    format!(
+                        "Render: {} batches / {} draws",
+                        s.profiler.render_batches, s.profiler.draw_calls
+                    ),
+                ),
+            ];
+            let mut changed = false;
+            for (slot, next_text) in updates {
+                let Some(node) = slot else {
+                    continue;
+                };
+                let style = self.engine.leaf_text(node).and_then(|leaf| {
+                    (leaf.content != next_text).then_some((
+                        leaf.font_size,
+                        leaf.weight,
+                        leaf.line_height_px,
+                    ))
+                });
+                if let Some((font_size, weight, line_height_px)) = style {
+                    self.engine.set_leaf_text(
+                        node,
+                        next_text.clone(),
+                        font_size,
+                        weight,
+                        line_height_px,
+                    );
+                    let _ = self.engine.register_ax(node, Role::Text, next_text);
+                    changed = true;
+                }
+            }
+            changed
         }
 
         pub(super) fn render_frame(&mut self) -> Result<PixelBuffer, FormaError> {
             let _ = self.engine.tick(&self.graph, self.mounted.root)?;
+            self.sync_live_telemetry();
+            if self.apply_telemetry_labels() {
+                // Rasterize updated live labels without overwriting primary-frame metrics.
+                let _ = self.engine.tick(&self.graph, self.mounted.root)?;
+            }
             self.engine.readback_rgba(None)
+        }
+
+        #[cfg(feature = "mcp")]
+        fn collect_overlay_inputs(&self) -> (Vec<[i32; 4]>, Vec<OverlayTag>) {
+            let snap =
+                forma_ax::render_compact_from(self.engine.tree(), self.engine.ax(), None, |n| {
+                    self.engine.hit_rect(n)
+                });
+            let mut hit_rects = Vec::new();
+            let mut tags = Vec::new();
+            for entry in snap.nodes {
+                if let Some(rect) = self.engine.hit_rect(entry.node)
+                    && rect[2] > 0
+                    && rect[3] > 0
+                {
+                    let missing_name = entry.name.trim().is_empty();
+                    hit_rects.push(rect);
+                    tags.push((format!("@e{}", entry.eid), rect, missing_name));
+                }
+            }
+            (hit_rects, tags)
+        }
+
+        #[cfg(feature = "mcp")]
+        pub(super) fn render_frame_with_overlay(&mut self) -> Result<PixelBuffer, FormaError> {
+            let base = self.render_frame()?;
+            let (hit_rects, tags) = self.collect_overlay_inputs();
+            Ok(forma_inspect::ui::overlay_pane::render_overlay_buffer(
+                &base,
+                self.state.overlays,
+                &hit_rects,
+                &tags,
+            ))
+        }
+
+        #[cfg(all(test, feature = "mcp"))]
+        pub(super) fn session_state(&self) -> &forma_inspect::domain::SessionState {
+            &self.state.session
         }
 
         #[cfg(test)]
@@ -723,6 +900,9 @@ mod inspect_gui {
                 win: WindowId,
                 session: &mut InspectGuiSession,
             ) -> Result<(), FormaError> {
+                #[cfg(feature = "mcp")]
+                let frame = session.render_frame_with_overlay()?;
+                #[cfg(not(feature = "mcp"))]
                 let frame = session.render_frame()?;
                 self.maybe_save_snapshot(&frame)?;
                 surface
@@ -1083,5 +1263,25 @@ mod tests {
             laid_out > 0,
             "expected laid-out AX hit rects immediately after mount before render_frame (total={total}, laid_out={laid_out})"
         );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn inspect_overlay_pane_renders_non_empty_pixels() {
+        let mut session = inspect_gui::InspectGuiSession::mount(320, 320).unwrap();
+        let raw = session.render_frame().unwrap();
+        let overlaid = session.render_frame_with_overlay().unwrap();
+
+        assert_eq!(overlaid.width, 320);
+        assert_eq!(overlaid.height, 320);
+        assert!(!overlaid.rgba.is_empty());
+        assert_ne!(
+            overlaid.rgba, raw.rgba,
+            "overlay pane must paint visible strokes atop raw framebuffer"
+        );
+        let sess = session.session_state();
+        assert_eq!(sess.gpu_bytes, 0);
+        assert_eq!(sess.backend, "cpu");
+        assert!(sess.profiler.render_batches > 0);
     }
 }

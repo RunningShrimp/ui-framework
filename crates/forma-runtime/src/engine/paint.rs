@@ -831,6 +831,7 @@ impl FrameEngine {
         }
         self.refresh_glyphs();
         let scene = self.record_scene(root)?;
+        self.last_render_batches = count_render_batches(&scene.items);
         let prev_items = self
             .last_scene
             .as_ref()
@@ -902,6 +903,7 @@ impl FrameEngine {
                 .as_ref()
                 .map_or(0, |s| std::mem::size_of_val(s.items.as_slice()) as u64),
             backend: self.backend.backend_kind(),
+            gpu_bytes: self.backend.gpu_memory_bytes(),
         }
     }
 
@@ -954,4 +956,45 @@ impl FrameEngine {
             protected_nodes: self.protected_nodes.len(),
         }
     }
+}
+
+fn clip_bits(clip: Option<Rect>) -> Option<[u32; 4]> {
+    clip.map(|r| {
+        [
+            r.x.to_bits(),
+            r.y.to_bits(),
+            r.width.to_bits(),
+            r.height.to_bits(),
+        ]
+    })
+}
+
+fn count_render_batches(items: &[SceneItem]) -> u32 {
+    if items.is_empty() {
+        return 0;
+    }
+    let mut batches = 0u32;
+    let mut prev_key: Option<(core::mem::Discriminant<SceneItem>, Option<[u32; 4]>)> = None;
+    for item in items {
+        let clip = match item {
+            SceneItem::PushLayer { .. } | SceneItem::PopLayer => {
+                batches = batches.saturating_add(1);
+                prev_key = None;
+                continue;
+            }
+            SceneItem::Rect { clip, .. }
+            | SceneItem::Path { clip, .. }
+            | SceneItem::RoundedRect { clip, .. }
+            | SceneItem::BoxShadow { clip, .. }
+            | SceneItem::BackdropBlur { clip, .. }
+            | SceneItem::Image { clip, .. }
+            | SceneItem::GlyphRun { clip, .. } => *clip,
+        };
+        let key = (core::mem::discriminant(item), clip_bits(clip));
+        if prev_key != Some(key) {
+            batches = batches.saturating_add(1);
+            prev_key = Some(key);
+        }
+    }
+    batches
 }

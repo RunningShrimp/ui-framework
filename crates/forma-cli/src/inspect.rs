@@ -1,7 +1,7 @@
 //! `forma inspect`: `@eN` compact semantic snapshot and incremental diff via `forma/inspect_tree`.
 
 use forma_ax::TOOL_INSPECT_TREE;
-use forma_ax::compact::{CompactProjector, MAX_COMPACT_NODES, render_compact_from};
+use forma_ax::compact::{CompactDiff, CompactProjector, MAX_COMPACT_NODES};
 use forma_design::{ControlKind, TriggerIntent};
 use forma_kernel::{ColorRole, FormaError, InsertPos, NodeId, ReactiveGraph, Role};
 use forma_runtime::{FrameEngine, Size};
@@ -29,7 +29,7 @@ pub struct InspectConfig {
     pub target: AttachTarget,
     /// Query incremental diff via `forma/inspect_tree` (`{"diff": true}`) without mutating state.
     pub diff: bool,
-    /// Retained CLI compatibility field; `forma/inspect_tree` diffs against the server's last snapshot.
+    /// Filter semantic delta strictly to node generations > since_gen (0 = full snapshot / disabled).
     pub since_gen: u64,
     /// Emit live semantic watch update via `forma/inspect_tree` (`{"diff": true}`).
     pub watch: bool,
@@ -193,11 +193,44 @@ pub fn run_inspect(config: &InspectConfig) -> Result<String, CliError> {
 fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, CliError> {
     let (engine, _root) = build_story(story_id, config.max_nodes)
         .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    let (mode, body) = if config.diff || config.watch {
-        let mut projector = CompactProjector::default();
-        let _ = projector.snapshot_from(engine.tree(), engine.ax(), None, |node| {
-            engine.hit_rect(node)
-        });
+    let mut projector = CompactProjector::default();
+    let initial = projector.snapshot_from(engine.tree(), engine.ax(), None, |node| {
+        engine.hit_rect(node)
+    });
+    let current_gen = projector.current_gen();
+    let (mode, body, reset_required, removed_count) = if config.since_gen > 0 {
+        let delta = projector.delta_since(config.since_gen);
+        let removed_count = delta.removed.len();
+        let text = if delta.reset_required {
+            if config.json {
+                String::new()
+            } else {
+                format!(
+                    "reset_required (since_gen={}, current_gen={})",
+                    config.since_gen, delta.current_gen
+                )
+            }
+        } else if delta.nodes.is_empty() && delta.removed.is_empty() {
+            if config.json {
+                String::new()
+            } else {
+                "no changes".into()
+            }
+        } else {
+            CompactDiff {
+                added: delta.nodes,
+                removed: delta.removed,
+                changed: Vec::new(),
+            }
+            .render()
+        };
+        (
+            if config.watch { "watch" } else { "diff" },
+            text,
+            delta.reset_required,
+            removed_count,
+        )
+    } else if config.diff || config.watch {
         // Never fabricate state mutations during inspect --diff.
         let projection = projector.snapshot_from(engine.tree(), engine.ax(), None, |node| {
             engine.hit_rect(node)
@@ -207,18 +240,19 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
             .map(|d| d.render())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "no changes".into());
-        (if config.watch { "watch" } else { "diff" }, text)
+        (if config.watch { "watch" } else { "diff" }, text, false, 0)
     } else {
-        let snapshot = render_compact_from(engine.tree(), engine.ax(), None, |node| {
-            engine.hit_rect(node)
-        });
-        ("snapshot", snapshot.render())
+        ("snapshot", initial.snapshot.render(), false, 0)
     };
     if config.json {
         Ok(json!({
             "story": story_id,
             "mode": mode,
             "node_count": engine.ax().len(),
+            "removed_count": removed_count,
+            "since_gen": config.since_gen,
+            "current_gen": current_gen,
+            "reset_required": reset_required,
             "output": body,
             "boundary": UI_STATE_BOUNDARY,
         })
@@ -229,20 +263,54 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
 }
 
 fn run_attached_inspect(config: &InspectConfig, target: &AttachTarget) -> Result<String, CliError> {
-    let (mode, result) = if config.diff || config.watch {
-        let res = send_tool_call(target, TOOL_INSPECT_TREE, json!({ "diff": true }))?;
+    let (mode, result) = if config.diff || config.watch || config.since_gen > 0 {
+        let args = if config.since_gen > 0 {
+            json!({ "diff": config.diff || config.watch, "since_gen": config.since_gen })
+        } else {
+            json!({ "diff": true })
+        };
+        let res = send_tool_call(target, TOOL_INSPECT_TREE, args)?;
         (if config.watch { "watch" } else { "diff" }, res)
     } else {
         let res = send_resource_read(target, "forma://tree/compact")?;
         ("snapshot", res)
     };
     let unwrapped = unwrap_tool_json(&result);
-    let text = extract_text(&result, &unwrapped, mode);
+    let reset_required = unwrapped
+        .get("reset_required")
+        .or_else(|| result.get("reset_required"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let current_gen = unwrapped
+        .get("current_gen")
+        .or_else(|| result.get("current_gen"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let text = if !config.json && reset_required {
+        format!(
+            "reset_required (since_gen={}, current_gen={current_gen})",
+            config.since_gen
+        )
+    } else {
+        extract_text(&result, &unwrapped, mode)
+    };
     if config.json {
         Ok(json!({
             "mode": mode,
             "output": text,
             "diff": unwrapped.get("diff").cloned().unwrap_or(Value::Null),
+            "since_gen": unwrapped
+                .get("since_gen")
+                .or_else(|| result.get("since_gen"))
+                .cloned()
+                .unwrap_or_else(|| json!(config.since_gen)),
+            "current_gen": current_gen,
+            "reset_required": reset_required,
+            "removed_count": unwrapped
+                .get("removed_count")
+                .or_else(|| result.get("removed_count"))
+                .cloned()
+                .unwrap_or(Value::Null),
             "semantics_gen": unwrapped
                 .get("semantics_gen")
                 .or_else(|| result.get("semantics_gen"))
@@ -393,10 +461,15 @@ mod tests {
                     assert_eq!(rpc["method"], "tools/call");
                     assert_eq!(rpc["params"]["name"], TOOL_INSPECT_TREE);
                     assert_eq!(rpc["params"]["arguments"]["diff"], true);
+                    assert_eq!(rpc["params"]["arguments"]["since_gen"], 3);
                     let envelope = json!({
                         "untrusted_text": "+ @e9: { role: button, name: \"Applied\" }\n",
                         "diff": true,
                         "node_count": 1,
+                        "removed_count": 0,
+                        "current_gen": 4,
+                        "since_gen": 3,
+                        "reset_required": false,
                         "truncated": false,
                         "token_estimate": 10,
                         "boundary": UI_STATE_BOUNDARY,
@@ -434,8 +507,45 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["mode"], "diff");
         assert_eq!(parsed["diff"], true);
+        assert_eq!(parsed["since_gen"], 3);
+        assert_eq!(parsed["current_gen"], 4);
+        assert_eq!(parsed["reset_required"], false);
+        assert_eq!(parsed["removed_count"], 0);
         assert!(parsed["output"].as_str().unwrap().contains("Applied"));
         assert!(!out.contains("checked"), "{out}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn story_inspect_since_gen_future_sets_reset_required() {
+        let out = run_inspect(&InspectConfig {
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            since_gen: 99,
+            json: true,
+            max_nodes: 4,
+            ..InspectConfig::default()
+        })
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["since_gen"], 99);
+        assert_eq!(parsed["current_gen"], 1);
+        assert_eq!(parsed["reset_required"], true);
+        assert_eq!(parsed["output"], "");
+
+        let text = run_inspect(&InspectConfig {
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            since_gen: 99,
+            json: false,
+            max_nodes: 4,
+            ..InspectConfig::default()
+        })
+        .unwrap();
+        assert!(text.contains("reset_required"), "{text}");
     }
 }

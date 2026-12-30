@@ -111,6 +111,7 @@ pub use router::{
 };
 pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
+pub use telemetry::ProfilerSnapshot;
 pub use text_edit::MAX_EDIT_HISTORY;
 pub use visual::NodeTokenInfo;
 

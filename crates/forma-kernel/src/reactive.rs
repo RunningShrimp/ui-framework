@@ -208,6 +208,8 @@ struct GraphCore {
     depth: Cell<u32>,
     write_guard: Cell<Option<FramePhase>>,
     flushing: Cell<bool>,
+    /// Memo/Effect compute executions performed during the most recent `flush()`.
+    last_flush_evals: Cell<u64>,
     /// Monotonic creation counter so slot reuse never inverts Effect execution order.
     next_seq: Cell<u64>,
 }
@@ -237,6 +239,7 @@ impl GraphCore {
             depth: Cell::new(0),
             write_guard: Cell::new(None),
             flushing: Cell::new(false),
+            last_flush_evals: Cell::new(0),
             next_seq: Cell::new(0),
         }
     }
@@ -783,6 +786,10 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<()
     core.state.borrow_mut().path.push(key);
     let old_value = node.value.take();
     let ctx = context_of(core);
+    if core.flushing.get() {
+        core.last_flush_evals
+            .set(core.last_flush_evals.get().saturating_add(1));
+    }
     let outcome = run_compute(&mut node, old_value.as_deref(), &ctx);
     core.state.borrow_mut().path.pop();
     core.current.set(prev);
@@ -935,6 +942,7 @@ impl ReactiveGraph {
         };
         drop(stale_undo);
         self.core.flushing.set(true);
+        self.core.last_flush_evals.set(0);
         let _guard = FlushGuard { core: &self.core };
 
         let mut last_dirty: Vec<Rid> = Vec::new();
@@ -1009,6 +1017,12 @@ impl ReactiveGraph {
         };
         self.core.record_error(e.clone());
         Err(e)
+    }
+
+    /// Number of Memo/Effect compute executions performed during the most recent `flush()`.
+    #[must_use]
+    pub fn last_flush_eval_count(&self) -> u64 {
+        self.core.last_flush_evals.get()
     }
 
     /// 取走累积错误(宿主在帧末消费)。
@@ -2621,5 +2635,51 @@ mod tests {
         drop(root);
         assert_eq!(g.active_slot_count(), 0);
         assert!(g.core.state.borrow().deferred_dispose.is_empty());
+    }
+
+    #[test]
+    fn flush_eval_count_counts_diamond_memo_once() {
+        let g = ReactiveGraph::new();
+        let owner = g.owner();
+        let ctx = g.context();
+        let src = owner.signal(1i32).unwrap();
+        let s1 = src.clone();
+        let b = owner.memo(move |c| Ok(s1.get(c)? + 1)).unwrap();
+        let s2 = src.clone();
+        let c = owner.memo(move |c| Ok(s2.get(c)? * 2)).unwrap();
+        let b1 = b.clone();
+        let c1 = c.clone();
+        let d = owner.memo(move |c| Ok(b1.get(c)? + c1.get(c)?)).unwrap();
+        let observed = Rc::new(Cell::new(0i32));
+        let obs = observed.clone();
+        let d1 = d.clone();
+        let _eff = owner
+            .effect(move |c| {
+                obs.set(d1.get(c)?);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(observed.get(), 4);
+        assert_eq!(
+            g.last_flush_eval_count(),
+            4,
+            "B, C, D, and Effect must each evaluate once"
+        );
+
+        // Out-of-flush Memo read must not perturb last_flush_eval_count().
+        assert_eq!(d.get(&ctx).unwrap(), 4);
+        assert_eq!(g.last_flush_eval_count(), 4);
+
+        // Re-flushing with no dirty nodes records 0 evaluations.
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(g.last_flush_eval_count(), 0);
+
+        // Updating src recomputes B, C, D, and Effect once each again.
+        src.set(5).unwrap();
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(observed.get(), 16);
+        assert_eq!(g.last_flush_eval_count(), 4);
     }
 }

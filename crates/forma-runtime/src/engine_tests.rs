@@ -7991,3 +7991,84 @@ fn fold_posture_zero_hinge_rect_matches_none() {
     ));
     assert_eq!(engine.fold_posture(), v_hinge);
 }
+
+#[test]
+fn profiler_snapshot_tracks_reactive_evals_batches_and_reused_draw_calls() {
+    struct CountingBackend {
+        draws: u32,
+    }
+    impl RenderBackend for CountingBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::VelloCpuHeadless
+        }
+        fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+            forma_kernel::RenderCapabilities {
+                supports_readback: false,
+                max_layers: 8,
+            }
+        }
+        fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            self.draws = frame.items.len() as u32;
+            Ok(FrameStats {
+                raster_time_ns: 0,
+                draw_calls: self.draws,
+                gpu_time_ns: 0,
+            })
+        }
+        fn submit_frame_damaged(
+            &mut self,
+            frame: &RecordedSceneFrame,
+            _damage: &[Rect],
+        ) -> Result<FrameStats, FormaError> {
+            self.submit_frame(frame)
+        }
+        fn readback_rgba(
+            &mut self,
+            _region: Option<Rect>,
+        ) -> Result<forma_kernel::PixelBuffer, FormaError> {
+            Err(FormaError::InvalidOperation {
+                reason: String::from("unused"),
+            })
+        }
+        fn sample_luminance_stats(&self, _region: Rect) -> Option<forma_kernel::LuminanceStats> {
+            None
+        }
+    }
+
+    let mut engine = FrameEngine::new(viewport());
+    engine.set_backend(Box::new(CountingBackend { draws: 0 }));
+    let root = sample_tree(&mut engine);
+    for child in engine.tree().children(root).unwrap() {
+        engine.set_color(child, [10, 20, 30, 255]);
+    }
+    let graph = ReactiveGraph::new();
+    let owner = graph.owner();
+    let sig = owner.signal(1i32).unwrap();
+    let s1 = sig.clone();
+    let memo = owner.memo(move |c| Ok(s1.get(c)? + 10)).unwrap();
+    let m1 = memo.clone();
+    let _eff = owner
+        .effect(move |c| {
+            let _ = m1.get(c)?;
+            Ok(())
+        })
+        .unwrap();
+
+    engine.tick(&graph, root).unwrap();
+    let first: ProfilerSnapshot = engine.profiler_snapshot();
+    assert_eq!(first.reactive_eval_count, 2);
+    assert!(first.render_batches > 0);
+    assert!(first.draw_calls > 0);
+    assert_eq!(
+        engine.memory_watermark().backend,
+        BackendKind::VelloCpuHeadless
+    );
+    assert_eq!(engine.memory_watermark().gpu_bytes, None);
+
+    // Unchanged frame reuses scene -> draw_calls is 0 while render_batches is preserved.
+    engine.tick(&graph, root).unwrap();
+    let reused = engine.profiler_snapshot();
+    assert_eq!(reused.reactive_eval_count, 0);
+    assert_eq!(reused.render_batches, first.render_batches);
+    assert_eq!(reused.draw_calls, 0);
+}

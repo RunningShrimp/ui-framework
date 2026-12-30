@@ -37,6 +37,24 @@ fn is_empty_diff(diff: &CompactDiff) -> bool {
     diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty()
 }
 
+fn param_since_gen(map: &BTreeMap<String, PayloadValue>) -> Result<Option<u64>, FormaError> {
+    let Some(raw) = map.get("since_gen") else {
+        return Ok(None);
+    };
+    let PayloadValue::Num(v) = raw else {
+        return Err(denied("`since_gen` must be a non-negative integer"));
+    };
+    if !v.is_finite() || *v < 0.0 || v.fract() != 0.0 {
+        return Err(denied("`since_gen` must be a non-negative integer"));
+    }
+    let n = if *v >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        *v as u64
+    };
+    Ok(Some(n))
+}
+
 /// `forma/inspect_tree` (read-only over `&FrameEngine`).
 pub(crate) fn inspect_tree(
     projector: &mut CompactProjector,
@@ -46,6 +64,7 @@ pub(crate) fn inspect_tree(
     let map = as_map(payload)?;
     let diff_wanted = param_bool(map, "diff");
     let interactive_only = param_bool(map, "interactive_only");
+    let since_gen = param_since_gen(map)?;
     let scoped = match map.get("root") {
         Some(PayloadValue::Str(target)) => {
             let node = node_for_eid(engine, parse_eid(target)?)?;
@@ -59,8 +78,65 @@ pub(crate) fn inspect_tree(
         Some(_) => return Err(denied("`root` must be \"@eN\"")),
         None => None,
     };
+    if since_gen.is_some() && scoped.is_some() {
+        return Err(denied("`since_gen` cannot be combined with `root`"));
+    }
+    if let Some(req_gen) = since_gen
+        && req_gen > 0
+    {
+        let projection =
+            projector.snapshot_from(engine.tree(), engine.ax(), None, |n| engine.hit_rect(n));
+        let mut delta = projector.delta_since(req_gen);
+        if interactive_only {
+            delta.nodes.retain(|e| e.role.is_interactive());
+            delta.removed.retain(|(_, r, _)| r.is_interactive());
+        }
+        let text = if delta.reset_required || (delta.nodes.is_empty() && delta.removed.is_empty()) {
+            String::new()
+        } else {
+            CompactDiff {
+                added: delta.nodes.clone(),
+                removed: delta.removed.clone(),
+                changed: Vec::new(),
+            }
+            .render()
+        };
+        let tokens = crate::compact::estimate_tokens(&text);
+        let mut out = untrusted(text);
+        out.insert(
+            "node_count".into(),
+            PayloadValue::Num(delta.nodes.len() as f64),
+        );
+        out.insert(
+            "removed_count".into(),
+            PayloadValue::Num(delta.removed.len() as f64),
+        );
+        out.insert(
+            "truncated".into(),
+            PayloadValue::Bool(projection.snapshot.truncated),
+        );
+        out.insert(
+            "token_estimate".into(),
+            PayloadValue::Num(f64::from(tokens)),
+        );
+        out.insert("diff".into(), PayloadValue::Bool(!delta.reset_required));
+        out.insert(
+            "current_gen".into(),
+            PayloadValue::Num(delta.current_gen as f64),
+        );
+        out.insert(
+            "since_gen".into(),
+            PayloadValue::Num(delta.since_gen as f64),
+        );
+        out.insert(
+            "reset_required".into(),
+            PayloadValue::Bool(delta.reset_required),
+        );
+        return Ok(PayloadValue::Map(out));
+    }
     // Keep incremental diff anchored to the full tree view; ignore `diff` when drilling down.
     let diff = diff_wanted && scoped.is_none();
+    let is_scoped = scoped.is_some();
     let (mut snapshot, diff_text) = match scoped {
         Some((_, node)) => (
             render_compact_from(engine.tree(), engine.ax(), Some(node), |n| {
@@ -109,6 +185,11 @@ pub(crate) fn inspect_tree(
         snapshot.selected = snapshot.nodes.len() as u32;
     }
     let text = diff_text.clone().unwrap_or_else(|| snapshot.render());
+    let token_estimate = if diff_text.is_some() {
+        crate::compact::estimate_tokens(&text)
+    } else {
+        snapshot.token_estimate()
+    };
     let mut out = untrusted(text);
     out.insert(
         "node_count".into(),
@@ -117,9 +198,20 @@ pub(crate) fn inspect_tree(
     out.insert("truncated".into(), PayloadValue::Bool(snapshot.truncated));
     out.insert(
         "token_estimate".into(),
-        PayloadValue::Num(f64::from(snapshot.token_estimate())),
+        PayloadValue::Num(f64::from(token_estimate)),
     );
     out.insert("diff".into(), PayloadValue::Bool(diff_text.is_some()));
+    if !is_scoped {
+        out.insert(
+            "current_gen".into(),
+            PayloadValue::Num(projector.current_gen() as f64),
+        );
+        out.insert("reset_required".into(), PayloadValue::Bool(false));
+    }
+    if since_gen == Some(0) {
+        out.insert("since_gen".into(), PayloadValue::Num(0.0));
+        out.insert("removed_count".into(), PayloadValue::Num(0.0));
+    }
     if let Some((target, _)) = scoped {
         out.insert("root".into(), PayloadValue::Str(target));
     }
@@ -288,7 +380,7 @@ pub(crate) fn parse_rss_bytes(text: &str) -> Option<u64> {
 fn backend_name(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::WgpuGpu => "wgpu_gpu",
-        BackendKind::VelloCpuHeadless => "vello_cpu_headless",
+        BackendKind::VelloCpuHeadless => "cpu",
         BackendKind::Custom => "custom",
     }
 }
@@ -429,8 +521,29 @@ pub(crate) fn query_telemetry(
         "retained_scene_bytes".into(),
         PayloadValue::Num(memory.retained_scene_bytes as f64),
     );
-    watermark.insert("gpu_bytes".into(), PayloadValue::Null);
+    let gpu_bytes = memory.gpu_bytes.unwrap_or(0);
+    watermark.insert("gpu_bytes".into(), PayloadValue::Num(gpu_bytes as f64));
     out.insert("memory".into(), PayloadValue::Map(watermark));
+
+    let prof = engine.profiler_snapshot();
+    let mut profiler = BTreeMap::new();
+    profiler.insert(
+        "reactive_eval_count".into(),
+        PayloadValue::Num(prof.reactive_eval_count as f64),
+    );
+    profiler.insert(
+        "reactive_duration_us".into(),
+        PayloadValue::Num(prof.reactive_duration_us as f64),
+    );
+    profiler.insert(
+        "render_batches".into(),
+        PayloadValue::Num(f64::from(prof.render_batches)),
+    );
+    profiler.insert(
+        "draw_calls".into(),
+        PayloadValue::Num(f64::from(prof.draw_calls)),
+    );
+    out.insert("profiler".into(), PayloadValue::Map(profiler));
     out.insert(
         "boundary".into(),
         PayloadValue::Str(UI_STATE_BOUNDARY.into()),

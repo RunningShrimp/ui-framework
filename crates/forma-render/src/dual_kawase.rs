@@ -307,6 +307,25 @@ impl DualKawasePipelines {
         self.pool.clear();
     }
 
+    /// Live GPU bytes allocated by blur mip pool, temporary textures, and uniform buffers.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let mut total = self.pool.bytes_used() as u64;
+        if let Some(t) = &self.overlay_tex {
+            total = total.saturating_add(rgba8_texture_bytes(t.width(), t.height()) as u64);
+        }
+        if let Some(t) = &self.orig_tex {
+            total = total.saturating_add(rgba8_texture_bytes(t.width(), t.height()) as u64);
+        }
+        for buf in &self.blur_uniforms {
+            total = total.saturating_add(buf.size());
+        }
+        for buf in &self.comp_uniforms {
+            total = total.saturating_add(buf.size());
+        }
+        total
+    }
+
     fn pool_texture(&mut self, device: &wgpu::Device, w: u32, h: u32, level: u32) -> wgpu::Texture {
         let key = (w.max(1), h.max(1), level);
         if let Some(tex) = self.pool.get(&key) {

@@ -25,9 +25,9 @@ pub use audit::{
     ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
 };
 pub use compact::{
-    CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
-    MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
-    render_compact_from, render_compact_with, render_diff,
+    CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, GenDelta, MAX_COMPACT_NODES,
+    MAX_COMPACT_TOKENS, MAX_REMOVED_GEN_HISTORY, MAX_SELECTED_REFS, Projection, is_anchor,
+    render_compact, render_compact_from, render_compact_with, render_diff,
 };
 #[cfg(windows)]
 pub use forma_platform::win32::{NamedPipeStream, connect_named_pipe};

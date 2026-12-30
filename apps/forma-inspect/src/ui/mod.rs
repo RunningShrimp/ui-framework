@@ -190,11 +190,6 @@ impl InspectAppState {
         let mut session = SessionState::default();
         session.begin_connect(crate::domain::TargetEndpoint::SelfLoopback);
         session.mark_live();
-        session.sse_hz = 24.0;
-        session.frame_ms = 2.1;
-        session.rss_mb = 22.4;
-        session.node_count = 6;
-        session.tokens_used = 420;
 
         let tree_roots = vec![TreeNodeRecord {
             eid: String::from("@e1"),

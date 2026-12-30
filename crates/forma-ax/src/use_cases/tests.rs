@@ -1079,3 +1079,148 @@ fn inspect_tree_interactive_only_updates_selected_count_and_diff() {
     assert!(text2.contains("共 1/2 节点"), "{text2}");
     assert!(!text2.contains("Updated Title"), "{text2}");
 }
+
+#[test]
+fn inspect_tree_since_gen_handles_removals_history_eviction_and_validation() {
+    let mut engine = FrameEngine::new(viewport());
+    let (root, b) = sample_tree(&mut engine);
+    engine.register_ax(root, Role::Heading, "Header").unwrap();
+    engine.register_ax(b, Role::Button, "Action").unwrap();
+    let graph = ReactiveGraph::new();
+    let _owner = graph.owner();
+    engine.tick(&graph, root).unwrap();
+
+    let mut server = AxServer::with_initialized_session();
+    let mut hitl = HitlLedger::default();
+    let mut actions = NullActions;
+
+    // Baseline since_gen = 0 returns full snapshot with no `+ ` delta prefix.
+    {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let p0 = map(&[("since_gen", PayloadValue::Num(0.0))]);
+        let r0 = server.call(&mut ctx, TOOL_INSPECT_TREE, &p0).unwrap();
+        let PayloadValue::Map(m0) = r0 else {
+            panic!("map expected");
+        };
+        assert_eq!(m0.get("current_gen"), Some(&PayloadValue::Num(1.0)));
+        assert_eq!(m0.get("since_gen"), Some(&PayloadValue::Num(0.0)));
+        assert_eq!(m0.get("reset_required"), Some(&PayloadValue::Bool(false)));
+        assert_eq!(m0.get("removed_count"), Some(&PayloadValue::Num(0.0)));
+        assert!(!str(&m0, "untrusted_text").starts_with("+ "));
+    }
+
+    // Rename interactive button; interactive_only delta returns it, omitting heading.
+    engine.register_ax(b, Role::Button, "Action 2").unwrap();
+    {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let p1 = map(&[
+            ("since_gen", PayloadValue::Num(1.0)),
+            ("interactive_only", PayloadValue::Bool(true)),
+        ]);
+        let r1 = server.call(&mut ctx, TOOL_INSPECT_TREE, &p1).unwrap();
+        let PayloadValue::Map(m1) = r1 else {
+            panic!("map expected");
+        };
+        assert_eq!(m1.get("current_gen"), Some(&PayloadValue::Num(2.0)));
+        assert_eq!(m1.get("reset_required"), Some(&PayloadValue::Bool(false)));
+        let t1 = str(&m1, "untrusted_text");
+        assert!(t1.contains("+ ") && t1.contains("Action 2"), "{t1}");
+        assert!(!t1.contains("Header"), "{t1}");
+    }
+
+    // Invalid since_gen values and combining with root must fail closed.
+    {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        assert!(
+            server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_TREE,
+                    &map(&[("since_gen", PayloadValue::Num(-1.0))]),
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_TREE,
+                    &map(&[("since_gen", PayloadValue::Num(1.5))]),
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_TREE,
+                    &map(&[
+                        ("since_gen", PayloadValue::Num(1.0)),
+                        ("root", PayloadValue::Str("@e1".into())),
+                    ]),
+                )
+                .is_err()
+        );
+    }
+
+    // Verify > MAX_REMOVED_GEN_HISTORY eviction triggers reset_required = true for old gen.
+    let mut projector = crate::compact::CompactProjector::default();
+    let mut nodes = Vec::new();
+    for i in 0..=(crate::compact::MAX_REMOVED_GEN_HISTORY + 5) {
+        let n = engine.create_node();
+        engine.insert_child(root, n, InsertPos::Append).unwrap();
+        engine
+            .register_ax(n, Role::Button, format!("Temp {i}"))
+            .unwrap();
+        let _ = projector.snapshot_from(engine.tree(), engine.ax(), None, |id| engine.hit_rect(id));
+        engine.unmount_subtree(n).unwrap();
+        let _ = projector.snapshot_from(engine.tree(), engine.ax(), None, |id| engine.hit_rect(id));
+        nodes.push(i);
+    }
+    let evicted = projector.delta_since(1);
+    assert!(
+        evicted.reset_required,
+        "evicted generation 1 must trigger reset_required"
+    );
+    assert!(evicted.nodes.is_empty() && evicted.removed.is_empty());
+
+    // Overflowing u64::MAX as f64 clamps safely and triggers reset_required.
+    {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let huge = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("since_gen", PayloadValue::Num(1e30))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(mh) = huge else {
+            panic!("map expected");
+        };
+        assert_eq!(mh.get("reset_required"), Some(&PayloadValue::Bool(true)));
+    }
+}

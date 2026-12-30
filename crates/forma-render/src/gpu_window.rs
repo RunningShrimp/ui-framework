@@ -1623,19 +1623,25 @@ impl GpuWindowBackend {
         })
     }
 
-    /// GPU 显存总水位(估算口径)= 持久离屏 + 交换链(`desired_maximum_frame_latency` 帧 RGBA8)。
+    /// GPU 显存总水位(估算口径)= 持久离屏 + 交换链 + 脏区/上传/模糊池纹理与 uniform 缓冲。
     #[must_use]
     pub fn gpu_memory_bytes(&self) -> Option<u64> {
-        let tex = self.offscreen.as_ref().map_or(0u64, |t| {
-            u64::from(t.width())
-                .saturating_mul(u64::from(t.height()))
-                .saturating_mul(4)
-        });
+        let tex_bytes = |opt: &Option<wgpu::Texture>| {
+            opt.as_ref().map_or(0u64, |t| {
+                crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
+            })
+        };
         let swap = u64::from(self.config.width)
             .saturating_mul(u64::from(self.config.height))
             .saturating_mul(4)
             .saturating_mul(u64::from(self.config.desired_maximum_frame_latency));
-        Some(tex.saturating_add(swap))
+        Some(
+            tex_bytes(&self.offscreen)
+                .saturating_add(swap)
+                .saturating_add(tex_bytes(&self.damage_offscreen))
+                .saturating_add(tex_bytes(&self.upload_tex))
+                .saturating_add(self.blur.allocated_bytes()),
+        )
     }
 
     /// 重配置交换链尺寸并失效持久离屏(M6b)；零尺寸（窗口最小化）时安全跳过配置。

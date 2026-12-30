@@ -12,7 +12,7 @@ pub use sse::{
 };
 pub use transport::{
     ATTACH_PROTOCOL_VERSION, LoopbackMcpClient, MCP_PROTOCOL_VERSION, build_http_mcp_request,
-    parse_audit_ergonomics_reply, parse_endpoint_uri, parse_jsonrpc_response,
+    parse_audit_ergonomics_reply, parse_endpoint_uri, parse_jsonrpc_response, parse_profiler_reply,
     parse_telemetry_reply, read_bearer_token, unwrap_tool_json, validate_endpoint,
 };
 
@@ -42,6 +42,14 @@ pub trait InspectClient {
     /// # Errors
     /// Returns [`FormaError`] when disconnected or on protocol failure.
     fn query_telemetry(&mut self) -> Result<(f32, f32), FormaError>;
+
+    /// Request `(ProfilerSnapshot, gpu_bytes, backend)` via `forma/query_telemetry`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] when disconnected or on protocol/validation failure.
+    fn query_profiler(
+        &mut self,
+    ) -> Result<(forma_runtime::ProfilerSnapshot, u64, String), FormaError>;
 
     /// Invoke an arbitrary MCP tool returning raw JSON text.
     ///

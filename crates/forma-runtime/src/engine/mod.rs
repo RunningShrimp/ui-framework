@@ -41,7 +41,7 @@ use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
 use crate::state_store::NodeStateStore;
-use crate::telemetry::PhaseHistogram;
+use crate::telemetry::{PhaseHistogram, ProfilerSnapshot};
 use crate::text_edit::TextEditorService;
 use crate::visual::VisualThemeService;
 
@@ -481,6 +481,8 @@ pub struct MemoryWatermark {
     pub retained_scene_bytes: u64,
     /// 当前后端类别。
     pub backend: BackendKind,
+    /// Live GPU allocation bytes reported by `RenderBackend::gpu_memory_bytes()` (`None` on CPU backends).
+    pub gpu_bytes: Option<u64>,
 }
 
 /// Flat owned diagnostic envelope for non-desktop & web HUDs (`SPEC-V4-05-R1`).
@@ -526,6 +528,8 @@ pub struct FrameEngine {
     frame: u64,
     last_report: Option<TickReport>,
     last_frame_stats: Option<FrameStats>,
+    last_reactive_eval_count: u64,
+    last_render_batches: u32,
     last_reactive_errors: Vec<FormaError>,
     last_scene: Option<Arc<RecordedSceneFrame>>,
     last_layout_root: Option<NodeId>,
@@ -591,6 +595,8 @@ impl FrameEngine {
             frame: 0,
             last_report: None,
             last_frame_stats: None,
+            last_reactive_eval_count: 0,
+            last_render_batches: 0,
             last_reactive_errors: Vec::new(),
             last_scene: None,
             last_layout_root: None,
@@ -778,6 +784,16 @@ impl FrameEngine {
     #[must_use]
     pub fn last_frame_stats(&self) -> Option<&FrameStats> {
         self.last_frame_stats.as_ref()
+    }
+    /// Snapshot of reactive flush and render batch/draw-call counters for the last frame.
+    #[must_use]
+    pub fn profiler_snapshot(&self) -> ProfilerSnapshot {
+        ProfilerSnapshot {
+            reactive_eval_count: self.last_reactive_eval_count,
+            reactive_duration_us: self.telemetry.last_ns(FramePhase::ReactiveFlush) / 1_000,
+            render_batches: self.last_render_batches,
+            draw_calls: self.last_frame_stats.as_ref().map_or(0, |s| s.draw_calls),
+        }
     }
     /// 最近一帧汇流的响应式错误详情(保留完整 `FormaError`)。
     #[must_use]
@@ -1720,7 +1736,9 @@ impl FrameEngine {
 
         stamps[1] = (self.telemetry_clock)();
         self.scheduler.advance_to(FramePhase::ReactiveFlush)?;
-        if let Err(err) = graph.flush() {
+        let flush_res = graph.flush();
+        self.last_reactive_eval_count = graph.last_flush_eval_count();
+        if let Err(err) = flush_res {
             let mut details = graph.drain_errors();
             if !details.contains(&err) {
                 details.push(err.clone());
