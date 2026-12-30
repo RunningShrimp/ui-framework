@@ -16,9 +16,11 @@ pub mod fbdev;
 pub mod hotplug;
 pub mod keymap;
 pub mod wayland;
+pub mod x11;
 
 pub use atspi_dbus::{AtSpiBridgeConfig, AtSpiDbusBridge};
 pub use wayland::{WaylandProtocolState, WaylandShmBuffer, WaylandWindowSurface};
+pub use x11::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11Surface, X11WmState};
 
 #[cfg(all(
     target_os = "linux",

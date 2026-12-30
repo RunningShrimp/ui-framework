@@ -809,6 +809,39 @@ fn map_surface_target(
                 )))
             }
         }
+        GpuSurfaceSource::X11Window {
+            display_ptr,
+            window_id,
+        } => {
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            {
+                let connection =
+                    core::ptr::NonNull::new(display_ptr as usize as *mut core::ffi::c_void)
+                        .ok_or_else(|| denied(format!("{platform_name} display handle is null")))?;
+                let window_u32 = u32::try_from(window_id).map_err(|_| {
+                    denied(format!(
+                        "{platform_name} window id exceeds u32::MAX: {window_id}"
+                    ))
+                })?;
+                let window_nz = core::num::NonZeroU32::new(window_u32)
+                    .ok_or_else(|| denied(format!("{platform_name} window id is zero")))?;
+                Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(
+                        wgpu::rwh::XcbDisplayHandle::new(Some(connection), 0),
+                    )),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(
+                        wgpu::rwh::XcbWindowHandle::new(window_nz),
+                    ),
+                })
+            }
+            #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+            {
+                let _ = (display_ptr, window_id);
+                Err(denied(format!(
+                    "{platform_name} surface bridge is not compiled on this target OS"
+                )))
+            }
+        }
         other => {
             let _ = other;
             Err(denied(format!(
@@ -1000,6 +1033,8 @@ impl GpuWindowBackend {
     /// - [`GpuSurfaceSource::Win32Hwnd`]: `hwnd` 与非零 `hinstance` 标识当前进程存活的 Win32 窗口句柄。
     /// - [`GpuSurfaceSource::WaylandSurface`]: `display_ptr` 与 `surface_ptr` 分别指向存活的
     ///   `wl_display` 与 `wl_surface`。
+    /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向 screen `0` 上存活的 `xcb_connection_t`,
+    ///   `window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
     /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
@@ -1990,6 +2025,62 @@ mod tests {
             assert!(
                 !msg.contains("only Apple") && !msg.contains("仅支持 metal"),
                 "unexpected legacy Apple-only rejection: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn x11_vulkan_surface_source_is_handled() {
+        let valid = super::map_surface_target(
+            GpuSurfaceSource::X11Window {
+                display_ptr: 0x1000,
+                window_id: 0x42,
+            },
+            "X11Window",
+        );
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        {
+            match valid.expect("Linux non-OHOS must map X11Window to XCB handles") {
+                wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(disp)),
+                    raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(win),
+                } => {
+                    assert_eq!(disp.screen, 0);
+                    assert_eq!(disp.connection.map(|p| p.as_ptr() as usize), Some(0x1000));
+                    assert_eq!(win.window.get(), 0x42);
+                    assert_eq!(win.visual_id, None);
+                }
+                _other => panic!("unexpected X11 SurfaceTargetUnsafe variant"),
+            }
+            for bad in [
+                GpuSurfaceSource::X11Window {
+                    display_ptr: 0,
+                    window_id: 0x42,
+                },
+                GpuSurfaceSource::X11Window {
+                    display_ptr: 0x1000,
+                    window_id: 0,
+                },
+                GpuSurfaceSource::X11Window {
+                    display_ptr: 0x1000,
+                    window_id: u64::from(u32::MAX) + 1,
+                },
+            ] {
+                assert!(matches!(
+                    super::map_surface_target(bad, "X11Window"),
+                    Err(FormaError::CapabilityDenied { .. })
+                ));
+            }
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
+        {
+            let err = match valid {
+                Err(e) => e,
+                Ok(_) => panic!("non-Linux target must reject X11Window mapping"),
+            };
+            assert!(
+                matches!(&err, FormaError::CapabilityDenied { reason, .. } if reason.contains("not compiled on this target OS")),
+                "unexpected X11Window rejection: {err:?}"
             );
         }
     }
