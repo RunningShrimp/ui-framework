@@ -1,4 +1,5 @@
 #include <ace/xcomponent/native_interface_xcomponent.h>
+#include <arkui/ui_input_event.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <hilog/log.h>
@@ -38,6 +39,7 @@ constexpr int32_t kErrJsUnavailable = -102;
 #define FORMA_LOGE(...) ((void)OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, __VA_ARGS__))
 
 struct RustOhosApi {
+    uint32_t (*abi_version)(void) = nullptr;
     int32_t (*create)(uint32_t width, uint32_t height, uint64_t surface_ptr) = nullptr;
     int32_t (*close)(uint32_t session_id) = nullptr;
     int32_t (*resize)(uint32_t session_id, uint32_t width, uint32_t height) = nullptr;
@@ -121,9 +123,14 @@ struct HostState {
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     bool dark_mode = false;
+    bool is_pc_form_factor = false;
     bool rust_so_loaded = false;
+    uint32_t modifier_state = 0;
     uint64_t frames_presented = 0;
     uint64_t touch_events = 0;
+    uint64_t key_events = 0;
+    uint64_t mouse_events = 0;
+    uint64_t axis_events = 0;
     int64_t last_ax_count = 0;
     char pending_avoid_area[kMaxAvoidAreaJsonLen + 1] = {};
     size_t pending_avoid_len = 0;
@@ -157,6 +164,7 @@ bool LoadSym(void* handle, const char* name, Fn* out) {
 }
 
 static void InitRustApiOnce() {
+    constexpr uint32_t kExpectedRustAbiVersion = 1;
     dlerror();
     void* handle = dlopen("libforma_ohos_napi.so", RTLD_LAZY);
     if (handle == nullptr) {
@@ -166,7 +174,8 @@ static void InitRustApiOnce() {
         return;
     }
     RustOhosApi api = {};
-    const bool ok =
+    const bool syms_ok =
+        LoadSym(handle, "forma_ohos_abi_version", &api.abi_version) &&
         LoadSym(handle, "forma_ohos_session_create", &api.create) &&
         LoadSym(handle, "forma_ohos_session_close", &api.close) &&
         LoadSym(handle, "forma_ohos_session_resize", &api.resize) &&
@@ -182,11 +191,23 @@ static void InitRustApiOnce() {
         LoadSym(handle, "forma_ohos_session_export_fhmc", &api.export_fhmc) &&
         LoadSym(handle, "forma_ohos_session_restore_fhmc", &api.restore_fhmc) &&
         LoadSym(handle, "forma_ohos_session_ax_count", &api.ax_count);
-    if (ok) {
-        g_rust_api = api;
-        g_rust_api_ready = true;
-        MutexGuard lock(g_mutex);
-        g_state.rust_so_loaded = true;
+    bool ok = false;
+    if (syms_ok) {
+        const uint32_t abi_ver = api.abi_version();
+        if (abi_ver == kExpectedRustAbiVersion) {
+            ok = true;
+            g_rust_api = api;
+            g_rust_api_ready = true;
+            MutexGuard lock(g_mutex);
+            g_state.rust_so_loaded = true;
+        } else {
+            FORMA_LOGE("forma_ohos_abi_version mismatch: got=%{public}u expected=%{public}u",
+                       abi_ver,
+                       kExpectedRustAbiVersion);
+        }
+    }
+    if (!ok) {
+        (void)dlclose(handle);
     }
     FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=%{public}d", ok ? 1 : 0);
 }
@@ -425,6 +446,7 @@ bool PresentRustFrame(OHNativeWindow* window,
     region.rectNumber = 0;
     const int32_t flush_rc = OH_NativeWindow_NativeWindowFlushBuffer(window, buffer, -1, region);
     if (flush_rc != 0) {
+        (void)OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
         FORMA_LOGE("FlushBuffer failed rc=%{public}d", flush_rc);
         return false;
     }
@@ -736,6 +758,193 @@ OH_NativeXComponent_Callback g_xc_callback = {
     .OnSurfaceDestroyed = OnSurfaceDestroyedCB,
     .DispatchTouchEvent = DispatchTouchEventCB,
 };
+
+// Matches forma_kernel::KeyModifiers bits directly (avoids API 20+ GetKeyEventModifierKeyStates
+// and avoids the CTRL/SHIFT bit swap in ARKUI_MODIFIER_KEY_*).
+void UpdateModifierState(uint32_t* mods, int32_t code, bool pressed) {
+    uint32_t bit = 0;
+    switch (code) {
+        case KEY_SHIFT_LEFT:
+        case KEY_SHIFT_RIGHT:
+            bit = 1u << 0; // KeyModifiers::SHIFT
+            break;
+        case KEY_CTRL_LEFT:
+        case KEY_CTRL_RIGHT:
+            bit = 1u << 1; // KeyModifiers::CTRL
+            break;
+        case KEY_ALT_LEFT:
+        case KEY_ALT_RIGHT:
+            bit = 1u << 2; // KeyModifiers::ALT
+            break;
+        case KEY_META_LEFT:
+        case KEY_META_RIGHT:
+            bit = 1u << 3; // KeyModifiers::META
+            break;
+        default:
+            return;
+    }
+    if (pressed) {
+        *mods |= bit;
+    } else {
+        *mods &= ~bit;
+    }
+}
+
+uint8_t MapMouseButton(OH_NativeXComponent_MouseEventButton button) {
+    switch (button) {
+        case OH_NATIVEXCOMPONENT_LEFT_BUTTON:
+            return 0;
+        case OH_NATIVEXCOMPONENT_RIGHT_BUTTON:
+            return 1;
+        case OH_NATIVEXCOMPONENT_MIDDLE_BUTTON:
+            return 2;
+        case OH_NATIVEXCOMPONENT_BACK_BUTTON:
+            return 3;
+        case OH_NATIVEXCOMPONENT_FORWARD_BUTTON:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+void OnKeyEventCB(OH_NativeXComponent* component, void* window) {
+    (void)window;
+    if (component == nullptr) {
+        return;
+    }
+    OH_NativeXComponent_KeyEvent* key_event = nullptr;
+    if (OH_NativeXComponent_GetKeyEvent(component, &key_event) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS ||
+        key_event == nullptr) {
+        return;
+    }
+    OH_NativeXComponent_KeyAction action = OH_NATIVEXCOMPONENT_KEY_ACTION_UNKNOWN;
+    OH_NativeXComponent_KeyCode code = KEY_UNKNOWN;
+    if (OH_NativeXComponent_GetKeyEventAction(key_event, &action) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS ||
+        OH_NativeXComponent_GetKeyEventCode(key_event, &code) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+        return;
+    }
+    uint8_t pressed = 0;
+    if (action == OH_NATIVEXCOMPONENT_KEY_ACTION_DOWN) {
+        pressed = 1;
+    } else if (action == OH_NATIVEXCOMPONENT_KEY_ACTION_UP) {
+        pressed = 0;
+    } else {
+        return;
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    uint32_t mods = 0;
+    {
+        MutexGuard lock(g_mutex);
+        UpdateModifierState(&g_state.modifier_state, static_cast<int32_t>(code), pressed != 0);
+        mods = g_state.modifier_state;
+        g_state.key_events += 1;
+        sid = g_state.session_id;
+    }
+    if (api != nullptr && sid != 0) {
+        (void)api->on_key(sid, static_cast<int32_t>(code), mods, pressed);
+        (void)api->tick(sid);
+    }
+    FORMA_LOGW("FORMA_OHOS_KEY code=%{public}d mods=%{public}u pressed=%{public}u",
+               static_cast<int>(code),
+               mods,
+               static_cast<unsigned int>(pressed));
+}
+
+void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
+    if (component == nullptr || window == nullptr) {
+        return;
+    }
+    OH_NativeXComponent_MouseEvent mouse = {};
+    if (OH_NativeXComponent_GetMouseEvent(component, window, &mouse) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+        return;
+    }
+    if (!isfinite(mouse.x) || !isfinite(mouse.y)) {
+        return;
+    }
+    uint8_t kind = 0;
+    bool should_tick = false;
+    switch (mouse.action) {
+        case OH_NATIVEXCOMPONENT_MOUSE_PRESS:
+            kind = 0;
+            should_tick = true;
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_MOVE:
+            kind = 1;
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_RELEASE:
+            kind = 2;
+            should_tick = true;
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_CANCEL:
+            kind = 3;
+            should_tick = true;
+            break;
+        case OH_NATIVEXCOMPONENT_MOUSE_NONE:
+        default:
+            return;
+    }
+    const uint8_t button = MapMouseButton(mouse.button);
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    uint64_t surf_w = 0;
+    uint64_t surf_h = 0;
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    {
+        MutexGuard lock(g_mutex);
+        g_state.mouse_events += 1;
+        sid = g_state.session_id;
+        surf_w = g_state.width;
+        surf_h = g_state.height;
+        rw = g_state.render_w;
+        rh = g_state.render_h;
+    }
+    float sx = mouse.x;
+    float sy = mouse.y;
+    if (surf_w > 0 && surf_h > 0 && rw > 0 && rh > 0) {
+        sx = mouse.x * (static_cast<float>(rw) / static_cast<float>(surf_w));
+        sy = mouse.y * (static_cast<float>(rh) / static_cast<float>(surf_h));
+    }
+    if (api != nullptr && sid != 0) {
+        (void)api->pointer(sid, kind, sx, sy, button);
+        if (should_tick) {
+            (void)api->tick(sid);
+        }
+    }
+}
+
+void DispatchHoverEventCB(OH_NativeXComponent* component, bool is_hover) {
+    (void)component;
+    FORMA_LOGW("FORMA_OHOS_HOVER hover=%{public}d", is_hover ? 1 : 0);
+}
+
+OH_NativeXComponent_MouseEvent_Callback g_mouse_callback = {
+    .DispatchMouseEvent = DispatchMouseEventCB,
+    .DispatchHoverEvent = DispatchHoverEventCB,
+};
+
+void DispatchAxisEventCB(OH_NativeXComponent* component,
+                         ArkUI_UIInputEvent* event,
+                         ArkUI_UIInputEvent_Type type) {
+    if (component == nullptr || event == nullptr || type != ARKUI_UIINPUTEVENT_TYPE_AXIS) {
+        return;
+    }
+    const double vy = OH_ArkUI_AxisEvent_GetVerticalAxisValue(event);
+    const double vx = OH_ArkUI_AxisEvent_GetHorizontalAxisValue(event);
+    if (!isfinite(vy) || !isfinite(vx)) {
+        return;
+    }
+    {
+        MutexGuard lock(g_mutex);
+        g_state.axis_events += 1;
+    }
+    FORMA_LOGW("FORMA_OHOS_AXIS vx=%{public}.2f vy=%{public}.2f", vx, vy);
+}
 
 void ClearPendingException(napi_env env) {
     bool pending = false;
@@ -1144,21 +1353,43 @@ napi_value JsRestoreContinuity(napi_env env, napi_callback_info info) {
     return MakeBool(env, rc == 0);
 }
 
+napi_value JsSetFormFactor(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeBool(env, false);
+    }
+    bool is_pc = false;
+    if (napi_get_value_bool(env, args[0], &is_pc) != napi_ok) {
+        return MakeBool(env, false);
+    }
+    {
+        MutexGuard lock(g_mutex);
+        g_state.is_pc_form_factor = is_pc;
+    }
+    FORMA_LOGW("FORMA_OHOS_FORM_FACTOR pc=%{public}d", is_pc ? 1 : 0);
+    return MakeBool(env, true);
+}
+
 napi_value JsGetStatus(napi_env env, napi_callback_info info) {
     (void)info;
-    char buf[256] = {};
+    char buf[384] = {};
     {
         MutexGuard lock(g_mutex);
         snprintf(buf,
-                      sizeof(buf),
-                      "{\"w\":%llu,\"h\":%llu,\"dark\":%s,\"frames\":%llu,\"touches\":%llu,\"ax\":%lld,\"rustSo\":%s}",
-                      static_cast<unsigned long long>(g_state.width),
-                      static_cast<unsigned long long>(g_state.height),
-                      g_state.dark_mode ? "true" : "false",
-                      static_cast<unsigned long long>(g_state.frames_presented),
-                      static_cast<unsigned long long>(g_state.touch_events),
-                      static_cast<long long>(g_state.last_ax_count),
-                      g_state.rust_so_loaded ? "true" : "false");
+                 sizeof(buf),
+                 "{\"w\":%llu,\"h\":%llu,\"dark\":%s,\"formFactor\":\"%s\",\"frames\":%llu,\"touches\":%llu,\"keys\":%llu,\"mice\":%llu,\"axes\":%llu,\"ax\":%lld,\"rustSo\":%s}",
+                 static_cast<unsigned long long>(g_state.width),
+                 static_cast<unsigned long long>(g_state.height),
+                 g_state.dark_mode ? "true" : "false",
+                 g_state.is_pc_form_factor ? "pc" : "mobile",
+                 static_cast<unsigned long long>(g_state.frames_presented),
+                 static_cast<unsigned long long>(g_state.touch_events),
+                 static_cast<unsigned long long>(g_state.key_events),
+                 static_cast<unsigned long long>(g_state.mouse_events),
+                 static_cast<unsigned long long>(g_state.axis_events),
+                 static_cast<long long>(g_state.last_ax_count),
+                 g_state.rust_so_loaded ? "true" : "false");
     }
     napi_value out = nullptr;
     if (napi_create_string_utf8(env, buf, NAPI_AUTO_LENGTH, &out) != napi_ok) {
@@ -1175,6 +1406,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onWindowResize", nullptr, JsOnWindowResize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDarkMode", nullptr, JsSetDarkMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setFormFactor", nullptr, JsSetFormFactor, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportContinuity", nullptr, JsExportContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"restoreContinuity", nullptr, JsRestoreContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStatus", nullptr, JsGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -1199,6 +1431,20 @@ napi_value Init(napi_env env, napi_value exports) {
             const int32_t reg_rc = OH_NativeXComponent_RegisterCallback(native_xc, &g_xc_callback);
             if (reg_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
                 FORMA_LOGE("OH_NativeXComponent_RegisterCallback failed rc=%{public}d", reg_rc);
+            }
+            const int32_t key_rc = OH_NativeXComponent_RegisterKeyEventCallback(native_xc, OnKeyEventCB);
+            if (key_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+                FORMA_LOGE("OH_NativeXComponent_RegisterKeyEventCallback failed rc=%{public}d", key_rc);
+            }
+            const int32_t mouse_rc =
+                OH_NativeXComponent_RegisterMouseEventCallback(native_xc, &g_mouse_callback);
+            if (mouse_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+                FORMA_LOGE("OH_NativeXComponent_RegisterMouseEventCallback failed rc=%{public}d", mouse_rc);
+            }
+            const int32_t axis_rc = OH_NativeXComponent_RegisterUIInputEventCallback(
+                native_xc, DispatchAxisEventCB, ARKUI_UIINPUTEVENT_TYPE_AXIS);
+            if (axis_rc != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+                FORMA_LOGE("OH_NativeXComponent_RegisterUIInputEventCallback(AXIS) failed rc=%{public}d", axis_rc);
             }
         } else {
             ClearPendingException(env);

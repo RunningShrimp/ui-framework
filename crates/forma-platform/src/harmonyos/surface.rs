@@ -599,7 +599,10 @@ mod tests {
     fn harmonyos_surface_capabilities_honest_for_both_form_factors() {
         let mobile = HarmonyosSurface::new();
         assert_eq!(mobile.form_factor(), HarmonyFormFactor::Mobile);
-        assert_eq!(mobile.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
+        assert_eq!(
+            mobile.capabilities(),
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::SAFE_AREA
+        );
         assert_eq!(mobile.present_path(), None);
         assert!(
             !mobile
@@ -609,16 +612,30 @@ mod tests {
         assert!(
             !mobile
                 .capabilities()
-                .contains(PlatformCapabilities::SAFE_AREA)
+                .contains(PlatformCapabilities::WINDOW_DECOR)
+        );
+        assert!(
+            !mobile
+                .capabilities()
+                .contains(PlatformCapabilities::MOUSE_POINTER)
+        );
+        assert!(
+            !mobile
+                .capabilities()
+                .contains(PlatformCapabilities::UDMF_DRAG_DROP)
         );
         assert!(format!("{mobile:?}").contains("HarmonyosSurface"));
 
         let pc = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
         assert_eq!(pc.form_factor(), HarmonyFormFactor::Pc2In1);
-        assert_eq!(pc.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
-        assert!(
-            !pc.capabilities()
-                .contains(PlatformCapabilities::MULTI_WINDOW)
+        assert_ne!(mobile.capabilities(), pc.capabilities());
+        assert_eq!(
+            pc.capabilities(),
+            PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::MULTI_WINDOW
+                | PlatformCapabilities::WINDOW_DECOR
+                | PlatformCapabilities::MOUSE_POINTER
+                | PlatformCapabilities::UDMF_DRAG_DROP
         );
         assert!(!pc.capabilities().contains(PlatformCapabilities::SAFE_AREA));
     }

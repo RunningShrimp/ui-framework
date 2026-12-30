@@ -37,6 +37,12 @@ impl PlatformCapabilities {
     pub const CLIPBOARD: Self = Self(1 << 6);
     /// 支持刘海/折痕/系统栏安全区查询。
     pub const SAFE_AREA: Self = Self(1 << 7);
+    /// 支持自定义窗口装饰/标题栏显隐与尺寸限制（主机 ArkTS `@ohos.window` 层能力，如 HarmonyOS PC `2in1`）。
+    pub const WINDOW_DECOR: Self = Self(1 << 8);
+    /// 支持原生鼠标按键/悬停/滚轮轴事件回调（如 HarmonyOS PC `2in1`）。
+    pub const MOUSE_POINTER: Self = Self(1 << 9);
+    /// 支持 UDMF 统一拖拽数据载荷原生编解码（如 HarmonyOS PC `2in1`）。
+    pub const UDMF_DRAG_DROP: Self = Self(1 << 10);
 
     /// 从原始位值构造。
     #[must_use]
@@ -379,6 +385,26 @@ mod tests {
         assert!(caps.contains(PlatformCapabilities::IME));
         assert!(!caps.contains(PlatformCapabilities::GPU_SURFACE));
         assert!(PlatformCapabilities::NONE.is_empty());
+
+        let base_bits = PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::GPU_SURFACE
+            | PlatformCapabilities::MULTI_WINDOW
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::ACCESSIBILITY
+            | PlatformCapabilities::NATIVE_MENU
+            | PlatformCapabilities::CLIPBOARD
+            | PlatformCapabilities::SAFE_AREA;
+        let desktop_caps = [
+            PlatformCapabilities::WINDOW_DECOR,
+            PlatformCapabilities::MOUSE_POINTER,
+            PlatformCapabilities::UDMF_DRAG_DROP,
+        ];
+        let mut seen = base_bits.bits();
+        for cap in desktop_caps {
+            assert!(!cap.is_empty());
+            assert_eq!(seen & cap.bits(), 0);
+            seen |= cap.bits();
+        }
     }
 
     #[test]

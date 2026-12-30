@@ -6,6 +6,7 @@
 //! - [`stage`]:纯安全生命周期状态机、避让区与 `VulkanDirect -> NativeWindowCpu` 自动回退;
 //! - [`ime_a11y`]:`OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` 纯安全映射层;
 //! - [`desktop_2in1`]:PC `2in1` 严格 5 步沉浸式标题栏守卫与 UDMF 拖拽载荷桥;
+//! - [`pc_ffi`]:PC `2in1` 原生窗口管理与 UDMF 纯安全外观层(经 `ffi` 懒加载 `dlopen`/`dlsym`);
 //! - [`continuity`]:`onContinue` `FHMC` 有界序列化编解码(上限 `128 KiB` + 路由白名单);
 //! - [`framebuffer`]:按 stride 拷贝 RGBA8 像素与 `HarmonyFormFactor::{Mobile, Pc2In1}` 能力配置;
 //! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`present()` 回退提交与 `fence_fd` 管理;
@@ -19,6 +20,7 @@ pub mod desktop_2in1;
 pub mod framebuffer;
 pub mod ime_a11y;
 pub mod keymap;
+pub mod pc_ffi;
 pub mod stage;
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
@@ -32,7 +34,10 @@ pub use continuity::{
 pub use desktop_2in1::{
     HarmonyDragDropEvent, ImmersiveTitlebarChain, TitlebarStep, UdmfDropPayload,
 };
-pub use framebuffer::{HarmonyFormFactor, OhosVsyncDriver, OhosVsyncFfi, copy_rgba_rows_by_stride};
+pub use framebuffer::{
+    HarmonyFormFactor, OhosVsyncDriver, OhosVsyncFfi, capabilities_for_form_factor,
+    classify_device_type, copy_rgba_rows_by_stride,
+};
 pub use ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
     OhosImeBridge, OhosImeEvent, OhosSemanticAction, element_id_to_i32, map_ohos_a11y_action,

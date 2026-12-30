@@ -6,20 +6,51 @@ use forma_runtime::PlatformCapabilities;
 /// 鸿蒙设备形态(Mobile 手机/折叠屏 vs PC 2in1)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HarmonyFormFactor {
-    /// 手机/平板/折叠屏(单主窗)。
+    /// 手机/平板/折叠屏(单主窗 + 安全区避让)。
     #[default]
     Mobile,
-    /// PC / 2in1 桌面(当前实现仅上报真实可用的像素呈现能力)。
+    /// PC / 2in1 桌面(多窗、主机 ArkTS 窗口装饰、鼠标指针与 UDMF 拖拽)。
     Pc2In1,
+}
+
+/// 将 ArkTS `deviceInfo.deviceType` 分类为鸿蒙设备形态（`SPEC-V4-02-R2`）。
+///
+/// 仅 `"2in1"` 与 `"pc"`（忽略 ASCII 大小写与首尾空白）映射为 [`HarmonyFormFactor::Pc2In1`]；
+/// `"phone"`、`"tablet"`、`"foldable"`、空串与一切未知值一律回落为 [`HarmonyFormFactor::Mobile`]。
+#[must_use]
+pub fn classify_device_type(device_type: &str) -> HarmonyFormFactor {
+    let normalized = device_type.trim();
+    if normalized.eq_ignore_ascii_case("2in1") || normalized.eq_ignore_ascii_case("pc") {
+        HarmonyFormFactor::Pc2In1
+    } else {
+        HarmonyFormFactor::Mobile
+    }
+}
+
+/// 返回指定鸿蒙设备形态的差异化真实平台能力位（`SPEC-V4-02-R2`）。
+///
+/// 注：`WINDOW_DECOR` 反映宿主 ArkTS `EntryAbility.ets` 对 `setWindowDecorVisible`/
+/// `setWindowTitleButtonVisible`/`setWindowLimits` 的支持；纯 Rust C 入口
+/// [`crate::harmonyos::pc_ffi::set_window_decor_visible`] 在未桥接 NAPI 前恒返回 `CapabilityDenied`。
+#[must_use]
+pub const fn capabilities_for_form_factor(form_factor: HarmonyFormFactor) -> PlatformCapabilities {
+    match form_factor {
+        HarmonyFormFactor::Mobile => {
+            PlatformCapabilities::PRESENT_PIXELS.union(PlatformCapabilities::SAFE_AREA)
+        }
+        HarmonyFormFactor::Pc2In1 => PlatformCapabilities::PRESENT_PIXELS
+            .union(PlatformCapabilities::MULTI_WINDOW)
+            .union(PlatformCapabilities::WINDOW_DECOR)
+            .union(PlatformCapabilities::MOUSE_POINTER)
+            .union(PlatformCapabilities::UDMF_DRAG_DROP),
+    }
 }
 
 impl HarmonyFormFactor {
     /// 返回对应形态的真实平台能力位。
     #[must_use]
     pub const fn capabilities(self) -> PlatformCapabilities {
-        match self {
-            Self::Mobile | Self::Pc2In1 => PlatformCapabilities::PRESENT_PIXELS,
-        }
+        capabilities_for_form_factor(self)
     }
 }
 
@@ -342,12 +373,50 @@ mod tests {
     fn form_factor_capabilities_report_only_supported_bits() {
         let mobile = HarmonyFormFactor::Mobile.capabilities();
         let pc = HarmonyFormFactor::Pc2In1.capabilities();
-        assert_eq!(mobile, PlatformCapabilities::PRESENT_PIXELS);
-        assert_eq!(pc, PlatformCapabilities::PRESENT_PIXELS);
-        assert!(!mobile.contains(PlatformCapabilities::SAFE_AREA));
+        assert_ne!(mobile, pc);
+        assert_eq!(
+            mobile,
+            capabilities_for_form_factor(HarmonyFormFactor::Mobile)
+        );
+        assert_eq!(pc, capabilities_for_form_factor(HarmonyFormFactor::Pc2In1));
+        assert_eq!(
+            mobile,
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::SAFE_AREA
+        );
         assert!(!mobile.contains(PlatformCapabilities::MULTI_WINDOW));
+        assert!(!mobile.contains(PlatformCapabilities::WINDOW_DECOR));
+        assert!(!mobile.contains(PlatformCapabilities::MOUSE_POINTER));
+        assert!(!mobile.contains(PlatformCapabilities::UDMF_DRAG_DROP));
+
+        assert_eq!(
+            pc,
+            PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::MULTI_WINDOW
+                | PlatformCapabilities::WINDOW_DECOR
+                | PlatformCapabilities::MOUSE_POINTER
+                | PlatformCapabilities::UDMF_DRAG_DROP
+        );
         assert!(!pc.contains(PlatformCapabilities::SAFE_AREA));
-        assert!(!pc.contains(PlatformCapabilities::MULTI_WINDOW));
+    }
+
+    #[test]
+    fn classify_device_type_routes_pc_and_mobile_case_insensitively() {
+        for raw in ["2in1", "2IN1", " 2in1 ", "pc", "PC", " Pc\n"] {
+            assert_eq!(
+                classify_device_type(raw),
+                HarmonyFormFactor::Pc2In1,
+                "expected Pc2In1 for {raw:?}"
+            );
+        }
+        for raw in [
+            "phone", "PHONE", "tablet", "TABLET", "foldable", "", "unknown", "pc2", "2in1-dev",
+        ] {
+            assert_eq!(
+                classify_device_type(raw),
+                HarmonyFormFactor::Mobile,
+                "expected Mobile for {raw:?}"
+            );
+        }
     }
 
     thread_local! {

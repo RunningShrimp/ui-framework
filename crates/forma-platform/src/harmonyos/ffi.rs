@@ -998,3 +998,604 @@ mod tests {
         assert_eq!(selftest_stride_and_buffer_validation(), Ok(()));
     }
 }
+
+// ============================================================================
+// PC 2in1 懒加载绑定（ADR-008/018：`unsafe` 集中于 ffi.rs，`pc_ffi.rs` 保持全安全）。
+// 严禁对 libnative_window_manager.so / libudmf.so 使用 #[link]，以免 COMPAT_API=12
+// 在 API 12-14 移动端因 DT_NEEDED 缺失而导致 dlopen 失败。
+// ============================================================================
+
+const RTLD_LAZY: c_int = 1; // verified in sysroot dlfcn.h:12
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
+    if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
+        return None;
+    }
+    // SAFETY: 调用方保证 `handle` 为有效 `dlopen` 句柄且 `name` 为以 NUL 结尾的符号名。
+    let sym = unsafe { dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: 已校验 `size_of::<T>() == size_of::<*mut c_void>()`；aarch64-linux-ohos
+    // 上数据指针与 C 函数指针位宽和对齐一致，`sym` 为非空符号地址。
+    let func = unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) };
+    Some(func)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerRect {
+    pos_x: i32,
+    pos_y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerWindowProperties {
+    window_rect: WindowManagerRect,
+    drawable_rect: WindowManagerRect,
+    window_type: i32,
+    is_full_screen: bool,
+    is_layout_full_screen: bool,
+    focusable: bool,
+    touchable: bool,
+    brightness: f32,
+    is_keep_screen_on: bool,
+    is_privacy_mode: bool,
+    is_transparent: bool,
+    id: u32,
+    display_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerAvoidArea {
+    top_rect: WindowManagerRect,
+    left_rect: WindowManagerRect,
+    right_rect: WindowManagerRect,
+    bottom_rect: WindowManagerRect,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<WindowManagerRect>() == 16);
+    assert!(std::mem::size_of::<WindowManagerAvoidArea>() == 64);
+    assert!(std::mem::size_of::<WindowManagerWindowProperties>() == 56);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, window_rect) == 0);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, drawable_rect) == 16);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, window_type) == 32);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_full_screen) == 36);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_layout_full_screen) == 37);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, focusable) == 38);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, touchable) == 39);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, brightness) == 40);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_keep_screen_on) == 44);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_privacy_mode) == 45);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_transparent) == 46);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, id) == 48);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, display_id) == 52);
+};
+
+#[derive(Clone, Copy)]
+struct WindowManagerApi {
+    get_window_properties: unsafe extern "C" fn(i32, *mut WindowManagerWindowProperties) -> i32,
+    get_window_avoid_area: unsafe extern "C" fn(i32, i32, *mut WindowManagerAvoidArea) -> i32,
+}
+
+static WINDOW_MANAGER_API: OnceLock<Option<WindowManagerApi>> = OnceLock::new();
+
+fn window_manager_api() -> Result<&'static WindowManagerApi, FormaError> {
+    let cached = WINDOW_MANAGER_API.get_or_init(|| {
+        // SAFETY: 静态 NUL 结尾共享库名与有效 `RTLD_LAZY` 标志。
+        let handle = unsafe { dlopen(c"libnative_window_manager.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` 非空且来自 `dlopen`。
+        let get_window_properties =
+            unsafe { load_sym(handle, c"OH_WindowManager_GetWindowProperties") };
+        // SAFETY: `handle` 非空且来自 `dlopen`。
+        let get_window_avoid_area =
+            unsafe { load_sym(handle, c"OH_WindowManager_GetWindowAvoidArea") };
+        if let (Some(get_window_properties), Some(get_window_avoid_area)) =
+            (get_window_properties, get_window_avoid_area)
+        {
+            // 故意保持 handle 在进程生命周期内打开，使已解析的函数指针持续有效。
+            Some(WindowManagerApi {
+                get_window_properties,
+                get_window_avoid_area,
+            })
+        } else {
+            // SAFETY: 任一符号缺失时立即关闭未缓存的 handle，避免句柄泄漏。
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            None
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_WINDOW_MANAGER_EXT,
+            "libnative_window_manager.so unavailable (requires API 15+)",
+        )
+    })
+}
+
+pub(crate) fn pc_query_window_properties(
+    window_id: i32,
+) -> Result<crate::harmonyos::pc_ffi::OhosWindowProperties, FormaError> {
+    if window_id <= 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("window_id 非法({window_id})"),
+        });
+    }
+    let api = window_manager_api()?;
+    let mut raw = WindowManagerWindowProperties::default();
+    // SAFETY: `raw` 为栈上有效可写 `WindowManagerWindowProperties`，布局已由编译期断言校验。
+    let rc = unsafe { (api.get_window_properties)(window_id, &mut raw) };
+    if rc != 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OH_WindowManager_GetWindowProperties 失败 rc={rc}"),
+        });
+    }
+    Ok(crate::harmonyos::pc_ffi::OhosWindowProperties {
+        window_rect: crate::harmonyos::pc_ffi::OhosWindowRect {
+            pos_x: raw.window_rect.pos_x,
+            pos_y: raw.window_rect.pos_y,
+            width: raw.window_rect.width,
+            height: raw.window_rect.height,
+        },
+        drawable_rect: crate::harmonyos::pc_ffi::OhosWindowRect {
+            pos_x: raw.drawable_rect.pos_x,
+            pos_y: raw.drawable_rect.pos_y,
+            width: raw.drawable_rect.width,
+            height: raw.drawable_rect.height,
+        },
+        window_type: raw.window_type,
+        is_fullscreen: raw.is_full_screen,
+        is_layout_fullscreen: raw.is_layout_full_screen,
+        focusable: raw.focusable,
+        touchable: raw.touchable,
+        window_id: raw.id,
+        display_id: raw.display_id,
+    })
+}
+
+pub(crate) fn pc_query_window_avoid_area(
+    window_id: i32,
+    area_type: i32,
+) -> Result<crate::harmonyos::stage::HarmonySafeInsets, FormaError> {
+    if window_id <= 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("window_id 非法({window_id})"),
+        });
+    }
+    if !(0..=4).contains(&area_type) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("avoid area_type 非法({area_type})，期望 0..=4"),
+        });
+    }
+    let api = window_manager_api()?;
+    let mut raw = WindowManagerAvoidArea::default();
+    // SAFETY: `raw` 为栈上有效可写 `WindowManagerAvoidArea`，布局已由编译期断言校验。
+    let rc = unsafe { (api.get_window_avoid_area)(window_id, area_type, &mut raw) };
+    if rc != 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OH_WindowManager_GetWindowAvoidArea 失败 rc={rc}"),
+        });
+    }
+    Ok(crate::harmonyos::stage::HarmonySafeInsets {
+        top: raw.top_rect.height as f32,
+        right: raw.right_rect.width as f32,
+        bottom: raw.bottom_rect.height as f32,
+        left: raw.left_rect.width as f32,
+    })
+}
+
+#[repr(C)]
+struct OHUdmfData {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdmfRecord {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdsPlainText {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdsFileUri {
+    _private: [u8; 0],
+}
+
+#[derive(Clone, Copy)]
+struct UdmfFileUriApi {
+    record_add_file_uri: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsFileUri) -> c_int,
+    record_get_file_uri: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsFileUri) -> c_int,
+    uds_create: unsafe extern "C" fn() -> *mut OHUdsFileUri,
+    uds_destroy: unsafe extern "C" fn(*mut OHUdsFileUri),
+    uds_set_file_uri: unsafe extern "C" fn(*mut OHUdsFileUri, *const c_char) -> c_int,
+    uds_get_file_uri: unsafe extern "C" fn(*mut OHUdsFileUri) -> *const c_char,
+}
+
+#[derive(Clone, Copy)]
+struct UdmfApi {
+    data_create: unsafe extern "C" fn() -> *mut OHUdmfData,
+    data_destroy: unsafe extern "C" fn(*mut OHUdmfData),
+    data_add_record: unsafe extern "C" fn(*mut OHUdmfData, *mut OHUdmfRecord) -> c_int,
+    data_get_records: unsafe extern "C" fn(*mut OHUdmfData, *mut u32) -> *mut *mut OHUdmfRecord,
+    record_create: unsafe extern "C" fn() -> *mut OHUdmfRecord,
+    record_destroy: unsafe extern "C" fn(*mut OHUdmfRecord),
+    record_add_plain_text: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsPlainText) -> c_int,
+    record_get_plain_text: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsPlainText) -> c_int,
+    plain_text_create: unsafe extern "C" fn() -> *mut OHUdsPlainText,
+    plain_text_destroy: unsafe extern "C" fn(*mut OHUdsPlainText),
+    plain_text_set_content: unsafe extern "C" fn(*mut OHUdsPlainText, *const c_char) -> c_int,
+    plain_text_get_content: unsafe extern "C" fn(*mut OHUdsPlainText) -> *const c_char,
+    file_uri: Option<UdmfFileUriApi>,
+}
+
+static UDMF_API: OnceLock<Option<UdmfApi>> = OnceLock::new();
+
+fn udmf_api() -> Result<&'static UdmfApi, FormaError> {
+    let cached = UDMF_API.get_or_init(|| {
+        // SAFETY: 静态 NUL 结尾共享库名与有效 `RTLD_LAZY` 标志。
+        let handle = unsafe { dlopen(c"libudmf.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` 非空且来自 `dlopen`；所有符号签名对齐 sysroot udmf.h / uds.h。
+        let core = unsafe {
+            (
+                load_sym(handle, c"OH_UdmfData_Create"),
+                load_sym(handle, c"OH_UdmfData_Destroy"),
+                load_sym(handle, c"OH_UdmfData_AddRecord"),
+                load_sym(handle, c"OH_UdmfData_GetRecords"),
+                load_sym(handle, c"OH_UdmfRecord_Create"),
+                load_sym(handle, c"OH_UdmfRecord_Destroy"),
+                load_sym(handle, c"OH_UdmfRecord_AddPlainText"),
+                load_sym(handle, c"OH_UdmfRecord_GetPlainText"),
+                load_sym(handle, c"OH_UdsPlainText_Create"),
+                load_sym(handle, c"OH_UdsPlainText_Destroy"),
+                load_sym(handle, c"OH_UdsPlainText_SetContent"),
+                load_sym(handle, c"OH_UdsPlainText_GetContent"),
+            )
+        };
+        let (
+            Some(data_create),
+            Some(data_destroy),
+            Some(data_add_record),
+            Some(data_get_records),
+            Some(record_create),
+            Some(record_destroy),
+            Some(record_add_plain_text),
+            Some(record_get_plain_text),
+            Some(plain_text_create),
+            Some(plain_text_destroy),
+            Some(plain_text_set_content),
+            Some(plain_text_get_content),
+        ) = core
+        else {
+            // SAFETY: 核心 API 12+ 符号不完整时立即关闭句柄。
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            return None;
+        };
+
+        // API 13+ FileUri 符号原子加载：全齐为 Some，否则退化为仅支持纯文本。
+        // SAFETY: `handle` 非空且来自 `dlopen`；符号签名对齐 uds.h / udmf.h。
+        let file_uri = unsafe {
+            match (
+                load_sym(handle, c"OH_UdmfRecord_AddFileUri"),
+                load_sym(handle, c"OH_UdmfRecord_GetFileUri"),
+                load_sym(handle, c"OH_UdsFileUri_Create"),
+                load_sym(handle, c"OH_UdsFileUri_Destroy"),
+                load_sym(handle, c"OH_UdsFileUri_SetFileUri"),
+                load_sym(handle, c"OH_UdsFileUri_GetFileUri"),
+            ) {
+                (
+                    Some(record_add_file_uri),
+                    Some(record_get_file_uri),
+                    Some(uds_create),
+                    Some(uds_destroy),
+                    Some(uds_set_file_uri),
+                    Some(uds_get_file_uri),
+                ) => Some(UdmfFileUriApi {
+                    record_add_file_uri,
+                    record_get_file_uri,
+                    uds_create,
+                    uds_destroy,
+                    uds_set_file_uri,
+                    uds_get_file_uri,
+                }),
+                _ => None,
+            }
+        };
+
+        // 故意保持 handle 在进程生命周期内打开，使已解析的函数指针持续有效。
+        Some(UdmfApi {
+            data_create,
+            data_destroy,
+            data_add_record,
+            data_get_records,
+            record_create,
+            record_destroy,
+            record_add_plain_text,
+            record_get_plain_text,
+            plain_text_create,
+            plain_text_destroy,
+            plain_text_set_content,
+            plain_text_get_content,
+            file_uri,
+        })
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_UDMF_EXT,
+            "libudmf.so unavailable",
+        )
+    })
+}
+
+struct UdmfGuard<T> {
+    ptr: *mut T,
+    destroy: unsafe extern "C" fn(*mut T),
+}
+
+impl<T> Drop for UdmfGuard<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` 由对应 `*_Create` 分配且未移交/未重复销毁。
+            unsafe { (self.destroy)(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) fn pc_udmf_roundtrip_probe(
+    payload: &crate::harmonyos::desktop_2in1::UdmfDropPayload,
+) -> Result<crate::harmonyos::desktop_2in1::UdmfDropPayload, FormaError> {
+    payload.validate()?;
+    let api = udmf_api()?;
+    if !payload.uri_list.is_empty() && api.file_uri.is_none() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_UDMF_EXT,
+            "OH_UdsFileUri unavailable (requires API 13+)",
+        ));
+    }
+
+    // 声明顺序决定析构逆序：uds_out -> file_uris_in -> plain_texts_in -> records_in -> data。
+    // SAFETY: 调用已解析的 `OH_UdmfData_Create`，空指针立即报错。
+    let data_ptr = unsafe { (api.data_create)() };
+    if data_ptr.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_Create 返回空指针".to_owned(),
+        });
+    }
+    let data = UdmfGuard {
+        ptr: data_ptr,
+        destroy: api.data_destroy,
+    };
+    let mut records_in: Vec<UdmfGuard<OHUdmfRecord>> = Vec::new();
+    let mut plain_texts_in: Vec<UdmfGuard<OHUdsPlainText>> = Vec::new();
+    let mut file_uris_in: Vec<UdmfGuard<OHUdsFileUri>> = Vec::new();
+
+    if let Some(text) = &payload.text {
+        let c_text = CString::new(text.as_str()).map_err(|_| FormaError::InvalidOperation {
+            reason: "UDMF 纯文本包含内部 NUL 字节".to_owned(),
+        })?;
+        // SAFETY: `OH_UdsPlainText_Create` 配对 `plain_text_destroy`。
+        let pt_ptr = unsafe { (api.plain_text_create)() };
+        if pt_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdsPlainText_Create 返回空指针".to_owned(),
+            });
+        }
+        let pt = UdmfGuard {
+            ptr: pt_ptr,
+            destroy: api.plain_text_destroy,
+        };
+        // SAFETY: `pt.ptr` 与 `c_text.as_ptr()` 均有效且 NUL 结尾。
+        let set_rc = unsafe { (api.plain_text_set_content)(pt.ptr, c_text.as_ptr()) };
+        if set_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdsPlainText_SetContent 失败 rc={set_rc}"),
+            });
+        }
+        // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
+        let rec_ptr = unsafe { (api.record_create)() };
+        if rec_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
+            });
+        }
+        let rec = UdmfGuard {
+            ptr: rec_ptr,
+            destroy: api.record_destroy,
+        };
+        // PENDING-HARDWARE-OHOS: DevEco API 26 udmf.h 未注明 AddPlainText/AddRecord 是否接管所有权；
+        // 按 OpenHarmony shared_ptr C 封装语义保留输入句柄至读取完成并逆序销毁，须真机/HWASan 验证无双释。
+        // SAFETY: `rec.ptr` 与 `pt.ptr` 均有效。
+        let add_pt_rc = unsafe { (api.record_add_plain_text)(rec.ptr, pt.ptr) };
+        if add_pt_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfRecord_AddPlainText 失败 rc={add_pt_rc}"),
+            });
+        }
+        // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
+        let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+        if add_rec_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
+            });
+        }
+        records_in.push(rec);
+        plain_texts_in.push(pt);
+    }
+
+    if let Some(fu_api) = api.file_uri {
+        for uri in &payload.uri_list {
+            let c_uri = CString::new(uri.as_str()).map_err(|_| FormaError::InvalidOperation {
+                reason: "UDMF URI 包含内部 NUL 字节".to_owned(),
+            })?;
+            // SAFETY: `OH_UdsFileUri_Create` 配对 `uds_destroy`。
+            let fu_ptr = unsafe { (fu_api.uds_create)() };
+            if fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create 返回空指针".to_owned(),
+                });
+            }
+            let fu = UdmfGuard {
+                ptr: fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `fu.ptr` 与 `c_uri.as_ptr()` 均有效且 NUL 结尾。
+            let set_rc = unsafe { (fu_api.uds_set_file_uri)(fu.ptr, c_uri.as_ptr()) };
+            if set_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdsFileUri_SetFileUri 失败 rc={set_rc}"),
+                });
+            }
+            // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
+            let rec_ptr = unsafe { (api.record_create)() };
+            if rec_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
+                });
+            }
+            let rec = UdmfGuard {
+                ptr: rec_ptr,
+                destroy: api.record_destroy,
+            };
+            // PENDING-HARDWARE-OHOS: 同上，须真机确认 AddFileUri/AddRecord 析构无双释。
+            // SAFETY: `rec.ptr` 与 `fu.ptr` 均有效。
+            let add_fu_rc = unsafe { (fu_api.record_add_file_uri)(rec.ptr, fu.ptr) };
+            if add_fu_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfRecord_AddFileUri 失败 rc={add_fu_rc}"),
+                });
+            }
+            // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
+            let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+            if add_rec_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
+                });
+            }
+            records_in.push(rec);
+            file_uris_in.push(fu);
+        }
+    }
+
+    if payload.text.is_none() && payload.uri_list.is_empty() {
+        return Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
+            mime_types: payload.mime_types.clone(),
+            text: None,
+            uri_list: Vec::new(),
+            point: payload.point,
+        });
+    }
+
+    let mut count: u32 = 0;
+    // SAFETY: 返回的数组与元素指针均从 `data` 借用，绝不调用 Destroy/free。
+    let records = unsafe { (api.data_get_records)(data.ptr, &mut count) };
+    if records.is_null() || count == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_GetRecords 返回空结果".to_owned(),
+        });
+    }
+
+    let n = (count as usize).min(crate::harmonyos::desktop_2in1::MAX_UDMF_URIS.saturating_add(1));
+    let mut out_text: Option<String> = None;
+    let mut out_uris: Vec<String> = Vec::new();
+    for i in 0..n {
+        // SAFETY: `i < n <= count`，`records` 指向 `data` 持有的有效记录指针数组。
+        let rec = unsafe { *records.add(i) };
+        if rec.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfData_GetRecords 包含空记录指针".to_owned(),
+            });
+        }
+        if out_text.is_none() {
+            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
+            let out_pt_ptr = unsafe { (api.plain_text_create)() };
+            if out_pt_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsPlainText_Create(out) 返回空指针".to_owned(),
+                });
+            }
+            let out_pt = UdmfGuard {
+                ptr: out_pt_ptr,
+                destroy: api.plain_text_destroy,
+            };
+            // SAFETY: `rec` 与 `out_pt.ptr` 均有效。
+            if unsafe { (api.record_get_plain_text)(rec, out_pt.ptr) } == 0 {
+                // SAFETY: `out_pt.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_pt`。
+                let content_ptr = unsafe { (api.plain_text_get_content)(out_pt.ptr) };
+                if content_ptr.is_null() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "OH_UdsPlainText_GetContent 返回空指针".to_owned(),
+                    });
+                }
+                // SAFETY: `content_ptr` 非空且由 `out_pt` 借用，生命周期覆盖本次拷贝。
+                let text = unsafe { std::ffi::CStr::from_ptr(content_ptr) }
+                    .to_str()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: "OH_UdsPlainText_GetContent 返回非法 UTF-8".to_owned(),
+                    })?;
+                out_text = Some(text.to_owned());
+                continue;
+            }
+        }
+        if let Some(fu_api) = api.file_uri {
+            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
+            let out_fu_ptr = unsafe { (fu_api.uds_create)() };
+            if out_fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create(out) 返回空指针".to_owned(),
+                });
+            }
+            let out_fu = UdmfGuard {
+                ptr: out_fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `rec` 与 `out_fu.ptr` 均有效。
+            if unsafe { (fu_api.record_get_file_uri)(rec, out_fu.ptr) } == 0 {
+                // SAFETY: `out_fu.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_fu`。
+                let uri_ptr = unsafe { (fu_api.uds_get_file_uri)(out_fu.ptr) };
+                if uri_ptr.is_null() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "OH_UdsFileUri_GetFileUri 返回空指针".to_owned(),
+                    });
+                }
+                // SAFETY: `uri_ptr` 非空且由 `out_fu` 借用，生命周期覆盖本次拷贝。
+                let uri = unsafe { std::ffi::CStr::from_ptr(uri_ptr) }
+                    .to_str()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: "OH_UdsFileUri_GetFileUri 返回非法 UTF-8".to_owned(),
+                    })?;
+                out_uris.push(uri.to_owned());
+            }
+        }
+    }
+
+    let _ = (&records_in, &plain_texts_in, &file_uris_in, &data);
+    Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
+        mime_types: payload.mime_types.clone(),
+        text: out_text,
+        uri_list: out_uris,
+        point: payload.point,
+    })
+}
