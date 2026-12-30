@@ -134,8 +134,9 @@ pub(crate) fn inspect_tree(
         );
         return Ok(PayloadValue::Map(out));
     }
-    // Keep incremental diff anchored to the full tree view; ignore `diff` when drilling down.
-    let diff = diff_wanted && scoped.is_none();
+    // Keep incremental diff anchored to the full tree view; ignore `diff` when drilling down or
+    // when requesting baseline `since_gen: 0` (must always return a full snapshot, never a delta).
+    let diff = diff_wanted && scoped.is_none() && since_gen != Some(0);
     let is_scoped = scoped.is_some();
     let (mut snapshot, diff_text) = match scoped {
         Some((_, node)) => (

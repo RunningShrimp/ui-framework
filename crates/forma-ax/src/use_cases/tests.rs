@@ -1181,6 +1181,162 @@ fn inspect_tree_since_gen_handles_removals_history_eviction_and_validation() {
         );
     }
 
+    // Non-evicted wire removals + interactive_only filtering + since_gen=0 with diff=true.
+    let btn_rm = engine.create_node();
+    let hdr_rm = engine.create_node();
+    engine
+        .insert_child(root, btn_rm, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(root, hdr_rm, InsertPos::Append)
+        .unwrap();
+    engine.register_ax(btn_rm, Role::Button, "TempBtn").unwrap();
+    engine
+        .register_ax(hdr_rm, Role::Heading, "TempHdr")
+        .unwrap();
+    let g_before_rm = {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let r = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[])).unwrap();
+        let PayloadValue::Map(m) = r else {
+            panic!("map expected");
+        };
+        num(&m, "current_gen")
+    };
+    engine.unmount_subtree(btn_rm).unwrap();
+    engine.unmount_subtree(hdr_rm).unwrap();
+    {
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        // interactive_only delta drops removed heading and keeps removed button.
+        let r_inter = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[
+                    ("since_gen", PayloadValue::Num(g_before_rm)),
+                    ("interactive_only", PayloadValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m_inter) = r_inter else {
+            panic!("map expected");
+        };
+        assert_eq!(m_inter.get("removed_count"), Some(&PayloadValue::Num(1.0)));
+        assert_eq!(
+            m_inter.get("reset_required"),
+            Some(&PayloadValue::Bool(false))
+        );
+        let t_inter = str(&m_inter, "untrusted_text");
+        assert!(
+            t_inter.contains("- ") && t_inter.contains("TempBtn"),
+            "{t_inter}"
+        );
+        assert!(!t_inter.contains("TempHdr"), "{t_inter}");
+
+        // Full delta from same generation reports both removals (idempotent).
+        let r_all = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("since_gen", PayloadValue::Num(g_before_rm))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m_all) = r_all else {
+            panic!("map expected");
+        };
+        assert_eq!(m_all.get("removed_count"), Some(&PayloadValue::Num(2.0)));
+        let t_all = str(&m_all, "untrusted_text");
+        assert!(
+            t_all.contains("- ") && t_all.contains("TempBtn") && t_all.contains("TempHdr"),
+            "{t_all}"
+        );
+
+        // since_gen=0 combined with diff=true must return full snapshot, never a delta.
+        let r_zero_diff = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[
+                    ("since_gen", PayloadValue::Num(0.0)),
+                    ("diff", PayloadValue::Bool(true)),
+                ]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m_zd) = r_zero_diff else {
+            panic!("map expected");
+        };
+        assert_eq!(m_zd.get("diff"), Some(&PayloadValue::Bool(false)));
+        assert_eq!(m_zd.get("since_gen"), Some(&PayloadValue::Num(0.0)));
+        assert_eq!(m_zd.get("removed_count"), Some(&PayloadValue::Num(0.0)));
+        assert_eq!(m_zd.get("reset_required"), Some(&PayloadValue::Bool(false)));
+        let t_zd = str(&m_zd, "untrusted_text");
+        assert!(!t_zd.starts_with("+ ") && !t_zd.starts_with("- "), "{t_zd}");
+        assert!(t_zd.contains("Action 2"), "{t_zd}");
+    }
+
+    // Verify `truncated: true` propagates on a `since_gen > 0` delta when > MAX_COMPACT_NODES exist.
+    {
+        let mut big_engine = FrameEngine::new(viewport());
+        let big_root = big_engine.create_node();
+        let mut last_btn = big_root;
+        for i in 0..(crate::compact::MAX_COMPACT_NODES + 2) {
+            let n = big_engine.create_node();
+            big_engine
+                .insert_child(big_root, n, InsertPos::Append)
+                .unwrap();
+            big_engine
+                .register_ax(n, Role::Button, format!("Btn {i}"))
+                .unwrap();
+            last_btn = n;
+        }
+        big_engine.tick(&graph, big_root).unwrap();
+        let mut big_server = AxServer::with_initialized_session();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut big_engine,
+            root: big_root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let base = big_server
+            .call(&mut ctx, TOOL_INSPECT_TREE, &map(&[]))
+            .unwrap();
+        let PayloadValue::Map(m_base) = base else {
+            panic!("map expected");
+        };
+        assert_eq!(m_base.get("truncated"), Some(&PayloadValue::Bool(true)));
+        let g_full = num(&m_base, "current_gen");
+        ctx.engine
+            .register_ax(last_btn, Role::Button, "Btn Renamed")
+            .unwrap();
+        let delta = big_server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("since_gen", PayloadValue::Num(g_full))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m_delta) = delta else {
+            panic!("map expected");
+        };
+        assert_eq!(m_delta.get("truncated"), Some(&PayloadValue::Bool(true)));
+        assert_eq!(
+            m_delta.get("reset_required"),
+            Some(&PayloadValue::Bool(false))
+        );
+    }
+
     // Verify > MAX_REMOVED_GEN_HISTORY eviction triggers reset_required = true for old gen.
     let mut projector = crate::compact::CompactProjector::default();
     let mut nodes = Vec::new();

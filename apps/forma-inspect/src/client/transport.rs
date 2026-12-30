@@ -839,6 +839,67 @@ mod tests {
     }
 
     #[test]
+    fn parse_profiler_reply_accepts_valid_and_fails_closed_on_invalid_fields() {
+        let valid = r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":4,"reactive_duration_us":12,"render_batches":3,"draw_calls":9}}"#;
+        let Ok((prof, gpu, backend)) = parse_profiler_reply(valid) else {
+            panic!("expected valid profiler reply to parse");
+        };
+        assert_eq!(gpu, 0);
+        assert_eq!(backend, "cpu");
+        assert_eq!(
+            prof,
+            forma_runtime::ProfilerSnapshot {
+                reactive_eval_count: 4,
+                reactive_duration_us: 12,
+                render_batches: 3,
+                draw_calls: 9,
+            }
+        );
+
+        let wrapped = r#"{"content":[{"type":"text","text":"{\"memory\":{\"gpu_bytes\":1024,\"backend\":\"wgpu_gpu\"},\"profiler\":{\"reactive_eval_count\":1,\"reactive_duration_us\":2,\"render_batches\":3,\"draw_calls\":4}}"}]}"#;
+        let Ok((w_prof, w_gpu, w_backend)) = parse_profiler_reply(wrapped) else {
+            panic!("expected wrapped profiler reply to parse");
+        };
+        assert_eq!(w_gpu, 1024);
+        assert_eq!(w_backend, "wgpu_gpu");
+        assert_eq!(w_prof.draw_calls, 4);
+
+        let invalid_cases = [
+            // Missing memory / profiler objects
+            r#"{"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"}}"#,
+            // Invalid gpu_bytes: null, negative, non-integer, >= u64::MAX (float/overflow)
+            r#"{"memory":{"gpu_bytes":null,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":-1,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":1.5,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":18446744073709551615.0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":1e20,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":18446744073709551616,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            // Missing / empty / whitespace backend
+            r#"{"memory":{"gpu_bytes":0},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":""},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"   "},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            // Missing each profiler counter
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0}}"#,
+            // u32 overflow on render_batches / draw_calls + negative/non-integer counters
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":4294967296,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":0,"render_batches":0,"draw_calls":4294967296}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":2.5,"reactive_duration_us":0,"render_batches":0,"draw_calls":0}}"#,
+            r#"{"memory":{"gpu_bytes":0,"backend":"cpu"},"profiler":{"reactive_eval_count":0,"reactive_duration_us":-1,"render_batches":0,"draw_calls":0}}"#,
+        ];
+        for bad in invalid_cases {
+            let err = parse_profiler_reply(bad);
+            assert!(
+                matches!(err, Err(FormaError::InvalidOperation { .. })),
+                "expected InvalidOperation for `{bad}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn http_builder_rejects_crlf_token_and_status_parser_requires_exact_200() {
         assert!(build_http_mcp_request("127.0.0.1:8080", Some("bad\r\ntok"), "{}").is_err());
         assert!(
