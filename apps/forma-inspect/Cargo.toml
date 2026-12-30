@@ -16,12 +16,14 @@ path = "src/main.rs"
 [features]
 default = ["mcp"]
 mcp = ["dep:forma-ax"]
+linux-wayland = ["forma-platform/linux-wayland"]
 
 [dependencies]
 forma-ax = { path = "../../crates/forma-ax", optional = true }
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-layout = { path = "../../crates/forma-layout" }
+forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu"] }
 forma-render = { path = "../../crates/forma-render" }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false, features = ["embedded-latin-font"] }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
