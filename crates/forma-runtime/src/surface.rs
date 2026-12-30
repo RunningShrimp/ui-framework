@@ -174,6 +174,10 @@ pub trait Surface {
             "cursor shape not supported on this platform",
         ))
     }
+
+    /// Push the focused text layout hit-test snapshot for native IME `characterIndexForPoint:`.
+    fn update_ime_hit_test(&mut self, _id: WindowId, _snapshot: Option<crate::ImeHitTestSnapshot>) {
+    }
 }
 
 /// 把壳层事件应用到引擎;返回 `true` 表示宿主应退出事件泵(关闭请求)。

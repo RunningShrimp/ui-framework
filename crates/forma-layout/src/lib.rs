@@ -19,7 +19,9 @@ pub mod leaf;
 pub mod world;
 
 pub use cache::LayoutCacheTable;
-pub use leaf::{LeafSpan, LeafText, LeafTextBridge};
+pub use leaf::{
+    LeafFontFamily, LeafSpan, LeafText, LeafTextAlign, LeafTextBridge, LeafTextOverflow,
+};
 pub use world::{StyleTable, run_layout, run_layout_with_text, run_layout_with_text_dpr};
 // re-export 视口尺寸类型:运行时层(forma-runtime)不直依 taffy,经本 crate 取类型。
 pub use taffy::{

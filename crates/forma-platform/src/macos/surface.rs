@@ -312,6 +312,13 @@ impl MacSurface {
         }
     }
 
+    /// 更新当前活动窗口的 IME 命中测试快照(`NSTextInputClient::characterIndexForPoint:`)。
+    pub fn update_ime_hit_test(&self, snapshot: Option<forma_runtime::ImeHitTestSnapshot>) {
+        if let Some(active_id) = self.active {
+            ffi::set_ime_hit_test_for_window(active_id.0, snapshot);
+        }
+    }
+
     /// 排空来自 `FormaContentView` (`NSTextInputClient`) 的挂起 IME 与文本输入事件。
     fn drain_ime_dispatches(&mut self) {
         for (raw_id, dispatch) in ffi::take_mac_ime_dispatches() {
@@ -328,6 +335,16 @@ impl MacSurface {
                     ShellEvent::CompositionCancelled { id }
                 }
                 ffi::MacImeDispatch::TextInput(text) => ShellEvent::TextInput { id, text },
+                ffi::MacImeDispatch::Command { key, modifiers } => {
+                    self.pending_key_modifiers
+                        .push((id, Some(key), modifiers, true));
+                    self.pending_native.push(NativeEvent::KeyPressed {
+                        id,
+                        key,
+                        shift: modifiers.contains(KeyModifiers::SHIFT),
+                    });
+                    continue;
+                }
             };
             self.pending_shell.push_back(event);
         }
@@ -1149,6 +1166,14 @@ impl Surface for MacSurface {
             })?;
         ffi::window_set_title(&window.window, title);
         Ok(())
+    }
+
+    fn update_ime_hit_test(
+        &mut self,
+        id: WindowId,
+        snapshot: Option<forma_runtime::ImeHitTestSnapshot>,
+    ) {
+        ffi::set_ime_hit_test_for_window(id.0, snapshot);
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {

@@ -17,7 +17,7 @@ use forma_kernel::{
     MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES, PixelBuffer, PointerButton,
     PointerKind, ScrollPhase,
 };
-use forma_runtime::{AxAction, ImeCursorRect, ImeEvent};
+use forma_runtime::{AxAction, ImeCursorRect, ImeEvent, ImeHitTestSnapshot};
 use objc2::AllocAnyThread;
 use objc2::ClassType;
 use objc2::MainThreadMarker;
@@ -73,6 +73,10 @@ pub(crate) enum MacImeDispatch {
     CompositionEnded(String),
     CompositionCancelled,
     TextInput(String),
+    Command {
+        key: forma_runtime::native::NativeKey,
+        modifiers: KeyModifiers,
+    },
 }
 
 thread_local! {
@@ -81,6 +85,7 @@ thread_local! {
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
     static MAC_IME_STATES: RefCell<BTreeMap<u64, ImeBridgeState>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DEFAULT_RECT: Cell<Option<ImeCursorRect>> = const { Cell::new(None) };
+    static MAC_IME_HIT_TESTS: RefCell<BTreeMap<u64, ImeHitTestSnapshot>> = const { RefCell::new(BTreeMap::new()) };
     static MAC_IME_DISPATCHES: RefCell<Vec<(u64, MacImeDispatch)>> = const { RefCell::new(Vec::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
     static IME_CONSUMED_KEYDOWN: Cell<bool> = const { Cell::new(false) };
@@ -416,8 +421,15 @@ define_class!(
         }
 
         #[unsafe(method(doCommandBySelector:))]
-        unsafe fn do_command_by_selector(&self, _selector: Sel) {
-            // No-op avoids AppKit's default NSBeep() for unhandled editing selectors.
+        unsafe fn do_command_by_selector(&self, selector: Sel) {
+            let name = selector.name().to_string_lossy();
+            if let Some((key, modifiers)) = map_ime_selector_to_command(&name) {
+                record_ime_dispatch(
+                    self.ivars().window_id.get(),
+                    MacImeDispatch::Command { key, modifiers },
+                    None,
+                );
+            }
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
@@ -509,8 +521,41 @@ define_class!(
         }
 
         #[unsafe(method(characterIndexForPoint:))]
-        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
-            0
+        fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
+            if !point.x.is_finite() || !point.y.is_finite() {
+                return NSNotFound as NSUInteger;
+            }
+            let win_pt = if let Some(window) = self.window() {
+                window.convertPointFromScreen(point)
+            } else {
+                point
+            };
+            let local = self.convertPoint_fromView(win_pt, None);
+            let view_h = self.bounds().size.height;
+            if !local.x.is_finite() || !local.y.is_finite() || !view_h.is_finite() {
+                return NSNotFound as NSUInteger;
+            }
+            let view_x = local.x as f32;
+            let view_y = (view_h - local.y) as f32;
+            let window_id = self.ivars().window_id.get();
+            if let Some(idx) = MAC_IME_HIT_TESTS.with(|tables| {
+                tables
+                    .try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&window_id).and_then(|s| s.hit_test(view_x, view_y)))
+            }) {
+                return idx as NSUInteger;
+            }
+            // Detached-probe fallback when no ImeHitTestSnapshot has been pushed yet.
+            let preedit = MAC_IME_STATES.with(|states| {
+                states
+                    .try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&window_id).map(|s| s.preedit().to_owned()))
+                    .unwrap_or_default()
+            });
+            let caret = ime_cursor_rect_for_window(window_id);
+            fallback_utf16_index_for_x(&preedit, caret, f64::from(view_x)) as NSUInteger
         }
     }
 
@@ -645,7 +690,109 @@ pub(crate) fn set_ime_cursor_rect_for_window(window_id: u64, rect: ImeCursorRect
     });
 }
 
-/// 清理已关闭窗口在 `MAC_IME_STATES` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
+/// 更新指定窗口的 macOS IME 命中测试快照(`characterIndexForPoint:`)。
+pub(crate) fn set_ime_hit_test_for_window(window_id: u64, snapshot: Option<ImeHitTestSnapshot>) {
+    MAC_IME_HIT_TESTS.with(|tables| {
+        if let Ok(mut map) = tables.try_borrow_mut() {
+            match snapshot {
+                Some(snap) => {
+                    map.insert(window_id, snap);
+                }
+                None => {
+                    map.remove(&window_id);
+                }
+            }
+        }
+    });
+}
+
+fn is_wide_ime_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    )
+}
+
+fn fallback_utf16_index_for_x(preedit: &str, caret: ImeCursorRect, view_x: f64) -> usize {
+    if preedit.is_empty() || !caret.height.is_finite() || caret.height <= 0.0 || !view_x.is_finite()
+    {
+        return 0;
+    }
+    let h = f64::from(caret.height);
+    let mut cursor_x = if caret.x.is_finite() {
+        f64::from(caret.x)
+    } else {
+        0.0
+    };
+    let mut utf16_offset = 0usize;
+    let mut best_offset = 0usize;
+    let mut best_dist = (view_x - cursor_x).abs();
+    for ch in preedit.chars() {
+        let step = if is_wide_ime_char(ch) { h } else { h * 0.55 };
+        cursor_x += step;
+        utf16_offset = utf16_offset.saturating_add(ch.len_utf16());
+        let dist = (view_x - cursor_x).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_offset = utf16_offset;
+        }
+    }
+    best_offset
+}
+
+/// 将 AppKit `doCommandBySelector:` 选择器名映射为 `(NativeKey, KeyModifiers)`。
+pub(crate) fn map_ime_selector_to_command(
+    selector_name: &str,
+) -> Option<(forma_runtime::native::NativeKey, KeyModifiers)> {
+    use forma_runtime::native::NativeKey as K;
+    let none = KeyModifiers::default();
+    let shift = KeyModifiers::from_bits(KeyModifiers::SHIFT);
+    let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
+    let alt_shift = KeyModifiers::from_bits(KeyModifiers::ALT | KeyModifiers::SHIFT);
+    Some(match selector_name {
+        "deleteBackward:" => (K::Backspace, none),
+        "deleteForward:" => (K::Delete, none),
+        "deleteWordBackward:" => (K::Backspace, alt),
+        "deleteWordForward:" => (K::Delete, alt),
+        "moveLeft:" => (K::ArrowLeft, none),
+        "moveRight:" => (K::ArrowRight, none),
+        "moveUp:" => (K::ArrowUp, none),
+        "moveDown:" => (K::ArrowDown, none),
+        "moveWordLeft:" => (K::ArrowLeft, alt),
+        "moveWordRight:" => (K::ArrowRight, alt),
+        "moveLeftAndModifySelection:" => (K::ArrowLeft, shift),
+        "moveRightAndModifySelection:" => (K::ArrowRight, shift),
+        "moveUpAndModifySelection:" => (K::ArrowUp, shift),
+        "moveDownAndModifySelection:" => (K::ArrowDown, shift),
+        "moveWordLeftAndModifySelection:" => (K::ArrowLeft, alt_shift),
+        "moveWordRightAndModifySelection:" => (K::ArrowRight, alt_shift),
+        "moveToBeginningOfLine:" | "moveToLeftEndOfLine:" => (K::Home, none),
+        "moveToEndOfLine:" | "moveToRightEndOfLine:" => (K::End, none),
+        "moveToBeginningOfLineAndModifySelection:" | "moveToLeftEndOfLineAndModifySelection:" => {
+            (K::Home, shift)
+        }
+        "moveToEndOfLineAndModifySelection:" | "moveToRightEndOfLineAndModifySelection:" => {
+            (K::End, shift)
+        }
+        "insertNewline:" | "insertNewlineIgnoringFieldEditor:" => (K::Enter, none),
+        "insertTab:" => (K::Tab, none),
+        "insertBacktab:" => (K::Tab, shift),
+        "cancelOperation:" => (K::Escape, none),
+        _ => return None,
+    })
+}
+
+/// 清理已关闭窗口在 `MAC_IME_STATES`、`MAC_IME_HIT_TESTS` 与 `MAC_IME_DISPATCHES` 中的组合、派发与光标状态；
 /// 仅当 `clear_default_rect` 为 `true` 且所有窗口状态均已清空时，才清除全局回退矩形 `MAC_IME_DEFAULT_RECT`。
 pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: bool) {
     let is_empty = MAC_IME_STATES.with(|states| {
@@ -654,6 +801,11 @@ pub(crate) fn clear_ime_state_for_window(window_id: u64, clear_default_rect: boo
         };
         map.remove(&window_id);
         map.is_empty()
+    });
+    MAC_IME_HIT_TESTS.with(|tables| {
+        if let Ok(mut map) = tables.try_borrow_mut() {
+            map.remove(&window_id);
+        }
     });
     MAC_IME_DISPATCHES.with(|q| {
         if let Ok(mut v) = q.try_borrow_mut() {
@@ -847,6 +999,36 @@ pub fn ime_probe_first_rect(view: &NSView, loc: usize, len: usize) -> ([f64; 4],
         ],
         (actual.location, actual.length),
     )
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `characterIndexForPoint:`。
+#[doc(hidden)]
+pub fn ime_probe_character_index_for_point(view: &NSView, screen_x: f64, screen_y: f64) -> usize {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let point = NSPoint::new(screen_x, screen_y);
+    // SAFETY: `view` conforms to `NSTextInputClient` (asserted above) and `point` is a valid `NSPoint`.
+    let idx: NSUInteger = unsafe { msg_send![view, characterIndexForPoint: point] };
+    idx as usize
+}
+
+/// 仅供 `tests/macos_ime.rs` 向视图派发 `doCommandBySelector:`。
+#[doc(hidden)]
+pub fn ime_probe_do_command_by_selector(view: &NSView, selector_name: &str) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
+    let Ok(cstr) = std::ffi::CString::new(selector_name) else {
+        return;
+    };
+    let selector = Sel::register(&cstr);
+    // SAFETY: `view` conforms to `NSTextInputClient` (asserted above) and `selector` is registered.
+    unsafe {
+        let _: () = msg_send![view, doCommandBySelector: selector];
+    }
 }
 
 /// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`，仅限主线程）。

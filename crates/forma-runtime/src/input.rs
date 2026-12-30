@@ -938,7 +938,6 @@ impl InputRouter {
         Self::default()
     }
 
-    #[cfg(test)]
     pub(crate) fn captured(&self, pointer_id: u32) -> Option<NodeId> {
         self.captured_targets.get(&pointer_id).copied()
     }

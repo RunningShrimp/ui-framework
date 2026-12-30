@@ -644,6 +644,26 @@ impl WorkbenchApp {
         self.shell_engine.focus()
     }
 
+    /// Return the shell engine's latest IME cursor rect (world logical dp).
+    #[must_use]
+    pub fn shell_ime_cursor_rect(&self) -> Option<forma_runtime::ImeCursorRect> {
+        self.shell_engine.ime_cursor_rect()
+    }
+
+    /// Return the world-space center `(cx, cy)` of the first mounted `Role::TextInput` node.
+    #[must_use]
+    pub fn text_input_center(&self) -> Option<(f32, f32)> {
+        self.shell_engine
+            .ax()
+            .entries()
+            .find(|(_, entry)| entry.role == Role::TextInput)
+            .and_then(|(node, _)| {
+                let rect = self.shell_engine.world_rect(node)?;
+                (rect.width > 0.0 && rect.height > 0.0)
+                    .then_some((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+            })
+    }
+
     /// Return the world-space center `(cx, cy)` of a mounted shell action node by name.
     #[must_use]
     pub fn action_center(&self, action_name: &str) -> Option<(f32, f32)> {

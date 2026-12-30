@@ -1328,7 +1328,7 @@ impl<'a> MountDraft<'a> {
             id,
             text: text.content.clone(),
             role_discriminant,
-            multiline: false,
+            multiline: text.multiline,
         });
         let spans = text
             .spans

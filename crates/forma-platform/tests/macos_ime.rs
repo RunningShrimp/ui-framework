@@ -6,12 +6,15 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use forma_platform::macos::{
-        MacSurface, ime_probe_conforms_to_client, ime_probe_first_rect, ime_probe_has_marked_text,
+        MacSurface, ime_probe_character_index_for_point, ime_probe_conforms_to_client,
+        ime_probe_do_command_by_selector, ime_probe_first_rect, ime_probe_has_marked_text,
         ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
         ime_probe_set_marked_text, ime_probe_unmark_text,
     };
+    use forma_runtime::native::NativeKey;
     use forma_runtime::{
-        ImeCursorRect, ImeEvent, PlatformCapabilities, ShellEvent, Surface, WindowSpec,
+        ImeCursorRect, ImeEvent, ImeHitTestSnapshot, PlatformCapabilities, ShellEvent, Surface,
+        WindowSpec,
     };
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
@@ -259,11 +262,132 @@ mod imp {
         assert!((closed_h - 0.0).abs() < 0.5);
     }
 
+    fn macos_character_index_for_point_tracks_x() {
+        let mtm = MainThreadMarker::new().expect("must run on main thread");
+        let mut surface = MacSurface::new(mtm);
+        let id = open_window(&mut surface, "mac-ime-hittest");
+        let _ = surface.poll();
+        let (container, window) = {
+            let w = surface.window_state(id).expect("window state");
+            (w.container.clone(), w.window.clone())
+        };
+        let content_screen = window.convertRectToScreen(container.bounds());
+        let to_screen = |view_x: f64, view_y: f64| -> (f64, f64) {
+            (
+                content_screen.origin.x + view_x,
+                content_screen.origin.y + (content_screen.size.height - view_y),
+            )
+        };
+
+        // 1. Detached fallback (no ImeHitTestSnapshot pushed): surrogate pair "😀" steps UTF-16 by 2.
+        surface.update_ime_caret_rect(ImeCursorRect {
+            x: 10.0,
+            y: 20.0,
+            width: 2.0,
+            height: 20.0,
+        });
+        ime_probe_set_marked_text(&container, "a😀你好", 1, false);
+        let (sx0, sy0) = to_screen(10.0, 28.0);
+        let (sx1, sy1) = to_screen(22.0, 28.0);
+        let (sx2, sy2) = to_screen(42.0, 28.0);
+        let (sx3, sy3) = to_screen(62.0, 28.0);
+        let i0 = ime_probe_character_index_for_point(&container, sx0, sy0);
+        let i1 = ime_probe_character_index_for_point(&container, sx1, sy1);
+        let i2 = ime_probe_character_index_for_point(&container, sx2, sy2);
+        let i3 = ime_probe_character_index_for_point(&container, sx3, sy3);
+        assert_eq!(i0, 0);
+        assert_eq!(i1, 1);
+        assert_eq!(i2, 3, "surrogate pair emoji must step UTF-16 offset by 2");
+        assert_eq!(i3, 4);
+
+        // Non-finite screen point returns NSNotFound.
+        assert_eq!(
+            ime_probe_character_index_for_point(&container, f64::NAN, sy0),
+            NSNotFound as usize
+        );
+
+        // 2. Pushed ImeHitTestSnapshot with non-zero origin_x/origin_y.
+        surface.update_ime_hit_test(Some(ImeHitTestSnapshot {
+            origin_x: 50.0,
+            origin_y: 40.0,
+            lines: vec![(0.0, 20.0, vec![(0.0, 0), (10.0, 1), (26.0, 3), (46.0, 4)])],
+        }));
+        let (ps0, psy) = to_screen(50.0, 48.0);
+        let (ps1, _) = to_screen(61.0, 48.0);
+        let (ps2, _) = to_screen(75.0, 48.0);
+        let (ps3, _) = to_screen(98.0, 48.0);
+        let p0 = ime_probe_character_index_for_point(&container, ps0, psy);
+        let p1 = ime_probe_character_index_for_point(&container, ps1, psy);
+        let p2 = ime_probe_character_index_for_point(&container, ps2, psy);
+        let p3 = ime_probe_character_index_for_point(&container, ps3, psy);
+        assert_eq!((p0, p1, p2, p3), (0, 1, 3, 4));
+        assert!(p0 < p1 && p1 < p2 && p2 < p3);
+
+        // 3. Selector command routing (including word selectors and silent unknown selector).
+        let _ = surface.take_native();
+        let _ = surface.take_key_modifier_events();
+        for sel in [
+            "deleteBackward:",
+            "deleteWordBackward:",
+            "moveWordRightAndModifySelection:",
+            "moveLeftAndModifySelection:",
+            "insertNewline:",
+            "unknownSelector:",
+        ] {
+            ime_probe_do_command_by_selector(&container, sel);
+        }
+        let _ = surface.poll();
+        let native = surface.take_native();
+        let key_mods = surface.take_key_modifier_events();
+        assert!(native.iter().any(|ev| matches!(
+            ev,
+            forma_runtime::native::NativeEvent::KeyPressed {
+                key: NativeKey::Backspace,
+                shift: false,
+                ..
+            }
+        )));
+        assert!(native.iter().any(|ev| matches!(
+            ev,
+            forma_runtime::native::NativeEvent::KeyPressed {
+                key: NativeKey::ArrowRight,
+                shift: true,
+                ..
+            }
+        )));
+        assert!(native.iter().any(|ev| matches!(
+            ev,
+            forma_runtime::native::NativeEvent::KeyPressed {
+                key: NativeKey::Enter,
+                ..
+            }
+        )));
+        assert!(key_mods.iter().any(|(_, k, m, pressed)| {
+            *pressed
+                && *k == Some(NativeKey::Backspace)
+                && m.contains(forma_kernel::KeyModifiers::ALT)
+        }));
+        assert!(key_mods.iter().any(|(_, k, m, pressed)| {
+            *pressed
+                && *k == Some(NativeKey::ArrowRight)
+                && m.contains(forma_kernel::KeyModifiers::ALT)
+                && m.contains(forma_kernel::KeyModifiers::SHIFT)
+        }));
+        assert_eq!(
+            key_mods.len(),
+            5,
+            "unknownSelector: must be silently ignored"
+        );
+
+        surface.close(id).expect("close window");
+    }
+
     pub fn run() {
         ime_nstextinputclient_roundtrip();
         multi_window_ids_and_caret_rect_are_isolated();
         pre_open_fallback_caret_rect_survives_first_window_close();
-        println!("macos_ime tests: 3/3 passed");
+        macos_character_index_for_point_tracks_x();
+        println!("macos_ime tests: 4/4 passed");
     }
 }
 

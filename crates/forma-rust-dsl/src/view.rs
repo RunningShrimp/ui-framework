@@ -1198,6 +1198,8 @@ pub struct Text {
     pub color_role: Option<ColorRole>,
     /// 可选富文本 Span 列表(空 = 单一基础样式)。
     pub spans: Vec<RichSpan>,
+    /// 多行编辑(Enter 插入硬换行而非触发激活)。
+    pub multiline: bool,
 }
 
 impl Text {
@@ -1211,6 +1213,7 @@ impl Text {
             color: None,
             color_role: None,
             spans: Vec::new(),
+            multiline: false,
         }
     }
 
@@ -1257,6 +1260,13 @@ impl Text {
     #[must_use]
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// 设置多行编辑语义(Enter 插入硬换行)。
+    #[must_use]
+    pub fn multiline(mut self, multiline: bool) -> Self {
+        self.multiline = multiline;
         self
     }
 }

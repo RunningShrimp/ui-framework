@@ -127,6 +127,7 @@ struct Demo {
     prefers_dark: bool,
     search_query: String,
     preedit: String,
+    window_focused: bool,
     dirty: bool,
     frames: u64,
     rendered_frames: u64,
@@ -255,7 +256,11 @@ impl Demo {
                     }
                     state_changed = true;
                 }
-                ShellEvent::FocusChanged { .. } | ShellEvent::RedrawRequested { .. } => {
+                ShellEvent::FocusChanged { focused, .. } => {
+                    self.window_focused = focused;
+                    state_changed = true;
+                }
+                ShellEvent::RedrawRequested { .. } => {
                     state_changed = true;
                 }
                 ShellEvent::Opened { .. } | ShellEvent::CloseRequested { .. } => {}
@@ -271,6 +276,15 @@ impl Demo {
         if search_changed {
             self.app.set_search_query(&self.search_query)?;
         }
+
+        // Sync hidden <input> IME candidate anchor every frame (quantized cache skips redundant DOM writes).
+        self.surface.update_ime_caret_rect_in_viewport(
+            self.window_focused
+                .then(|| self.app.shell_ime_cursor_rect())
+                .flatten(),
+            VIEWPORT_WIDTH as f32,
+            VIEWPORT_HEIGHT as f32,
+        );
 
         if self.dirty || state_changed {
             if self.target.is_none() {
@@ -391,6 +405,7 @@ fn start_impl() -> Result<(), JsValue> {
         prefers_dark,
         search_query: String::new(),
         preedit: String::new(),
+        window_focused: true,
         dirty: true,
         frames: 0,
         rendered_frames: 0,
@@ -503,6 +518,18 @@ pub fn debug_hash() -> Result<String, JsValue> {
 pub fn debug_action_center(name: &str) -> Result<String, JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => Ok(match demo.borrow().app.action_center(name) {
+            Some((x, y)) => format!("{x:.2},{y:.2}"),
+            None => String::new(),
+        }),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:返回首个已挂载 `Role::TextInput` 的逻辑坐标中心 `"x,y"`,找不到返回 `""`。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_text_input_center() -> Result<String, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => Ok(match demo.borrow().app.text_input_center() {
             Some((x, y)) => format!("{x:.2},{y:.2}"),
             None => String::new(),
         }),

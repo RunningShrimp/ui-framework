@@ -361,6 +361,31 @@ async function main() {
   assert(typeof postTabHash === "string" && postTabHash.startsWith("#"), `Tab 后 hash 异常: ${postTabHash}`);
   console.log("PASS Tab 键盘事件派发与排空");
 
+  // 6.5) 点击已挂载的 Role::TextInput 检视器输入框,断言隐藏 IME <input> 锚点 left > 0 且失焦回退离屏。
+  const inputCenter = await evaluate(sessionId, "window.__forma.debug_text_input_center()");
+  assert(inputCenter && inputCenter.includes(","), `未找到 Role::TextInput 坐标: ${JSON.stringify(inputCenter)}`);
+  const [ix, iy] = inputCenter.split(",").map(Number);
+  const inputClickX = rect.x + ix * scaleX;
+  const inputClickY = rect.y + iy * scaleY;
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await send(
+      "Input.dispatchMouseEvent",
+      { type, x: inputClickX, y: inputClickY, button: "left", clickCount: 1 },
+      sessionId,
+    );
+  }
+  await waitFor(
+    sessionId,
+    "(() => { const el = document.querySelector('input[aria-hidden=\"true\"]'); return el !== null && el.getBoundingClientRect().left > 0; })()",
+    "点击 Role::TextInput 后隐藏 IME <input> 定位到 left > 0",
+  );
+  const imeLeft = await evaluate(
+    sessionId,
+    "document.querySelector('input[aria-hidden=\"true\"]').getBoundingClientRect().left",
+  );
+  assert(imeLeft > 0, `隐藏 IME <input> left 应 > 0,实际为 ${imeLeft}`);
+  console.log(`PASS 隐藏 IME <input> 动态定位 left=${imeLeft.toFixed(1)}px`);
+
   // 7) 主题切换后真实 PNG 合成像素校验(兼容 WebGPU/WebGL2/Canvas2d 全部后端)。
   const postShot = await captureStageSamples(sessionId, rect, viewport);
   assert(

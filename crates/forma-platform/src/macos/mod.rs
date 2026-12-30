@@ -22,7 +22,8 @@ pub use bridge::MacShellBridge;
 #[doc(hidden)]
 pub use ffi::{
     attach_layer, ax_probe_voiceover_and_parent_cycle, dnd_probe_feed_sequence,
-    ime_probe_conforms_to_client, ime_probe_first_rect, ime_probe_has_marked_text,
+    ime_probe_character_index_for_point, ime_probe_conforms_to_client,
+    ime_probe_do_command_by_selector, ime_probe_first_rect, ime_probe_has_marked_text,
     ime_probe_insert_text, ime_probe_marked_range, ime_probe_selected_range,
     ime_probe_set_marked_text, ime_probe_unmark_text, make_metal_layer,
     pasteboard_probe_decode_bitmap_rep, pasteboard_probe_roundtrip_unique,

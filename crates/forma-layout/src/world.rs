@@ -935,6 +935,12 @@ mod tests {
                     line_height_px: None,
                     spans: alloc::vec::Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
                 })
             }
             fn measure(&mut self, leaf: &crate::LeafText, _available: Option<f32>) -> (f32, f32) {
@@ -1009,6 +1015,12 @@ mod tests {
                     line_height_px: None,
                     spans: alloc::vec::Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
                 })
             }
             fn measure(&mut self, _leaf: &crate::LeafText, available: Option<f32>) -> (f32, f32) {
@@ -1494,6 +1506,12 @@ mod tests {
                     line_height_px: None,
                     spans: Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
                 })
             }
 

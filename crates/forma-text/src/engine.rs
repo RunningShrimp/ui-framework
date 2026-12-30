@@ -11,7 +11,7 @@ use parley::{
 };
 
 use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
-use crate::editing::{clamp_char_boundary, grapheme_boundaries};
+use crate::editing::{clamp_char_boundary, grapheme_boundaries, next_grapheme_boundary};
 use crate::outline::FontFaceMeta;
 use crate::spec::{
     FontFamily, MAX_SHAPE_CACHE_ENTRIES, TextAlign, TextCacheKey, TextOverflow, TextSpanSpec,
@@ -59,12 +59,33 @@ fn sanitize_width(available_width: Option<f32>) -> Option<f32> {
 /// 下划线默认颜色(当 span 开启 `underline` 但未指定前景色时使用)。
 const DEFAULT_UNDERLINE_RGBA: [u8; 4] = [128, 128, 128, 255];
 
-/// `layout_with_overflow_and_widths` 的返回值,避免四元组触发 `type_complexity`。
+/// Ordered `(line_top, line_bottom, stops)` in layout-local logical dp for IME hit-testing;
+/// each stop is `(layout_x, utf16_offset)`.
+pub type ImeHitTestLine = (f32, f32, Vec<(f32, usize)>);
+
+/// `layout_with_overflow_and_widths` 的返回值,避免五元组触发 `type_complexity`。
 struct OverflowLayout {
     text: String,
     layout: parley::Layout<[u8; 4]>,
     truncated: bool,
+    truncated_prefix_len: Option<usize>,
     content_widths: Option<(f32, f32)>,
+}
+
+/// 裁剪富文本 span 至截断前缀 `[0, prefix_len)`,防止后缀 span 渗漏到 `"…"`。
+fn clip_spans_to_prefix(spans: &[TextSpanSpec], prefix_len: usize) -> Vec<TextSpanSpec> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.start as usize;
+            let end = (span.end as usize).min(prefix_len);
+            (start < end).then_some(TextSpanSpec {
+                start: start as u32,
+                end: end as u32,
+                ..*span
+            })
+        })
+        .collect()
 }
 
 /// 按 UTF-8 安全字节范围查找覆盖 `byte_offset` 的活动 span(后者覆盖前者)。
@@ -284,7 +305,7 @@ impl TextEngine {
                 let _ = self
                     .font_ctx
                     .collection
-                    .set_fallbacks(key, core::iter::once(*family));
+                    .append_fallbacks(key, core::iter::once(*family));
             }
         }
     }
@@ -508,32 +529,20 @@ impl TextEngine {
         spec: &TextSpec,
         spans: &[TextSpanSpec],
         available_width: Option<f32>,
-    ) -> (String, Arc<parley::Layout<[u8; 4]>>) {
+    ) -> (String, Arc<parley::Layout<[u8; 4]>>, Option<usize>) {
         let width_opt = sanitize_width(available_width.or(spec.available_width));
         let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
         if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
-            (text.to_owned(), cached)
+            (text.to_owned(), cached, None)
         } else {
-            let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
-            let lay = Arc::new(lay);
-            if !truncated {
+            let out = self.layout_with_overflow_and_widths(text, spec, spans, width_opt, false);
+            let lay = Arc::new(out.layout);
+            if !out.truncated {
                 self.cache
                     .store_layout(cache_key, width_opt, Arc::clone(&lay));
             }
-            (eff, lay)
+            (out.text, lay, out.truncated_prefix_len)
         }
-    }
-
-    /// 应用 `available_width`、`max_lines` 与 `TextOverflow::Ellipsis` 生成最终布局。
-    fn layout_with_overflow(
-        &mut self,
-        text: &str,
-        spec: &TextSpec,
-        spans: &[TextSpanSpec],
-        available_width: Option<f32>,
-    ) -> (String, parley::Layout<[u8; 4]>, bool) {
-        let out = self.layout_with_overflow_and_widths(text, spec, spans, available_width, false);
-        (out.text, out.layout, out.truncated)
     }
 
     /// 复用单次构建的 Parley 布局完成可选内容宽计算与折行/截断,避免 `measure_uncached` 双倍塑形。
@@ -565,6 +574,7 @@ impl TextEngine {
                 text: String::new(),
                 layout: empty_layout,
                 truncated: !text.is_empty(),
+                truncated_prefix_len: (!text.is_empty()).then_some(0),
                 content_widths,
             };
         }
@@ -580,6 +590,7 @@ impl TextEngine {
                 text: text.to_owned(),
                 layout,
                 truncated: false,
+                truncated_prefix_len: None,
                 content_widths,
             };
         }
@@ -604,6 +615,7 @@ impl TextEngine {
                     text: text.to_owned(),
                     layout: clipped,
                     truncated: true,
+                    truncated_prefix_len: None,
                     content_widths,
                 };
             }
@@ -611,6 +623,7 @@ impl TextEngine {
                 text: text.to_owned(),
                 layout,
                 truncated: true,
+                truncated_prefix_len: None,
                 content_widths,
             };
         }
@@ -624,7 +637,12 @@ impl TextEngine {
         } else {
             text.len()
         };
-        let bounds = grapheme_boundaries(text);
+        let scan_end = if candidate_end < text.len() {
+            next_grapheme_boundary(text, candidate_end)
+        } else {
+            text.len()
+        };
+        let bounds = grapheme_boundaries(text.get(..scan_end).unwrap_or(text));
         let hi_idx = bounds
             .iter()
             .position(|&b| b >= candidate_end)
@@ -632,19 +650,24 @@ impl TextEngine {
 
         let mut lo = 0_usize;
         let mut hi = hi_idx;
-        let mut best: Option<(String, parley::Layout<[u8; 4]>)> = None;
+        let mut best: Option<(String, parley::Layout<[u8; 4]>, usize)> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             let cut = bounds.get(mid).copied().unwrap_or(0);
             let prefix = text.get(..cut).unwrap_or("").trim_end();
             let candidate = format!("{prefix}{ELLIPSIS}");
-            let mut try_layout = self.build_layout_spec_spans(&candidate, spec, &[]);
+            let clipped_spans = if prefix.is_empty() || spans.is_empty() {
+                Vec::new()
+            } else {
+                clip_spans_to_prefix(spans, prefix.len())
+            };
+            let mut try_layout = self.build_layout_spec_spans(&candidate, spec, &clipped_spans);
             try_layout.set_alignment(to_parley_alignment(spec.align), AlignmentOptions::default());
             try_layout.break_all_lines(scaled_width);
             let fits_lines = try_layout.len() <= line_limit;
             let fits_width = scaled_width.is_none_or(|w| try_layout.width() <= w + 0.5);
             if fits_lines && fits_width {
-                best = Some((candidate, try_layout));
+                best = Some((candidate, try_layout, prefix.len()));
                 lo = mid + 1;
             } else if mid == 0 {
                 break;
@@ -653,11 +676,12 @@ impl TextEngine {
             }
         }
 
-        if let Some((truncated_text, truncated_layout)) = best {
+        if let Some((truncated_text, truncated_layout, prefix_len)) = best {
             OverflowLayout {
                 text: truncated_text,
                 layout: truncated_layout,
                 truncated: true,
+                truncated_prefix_len: Some(prefix_len),
                 content_widths,
             }
         } else {
@@ -669,6 +693,7 @@ impl TextEngine {
                 text: ELLIPSIS.to_owned(),
                 layout: fallback_layout,
                 truncated: true,
+                truncated_prefix_len: Some(0),
                 content_widths,
             }
         }
@@ -764,7 +789,10 @@ impl TextEngine {
         if text.is_empty() {
             return out;
         }
-        let (effective_text, layout) = self.cached_layout(text, spec, spans, available_width);
+        let (effective_text, layout, truncated_prefix_len) =
+            self.cached_layout(text, spec, spans, available_width);
+        let clipped_buf = truncated_prefix_len.map(|plen| clip_spans_to_prefix(spans, plen));
+        let active_spans: &[TextSpanSpec] = clipped_buf.as_deref().unwrap_or(spans);
         let scale = spec.effective_scale();
         let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
 
@@ -841,10 +869,10 @@ impl TextEngine {
                 };
 
                 for cluster in run.visual_clusters() {
-                    let span = if spans.is_empty() {
+                    let span = if active_spans.is_empty() {
                         None
                     } else {
-                        active_span_at(spans, &effective_text, cluster.text_range().start)
+                        active_span_at(active_spans, &effective_text, cluster.text_range().start)
                     };
                     let fg_color = span.and_then(|s| s.color);
                     let (cluster_x, cluster_w, glyph_base_x) = if force_mono && !meta.monospaced {
@@ -941,11 +969,30 @@ impl TextEngine {
         start: usize,
         end: usize,
     ) -> Vec<forma_kernel::Rect> {
+        self.selection_rects_spec(
+            text,
+            &TextSpec::from(spec),
+            spans,
+            available_width,
+            start,
+            end,
+        )
+    }
+
+    /// 以完整 [`TextSpec`] 计算选中字节区间的矩形(物理布局 px,由调用方除回 DPR)。
+    pub fn selection_rects_spec(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        start: usize,
+        end: usize,
+    ) -> Vec<forma_kernel::Rect> {
         if text.is_empty() || start >= end || start >= text.len() {
             return Vec::new();
         }
-        let text_spec = TextSpec::from(spec);
-        let (effective_text, layout) = self.cached_layout(text, &text_spec, spans, available_width);
+        let (effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
         let start = clamp_char_boundary(&effective_text, start);
         let end = clamp_char_boundary(&effective_text, end);
         if start >= end {
@@ -978,14 +1025,31 @@ impl TextEngine {
         available_width: Option<f32>,
         byte_index: usize,
     ) -> Option<forma_kernel::Rect> {
+        self.caret_rect_spec(
+            text,
+            &TextSpec::from(spec),
+            spans,
+            available_width,
+            byte_index,
+        )
+    }
+
+    /// 以完整 [`TextSpec`] 计算光标矩形(物理布局 px,由调用方除回 DPR)。
+    pub fn caret_rect_spec(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        byte_index: usize,
+    ) -> Option<forma_kernel::Rect> {
         if text.is_empty() {
             return None;
         }
-        let text_spec = TextSpec::from(spec);
-        let (effective_text, layout) = self.cached_layout(text, &text_spec, spans, available_width);
+        let (effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
         let index = clamp_char_boundary(&effective_text, byte_index);
         let cursor = parley::Cursor::from_byte_index(&layout, index, parley::Affinity::Downstream);
-        let b = cursor.geometry(&layout, 2.0);
+        let b = cursor.geometry(&layout, 2.0 * spec.effective_scale());
         Some(forma_kernel::Rect {
             x: b.x0 as f32,
             y: b.y0 as f32,
@@ -1024,14 +1088,79 @@ impl TextEngine {
         x: f32,
         y: f32,
     ) -> Option<usize> {
+        self.closest_byte_index_spec(text, &TextSpec::from(spec), spans, available_width, x, y)
+    }
+
+    /// Hit-test a physical layout-local point `(x, y)` using full [`TextSpec`].
+    pub fn closest_byte_index_spec(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        x: f32,
+        y: f32,
+    ) -> Option<usize> {
         if text.is_empty() || !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let text_spec = TextSpec::from(spec);
-        let (_effective_text, layout) =
-            self.cached_layout(text, &text_spec, spans, available_width);
+        let (_effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
         let raw = parley::Cursor::from_point(&layout, x, y).index();
         Some(clamp_char_boundary(text, raw))
+    }
+
+    /// Single linear pass over cached `parley::Layout` returning `(line_top, line_bottom, [(x, utf16_offset)])`
+    /// in layout-local logical dp for AppKit `NSTextInputClient::characterIndexForPoint:`.
+    pub fn ime_hit_test_lines(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+    ) -> Vec<ImeHitTestLine> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let dpr = spec.effective_scale();
+        let (effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
+        let mut cursor_byte = 0usize;
+        let mut cursor_u16 = 0usize;
+        let mut utf16_at = |byte_idx: usize| -> usize {
+            let clamped = clamp_char_boundary(&effective_text, byte_idx);
+            if clamped >= cursor_byte {
+                if let Some(slice) = effective_text.get(cursor_byte..clamped) {
+                    cursor_u16 = cursor_u16.saturating_add(slice.encode_utf16().count());
+                }
+                cursor_byte = clamped;
+                cursor_u16
+            } else {
+                effective_text
+                    .get(..clamped)
+                    .map_or(0, |s| s.encode_utf16().count())
+            }
+        };
+        let mut out = Vec::with_capacity(layout.len());
+        for line in layout.lines() {
+            let lm = line.metrics();
+            let top = lm.block_min_coord / dpr;
+            let bottom = lm.block_max_coord / dpr;
+            let mut x = (lm.offset + lm.inline_min_coord) / dpr;
+            let mut stops = Vec::new();
+            let line_start = utf16_at(line.text_range().start);
+            stops.push((x, line_start));
+            for run in line.runs() {
+                for cluster in run.clusters() {
+                    let r = cluster.text_range();
+                    let start_u16 = utf16_at(r.start);
+                    let end_u16 = utf16_at(r.end);
+                    stops.push((x, start_u16));
+                    x += cluster.advance() / dpr;
+                    stops.push((x, end_u16));
+                }
+            }
+            out.push((top, bottom, stops));
+        }
+        out
     }
 }
 
@@ -1534,8 +1663,8 @@ mod tests {
         let spec = TextSpec::body();
         let key = TextCacheKey::from_spec_with_spans("Arc zero clone", &spec, &[]);
 
-        let (t1, l1) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
-        let (t2, l2) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
+        let (t1, l1, _) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
+        let (t2, l2, _) = e.cached_layout("Arc zero clone", &spec, &[], Some(200.0));
         assert_eq!(t1, t2);
         assert!(Arc::ptr_eq(&l1, &l2));
         assert_eq!(Arc::strong_count(&l1), 3);
@@ -1543,5 +1672,118 @@ mod tests {
         assert!(e.cache.layout(&key, Some(100.0)).is_none());
         let hit = e.cache.layout(&key, Some(200.0)).expect("cached layout");
         assert!(Arc::ptr_eq(&hit, &l1));
+    }
+
+    #[test]
+    fn rich_editor_multiline_and_span_preserving_ellipsis() {
+        let mut e = engine();
+        let multi = e.measure_spec_rich("line1\nline2", &TextSpec::body(), &[], Some(200.0));
+        assert!(
+            multi.line_count >= 2,
+            "newline must yield >= 2 lines, got {}",
+            multi.line_count
+        );
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let red = [220, 30, 30, 255];
+        let blue = [30, 90, 230, 255];
+        let text = format!("Hi{family} world suffix");
+        let suffix_start = format!("Hi{family} ").len();
+        let spans = [
+            TextSpanSpec {
+                start: 0,
+                end: 2,
+                weight: 700,
+                size: 16.0,
+                color: Some(red),
+                italic: false,
+                underline: false,
+                background: None,
+            },
+            TextSpanSpec {
+                start: suffix_start as u32,
+                end: text.len() as u32,
+                weight: 400,
+                size: 16.0,
+                color: Some(blue),
+                italic: false,
+                underline: true,
+                background: Some([255, 240, 120, 255]),
+            },
+        ];
+        let spec = TextSpec::body()
+            .with_font_size(16.0)
+            .with_max_lines(Some(1))
+            .with_overflow(TextOverflow::Ellipsis);
+        let narrow = e
+            .measure_spec_rich(&format!("Hi{family}…"), &spec, &[], None)
+            .width
+            + 2.0;
+        let out = e.layout_with_overflow_and_widths(&text, &spec, &spans, Some(narrow), false);
+        assert!(out.truncated, "narrow width must truncate");
+        assert!(
+            out.text.ends_with(ELLIPSIS),
+            "truncated text must end with ellipsis, got {:?}",
+            out.text
+        );
+        let prefix = out.text.strip_suffix(ELLIPSIS).unwrap();
+        assert!(
+            text.is_char_boundary(prefix.len()),
+            "ellipsis must not split UTF-8"
+        );
+        assert!(
+            prefix.ends_with(family) || !prefix.contains('👨'),
+            "ellipsis must not split ZWJ grapheme cluster, got {:?}",
+            prefix
+        );
+        let shaped = e.shape_glyph_runs_spec(&text, &spec, &spans, Some(narrow), (0.0, 0.0));
+        assert!(
+            shaped.runs.iter().any(|r| r.color_override == Some(red)),
+            "prefix bold/red span must be retained after ellipsis truncation"
+        );
+        assert!(
+            !shaped.runs.iter().any(|r| r.color_override == Some(blue)),
+            "suffix-only span must not bleed onto ellipsis glyph"
+        );
+        assert!(
+            shaped.underlines.is_empty() && shaped.backgrounds.is_empty(),
+            "suffix-only underline/background must not bleed onto ellipsis"
+        );
+    }
+
+    #[cfg(feature = "embedded-cjk-font")]
+    #[test]
+    fn set_fallbacks_preserves_system_hani_chain() {
+        use parley::fontique::{FallbackKey, Script};
+
+        let mut e = TextEngine::new();
+        let sentinel_bytes = include_bytes!("../assets/NotoSans-Regular.ttf");
+        let sentinel_blob = Blob::new(Arc::new(sentinel_bytes.to_vec().into_boxed_slice())
+            as Arc<dyn AsRef<[u8]> + Send + Sync>);
+        let sentinel_reg = e.font_ctx.collection.register_fonts(sentinel_blob, None);
+        let sentinel_family = sentinel_reg.first().expect("sentinel font").0;
+        let hani_key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
+        let _ = e
+            .font_ctx
+            .collection
+            .append_fallbacks(hani_key, core::iter::once(sentinel_family));
+        let before: Vec<_> = e.font_ctx.collection.fallback_families(hani_key).collect();
+        assert!(
+            before.contains(&sentinel_family),
+            "pre-existing sentinel must be in Hani fallback chain"
+        );
+
+        e.register_embedded_noto_sans();
+        e.register_embedded_noto_sans();
+        let after: Vec<_> = e.font_ctx.collection.fallback_families(hani_key).collect();
+        assert!(
+            after.len() >= before.len(),
+            "register_embedded_noto_sans must append, not shrink Hani fallback chain"
+        );
+        assert_eq!(
+            &after[..before.len()],
+            before.as_slice(),
+            "pre-existing Hani fallback families must remain ahead of embedded Noto Sans SC"
+        );
     }
 }

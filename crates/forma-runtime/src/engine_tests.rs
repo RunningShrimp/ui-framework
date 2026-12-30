@@ -6976,3 +6976,335 @@ fn touch_batch_dismisses_outside_overlay_and_keeps_active_touches_on_stale_root(
         "failed TouchBatch must not mutate active_touches"
     );
 }
+
+#[test]
+fn text_editor_shortcuts_and_incremental_undo_roundtrip() {
+    use forma_kernel::{ClipboardPayload, KeyModifiers, MAX_CLIPBOARD_BYTES};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(240.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            input,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(120.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(input, Role::TextInput, "Editor")
+        .unwrap();
+    engine.set_leaf_rich_text(
+        input,
+        "Hello <world>",
+        16.0,
+        400,
+        None,
+        vec![forma_layout::LeafSpan::styled(
+            0,
+            5,
+            700,
+            16.0,
+            Some([220, 40, 40, 255]),
+            false,
+            false,
+            None,
+        )],
+    );
+    engine.set_leaf_multiline(input, true);
+    engine.set_focus(Some(input)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
+    let ctrl_shift = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT);
+    let send_key = |eng: &mut FrameEngine,
+                    key_name: &str,
+                    key: Option<Key>,
+                    mods: KeyModifiers,
+                    source: InputSource| {
+        eng.tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Key {
+                key,
+                key_name: Some(key_name.to_owned()),
+                modifiers: mods,
+                pressed: true,
+                source,
+            }],
+        )
+        .unwrap();
+    };
+
+    // Ctrl+A -> Ctrl+C -> End -> Ctrl+V -> Ctrl+Z -> Ctrl+Y -> Ctrl+Z -> Ctrl+Shift+Z
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    assert_eq!(engine.editor.selection.get(input).copied(), Some((0, 13)));
+    send_key(&mut engine, "c", None, ctrl, InputSource::Human);
+    let copied = engine
+        .drain_pending_clipboard_write()
+        .expect("clipboard payload");
+    assert_eq!(copied.plain_text.as_deref(), Some("Hello <world>"));
+    let html = copied.html.as_deref().expect("rich html on styled copy");
+    assert!(
+        html.contains("&lt;world&gt;"),
+        "HTML must escape angle brackets: {html}"
+    );
+
+    // End moves to end and collapses selection, then Ctrl+V appends clipboard text.
+    send_key(
+        &mut engine,
+        "End",
+        Some(Key::End),
+        KeyModifiers::default(),
+        InputSource::Human,
+    );
+    send_key(&mut engine, "v", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Ctrl+Z restores original text AND bold/red span on 0..5.
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>")
+    );
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans[0].start,
+        0
+    );
+    assert_eq!(engine.scene.leaf_texts.get(input).unwrap().spans[0].end, 5);
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans[0].weight,
+        700
+    );
+
+    // Ctrl+Y and Ctrl+Shift+Z redo parity.
+    send_key(&mut engine, "y", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    send_key(&mut engine, "z", None, ctrl_shift, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Ctrl+A -> Ctrl+X cuts selection in a single undoable step.
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    send_key(&mut engine, "x", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("")
+    );
+    assert!(engine.drain_pending_clipboard_write().is_some());
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // EI-07: Agent source must not trigger clipboard shortcuts or undo.
+    engine.set_text_clipboard(ClipboardPayload::from_plain_text("AGENT"));
+    send_key(&mut engine, "v", None, ctrl, InputSource::Agent);
+    send_key(&mut engine, "z", None, ctrl, InputSource::Agent);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Oversized ClipboardPayload is rejected by paste_text_payload.
+    let huge = ClipboardPayload::from_plain_text("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+    assert!(!engine.paste_text_payload(input, &huge));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Host register_shortcut takes precedence over built-in Ctrl+A.
+    engine.set_text_selection(input, 1, 3);
+    engine.register_shortcut("a", ctrl, forma_kernel::CommandId(9001));
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.drain_triggered_shortcuts(),
+        vec![forma_kernel::CommandId(9001)]
+    );
+    assert_eq!(engine.editor.selection.get(input).copied(), Some((1, 3)));
+
+    // Word jump (Ctrl+ArrowRight / Ctrl+ArrowLeft).
+    engine.set_leaf_text(input, "alpha beta gamma", 16.0, 400, None);
+    engine.set_text_caret(input, 0);
+    send_key(
+        &mut engine,
+        "ArrowRight",
+        Some(Key::ArrowRight),
+        ctrl,
+        InputSource::Human,
+    );
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(5));
+    send_key(
+        &mut engine,
+        "ArrowLeft",
+        Some(Key::ArrowLeft),
+        ctrl,
+        InputSource::Human,
+    );
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(0));
+
+    // Composition replacing non-empty selection uses immutable orig_end ("cdef" -> "Z", not "Zdef").
+    engine.set_leaf_text(input, "cdef", 16.0, 400, None);
+    engine.set_text_selection(input, 0, 4);
+    assert!(engine.begin_composition(input));
+    assert!(engine.update_composition(input, "a"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("a")
+    );
+    assert!(engine.update_composition(input, "ab"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("ab")
+    );
+    assert!(engine.commit_composition(input, "Z"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Z")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("cdef")
+    );
+
+    // Coalesced backspace across a span boundary restores exact original spans on single undo.
+    let orig_spans = vec![forma_layout::LeafSpan::plain(0, 3, 700, 16.0)];
+    engine.set_leaf_rich_text(input, "abcd", 16.0, 400, None, orig_spans.clone());
+    engine.clear_text_selection(input);
+    engine.set_text_caret(input, 4);
+    assert!(engine.backspace(input));
+    assert!(engine.backspace(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("ab")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("abcd")
+    );
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans,
+        orig_spans
+    );
+
+    // External spans-only replacement invalidates history/redo/composition safely.
+    engine.set_leaf_rich_text(
+        input,
+        "abcd",
+        16.0,
+        400,
+        None,
+        vec![forma_layout::LeafSpan::plain(1, 2, 600, 14.0)],
+    );
+    assert!(!engine.can_undo_text(input));
+
+    // Empty/missing-geometry ArrowUp/ArrowDown return false cleanly.
+    engine.set_leaf_text(input, "", 16.0, 400, None);
+    assert!(!engine.apply_text_key(input, Key::ArrowDown, false));
+    assert!(!engine.apply_text_key(input, Key::ArrowUp, false));
+
+    // Multiline ArrowDown/ArrowUp preserve preferred_caret_x.
+    engine.set_leaf_text(input, "abcdefghij\nx\nabcdefghij", 16.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    engine.set_text_caret(input, 8);
+    assert!(engine.apply_text_key(input, Key::ArrowDown, false));
+    let line2_caret = engine.editor.caret.get(input).copied().unwrap();
+    assert!((11..=12).contains(&line2_caret), "caret={line2_caret}");
+    assert!(engine.apply_text_key(input, Key::ArrowDown, false));
+    let line3_caret = engine.editor.caret.get(input).copied().unwrap();
+    assert!(
+        line3_caret >= 18,
+        "preferred_caret_x should restore right column on line 3, got {line3_caret}"
+    );
+    assert!(engine.apply_text_key(input, Key::ArrowUp, false));
+    assert!(engine.apply_text_key(input, Key::ArrowUp, false));
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(8));
+
+    // Pointer drag selection suppresses Click when dragged.
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let clicks = Arc::new(AtomicU32::new(0));
+    let clicks_cb = Arc::clone(&clicks);
+    engine
+        .add_listener(
+            input,
+            EventType::Click,
+            forma_kernel::EventPhase::Bubble,
+            move |_| {
+                clicks_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+    let down = EngineInput {
+        event_type: EventType::PointerDown,
+        source: InputSource::Human,
+        at: Point { x: 4.0, y: 8.0 },
+        delta: 0.0,
+        key: None,
+        shift: false,
+    };
+    let mov = EngineInput {
+        event_type: EventType::PointerMove,
+        at: Point { x: 80.0, y: 8.0 },
+        ..down
+    };
+    let up = EngineInput {
+        event_type: EventType::PointerUp,
+        at: Point { x: 80.0, y: 8.0 },
+        ..down
+    };
+    engine
+        .tick_with_inputs(&graph, root, &[down, mov, up])
+        .unwrap();
+    assert!(
+        engine
+            .editor
+            .selection
+            .get(input)
+            .is_some_and(|(s, e)| e > s)
+    );
+    assert_eq!(
+        clicks.load(Ordering::Relaxed),
+        0,
+        "drag selection must suppress Click"
+    );
+}

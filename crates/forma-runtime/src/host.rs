@@ -83,6 +83,7 @@ struct HostedWindow {
     scale_factor: f32,
     dirty: bool,
     last_ime: Option<Rect>,
+    last_ime_hit_test_key: Option<crate::engine::ImeHitTestCacheKey>,
     last_cursor: CursorIcon,
     last_pointer: Point<f32>,
 }
@@ -236,6 +237,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 scale_factor,
                 dirty: true,
                 last_ime: None,
+                last_ime_hit_test_key: None,
                 last_cursor: CursorIcon::Default,
                 last_pointer: Point { x: 0.0, y: 0.0 },
             },
@@ -567,6 +569,12 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 &win.engine,
             );
             push_ime_caret_rect(bridge.as_ref(), &mut win.last_ime, &win.engine);
+            push_ime_hit_test(
+                &mut self.surface,
+                id,
+                &mut win.last_ime_hit_test_key,
+                &mut win.engine,
+            );
             push_accesskit_update(bridge.as_ref(), &mut win.engine);
         }
 
@@ -729,6 +737,25 @@ fn sync_cursor(
     if matches!(surf_res, Ok(()) | Err(FormaError::CapabilityDenied { .. })) {
         *last_cursor = next;
     }
+}
+
+fn push_ime_hit_test(
+    surface: &mut impl Surface,
+    id: WindowId,
+    last_key: &mut Option<crate::engine::ImeHitTestCacheKey>,
+    engine: &mut FrameEngine,
+) {
+    let next_key = engine.ime_hit_test_cache_key();
+    if next_key == *last_key {
+        return;
+    }
+    let snapshot = if next_key.is_some() {
+        engine.focused_ime_hit_test_snapshot()
+    } else {
+        None
+    };
+    surface.update_ime_hit_test(id, snapshot);
+    *last_key = next_key;
 }
 
 fn push_ime_caret_rect(

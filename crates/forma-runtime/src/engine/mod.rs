@@ -151,6 +151,61 @@ pub struct ImeCursorRect {
     pub height: f32,
 }
 
+/// Owned focused-text layout snapshot mapping view-local `(x, y)` (top-left logical dp)
+/// to UTF-16 code unit offsets for AppKit `NSTextInputClient::characterIndexForPoint:`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImeHitTestSnapshot {
+    /// Focused text leaf origin X in window-content top-left logical dp.
+    pub origin_x: f32,
+    /// Focused text leaf origin Y in window-content top-left logical dp.
+    pub origin_y: f32,
+    /// Ordered `(line_top, line_bottom, stops)` in layout-local logical dp;
+    /// each stop is `(layout_x, utf16_offset)`.
+    pub lines: Vec<forma_text::ImeHitTestLine>,
+}
+
+impl ImeHitTestSnapshot {
+    /// Hit-test a view-local top-left point `(view_x, view_y)` and return the nearest UTF-16 offset.
+    #[must_use]
+    pub fn hit_test(&self, view_x: f32, view_y: f32) -> Option<usize> {
+        if !view_x.is_finite() || !view_y.is_finite() || self.lines.is_empty() {
+            return None;
+        }
+        let lx = view_x - self.origin_x;
+        let ly = view_y - self.origin_y;
+        let (_, _, stops) = self.lines.iter().min_by(|(t0, b0, _), (t1, b1, _)| {
+            let d0 = if ly < *t0 {
+                *t0 - ly
+            } else if ly > *b0 {
+                ly - *b0
+            } else {
+                0.0
+            };
+            let d1 = if ly < *t1 {
+                *t1 - ly
+            } else if ly > *b1 {
+                ly - *b1
+            } else {
+                0.0
+            };
+            d0.total_cmp(&d1)
+        })?;
+        stops
+            .iter()
+            .min_by(|(x0, o0), (x1, o1)| {
+                (*x0 - lx)
+                    .abs()
+                    .total_cmp(&(*x1 - lx).abs())
+                    .then_with(|| o0.cmp(o1))
+            })
+            .map(|&(_, offset)| offset)
+    }
+}
+
+/// Cache key for `ImeHitTestSnapshot` (includes monotonic `edit_revision` so same-length edits
+/// and style updates always invalidate the cached snapshot).
+pub(crate) type ImeHitTestCacheKey = (NodeId, u64, u32, u32, u32, u32);
+
 /// 跨端无障碍反向语义动作(VoiceOver / UIA / AT-SPI2 统一注入,SPEC-V3-02-R4)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum AxAction {
@@ -479,6 +534,7 @@ pub struct FrameEngine {
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
     active_touches: TouchBatch,
     last_ime_cursor_rect: Option<ImeCursorRect>,
+    cached_ime_hit_test: Option<(ImeHitTestCacheKey, ImeHitTestSnapshot)>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
 }
@@ -541,6 +597,7 @@ impl FrameEngine {
             pending_pointer_buttons: Vec::new(),
             active_touches: TouchBatch::new(),
             last_ime_cursor_rect: None,
+            cached_ime_hit_test: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: monotonic_now_ns,
         }
@@ -992,7 +1049,15 @@ impl FrameEngine {
             .captured_pointer_target(pointer_id)
             .is_some();
         self.input.arena.cancel_pointer(pointer_id);
-        cleared_capture || cleared_arena
+        let cleared_drag = if self.editor.dragging_pointer == Some(pointer_id) {
+            self.editor.dragging_node = None;
+            self.editor.dragging_pointer = None;
+            self.editor.drag_selection_moved = false;
+            true
+        } else {
+            false
+        };
+        cleared_capture || cleared_arena || cleared_drag
     }
 
     /// P0 统一投递指定指针事件到手势竞技场并追加待处理结果。
@@ -1017,7 +1082,33 @@ impl FrameEngine {
         suppress
     }
 
+    /// Resolve a hit-test node to its owning `(Role::TextInput, text_leaf)` pair, if any.
+    fn editable_text_target_for_hit(&self, hit: NodeId) -> Option<(NodeId, NodeId)> {
+        if self.ax.role(hit) == Ok(forma_kernel::Role::TextInput) {
+            let leaf =
+                self.editor
+                    .text_edit_target(&self.scene.tree, &self.ax, &self.scene, hit)?;
+            return Some((hit, leaf));
+        }
+        self.scene.leaf_texts.get(hit)?;
+        let mut cursor = self.scene.tree.parent(hit).ok().flatten();
+        while let Some(anc) = cursor {
+            if self.ax.role(anc) == Ok(forma_kernel::Role::TextInput) {
+                return (self.editor.text_edit_target(
+                    &self.scene.tree,
+                    &self.ax,
+                    &self.scene,
+                    anc,
+                ) == Some(hit))
+                .then_some((anc, hit));
+            }
+            cursor = self.scene.tree.parent(anc).ok().flatten();
+        }
+        None
+    }
+
     /// 路由单条带显式 `pointer_id` 的 P0 指针事件;返回 `None` 表示被模态浮层/遮罩拦截。
+    /// `primary_shift` 为 `Some(shift)` 表示主键按下/移动/抬起,`None` 表示非主键。
     fn route_p0_pointer(
         &mut self,
         root: NodeId,
@@ -1025,6 +1116,7 @@ impl FrameEngine {
         event_type: EventType,
         at: Point<f32>,
         drag_threshold: f32,
+        primary_shift: Option<bool>,
     ) -> Result<Option<(Option<NodeId>, NodeId, bool)>, FormaError> {
         let hit = self.hit_test_scrolled(root, at)?;
         match event_type {
@@ -1048,6 +1140,19 @@ impl FrameEngine {
                 } else {
                     let _ = self.input.take_captured(pointer_id);
                 }
+                if let Some(shift) = primary_shift
+                    && let Some(h) = hit
+                    && let Some((owner_input, text_target)) = self.editable_text_target_for_hit(h)
+                {
+                    // Focus the owning Role::TextInput and suppress GestureArena drag capture so
+                    // selecting text does not scroll parent containers.
+                    let _ = self.set_focus(Some(owner_input));
+                    let _ = self.drag_select_text(text_target, at.x, at.y, shift);
+                    self.editor.dragging_node = Some(text_target);
+                    self.editor.dragging_pointer = Some(pointer_id);
+                    self.editor.drag_selection_moved = false;
+                    return Ok(Some((Some(h), h, false)));
+                }
                 let gesture_target = self.resolve_gesture_target(hit);
                 self.feed_gesture(
                     pointer_id,
@@ -1063,6 +1168,30 @@ impl FrameEngine {
                 )))
             }
             EventType::PointerMove => {
+                if self.editor.dragging_pointer == Some(pointer_id)
+                    && let Some(text_target) = self.editor.dragging_node
+                {
+                    let captured = self
+                        .input
+                        .arena
+                        .captured_pointer_target(pointer_id)
+                        .or(self.input.captured(pointer_id));
+                    let guard_target = captured.unwrap_or(text_target);
+                    if self.blocked_by_modal_scrim(Some(guard_target)) {
+                        let _ = self.cancel_pointer(pointer_id);
+                        self.last_pointer_hit = None;
+                        self.active_cursor = CursorIcon::Default;
+                        return Ok(None);
+                    }
+                    let prev_sel = self.editor.selection.get(text_target).copied();
+                    let _ = self.drag_select_text(text_target, at.x, at.y, true);
+                    if self.editor.selection.get(text_target).copied() != prev_sel {
+                        self.editor.drag_selection_moved = true;
+                    }
+                    self.last_pointer_hit = Some(guard_target);
+                    self.active_cursor = CursorIcon::Text;
+                    return Ok(Some((Some(guard_target), guard_target, false)));
+                }
                 if let Some(locked) = self.input.arena.captured_pointer_target(pointer_id) {
                     if self.blocked_by_modal_scrim(Some(locked)) {
                         let _ = self.cancel_pointer(pointer_id);
@@ -1096,6 +1225,21 @@ impl FrameEngine {
                 }
             }
             EventType::PointerUp => {
+                if self.editor.dragging_pointer == Some(pointer_id) {
+                    let text_target = self.editor.dragging_node.take();
+                    self.editor.dragging_pointer = None;
+                    let moved = core::mem::take(&mut self.editor.drag_selection_moved);
+                    let captured = self.input.captured(pointer_id);
+                    if let Some(target) = captured.or(hit).or(text_target) {
+                        if self.blocked_by_modal_scrim(Some(target)) {
+                            let _ = self.input.take_captured(pointer_id);
+                            return Ok(None);
+                        }
+                        return Ok(Some((Some(target), target, moved)));
+                    }
+                    let _ = self.input.take_captured(pointer_id);
+                    return Ok(None);
+                }
                 let locked = self.input.arena.captured_pointer_target(pointer_id);
                 let locked_allowed = locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
                 if !locked_allowed && self.blocked_by_modal_scrim(hit) {
@@ -1154,9 +1298,14 @@ impl FrameEngine {
             | EventType::PointerUp
             | EventType::PointerMove
             | EventType::Click
-            | EventType::Wheel => {
-                self.route_p0_pointer(root, 0, input.event_type, input.at, drag_threshold)
-            }
+            | EventType::Wheel => self.route_p0_pointer(
+                root,
+                0,
+                input.event_type,
+                input.at,
+                drag_threshold,
+                Some(input.shift),
+            ),
             EventType::KeyDown => {
                 // 解析 Escape 真实目标以避免 run_frame 与 apply_key_action 双重派发 KeyDown。
                 let target = if input.key == Some(Key::Escape) {
@@ -1217,6 +1366,8 @@ impl FrameEngine {
                 Some(
                     k @ (Key::ArrowLeft
                     | Key::ArrowRight
+                    | Key::ArrowUp
+                    | Key::ArrowDown
                     | Key::Home
                     | Key::End
                     | Key::Backspace
@@ -1346,12 +1497,49 @@ impl FrameEngine {
                     source,
                 } => {
                     self.last_key_modifiers = *modifiers;
-                    if let Some(name) = key_name.as_deref() {
-                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
-                    }
+                    let matched_cmd = key_name.as_deref().and_then(|name| {
+                        self.dispatch_key_modifiers(name, *modifiers, *pressed, *source)
+                    });
                     let resolved_key =
                         (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
-                    if let Some(k) = resolved_key {
+                    let mut consumed_by_text = false;
+                    if *pressed
+                        && *source == InputSource::Human
+                        && matched_cmd.is_none()
+                        && self.focused_text_target().is_some()
+                    {
+                        let primary = (modifiers.contains(KeyModifiers::CTRL)
+                            || modifiers.contains(KeyModifiers::META))
+                            && !modifiers.contains(KeyModifiers::ALT);
+                        let shift = modifiers.contains(KeyModifiers::SHIFT);
+                        if primary && let Some(name) = key_name.as_deref() {
+                            consumed_by_text = match name.to_ascii_lowercase().as_str() {
+                                "a" if !shift => self.select_all_text_to_focus(),
+                                "c" if !shift => self.copy_text_selection_to_focus().is_some(),
+                                "x" if !shift => self.cut_text_selection_to_focus().is_some(),
+                                "v" if !shift => {
+                                    if let Some(payload) = self.text_clipboard() {
+                                        self.paste_text_payload_to_focus(&payload)
+                                    } else {
+                                        false
+                                    }
+                                }
+                                "z" if !shift => self.undo_text_to_focus(),
+                                "z" if shift => self.redo_text_to_focus(),
+                                "y" if !shift => self.redo_text_to_focus(),
+                                _ => false,
+                            };
+                        }
+                        if !consumed_by_text
+                            && let Some(k @ (Key::ArrowLeft | Key::ArrowRight)) = resolved_key
+                            && (modifiers.contains(KeyModifiers::CTRL)
+                                || modifiers.contains(KeyModifiers::ALT))
+                        {
+                            consumed_by_text =
+                                self.apply_word_key_to_focus(matches!(k, Key::ArrowRight), shift);
+                        }
+                    }
+                    if !consumed_by_text && let Some(k) = resolved_key {
                         let eng = EngineInput {
                             event_type: if *pressed {
                                 EventType::KeyDown
@@ -1406,6 +1594,10 @@ impl FrameEngine {
                         x: clean.x,
                         y: clean.y,
                     };
+                    let primary_shift = clean
+                        .button
+                        .is_none_or(|b| b == PointerButton::Primary)
+                        .then_some(modifiers.shift);
                     let Some((hit_target, dispatch_target, suppress_click)) = self
                         .route_p0_pointer(
                             root,
@@ -1413,6 +1605,7 @@ impl FrameEngine {
                             *event_type,
                             at,
                             drag_threshold,
+                            primary_shift,
                         )?
                     else {
                         continue;

@@ -158,9 +158,9 @@ impl SceneGraph {
         }
     }
 
-    /// 设置富文本叶子载荷,保留既有 `multiline` 属性(SPEC-02-R2.5)。
+    /// 设置富文本叶子载荷,保留既有 `multiline` 与排版样式属性(SPEC-02-R2.5)。
     ///
-    /// 返回 `(文本内容是否变更, 新内容的长度是否可能触发布局变化)`。
+    /// 当文本内容**或**富文本 `spans` 发生外部替换时返回 `true`,供上层清理过期编辑历史。
     pub(crate) fn set_leaf_rich_text(
         &mut self,
         node: NodeId,
@@ -170,10 +170,29 @@ impl SceneGraph {
         line_height_px: Option<f32>,
         spans: Vec<LeafSpan>,
     ) -> bool {
-        let (content_changed, existing_multiline) = match self.leaf_texts.get(node) {
-            Some(existing) => (existing.content != content, existing.multiline),
-            None => (true, false),
-        };
+        let (changed, multiline, align, overflow, max_lines, italic, font_family, scale_factor) =
+            match self.leaf_texts.get(node) {
+                Some(existing) => (
+                    existing.content != content || existing.spans != spans,
+                    existing.multiline,
+                    existing.align,
+                    existing.overflow,
+                    existing.max_lines,
+                    existing.italic,
+                    existing.font_family.clone(),
+                    existing.scale_factor,
+                ),
+                None => (
+                    true,
+                    false,
+                    forma_layout::LeafTextAlign::Start,
+                    forma_layout::LeafTextOverflow::Clip,
+                    None,
+                    false,
+                    forma_layout::LeafFontFamily::EmbeddedNotoSans,
+                    1.0,
+                ),
+            };
         self.leaf_texts.insert(
             node,
             LeafText {
@@ -182,12 +201,18 @@ impl SceneGraph {
                 weight,
                 line_height_px,
                 spans,
-                multiline: existing_multiline,
+                multiline,
+                align,
+                overflow,
+                max_lines,
+                italic,
+                font_family,
+                scale_factor,
             },
         );
         self.mark_layout_node_dirty(node);
         let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
-        content_changed
+        changed
     }
 
     /// 标记单个节点的布局、几何与绘制失效(用于局部脏传播与 Taffy 缓存剪枝)。

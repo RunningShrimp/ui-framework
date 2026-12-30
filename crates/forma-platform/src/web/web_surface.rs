@@ -101,6 +101,8 @@ pub struct WebSurface {
     last_clipboard_error: Rc<RefCell<Option<String>>>,
     /// 异步 Promise `.catch` 回调（单实例持久化复用，避免在途 Promise 被提前释放）。
     clipboard_catch: RefCell<Option<JsValueClosure>>,
+    /// 隐藏 IME `<input>` 上次写入的量化样式键 `(left_10, top_10, width_10, height_10)`。
+    last_ime_style_key: Cell<Option<(i32, i32, i32, i32)>>,
 }
 
 impl Drop for WebSurface {
@@ -752,6 +754,7 @@ impl WebSurface {
             clip_dnd,
             last_clipboard_error,
             clipboard_catch: RefCell::new(None),
+            last_ime_style_key: Cell::new(Some((-99990, 0, 10, 10))),
         })
     }
 
@@ -928,6 +931,42 @@ impl WebSurface {
         &self.ime_input
     }
 
+    /// Update the hidden `<input>` IME anchor position in viewport CSS pixels.
+    pub fn update_ime_caret_rect(&self, rect: Option<forma_runtime::ImeCursorRect>) {
+        self.update_ime_caret_rect_in_viewport(
+            rect,
+            self.width.get().max(1) as f32,
+            self.height.get().max(1) as f32,
+        );
+    }
+
+    /// Update the hidden `<input>` IME anchor position scaled from logical viewport coordinates
+    /// to the canvas bounding client rect (uses `js_sys::Reflect` to avoid extra `web-sys` features).
+    pub fn update_ime_caret_rect_in_viewport(
+        &self,
+        rect: Option<forma_runtime::ImeCursorRect>,
+        logical_w: f32,
+        logical_h: f32,
+    ) {
+        let (canvas_origin, canvas_css_size) = canvas_client_rect(&self.canvas).unwrap_or((
+            (0.0, 0.0),
+            (
+                f64::from(self.width.get().max(1)),
+                f64::from(self.height.get().max(1)),
+            ),
+        ));
+        let (key, style) = crate::web::format_ime_input_style(
+            canvas_origin,
+            canvas_css_size,
+            (logical_w, logical_h),
+            rect,
+        );
+        if self.last_ime_style_key.get() != Some(key) {
+            let _ = self.ime_input.set_attribute("style", &style);
+            self.last_ime_style_key.set(Some(key));
+        }
+    }
+
     /// 窗口是否聚焦。
     #[must_use]
     pub fn is_focused(&self) -> bool {
@@ -1038,6 +1077,25 @@ fn window_scale() -> f64 {
     web_sys::window()
         .map(|window| window.device_pixel_ratio())
         .unwrap_or(1.0)
+}
+
+fn canvas_client_rect(canvas: &HtmlCanvasElement) -> Option<((f64, f64), (f64, f64))> {
+    let getter = js_sys::Reflect::get(
+        canvas.as_ref(),
+        &wasm_bindgen::JsValue::from_str("getBoundingClientRect"),
+    )
+    .ok()?;
+    let func: js_sys::Function = getter.dyn_into().ok()?;
+    let dom_rect = func.call0(canvas.as_ref()).ok()?;
+    let read = |field: &str| {
+        js_sys::Reflect::get(&dom_rect, &wasm_bindgen::JsValue::from_str(field))
+            .ok()?
+            .as_f64()
+    };
+    Some((
+        (read("left")?, read("top")?),
+        (read("width")?, read("height")?),
+    ))
 }
 
 fn push_input(queues: &Rc<RefCell<Queues>>, event_type: EventType, x: f64, y: f64, delta: f32) {

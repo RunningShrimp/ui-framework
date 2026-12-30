@@ -278,6 +278,59 @@ impl ContextLossState {
     }
 }
 
+/// Format fixed-position CSS for the hidden Web IME `<input>` element.
+/// Returns the quantized key `(left_10, top_10, width_10, height_10)` alongside the inline style string.
+#[must_use]
+pub fn format_ime_input_style(
+    canvas_origin: (f64, f64),
+    canvas_css_size: (f64, f64),
+    logical_size: (f32, f32),
+    caret: Option<forma_runtime::ImeCursorRect>,
+) -> ((i32, i32, i32, i32), String) {
+    let offscreen = (
+        (-99990, 0, 10, 10),
+        String::from(
+            "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;",
+        ),
+    );
+    let Some(rect) = caret else {
+        return offscreen;
+    };
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !canvas_origin.0.is_finite()
+        || !canvas_origin.1.is_finite()
+        || !canvas_css_size.0.is_finite()
+        || !canvas_css_size.1.is_finite()
+        || !logical_size.0.is_finite()
+        || !logical_size.1.is_finite()
+        || logical_size.0 <= 0.0
+        || logical_size.1 <= 0.0
+        || canvas_css_size.0 <= 0.0
+        || canvas_css_size.1 <= 0.0
+    {
+        return offscreen;
+    }
+    let sx = canvas_css_size.0 / f64::from(logical_size.0);
+    let sy = canvas_css_size.1 / f64::from(logical_size.1);
+    let left = (canvas_origin.0 + f64::from(rect.x) * sx).max(0.0);
+    let top = (canvas_origin.1 + f64::from(rect.y) * sy).max(0.0);
+    let width = (f64::from(rect.width) * sx).max(1.0);
+    let height = (f64::from(rect.height) * sy).max(1.0);
+    let q = |v: f64| -> i32 {
+        (v * 10.0)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    let key = (q(left), q(top), q(width), q(height));
+    let style = format!(
+        "position:fixed;left:{left:.1}px;top:{top:.1}px;width:{width:.1}px;height:{height:.1}px;opacity:0;pointer-events:none;"
+    );
+    (key, style)
+}
+
 /// 由逻辑窗口尺寸与 `devicePixelRatio` 计算画布后备像素尺寸。
 ///
 /// - `dpr` 收敛到 `[1.0, 4.0]`(低于 1 无意义,高于 4 只烧内存);
@@ -427,5 +480,46 @@ mod tests {
         assert_eq!(backing_size(1120.0, 700.0, f64::INFINITY), (1120, 700));
         assert_eq!(backing_size(1120.0, 700.0, 1.5), (1680, 1050));
         assert_eq!(backing_size(1120.0, 700.0, 2.0), (2240, 1400));
+    }
+
+    #[test]
+    fn format_ime_input_style_clamps_and_tracks_caret() {
+        let (none_key, none_css) =
+            super::format_ime_input_style((10.0, 20.0), (560.0, 350.0), (1120.0, 700.0), None);
+        assert_eq!(none_key, (-99990, 0, 10, 10));
+        assert!(none_css.contains("left:-9999px"));
+
+        let nan_rect = forma_runtime::ImeCursorRect {
+            x: f32::NAN,
+            y: 10.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        let (nan_key, nan_css) = super::format_ime_input_style(
+            (10.0, 20.0),
+            (560.0, 350.0),
+            (1120.0, 700.0),
+            Some(nan_rect),
+        );
+        assert_eq!(nan_key, (-99990, 0, 10, 10));
+        assert!(nan_css.contains("left:-9999px"));
+
+        let caret = forma_runtime::ImeCursorRect {
+            x: 200.0,
+            y: 100.0,
+            width: 2.0,
+            height: 20.0,
+        };
+        let (key, css) = super::format_ime_input_style(
+            (10.0, 20.0),
+            (560.0, 350.0),
+            (1120.0, 700.0),
+            Some(caret),
+        );
+        assert_eq!(key, (1100, 700, 10, 100));
+        assert!(css.contains("left:110.0px;"), "css={css}");
+        assert!(css.contains("top:70.0px;"), "css={css}");
+        assert!(css.contains("width:1.0px;"), "css={css}");
+        assert!(css.contains("height:10.0px;"), "css={css}");
     }
 }
