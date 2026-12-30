@@ -610,12 +610,16 @@ mod tests {
             bridge.write_clipboard(&oversized),
             Err(FormaError::InvalidOperation { .. })
         ));
-        // Authorized libtest worker thread must hit the real MainThreadMarker guard (no mock).
-        assert_eq!(bridge.read_clipboard(), None);
-        assert!(matches!(
-            bridge.write_clipboard("ok"),
-            Err(FormaError::CapabilityDenied { .. })
-        ));
+        // Spawn a worker thread so `--test-threads=1` (main thread) never writes NSPasteboard.
+        std::thread::spawn(move || {
+            assert_eq!(bridge.read_clipboard(), None);
+            assert!(matches!(
+                bridge.write_clipboard("ok"),
+                Err(FormaError::CapabilityDenied { .. })
+            ));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

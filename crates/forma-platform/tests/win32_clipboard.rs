@@ -29,7 +29,7 @@ mod imp {
     #[test]
     fn openclipboard_roundtrips_utf8_empty_and_preserves_on_oversized() {
         let _lock = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut surface = Win32Surface::new();
+        let mut surface = Win32Surface::new().expect("init Win32Surface");
         let id = surface
             .open(&WindowSpec {
                 title: String::from("win32-clipboard-test"),
@@ -44,7 +44,7 @@ mod imp {
         bridge.drain_into(&mut surface);
         bridge.set_clipboard_authorized(true);
 
-        let mut restore_bridge = Win32ShellBridge::default();
+        let restore_bridge = Win32ShellBridge::default();
         restore_bridge.set_active_window(Some(id));
         restore_bridge.drain_into(&mut surface);
         let restore = ClipboardRestoreGuard {
