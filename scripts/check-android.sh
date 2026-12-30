@@ -9,8 +9,8 @@
 # 缺失时同时提示 ANDROID_HOME。可选 ANDROID_API(默认 24)。
 set -euo pipefail
 
-# 若显式设置 ANDROID_NDK_HOME(哪怕指向不存在路径),不得静默回退到其他变量。
-if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+# 若显式设置 ANDROID_NDK_HOME(哪怕为空串或指向不存在路径),不得静默回退到其他变量。
+if [[ -n "${ANDROID_NDK_HOME+x}" ]]; then
   NDK="$ANDROID_NDK_HOME"
 else
   NDK="${ANDROID_NDK_ROOT:-}"
