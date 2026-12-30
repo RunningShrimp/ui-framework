@@ -545,11 +545,13 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         (void)api->close(old_sid);
     }
 
+    const uint8_t* fhmc_ptr = nullptr;
     size_t fhmc_len = 0;
     uint64_t copied_fhmc_seq = 0;
     {
         MutexGuard lock(g_mutex);
         if (g_state.saved_fhmc != nullptr && g_state.saved_fhmc_len > 0) {
+            fhmc_ptr = g_state.saved_fhmc;
             fhmc_len = g_state.saved_fhmc_len;
             copied_fhmc_seq = g_state.saved_fhmc_seq;
         }
@@ -561,12 +563,10 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
             // Preserve g_state.saved_fhmc untouched so a later recreate can retry restore.
             FORMA_LOGW("EnsureSessionCreatedLocked pending FHMC buffer OOM");
         } else {
-            MutexGuard lock(g_mutex);
-            if (g_state.saved_fhmc != nullptr && g_state.saved_fhmc_len == fhmc_len &&
-                g_state.saved_fhmc_seq == copied_fhmc_seq) {
-                memcpy(pending_fhmc.data(), g_state.saved_fhmc, fhmc_len);
-                pending_fhmc_len = fhmc_len;
-            }
+            // Safe outside g_mutex: caller holds g_draw_mutex, which exclusively serializes
+            // every writer/freer of g_state.saved_fhmc (SaveFhmcSnapshotLocked and this function).
+            memcpy(pending_fhmc.data(), fhmc_ptr, fhmc_len);
+            pending_fhmc_len = fhmc_len;
         }
     }
 

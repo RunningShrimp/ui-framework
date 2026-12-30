@@ -227,14 +227,13 @@ mod session {
                 let keep_tail = MAX_ROUTE_STACK_DEPTH.saturating_sub(1);
                 let tail_start = entries.len().saturating_sub(keep_tail);
                 let mut trimmed = Vec::with_capacity(MAX_ROUTE_STACK_DEPTH);
-                trimmed.push(entries.swap_remove(0));
-                if tail_start > 1 {
-                    trimmed.extend(entries.into_iter().skip(tail_start.saturating_sub(1)));
-                } else {
-                    trimmed.extend(entries);
+                let mut iter = entries.into_iter();
+                if let Some(root) = iter.next() {
+                    trimmed.push(root);
                 }
+                trimmed.extend(iter.skip(tail_start.saturating_sub(1)));
+                trimmed.truncate(MAX_ROUTE_STACK_DEPTH);
                 entries = trimmed;
-                entries.truncate(MAX_ROUTE_STACK_DEPTH);
             }
             Self { entries }
         }
@@ -682,5 +681,23 @@ mod tests {
         assert!(slot.detach_and_save(move || Some(saved)));
         assert!(!slot.detach_and_save(|| None));
         assert_eq!(slot.snapshot(), Some(snap));
+    }
+
+    #[test]
+    fn route_stack_from_entries_preserves_root_and_newest_tail() {
+        for (len, expected_first_kept) in [(65usize, 2usize), (66usize, 3usize)] {
+            let entries: Vec<String> = (0..len).map(|i| format!("r{i}")).collect();
+            let stack = RouteStack::from_entries(entries, String::from("fallback"));
+            assert_eq!(stack.depth(), MAX_ROUTE_STACK_DEPTH);
+
+            let mut expected = Vec::with_capacity(MAX_ROUTE_STACK_DEPTH);
+            expected.push(String::from("r0"));
+            for i in expected_first_kept..len {
+                expected.push(format!("r{i}"));
+            }
+            assert_eq!(stack.to_entries(), expected);
+            let newest = format!("r{}", len - 1);
+            assert_eq!(stack.current().as_deref(), Some(newest.as_str()));
+        }
     }
 }
