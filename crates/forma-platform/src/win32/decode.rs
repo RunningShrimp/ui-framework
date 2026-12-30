@@ -554,6 +554,139 @@ pub(crate) const fn should_keep_pumped_event(is_close: bool, window_live: bool) 
     is_close || window_live
 }
 
+/// 可注入的 Win32 DWM VSync 后端函数表（零裸指针，`SPEC-V4-01-R4`）。
+#[derive(Clone, Copy, Debug)]
+pub struct Win32VsyncFfi {
+    /// 查询显示刷新率（Hz，如 `DwmGetCompositionTimingInfo`）；不可用时返回 `None`。
+    pub query_refresh_hz: fn() -> Option<f32>,
+    /// 执行一次同步阻塞 `DwmFlush` 并返回完成单调时间戳（ns）；失败时返回 `None`。
+    pub flush_and_timestamp_ns: fn() -> Option<u64>,
+    /// 读取回退节拍用的单调时钟（ns）。
+    pub now_ns: fn() -> u64,
+}
+
+/// Win32 VSync 驱动：基于 `DwmFlush` / `DwmGetCompositionTimingInfo`，并在显示句柄不可用
+/// 或运行期失败时回退到单调 [`crate::VsyncScheduler`]（`SPEC-V4-01-R4`）。
+///
+/// 注意：`DwmFlush` 会同步阻塞至下一 DWM 合成周期；`Win32Surface::new()` 不会调用它。
+#[derive(Debug)]
+pub struct Win32VsyncDriver {
+    ffi: Option<Win32VsyncFfi>,
+    pacer: crate::VsyncPacer,
+    pending_tick_ns: Option<u64>,
+}
+
+impl Default for Win32VsyncDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win32VsyncDriver {
+    /// 构造默认 Win32 VSync 驱动：Windows 上绑定 DWM，非 Windows 宿主返回诊断回退驱动。
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self::with_ffi(crate::win32::ffi::dwm_vsync_ffi())
+        }
+        #[cfg(not(windows))]
+        {
+            Self::monotonic_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::DisplayHandleUnavailable,
+            )
+        }
+    }
+
+    /// 使用可注入后端函数表构造驱动；刷新率不可用或非法时保留 `ffi` 以供回退读取 `now_ns`。
+    #[must_use]
+    pub fn with_ffi(ffi: Win32VsyncFfi) -> Self {
+        let period = (ffi.query_refresh_hz)()
+            .and_then(crate::VsyncPacer::sanitize_refresh_hz)
+            .and_then(|hz| crate::VsyncPacer::period_ns_from_hz(hz).map(|ns| (ns, hz)));
+        let pacer = match period {
+            Some((period_ns, hz)) => crate::VsyncPacer::new_native(period_ns, hz),
+            None => crate::VsyncPacer::new_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::NativePeriodUnavailable,
+            ),
+        };
+        Self {
+            ffi: Some(ffi),
+            pacer,
+            pending_tick_ns: None,
+        }
+    }
+
+    /// 构造显式单调回退驱动并记录诊断原因（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub fn monotonic_fallback(refresh_hz: f32, reason: crate::VsyncFallbackReason) -> Self {
+        Self {
+            ffi: None,
+            pacer: crate::VsyncPacer::new_fallback(refresh_hz, reason),
+            pending_tick_ns: None,
+        }
+    }
+
+    /// 返回当前活动节拍源。
+    #[must_use]
+    pub const fn source(&self) -> crate::VsyncSource {
+        self.pacer.source()
+    }
+
+    /// 返回进入回退态的诊断原因；原生模式下为 `None`。
+    #[must_use]
+    pub const fn fallback_reason(&self) -> Option<crate::VsyncFallbackReason> {
+        self.pacer.fallback_reason()
+    }
+
+    /// 返回目标帧周期（纳秒）。
+    #[must_use]
+    pub const fn period_ns(&self) -> u64 {
+        self.pacer.period_ns()
+    }
+
+    fn now_ns(&self) -> u64 {
+        match self.ffi {
+            Some(ffi) => (ffi.now_ns)(),
+            None => crate::monotonic_now_ns(),
+        }
+    }
+}
+
+impl crate::VsyncDriver for Win32VsyncDriver {
+    fn poll_tick_ns(&mut self) -> Option<u64> {
+        if let Some(ts) = self.pending_tick_ns.take() {
+            self.pacer.mark_native_tick(ts);
+            return Some(ts);
+        }
+        if self.pacer.source() == crate::VsyncSource::MonotonicFallback {
+            return self.pacer.advance_fallback(self.now_ns());
+        }
+        None
+    }
+
+    fn target_refresh_hz(&self) -> f32 {
+        self.pacer.refresh_hz()
+    }
+
+    fn request_next_tick(&mut self) {
+        if self.pacer.source() == crate::VsyncSource::Native
+            && let Some(ffi) = self.ffi
+        {
+            if let Some(ts) = (ffi.flush_and_timestamp_ns)() {
+                self.pending_tick_ns = Some(ts);
+                return;
+            }
+            self.pending_tick_ns = None;
+            self.pacer
+                .enter_fallback(crate::VsyncFallbackReason::NativeRequestFailed);
+        }
+        self.pacer.request_fallback_tick();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -995,5 +1128,111 @@ mod tests {
         // 1,500,000 BMP CJK units are below MAX_CLIPBOARD_BYTES units but 4,500,000 UTF-8 bytes (> 4 MiB).
         let over_utf8 = vec!['中' as u16; 1_500_000];
         assert_eq!(decode_clipboard_utf16_units(&over_utf8), None);
+    }
+
+    #[test]
+    fn vsync_driver_120hz_period_within_5_percent() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        use crate::{VsyncDriver, VsyncFallbackReason, VsyncPacer, VsyncSource};
+
+        const TARGET_PERIOD_NS: u64 = 8_333_333;
+        const MIN_PERIOD_NS: u64 = 7_916_666;
+        const MAX_PERIOD_NS: u64 = 8_750_000;
+
+        static REFRESH_BITS: AtomicU64 = AtomicU64::new(0);
+        static FLUSH_OK: AtomicBool = AtomicBool::new(true);
+        static NEXT_TICK_NS: AtomicU64 = AtomicU64::new(0);
+        static MOCK_NOW_NS: AtomicU64 = AtomicU64::new(0);
+
+        fn set_refresh(hz: Option<f32>) {
+            let bits = hz.map_or(u64::MAX, |v| u64::from(v.to_bits()));
+            REFRESH_BITS.store(bits, Ordering::SeqCst);
+        }
+
+        fn mock_ffi() -> Win32VsyncFfi {
+            Win32VsyncFfi {
+                query_refresh_hz: || {
+                    let bits = REFRESH_BITS.load(Ordering::SeqCst);
+                    (bits != u64::MAX).then(|| f32::from_bits(bits as u32))
+                },
+                flush_and_timestamp_ns: || {
+                    if !FLUSH_OK.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    Some(NEXT_TICK_NS.fetch_add(TARGET_PERIOD_NS, Ordering::SeqCst))
+                },
+                now_ns: || MOCK_NOW_NS.load(Ordering::SeqCst),
+            }
+        }
+
+        set_refresh(Some(120.0));
+        FLUSH_OK.store(true, Ordering::SeqCst);
+        NEXT_TICK_NS.store(10_000_000_000_000, Ordering::SeqCst);
+        MOCK_NOW_NS.store(0, Ordering::SeqCst);
+
+        let mut driver = Win32VsyncDriver::with_ffi(mock_ffi());
+        assert_eq!(driver.source(), VsyncSource::Native);
+        assert_eq!(driver.fallback_reason(), None);
+        assert!((driver.target_refresh_hz() - 120.0).abs() <= 0.1);
+        assert!((MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&driver.period_ns()));
+
+        let mut ticks = Vec::new();
+        for _ in 0..4 {
+            driver.request_next_tick();
+            ticks.push(driver.poll_tick_ns().expect("native 120Hz tick"));
+        }
+        for pair in ticks.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(
+                (MIN_PERIOD_NS..=MAX_PERIOD_NS).contains(&delta),
+                "win32 delta {delta} outside ±5%"
+            );
+        }
+
+        // DwmFlush failure latches MonotonicFallback(NativeRequestFailed) and resets clock domain.
+        FLUSH_OK.store(false, Ordering::SeqCst);
+        MOCK_NOW_NS.store(1_000, Ordering::SeqCst);
+        driver.request_next_tick();
+        assert_eq!(driver.source(), VsyncSource::MonotonicFallback);
+        assert_eq!(
+            driver.fallback_reason(),
+            Some(VsyncFallbackReason::NativeRequestFailed)
+        );
+        assert_eq!(driver.poll_tick_ns(), Some(1_000));
+
+        // Unavailable refresh rate enters MonotonicFallback while retaining ffi.now_ns.
+        for bad_hz in [
+            None,
+            Some(0.0),
+            Some(-60.0),
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+        ] {
+            set_refresh(bad_hz);
+            MOCK_NOW_NS.store(0, Ordering::SeqCst);
+            let mut fb = Win32VsyncDriver::with_ffi(mock_ffi());
+            assert_eq!(fb.source(), VsyncSource::MonotonicFallback);
+            assert_eq!(
+                fb.fallback_reason(),
+                Some(VsyncFallbackReason::NativePeriodUnavailable)
+            );
+            assert!((fb.target_refresh_hz() - 60.0).abs() <= 0.01);
+            fb.request_next_tick();
+            assert_eq!(fb.poll_tick_ns(), Some(0));
+            fb.request_next_tick();
+            MOCK_NOW_NS.store(8_000_000, Ordering::SeqCst);
+            assert_eq!(fb.poll_tick_ns(), None);
+            MOCK_NOW_NS.store(16_666_667, Ordering::SeqCst);
+            assert_eq!(fb.poll_tick_ns(), Some(16_666_667));
+        }
+
+        let mut pacer =
+            VsyncPacer::new_fallback(120.0, VsyncFallbackReason::DisplayHandleUnavailable);
+        pacer.request_fallback_tick();
+        assert_eq!(pacer.advance_fallback(0), Some(0));
+        pacer.request_fallback_tick();
+        assert_eq!(pacer.advance_fallback(4_000_000), None);
+        assert_eq!(pacer.advance_fallback(8_333_333), Some(8_333_333));
     }
 }

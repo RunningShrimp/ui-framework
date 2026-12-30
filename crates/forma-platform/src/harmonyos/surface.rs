@@ -51,6 +51,7 @@ pub struct HarmonyosSurface {
     last_window: Option<WindowId>,
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
+    vsync: crate::harmonyos::OhosVsyncDriver,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
@@ -85,6 +86,7 @@ impl HarmonyosSurface {
             last_window: None,
             pending_window: None,
             form_factor,
+            vsync: crate::harmonyos::OhosVsyncDriver::new(),
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
             pending_pointer_buttons: Vec::new(),
@@ -97,6 +99,17 @@ impl HarmonyosSurface {
     #[must_use]
     pub const fn form_factor(&self) -> HarmonyFormFactor {
         self.form_factor
+    }
+
+    /// 返回鸿蒙 VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &crate::harmonyos::OhosVsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回鸿蒙 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut crate::harmonyos::OhosVsyncDriver {
+        &mut self.vsync
     }
 
     /// 返回最近活跃窗口的表面适配器(无打开窗口时返回默认适配器)。
@@ -1043,5 +1056,13 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ohos_vsync_driver_new_reports_valid_refresh_hz() {
+        use crate::VsyncDriver;
+
+        let driver = crate::harmonyos::OhosVsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
     }
 }

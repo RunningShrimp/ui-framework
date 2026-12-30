@@ -14,6 +14,7 @@ mod bridge;
 mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
+mod vsync;
 
 #[cfg(target_os = "macos")]
 pub use bridge::MacShellBridge;
@@ -26,6 +27,7 @@ pub use ffi::{
 };
 #[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};
+pub use vsync::{MacVsyncDriver, MacVsyncFfi};
 
 /// 主线程标记(M7:窗口宿主示例经本 crate 取用,不新增 objc2 依赖面)。
 #[cfg(target_os = "macos")]

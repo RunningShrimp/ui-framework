@@ -6,8 +6,11 @@
 //! - `OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` CAPI 桥接(`SPEC-V3-03-R2`)。
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use forma_kernel::{FormaError, PixelBuffer};
@@ -15,7 +18,8 @@ use forma_kernel::{FormaError, PixelBuffer};
 use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::{
-    abort_buffer_if_non_null, copy_rgba_rows_by_stride, flush_or_abort_buffer,
+    OHOS_INVALID_TICK_SENTINEL, OhosVsyncFfi, abort_buffer_if_non_null, copy_rgba_rows_by_stride,
+    flush_or_abort_buffer,
 };
 use crate::harmonyos::ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
@@ -613,6 +617,148 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
         return Err(FormaError::InvalidOperation {
             reason: format!("fence_fd poll 失败({err})"),
         });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OH_NativeVSync (SPEC-V4-01-R4)
+// ---------------------------------------------------------------------------
+
+/// `OH_NativeVSync` 不透明句柄。
+pub type OHNativeVSync = c_void;
+/// `OH_NativeVSync_RequestFrame` 单次回调签名。
+pub type OHNativeVSyncFrameCallback =
+    Option<unsafe extern "C" fn(timestamp: i64, data: *mut c_void)>;
+
+#[link(name = "native_vsync")]
+unsafe extern "C" {
+    /// 创建 `OH_NativeVSync` 实例（`length` 为不含 NUL 的字节长度）。
+    pub fn OH_NativeVSync_Create(name: *const c_char, length: u32) -> *mut OHNativeVSync;
+    /// 销毁 `OH_NativeVSync` 实例。
+    pub fn OH_NativeVSync_Destroy(native_vsync: *mut OHNativeVSync);
+    /// 请求下一次 VSync 单次回调。
+    pub fn OH_NativeVSync_RequestFrame(
+        native_vsync: *mut OHNativeVSync,
+        callback: OHNativeVSyncFrameCallback,
+        data: *mut c_void,
+    ) -> c_int;
+    /// 查询标称 VSync 刷新周期（纳秒）。
+    pub fn OH_NativeVSync_GetPeriod(native_vsync: *mut OHNativeVSync, period: *mut i64) -> c_int;
+}
+
+struct OwnedOhosVsync {
+    ptr: *mut OHNativeVSync,
+    pending_tick_ns: Arc<AtomicU64>,
+}
+
+// SAFETY: `OwnedOhosVsync` holds unique ownership of `ptr`, only accessed while holding
+// `OHOS_VSYNCS` mutex and destroyed only after removal and dropping the mutex guard.
+// `pending_tick_ns` is an `Arc<AtomicU64>`.
+unsafe impl Send for OwnedOhosVsync {}
+
+static OHOS_VSYNCS: OnceLock<Mutex<BTreeMap<u64, OwnedOhosVsync>>> = OnceLock::new();
+static NEXT_OHOS_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn ohos_vsyncs() -> &'static Mutex<BTreeMap<u64, OwnedOhosVsync>> {
+    OHOS_VSYNCS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" fn ohos_vsync_callback(timestamp: i64, data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: Each successful `OH_NativeVSync_RequestFrame` transfers one cloned
+    // `Arc<AtomicU64>` ownership into `data` for this single one-shot callback invocation.
+    let slot = unsafe { Arc::from_raw(data.cast::<AtomicU64>()) };
+    // Non-positive timestamps use OHOS_INVALID_TICK_SENTINEL (u64::MAX), strictly disjoint
+    // from 0 (empty) and 1..=i64::MAX (valid monotonic ns).
+    let encoded = if timestamp > 0 {
+        timestamp as u64
+    } else {
+        OHOS_INVALID_TICK_SENTINEL
+    };
+    slot.store(encoded, Ordering::Release);
+}
+
+fn ohos_vsync_create() -> u64 {
+    let name = c"forma_vsync";
+    // SAFETY: `name` is a valid NUL-terminated static C string and `11` is its exact byte length
+    // excluding NUL.
+    let ptr = unsafe { OH_NativeVSync_Create(name.as_ptr(), 11) };
+    if ptr.is_null() {
+        return 0;
+    }
+    let id = NEXT_OHOS_VSYNC_ID.fetch_add(1, Ordering::Relaxed);
+    let owned = OwnedOhosVsync {
+        ptr,
+        pending_tick_ns: Arc::new(AtomicU64::new(0)),
+    };
+    let mut table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    table.insert(id, owned);
+    id
+}
+
+fn ohos_vsync_destroy(handle: u64) {
+    let removed = {
+        let mut table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+        table.remove(&handle)
+    };
+    if let Some(owned) = removed {
+        // SAFETY: `owned` has been removed from `OHOS_VSYNCS` and the mutex guard is already
+        // dropped; `owned.ptr` is uniquely owned here. If OpenHarmony drops a pending callback
+        // during destroy without invoking it, that single `Arc<AtomicU64>` leaks once rather
+        // than risking a UAF.
+        unsafe { OH_NativeVSync_Destroy(owned.ptr) };
+    }
+}
+
+fn ohos_vsync_get_period_ns(handle: u64) -> Option<u64> {
+    let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = table.get(&handle)?;
+    let mut period: i64 = 0;
+    // SAFETY: `owned.ptr` is live while `table` mutex is held and `period` is a valid stack out-param.
+    let rc = unsafe { OH_NativeVSync_GetPeriod(owned.ptr, &mut period) };
+    (rc == 0 && period > 0).then_some(period as u64)
+}
+
+fn ohos_vsync_request_frame(handle: u64) -> i32 {
+    // Keep `OHOS_VSYNCS` locked across async callback registration so a concurrent destroy
+    // cannot free `owned.ptr` mid-call.
+    let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(owned) = table.get(&handle) else {
+        return -1;
+    };
+    let data = Arc::into_raw(Arc::clone(&owned.pending_tick_ns))
+        .cast_mut()
+        .cast::<c_void>();
+    // SAFETY: `owned.ptr` is live while `table` mutex is held, `ohos_vsync_callback` matches
+    // `OHNativeVSyncFrameCallback`, and ownership of `data` transfers to the callback on `rc == 0`.
+    let rc = unsafe { OH_NativeVSync_RequestFrame(owned.ptr, Some(ohos_vsync_callback), data) };
+    if rc != 0 {
+        // SAFETY: Registration failed, so the callback will never run; reclaim the cloned Arc.
+        drop(unsafe { Arc::from_raw(data.cast::<AtomicU64>()) });
+    }
+    rc
+}
+
+fn ohos_vsync_take_frame_ns(handle: u64) -> Option<u64> {
+    let slot = {
+        let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.pending_tick_ns))
+    }?;
+    let raw = slot.swap(0, Ordering::AcqRel);
+    (raw != 0).then_some(raw)
+}
+
+/// 构造绑定真实 `OH_NativeVSync` CAPI 的 [`OhosVsyncFfi`] 函数表。
+pub(crate) fn native_vsync_ffi() -> OhosVsyncFfi {
+    OhosVsyncFfi {
+        create: ohos_vsync_create,
+        destroy: ohos_vsync_destroy,
+        get_period_ns: ohos_vsync_get_period_ns,
+        request_frame: ohos_vsync_request_frame,
+        take_frame_ns: ohos_vsync_take_frame_ns,
+        now_ns: crate::monotonic_now_ns,
     }
 }
 

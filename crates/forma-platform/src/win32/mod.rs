@@ -19,8 +19,8 @@ mod surface;
 
 pub use bridge::Win32ShellBridge;
 pub use decode::{
-    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Utf16CharDecoder, Win32AxElement, signed_hiword,
-    signed_loword, uia_control_type_id,
+    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Utf16CharDecoder, Win32AxElement, Win32VsyncDriver,
+    Win32VsyncFfi, signed_hiword, signed_loword, uia_control_type_id,
 };
 
 #[cfg(windows)]

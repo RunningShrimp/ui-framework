@@ -323,6 +323,171 @@ impl VsyncScheduler {
         self.last_present_ns = Some(now_ns);
         now_ns.saturating_add(self.interval_ns)
     }
+
+    /// 以显式纳秒间隔构造调度器，并钳制为 `>= 1 ns`（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn with_interval_ns(interval_ns: u64) -> Self {
+        Self {
+            interval_ns: if interval_ns == 0 { 1 } else { interval_ns },
+            last_present_ns: None,
+        }
+    }
+}
+
+/// 当显示器未提供有效刷新周期时的默认回退刷新率（`SPEC-V4-01-R4`）。
+pub const DEFAULT_VSYNC_REFRESH_HZ: f32 = 60.0;
+pub(crate) const MIN_VSYNC_REFRESH_HZ: f32 = 1.0;
+pub(crate) const MAX_VSYNC_REFRESH_HZ: f32 = 1_000.0;
+pub(crate) const MIN_VSYNC_PERIOD_NS: u64 = 1_000_000;
+pub(crate) const MAX_VSYNC_PERIOD_NS: u64 = 1_000_000_000;
+
+/// 活动帧节拍源（用于诊断检查，`SPEC-V4-01-R4`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VsyncSource {
+    /// 绑定到存活的原生显示同步句柄（`DwmFlush` / `CVDisplayLink` / `OH_NativeVSync`）。
+    Native,
+    /// 显示句柄不可用或原生调用失败，使用单调时钟 [`VsyncScheduler`] 回退。
+    MonotonicFallback,
+}
+
+/// 驱动进入 [`VsyncSource::MonotonicFallback`] 的诊断原因（`SPEC-V4-01-R4`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VsyncFallbackReason {
+    /// 无活动显示句柄或编译在非目标宿主平台。
+    DisplayHandleUnavailable,
+    /// 原生 VSync 对象创建或启动失败。
+    NativeInitFailed,
+    /// 原生周期/刷新率查询不可用、非有限或越界。
+    NativePeriodUnavailable,
+    /// 运行期 `request_next_tick` / `DwmFlush` 失败。
+    NativeRequestFailed,
+}
+
+/// 统一原生 VSync 驱动契约（`SPEC-V4-01-R4`）。
+pub trait VsyncDriver {
+    /// 非阻塞排空下一已到达的 VSync 单调时间戳（ns）；无则 `None`。
+    fn poll_tick_ns(&mut self) -> Option<u64>;
+
+    /// 返回有限且为正的目标刷新率（Hz）。
+    fn target_refresh_hz(&self) -> f32;
+
+    /// 请求下一 VSync 节拍，或为回退定时器布防一次节拍。
+    fn request_next_tick(&mut self);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+
+/// 供 `Win32VsyncDriver`/`MacVsyncDriver`/`OhosVsyncDriver` 复用的纯安全节拍状态机。
+#[derive(Debug)]
+pub(crate) struct VsyncPacer {
+    source: VsyncSource,
+    fallback_reason: Option<VsyncFallbackReason>,
+    refresh_hz: f32,
+    scheduler: VsyncScheduler,
+    fallback_requested: bool,
+}
+
+impl VsyncPacer {
+    pub(crate) fn sanitize_refresh_hz(hz: f32) -> Option<f32> {
+        (hz.is_finite() && (MIN_VSYNC_REFRESH_HZ..=MAX_VSYNC_REFRESH_HZ).contains(&hz))
+            .then_some(hz)
+    }
+
+    pub(crate) fn period_ns_from_hz(hz: f32) -> Option<u64> {
+        let valid_hz = Self::sanitize_refresh_hz(hz)?;
+        let ns = (1_000_000_000.0_f64 / f64::from(valid_hz)).round() as u64;
+        (MIN_VSYNC_PERIOD_NS..=MAX_VSYNC_PERIOD_NS)
+            .contains(&ns)
+            .then_some(ns)
+    }
+
+    pub(crate) fn hz_from_period_ns(period_ns: u64) -> Option<f32> {
+        if !(MIN_VSYNC_PERIOD_NS..=MAX_VSYNC_PERIOD_NS).contains(&period_ns) {
+            return None;
+        }
+        let hz = (1_000_000_000.0_f64 / period_ns as f64) as f32;
+        Self::sanitize_refresh_hz(hz)
+    }
+
+    pub(crate) fn new_native(period_ns: u64, refresh_hz: f32) -> Self {
+        Self {
+            source: VsyncSource::Native,
+            fallback_reason: None,
+            refresh_hz,
+            scheduler: VsyncScheduler::with_interval_ns(period_ns),
+            fallback_requested: false,
+        }
+    }
+
+    pub(crate) fn new_fallback(refresh_hz: f32, reason: VsyncFallbackReason) -> Self {
+        let hz = Self::sanitize_refresh_hz(refresh_hz).unwrap_or(DEFAULT_VSYNC_REFRESH_HZ);
+        let period_ns = Self::period_ns_from_hz(hz).unwrap_or(16_666_667);
+        Self {
+            source: VsyncSource::MonotonicFallback,
+            fallback_reason: Some(reason),
+            refresh_hz: hz,
+            scheduler: VsyncScheduler::with_interval_ns(period_ns),
+            fallback_requested: false,
+        }
+    }
+
+    pub(crate) fn enter_fallback(&mut self, reason: VsyncFallbackReason) {
+        self.source = VsyncSource::MonotonicFallback;
+        self.fallback_reason = Some(reason);
+        // Reset last_present_ns so switching from boot-time native timestamps to process-relative
+        // monotonic_now_ns() cannot stall should_present via saturating subtraction returning 0.
+        self.scheduler = VsyncScheduler::with_interval_ns(self.scheduler.interval_ns());
+        self.fallback_requested = false;
+    }
+
+    pub(crate) const fn source(&self) -> VsyncSource {
+        self.source
+    }
+
+    pub(crate) const fn fallback_reason(&self) -> Option<VsyncFallbackReason> {
+        self.fallback_reason
+    }
+
+    pub(crate) const fn refresh_hz(&self) -> f32 {
+        self.refresh_hz
+    }
+
+    pub(crate) const fn period_ns(&self) -> u64 {
+        self.scheduler.interval_ns()
+    }
+
+    pub(crate) fn mark_native_tick(&mut self, ts_ns: u64) {
+        let _ = self.scheduler.mark_presented(ts_ns);
+    }
+
+    pub(crate) fn request_fallback_tick(&mut self) {
+        self.fallback_requested = true;
+    }
+
+    pub(crate) fn advance_fallback(&mut self, now_ns: u64) -> Option<u64> {
+        if !self.fallback_requested || !self.scheduler.should_present(now_ns) {
+            return None;
+        }
+        self.fallback_requested = false;
+        let _ = self.scheduler.mark_presented(now_ns);
+        Some(now_ns)
+    }
+}
+
+/// 返回单调递增时间戳（纳秒）。`wasm32-unknown-unknown` 上返回 `0` 以避免
+/// `std::time::Instant::now()` 在运行期触发 panic。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn monotonic_now_ns() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
+pub(crate) const fn monotonic_now_ns() -> u64 {
+    0
 }
 
 #[cfg(test)]

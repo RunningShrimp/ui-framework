@@ -21,8 +21,9 @@ use windows_sys::Win32::Foundation::{
     VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush,
+    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, InvalidateRect,
@@ -1771,6 +1772,46 @@ pub(crate) fn set_backdrop(hwnd: isize, backdrop: NativeBackdrop) -> Result<(), 
         dwm_backdrop_value(backdrop),
         "DWMWA_SYSTEMBACKDROP_TYPE",
     )
+}
+
+/// 查询 DWM 桌面合成刷新率（Hz）。Windows 8.1+ 要求 `hwnd = NULL`，否则返回 `E_INVALIDARG`。
+pub(crate) fn query_dwm_refresh_hz() -> Option<f32> {
+    // SAFETY: DWM_TIMING_INFO is a plain-old-data C struct of integers and UNSIGNED_RATIO fields;
+    // the all-zero bit pattern is valid and cbSize is set before calling DwmGetCompositionTimingInfo.
+    let mut info: DWM_TIMING_INFO = unsafe { core::mem::zeroed() };
+    info.cbSize = core::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    // SAFETY: info is a properly aligned, cbSize-initialized stack DWM_TIMING_INFO out-parameter
+    // valid for the duration of the call; hwnd = NULL is the documented desktop-composition contract.
+    let hr = unsafe { DwmGetCompositionTimingInfo(core::ptr::null_mut(), &mut info) };
+    if hr < 0 {
+        return None;
+    }
+    // Copy packed(1) ratio fields by value to avoid creating misaligned references.
+    let rate = info.rateRefresh;
+    let num = rate.uiNumerator;
+    let den = rate.uiDenominator;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let hz = (f64::from(num) / f64::from(den)) as f32;
+    Some(hz)
+}
+
+/// 阻塞等待下一 DWM 合成周期并返回单调完成时间戳（ns）；会话无合成器时返回 `None`。
+pub(crate) fn dwm_flush_and_timestamp_ns() -> Option<u64> {
+    // SAFETY: DwmFlush takes no pointers and synchronizes with the Windows DWM compositor;
+    // a negative HRESULT reports that desktop composition is unavailable (e.g. headless/Session 0).
+    let hr = unsafe { DwmFlush() };
+    (hr >= 0).then(crate::monotonic_now_ns)
+}
+
+/// 构造绑定真实 DWM API 的 [`crate::win32::decode::Win32VsyncFfi`] 函数表。
+pub(crate) fn dwm_vsync_ffi() -> crate::win32::decode::Win32VsyncFfi {
+    crate::win32::decode::Win32VsyncFfi {
+        query_refresh_hz: query_dwm_refresh_hz,
+        flush_and_timestamp_ns: dwm_flush_and_timestamp_ns,
+        now_ns: crate::monotonic_now_ns,
+    }
 }
 
 /// 设置 Windows 11 沉浸式深色标题栏(`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`)。

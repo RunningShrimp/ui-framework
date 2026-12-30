@@ -32,7 +32,7 @@ pub use continuity::{
 pub use desktop_2in1::{
     HarmonyDragDropEvent, ImmersiveTitlebarChain, TitlebarStep, UdmfDropPayload,
 };
-pub use framebuffer::{HarmonyFormFactor, copy_rgba_rows_by_stride};
+pub use framebuffer::{HarmonyFormFactor, OhosVsyncDriver, OhosVsyncFfi, copy_rgba_rows_by_stride};
 pub use ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
     OhosImeBridge, OhosImeEvent, OhosSemanticAction, element_id_to_i32, map_ohos_a11y_action,

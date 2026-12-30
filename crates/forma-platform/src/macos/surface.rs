@@ -93,6 +93,7 @@ pub struct MacSurface {
     pending_ime_events: Vec<ImeEvent>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
+    vsync: crate::macos::MacVsyncDriver,
     #[cfg(feature = "gpu")]
     gpu_fallback_cpu: bool,
     #[cfg(feature = "gpu")]
@@ -277,11 +278,23 @@ impl MacSurface {
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
             registered_fonts: BTreeMap::new(),
+            vsync: crate::macos::MacVsyncDriver::new(),
             #[cfg(feature = "gpu")]
             gpu_fallback_cpu: false,
             #[cfg(feature = "gpu")]
             consecutive_gpu_failures: 0,
         }
+    }
+
+    /// 返回 macOS VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &crate::macos::MacVsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回 macOS VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut crate::macos::MacVsyncDriver {
+        &mut self.vsync
     }
 
     /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
@@ -1629,5 +1642,15 @@ mod tests {
             super::scene_direct_present_outcome(2, 2, 3),
             PresentOutcome::PresentedPartial { rects: 3 }
         );
+    }
+
+    #[test]
+    fn mac_vsync_driver_new_reports_valid_refresh_hz_and_drops_cleanly() {
+        use crate::VsyncDriver;
+        use crate::macos::MacVsyncDriver;
+
+        let driver = MacVsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+        drop(driver);
     }
 }

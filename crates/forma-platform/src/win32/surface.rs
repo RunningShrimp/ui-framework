@@ -20,7 +20,8 @@ use crate::common::blit::convert_rgba_to_bgra_opaque;
 use crate::common::surface_core::SurfaceCore;
 use crate::win32::decode::{
     AxUpdateDelta, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Win32AxElement, Win32HostAxState,
-    physical_to_logical, push_bounded_fifo, scale_from_dpi, take_ime_end_should_cancel,
+    Win32VsyncDriver, physical_to_logical, push_bounded_fifo, scale_from_dpi,
+    take_ime_end_should_cancel,
 };
 use crate::win32::ffi;
 
@@ -46,6 +47,7 @@ pub struct Win32Surface {
     consecutive_gpu_failures: u8,
     core: SurfaceCore<isize>,
     open_windows: BTreeMap<u64, isize>,
+    vsync: Win32VsyncDriver,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
     ime_states: BTreeMap<u64, WindowImeState>,
@@ -74,6 +76,10 @@ impl Default for Win32Surface {
             consecutive_gpu_failures: 0,
             core: SurfaceCore::default(),
             open_windows: BTreeMap::new(),
+            vsync: Win32VsyncDriver::monotonic_fallback(
+                crate::DEFAULT_VSYNC_REFRESH_HZ,
+                crate::VsyncFallbackReason::DisplayHandleUnavailable,
+            ),
             bgra: Vec::new(),
             ime: crate::ImeBridgeState::default(),
             ime_states: BTreeMap::new(),
@@ -123,7 +129,20 @@ impl Win32Surface {
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
-        Ok(Self::default())
+        let mut surface = Self::default();
+        surface.vsync = Win32VsyncDriver::new();
+        Ok(surface)
+    }
+
+    /// 返回 Win32 VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &Win32VsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回 Win32 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut Win32VsyncDriver {
+        &mut self.vsync
     }
 
     /// 查询当前 Windows 系统应用主题是否为深色模式(`AppsUseLightTheme == 0`,失败回退 `false`)。
@@ -1526,5 +1545,13 @@ mod tests {
         surface.close(w2).expect("close w2");
         assert_eq!(ffi::ime_cursor_rect_for_window(hwnd2), None);
         assert_eq!(ffi::default_ime_cursor_rect_for_test(), None);
+    }
+
+    #[test]
+    fn win32_vsync_driver_new_reports_valid_refresh_hz() {
+        use crate::VsyncDriver;
+
+        let driver = Win32VsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
     }
 }

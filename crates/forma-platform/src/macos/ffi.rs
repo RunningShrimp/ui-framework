@@ -6,7 +6,9 @@
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use forma_kernel::{
     CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
@@ -1670,17 +1672,320 @@ pub(crate) fn read_accessibility_snapshot(
     }
 }
 
+// ---------------------------------------------------------------------------
+// CoreVideo CVDisplayLink (SPEC-V4-01-R4)
+// ---------------------------------------------------------------------------
+
+type CVDisplayLink = c_void;
+type CVReturn = i32;
+type CVOptionFlags = u64;
+
+const K_CVRETURN_SUCCESS: CVReturn = 0;
+const K_CVTIME_IS_INDEFINITE: i32 = 1 << 0;
+const K_CVTIMESTAMP_HOST_TIME_VALID: u64 = 1 << 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CVTime {
+    pub(crate) time_value: i64,
+    pub(crate) time_scale: i32,
+    pub(crate) flags: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CVSMPTETime {
+    subframes: i16,
+    subframe_divisor: i16,
+    counter: u32,
+    kind: u32,
+    flags: u32,
+    hours: i16,
+    minutes: i16,
+    seconds: i16,
+    frames: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CVTimeStamp {
+    version: u32,
+    video_time_scale: i32,
+    video_time: i64,
+    host_time: u64,
+    rate_scalar: f64,
+    video_refresh_period: i64,
+    smpte_time: CVSMPTETime,
+    flags: u64,
+    reserved: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CVTime>() == 16);
+    assert!(core::mem::size_of::<CVSMPTETime>() == 24);
+    assert!(core::mem::size_of::<CVTimeStamp>() == 80);
+};
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+type CVDisplayLinkOutputCallback = Option<
+    unsafe extern "C" fn(
+        display_link: *mut CVDisplayLink,
+        in_now: *const CVTimeStamp,
+        in_output_time: *const CVTimeStamp,
+        flags_in: CVOptionFlags,
+        flags_out: *mut CVOptionFlags,
+        display_link_context: *mut c_void,
+    ) -> CVReturn,
+>;
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVDisplayLinkCreateWithActiveCGDisplays(
+        display_link_out: *mut *mut CVDisplayLink,
+    ) -> CVReturn;
+    fn CVDisplayLinkSetOutputCallback(
+        display_link: *mut CVDisplayLink,
+        callback: CVDisplayLinkOutputCallback,
+        user_info: *mut c_void,
+    ) -> CVReturn;
+    fn CVDisplayLinkStart(display_link: *mut CVDisplayLink) -> CVReturn;
+    fn CVDisplayLinkStop(display_link: *mut CVDisplayLink) -> CVReturn;
+    fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(display_link: *mut CVDisplayLink) -> CVTime;
+    fn CVDisplayLinkRelease(display_link: *mut CVDisplayLink);
+}
+
+unsafe extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn mach_absolute_time() -> u64;
+}
+
+pub(crate) fn cv_time_period_ns(time: CVTime) -> Option<u64> {
+    if (time.flags & K_CVTIME_IS_INDEFINITE) != 0 || time.time_value <= 0 || time.time_scale <= 0 {
+        return None;
+    }
+    let period =
+        (time.time_value as u128).saturating_mul(1_000_000_000u128) / (time.time_scale as u128);
+    let period_ns = u64::try_from(period).ok()?;
+    (crate::MIN_VSYNC_PERIOD_NS..=crate::MAX_VSYNC_PERIOD_NS)
+        .contains(&period_ns)
+        .then_some(period_ns)
+}
+
+struct MacVsyncShared {
+    timebase_numer: u32,
+    timebase_denom: u32,
+    tick_requested: AtomicBool,
+    // 0 = empty; non-zero = captured monotonic timestamp in ns (clamped .max(1)).
+    pending_tick_ns: AtomicU64,
+}
+
+struct OwnedDisplayLink {
+    link: *mut CVDisplayLink,
+    context_ptr: *const MacVsyncShared,
+    shared: Arc<MacVsyncShared>,
+    started: bool,
+}
+
+// SAFETY: `CVDisplayLink` is CoreFoundation ref-counted and supports stop/release/period queries
+// from non-callback threads; `shared` is `Arc<MacVsyncShared>` containing only immutable timebase
+// integers and atomics. Access is serialized by `DISPLAY_LINKS` and unique ownership on Drop.
+unsafe impl Send for OwnedDisplayLink {}
+
+impl Drop for OwnedDisplayLink {
+    fn drop(&mut self) {
+        if self.started {
+            // SAFETY: `self.link` is valid and started; CoreVideo waits for any in-flight callback
+            // before `CVDisplayLinkStop` returns.
+            unsafe {
+                let _ = CVDisplayLinkStop(self.link);
+            }
+            self.started = false;
+        }
+        // SAFETY: Callback is stopped above; detach before releasing the display link.
+        unsafe {
+            let _ = CVDisplayLinkSetOutputCallback(self.link, None, core::ptr::null_mut());
+            CVDisplayLinkRelease(self.link);
+        }
+        // SAFETY: Reclaim the raw Arc reference only after Stop -> SetOutputCallback(None) ->
+        // Release, guaranteeing the realtime CoreVideo thread can no longer dereference it.
+        drop(unsafe { Arc::from_raw(self.context_ptr) });
+    }
+}
+
+static DISPLAY_LINKS: OnceLock<Mutex<BTreeMap<u64, OwnedDisplayLink>>> = OnceLock::new();
+static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
+fn display_links() -> &'static Mutex<BTreeMap<u64, OwnedDisplayLink>> {
+    DISPLAY_LINKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" fn display_link_callback(
+    _display_link: *mut CVDisplayLink,
+    _in_now: *const CVTimeStamp,
+    in_output_time: *const CVTimeStamp,
+    _flags_in: CVOptionFlags,
+    _flags_out: *mut CVOptionFlags,
+    display_link_context: *mut c_void,
+) -> CVReturn {
+    if display_link_context.is_null() {
+        return K_CVRETURN_SUCCESS;
+    }
+    // SAFETY: `display_link_context` points to the live `MacVsyncShared` kept alive by the Arc
+    // reclaimed only after `CVDisplayLinkStop` + `SetOutputCallback(None)` + `Release`.
+    let shared = unsafe { &*display_link_context.cast::<MacVsyncShared>() };
+    if !shared.tick_requested.swap(false, Ordering::AcqRel) {
+        return K_CVRETURN_SUCCESS;
+    }
+    let host_ticks = if !in_output_time.is_null() {
+        // SAFETY: `in_output_time` was checked non-null and is provided by CoreVideo for the call.
+        let output = unsafe { &*in_output_time };
+        if (output.flags & K_CVTIMESTAMP_HOST_TIME_VALID) != 0 {
+            output.host_time
+        } else {
+            // SAFETY: `mach_absolute_time` takes no pointers and is safe on realtime threads.
+            unsafe { mach_absolute_time() }
+        }
+    } else {
+        // SAFETY: `mach_absolute_time` takes no pointers and is safe on realtime threads.
+        unsafe { mach_absolute_time() }
+    };
+    // Avoid `OnceLock` and clock-domain mixing inside the realtime CoreVideo callback.
+    let ns = (u128::from(host_ticks).saturating_mul(u128::from(shared.timebase_numer))
+        / u128::from(shared.timebase_denom))
+    .min(u128::from(u64::MAX)) as u64;
+    shared.pending_tick_ns.store(ns.max(1), Ordering::Release);
+    K_CVRETURN_SUCCESS
+}
+
+fn cv_display_link_create() -> u64 {
+    let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+    // SAFETY: `tb` is a valid stack `MachTimebaseInfo` out-parameter.
+    if unsafe { mach_timebase_info(&raw mut tb) } != 0 || tb.denom == 0 || tb.numer == 0 {
+        return 0;
+    }
+    let mut link: *mut CVDisplayLink = core::ptr::null_mut();
+    // SAFETY: `link` is a valid stack out-parameter for CoreVideo.
+    if unsafe { CVDisplayLinkCreateWithActiveCGDisplays(&raw mut link) } != K_CVRETURN_SUCCESS
+        || link.is_null()
+    {
+        return 0;
+    }
+    let shared = Arc::new(MacVsyncShared {
+        timebase_numer: tb.numer,
+        timebase_denom: tb.denom,
+        tick_requested: AtomicBool::new(false),
+        pending_tick_ns: AtomicU64::new(0),
+    });
+    let context_ptr = Arc::into_raw(Arc::clone(&shared));
+    // SAFETY: `link` is valid, `display_link_callback` matches `CVDisplayLinkOutputCallback`,
+    // and `context_ptr` stays alive until after Stop/detach/Release.
+    let cb_rc = unsafe {
+        CVDisplayLinkSetOutputCallback(
+            link,
+            Some(display_link_callback),
+            context_ptr.cast_mut().cast::<c_void>(),
+        )
+    };
+    if cb_rc != K_CVRETURN_SUCCESS {
+        // SAFETY: Callback attachment failed so CoreVideo cannot invoke it; reclaim both cleanly.
+        drop(unsafe { Arc::from_raw(context_ptr) });
+        unsafe { CVDisplayLinkRelease(link) };
+        return 0;
+    }
+    let mut owned = OwnedDisplayLink {
+        link,
+        context_ptr,
+        shared,
+        started: false,
+    };
+    // SAFETY: `owned.link` is initialized with its callback and timebase before starting.
+    if unsafe { CVDisplayLinkStart(owned.link) } != K_CVRETURN_SUCCESS {
+        return 0;
+    }
+    owned.started = true;
+    let id = NEXT_DISPLAY_LINK_ID.fetch_add(1, Ordering::Relaxed);
+    let mut table = display_links()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.insert(id, owned);
+    id
+}
+
+fn cv_display_link_destroy(handle: u64) {
+    // Drop the registry MutexGuard BEFORE running OwnedDisplayLink::drop so CVDisplayLinkStop
+    // cannot deadlock on any callback synchronization.
+    let removed = {
+        let mut table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.remove(&handle)
+    };
+    drop(removed);
+}
+
+fn cv_display_link_get_period_ns(handle: u64) -> Option<u64> {
+    let table = display_links()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let owned = table.get(&handle)?;
+    // SAFETY: `owned.link` is live while `table` mutex is held.
+    let period = unsafe { CVDisplayLinkGetNominalOutputVideoRefreshPeriod(owned.link) };
+    cv_time_period_ns(period)
+}
+
+fn cv_display_link_request_frame(handle: u64) -> i32 {
+    let shared = {
+        let table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.shared))
+    };
+    let Some(shared) = shared else {
+        return -1;
+    };
+    shared.tick_requested.store(true, Ordering::Release);
+    K_CVRETURN_SUCCESS
+}
+
+fn cv_display_link_take_frame_ns(handle: u64) -> Option<u64> {
+    let shared = {
+        let table = display_links()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.shared))
+    }?;
+    let raw = shared.pending_tick_ns.swap(0, Ordering::AcqRel);
+    (raw != 0).then_some(raw)
+}
+
+/// 构造绑定真实 `CVDisplayLink` 的 [`crate::macos::MacVsyncFfi`] 函数表。
+pub(crate) fn cv_display_link_ffi() -> crate::macos::MacVsyncFfi {
+    crate::macos::MacVsyncFfi {
+        create: cv_display_link_create,
+        destroy: cv_display_link_destroy,
+        get_period_ns: cv_display_link_get_period_ns,
+        request_frame: cv_display_link_request_frame,
+        take_frame_ns: cv_display_link_take_frame_ns,
+        now_ns: crate::monotonic_now_ns,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        Cell, ImeCursorRect, KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch,
-        NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window,
-        handle_insert_text, handle_set_marked_text, handle_unmark_text, image_size_points,
-        ime_caret_to_appkit_local, ime_cursor_rect_for_window, ime_has_marked_text,
-        ime_marked_range, ime_selected_range, parse_shortcut, resolve_scale_factor,
-        set_ime_cursor_rect, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
-        take_ime_events, take_mac_ime_dispatches, utf16_len,
+        CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers, MAC_IME_DEFAULT_RECT,
+        MacImeDispatch, NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor,
+        clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
+        handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
+        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
+        parse_shortcut, resolve_scale_factor, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
+        should_route_keydown_to_ime, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
     use forma_runtime::ImeEvent;
     use objc2_foundation::NSNotFound;
@@ -2008,5 +2313,54 @@ mod tests {
         assert!(should_route_keydown_to_ime(false, none, 0));
         assert!(should_route_keydown_to_ime(false, shift, 0));
         assert!(should_route_keydown_to_ime(false, alt, 0));
+    }
+
+    #[test]
+    fn cv_time_period_ns_validates_indefinite_and_120hz() {
+        assert_eq!(
+            cv_time_period_ns(CVTime {
+                time_value: 1,
+                time_scale: 120,
+                flags: 0,
+            }),
+            Some(8_333_333)
+        );
+        assert_eq!(
+            cv_time_period_ns(CVTime {
+                time_value: 1001,
+                time_scale: 60_000,
+                flags: 0,
+            }),
+            Some(16_683_333)
+        );
+        for bad in [
+            CVTime {
+                time_value: 1,
+                time_scale: 120,
+                flags: K_CVTIME_IS_INDEFINITE,
+            },
+            CVTime {
+                time_value: 0,
+                time_scale: 120,
+                flags: 0,
+            },
+            CVTime {
+                time_value: 1,
+                time_scale: 0,
+                flags: 0,
+            },
+            CVTime {
+                time_value: -1,
+                time_scale: 120,
+                flags: 0,
+            },
+            CVTime {
+                time_value: 1,
+                time_scale: -120,
+                flags: 0,
+            },
+        ] {
+            assert_eq!(cv_time_period_ns(bad), None);
+        }
     }
 }
