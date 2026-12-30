@@ -472,14 +472,6 @@ fn take_and_evict_others<T>(
     selected_mimes
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LastGrabInfo {
-    serial: u32,
-    window_id: WindowId,
-    press_x: f32,
-    press_y: f32,
-}
-
 /// Internal `wayland-client` event dispatch state.
 pub(super) struct DispatchState {
     pub(super) seat_state: WaylandSeatState,
@@ -499,7 +491,7 @@ pub(super) struct DispatchState {
     pub(super) decoration_mode: WaylandDecorationMode,
     pub(super) popup_stack: WaylandPopupStack,
     last_grab_serial: u32,
-    last_grab: Option<LastGrabInfo>,
+    last_grab: Option<super::state::WaylandGrabInfo>,
     last_pointer_window: Option<WindowId>,
     last_pointer_xy: (f32, f32),
     pub(super) surface_to_window: HashMap<ObjectId, WindowId>,
@@ -925,14 +917,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
                 if pressed {
                     state.last_grab_serial = serial;
-                    if let Some(window_id) = state.last_pointer_window {
-                        state.last_grab = Some(LastGrabInfo {
-                            serial,
-                            window_id,
-                            press_x: state.last_pointer_xy.0,
-                            press_y: state.last_pointer_xy.1,
-                        });
-                    }
+                    state.last_grab =
+                        state
+                            .last_pointer_window
+                            .map(|window_id| super::state::WaylandGrabInfo {
+                                serial,
+                                window_id,
+                                press_x: state.last_pointer_xy.0,
+                                press_y: state.last_pointer_xy.1,
+                            });
+                } else if state.last_grab.is_some_and(|g| {
+                    state.last_pointer_window.is_none()
+                        || state.last_pointer_window == Some(g.window_id)
+                }) {
+                    state.last_grab = None;
                 }
                 if let Some(ev) = state
                     .seat_state
@@ -1706,6 +1704,7 @@ impl WaylandClient {
         width: u32,
         height: u32,
         scale_factor: f32,
+        decorations: bool,
     ) -> Result<(), FormaError> {
         let wl_surface = self.compositor.create_surface(&self.qh, window_id);
         let xdg_surface = self
@@ -1717,10 +1716,18 @@ impl WaylandClient {
         let mut decoration_state = WaylandDecorationState::new(self.decoration_manager.is_some());
         let decoration = self.decoration_manager.as_ref().map(|mgr| {
             let deco = mgr.get_toplevel_decoration(&xdg_toplevel, &self.qh, window_id);
-            deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-            decoration_state.on_request_server_side();
+            if decorations {
+                deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                decoration_state.on_request_server_side();
+            } else {
+                deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ClientSide);
+                decoration_state.on_request_client_side();
+            }
             deco
         });
+        if decoration.is_none() && !decorations {
+            decoration_state.on_request_client_side();
+        }
         self.state.decoration_mode = decoration_state.effective_mode();
         let (viewport, fractional_scale) =
             self.attach_fractional_extensions(&wl_surface, window_id);
@@ -1962,16 +1969,6 @@ impl WaylandClient {
                 "wl_seat unavailable for interactive move",
             ));
         };
-        let Some(grab) = self.state.last_grab else {
-            return Err(FormaError::InvalidOperation {
-                reason: "No pointer press serial available for interactive move".to_owned(),
-            });
-        };
-        if grab.serial == 0 || grab.window_id != window_id {
-            return Err(FormaError::InvalidOperation {
-                reason: "Grab serial does not match target window for interactive move".to_owned(),
-            });
-        }
         let win =
             self.state
                 .windows
@@ -1979,29 +1976,25 @@ impl WaylandClient {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("Wayland wire window {window_id:?} not found"),
                 })?;
-        if let Some((spec, interactive_rects)) = chrome {
-            let scale = win.scale_factor.max(0.5);
-            let zone = forma_kernel::resolve_chrome_hit_zone(
-                spec,
-                forma_kernel::Size {
-                    width: win.width as f32 / scale,
-                    height: win.height as f32 / scale,
-                },
-                (grab.press_x, grab.press_y),
-                interactive_rects,
-            );
-            if zone != forma_kernel::ChromeHitZone::Drag {
-                return Err(FormaError::InvalidOperation {
-                    reason: "Interactive move denied outside drag region".to_owned(),
-                });
-            }
-        }
-        let WireWindowRole::Toplevel { xdg_toplevel, .. } = &win.role else {
+        let WireWindowRole::Toplevel {
+            xdg_toplevel,
+            decoration_state,
+            ..
+        } = &win.role
+        else {
             return Err(FormaError::InvalidOperation {
                 reason: "Interactive move is only supported on xdg_toplevel windows".to_owned(),
             });
         };
-        xdg_toplevel._move(seat, grab.serial);
+        let is_frameless = decoration_state.effective_mode() == WaylandDecorationMode::ClientSide;
+        let serial = super::state::validate_wayland_interactive_move(
+            window_id,
+            (win.width, win.height),
+            self.state.last_grab,
+            is_frameless,
+            chrome,
+        )?;
+        xdg_toplevel._move(seat, serial);
         self.conn.flush().map_err(|err| {
             if is_fatal_wayland_error(&err) {
                 self.disconnected = true;
@@ -2551,6 +2544,16 @@ impl WaylandClient {
     pub(super) fn destroy_window(&mut self, window_id: WindowId) {
         self.state.popup_stack.remove(window_id);
         self.state.output_tracker.unregister_window(window_id);
+        if self
+            .state
+            .last_grab
+            .is_some_and(|g| g.window_id == window_id)
+        {
+            self.state.last_grab = None;
+        }
+        if self.state.last_pointer_window == Some(window_id) {
+            self.state.last_pointer_window = None;
+        }
         let (shell, ime) = self.state.text_input_state.on_leave(window_id);
         self.state.shell_events.extend(shell);
         self.state.ime_events.extend(ime);

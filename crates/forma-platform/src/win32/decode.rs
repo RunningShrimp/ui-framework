@@ -508,6 +508,138 @@ pub fn logical_size_from_physical(w: i32, h: i32, dpi: u32) -> forma_kernel::Siz
     }
 }
 
+/// Decision returned by [`classify_win32_nchittest`] for `WM_NCHITTEST`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Win32NcHitResult {
+    /// Defer to `DefWindowProcW` (preserves native caption, min/max/close buttons, and frame).
+    DefWindowProc,
+    /// Return `HTCLIENT`.
+    Client,
+    /// Return `HTCAPTION`.
+    Caption,
+    /// Return the corresponding `HTTOP*`/`HTBOTTOM*`/`HTLEFT`/`HTRIGHT` resize code.
+    Resize(forma_kernel::ResizeEdge),
+}
+
+/// Classify a Win32 `WM_NCHITTEST` hit in logical client coordinates.
+///
+/// When `spec.decorations` is `true`, non-client points outside `[0, w) × [0, h)` (such as the
+/// native caption bar, min/max/close buttons, and outer frame) always defer to `DefWindowProcW`.
+/// Inside the client area with `transparent_titlebar: true`, only `Drag` (`HTCAPTION`) or
+/// interactive rects overlapping `spec.drag_regions` (`HTCLIENT`) are intercepted.
+#[must_use]
+pub fn classify_win32_nchittest(
+    spec: &forma_kernel::WindowChromeSpec,
+    window_size: forma_kernel::Size<f32>,
+    logical_pt: (f32, f32),
+    interactive_rects: &[forma_kernel::Rect],
+) -> Win32NcHitResult {
+    if spec.decorations {
+        if !spec.transparent_titlebar {
+            return Win32NcHitResult::DefWindowProc;
+        }
+        let (x, y) = logical_pt;
+        let w = window_size.width;
+        let h = window_size.height;
+        if !w.is_finite()
+            || !h.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || x < 0.0
+            || y < 0.0
+            || x >= w
+            || y >= h
+        {
+            return Win32NcHitResult::DefWindowProc;
+        }
+        let in_drag_region = spec
+            .drag_regions
+            .iter()
+            .any(|rect| forma_kernel::rect_contains_point(*rect, x, y));
+        return match forma_kernel::resolve_chrome_hit_zone(
+            spec,
+            window_size,
+            logical_pt,
+            interactive_rects,
+        ) {
+            forma_kernel::ChromeHitZone::Drag => Win32NcHitResult::Caption,
+            forma_kernel::ChromeHitZone::Client if in_drag_region => Win32NcHitResult::Client,
+            _ => Win32NcHitResult::DefWindowProc,
+        };
+    }
+    match forma_kernel::resolve_chrome_hit_zone(spec, window_size, logical_pt, interactive_rects) {
+        forma_kernel::ChromeHitZone::Client => Win32NcHitResult::Client,
+        forma_kernel::ChromeHitZone::Drag => Win32NcHitResult::Caption,
+        forma_kernel::ChromeHitZone::Resize(edge) => Win32NcHitResult::Resize(edge),
+    }
+}
+
+/// Compute Win32 capabilities based on active tray presence so `NOTIFICATIONS` is never faked.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn win32_shell_capabilities(
+    has_tray_item: bool,
+    gpu_enabled: bool,
+) -> forma_runtime::PlatformCapabilities {
+    use forma_runtime::PlatformCapabilities;
+
+    let mut caps = PlatformCapabilities::PRESENT_PIXELS
+        | PlatformCapabilities::MULTI_WINDOW
+        | PlatformCapabilities::IME
+        | PlatformCapabilities::CLIPBOARD
+        | PlatformCapabilities::NATIVE_MENU
+        | PlatformCapabilities::ACCESSIBILITY
+        | PlatformCapabilities::CURSOR
+        | PlatformCapabilities::WINDOW_CHROME
+        | PlatformCapabilities::NATIVE_POPUP
+        | PlatformCapabilities::FILE_DIALOG
+        | PlatformCapabilities::GLOBAL_HOTKEY
+        | PlatformCapabilities::SYSTEM_TRAY;
+    if has_tray_item {
+        caps |= PlatformCapabilities::NOTIFICATIONS;
+    }
+    if gpu_enabled {
+        caps |= PlatformCapabilities::GPU_SURFACE;
+    }
+    caps
+}
+
+/// Format Win32 balloon notification body text (includes optional non-empty subtitle).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn format_win32_balloon_body(subtitle: Option<&str>, body: &str) -> String {
+    match subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sub) if body.is_empty() => sub.to_owned(),
+        Some(sub) => format!("{sub}\n{body}"),
+        None => body.to_owned(),
+    }
+}
+
+/// Compute physical Win32 popup origin/size from logical anchor coordinates and DPI.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[must_use]
+pub fn scale_win32_popup_geometry(
+    anchor_x: f32,
+    anchor_y_bottom: f32,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> (i32, i32, u32, u32) {
+    let scale = scale_from_dpi(dpi);
+    let phys_x = (f64::from(anchor_x) * f64::from(scale)).round();
+    let phys_y = (f64::from(anchor_y_bottom) * f64::from(scale)).round();
+    let x = phys_x.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let y = phys_y.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    (
+        x,
+        y,
+        logical_to_physical(width.max(1), dpi),
+        logical_to_physical(height.max(1), dpi),
+    )
+}
+
 /// Parse an ASCII global hotkey descriptor (e.g. `"Ctrl+Alt+K"`) into Win32 `(modifiers, vk)`.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[must_use]
@@ -1569,5 +1701,86 @@ mod tests {
             Some((0x0002 | 0x0001, b'K' as u32))
         );
         assert_eq!(parse_win32_hotkey("Invalid"), None);
+    }
+
+    #[test]
+    fn win32_nchittest_preserves_native_frame_when_decorated_transparent() {
+        use forma_kernel::{BackdropKind, Rect, ResizeEdge, WindowChromeSpec};
+        use forma_runtime::PlatformCapabilities;
+
+        let decorated_transparent = WindowChromeSpec {
+            title: "DecoTrans".to_owned(),
+            decorations: true,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        };
+        let interactive = [Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }];
+        let size = forma_kernel::Size {
+            width: 800.0,
+            height: 600.0,
+        };
+
+        // Native caption bar above client area (y < 0) and outer resize frame (x >= width / x < 0)
+        // MUST fall through to DefWindowProcW so native min/max/close & frame resize keep working.
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (760.0, -18.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (-3.0, 200.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (802.0, 300.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        // Inside client drag strip -> Caption; interactive button overlapping drag -> Client;
+        // ordinary client content outside drag_regions -> DefWindowProc.
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (300.0, 20.0), &interactive),
+            Win32NcHitResult::Caption
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (50.0, 20.0), &interactive),
+            Win32NcHitResult::Client
+        );
+        assert_eq!(
+            classify_win32_nchittest(&decorated_transparent, size, (300.0, 200.0), &interactive),
+            Win32NcHitResult::DefWindowProc
+        );
+        // Frameless keeps client-side resize handles.
+        let frameless = WindowChromeSpec {
+            decorations: false,
+            ..decorated_transparent
+        };
+        assert_eq!(
+            classify_win32_nchittest(&frameless, size, (2.0, 2.0), &interactive),
+            Win32NcHitResult::Resize(ResizeEdge::TopLeft)
+        );
+        // Honest NOTIFICATIONS capability bit matches active tray state.
+        assert!(
+            !win32_shell_capabilities(false, false).contains(PlatformCapabilities::NOTIFICATIONS)
+        );
+        assert!(
+            win32_shell_capabilities(true, false).contains(PlatformCapabilities::NOTIFICATIONS)
+        );
+        assert_eq!(format_win32_balloon_body(Some("Sub"), "Body"), "Sub\nBody");
+        assert_eq!(format_win32_balloon_body(None, "Body"), "Body");
+        assert_eq!(
+            scale_win32_popup_geometry(100.0, 40.0, 200, 120, 144),
+            (150, 60, 300, 180)
+        );
     }
 }

@@ -66,6 +66,7 @@ pub struct Win32Surface {
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
     tray_items: BTreeMap<u64, (isize, u32)>,
     hotkey_items: BTreeMap<u64, (isize, i32)>,
+    pending_hotkey_triggers: VecDeque<u64>,
     next_shell_id: u64,
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
@@ -105,6 +106,7 @@ impl Default for Win32Surface {
             drag_trackers: BTreeMap::new(),
             tray_items: BTreeMap::new(),
             hotkey_items: BTreeMap::new(),
+            pending_hotkey_triggers: VecDeque::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -167,6 +169,36 @@ impl Win32Surface {
                 let _ = ffi::unregister_global_hotkey(hwnd, hkid);
             }
         }
+    }
+
+    fn cleanup_shell_items_for_hwnd(&mut self, hwnd: isize) {
+        let tray_ids: Vec<u64> = self
+            .tray_items
+            .iter()
+            .filter(|(_, (owner, _))| *owner == hwnd)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in tray_ids {
+            if let Some((owner, uid)) = self.tray_items.remove(&id) {
+                let _ = ffi::remove_tray_icon(owner, uid);
+            }
+        }
+        let hotkey_ids: Vec<u64> = self
+            .hotkey_items
+            .iter()
+            .filter(|(_, (owner, _))| *owner == hwnd)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in hotkey_ids {
+            if let Some((owner, hkid)) = self.hotkey_items.remove(&id) {
+                let _ = ffi::unregister_global_hotkey(owner, hkid);
+            }
+        }
+    }
+
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
     }
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
@@ -449,6 +481,17 @@ impl Win32Surface {
         }
         for ev in ffi::drain_env_events() {
             push_bounded_fifo(&mut self.env_events, ev, MAX_ENV_EVENT_QUEUE);
+        }
+        for hkid in ffi::drain_hotkey_events() {
+            if let Some((&logical_id, _)) =
+                self.hotkey_items.iter().find(|(_, (_, id))| *id == hkid)
+            {
+                push_bounded_fifo(
+                    &mut self.pending_hotkey_triggers,
+                    logical_id,
+                    MAX_ENV_EVENT_QUEUE,
+                );
+            }
         }
     }
 
@@ -743,6 +786,7 @@ impl Surface for Win32Surface {
             if self.open_windows.is_empty() {
                 self.ax_state.clear();
             }
+            self.cleanup_shell_items_for_hwnd(hwnd);
             ffi::destroy(id.0, hwnd);
         }
         Ok(())
@@ -774,24 +818,10 @@ impl Surface for Win32Surface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        let base = PlatformCapabilities::PRESENT_PIXELS
-            | PlatformCapabilities::MULTI_WINDOW
-            | PlatformCapabilities::IME
-            | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::ACCESSIBILITY
-            | PlatformCapabilities::CURSOR
-            | PlatformCapabilities::WINDOW_CHROME
-            | PlatformCapabilities::NATIVE_POPUP
-            | PlatformCapabilities::FILE_DIALOG
-            | PlatformCapabilities::GLOBAL_HOTKEY
-            | PlatformCapabilities::SYSTEM_TRAY
-            | PlatformCapabilities::NOTIFICATIONS;
-        if cfg!(feature = "gpu") {
-            base | PlatformCapabilities::GPU_SURFACE
-        } else {
-            base
-        }
+        crate::win32::decode::win32_shell_capabilities(
+            !self.tray_items.is_empty(),
+            cfg!(feature = "gpu"),
+        )
     }
 
     fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
@@ -832,14 +862,22 @@ impl crate::shell::OsShell for Win32Surface {
     ) -> Result<crate::shell::NativePopupHandle, FormaError> {
         let parent_hwnd = self.core.open_handle(parent, "Win32")?;
         let win_spec = WindowSpec::new("", spec.width.max(1), spec.height.max(1));
-        let id = self.core.insert_window(0, &win_spec, false);
-        let x = spec.anchor.x.round() as i32;
-        let y = (spec.anchor.y + spec.anchor.height).round() as i32;
-        let hwnd = ffi::create_popup_window(parent_hwnd, id.0, x, y, spec.width, spec.height)?;
-        if let Some(entry) = self.core.get_mut(id) {
-            entry.handle = hwnd;
-        }
-        self.open_windows.insert(id.0, hwnd);
+        let mut created_hwnd = 0isize;
+        let id = self
+            .core
+            .insert_window_with(0isize, &win_spec, false, |win_id| {
+                let hwnd = ffi::create_popup_window(
+                    parent_hwnd,
+                    win_id.0,
+                    spec.anchor.x,
+                    spec.anchor.y + spec.anchor.height,
+                    spec.width,
+                    spec.height,
+                )?;
+                created_hwnd = hwnd;
+                Ok(hwnd)
+            })?;
+        self.open_windows.insert(id.0, created_hwnd);
         Ok(crate::shell::NativePopupHandle { window: id, parent })
     }
 
@@ -936,7 +974,14 @@ impl crate::shell::OsShell for Win32Surface {
                 "Win32 balloon notification requires an active tray item",
             ));
         };
-        ffi::send_balloon_notification(hwnd, uid, &spec.title, &spec.body)
+        ffi::send_balloon_notification(
+            hwnd,
+            uid,
+            &spec.title,
+            spec.subtitle.as_deref(),
+            &spec.body,
+            spec.silent,
+        )
     }
 }
 

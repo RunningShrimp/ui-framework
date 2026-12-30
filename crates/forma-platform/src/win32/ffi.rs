@@ -34,8 +34,9 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, InvalidateRect,
-    ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits, ValidateRect,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, ClientToScreen, DIB_RGB_COLORS, GetDC,
+    InvalidateRect, ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits,
+    ValidateRect,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -104,8 +105,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
-    DROPFILES, DragQueryFileW, HDROP, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    DROPFILES, DragQueryFileW, HDROP, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
@@ -2128,7 +2129,7 @@ struct WindowChromeCache {
 thread_local! {
     // Isolated from `UI` RefCell so SetWindowPos(SWP_FRAMECHANGED) re-entering WM_NCCALCSIZE never panics.
     static CHROME_STATE: RefCell<BTreeMap<isize, WindowChromeCache>> = const { RefCell::new(BTreeMap::new()) };
-    static HOTKEY_EVENTS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static HOTKEY_EVENTS: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
@@ -2185,25 +2186,45 @@ pub(crate) fn set_chrome_interactive_rects(hwnd: isize, rects: &[forma_kernel::R
 pub(crate) fn create_popup_window(
     parent_hwnd: isize,
     id: u64,
-    x: i32,
-    y: i32,
+    anchor_x: f32,
+    anchor_y_bottom: f32,
     width: u32,
     height: u32,
 ) -> Result<isize, FormaError> {
     let class_name = wide("FormaUIWin32Window");
+    // SAFETY: `parent_hwnd` is verified live by caller; returns 0 on error which falls back to DEFAULT_DPI.
+    let raw_dpi = unsafe { GetDpiForWindow(parent_hwnd as HWND) };
+    let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+    let (client_x, client_y, phys_w, phys_h) = crate::win32::decode::scale_win32_popup_geometry(
+        anchor_x,
+        anchor_y_bottom,
+        width,
+        height,
+        dpi,
+    );
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    // SAFETY: `pt` is a valid stack POINT and `parent_hwnd` is live for the call.
+    if unsafe { ClientToScreen(parent_hwnd as HWND, &mut pt) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "ClientToScreen failed for popup anchor".to_owned(),
+        });
+    }
     // SAFETY: no pointer arguments; returns current module HINSTANCE.
     let hinstance = unsafe { GetModuleHandleW(null()) };
-    // SAFETY: class_name is NUL-terminated for the call; parent_hwnd is either 0 or live owner HWND.
+    // SAFETY: class_name is NUL-terminated for the call; parent_hwnd is live owner HWND.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name.as_ptr(),
             null(),
             WS_POPUP | WS_VISIBLE,
-            x,
-            y,
-            width.max(1).min(i32::MAX as u32) as i32,
-            height.max(1).min(i32::MAX as u32) as i32,
+            pt.x,
+            pt.y,
+            phys_w.max(1).min(i32::MAX as u32) as i32,
+            phys_h.max(1).min(i32::MAX as u32) as i32,
             parent_hwnd as HWND,
             null_mut(),
             hinstance,
@@ -2325,7 +2346,9 @@ pub(crate) fn send_balloon_notification(
     hwnd: isize,
     uid: u32,
     title: &str,
+    subtitle: Option<&str>,
     body: &str,
+    silent: bool,
 ) -> Result<(), FormaError> {
     // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -2333,9 +2356,14 @@ pub(crate) fn send_balloon_notification(
     nid.hWnd = hwnd as HWND;
     nid.uID = uid;
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.dwInfoFlags = if silent {
+        NIIF_INFO | NIIF_NOSOUND
+    } else {
+        NIIF_INFO
+    };
+    let full_body = crate::win32::decode::format_win32_balloon_body(subtitle, body);
     copy_utf16_fixed(&mut nid.szInfoTitle, title);
-    copy_utf16_fixed(&mut nid.szInfo, body);
+    copy_utf16_fixed(&mut nid.szInfo, &full_body);
     // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
     if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
         return Err(FormaError::InvalidOperation {
@@ -2374,11 +2402,10 @@ pub(crate) fn unregister_global_hotkey(hwnd: isize, id: i32) -> Result<(), Forma
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(crate) fn drain_hotkey_events() -> Vec<i32> {
     HOTKEY_EVENTS.with(|cell| {
         if let Ok(mut q) = cell.try_borrow_mut() {
-            std::mem::take(&mut *q)
+            q.drain(..).collect()
         } else {
             Vec::new()
         }
@@ -2452,15 +2479,18 @@ unsafe extern "system" fn wnd_proc(
                             rc.bottom - rc.top,
                             dpi,
                         );
-                        return match forma_kernel::resolve_chrome_hit_zone(
+                        return match crate::win32::decode::classify_win32_nchittest(
                             &cache.spec,
                             logical_size,
                             logical_pt,
                             &cache.interactive_rects,
                         ) {
-                            forma_kernel::ChromeHitZone::Client => HTCLIENT as LRESULT,
-                            forma_kernel::ChromeHitZone::Drag => HTCAPTION as LRESULT,
-                            forma_kernel::ChromeHitZone::Resize(edge) => match edge {
+                            crate::win32::decode::Win32NcHitResult::DefWindowProc => {
+                                DefWindowProcW(hwnd, msg, wparam, lparam)
+                            }
+                            crate::win32::decode::Win32NcHitResult::Client => HTCLIENT as LRESULT,
+                            crate::win32::decode::Win32NcHitResult::Caption => HTCAPTION as LRESULT,
+                            crate::win32::decode::Win32NcHitResult::Resize(edge) => match edge {
                                 forma_kernel::ResizeEdge::Top => HTTOP as LRESULT,
                                 forma_kernel::ResizeEdge::Bottom => HTBOTTOM as LRESULT,
                                 forma_kernel::ResizeEdge::Left => HTLEFT as LRESULT,
@@ -2477,7 +2507,7 @@ unsafe extern "system" fn wnd_proc(
                 WM_HOTKEY => {
                     HOTKEY_EVENTS.with(|cell| {
                         if let Ok(mut q) = cell.try_borrow_mut() {
-                            q.push(wparam as i32);
+                            push_bounded_fifo(&mut q, wparam as i32, MAX_ENV_EVENT_QUEUE);
                         }
                     });
                     0

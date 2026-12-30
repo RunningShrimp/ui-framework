@@ -1136,6 +1136,7 @@ impl Surface for WaylandWindowSurface {
                         spec.width,
                         spec.height,
                         spec.scale_factor,
+                        true,
                     )?;
                     decoration_mode = wire.state.decoration_mode;
                     WaylandShmBuffer::new(phys_w, phys_h)

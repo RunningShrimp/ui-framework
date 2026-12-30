@@ -1970,3 +1970,87 @@ fn platform_capabilities_never_fake_ok() {
     assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
     crate::shell::assert_all_os_shell_denied(&mut s);
 }
+
+#[test]
+fn wayland_interactive_move_uses_logical_size_at_2x_scale_and_guards_stale_grab() {
+    use forma_kernel::{BackdropKind, Rect, WindowChromeSpec};
+
+    let win_id = WindowId(1);
+    let chrome = (
+        WindowChromeSpec {
+            title: "HiDPI".to_owned(),
+            decorations: false,
+            transparent_titlebar: true,
+            drag_regions: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 40.0,
+            }],
+            resize_border_px: 6.0,
+            backdrop: BackdropKind::None,
+        },
+        vec![Rect {
+            x: 20.0,
+            y: 6.0,
+            width: 80.0,
+            height: 28.0,
+        }],
+    );
+
+    // At scale_factor = 2.0, logical window is still 800x600: x=650 MUST remain valid Drag.
+    let grab_right = super::state::WaylandGrabInfo {
+        serial: 77,
+        window_id: win_id,
+        press_x: 650.0,
+        press_y: 20.0,
+    };
+    assert_eq!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_right),
+            true,
+            Some(&chrome),
+        )
+        .unwrap(),
+        77
+    );
+    // Interactive button inside drag region rejects move.
+    let grab_btn = super::state::WaylandGrabInfo {
+        press_x: 50.0,
+        ..grab_right
+    };
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_btn),
+            true,
+            Some(&chrome),
+        )
+        .is_err()
+    );
+    // Mismatched window ID rejects stale grab.
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            WindowId(2),
+            (800, 600),
+            Some(grab_right),
+            true,
+            Some(&chrome),
+        )
+        .is_err()
+    );
+    // Frameless move without WindowChromeSpec rejects.
+    assert!(
+        super::state::validate_wayland_interactive_move(
+            win_id,
+            (800, 600),
+            Some(grab_right),
+            true,
+            None,
+        )
+        .is_err()
+    );
+}

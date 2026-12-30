@@ -1215,6 +1215,65 @@ impl WaylandDecorationState {
     }
 }
 
+/// Recorded pointer press grab metadata tied to a specific Wayland window (`surface`-local logical dp).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct WaylandGrabInfo {
+    pub(super) serial: u32,
+    pub(super) window_id: WindowId,
+    pub(super) press_x: f32,
+    pub(super) press_y: f32,
+}
+
+/// Validate a Wayland `xdg_toplevel::move` request using logical window dimensions (never dividing
+/// by `scale_factor`, since `wl_pointer` surface coords and `xdg_toplevel` sizes are both logical).
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+pub(super) fn validate_wayland_interactive_move(
+    window_id: WindowId,
+    win_logical_size: (u32, u32),
+    grab: Option<WaylandGrabInfo>,
+    is_frameless: bool,
+    chrome: Option<&(forma_kernel::WindowChromeSpec, Vec<Rect>)>,
+) -> Result<u32, FormaError> {
+    let Some(grab) = grab else {
+        return Err(FormaError::InvalidOperation {
+            reason: "No pointer press serial available for interactive move".to_owned(),
+        });
+    };
+    if grab.serial == 0 || grab.window_id != window_id {
+        return Err(FormaError::InvalidOperation {
+            reason: "Grab serial does not match target window for interactive move".to_owned(),
+        });
+    }
+    if let Some((spec, interactive_rects)) = chrome {
+        let zone = forma_kernel::resolve_chrome_hit_zone(
+            spec,
+            forma_kernel::Size {
+                width: win_logical_size.0 as f32,
+                height: win_logical_size.1 as f32,
+            },
+            (grab.press_x, grab.press_y),
+            interactive_rects,
+        );
+        if zone != forma_kernel::ChromeHitZone::Drag {
+            return Err(FormaError::InvalidOperation {
+                reason: "Interactive move denied outside drag region".to_owned(),
+            });
+        }
+    } else if is_frameless {
+        return Err(FormaError::InvalidOperation {
+            reason: "Frameless interactive move requires WindowChromeSpec drag regions".to_owned(),
+        });
+    }
+    Ok(grab.serial)
+}
+
 /// Tracks bound `wl_output` integer scales and per-window output membership to compute
 /// effective HiDPI scale transitions.
 #[cfg_attr(

@@ -653,7 +653,42 @@ mod imp {
             drag_evs.is_empty(),
             "drag-region LeftMouseDown must suppress PointerDown: {drag_evs:?}"
         );
+        // Backdrop wired through OsShell::apply_window_chrome (Mica -> Some, None -> None).
+        let with_backdrop = WindowChromeSpec {
+            backdrop: NativeBackdrop::Mica,
+            ..frameless
+        };
+        OsShell::apply_window_chrome(&mut surface, id, &with_backdrop).unwrap();
+        assert!(surface.window_state(id).unwrap().effect.is_some());
+        OsShell::apply_window_chrome(
+            &mut surface,
+            id,
+            &WindowChromeSpec::with_title("NoBackdrop"),
+        )
+        .unwrap();
+        assert!(surface.window_state(id).unwrap().effect.is_none());
+
+        // Child NSPanel popup closes automatically when parent window closes.
+        let popup = surface
+            .open_popup(
+                id,
+                &forma_platform::shell::NativePopupSpec {
+                    kind: forma_platform::shell::NativePopupKind::Popover,
+                    anchor: Rect {
+                        x: 20.0,
+                        y: 30.0,
+                        width: 40.0,
+                        height: 24.0,
+                    },
+                    width: 120,
+                    height: 80,
+                    grab: false,
+                },
+            )
+            .unwrap();
+        assert!(surface.is_open(popup.window));
         surface.close(id).unwrap();
+        assert!(!surface.is_open(popup.window));
     }
 
     pub fn run() {

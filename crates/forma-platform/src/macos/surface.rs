@@ -100,6 +100,8 @@ pub struct MacSurface {
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
     /// 活跃系统菜单栏状态项。
     tray_items: BTreeMap<u64, Retained<objc2_app_kit::NSStatusItem>>,
+    /// 父窗口到子弹出面板 (`NSPanel`) 的映射，父窗关闭时级联销毁。
+    popup_children: BTreeMap<u64, Vec<WindowId>>,
     /// 壳层句柄 ID 递增器。
     next_shell_id: u64,
     /// 跨线程 `TrayHandle::drop` 入队的待销毁 ID，主线程消费。
@@ -293,6 +295,7 @@ impl MacSurface {
             drag_trackers: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
             tray_items: BTreeMap::new(),
+            popup_children: BTreeMap::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registered_fonts: BTreeMap::new(),
@@ -412,39 +415,52 @@ impl MacSurface {
         ffi::take_menu_commands()
     }
 
-    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
-    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
-        let material = match material {
+    fn apply_backdrop_to_window(
+        &mut self,
+        id: WindowId,
+        region: Rect,
+        radius: f32,
+        material: NativeBackdrop,
+    ) -> bool {
+        let Some(w) = self.windows.get_mut(&id.0) else {
+            return false;
+        };
+        let ns_material = match material {
             NativeBackdrop::None => {
-                for w in self.windows.values_mut() {
-                    if let Some(effect) = w.effect.take() {
-                        effect.removeFromSuperview();
-                    }
+                if let Some(effect) = w.effect.take() {
+                    effect.removeFromSuperview();
                 }
                 return true;
             }
             NativeBackdrop::Acrylic => NSVisualEffectMaterial::UnderWindowBackground,
             NativeBackdrop::Mica => NSVisualEffectMaterial::Sidebar,
         };
-        for w in self.windows.values_mut() {
-            let effect = match &w.effect {
-                Some(effect) => effect.clone(),
-                None => {
-                    let effect = ffi::make_effect_view(self.mtm, material);
-                    w.container.addSubview_positioned_relativeTo(
-                        &effect,
-                        NSWindowOrderingMode::Below,
-                        Some(&w.view),
-                    );
-                    w.effect = Some(effect.clone());
-                    effect
-                }
-            };
-            effect.setMaterial(material);
-            effect.setFrame(appkit_rect(region, w.height));
-            if radius > 0.0 {
-                ffi::set_rounded(&effect, radius);
+        let effect = match &w.effect {
+            Some(effect) => effect.clone(),
+            None => {
+                let effect = ffi::make_effect_view(self.mtm, ns_material);
+                w.container.addSubview_positioned_relativeTo(
+                    &effect,
+                    NSWindowOrderingMode::Below,
+                    Some(&w.view),
+                );
+                w.effect = Some(effect.clone());
+                effect
             }
+        };
+        effect.setMaterial(ns_material);
+        effect.setFrame(appkit_rect(region, w.height));
+        if radius > 0.0 {
+            ffi::set_rounded(&effect, radius);
+        }
+        true
+    }
+
+    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
+    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
+        let ids: Vec<u64> = self.windows.keys().copied().collect();
+        for id in ids {
+            let _ = self.apply_backdrop_to_window(WindowId(id), region, radius, material);
         }
         true
     }
@@ -1168,6 +1184,22 @@ impl Surface for MacSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if !self.windows.contains_key(&id.0) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        // Cascade-close child NSPanel popups in LIFO order before closing the owner window.
+        if let Some(children) = self.popup_children.remove(&id.0) {
+            for child in children.into_iter().rev() {
+                if self.windows.get(&child.0).is_some_and(|w| w.open) {
+                    let _ = self.close(child);
+                }
+            }
+        }
+        for list in self.popup_children.values_mut() {
+            list.retain(|child| *child != id);
+        }
         let Some(window) = self.windows.get_mut(&id.0) else {
             return Err(FormaError::InvalidOperation {
                 reason: "窗口未打开".to_owned(),
@@ -1300,8 +1332,20 @@ impl crate::shell::OsShell for MacSurface {
                 reason: "窗口已关闭".to_owned(),
             });
         }
+        let (width, height) = (win.width, win.height);
         ffi::apply_window_chrome_flags(&win.window, spec);
         self.set_title(window, &spec.title)?;
+        let _ = self.apply_backdrop_to_window(
+            window,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            0.0,
+            spec.backdrop,
+        );
         let entry = self
             .chrome_specs
             .entry(window.0)
@@ -1364,8 +1408,13 @@ impl crate::shell::OsShell for MacSurface {
                 pending_damage: None,
             },
         );
+        let popup_id = WindowId(id);
+        self.popup_children
+            .entry(parent.0)
+            .or_default()
+            .push(popup_id);
         Ok(crate::shell::NativePopupHandle {
-            window: WindowId(id),
+            window: popup_id,
             parent,
         })
     }
