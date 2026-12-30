@@ -57,6 +57,10 @@ jobs:
       - name: codegen-ir --check
         run: cargo run -q -p forma-cli -- codegen-ir --check
 
+      # Cross-DLP headless semantic + EI-01..08 + APCA sweep (7 DLPs × 2 schemes × 3 scales × 2 viewports).
+      - name: matrix-dlp
+        run: cargo run -q -p forma-cli -- test --matrix-dlp
+
       # E6 G2: forma-kernel reproducible build (double-run hash match).
       - name: g2 reproducible build
         run: bash scripts/reproducible-build.sh forma-kernel
@@ -85,12 +89,32 @@ jobs:
           echo "uniffi entries in root Cargo.lock: $count"
           [ "$count" -eq 0 ]
 
+      # Lavapipe Vulkan software rasterizer (GPU tests) + GTK4 headers/libs (gtk feature link check).
+      - name: linux install vulkan lavapipe & gtk4 dev
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers libgtk-4-dev
+          if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
+            echo "ERROR: Lavapipe Vulkan ICD not found under /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+
       # Wave 22 A3: pure-Rust wayland-client/wayland-protocols + fbdev require no libwayland-dev headers.
       - name: linux wayland & fbdev clippy/test
         if: runner.os == 'Linux'
         run: |
           cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
           cargo test -p forma-platform --features "linux-wayland,fbdev"
+
+      # Wave 36: gtk-ffi omits #[link(name = "gtk-4")], so also link-build --features gtk against libgtk-4-dev.
+      - name: linux gtk-ffi test & gtk link check
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo test -p forma-platform --features gtk-ffi
+          cargo test --no-run -p forma-platform --features gtk
 
       - name: workbench linux-wayland check
         if: runner.os == 'Linux'
@@ -131,14 +155,24 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test -p forma-text --no-default-features --lib
 
-      # wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.
+      - name: windows dx12 warp check
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          sysroot="${SYSTEMROOT:-${SystemRoot:-/c/Windows}}"
+          for dll in d3d12.dll d3d10warp.dll; do
+            if [ ! -f "$sysroot/System32/$dll" ]; then
+              echo "ERROR: $sysroot/System32/$dll not found; DX12 WARP unavailable on Windows runner" >&2
+              exit 1
+            fi
+          done
+
+      # wgpu/vello run on Metal (macOS), Vulkan Lavapipe (Linux), and DX12 WARP (Windows).
       - name: gpu check (forma-render)
-        if: runner.os != 'Windows'
         run: cargo check -p forma-render --features gpu
 
-      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.
+      # Strict GPU suite (Task 1 removes all SKIPPED early returns): fails loudly if no adapter works.
       - name: gpu test (forma-render)
-        if: runner.os != 'Windows'
         run: cargo test -p forma-render --features gpu -- --nocapture
 
       - name: wasm32 web
@@ -247,3 +281,129 @@ jobs:
               ls -lh "target/${target}/release"/libforma_*.rlib
             fi
           done
+
+  web-cdp-smoke:
+    name: web cdp smoke (wasm32 + chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: resolve wasm-bindgen version
+        id: wb
+        run: |
+          set -euo pipefail
+          ver=$(awk '/^name = "wasm-bindgen"$/{f=1; next} f && /^version = "/{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$ver" ]; then
+            echo "ERROR: could not resolve wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "wasm-bindgen version from Cargo.lock: $ver"
+
+      - uses: actions/cache@v4
+        id: wb-cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ steps.wb.outputs.version }}
+
+      - name: install wasm-bindgen-cli
+        if: steps.wb-cache.outputs.cache-hit != 'true'
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked
+
+      - name: run chrome cdp smoke
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: |
+          set -euo pipefail
+          installed=$(wasm-bindgen --version | awk '{print $2}')
+          if [ "$installed" != "$WB_VERSION" ]; then
+            echo "ERROR: wasm-bindgen mismatch (got '$installed', expected '$WB_VERSION')" >&2
+            exit 1
+          fi
+          CHROME=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$CHROME" ]; then
+            echo "ERROR: Chrome/Chromium not found on runner" >&2
+            exit 1
+          fi
+          cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
+          WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-smoke.XXXXXX")
+          SERVER_PID=""
+          CHROME_PID=""
+          cleanup() {
+            local status=$?
+            if [ -n "$CHROME_PID" ]; then kill "$CHROME_PID" >/dev/null 2>&1 || true; wait "$CHROME_PID" 2>/dev/null || true; fi
+            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" >/dev/null 2>&1 || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+            if [ "$status" -ne 0 ] && [ -f "$WORK/chrome.log" ]; then
+              echo "--- chrome.log ---" >&2
+              tail -n 60 "$WORK/chrome.log" >&2 || true
+            fi
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
+          wasm-bindgen --target web --out-dir "$WORK/pkg" \
+            "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
+          cp examples/forma-shell-web-demo/index.html "$WORK/index.html"
+          cp crates/forma-text/assets/NotoSans-Regular.ttf "$WORK/fonts/NotoSans-Regular.ttf"
+
+          read -r HTTP_PORT CDP_PORT < <(python3 -c '
+          import socket
+          s1 = socket.socket(); s1.bind(("127.0.0.1", 0))
+          s2 = socket.socket(); s2.bind(("127.0.0.1", 0))
+          print(s1.getsockname()[1], s2.getsockname()[1])
+          s1.close(); s2.close()
+          ')
+
+          python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
+          SERVER_PID=$!
+
+          "$CHROME" \
+            --headless=new --disable-gpu --no-sandbox --no-first-run \
+            --no-default-browser-check --disable-background-networking \
+            --user-data-dir="$WORK/chrome-profile" \
+            --remote-debugging-address=127.0.0.1 \
+            --remote-debugging-port="$CDP_PORT" \
+            about:blank >"$WORK/chrome.log" 2>&1 &
+          CHROME_PID=$!
+
+          python3 - "$HTTP_PORT" "$CDP_PORT" <<'PY'
+          import sys, time, urllib.request
+          http_port, cdp_port = sys.argv[1], sys.argv[2]
+          for url, label in [
+              (f"http://127.0.0.1:{http_port}/index.html", "static server"),
+              (f"http://127.0.0.1:{cdp_port}/json/version", "Chrome CDP"),
+          ]:
+              ok = False
+              for _ in range(150):
+                  try:
+                      with urllib.request.urlopen(url, timeout=1) as resp:
+                          if resp.status == 200:
+                              ok = True
+                              break
+                  except Exception:
+                      time.sleep(0.2)
+              if not ok:
+                  sys.stderr.write(f"ERROR: timed out waiting for {label}: {url}\n")
+                  sys.exit(1)
+          PY
+
+          E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
+            CDP_PORT="$CDP_PORT" \
+            node tests/e2e/e2e.mjs | tee "$WORK/e2e.log"
+          grep -q "E2E PASS" "$WORK/e2e.log"

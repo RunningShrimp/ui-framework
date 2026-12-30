@@ -3,24 +3,31 @@
 #
 # 有 NDK: 用 NDK 的 clang 作为 CC/AR,为 aarch64-linux-android 检查含 C 依赖的
 #         forma-runtime-ts(rquickjs-sys)——这是纯 Rust cross-check 覆盖不到的部分。
-# 无 NDK: 打印明确跳过原因(退出码 0,CI 可继续),并验证目标 std 已安装。
+# 无 NDK: 向 stderr 输出明确错误并退出码 1(fail-closed,严禁静默跳过)。
 #
-# 环境变量:ANDROID_NDK_HOME 或 ANDROID_NDK_ROOT;可选 ANDROID_API(默认 24)。
+# 环境变量:ANDROID_NDK_HOME(优先)或 ANDROID_NDK_ROOT(回退);
+# 缺失时同时提示 ANDROID_HOME。可选 ANDROID_API(默认 24)。
 set -euo pipefail
 
-NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+# 若显式设置 ANDROID_NDK_HOME(哪怕指向不存在路径),不得静默回退到其他变量。
+if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+  NDK="$ANDROID_NDK_HOME"
+else
+  NDK="${ANDROID_NDK_ROOT:-}"
+fi
 TARGET=aarch64-linux-android
 API="${ANDROID_API:-24}"
 
 if [[ -z "$NDK" || ! -d "$NDK" ]]; then
-  echo "check-android: SKIP —— 未检测到 NDK(设置 ANDROID_NDK_HOME 后重跑)。"
-  echo "check-android: 纯 Rust 层已由 scripts/cross-check.sh 覆盖($TARGET)。"
-  if rustup target list --installed | grep -qx "$TARGET"; then
-    echo "check-android: 目标 std 已安装:$TARGET"
-  else
-    echo "check-android: 提示未安装目标 std:rustup target add $TARGET"
+  echo "check-android: ERROR —— 未检测到有效的 Android NDK(请设置 ANDROID_NDK_HOME / ANDROID_NDK_ROOT 或检查 ANDROID_HOME/ndk)。NDK='${NDK}'" >&2
+  if command -v rustup >/dev/null 2>&1; then
+    if rustup target list --installed | grep -qx "$TARGET"; then
+      echo "check-android: 目标 std 已安装:$TARGET" >&2
+    else
+      echo "check-android: 提示未安装目标 std:rustup target add $TARGET" >&2
+    fi
   fi
-  exit 0
+  exit 1
 fi
 
 HOST_TAG="darwin-x86_64"
