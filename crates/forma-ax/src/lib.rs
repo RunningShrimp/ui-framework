@@ -3,7 +3,7 @@
 //! 把内核三基元(`@eN` 紧凑树、accesskit 语义树、HITL 台账)包装为 Agent 可调用的
 //! [`AxServer`]。M1 只做工具面内核;JSON-RPC 传输层属 AX-M2。
 //!
-//! 依赖收口:kernel + render + runtime + design;禁依赖 harness/test/shell/前端。
+//! 依赖收口:kernel + render + runtime + design(Windows 目标门控加 forma-platform,ADR-018);禁依赖 harness/test/shell/前端。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
