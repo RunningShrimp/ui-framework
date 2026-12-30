@@ -18,13 +18,14 @@ use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
-    AccessibilityTree, ColorRole, FormaError, ImageBuffer, ImageFit, Key, ListenerId, NodeId,
-    Paint, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, Role, SceneItem, Stroke,
-    contrast_ratio,
+    AccessibilityTree, Affine2D, BackendKind, ColorRole, FoldPosture, FormaError, FrameStats,
+    ImageBuffer, ImageFit, Key, ListenerId, LuminanceStats, NodeId, Paint, PixelBuffer,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, Role, SceneItem,
+    Stroke, contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{CustomPaint, EngineInput, FrameEngine};
+use forma_runtime::{CustomPaint, EngineInput, FrameEngine, resolve_effective_root_insets};
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
@@ -143,6 +144,157 @@ impl ShellPalette {
     }
 }
 
+fn physical_dims(logical_w: u32, logical_h: u32, scale: f32) -> (u16, u16) {
+    let eff = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let pw = (f64::from(logical_w.max(1)) * eff)
+        .round()
+        .clamp(1.0, f64::from(u16::MAX)) as u16;
+    let ph = (f64::from(logical_h.max(1)) * eff)
+        .round()
+        .clamp(1.0, f64::from(u16::MAX)) as u16;
+    (pw, ph)
+}
+
+/// Private DPR-scaling wrapper around [`CpuBackend`] keeping shell layout in logical dp
+/// while rasterizing directly into a native physical pixel buffer.
+struct ScaledCpuBackend {
+    inner: CpuBackend,
+    dpr: f32,
+    scale_x: f32,
+    scale_y: f32,
+}
+
+impl ScaledCpuBackend {
+    fn new(logical_w: u32, logical_h: u32, scale: f32) -> Self {
+        let eff = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (pw, ph) = physical_dims(logical_w, logical_h, eff);
+        Self {
+            inner: CpuBackend::new(pw, ph),
+            dpr: eff,
+            scale_x: eff,
+            scale_y: eff,
+        }
+    }
+
+    fn with_physical_dims(
+        physical_w: u16,
+        physical_h: u16,
+        scale_x: f32,
+        scale_y: f32,
+        dpr: f32,
+    ) -> Self {
+        Self {
+            inner: CpuBackend::new(physical_w.max(1), physical_h.max(1)),
+            dpr,
+            scale_x,
+            scale_y,
+        }
+    }
+
+    fn is_identity(&self) -> bool {
+        (self.scale_x - 1.0).abs() <= f32::EPSILON && (self.scale_y - 1.0).abs() <= f32::EPSILON
+    }
+
+    fn wrap_frame(&self, frame: &RecordedSceneFrame) -> RecordedSceneFrame {
+        let mut items = Vec::with_capacity(frame.items.len() + 2);
+        items.push(SceneItem::PushLayer {
+            clip: None,
+            opacity: 1.0,
+            transform: Affine2D([
+                f64::from(self.scale_x),
+                0.0,
+                0.0,
+                f64::from(self.scale_y),
+                0.0,
+                0.0,
+            ]),
+        });
+        items.extend(frame.items.iter().cloned());
+        items.push(SceneItem::PopLayer);
+        RecordedSceneFrame {
+            frame_index: frame.frame_index,
+            items,
+        }
+    }
+
+    fn scale_rect(&self, r: Rect) -> Rect {
+        Rect {
+            x: r.x * self.scale_x,
+            y: r.y * self.scale_y,
+            width: r.width * self.scale_x,
+            height: r.height * self.scale_y,
+        }
+    }
+}
+
+impl RenderBackend for ScaledCpuBackend {
+    fn backend_kind(&self) -> BackendKind {
+        self.inner.backend_kind()
+    }
+
+    fn capabilities(&self) -> RenderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+        if self.is_identity() {
+            self.inner.submit_frame(frame)
+        } else {
+            self.inner.submit_frame(&self.wrap_frame(frame))
+        }
+    }
+
+    fn submit_frame_damaged(
+        &mut self,
+        frame: &RecordedSceneFrame,
+        damage: &[Rect],
+    ) -> Result<FrameStats, FormaError> {
+        if self.is_identity() {
+            self.inner.submit_frame_damaged(frame, damage)
+        } else {
+            // Avoid partial-damage coordinate mismatch against logical-dp damage rects.
+            self.inner.submit_frame(&self.wrap_frame(frame))
+        }
+    }
+
+    fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+        let scaled = if self.is_identity() {
+            region
+        } else {
+            region.map(|r| self.scale_rect(r))
+        };
+        self.inner.readback_rgba(scaled)
+    }
+
+    fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
+        let scaled = if self.is_identity() {
+            region
+        } else {
+            self.scale_rect(region)
+        };
+        self.inner.sample_luminance_stats(scaled)
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16) {
+        let (pw, ph) = physical_dims(u32::from(width), u32::from(height), self.dpr);
+        self.inner.resize(pw, ph);
+        self.scale_x = self.dpr;
+        self.scale_y = self.dpr;
+    }
+
+    fn register_font_bytes(&mut self, font_id: u64, bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        self.inner.register_font_bytes(font_id, bytes)
+    }
+}
+
 /// Complete self-hosted FormaUI Workbench application owning both the shell `FrameEngine`
 /// and the persistent isolated `PreviewViewport`.
 pub struct WorkbenchApp {
@@ -160,6 +312,7 @@ pub struct WorkbenchApp {
     command_palette_open: bool,
     expanded_groups: BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     #[cfg(not(target_arch = "wasm32"))]
     attach_endpoint: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -168,6 +321,7 @@ pub struct WorkbenchApp {
     attach_last_snapshot: String,
     width: u32,
     height: u32,
+    physical_size: (u16, u16),
     scale_factor: f32,
 }
 
@@ -249,12 +403,14 @@ impl WorkbenchApp {
             width: w as f32,
             height: h as f32,
         });
-        shell_engine.set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+        let physical_size = physical_dims(w, h, 1.0);
+        shell_engine.set_backend(Box::new(ScaledCpuBackend::new(w, h, 1.0)));
 
         let mut expanded_groups = BTreeSet::new();
         expanded_groups.insert(String::from("group-rust"));
         expanded_groups.insert(String::from("group-ts"));
 
+        let fold_posture = FoldPosture::default();
         let ctx = ShellRenderCtx {
             catalog: &catalog,
             preview: &preview,
@@ -265,6 +421,7 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups: &expanded_groups,
             safe_area,
+            fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: DEFAULT_ATTACH_ENDPOINT,
             #[cfg(not(target_arch = "wasm32"))]
@@ -276,6 +433,8 @@ impl WorkbenchApp {
         };
         let palette = ShellPalette::from_preview(&preview);
         apply_shell_theme(&mut shell_engine, &preview, &palette);
+        shell_engine.set_safe_area(safe_area)?;
+        shell_engine.set_fold_posture(fold_posture)?;
         let view = build_shell_view(&ctx, &palette);
         let shell_mounted = mount(&mut shell_engine, None, &view)?;
         sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
@@ -296,6 +455,7 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups,
             safe_area,
+            fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: String::from(DEFAULT_ATTACH_ENDPOINT),
             #[cfg(not(target_arch = "wasm32"))]
@@ -304,6 +464,7 @@ impl WorkbenchApp {
             attach_last_snapshot: String::from("(none)"),
             width: w,
             height: h,
+            physical_size,
             scale_factor: 1.0,
         };
         app.rebind_shell_actions();
@@ -369,11 +530,72 @@ impl WorkbenchApp {
         if (self.scale_factor - scale).abs() <= f32::EPSILON {
             return Ok(());
         }
-        self.scale_factor = scale;
+        let physical_size = physical_dims(self.width, self.height, scale);
         self.shell_engine.set_viewport(Size {
             width: self.width as f32,
             height: self.height as f32,
         })?;
+        self.scale_factor = scale;
+        self.physical_size = physical_size;
+        self.shell_engine
+            .set_backend(Box::new(ScaledCpuBackend::new(
+                self.width,
+                self.height,
+                scale,
+            )));
+        self.sync_shell()
+    }
+
+    /// Configure native physical framebuffer dimensions together with display scale factor,
+    /// keeping logical layout in dp (so phone displays remain in `Mobile` layout while
+    /// rasterizing crisp native pixels).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `scale` is non-finite/`<= 0.0` or either
+    /// physical dimension is `0`, or propagates viewport/shell sync errors.
+    pub fn set_surface_scale(
+        &mut self,
+        physical_w: u32,
+        physical_h: u32,
+        scale: f32,
+    ) -> Result<(), FormaError> {
+        if !scale.is_finite() || scale <= 0.0 || physical_w == 0 || physical_h == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "surface scale requires finite scale > 0 and non-zero dims, got {physical_w}x{physical_h} @ {scale}"
+                ),
+            });
+        }
+        let pw = physical_w.clamp(1, u32::from(u16::MAX)) as u16;
+        let ph = physical_h.clamp(1, u32::from(u16::MAX)) as u16;
+        let logical_w = (f64::from(pw) / f64::from(scale))
+            .round()
+            .clamp(320.0, f64::from(u16::MAX)) as u32;
+        let logical_h = (f64::from(ph) / f64::from(scale))
+            .round()
+            .clamp(320.0, f64::from(u16::MAX)) as u32;
+        if self.width == logical_w
+            && self.height == logical_h
+            && self.physical_size == (pw, ph)
+            && (self.scale_factor - scale).abs() <= f32::EPSILON
+        {
+            return Ok(());
+        }
+        self.shell_engine.set_viewport(Size {
+            width: logical_w as f32,
+            height: logical_h as f32,
+        })?;
+        // Derive per-axis scale from rounded logical dp so pixels fill the buffer edge-to-edge.
+        let scale_x = (f64::from(pw) / f64::from(logical_w)) as f32;
+        let scale_y = (f64::from(ph) / f64::from(logical_h)) as f32;
+        self.width = logical_w;
+        self.height = logical_h;
+        self.physical_size = (pw, ph);
+        self.scale_factor = scale;
+        self.shell_engine
+            .set_backend(Box::new(ScaledCpuBackend::with_physical_dims(
+                pw, ph, scale_x, scale_y, scale,
+            )));
         self.sync_shell()
     }
 
@@ -407,13 +629,33 @@ impl WorkbenchApp {
         self.sync_shell()
     }
 
-    /// Update the active shell [`SafeAreaInsets`] (for notch/home-indicator devices).
+    /// Update the active shell [`SafeAreaInsets`] (for notch/home-indicator/IME devices).
     ///
     /// # Errors
-    /// Returns [`FormaError`] if shell sync fails.
+    /// Returns [`FormaError`] if `safe_area` is invalid or shell sync fails.
     pub fn set_safe_area(&mut self, safe_area: SafeAreaInsets) -> Result<(), FormaError> {
-        self.safe_area = safe_area;
+        let normalized = safe_area.validated_normalized()?;
+        self.shell_engine.set_safe_area(normalized)?;
+        self.safe_area = normalized;
         self.sync_shell()
+    }
+
+    /// Update the active shell [`FoldPosture`] (for foldable hinge avoidance).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `posture` is invalid or shell sync fails.
+    pub fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        let canonical = posture.canonicalized();
+        self.shell_engine.set_fold_posture(canonical)?;
+        self.fold_posture = canonical;
+        self.sync_shell()
+    }
+
+    /// Read the active shell [`FoldPosture`].
+    #[must_use]
+    pub const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
     }
 
     /// Access the shell engine's live accessibility tree (for Web ARIA / native AX sync).
@@ -426,6 +668,26 @@ impl WorkbenchApp {
     #[must_use]
     pub fn shell_focus(&self) -> Option<NodeId> {
         self.shell_engine.focus()
+    }
+
+    /// Return the shell engine's latest IME cursor rect (world logical dp).
+    #[must_use]
+    pub fn shell_ime_cursor_rect(&self) -> Option<forma_runtime::ImeCursorRect> {
+        self.shell_engine.ime_cursor_rect()
+    }
+
+    /// Return the world-space center `(cx, cy)` of the first mounted `Role::TextInput` node.
+    #[must_use]
+    pub fn text_input_center(&self) -> Option<(f32, f32)> {
+        self.shell_engine
+            .ax()
+            .entries()
+            .find(|(_, entry)| entry.role == Role::TextInput)
+            .and_then(|(node, _)| {
+                let rect = self.shell_engine.world_rect(node)?;
+                (rect.width > 0.0 && rect.height > 0.0)
+                    .then_some((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+            })
     }
 
     /// Return the world-space center `(cx, cy)` of a mounted shell action node by name.
@@ -492,12 +754,13 @@ impl WorkbenchApp {
         }
         self.width = w;
         self.height = h;
+        self.physical_size = physical_dims(w, h, self.scale_factor);
         self.shell_engine.set_viewport(Size {
             width: w as f32,
             height: h as f32,
         })?;
         self.shell_engine
-            .set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+            .set_backend(Box::new(ScaledCpuBackend::new(w, h, self.scale_factor)));
         self.sync_shell()
     }
 
@@ -1287,6 +1550,7 @@ impl WorkbenchApp {
             command_palette_open: self.command_palette_open,
             expanded_groups: &self.expanded_groups,
             safe_area: self.safe_area,
+            fold_posture: self.fold_posture,
             #[cfg(not(target_arch = "wasm32"))]
             attach_endpoint: &self.attach_endpoint,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1323,6 +1587,7 @@ struct ShellRenderCtx<'a> {
     command_palette_open: bool,
     expanded_groups: &'a BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     #[cfg(not(target_arch = "wasm32"))]
     attach_endpoint: &'a str,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1541,12 +1806,24 @@ fn build_command_palette(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 
 fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
+    let usable_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let usable_h = (ctx.height as f32 - eff.top - eff.bottom).max(0.0);
     let compact_desk = ctx.width < 1080;
     let top_h = 46.0_f32;
-    let body_h = (ctx.height as f32 - top_h).max(200.0);
-    let left_w = if compact_desk { 212.0 } else { 244.0 };
-    let right_w = if compact_desk { 268.0 } else { 300.0 };
-    let center_w = (ctx.width as f32 - left_w - right_w).max(260.0);
+    let body_h = (usable_h - top_h).max(0.0);
+    let base_left_w: f32 = if compact_desk { 212.0 } else { 244.0 };
+    let base_right_w: f32 = if compact_desk { 268.0 } else { 300.0 };
+    let left_w = base_left_w.min(usable_w);
+    let right_w = base_right_w.min((usable_w - left_w).max(0.0));
+    let center_w = (usable_w - left_w - right_w).max(0.0);
 
     let pad_left = if pal.window_decoration == WindowDecoration::TrafficLeading {
         14.0
@@ -1564,7 +1841,7 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         .align(Align::Center)
         .justify(Justify::SpaceBetween)
         .with_gap(8.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(top_h)
         .padding_insets(forma_rust_dsl::view::EdgeInsets {
             top: 6.0,
@@ -1604,7 +1881,7 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let inspector = build_inspector_panel(ctx, pal, right_w, body_h);
 
     let main_row = Element::row(0.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(body_h)
         .push(sidebar)
         .push(center_stage)
@@ -1621,17 +1898,27 @@ fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 
 fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
+    let usable_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let usable_h = (ctx.height as f32 - eff.top - eff.bottom).max(0.0);
     let top_h = 46.0_f32;
-    let body_h = (ctx.height as f32 - top_h).max(200.0);
-    let left_w = 200.0_f32;
-    let right_w = (ctx.width as f32 - left_w).max(260.0);
+    let body_h = (usable_h - top_h).max(0.0);
+    let left_w = 200.0_f32.min(usable_w * 0.45);
+    let right_w = (usable_w - left_w).max(0.0);
 
     let top_bar = Element::new(Role::Navigation, "Workbench Tablet Bar")
         .direction(Direction::Row)
         .align(Align::Center)
         .justify(Justify::SpaceBetween)
         .with_gap(6.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(top_h)
         .padding_xy(10.0, 6.0)
         .fill(pal.chrome_bg)
@@ -1670,7 +1957,7 @@ fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     };
 
     let main_row = Element::row(0.0)
-        .width(ctx.width as f32)
+        .width(usable_w)
         .height(body_h)
         .push(sidebar)
         .push(right_pane);
@@ -1687,12 +1974,18 @@ fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
 fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
     let addons = ctx.preview.addons();
     let active = ctx.preview.active_case();
-    let safe_top = ctx.safe_area.top.clamp(0.0, 64.0);
-    let safe_bottom = ctx.safe_area.bottom.clamp(0.0, 48.0);
+    let eff = resolve_effective_root_insets(
+        ctx.safe_area,
+        ctx.fold_posture,
+        Size {
+            width: ctx.width as f32,
+            height: ctx.height as f32,
+        },
+    );
     let header_h = 46.0_f32;
     let nav_h = 54.0_f32;
-    let content_w = (ctx.width as f32 - ctx.safe_area.left - ctx.safe_area.right).max(280.0);
-    let body_h = (ctx.height as f32 - safe_top - safe_bottom - header_h - nav_h).max(180.0);
+    let content_w = (ctx.width as f32 - eff.left - eff.right).max(0.0);
+    let body_h = (ctx.height as f32 - eff.top - eff.bottom - header_h - nav_h).max(0.0);
 
     let header = Element::new(Role::Navigation, "Mobile Header")
         .direction(Direction::Row)
@@ -1764,39 +2057,19 @@ fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
         bottom_nav = bottom_nav.push(btn);
     }
 
-    let mut root = Element::column(0.0)
+    Element::column(0.0)
         .width(ctx.width as f32)
         .height(ctx.height as f32)
-        .padding_insets(forma_rust_dsl::view::EdgeInsets {
-            top: 0.0,
-            right: ctx.safe_area.right,
-            bottom: 0.0,
-            left: ctx.safe_area.left,
-        })
-        .fill(pal.chrome_bg);
-    if safe_top > 0.0 {
-        root = root.push(
-            Element::new(Role::Generic, "Safe Area Top")
-                .width(content_w)
-                .height(safe_top)
-                .fill(pal.chrome_bg),
-        );
-    }
-    root = root.push(header).push(body).push(bottom_nav);
-    if safe_bottom > 0.0 {
-        root = root.push(
-            Element::new(Role::Generic, "Safe Area Bottom")
-                .width(content_w)
-                .height(safe_bottom)
-                .fill(pal.chrome_bg),
-        );
-    }
-    root.into()
+        .fill(pal.chrome_bg)
+        .push(header)
+        .push(body)
+        .push(bottom_nav)
+        .into()
 }
 
 fn build_mobile_preview_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     let strip_h = 44.0_f32;
-    let stage_h = (h - strip_h).max(120.0);
+    let stage_h = (h - strip_h).max(0.0);
     let stage = build_preview_canvas(ctx, pal, w, stage_h);
     let addons = ctx.preview.addons();
     let strip = Element::new(Role::Generic, "Mobile Quick Strip")
@@ -2697,5 +2970,41 @@ mod tests {
 
         app.set_scale_factor(2.0).unwrap();
         assert!((app.scale_factor() - 2.0).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn set_surface_scale_preserves_mobile_layout_at_native_dpr() {
+        let mut app =
+            WorkbenchApp::new_for_platform(Platform::Android, 411, 914, SafeAreaInsets::zero())
+                .unwrap();
+        app.set_surface_scale(1080, 2400, 2.625).unwrap();
+        assert_eq!(app.dimensions(), (411, 914));
+        assert!(app.action_center("mobile:0").is_some());
+        assert!(app.action_center("mobile:3").is_some());
+
+        let frame = app.render_frame().unwrap();
+        assert_eq!((frame.width, frame.height), (1080, 2400));
+
+        // Repeated identical call is idempotent.
+        app.set_surface_scale(1080, 2400, 2.625).unwrap();
+        assert_eq!(app.dimensions(), (411, 914));
+        assert!((app.scale_factor() - 2.625).abs() <= f32::EPSILON);
+
+        for (pw, ph, scale) in [
+            (1080, 2400, 0.0),
+            (1080, 2400, f32::NAN),
+            (1080, 2400, f32::INFINITY),
+            (1080, 2400, -1.0),
+            (0, 2400, 2.625),
+            (1080, 0, 2.625),
+        ] {
+            let err = app.set_surface_scale(pw, ph, scale).unwrap_err();
+            assert!(
+                matches!(err, FormaError::InvalidOperation { .. }),
+                "expected InvalidOperation for ({pw}, {ph}, {scale}), got {err:?}"
+            );
+            assert_eq!(app.dimensions(), (411, 914));
+            assert!((app.scale_factor() - 2.625).abs() <= f32::EPSILON);
+        }
     }
 }

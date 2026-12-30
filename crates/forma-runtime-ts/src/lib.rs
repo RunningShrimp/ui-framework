@@ -9,7 +9,11 @@ pub mod bridge;
 pub mod hot_reload;
 
 pub use bridge::{BridgeState, MAX_JS_NODES, TsRuntime};
-pub use hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalEntry, SignalSnapshot};
+pub use hot_reload::{
+    DevReloadError, DevReloadOutcome, DevReloadParams, MAX_RELOAD_BUNDLE_BYTES,
+    MAX_RELOAD_DTCG_BYTES, MAX_RELOAD_PATH_LABEL_CHARS, METHOD_DEV_RELOAD_SCRIPT, ReloadReport,
+    SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalEntry, SignalSnapshot, dispatch_dev_reload_rpc,
+};
 
 #[cfg(test)]
 mod tests {

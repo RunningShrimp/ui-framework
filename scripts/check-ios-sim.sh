@@ -2,9 +2,10 @@
 # iOS Simulator host + forma-platform verification script.
 #
 # Default mode (no simulator boot):
+#   0. bash scripts/build-ios-xcframework.sh --sim-only --with-macos --debug --stage-ios-host
 #   1. swift test --package-path examples/forma-ios-host
 #   2. xcrun --sdk iphonesimulator swiftc -typecheck (arm64-apple-ios17.0-simulator, Swift 6)
-#      on FormaIosHost sources and Tests/FormaUIKitSimProbe/main.swift
+#      on FormaUniFFI, FormaIosHost sources, and Tests/FormaUIKitSimProbe/main.swift
 #   3. RUSTFLAGS='-D warnings' cargo check --target aarch64-apple-ios-sim -p forma-platform --features gpu
 #
 # Live simulator mode (--run-sim):
@@ -33,6 +34,7 @@ BOOTED_UDID=""
 BOOTED_BY_SCRIPT=0
 TMP_JSON=""
 TMP_UIKIT_BIN=""
+TMP_UNIFFI_DIR=""
 
 step() { echo "[check-ios-sim] $*"; }
 die() { echo "[check-ios-sim] ERROR: $*" >&2; exit 1; }
@@ -42,9 +44,11 @@ usage() {
 Usage: scripts/check-ios-sim.sh [OPTIONS]
 
 Default mode (does NOT boot any iOS Simulator):
+  0. bash scripts/build-ios-xcframework.sh --sim-only --with-macos --debug --stage-ios-host
+     (stages gitignored examples/forma-ios-host/.uniffi/ for both SwiftPM and Simulator)
   1. swift test --package-path examples/forma-ios-host
   2. xcrun --sdk iphonesimulator swiftc -typecheck -target arm64-apple-ios17.0-simulator -swift-version 6
-     on examples/forma-ios-host/Sources/FormaIosHost/*.swift and Tests/FormaUIKitSimProbe/main.swift
+     emitting FormaUniFFI.swiftmodule and typechecking FormaIosHost/*.swift + FormaUIKitSimProbe/main.swift
   3. RUSTFLAGS='-D warnings' cargo check --target aarch64-apple-ios-sim -p forma-platform --features gpu
 
 Options:
@@ -64,6 +68,9 @@ cleanup() {
   fi
   if [[ -n "$TMP_UIKIT_BIN" ]]; then
     rm -f "$TMP_UIKIT_BIN"
+  fi
+  if [[ -n "$TMP_UNIFFI_DIR" ]]; then
+    rm -rf "$TMP_UNIFFI_DIR"
   fi
   if [[ "$BOOTED_BY_SCRIPT" -eq 1 && -n "$BOOTED_UDID" ]]; then
     step "shutting down simulator $BOOTED_UDID (trap)"
@@ -110,7 +117,7 @@ if [[ "$RUN_SIM" -eq 0 && ( -n "$DEVICE_SELECTOR" || "$SKIP_RQUICKJS" -eq 1 ) ]]
   die "--device and --skip-rquickjs require --run-sim"
 fi
 
-for tool in cargo rustup swift xcrun; do
+for tool in cargo rustup swift xcrun xcodebuild; do
   command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
 done
 if [[ "$RUN_SIM" -eq 1 ]]; then
@@ -123,28 +130,48 @@ fi
 
 cd "$REPO_ROOT"
 
-TOTAL_STEPS=3
+TOTAL_STEPS=4
 if [[ "$RUN_SIM" -eq 1 ]]; then
-  TOTAL_STEPS=7
+  TOTAL_STEPS=8
 fi
 
+# ── 0. Stage FormaUniffi.xcframework (iOS Simulator + macOS debug slices) ──
+step "1/${TOTAL_STEPS} build-ios-xcframework.sh --sim-only --with-macos --debug --stage-ios-host"
+bash "$SCRIPT_DIR/build-ios-xcframework.sh" --sim-only --with-macos --debug --stage-ios-host
+
+SIM_SLICE="$HOST_PKG/.uniffi/FormaUniffi.xcframework/ios-arm64-simulator"
+SIM_HEADERS="$SIM_SLICE/Headers"
+SIM_LIB="$SIM_SLICE/libforma_uniffi.a"
+UNIFFI_SWIFT="$HOST_PKG/.uniffi/FormaUniFFI/FormaUniFFI.swift"
+[[ -f "$SIM_LIB" ]] || die "missing staged simulator staticlib: $SIM_LIB"
+[[ -d "$SIM_HEADERS" ]] || die "missing staged simulator headers: $SIM_HEADERS"
+[[ -f "$UNIFFI_SWIFT" ]] || die "missing staged Swift bindings: $UNIFFI_SWIFT"
+
 # ── 1. Host SwiftPM unit tests ──
-step "1/${TOTAL_STEPS} swift test --package-path examples/forma-ios-host"
+step "2/${TOTAL_STEPS} swift test --package-path examples/forma-ios-host"
 swift test --package-path "$HOST_PKG"
 
 # ── 2. iOS Simulator Swift 6 typecheck ──
-step "2/${TOTAL_STEPS} swiftc -typecheck ($IOS_SIM_TRIPLE, Swift 6)"
+step "3/${TOTAL_STEPS} swiftc -typecheck ($IOS_SIM_TRIPLE, Swift 6)"
+TMP_UNIFFI_DIR=$(mktemp -d "${TMPDIR:-/tmp}/forma-ios-uniffi.XXXXXX")
+xcrun --sdk iphonesimulator swiftc \
+  -target "$IOS_SIM_TRIPLE" \
+  -swift-version 6 \
+  -module-name FormaUniFFI \
+  -I "$SIM_HEADERS" \
+  -emit-module -emit-module-path "$TMP_UNIFFI_DIR/FormaUniFFI.swiftmodule" \
+  "$UNIFFI_SWIFT"
 SWIFT_SRCS=()
 while IFS= read -r swift_file; do
   SWIFT_SRCS+=("$swift_file")
 done < <(find "$HOST_SRC_DIR" -maxdepth 1 -name '*.swift' | sort)
 [[ "${#SWIFT_SRCS[@]}" -gt 0 ]] || die "no Swift sources found under $HOST_SRC_DIR"
 [[ -f "$PROBE_MAIN" ]] || die "UIKit simulator probe missing: $PROBE_MAIN"
-xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 "${SWIFT_SRCS[@]}"
-xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 "${SWIFT_SRCS[@]}" "$PROBE_MAIN"
+xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 -I "$TMP_UNIFFI_DIR" -I "$SIM_HEADERS" "${SWIFT_SRCS[@]}"
+xcrun --sdk iphonesimulator swiftc -typecheck -target "$IOS_SIM_TRIPLE" -swift-version 6 -I "$TMP_UNIFFI_DIR" -I "$SIM_HEADERS" "${SWIFT_SRCS[@]}" "$PROBE_MAIN"
 
 # ── 3. Rust forma-platform check for aarch64-apple-ios-sim ──
-step "3/${TOTAL_STEPS} cargo check --target $TARGET -p forma-platform --features gpu"
+step "4/${TOTAL_STEPS} cargo check --target $TARGET -p forma-platform --features gpu"
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D warnings" \
   cargo check --target "$TARGET" -p forma-platform --features gpu
 
@@ -155,14 +182,14 @@ fi
 
 # ── 4. rquickjs iOS Simulator check ──
 if [[ "$SKIP_RQUICKJS" -eq 1 ]]; then
-  step "4/${TOTAL_STEPS} skip scripts/check-ios-rquickjs.sh (--skip-rquickjs)"
+  step "5/${TOTAL_STEPS} skip scripts/check-ios-rquickjs.sh (--skip-rquickjs)"
 else
-  step "4/${TOTAL_STEPS} bash scripts/check-ios-rquickjs.sh"
+  step "5/${TOTAL_STEPS} bash scripts/check-ios-rquickjs.sh"
   bash "$SCRIPT_DIR/check-ios-rquickjs.sh"
 fi
 
 # ── 5. Build forma-platform --lib unit test binary ──
-step "5/${TOTAL_STEPS} build forma-platform --lib unit test binary ($TARGET)"
+step "6/${TOTAL_STEPS} build forma-platform --lib unit test binary ($TARGET)"
 TMP_JSON=$(mktemp "${TMPDIR:-/tmp}/forma-ios-sim-build.XXXXXX")
 cargo test --no-run --target "$TARGET" -p forma-platform --lib --message-format=json >"$TMP_JSON"
 TEST_BIN=$(python3 - "$TMP_JSON" <<'PY'
@@ -195,7 +222,7 @@ PY
 [[ -x "$TEST_BIN" ]] || die "test binary missing or not executable: $TEST_BIN"
 
 # ── 6. Resolve simulator, boot if needed, and spawn tests ──
-step "6/${TOTAL_STEPS} resolve simulator and run forma-platform --lib tests"
+step "7/${TOTAL_STEPS} resolve simulator and run forma-platform --lib tests"
 SIM_INFO=$(python3 - "$DEVICE_SELECTOR" "$DEFAULT_DEVICE_NAME" <<'PY'
 import json
 import re
@@ -275,15 +302,33 @@ step "spawn: xcrun simctl spawn $SIM_UDID $TEST_BIN --color never"
 xcrun simctl spawn "$SIM_UDID" "$TEST_BIN" --color never
 
 # ── 7. Compile and run FormaUIKitSimProbe inside simulator ──
-step "7/${TOTAL_STEPS} compile and run FormaUIKitSimProbe ($IOS_SIM_TRIPLE, Swift 6)"
+step "8/${TOTAL_STEPS} compile and run FormaUIKitSimProbe ($IOS_SIM_TRIPLE, Swift 6)"
+xcrun --sdk iphonesimulator swiftc \
+  -target "$IOS_SIM_TRIPLE" \
+  -swift-version 6 \
+  -module-name FormaUniFFI \
+  -I "$SIM_HEADERS" \
+  -emit-module -emit-module-path "$TMP_UNIFFI_DIR/FormaUniFFI.swiftmodule" \
+  -emit-library -static -o "$TMP_UNIFFI_DIR/libFormaUniFFI.a" \
+  "$UNIFFI_SWIFT"
 TMP_UIKIT_BIN=$(mktemp "${TMPDIR:-/tmp}/forma-ios-uikit-probe.XXXXXX")
 xcrun --sdk iphonesimulator swiftc \
   -target "$IOS_SIM_TRIPLE" \
   -swift-version 6 \
+  -I "$TMP_UNIFFI_DIR" \
+  -I "$SIM_HEADERS" \
   -framework UIKit \
   -framework QuartzCore \
+  -framework CoreFoundation \
+  -framework CoreGraphics \
+  -framework CoreText \
+  -framework CoreVideo \
+  -framework Foundation \
+  -framework Metal \
   "${SWIFT_SRCS[@]}" \
   "$PROBE_MAIN" \
+  "$TMP_UNIFFI_DIR/libFormaUniFFI.a" \
+  "$SIM_LIB" \
   -o "$TMP_UIKIT_BIN"
 step "spawn: xcrun simctl spawn $SIM_UDID $TMP_UIKIT_BIN"
 PROBE_OUT=$(xcrun simctl spawn "$SIM_UDID" "$TMP_UIKIT_BIN")

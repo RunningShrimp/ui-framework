@@ -58,6 +58,7 @@ impl SelfAxHost {
         Self::start_config(LiveAxConfig {
             tcp_addr: Some(addr),
             unix_socket: None,
+            named_pipe: None,
             bearer_token: bearer_token.into(),
             profile: SessionProfile::ReadOnly,
         })

@@ -37,6 +37,28 @@ impl PlatformCapabilities {
     pub const CLIPBOARD: Self = Self(1 << 6);
     /// 支持刘海/折痕/系统栏安全区查询。
     pub const SAFE_AREA: Self = Self(1 << 7);
+    /// 支持自定义窗口装饰/标题栏显隐与尺寸限制（主机 ArkTS `@ohos.window` 层能力，如 HarmonyOS PC `2in1`）。
+    pub const WINDOW_DECOR: Self = Self(1 << 8);
+    /// 支持原生鼠标按键/悬停/滚轮轴事件回调（如 HarmonyOS PC `2in1`）。
+    pub const MOUSE_POINTER: Self = Self(1 << 9);
+    /// 支持 UDMF 统一拖拽数据载荷原生编解码（如 HarmonyOS PC `2in1`）。
+    pub const UDMF_DRAG_DROP: Self = Self(1 << 10);
+    /// 支持原生 OS 光标形状同步（`SPEC-V4-04-R1`）。
+    pub const CURSOR: Self = Self(1 << 11);
+    /// 支持无边框窗口装饰、拖拽区与客户区缩放命中（`SPEC-V4-04-R5`）。
+    pub const WINDOW_CHROME: Self = Self(1 << 12);
+    /// 支持原生系统托盘图标创建与销毁（`SPEC-V4-04-R5`）。
+    pub const SYSTEM_TRAY: Self = Self(1 << 13);
+    /// 支持原生全局快捷键注册与注销（`SPEC-V4-04-R5`）。
+    pub const GLOBAL_HOTKEY: Self = Self(1 << 14);
+    /// 支持原生保存/打开文件对话框（`SPEC-V4-04-R5`）。
+    pub const FILE_DIALOG: Self = Self(1 << 15);
+    /// 支持原生系统通知发送（`SPEC-V4-04-R5`）。
+    pub const NOTIFICATIONS: Self = Self(1 << 16);
+    /// 支持原生系统权限查询与请求（`SPEC-V4-04-R5`）。
+    pub const PERMISSIONS: Self = Self(1 << 17);
+    /// 支持原生弹出窗口/面板（`SPEC-V4-04-R5`）。
+    pub const NATIVE_POPUP: Self = Self(1 << 18);
 
     /// 从原始位值构造。
     #[must_use]
@@ -81,6 +103,50 @@ impl core::ops::BitOrAssign for PlatformCapabilities {
     fn bitor_assign(&mut self, rhs: Self) {
         self.0 |= rhs.0;
     }
+}
+
+/// Required local Windows named-pipe prefix for FormaUI live attach.
+pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\forma-ax-";
+/// Maximum Windows named-pipe path length (Win32 API limit).
+pub const MAX_WINDOWS_PIPE_PATH_LEN: usize = 256;
+
+/// Validates a strictly local Windows named pipe endpoint (`\\.\pipe\forma-ax-<id>`).
+///
+/// Rejects remote UNC pipes (`\\server\pipe\...`), embedded NUL, slashes/backslashes in `<id>`,
+/// empty `<id>`, `.` / `..`, or length > 256.
+///
+/// # Errors
+/// - Returns [`FormaError::CapabilityDenied`] if `pipe_path` does not start with
+///   [`WINDOWS_PIPE_PREFIX`].
+/// - Returns [`FormaError::InvalidOperation`] if `pipe_path` exceeds [`MAX_WINDOWS_PIPE_PATH_LEN`]
+///   or contains an invalid suffix.
+pub fn validate_windows_pipe_name(pipe_path: &str) -> Result<String, FormaError> {
+    if pipe_path.len() > MAX_WINDOWS_PIPE_PATH_LEN {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("named pipe path exceeds {MAX_WINDOWS_PIPE_PATH_LEN} bytes"),
+        });
+    }
+    let Some(suffix) = pipe_path.strip_prefix(WINDOWS_PIPE_PREFIX) else {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "named pipe `{pipe_path}` must start with `{WINDOWS_PIPE_PREFIX}` (local only)"
+            ),
+        });
+    };
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || suffix == "."
+        || suffix == ".."
+        || suffix.contains("..")
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("invalid named pipe suffix `{suffix}`"),
+        });
+    }
+    Ok(pipe_path.to_owned())
 }
 
 /// 构造统一的 [`FormaError::CapabilityDenied`] 错误。
@@ -132,6 +198,36 @@ impl core::ops::BitOr for Modifiers {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         self.union(rhs)
+    }
+}
+
+impl From<forma_kernel::Modifiers> for Modifiers {
+    fn from(m: forma_kernel::Modifiers) -> Self {
+        let mut out = Self::NONE;
+        if m.shift {
+            out = out.union(Self::SHIFT);
+        }
+        if m.ctrl {
+            out = out.union(Self::CTRL);
+        }
+        if m.alt {
+            out = out.union(Self::ALT);
+        }
+        if m.meta {
+            out = out.union(Self::META);
+        }
+        out
+    }
+}
+
+impl From<Modifiers> for forma_kernel::Modifiers {
+    fn from(m: Modifiers) -> Self {
+        Self {
+            shift: m.contains(Modifiers::SHIFT),
+            ctrl: m.contains(Modifiers::CTRL),
+            alt: m.contains(Modifiers::ALT),
+            meta: m.contains(Modifiers::META),
+        }
     }
 }
 
@@ -379,6 +475,26 @@ mod tests {
         assert!(caps.contains(PlatformCapabilities::IME));
         assert!(!caps.contains(PlatformCapabilities::GPU_SURFACE));
         assert!(PlatformCapabilities::NONE.is_empty());
+
+        let base_bits = PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::GPU_SURFACE
+            | PlatformCapabilities::MULTI_WINDOW
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::ACCESSIBILITY
+            | PlatformCapabilities::NATIVE_MENU
+            | PlatformCapabilities::CLIPBOARD
+            | PlatformCapabilities::SAFE_AREA;
+        let desktop_caps = [
+            PlatformCapabilities::WINDOW_DECOR,
+            PlatformCapabilities::MOUSE_POINTER,
+            PlatformCapabilities::UDMF_DRAG_DROP,
+        ];
+        let mut seen = base_bits.bits();
+        for cap in desktop_caps {
+            assert!(!cap.is_empty());
+            assert_eq!(seen & cap.bits(), 0);
+            seen |= cap.bits();
+        }
     }
 
     #[test]
@@ -399,5 +515,54 @@ mod tests {
         table.remove(id);
         assert!(table.is_empty());
         assert!(!table.is_open(id));
+    }
+
+    #[test]
+    fn validate_windows_pipe_name_enforces_local_forma_ax_prefix() {
+        assert_eq!(
+            validate_windows_pipe_name(r"\\.\pipe\forma-ax-42").unwrap(),
+            r"\\.\pipe\forma-ax-42"
+        );
+        assert_eq!(
+            validate_windows_pipe_name(r"\\.\pipe\forma-ax-my_app.1").unwrap(),
+            r"\\.\pipe\forma-ax-my_app.1"
+        );
+
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\evil\pipe\forma-ax-42"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            validate_windows_pipe_name(r"\\.\pipe\other"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        for bad in [
+            r"\\.\pipe\forma-ax-",
+            r"\\.\pipe\forma-ax-a\b",
+            r"\\.\pipe\forma-ax-a/b",
+            r"\\.\pipe\forma-ax-.",
+            r"\\.\pipe\forma-ax-..",
+            r"\\.\pipe\forma-ax-a..b",
+            "\\\\.\\pipe\\forma-ax-a\0b",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_pipe_name(bad),
+                    Err(FormaError::InvalidOperation { .. })
+                ),
+                "expected InvalidOperation for {bad:?}"
+            );
+        }
+
+        let overlong = format!(
+            "{}{}",
+            WINDOWS_PIPE_PREFIX,
+            "a".repeat(MAX_WINDOWS_PIPE_PATH_LEN - WINDOWS_PIPE_PREFIX.len() + 1)
+        );
+        assert!(matches!(
+            validate_windows_pipe_name(&overlong),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }

@@ -434,7 +434,6 @@ fn ergonomics_audit_breakdown_by_invariant() {
     let report = forma_ax::audit(&engine);
     let mut by_inv: BTreeMap<&str, usize> = BTreeMap::new();
     let app_owned_text_labels = [
-        "Frame 2.1 ms | 1280x800 | layers: hit_rects,apca",
         "Selected: @e2",
         "name: Self-Inspect | style: Accent",
         "[EI-02] @e2 Ensure body text APCA |Lc| >= 75 across HighContrast preset",
@@ -457,7 +456,10 @@ fn ergonomics_audit_breakdown_by_invariant() {
             .find(|(n, _)| *n == v.node)
             .map(|(_, e)| e.name.clone())
             .unwrap_or_default();
-        if (v.invariant == "EI-02" && app_owned_text_labels.contains(&label.as_str()))
+        let is_frame_label =
+            label.starts_with("Frame ") && label.ends_with(" | 1280x800 | layers: hit_rects,apca");
+        if (v.invariant == "EI-02"
+            && (is_frame_label || app_owned_text_labels.contains(&label.as_str())))
             || (v.invariant == "EI-01" && app_owned_gap_controls.contains(&label.as_str()))
         {
             app_owned_violations.push(format!("{} {label}: {}", v.invariant, v.message));
@@ -472,29 +474,32 @@ fn ergonomics_audit_breakdown_by_invariant() {
 }
 
 #[cfg(feature = "mcp")]
+struct NoopActions;
+
+#[cfg(feature = "mcp")]
+impl forma_ax::AgentActionDispatcher for NoopActions {
+    fn describe(&self, _action: &str) -> Option<forma_ax::AgentActionSpec> {
+        None
+    }
+
+    fn invoke(
+        &mut self,
+        action: &str,
+        _payload: &forma_runtime::PayloadValue,
+    ) -> Result<forma_runtime::PayloadValue, FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("test"),
+            reason: format!("unexpected action `{action}`"),
+        })
+    }
+}
+
+#[cfg(feature = "mcp")]
 #[test]
 fn live_ax_server_wire_roundtrip_parses_audit_and_telemetry() {
     use forma_inspect::client::{parse_audit_ergonomics_reply, parse_telemetry_reply};
     use forma_kernel::Role;
     use forma_layout::{Dimension, Style};
-
-    struct NoopActions;
-    impl forma_ax::AgentActionDispatcher for NoopActions {
-        fn describe(&self, _action: &str) -> Option<forma_ax::AgentActionSpec> {
-            None
-        }
-
-        fn invoke(
-            &mut self,
-            action: &str,
-            _payload: &forma_runtime::PayloadValue,
-        ) -> Result<forma_runtime::PayloadValue, FormaError> {
-            Err(FormaError::CapabilityDenied {
-                extension: String::from("test"),
-                reason: format!("unexpected action `{action}`"),
-            })
-        }
-    }
 
     let mut engine = FrameEngine::new(Size {
         width: 320.0,
@@ -581,4 +586,252 @@ fn live_ax_server_wire_roundtrip_parses_audit_and_telemetry() {
         "frame_ms={frame_ms}"
     );
     assert!(rss_mb.is_finite() && rss_mb >= 0.0, "rss_mb={rss_mb}");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn inspect_reports_live_frame_ms_and_cpu_gpu_bytes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use forma_inspect::client::{parse_profiler_reply, parse_telemetry_reply};
+    use forma_kernel::{
+        BackendKind, FrameStats, PixelBuffer, RecordedSceneFrame, Rect, RenderBackend,
+        RenderCapabilities,
+    };
+    use forma_render::CpuBackend;
+
+    struct DelayCpuBackend {
+        inner: CpuBackend,
+        delay_ms: Arc<AtomicU64>,
+    }
+
+    impl RenderBackend for DelayCpuBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::VelloCpuHeadless
+        }
+
+        fn capabilities(&self) -> RenderCapabilities {
+            self.inner.capabilities()
+        }
+
+        fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            let ms = self.delay_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            self.inner.submit_frame(frame)
+        }
+
+        fn submit_frame_damaged(
+            &mut self,
+            frame: &RecordedSceneFrame,
+            _damage: &[Rect],
+        ) -> Result<FrameStats, FormaError> {
+            self.submit_frame(frame)
+        }
+
+        fn sample_luminance_stats(&self, region: Rect) -> Option<forma_kernel::LuminanceStats> {
+            self.inner.sample_luminance_stats(region)
+        }
+
+        fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+            self.inner.readback_rgba(region)
+        }
+    }
+
+    assert_eq!(
+        InspectAppState::demo().unwrap().session.frame_ms,
+        0.0,
+        "demo state must not hardcode fake frame_ms=2.1"
+    );
+
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    engine.set_backend(Box::new(DelayCpuBackend {
+        inner: CpuBackend::new(320, 240),
+        delay_ms: Arc::clone(&delay_ms),
+    }));
+    let root = engine.create_node();
+    engine.set_color(root, [20, 40, 60, 255]);
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: forma_layout::Dimension::length(320.0),
+                    height: forma_layout::Dimension::length(240.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    let graph = ReactiveGraph::new();
+    let mut hitl = forma_runtime::HitlLedger::new();
+    let mut actions = NoopActions;
+    let mut server = forma_ax::AxServer::with_initialized_session();
+
+    engine.tick(&graph, root).unwrap();
+    let tel_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": forma_ax::TOOL_QUERY_TELEMETRY, "arguments": {} },
+    });
+    let base_raw = {
+        let mut ctx = forma_ax::AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server
+            .handle_line(&mut ctx, &tel_req.to_string())
+            .expect("base telemetry")
+    };
+    let base_result = base_raw["result"].to_string();
+    let (base_ms, _rss) = parse_telemetry_reply(&base_result).unwrap();
+    assert!(
+        base_ms < 5.0,
+        "expected baseline frame_ms < 5.0, got {base_ms}"
+    );
+    let (_base_prof, base_gpu, base_backend) = parse_profiler_reply(&base_result).unwrap();
+    assert_eq!(base_gpu, 0);
+    assert_eq!(base_backend, "cpu");
+
+    delay_ms.store(12, Ordering::Relaxed);
+    // Mutate painted color so scene_reused == false and backend submit executes.
+    engine.set_color(root, [12, 34, 56, 255]);
+    engine.tick(&graph, root).unwrap();
+    let slow_raw = {
+        let mut ctx = forma_ax::AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server
+            .handle_line(&mut ctx, &tel_req.to_string())
+            .expect("slow telemetry")
+    };
+    let slow_result = slow_raw["result"].to_string();
+    let (slow_ms, _rss) = parse_telemetry_reply(&slow_result).unwrap();
+    assert!(
+        slow_ms >= 10.0,
+        "expected delayed frame_ms >= 10.0, got {slow_ms}"
+    );
+    let (slow_prof, slow_gpu, slow_backend) = parse_profiler_reply(&slow_result).unwrap();
+    assert_eq!(slow_gpu, 0);
+    assert_eq!(slow_backend, "cpu");
+    assert!(slow_prof.draw_calls > 0);
+    assert!(slow_prof.render_batches > 0);
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn inspect_since_gen_filters_and_handles_future_gen() {
+    use forma_kernel::{InsertPos, Role};
+
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    let btn_a = engine.create_node();
+    let btn_b = engine.create_node();
+    engine.insert_child(root, btn_a, InsertPos::Append).unwrap();
+    engine.insert_child(root, btn_b, InsertPos::Append).unwrap();
+    engine.register_ax(btn_a, Role::Button, "A").unwrap();
+    engine.register_ax(btn_b, Role::Button, "B").unwrap();
+    let graph = ReactiveGraph::new();
+    let mut hitl = forma_runtime::HitlLedger::new();
+    let mut actions = NoopActions;
+    let mut server = forma_ax::AxServer::with_initialized_session();
+    engine.tick(&graph, root).unwrap();
+
+    let mut call_tree = |engine: &mut FrameEngine, id: u64, args: serde_json::Value| {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": forma_ax::TOOL_INSPECT_TREE, "arguments": args },
+        });
+        let mut ctx = forma_ax::AxContext {
+            graph: &graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server.handle_line(&mut ctx, &req.to_string()).unwrap()
+    };
+
+    // Baseline since_gen=0 returns full snapshot.
+    let r0 = call_tree(&mut engine, 1, serde_json::json!({ "since_gen": 0 }));
+    assert_eq!(r0["result"]["isError"], false);
+    let p0 = forma_inspect::client::unwrap_tool_json(&r0["result"].to_string()).unwrap();
+    assert_eq!(p0["current_gen"].as_f64(), Some(1.0));
+    assert_eq!(p0["since_gen"].as_f64(), Some(0.0));
+    assert_eq!(p0["reset_required"], false);
+    let t0 = p0["untrusted_text"].as_str().unwrap();
+    assert!(t0.contains("\"A\"") && t0.contains("\"B\""), "{t0}");
+    assert!(!t0.starts_with("+ "), "{t0}");
+
+    // Mutate B only; since_gen=1 returns only B-updated (repeated call is idempotent).
+    engine
+        .register_ax(btn_b, Role::Button, "B-updated")
+        .unwrap();
+    let r1 = call_tree(&mut engine, 2, serde_json::json!({ "since_gen": 1 }));
+    let p1 = forma_inspect::client::unwrap_tool_json(&r1["result"].to_string()).unwrap();
+    assert_eq!(p1["current_gen"].as_f64(), Some(2.0));
+    assert_eq!(p1["reset_required"], false);
+    let t1 = p1["untrusted_text"].as_str().unwrap();
+    assert!(t1.contains("+ ") && t1.contains("B-updated"), "{t1}");
+    assert!(!t1.contains("\"A\""), "{t1}");
+    let expected_tokens = t1.chars().count().div_ceil(4) as f64;
+    assert_eq!(p1["token_estimate"].as_f64(), Some(expected_tokens));
+
+    let r1_again = call_tree(&mut engine, 3, serde_json::json!({ "since_gen": 1 }));
+    let p1_again =
+        forma_inspect::client::unwrap_tool_json(&r1_again["result"].to_string()).unwrap();
+    assert_eq!(p1_again["untrusted_text"], p1["untrusted_text"]);
+
+    // since_gen == current_gen -> empty delta, reset_required=false.
+    let r2 = call_tree(&mut engine, 4, serde_json::json!({ "since_gen": 2 }));
+    let p2 = forma_inspect::client::unwrap_tool_json(&r2["result"].to_string()).unwrap();
+    assert_eq!(p2["node_count"].as_f64(), Some(0.0));
+    assert_eq!(p2["removed_count"].as_f64(), Some(0.0));
+    assert_eq!(p2["untrusted_text"], "");
+    assert_eq!(p2["token_estimate"].as_f64(), Some(0.0));
+    assert_eq!(p2["reset_required"], false);
+
+    // Future generation -> empty delta, reset_required=true.
+    let r99 = call_tree(&mut engine, 5, serde_json::json!({ "since_gen": 99 }));
+    let p99 = forma_inspect::client::unwrap_tool_json(&r99["result"].to_string()).unwrap();
+    assert_eq!(p99["node_count"].as_f64(), Some(0.0));
+    assert_eq!(p99["removed_count"].as_f64(), Some(0.0));
+    assert_eq!(p99["untrusted_text"], "");
+    assert_eq!(p99["token_estimate"].as_f64(), Some(0.0));
+    assert_eq!(p99["reset_required"], true);
+
+    // Invalid since_gen and combining with root must error (JSON-RPC error envelope).
+    let r_neg = call_tree(&mut engine, 6, serde_json::json!({ "since_gen": -1 }));
+    assert!(
+        r_neg["error"].is_object(),
+        "expected JSON-RPC error: {r_neg}"
+    );
+    let r_root = call_tree(
+        &mut engine,
+        7,
+        serde_json::json!({ "since_gen": 1, "root": "@e1" }),
+    );
+    assert!(
+        r_root["error"].is_object(),
+        "expected JSON-RPC error: {r_root}"
+    );
 }

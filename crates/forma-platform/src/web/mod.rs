@@ -12,8 +12,12 @@
 #![deny(unsafe_code)]
 
 pub mod aria_mirror;
+pub mod clipboard_dnd;
 pub mod fuic_host;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod hybrid;
 pub mod mapping;
+pub mod navigation;
 
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
@@ -37,34 +41,114 @@ pub use fuic_host::{
 pub use web_surface::WebSurface;
 
 pub use aria_mirror::{AriaMirrorNode, build_aria_mirror, role_to_aria};
+pub use clipboard_dnd::{WebClipboardDndState, normalize_web_drop_uris};
 pub use fuic_host::FuicWebHost;
+pub use navigation::{WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；`wasm-opt -Oz` / binaryen 134 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 为 `5,863,273 B` gzip）。
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
+
+/// Returns the desktop shell capabilities exposed by the Web backend (none of the native OS
+/// chrome, tray, global hotkey, save dialog, popup, notification, or permission APIs).
+#[must_use]
+pub const fn web_shell_capabilities() -> forma_runtime::PlatformCapabilities {
+    forma_runtime::PlatformCapabilities::NONE
+}
+
+/// 查询浏览器首选区域（`navigator.languages[0]` → `navigator.language` → `"en-US"`）。
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = web_sys::window()
+            && let Ok(navigator) =
+                js_sys::Reflect::get(&window, &js_sys::JsString::from("navigator"))
+            && !navigator.is_null()
+            && !navigator.is_undefined()
+        {
+            if let Ok(languages) =
+                js_sys::Reflect::get(&navigator, &js_sys::JsString::from("languages"))
+                && js_sys::Array::is_array(&languages)
+            {
+                let first = js_sys::Array::from(&languages).get(0);
+                if let Some(raw) = first.as_string()
+                    && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+                {
+                    return tag;
+                }
+            }
+            if let Ok(language) =
+                js_sys::Reflect::get(&navigator, &js_sys::JsString::from("language"))
+                && let Some(raw) = language.as_string()
+                && let Some(tag) = crate::common::locale::normalize_bcp47_tag(&raw)
+            {
+                return tag;
+            }
+        }
+    }
+    crate::common::locale::FALLBACK_LOCALE.to_owned()
+}
 
 /// 集成契约常量：Web 宿主/渲染器应通过 `forma_design::icons::IconRegistry` 矢量路径渲染 UI 图标，
 /// 禁止依赖 OS 字体绘制 `⌘`/`⌥`/`✓` 等易产生 tofu 的符号。
 pub const WEB_PREFER_VECTOR_ICONS: bool = true;
 
-/// Web 渲染后端选择结果（WebGPU 优先，缺失时无感回退 Canvas2D）。
+/// Web 画布渲染后端协商结果（`WebGPU` → `WebGL2` → `Canvas2d`，`SPEC-V4-03-R3`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebRenderBackendKind {
-    /// 浏览器存在可用 `navigator.gpu`。
+pub enum WebCanvasBackend {
+    /// 浏览器存在可用 `navigator.gpu` 且完成 `adapter`/`device`/管线与画布上下文初始化。
     WebGpu,
-    /// 回退 Canvas2D 像素提交。
+    /// 浏览器支持 `WebGL2RenderingContext` 且完成全屏纹理着色管线初始化。
+    WebGl2,
+    /// 回退至原生 `devicePixelRatio` 的 `CanvasRenderingContext2d` 像素提交。
     Canvas2d,
 }
 
-/// 根据 `navigator.gpu` 探测结果选择 Web 渲染后端（零异常回退）。
-#[must_use]
-pub const fn select_web_render_backend(has_webgpu: bool) -> WebRenderBackendKind {
-    if has_webgpu {
-        WebRenderBackendKind::WebGpu
-    } else {
-        WebRenderBackendKind::Canvas2d
+impl WebCanvasBackend {
+    /// 返回稳定的小写诊断标签（`"webgpu"` / `"webgl2"` / `"canvas2d"`）。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebGpu => "webgpu",
+            Self::WebGl2 => "webgl2",
+            Self::Canvas2d => "canvas2d",
+        }
     }
+}
+
+/// 兼容别名：保留既有 `WebRenderBackendKind` 导入名（`ADR-017` 单一枚举真源）。
+pub type WebRenderBackendKind = WebCanvasBackend;
+
+/// 将 `devicePixelRatio` 规范化到 `[1.0, 4.0]`（非有限值回退 `1.0`）。
+#[must_use]
+pub const fn sanitize_dpr(dpr: f64) -> f64 {
+    if !dpr.is_finite() || dpr < 1.0 {
+        1.0
+    } else if dpr > 4.0 {
+        4.0
+    } else {
+        dpr
+    }
+}
+
+/// 根据真实能力探测结果选择 Web 画布渲染后端（纯函数，全平台可测；`SPEC-V4-03-R3`）。
+#[must_use]
+pub const fn select_web_canvas_backend(has_webgpu: bool, has_webgl2: bool) -> WebCanvasBackend {
+    if has_webgpu {
+        WebCanvasBackend::WebGpu
+    } else if has_webgl2 {
+        WebCanvasBackend::WebGl2
+    } else {
+        WebCanvasBackend::Canvas2d
+    }
+}
+
+/// 兼容既有二值选择辅助函数（委托 [`select_web_canvas_backend`]）。
+#[must_use]
+pub const fn select_web_render_backend(has_webgpu: bool) -> WebCanvasBackend {
+    select_web_canvas_backend(has_webgpu, false)
 }
 
 /// `window.matchMedia` 监听的标准媒体查询集合。
@@ -83,6 +167,27 @@ pub enum WebEnvironmentEvent {
     ColorSchemeChanged(ColorScheme),
     /// 直接可注入 `FrameEngine` 的环境偏好信号。
     Signal(EnvironmentSignal),
+}
+
+/// Coalesce a batch of Web environment events into one idempotent [`forma_runtime::ThemeProvider::update`] call.
+pub fn apply_web_environment_events(
+    provider: &mut forma_runtime::ThemeProvider,
+    events: &[WebEnvironmentEvent],
+) -> bool {
+    let mut next = provider.appearance();
+    for event in events {
+        match *event {
+            WebEnvironmentEvent::ColorSchemeChanged(scheme) => next.scheme = scheme,
+            WebEnvironmentEvent::Signal(EnvironmentSignal::ContrastModeChanged(contrast)) => {
+                next.contrast = contrast;
+            }
+            WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(reduced)) => {
+                next.reduced_motion = reduced;
+            }
+            WebEnvironmentEvent::Signal(_) => {}
+        }
+    }
+    provider.update(next)
 }
 
 /// 浏览器 `matchMedia` 四轴快照。
@@ -192,6 +297,108 @@ impl MediaQueryWatcher {
     }
 }
 
+/// Web 图形上下文丢失/恢复状态机（宿主全平台可测；SPEC-V4-01-R2）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextLossState {
+    lost: bool,
+    restored_pending: bool,
+    restored_count: u32,
+    last_message: String,
+}
+
+impl ContextLossState {
+    /// Record a context-lost event along with an optional diagnostic message.
+    pub fn on_context_lost(&mut self, status_message: Option<String>) {
+        self.lost = true;
+        self.restored_pending = false;
+        self.last_message = status_message.unwrap_or_default();
+    }
+
+    /// Record a context-restored event and increment [`Self::restored_count`].
+    pub fn on_context_restored(&mut self) {
+        self.lost = false;
+        self.restored_pending = true;
+        self.restored_count = self.restored_count.saturating_add(1);
+        self.last_message.clear();
+    }
+
+    /// Return `true` while the Web graphics context is currently lost.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Total number of context-restored transitions observed (saturating).
+    #[must_use]
+    pub fn restored_count(&self) -> u32 {
+        self.restored_count
+    }
+
+    /// Consume and return whether a restore transition happened since the last check.
+    pub fn take_restored(&mut self) -> bool {
+        core::mem::take(&mut self.restored_pending)
+    }
+
+    /// Owned status message from the most recent context loss (empty if none or restored).
+    #[must_use]
+    pub fn last_message(&self) -> String {
+        self.last_message.clone()
+    }
+}
+
+/// Format fixed-position CSS for the hidden Web IME `<input>` element.
+/// Returns the quantized key `(left_10, top_10, width_10, height_10)` alongside the inline style string.
+#[must_use]
+pub fn format_ime_input_style(
+    canvas_origin: (f64, f64),
+    canvas_css_size: (f64, f64),
+    logical_size: (f32, f32),
+    caret: Option<forma_runtime::ImeCursorRect>,
+) -> ((i32, i32, i32, i32), String) {
+    let offscreen = (
+        (-99990, 0, 10, 10),
+        String::from(
+            "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;",
+        ),
+    );
+    let Some(rect) = caret else {
+        return offscreen;
+    };
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !canvas_origin.0.is_finite()
+        || !canvas_origin.1.is_finite()
+        || !canvas_css_size.0.is_finite()
+        || !canvas_css_size.1.is_finite()
+        || !logical_size.0.is_finite()
+        || !logical_size.1.is_finite()
+        || logical_size.0 <= 0.0
+        || logical_size.1 <= 0.0
+        || canvas_css_size.0 <= 0.0
+        || canvas_css_size.1 <= 0.0
+    {
+        return offscreen;
+    }
+    let sx = canvas_css_size.0 / f64::from(logical_size.0);
+    let sy = canvas_css_size.1 / f64::from(logical_size.1);
+    let left = (canvas_origin.0 + f64::from(rect.x) * sx).max(0.0);
+    let top = (canvas_origin.1 + f64::from(rect.y) * sy).max(0.0);
+    let width = (f64::from(rect.width) * sx).max(1.0);
+    let height = (f64::from(rect.height) * sy).max(1.0);
+    let q = |v: f64| -> i32 {
+        (v * 10.0)
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    };
+    let key = (q(left), q(top), q(width), q(height));
+    let style = format!(
+        "position:fixed;left:{left:.1}px;top:{top:.1}px;width:{width:.1}px;height:{height:.1}px;opacity:0;pointer-events:none;"
+    );
+    (key, style)
+}
+
 /// 由逻辑窗口尺寸与 `devicePixelRatio` 计算画布后备像素尺寸。
 ///
 /// - `dpr` 收敛到 `[1.0, 4.0]`(低于 1 无意义,高于 4 只烧内存);
@@ -205,7 +412,7 @@ pub fn backing_size(
     logical_height: f32,
     device_pixel_ratio: f64,
 ) -> (u32, u32) {
-    let dpr = device_pixel_ratio.clamp(1.0, 4.0);
+    let dpr = sanitize_dpr(device_pixel_ratio);
     let scale = |v: f32| -> u32 {
         let px = (v.max(0.0) as f64 * dpr).round();
         if px < 1.0 {
@@ -272,5 +479,159 @@ mod tests {
             super::WebRenderBackendKind::WebGpu
         );
         const { assert!(super::WEB_PREFER_VECTOR_ICONS) };
+    }
+
+    #[test]
+    fn web_context_loss_state_handles_plain_and_gl_events() {
+        let mut state = super::ContextLossState::default();
+        assert!(!state.is_lost());
+        assert_eq!(state.restored_count(), 0);
+        assert!(!state.take_restored());
+
+        state.on_context_lost(None);
+        assert!(state.is_lost());
+        assert!(state.last_message().is_empty());
+        assert!(!state.take_restored());
+
+        state.on_context_lost(Some(String::from("driver reset")));
+        assert!(state.is_lost());
+        assert_eq!(state.last_message(), "driver reset");
+
+        state.on_context_restored();
+        assert!(!state.is_lost());
+        assert_eq!(state.restored_count(), 1);
+        assert!(state.last_message().is_empty());
+        assert!(state.take_restored());
+        assert!(!state.take_restored());
+    }
+
+    #[test]
+    fn web_canvas_negotiation_does_not_force_canvas2d() {
+        assert_eq!(
+            super::select_web_canvas_backend(true, true),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(true, false),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(false, true),
+            super::WebCanvasBackend::WebGl2
+        );
+        assert_eq!(
+            super::select_web_canvas_backend(false, false),
+            super::WebCanvasBackend::Canvas2d
+        );
+        assert_eq!(super::WebCanvasBackend::WebGpu.as_str(), "webgpu");
+        assert_eq!(super::WebCanvasBackend::WebGl2.as_str(), "webgl2");
+        assert_eq!(super::WebCanvasBackend::Canvas2d.as_str(), "canvas2d");
+        assert_eq!(
+            super::select_web_render_backend(true),
+            super::WebCanvasBackend::WebGpu
+        );
+        assert_eq!(
+            super::select_web_render_backend(false),
+            super::WebCanvasBackend::Canvas2d
+        );
+    }
+
+    #[test]
+    fn backing_size_sanitizes_non_finite_and_fractional_dpr() {
+        assert_eq!(super::sanitize_dpr(f64::NAN), 1.0);
+        assert_eq!(super::sanitize_dpr(f64::INFINITY), 1.0);
+        assert_eq!(super::sanitize_dpr(f64::NEG_INFINITY), 1.0);
+        assert_eq!(super::sanitize_dpr(0.25), 1.0);
+        assert_eq!(super::sanitize_dpr(8.0), 4.0);
+        assert_eq!(super::sanitize_dpr(1.5), 1.5);
+        assert_eq!(backing_size(1120.0, 700.0, f64::NAN), (1120, 700));
+        assert_eq!(backing_size(1120.0, 700.0, f64::INFINITY), (1120, 700));
+        assert_eq!(backing_size(1120.0, 700.0, 1.5), (1680, 1050));
+        assert_eq!(backing_size(1120.0, 700.0, 2.0), (2240, 1400));
+    }
+
+    #[test]
+    fn format_ime_input_style_clamps_and_tracks_caret() {
+        let (none_key, none_css) =
+            super::format_ime_input_style((10.0, 20.0), (560.0, 350.0), (1120.0, 700.0), None);
+        assert_eq!(none_key, (-99990, 0, 10, 10));
+        assert!(none_css.contains("left:-9999px"));
+
+        let nan_rect = forma_runtime::ImeCursorRect {
+            x: f32::NAN,
+            y: 10.0,
+            width: 2.0,
+            height: 16.0,
+        };
+        let (nan_key, nan_css) = super::format_ime_input_style(
+            (10.0, 20.0),
+            (560.0, 350.0),
+            (1120.0, 700.0),
+            Some(nan_rect),
+        );
+        assert_eq!(nan_key, (-99990, 0, 10, 10));
+        assert!(nan_css.contains("left:-9999px"));
+
+        let caret = forma_runtime::ImeCursorRect {
+            x: 200.0,
+            y: 100.0,
+            width: 2.0,
+            height: 20.0,
+        };
+        let (key, css) = super::format_ime_input_style(
+            (10.0, 20.0),
+            (560.0, 350.0),
+            (1120.0, 700.0),
+            Some(caret),
+        );
+        assert_eq!(key, (1100, 700, 10, 100));
+        assert!(css.contains("left:110.0px;"), "css={css}");
+        assert!(css.contains("top:70.0px;"), "css={css}");
+        assert!(css.contains("width:1.0px;"), "css={css}");
+        assert!(css.contains("height:10.0px;"), "css={css}");
+    }
+
+    #[test]
+    fn platform_capabilities_never_fake_ok() {
+        use forma_runtime::PlatformCapabilities;
+
+        let caps = super::web_shell_capabilities();
+        let forbidden = PlatformCapabilities::WINDOW_CHROME
+            | PlatformCapabilities::SYSTEM_TRAY
+            | PlatformCapabilities::GLOBAL_HOTKEY
+            | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::NATIVE_POPUP
+            | PlatformCapabilities::NOTIFICATIONS
+            | PlatformCapabilities::PERMISSIONS;
+        assert_eq!(caps.bits() & forbidden.bits(), 0);
+    }
+
+    #[test]
+    fn web_env_batch_dedup_updates_theme_provider_once() {
+        use super::{WebEnvironmentEvent, apply_web_environment_events};
+        use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
+
+        let mut provider = forma_runtime::ThemeProvider::new(
+            forma_runtime::Platform::Web,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        assert!(apply_web_environment_events(
+            &mut provider,
+            &[
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(true)),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
+        assert!(!apply_web_environment_events(
+            &mut provider,
+            &[
+                WebEnvironmentEvent::ColorSchemeChanged(ColorScheme::Dark),
+                WebEnvironmentEvent::Signal(EnvironmentSignal::ReducedMotionChanged(true)),
+            ],
+        ));
+        assert_eq!(provider.recompute_count(), 2);
     }
 }

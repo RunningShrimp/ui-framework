@@ -26,8 +26,13 @@ forma-rust-dsl = { version = "0.1.0", path = "../forma-rust-dsl" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[dev-dependencies]
+forma-runtime-ts = { version = "0.1.0", path = "../forma-runtime-ts" }
+
 [features]
-# ADR-011: `forma bench --gpu` passes through GPU backend; disabled by default for determinism.
+# Ruling 10 / ADR-011 addendum: CLI enables `gpu` by default for `forma capture --backends gpu`;
+# `forma-render` default stays zero-GPU and `forma bench` remains CPU-only unless `--gpu` is passed.
+default = ["gpu"]
 gpu = ["forma-render/gpu"]
 
 [lints]

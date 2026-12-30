@@ -1,6 +1,6 @@
 //! `forma attach`: single standard MCP JSON-RPC 2.0 client over HTTP/1.1 `POST /mcp`
-//! on loopback TCP (`http://` / `tcp://`), `0600` Unix domain sockets (`unix://`), or stdio
-//! child drivers (`SPEC-V2-05-R3`).
+//! on loopback TCP (`http://` / `tcp://`), `0600` Unix domain sockets (`unix://`), local
+//! Windows named pipes (`pipe://`), or stdio child drivers (`SPEC-V2-05-R3`, `SPEC-V4-02-R3`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -32,7 +32,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shared target selector flags (`--attach`, `--bin`, `--story`, `--token-env`, `--arg`).
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct TargetArgs {
-    /// Attach over `unix://<path>` or loopback `http://<host:port>` / `tcp://<host:port>`.
+    /// Attach over `unix://<path>`, `pipe://<\\.\pipe\forma-ax-id>`, or loopback `http://<host:port>` / `tcp://<host:port>`.
     #[arg(long = "attach", value_name = "URI")]
     pub attach: Option<String>,
     /// Headless driver executable speaking MCP JSON-RPC 2.0 over stdio.
@@ -104,6 +104,13 @@ pub enum AttachTarget {
     UnixSocket {
         /// Filesystem path to the Unix domain socket.
         path: PathBuf,
+        /// Optional Bearer token for authenticated endpoints.
+        token: Option<String>,
+    },
+    /// Attach to a running app over a local Windows named pipe (`\\.\pipe\forma-ax-<id>`).
+    NamedPipe {
+        /// Validated local Windows named-pipe path.
+        path: String,
         /// Optional Bearer token for authenticated endpoints.
         token: Option<String>,
     },
@@ -191,7 +198,7 @@ pub fn resolve_target(parsed: &TargetArgs) -> Result<AttachTarget, CliError> {
     }
     Err(CliError::new(
         EXIT_USAGE,
-        "missing target: pass --attach <unix://|http://|tcp://>, --bin <path>, or --story <id>",
+        "missing target: pass --attach <unix://|pipe://|http://|tcp://>, --bin <path>, or --story <id>",
     ))
 }
 
@@ -255,6 +262,23 @@ fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget
         return Ok(AttachTarget::UnixSocket { path, token });
     }
 
+    if let Some(raw_path) = uri.strip_prefix("pipe://") {
+        let path =
+            forma_runtime::validate_windows_pipe_name(raw_path).map_err(|err| match err {
+                forma_kernel::FormaError::CapabilityDenied { .. } => {
+                    CliError::new(EXIT_SECURITY, err.to_string())
+                }
+                other => CliError::new(EXIT_USAGE, other.to_string()),
+            })?;
+        let token = match token_env {
+            Some(var) => Some(read_non_empty_env(&var)?),
+            None => std::env::var(DEFAULT_ATTACH_TOKEN_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+        };
+        return Ok(AttachTarget::NamedPipe { path, token });
+    }
+
     let tcp_rest = uri
         .strip_prefix("http://")
         .or_else(|| uri.strip_prefix("tcp://"));
@@ -273,7 +297,7 @@ fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget
     }
 
     Err(CliError::usage(format!(
-        "unsupported --attach URI `{uri}` (expected unix://<path>, http://<host:port>, or tcp://<host:port>)"
+        "unsupported --attach URI `{uri}` (expected unix://<path>, pipe://<name>, http://<host:port>, or tcp://<host:port>)"
     )))
 }
 
@@ -699,6 +723,8 @@ pub enum ProtocolSession {
         host: String,
         /// Bearer authentication token.
         token: String,
+        /// Per-request HTTP read/write timeout.
+        timeout: Duration,
         /// Monotonic request identifier within this session.
         next_id: u64,
         /// Cached `initialize` result from session handshake.
@@ -711,6 +737,22 @@ pub enum ProtocolSession {
         path: PathBuf,
         /// Optional Bearer authentication token.
         token: Option<String>,
+        /// Per-request HTTP read/write timeout.
+        timeout: Duration,
+        /// Monotonic request identifier within this session.
+        next_id: u64,
+        /// Cached `initialize` result from session handshake.
+        init_result: Value,
+    },
+    /// HTTP/1.1 `POST /mcp` over a local Windows named pipe (`\\.\pipe\forma-ax-<id>`).
+    #[cfg(windows)]
+    HttpPipe {
+        /// Validated local Windows named-pipe path.
+        path: String,
+        /// Optional Bearer authentication token.
+        token: Option<String>,
+        /// Per-request HTTP read/write timeout.
+        timeout: Duration,
         /// Monotonic request identifier within this session.
         next_id: u64,
         /// Cached `initialize` result from session handshake.
@@ -749,8 +791,22 @@ fn validate_bearer_token(token: &str) -> Result<(), CliError> {
 impl ProtocolSession {
     /// Open a session to `target` and complete the MCP `initialize` handshake.
     pub fn connect(target: &AttachTarget) -> Result<Self, CliError> {
+        Self::connect_with_timeout(target, CONNECT_TIMEOUT)
+    }
+
+    /// Open a session to `target` with an explicit per-request read/write `timeout`
+    /// (TCP connect itself stays bounded at `CONNECT_TIMEOUT = 2s`).
+    pub fn connect_with_timeout(
+        target: &AttachTarget,
+        timeout: Duration,
+    ) -> Result<Self, CliError> {
         let mut session = match target {
-            AttachTarget::UnixSocket { path, token } => Self::connect_unix(path, token.clone())?,
+            AttachTarget::UnixSocket { path, token } => {
+                Self::connect_unix(path, token.clone(), timeout)?
+            }
+            AttachTarget::NamedPipe { path, token } => {
+                Self::connect_pipe(path, token.clone(), timeout)?
+            }
             AttachTarget::LoopbackTcp { addr, token_env } => {
                 let socket = resolve_loopback(addr)?;
                 let token = read_non_empty_env(token_env)?;
@@ -759,12 +815,13 @@ impl ProtocolSession {
                     addr: socket,
                     host: format_host_header(socket),
                     token,
+                    timeout,
                     next_id: 1,
                     init_result: Value::Null,
                 }
             }
             AttachTarget::HeadlessDriver { binary, args } => Self::Driver {
-                driver: PersistentDriver::spawn(binary, args)?,
+                driver: PersistentDriver::spawn_with_timeout(binary, args, timeout)?,
                 init_result: Value::Null,
             },
             AttachTarget::Story {
@@ -773,7 +830,7 @@ impl ProtocolSession {
             } => {
                 let args = vec!["--story".to_owned(), id.clone()];
                 Self::Driver {
-                    driver: PersistentDriver::spawn(binary, &args)?,
+                    driver: PersistentDriver::spawn_with_timeout(binary, &args, timeout)?,
                     init_result: Value::Null,
                 }
             }
@@ -789,7 +846,11 @@ impl ProtocolSession {
     }
 
     #[cfg(unix)]
-    fn connect_unix(path: &Path, token: Option<String>) -> Result<Self, CliError> {
+    fn connect_unix(
+        path: &Path,
+        token: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, CliError> {
         forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
             forma_kernel::FormaError::CapabilityDenied { .. } => {
                 CliError::new(EXIT_SECURITY, err.to_string())
@@ -802,16 +863,58 @@ impl ProtocolSession {
         Ok(Self::HttpUnix {
             path: path.to_path_buf(),
             token,
+            timeout,
             next_id: 1,
             init_result: Value::Null,
         })
     }
 
     #[cfg(not(unix))]
-    fn connect_unix(_path: &Path, _token: Option<String>) -> Result<Self, CliError> {
+    fn connect_unix(
+        _path: &Path,
+        _token: Option<String>,
+        _timeout: Duration,
+    ) -> Result<Self, CliError> {
         Err(CliError::new(
             EXIT_USAGE,
             "unix:// attach targets are not supported on this platform",
+        ))
+    }
+
+    #[cfg(windows)]
+    fn connect_pipe(
+        path: &str,
+        token: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, CliError> {
+        let validated =
+            forma_runtime::validate_windows_pipe_name(path).map_err(|err| match err {
+                forma_kernel::FormaError::CapabilityDenied { .. } => {
+                    CliError::new(EXIT_SECURITY, err.to_string())
+                }
+                other => CliError::new(EXIT_USAGE, other.to_string()),
+            })?;
+        if let Some(ref tok) = token {
+            validate_bearer_token(tok)?;
+        }
+        Ok(Self::HttpPipe {
+            path: validated,
+            token,
+            timeout,
+            next_id: 1,
+            init_result: Value::Null,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn connect_pipe(
+        _path: &str,
+        _token: Option<String>,
+        _timeout: Duration,
+    ) -> Result<Self, CliError> {
+        Err(CliError::new(
+            EXIT_USAGE,
+            "pipe:// attach targets are not supported on this platform",
         ))
     }
 
@@ -820,6 +923,8 @@ impl ProtocolSession {
             Self::HttpTcp { init_result, .. } => *init_result = value,
             #[cfg(unix)]
             Self::HttpUnix { init_result, .. } => *init_result = value,
+            #[cfg(windows)]
+            Self::HttpPipe { init_result, .. } => *init_result = value,
             Self::Driver { init_result, .. } => *init_result = value,
         }
     }
@@ -831,6 +936,8 @@ impl ProtocolSession {
             Self::HttpTcp { init_result, .. } => init_result,
             #[cfg(unix)]
             Self::HttpUnix { init_result, .. } => init_result,
+            #[cfg(windows)]
+            Self::HttpPipe { init_result, .. } => init_result,
             Self::Driver { init_result, .. } => init_result,
         }
     }
@@ -842,6 +949,7 @@ impl ProtocolSession {
                 addr,
                 host,
                 token,
+                timeout,
                 next_id,
                 ..
             } => {
@@ -850,7 +958,8 @@ impl ProtocolSession {
                 let frame = encode_jsonrpc_request(id, method, &params)?;
                 let body = String::from_utf8(frame)
                     .map_err(|err| CliError::usage(format!("JSON-RPC request not UTF-8: {err}")))?;
-                let (status, reply_body) = post_mcp(*addr, host, token, &body)?;
+                let (status, reply_body) =
+                    post_mcp_with_timeout(*addr, host, token, &body, *timeout)?;
                 check_http_status(method, status, &reply_body)?;
                 decode_jsonrpc_response(&reply_body, id)
             }
@@ -858,6 +967,7 @@ impl ProtocolSession {
             Self::HttpUnix {
                 path,
                 token,
+                timeout,
                 next_id,
                 ..
             } => {
@@ -866,7 +976,26 @@ impl ProtocolSession {
                 let frame = encode_jsonrpc_request(id, method, &params)?;
                 let body = String::from_utf8(frame)
                     .map_err(|err| CliError::usage(format!("JSON-RPC request not UTF-8: {err}")))?;
-                let (status, reply_body) = post_mcp_unix(path, token.as_deref(), &body)?;
+                let (status, reply_body) =
+                    post_mcp_unix_with_timeout(path, token.as_deref(), &body, *timeout)?;
+                check_http_status(method, status, &reply_body)?;
+                decode_jsonrpc_response(&reply_body, id)
+            }
+            #[cfg(windows)]
+            Self::HttpPipe {
+                path,
+                token,
+                timeout,
+                next_id,
+                ..
+            } => {
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                let frame = encode_jsonrpc_request(id, method, &params)?;
+                let body = String::from_utf8(frame)
+                    .map_err(|err| CliError::usage(format!("JSON-RPC request not UTF-8: {err}")))?;
+                let (status, reply_body) =
+                    post_mcp_pipe_with_timeout(path, token.as_deref(), &body, *timeout)?;
                 check_http_status(method, status, &reply_body)?;
                 decode_jsonrpc_response(&reply_body, id)
             }
@@ -958,11 +1087,21 @@ fn post_mcp(
     token: &str,
     body: &str,
 ) -> Result<(u16, String), CliError> {
+    post_mcp_with_timeout(addr, host, token, body, CONNECT_TIMEOUT)
+}
+
+fn post_mcp_with_timeout(
+    addr: SocketAddr,
+    host: &str,
+    token: &str,
+    body: &str,
+    io_timeout: Duration,
+) -> Result<(u16, String), CliError> {
     validate_bearer_token(token)?;
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|err| CliError::new(EXIT_IO, format!("connect {addr}: {err}")))?;
-    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     write_and_read_http_mcp(
         &mut stream,
         Some(host),
@@ -973,7 +1112,12 @@ fn post_mcp(
 }
 
 #[cfg(unix)]
-fn post_mcp_unix(path: &Path, token: Option<&str>, body: &str) -> Result<(u16, String), CliError> {
+fn post_mcp_unix_with_timeout(
+    path: &Path,
+    token: Option<&str>,
+    body: &str,
+    io_timeout: Duration,
+) -> Result<(u16, String), CliError> {
     use std::os::unix::net::UnixStream;
 
     // Re-check socket type and 0600 permissions on every request to avoid connect-time TOCTOU.
@@ -988,10 +1132,30 @@ fn post_mcp_unix(path: &Path, token: Option<&str>, body: &str) -> Result<(u16, S
     }
     let mut stream = UnixStream::connect(path)
         .map_err(|err| CliError::new(EXIT_IO, format!("connect {}: {err}", path.display())))?;
-    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     // Omit `Host` so `LiveAxBridge` substitutes its configured host for both Unix-only and dual listeners.
     write_and_read_http_mcp(&mut stream, None, token, body, &path.display().to_string())
+}
+
+#[cfg(windows)]
+fn post_mcp_pipe_with_timeout(
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+    io_timeout: Duration,
+) -> Result<(u16, String), CliError> {
+    if let Some(tok) = token {
+        validate_bearer_token(tok)?;
+    }
+    let mut stream = forma_ax::connect_named_pipe(path, io_timeout).map_err(|err| match err {
+        forma_kernel::FormaError::CapabilityDenied { .. } => {
+            CliError::new(EXIT_SECURITY, err.to_string())
+        }
+        other => CliError::new(EXIT_IO, other.to_string()),
+    })?;
+    // Omit `Host` so `LiveAxBridge` applies its local-IPC sentinel while enforcing Origin/Bearer.
+    write_and_read_http_mcp(&mut stream, None, token, body, path)
 }
 
 /// Execute `forma attach`: verify loopback address, perform `initialize`, then call MCP tool.
@@ -1380,5 +1544,143 @@ done
         let err_utf8 = post_mcp(addr_utf8, &host_utf8, "secret", "{}").unwrap_err();
         server_utf8.join().unwrap();
         assert_eq!(err_utf8.code, EXIT_SECURITY, "{err_utf8:?}");
+    }
+
+    #[test]
+    fn attach_windows_named_pipe_roundtrip() {
+        struct DuplexBuf {
+            read: std::io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+        }
+        impl Read for DuplexBuf {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.read.read(buf)
+            }
+        }
+        impl Write for DuplexBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target =
+            parse_target_args(&["--attach".into(), r"pipe://\\.\pipe\forma-ax-test".into()])
+                .unwrap();
+        assert_eq!(
+            target,
+            AttachTarget::NamedPipe {
+                path: r"\\.\pipe\forma-ax-test".into(),
+                token: None,
+            }
+        );
+
+        let remote_err = parse_target_args(&[
+            "--attach".into(),
+            r"pipe://\\evil\pipe\forma-ax-test".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(remote_err.code, EXIT_SECURITY);
+
+        let bad_tok = validate_bearer_token("secret\r\nX-Injected: 1").unwrap_err();
+        assert_eq!(bad_tok.code, EXIT_AUTH);
+
+        let http_reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 46\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"n\":\"Save\"}}";
+        let mut duplex = DuplexBuf {
+            read: std::io::Cursor::new(http_reply.to_vec()),
+            written: Vec::new(),
+        };
+        let req_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#;
+        let (status, body) =
+            write_and_read_http_mcp(&mut duplex, None, Some("secret"), req_body, "pipe").unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 46, "{body}");
+        let decoded = decode_jsonrpc_response(&body, 1).unwrap();
+        assert_eq!(decoded["n"], "Save", "{decoded}");
+        let req_text = String::from_utf8(duplex.written).unwrap();
+        assert!(
+            req_text.contains("Authorization: Bearer secret\r\n"),
+            "{req_text}"
+        );
+        assert!(!req_text.contains("Host:"), "{req_text}");
+
+        #[cfg(not(windows))]
+        {
+            let err = ProtocolSession::connect(&target)
+                .err()
+                .expect("expected pipe:// rejection on non-Windows");
+            assert_eq!(err.code, EXIT_USAGE);
+        }
+
+        #[cfg(windows)]
+        {
+            let pipe_name = format!(r"\\.\pipe\forma-ax-unit-{}", std::process::id());
+            let mut bridge = LiveAxBridge::from_config(forma_ax::LiveAxConfig {
+                tcp_addr: None,
+                unix_socket: None,
+                named_pipe: Some(pipe_name.clone()),
+                bearer_token: "pipe-secret".into(),
+                profile: SessionProfile::ReadOnly,
+            })
+            .unwrap();
+            assert_eq!(
+                bridge.named_pipe_name().as_deref(),
+                Some(pipe_name.as_str())
+            );
+
+            let graph = ReactiveGraph::new();
+            let mut engine = FrameEngine::new(Size {
+                width: 480.0,
+                height: 320.0,
+            });
+            let root = engine.create_node();
+            let btn = engine.create_node();
+            engine.insert_child(root, btn, InsertPos::Append).unwrap();
+            engine.register_ax(btn, Role::Button, "Save").unwrap();
+            engine.tick(&graph, root).unwrap();
+
+            let mut hitl = HitlLedger::new();
+            let mut actions = EmptyActions;
+            let mut ctx = AxContext {
+                graph: &graph,
+                engine: &mut engine,
+                root,
+                hitl: &mut hitl,
+                actions: &mut actions,
+            };
+
+            let pipe_ok = pipe_name.clone();
+            let pipe_bad = pipe_name.clone();
+            let client = thread::spawn(move || {
+                let good = AttachTarget::NamedPipe {
+                    path: pipe_ok,
+                    token: Some("pipe-secret".into()),
+                };
+                let result = send_tool_call(&good, TOOL_INSPECT_TREE, json!({}))?;
+                let bad = AttachTarget::NamedPipe {
+                    path: pipe_bad,
+                    token: Some("wrong".into()),
+                };
+                let auth_err = ProtocolSession::connect(&bad)
+                    .err()
+                    .expect("expected auth rejection for wrong token");
+                Ok::<_, CliError>((result, auth_err.code))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !client.is_finished() && Instant::now() < deadline {
+                let _ = bridge.poll_once(&mut ctx).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (result, bad_code) = client.join().unwrap().unwrap();
+            assert!(result.to_string().contains("Save"), "{result}");
+            assert_eq!(bad_code, EXIT_AUTH);
+
+            let crlf_err = post_mcp_pipe(&pipe_name, Some("tok\r\nX: 1"), "{}").unwrap_err();
+            assert_eq!(crlf_err.code, EXIT_AUTH);
+        }
     }
 }

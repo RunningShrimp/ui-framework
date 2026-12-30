@@ -6,6 +6,7 @@
 //! `windows-fluent2`/`android-m3-expressive`/`gnome-adwaita`/`harmonyos-mobile`/
 //! `harmonyos-pc`/`web-adaptive`),同时保留 `dlp-*` 历史别名兼容。
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -390,6 +391,8 @@ pub struct PackSpec {
     pub force_focus_ring: bool,
     /// 非主/非危险按钮是否用 `elevated` 底色(M3 / 高对比风格)。
     pub secondary_elevated: bool,
+    /// Unclamped wide-gamut / HDR colors keyed by canonical flat DTCG path (`SPEC-V4-06-R2`).
+    pub wide_colors: BTreeMap<String, crate::color::WideColor>,
 }
 
 impl PackSpec {
@@ -586,6 +589,7 @@ fn make_spec(
         idiom_pack: String::from(id),
         force_focus_ring,
         secondary_elevated,
+        wide_colors: BTreeMap::new(),
     }
 }
 
@@ -1345,6 +1349,7 @@ pub fn embedded_hmi_pack() -> PackSpec {
         idiom_pack: String::from("embedded-hmi"),
         force_focus_ring: true,
         secondary_elevated: true,
+        wide_colors: BTreeMap::new(),
     }
 }
 

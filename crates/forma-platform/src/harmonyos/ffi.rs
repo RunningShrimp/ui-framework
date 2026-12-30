@@ -6,15 +6,22 @@
 //! - `OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` CAPI 桥接(`SPEC-V3-03-R2`)。
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use forma_kernel::{FormaError, PixelBuffer};
 
 use crate::OpaqueWindowHandle;
 
-use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
+use crate::harmonyos::framebuffer::{
+    NativeRegionRect, OHOS_INVALID_TICK_SENTINEL, OhosFlushStats, OhosVsyncFfi,
+    abort_buffer_if_non_null, copy_rgba_damage_regions_by_stride, copy_rgba_rows_by_stride,
+    flush_with_damage_region,
+};
 use crate::harmonyos::ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
     scale_a11y_rect_to_px,
@@ -25,8 +32,7 @@ pub type OHNativeWindow = c_void;
 /// OHOS 原生窗口缓冲句柄(不透明)。
 pub type OHNativeWindowBuffer = c_void;
 
-/// `OH_NativeWindow_*` 成功码。
-pub const OH_NATIVE_WINDOW_SUCCESS: i32 = 0;
+pub(crate) use crate::harmonyos::framebuffer::OH_NATIVE_WINDOW_SUCCESS;
 /// `PROT_READ | PROT_WRITE`。
 pub const PROT_READ_WRITE: c_int = 0x3;
 /// `MAP_SHARED`。
@@ -58,12 +64,29 @@ pub unsafe fn window_handle_from_raw(ptr: *mut OHNativeWindow) -> Option<OpaqueW
     OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
 
-/// 请求缓冲、等待 `fence_fd`、映射并写入 RGBA 像素后提交。
+/// 请求缓冲、等待 `fence_fd`、映射并写入 RGBA 像素(可选局部脏区)后提交。
+///
+/// `PENDING-HARDWARE-OHOS`: 在三缓冲 `BufferQueue` 上,出队缓冲通常持有第 `N-3` 帧内容;
+/// 若无 buffer-age 追踪或滚动脏区并集,局部 CPU 上传可能保留 `N-2`/`N-1` 帧残留像素,
+/// 须在真机上复核(首帧与 resize 仍经 `PresentPlanner` 走整帧提交)。
 pub(crate) fn flush_frame(
     window: OpaqueWindowHandle,
     frame: &PixelBuffer,
+    damage: Option<&[NativeRegionRect]>,
     fence_timeout_ms: i32,
-) -> Result<(), FormaError> {
+) -> Result<OhosFlushStats, FormaError> {
+    let rect_buf: Vec<NativeRegionRect> = damage
+        .map(|raw| raw.iter().copied().filter(|r| r.w > 0 && r.h > 0).collect())
+        .unwrap_or_default();
+    if damage.is_some() && rect_buf.is_empty() {
+        return Ok(OhosFlushStats {
+            bytes_copied: 0,
+            rect_count: 0,
+            skipped: true,
+        });
+    }
+    let active_damage: Option<&[NativeRegionRect]> = damage.map(|_| rect_buf.as_slice());
+
     let native_window = window.addr() as *mut OHNativeWindow;
     let mut buffer: *mut OHNativeWindowBuffer = ptr::null_mut();
     let mut fence_fd: i32 = -1;
@@ -81,40 +104,74 @@ pub(crate) fn flush_frame(
         });
     }
 
+    let window_addr = native_window as usize;
+    let buffer_addr = buffer as usize;
+    let abort_cb = |win: usize, buf: usize| {
+        // SAFETY: `abort_buffer_if_non_null` checked `win != 0 && buf != 0` and forwards the
+        // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
+        // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
+        // `native_window` (valid while open) and the checked-out `buffer` from `RequestBuffer`
+        // above (neither flushed nor aborted yet).
+        unsafe {
+            OH_NativeWindow_NativeWindowAbortBuffer(
+                win as *mut OHNativeWindow,
+                buf as *mut OHNativeWindowBuffer,
+            )
+        }
+    };
+
     // 写入映射缓冲前必须先等待并关闭 fence_fd,确保上一个消费者已释放该缓冲。
     if let Err(err) = wait_and_close_fence(fence_fd, fence_timeout_ms) {
-        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
-        unsafe {
-            let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
-        }
+        let _ = abort_buffer_if_non_null(window_addr, buffer_addr, abort_cb);
         return Err(err);
     }
 
-    if let Err(err) = write_buffer(buffer, frame) {
-        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
-        unsafe {
-            let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
-        }
-        return Err(err);
-    }
-
-    let region = Region {
-        rectangles: ptr::null_mut(),
-        rect_number: 0,
-    };
     // fence_fd 已等待并关闭,必须向 FlushBuffer 传入 -1。
-    // SAFETY: `native_window` is valid while open, `buffer` is still checked out, and `region` signals full-frame present.
-    let status =
-        unsafe { OH_NativeWindow_NativeWindowFlushBuffer(native_window, buffer, -1, region) };
-    if status != OH_NATIVE_WINDOW_SUCCESS {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("FlushBuffer 失败({status})"),
-        });
-    }
-    Ok(())
+    flush_with_damage_region(
+        window_addr,
+        buffer_addr,
+        active_damage,
+        |rects| write_buffer(buffer, frame, rects),
+        |win, buf, rects| {
+            let mut local = rects.to_vec();
+            let region = if local.is_empty() {
+                Region {
+                    rectangles: ptr::null_mut(),
+                    rect_number: 0,
+                }
+            } else {
+                let Ok(rect_number) = i32::try_from(local.len()) else {
+                    return -1;
+                };
+                Region {
+                    rectangles: local.as_mut_ptr(),
+                    rect_number,
+                }
+            };
+            // SAFETY: `flush_or_abort_buffer` checked `win != 0 && buf != 0` and forwards the
+            // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
+            // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
+            // `native_window` (valid while open) and the checked-out `buffer`; `local` lives
+            // on the stack across the synchronous `OH_NativeWindow_NativeWindowFlushBuffer`
+            // call per `external_window.h`.
+            unsafe {
+                OH_NativeWindow_NativeWindowFlushBuffer(
+                    win as *mut OHNativeWindow,
+                    buf as *mut OHNativeWindowBuffer,
+                    -1,
+                    region,
+                )
+            }
+        },
+        abort_cb,
+    )
 }
 
-fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Result<(), FormaError> {
+fn write_buffer(
+    buffer: *mut OHNativeWindowBuffer,
+    frame: &PixelBuffer,
+    damage: Option<&[NativeRegionRect]>,
+) -> Result<usize, FormaError> {
     // SAFETY: `buffer` 由 `RequestBuffer` 返回且未 Abort/Flush。
     let handle_ptr = unsafe { OH_NativeWindow_GetBufferHandleFromNative(buffer) };
     if handle_ptr.is_null() {
@@ -149,7 +206,25 @@ fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Resul
     }
     // SAFETY: `mmap` succeeded for `map_len` writable bytes and `dst` is dropped before `munmap`.
     let dst = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), map_len) };
-    let copy_res = copy_rgba_rows_by_stride(&frame.rgba, frame.width, frame.height, dst, stride);
+    let copy_res = match damage {
+        None => copy_rgba_rows_by_stride(&frame.rgba, frame.width, frame.height, dst, stride)
+            .and_then(|()| {
+                (frame.width as usize)
+                    .checked_mul(frame.height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "OHOS 整帧字节数计算溢出".to_owned(),
+                    })
+            }),
+        Some(rects) => copy_rgba_damage_regions_by_stride(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            rects,
+            dst,
+            stride,
+        ),
+    };
     // SAFETY: `mapped` and `map_len` match the live `mmap` call above; `dst` is no longer used.
     unsafe { munmap(mapped, map_len) };
     copy_res
@@ -185,18 +260,8 @@ pub struct Region {
     pub rect_number: i32,
 }
 
-/// OHOS 原生矩形。
-#[repr(C)]
-pub struct Rect {
-    /// X 坐标。
-    pub x: i32,
-    /// Y 坐标。
-    pub y: i32,
-    /// 宽。
-    pub w: u32,
-    /// 高。
-    pub h: u32,
-}
+/// OHOS 原生矩形(与 [`NativeRegionRect`] 共享唯一 `#[repr(C)]` 定义)。
+pub use crate::harmonyos::framebuffer::NativeRegionRect as Rect;
 
 #[link(name = "native_window")]
 unsafe extern "C" {
@@ -264,21 +329,141 @@ unsafe extern "C" {
     ) -> *mut OHNativeWindow;
 }
 
-/// 探测给定 `OHNativeWindow` 是否满足 `VK_OHOS_SURFACE` 建面条件。
+const VK_MAX_EXTENSION_NAME_SIZE: usize = 256;
+const VK_SUCCESS: i32 = 0;
+const VK_INCOMPLETE: i32 = 5;
+const MAX_VULKAN_INSTANCE_EXTS: u32 = 4096;
+const VK_OHOS_SURFACE_EXT_NAME: &std::ffi::CStr = c"VK_OHOS_surface";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    // `u8` matches C `char` size/align (1/1) without platform signedness casts.
+    extension_name: [u8; VK_MAX_EXTENSION_NAME_SIZE],
+    #[allow(dead_code)]
+    spec_version: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VkExtensionProperties>() == 260);
+    assert!(std::mem::offset_of!(VkExtensionProperties, extension_name) == 0);
+    assert!(std::mem::offset_of!(VkExtensionProperties, spec_version) == 256);
+};
+
+type PfnVkCreateSurfaceOhos =
+    unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut u64) -> i32;
+type PfnVkEnumerateInstanceExtensionProperties =
+    unsafe extern "C" fn(*const c_char, *mut u32, *mut VkExtensionProperties) -> i32;
+
+struct DlHandleGuard(*mut c_void);
+
+impl Drop for DlHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `dlopen` and no loaded function pointer
+            // escapes `run_vulkan_ohos_probe`.
+            unsafe {
+                let _ = dlclose(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+static VULKAN_OHOS_PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+
+fn run_vulkan_ohos_probe() -> Result<(), String> {
+    // SAFETY: static NUL-terminated library name and verified `RTLD_LAZY` (1).
+    let raw = unsafe { dlopen(c"libvulkan.so".as_ptr(), RTLD_LAZY) };
+    if raw.is_null() {
+        return Err("libvulkan.so unavailable via dlopen".to_owned());
+    }
+    let guard = DlHandleGuard(raw);
+
+    // SAFETY: `guard.0` is non-null from `dlopen`; symbol names are static NUL-terminated C strings.
+    let create_surface: Option<PfnVkCreateSurfaceOhos> =
+        unsafe { load_sym(guard.0, c"vkCreateSurfaceOHOS") };
+    if create_surface.is_none() {
+        let reason = "libvulkan.so missing required surface creation symbol".to_owned();
+        return Err(reason);
+    }
+    // SAFETY: `guard.0` is non-null from `dlopen`; symbol name is a static NUL-terminated C string.
+    let enumerate: Option<PfnVkEnumerateInstanceExtensionProperties> =
+        unsafe { load_sym(guard.0, c"vkEnumerateInstanceExtensionProperties") };
+    let Some(enumerate) = enumerate else {
+        return Err("libvulkan.so missing vkEnumerateInstanceExtensionProperties".to_owned());
+    };
+
+    for _attempt in 0..2 {
+        let mut count: u32 = 0;
+        // SAFETY: `pLayerName` is NULL (allowed by Vulkan §4.2), `count` is a valid stack
+        // out-param, and `pProperties` is NULL to query extension count.
+        let count_rc = unsafe { enumerate(ptr::null(), &mut count, ptr::null_mut()) };
+        if count_rc != VK_SUCCESS {
+            return Err(format!(
+                "vkEnumerateInstanceExtensionProperties(count) failed rc={count_rc}"
+            ));
+        }
+        if count == 0 {
+            return Err(
+                "vkEnumerateInstanceExtensionProperties reported zero extensions".to_owned(),
+            );
+        }
+        if count > MAX_VULKAN_INSTANCE_EXTS {
+            return Err(format!(
+                "vkEnumerateInstanceExtensionProperties count {count} exceeds cap {MAX_VULKAN_INSTANCE_EXTS}"
+            ));
+        }
+        let mut props = vec![
+            VkExtensionProperties {
+                extension_name: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                spec_version: 0,
+            };
+            count as usize
+        ];
+        // SAFETY: `props` holds `count` (> 0) writable `VkExtensionProperties` matching the ABI
+        // statically asserted above.
+        let fill_rc = unsafe { enumerate(ptr::null(), &mut count, props.as_mut_ptr()) };
+        match fill_rc {
+            VK_SUCCESS => {
+                let written = props.len().min(count as usize);
+                let found = props[..written].iter().any(|p| {
+                    std::ffi::CStr::from_bytes_until_nul(&p.extension_name).ok()
+                        == Some(VK_OHOS_SURFACE_EXT_NAME)
+                });
+                return if found {
+                    Ok(())
+                } else {
+                    Err("VK_OHOS_surface instance extension not advertised".to_owned())
+                };
+            }
+            VK_INCOMPLETE => continue,
+            other => {
+                return Err(format!(
+                    "vkEnumerateInstanceExtensionProperties(list) failed rc={other}"
+                ));
+            }
+        }
+    }
+    Err("vkEnumerateInstanceExtensionProperties kept returning VK_INCOMPLETE".to_owned())
+}
+
+/// 经 `dlopen("libvulkan.so")` 与 `dlsym` 动态探测运行时是否具备 `VK_OHOS_surface` 能力。
 ///
-/// 当前未在 `forma-platform` 直接链接 Vulkan ICD;在真机管线接入前显式返回
-/// 错误以触发 [`crate::harmonyos::stage::HarmonySurfaceAdapter`] 自动回退
-/// `OH_NativeWindow` CPU 拷贝路径,严禁假成功黑屏。
+/// 严禁对 `libvulkan.so` 使用 `#[link]`,以免无 Vulkan 驱动的设备因 `DT_NEEDED` 加载失败。
+/// 探测结果通过进程级 [`OnceLock`] 缓存,并在返回前由 [`DlHandleGuard`] 释放句柄。
 pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), FormaError> {
     if native_window_ptr == 0 {
         return Err(FormaError::InvalidOperation {
-            reason: "VK_OHOS_SURFACE 探测收到空 native_window 句柄".to_owned(),
+            reason: "VK_OHOS_surface probe received null native_window handle".to_owned(),
         });
     }
-    Err(FormaError::InvalidOperation {
-        reason: "VK_OHOS_SURFACE 交换链尚待设备 Vulkan 驱动接线,自动回退 OH_NativeWindow CPU"
-            .to_owned(),
-    })
+    match VULKAN_OHOS_PROBE.get_or_init(run_vulkan_ohos_probe) {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(FormaError::InvalidOperation {
+            reason: msg.clone(),
+        }),
+    }
 }
 
 /// 从 `OH_ArkUI_SurfaceHolder` 查询底层 `OHNativeWindow` 并转为安全不透明句柄。
@@ -594,6 +779,148 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// OH_NativeVSync (SPEC-V4-01-R4)
+// ---------------------------------------------------------------------------
+
+/// `OH_NativeVSync` 不透明句柄。
+pub type OHNativeVSync = c_void;
+/// `OH_NativeVSync_RequestFrame` 单次回调签名。
+pub type OHNativeVSyncFrameCallback =
+    Option<unsafe extern "C" fn(timestamp: i64, data: *mut c_void)>;
+
+#[link(name = "native_vsync")]
+unsafe extern "C" {
+    /// 创建 `OH_NativeVSync` 实例（`length` 为不含 NUL 的字节长度）。
+    pub fn OH_NativeVSync_Create(name: *const c_char, length: u32) -> *mut OHNativeVSync;
+    /// 销毁 `OH_NativeVSync` 实例。
+    pub fn OH_NativeVSync_Destroy(native_vsync: *mut OHNativeVSync);
+    /// 请求下一次 VSync 单次回调。
+    pub fn OH_NativeVSync_RequestFrame(
+        native_vsync: *mut OHNativeVSync,
+        callback: OHNativeVSyncFrameCallback,
+        data: *mut c_void,
+    ) -> c_int;
+    /// 查询标称 VSync 刷新周期（纳秒）。
+    pub fn OH_NativeVSync_GetPeriod(native_vsync: *mut OHNativeVSync, period: *mut i64) -> c_int;
+}
+
+struct OwnedOhosVsync {
+    ptr: *mut OHNativeVSync,
+    pending_tick_ns: Arc<AtomicU64>,
+}
+
+// SAFETY: `OwnedOhosVsync` holds unique ownership of `ptr`, only accessed while holding
+// `OHOS_VSYNCS` mutex and destroyed only after removal and dropping the mutex guard.
+// `pending_tick_ns` is an `Arc<AtomicU64>`.
+unsafe impl Send for OwnedOhosVsync {}
+
+static OHOS_VSYNCS: OnceLock<Mutex<BTreeMap<u64, OwnedOhosVsync>>> = OnceLock::new();
+static NEXT_OHOS_VSYNC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn ohos_vsyncs() -> &'static Mutex<BTreeMap<u64, OwnedOhosVsync>> {
+    OHOS_VSYNCS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+unsafe extern "C" fn ohos_vsync_callback(timestamp: i64, data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: Each successful `OH_NativeVSync_RequestFrame` transfers one cloned
+    // `Arc<AtomicU64>` ownership into `data` for this single one-shot callback invocation.
+    let slot = unsafe { Arc::from_raw(data.cast::<AtomicU64>()) };
+    // Non-positive timestamps use OHOS_INVALID_TICK_SENTINEL (u64::MAX), strictly disjoint
+    // from 0 (empty) and 1..=i64::MAX (valid monotonic ns).
+    let encoded = if timestamp > 0 {
+        timestamp as u64
+    } else {
+        OHOS_INVALID_TICK_SENTINEL
+    };
+    slot.store(encoded, Ordering::Release);
+}
+
+fn ohos_vsync_create() -> u64 {
+    let name = c"forma_vsync";
+    // SAFETY: `name` is a valid NUL-terminated static C string and `11` is its exact byte length
+    // excluding NUL.
+    let ptr = unsafe { OH_NativeVSync_Create(name.as_ptr(), 11) };
+    if ptr.is_null() {
+        return 0;
+    }
+    let id = NEXT_OHOS_VSYNC_ID.fetch_add(1, Ordering::Relaxed);
+    let owned = OwnedOhosVsync {
+        ptr,
+        pending_tick_ns: Arc::new(AtomicU64::new(0)),
+    };
+    let mut table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    table.insert(id, owned);
+    id
+}
+
+fn ohos_vsync_destroy(handle: u64) {
+    let removed = {
+        let mut table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+        table.remove(&handle)
+    };
+    if let Some(owned) = removed {
+        // SAFETY: `owned` has been removed from `OHOS_VSYNCS` and the mutex guard is already
+        // dropped; `owned.ptr` is uniquely owned here. If OpenHarmony drops a pending callback
+        // during destroy without invoking it, that single `Arc<AtomicU64>` leaks once rather
+        // than risking a UAF.
+        unsafe { OH_NativeVSync_Destroy(owned.ptr) };
+    }
+}
+
+fn ohos_vsync_get_period_ns(handle: u64) -> Option<u64> {
+    let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = table.get(&handle)?;
+    let mut period: i64 = 0;
+    // SAFETY: `owned.ptr` is live while `table` mutex is held and `period` is a valid stack out-param.
+    let rc = unsafe { OH_NativeVSync_GetPeriod(owned.ptr, &mut period) };
+    (rc == 0 && period > 0).then_some(period as u64)
+}
+
+fn ohos_vsync_request_frame(handle: u64) -> i32 {
+    // Keep `OHOS_VSYNCS` locked across async callback registration so a concurrent destroy
+    // cannot free `owned.ptr` mid-call.
+    let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(owned) = table.get(&handle) else {
+        return -1;
+    };
+    let data = Arc::into_raw(Arc::clone(&owned.pending_tick_ns))
+        .cast_mut()
+        .cast::<c_void>();
+    // SAFETY: `owned.ptr` is live while `table` mutex is held, `ohos_vsync_callback` matches
+    // `OHNativeVSyncFrameCallback`, and ownership of `data` transfers to the callback on `rc == 0`.
+    let rc = unsafe { OH_NativeVSync_RequestFrame(owned.ptr, Some(ohos_vsync_callback), data) };
+    if rc != 0 {
+        // SAFETY: Registration failed, so the callback will never run; reclaim the cloned Arc.
+        drop(unsafe { Arc::from_raw(data.cast::<AtomicU64>()) });
+    }
+    rc
+}
+
+fn ohos_vsync_take_frame_ns(handle: u64) -> Option<u64> {
+    let slot = {
+        let table = ohos_vsyncs().lock().unwrap_or_else(PoisonError::into_inner);
+        table.get(&handle).map(|o| Arc::clone(&o.pending_tick_ns))
+    }?;
+    let raw = slot.swap(0, Ordering::AcqRel);
+    (raw != 0).then_some(raw)
+}
+
+/// 构造绑定真实 `OH_NativeVSync` CAPI 的 [`OhosVsyncFfi`] 函数表。
+pub(crate) fn native_vsync_ffi() -> OhosVsyncFfi {
+    OhosVsyncFfi {
+        create: ohos_vsync_create,
+        destroy: ohos_vsync_destroy,
+        get_period_ns: ohos_vsync_get_period_ns,
+        request_frame: ohos_vsync_request_frame,
+        take_frame_ns: ohos_vsync_take_frame_ns,
+        now_ns: crate::monotonic_now_ns,
+    }
+}
+
 /// 在 OHOS AppSpawn (`normal_hap`) 进程内运行单条 `harmonyos::ffi` 自检用例。
 ///
 /// 仅在非默认 feature `ohos-selftest` 下导出;返回 `1` = 通过、`0` = 失败、
@@ -662,12 +989,25 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
         role: 0,
         component_type: "Button".to_owned(),
         text: "ok".to_owned(),
+        states: 0,
         focused: false,
         enabled: true,
         checked: false,
         expanded: false,
         selected: false,
+        required: false,
+        readonly: false,
+        multiselectable: false,
+        invalid: false,
+        busy: false,
+        pressed: false,
+        indeterminate: false,
+        has_popup: false,
+        modal: false,
         rect: Some([10.0, 20.0, 100.0, 40.0]),
+        live_region: forma_kernel::LiveRegion::Off,
+        relations: Vec::new(),
+        agent_actions: Vec::new(),
     };
     // SAFETY: Passing null explicitly verifies the null-pointer rejection guards.
     let (win_res, sh_res, ime_res, a11y_res, a11y_scaled_res) = unsafe {
@@ -688,14 +1028,16 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
     {
         return Err("null IME/a11y guard did not return InvalidOperation");
     }
+    let null_probe = probe_vulkan_ohos_surface(0);
+    if !matches!(null_probe, Err(FormaError::InvalidOperation { .. })) {
+        return Err("null native_window probe did not return InvalidOperation");
+    }
+    let live_probe = probe_vulkan_ohos_surface(0x1000);
     if !matches!(
-        probe_vulkan_ohos_surface(0),
-        Err(FormaError::InvalidOperation { .. })
-    ) || !matches!(
-        probe_vulkan_ohos_surface(0x1000),
-        Err(FormaError::InvalidOperation { .. })
+        live_probe,
+        Ok(()) | Err(FormaError::InvalidOperation { .. })
     ) {
-        return Err("probe_vulkan_ohos_surface did not return InvalidOperation");
+        return Err("live native_window probe returned unexpected error kind");
     }
     Ok(())
 }
@@ -829,4 +1171,712 @@ mod tests {
     fn stride_and_buffer_dimension_validation_handles_alignment_edge_cases() {
         assert_eq!(selftest_stride_and_buffer_validation(), Ok(()));
     }
+}
+
+// ============================================================================
+// PC 2in1 懒加载绑定（ADR-008/018：`unsafe` 集中于 ffi.rs，`pc_ffi.rs` 保持全安全）。
+// 严禁对 libnative_window_manager.so / libudmf.so 使用 #[link]，以免 COMPAT_API=12
+// 在 API 12-14 移动端因 DT_NEEDED 缺失而导致 dlopen 失败。
+// ============================================================================
+
+const RTLD_LAZY: c_int = 1; // verified in sysroot dlfcn.h:12
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
+    if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
+        return None;
+    }
+    // SAFETY: 调用方保证 `handle` 为有效 `dlopen` 句柄且 `name` 为以 NUL 结尾的符号名。
+    let sym = unsafe { dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: 已校验 `size_of::<T>() == size_of::<*mut c_void>()`；aarch64-linux-ohos
+    // 上数据指针与 C 函数指针位宽和对齐一致，`sym` 为非空符号地址。
+    let func = unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) };
+    Some(func)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerRect {
+    pos_x: i32,
+    pos_y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerWindowProperties {
+    window_rect: WindowManagerRect,
+    drawable_rect: WindowManagerRect,
+    window_type: i32,
+    is_full_screen: bool,
+    is_layout_full_screen: bool,
+    focusable: bool,
+    touchable: bool,
+    brightness: f32,
+    is_keep_screen_on: bool,
+    is_privacy_mode: bool,
+    is_transparent: bool,
+    id: u32,
+    display_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowManagerAvoidArea {
+    top_rect: WindowManagerRect,
+    left_rect: WindowManagerRect,
+    right_rect: WindowManagerRect,
+    bottom_rect: WindowManagerRect,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<WindowManagerRect>() == 16);
+    assert!(std::mem::size_of::<WindowManagerAvoidArea>() == 64);
+    assert!(std::mem::size_of::<WindowManagerWindowProperties>() == 56);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, window_rect) == 0);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, drawable_rect) == 16);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, window_type) == 32);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_full_screen) == 36);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_layout_full_screen) == 37);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, focusable) == 38);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, touchable) == 39);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, brightness) == 40);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_keep_screen_on) == 44);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_privacy_mode) == 45);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, is_transparent) == 46);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, id) == 48);
+    assert!(std::mem::offset_of!(WindowManagerWindowProperties, display_id) == 52);
+};
+
+#[derive(Clone, Copy)]
+struct WindowManagerApi {
+    get_window_properties: unsafe extern "C" fn(i32, *mut WindowManagerWindowProperties) -> i32,
+    get_window_avoid_area: unsafe extern "C" fn(i32, i32, *mut WindowManagerAvoidArea) -> i32,
+}
+
+static WINDOW_MANAGER_API: OnceLock<Option<WindowManagerApi>> = OnceLock::new();
+
+fn window_manager_api() -> Result<&'static WindowManagerApi, FormaError> {
+    let cached = WINDOW_MANAGER_API.get_or_init(|| {
+        // SAFETY: 静态 NUL 结尾共享库名与有效 `RTLD_LAZY` 标志。
+        let handle = unsafe { dlopen(c"libnative_window_manager.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` 非空且来自 `dlopen`。
+        let get_window_properties =
+            unsafe { load_sym(handle, c"OH_WindowManager_GetWindowProperties") };
+        // SAFETY: `handle` 非空且来自 `dlopen`。
+        let get_window_avoid_area =
+            unsafe { load_sym(handle, c"OH_WindowManager_GetWindowAvoidArea") };
+        if let (Some(get_window_properties), Some(get_window_avoid_area)) =
+            (get_window_properties, get_window_avoid_area)
+        {
+            // 故意保持 handle 在进程生命周期内打开，使已解析的函数指针持续有效。
+            Some(WindowManagerApi {
+                get_window_properties,
+                get_window_avoid_area,
+            })
+        } else {
+            // SAFETY: 任一符号缺失时立即关闭未缓存的 handle，避免句柄泄漏。
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            None
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_WINDOW_MANAGER_EXT,
+            "libnative_window_manager.so unavailable (requires API 15+)",
+        )
+    })
+}
+
+pub(crate) fn pc_query_window_properties(
+    window_id: i32,
+) -> Result<crate::harmonyos::pc_ffi::OhosWindowProperties, FormaError> {
+    if window_id <= 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("window_id 非法({window_id})"),
+        });
+    }
+    let api = window_manager_api()?;
+    let mut raw = WindowManagerWindowProperties::default();
+    // SAFETY: `raw` 为栈上有效可写 `WindowManagerWindowProperties`，布局已由编译期断言校验。
+    let rc = unsafe { (api.get_window_properties)(window_id, &mut raw) };
+    if rc != 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OH_WindowManager_GetWindowProperties 失败 rc={rc}"),
+        });
+    }
+    Ok(crate::harmonyos::pc_ffi::OhosWindowProperties {
+        window_rect: crate::harmonyos::pc_ffi::OhosWindowRect {
+            pos_x: raw.window_rect.pos_x,
+            pos_y: raw.window_rect.pos_y,
+            width: raw.window_rect.width,
+            height: raw.window_rect.height,
+        },
+        drawable_rect: crate::harmonyos::pc_ffi::OhosWindowRect {
+            pos_x: raw.drawable_rect.pos_x,
+            pos_y: raw.drawable_rect.pos_y,
+            width: raw.drawable_rect.width,
+            height: raw.drawable_rect.height,
+        },
+        window_type: raw.window_type,
+        is_fullscreen: raw.is_full_screen,
+        is_layout_fullscreen: raw.is_layout_full_screen,
+        focusable: raw.focusable,
+        touchable: raw.touchable,
+        window_id: raw.id,
+        display_id: raw.display_id,
+    })
+}
+
+pub(crate) fn pc_query_window_avoid_area(
+    window_id: i32,
+    area_type: i32,
+) -> Result<crate::harmonyos::stage::HarmonySafeInsets, FormaError> {
+    if window_id <= 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("window_id 非法({window_id})"),
+        });
+    }
+    if !(0..=4).contains(&area_type) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("avoid area_type 非法({area_type})，期望 0..=4"),
+        });
+    }
+    let api = window_manager_api()?;
+    let mut raw = WindowManagerAvoidArea::default();
+    // SAFETY: `raw` 为栈上有效可写 `WindowManagerAvoidArea`，布局已由编译期断言校验。
+    let rc = unsafe { (api.get_window_avoid_area)(window_id, area_type, &mut raw) };
+    if rc != 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OH_WindowManager_GetWindowAvoidArea 失败 rc={rc}"),
+        });
+    }
+    Ok(crate::harmonyos::stage::HarmonySafeInsets {
+        top: raw.top_rect.height as f32,
+        right: raw.right_rect.width as f32,
+        bottom: raw.bottom_rect.height as f32,
+        left: raw.left_rect.width as f32,
+    })
+}
+
+#[repr(C)]
+struct OHUdmfData {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdmfRecord {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdsPlainText {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHUdsFileUri {
+    _private: [u8; 0],
+}
+
+#[derive(Clone, Copy)]
+struct UdmfFileUriApi {
+    record_add_file_uri: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsFileUri) -> c_int,
+    record_get_file_uri: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsFileUri) -> c_int,
+    uds_create: unsafe extern "C" fn() -> *mut OHUdsFileUri,
+    uds_destroy: unsafe extern "C" fn(*mut OHUdsFileUri),
+    uds_set_file_uri: unsafe extern "C" fn(*mut OHUdsFileUri, *const c_char) -> c_int,
+    uds_get_file_uri: unsafe extern "C" fn(*mut OHUdsFileUri) -> *const c_char,
+}
+
+#[derive(Clone, Copy)]
+struct UdmfApi {
+    data_create: unsafe extern "C" fn() -> *mut OHUdmfData,
+    data_destroy: unsafe extern "C" fn(*mut OHUdmfData),
+    data_add_record: unsafe extern "C" fn(*mut OHUdmfData, *mut OHUdmfRecord) -> c_int,
+    data_get_records: unsafe extern "C" fn(*mut OHUdmfData, *mut u32) -> *mut *mut OHUdmfRecord,
+    record_create: unsafe extern "C" fn() -> *mut OHUdmfRecord,
+    record_destroy: unsafe extern "C" fn(*mut OHUdmfRecord),
+    record_add_plain_text: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsPlainText) -> c_int,
+    record_get_plain_text: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsPlainText) -> c_int,
+    plain_text_create: unsafe extern "C" fn() -> *mut OHUdsPlainText,
+    plain_text_destroy: unsafe extern "C" fn(*mut OHUdsPlainText),
+    plain_text_set_content: unsafe extern "C" fn(*mut OHUdsPlainText, *const c_char) -> c_int,
+    plain_text_get_content: unsafe extern "C" fn(*mut OHUdsPlainText) -> *const c_char,
+    file_uri: Option<UdmfFileUriApi>,
+}
+
+static UDMF_API: OnceLock<Option<UdmfApi>> = OnceLock::new();
+
+fn udmf_api() -> Result<&'static UdmfApi, FormaError> {
+    let cached = UDMF_API.get_or_init(|| {
+        // SAFETY: 静态 NUL 结尾共享库名与有效 `RTLD_LAZY` 标志。
+        let handle = unsafe { dlopen(c"libudmf.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` 非空且来自 `dlopen`；所有符号签名对齐 sysroot udmf.h / uds.h。
+        let core = unsafe {
+            (
+                load_sym(handle, c"OH_UdmfData_Create"),
+                load_sym(handle, c"OH_UdmfData_Destroy"),
+                load_sym(handle, c"OH_UdmfData_AddRecord"),
+                load_sym(handle, c"OH_UdmfData_GetRecords"),
+                load_sym(handle, c"OH_UdmfRecord_Create"),
+                load_sym(handle, c"OH_UdmfRecord_Destroy"),
+                load_sym(handle, c"OH_UdmfRecord_AddPlainText"),
+                load_sym(handle, c"OH_UdmfRecord_GetPlainText"),
+                load_sym(handle, c"OH_UdsPlainText_Create"),
+                load_sym(handle, c"OH_UdsPlainText_Destroy"),
+                load_sym(handle, c"OH_UdsPlainText_SetContent"),
+                load_sym(handle, c"OH_UdsPlainText_GetContent"),
+            )
+        };
+        let (
+            Some(data_create),
+            Some(data_destroy),
+            Some(data_add_record),
+            Some(data_get_records),
+            Some(record_create),
+            Some(record_destroy),
+            Some(record_add_plain_text),
+            Some(record_get_plain_text),
+            Some(plain_text_create),
+            Some(plain_text_destroy),
+            Some(plain_text_set_content),
+            Some(plain_text_get_content),
+        ) = core
+        else {
+            // SAFETY: 核心 API 12+ 符号不完整时立即关闭句柄。
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            return None;
+        };
+
+        // API 13+ FileUri 符号原子加载：全齐为 Some，否则退化为仅支持纯文本。
+        // SAFETY: `handle` 非空且来自 `dlopen`；符号签名对齐 uds.h / udmf.h。
+        let file_uri = unsafe {
+            match (
+                load_sym(handle, c"OH_UdmfRecord_AddFileUri"),
+                load_sym(handle, c"OH_UdmfRecord_GetFileUri"),
+                load_sym(handle, c"OH_UdsFileUri_Create"),
+                load_sym(handle, c"OH_UdsFileUri_Destroy"),
+                load_sym(handle, c"OH_UdsFileUri_SetFileUri"),
+                load_sym(handle, c"OH_UdsFileUri_GetFileUri"),
+            ) {
+                (
+                    Some(record_add_file_uri),
+                    Some(record_get_file_uri),
+                    Some(uds_create),
+                    Some(uds_destroy),
+                    Some(uds_set_file_uri),
+                    Some(uds_get_file_uri),
+                ) => Some(UdmfFileUriApi {
+                    record_add_file_uri,
+                    record_get_file_uri,
+                    uds_create,
+                    uds_destroy,
+                    uds_set_file_uri,
+                    uds_get_file_uri,
+                }),
+                _ => None,
+            }
+        };
+
+        // 故意保持 handle 在进程生命周期内打开，使已解析的函数指针持续有效。
+        Some(UdmfApi {
+            data_create,
+            data_destroy,
+            data_add_record,
+            data_get_records,
+            record_create,
+            record_destroy,
+            record_add_plain_text,
+            record_get_plain_text,
+            plain_text_create,
+            plain_text_destroy,
+            plain_text_set_content,
+            plain_text_get_content,
+            file_uri,
+        })
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_UDMF_EXT,
+            "libudmf.so unavailable",
+        )
+    })
+}
+
+struct UdmfGuard<T> {
+    ptr: *mut T,
+    destroy: unsafe extern "C" fn(*mut T),
+}
+
+impl<T> Drop for UdmfGuard<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` 由对应 `*_Create` 分配且未移交/未重复销毁。
+            unsafe { (self.destroy)(self.ptr) };
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) fn pc_udmf_roundtrip_probe(
+    payload: &crate::harmonyos::desktop_2in1::UdmfDropPayload,
+) -> Result<crate::harmonyos::desktop_2in1::UdmfDropPayload, FormaError> {
+    payload.validate()?;
+    let api = udmf_api()?;
+    if !payload.uri_list.is_empty() && api.file_uri.is_none() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_UDMF_EXT,
+            "OH_UdsFileUri unavailable (requires API 13+)",
+        ));
+    }
+
+    // 声明顺序决定析构逆序：uds_out -> file_uris_in -> plain_texts_in -> records_in -> data。
+    // SAFETY: 调用已解析的 `OH_UdmfData_Create`，空指针立即报错。
+    let data_ptr = unsafe { (api.data_create)() };
+    if data_ptr.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_Create 返回空指针".to_owned(),
+        });
+    }
+    let data = UdmfGuard {
+        ptr: data_ptr,
+        destroy: api.data_destroy,
+    };
+    let mut records_in: Vec<UdmfGuard<OHUdmfRecord>> = Vec::new();
+    let mut plain_texts_in: Vec<UdmfGuard<OHUdsPlainText>> = Vec::new();
+    let mut file_uris_in: Vec<UdmfGuard<OHUdsFileUri>> = Vec::new();
+
+    if let Some(text) = &payload.text {
+        let c_text = CString::new(text.as_str()).map_err(|_| FormaError::InvalidOperation {
+            reason: "UDMF 纯文本包含内部 NUL 字节".to_owned(),
+        })?;
+        // SAFETY: `OH_UdsPlainText_Create` 配对 `plain_text_destroy`。
+        let pt_ptr = unsafe { (api.plain_text_create)() };
+        if pt_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdsPlainText_Create 返回空指针".to_owned(),
+            });
+        }
+        let pt = UdmfGuard {
+            ptr: pt_ptr,
+            destroy: api.plain_text_destroy,
+        };
+        // SAFETY: `pt.ptr` 与 `c_text.as_ptr()` 均有效且 NUL 结尾。
+        let set_rc = unsafe { (api.plain_text_set_content)(pt.ptr, c_text.as_ptr()) };
+        if set_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdsPlainText_SetContent 失败 rc={set_rc}"),
+            });
+        }
+        // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
+        let rec_ptr = unsafe { (api.record_create)() };
+        if rec_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
+            });
+        }
+        let rec = UdmfGuard {
+            ptr: rec_ptr,
+            destroy: api.record_destroy,
+        };
+        // PENDING-HARDWARE-OHOS: DevEco API 26 udmf.h 未注明 AddPlainText/AddRecord 是否接管所有权；
+        // 按 OpenHarmony shared_ptr C 封装语义保留输入句柄至读取完成并逆序销毁，须真机/HWASan 验证无双释。
+        // SAFETY: `rec.ptr` 与 `pt.ptr` 均有效。
+        let add_pt_rc = unsafe { (api.record_add_plain_text)(rec.ptr, pt.ptr) };
+        if add_pt_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfRecord_AddPlainText 失败 rc={add_pt_rc}"),
+            });
+        }
+        // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
+        let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+        if add_rec_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
+            });
+        }
+        records_in.push(rec);
+        plain_texts_in.push(pt);
+    }
+
+    if let Some(fu_api) = api.file_uri {
+        for uri in &payload.uri_list {
+            let c_uri = CString::new(uri.as_str()).map_err(|_| FormaError::InvalidOperation {
+                reason: "UDMF URI 包含内部 NUL 字节".to_owned(),
+            })?;
+            // SAFETY: `OH_UdsFileUri_Create` 配对 `uds_destroy`。
+            let fu_ptr = unsafe { (fu_api.uds_create)() };
+            if fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create 返回空指针".to_owned(),
+                });
+            }
+            let fu = UdmfGuard {
+                ptr: fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `fu.ptr` 与 `c_uri.as_ptr()` 均有效且 NUL 结尾。
+            let set_rc = unsafe { (fu_api.uds_set_file_uri)(fu.ptr, c_uri.as_ptr()) };
+            if set_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdsFileUri_SetFileUri 失败 rc={set_rc}"),
+                });
+            }
+            // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
+            let rec_ptr = unsafe { (api.record_create)() };
+            if rec_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
+                });
+            }
+            let rec = UdmfGuard {
+                ptr: rec_ptr,
+                destroy: api.record_destroy,
+            };
+            // PENDING-HARDWARE-OHOS: 同上，须真机确认 AddFileUri/AddRecord 析构无双释。
+            // SAFETY: `rec.ptr` 与 `fu.ptr` 均有效。
+            let add_fu_rc = unsafe { (fu_api.record_add_file_uri)(rec.ptr, fu.ptr) };
+            if add_fu_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfRecord_AddFileUri 失败 rc={add_fu_rc}"),
+                });
+            }
+            // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
+            let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+            if add_rec_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
+                });
+            }
+            records_in.push(rec);
+            file_uris_in.push(fu);
+        }
+    }
+
+    if payload.text.is_none() && payload.uri_list.is_empty() {
+        return Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
+            mime_types: payload.mime_types.clone(),
+            text: None,
+            uri_list: Vec::new(),
+            point: payload.point,
+        });
+    }
+
+    let mut count: u32 = 0;
+    // SAFETY: 返回的数组与元素指针均从 `data` 借用，绝不调用 Destroy/free。
+    let records = unsafe { (api.data_get_records)(data.ptr, &mut count) };
+    if records.is_null() || count == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_GetRecords 返回空结果".to_owned(),
+        });
+    }
+
+    let n = (count as usize).min(crate::harmonyos::desktop_2in1::MAX_UDMF_URIS.saturating_add(1));
+    let mut out_text: Option<String> = None;
+    let mut out_uris: Vec<String> = Vec::new();
+    for i in 0..n {
+        // SAFETY: `i < n <= count`，`records` 指向 `data` 持有的有效记录指针数组。
+        let rec = unsafe { *records.add(i) };
+        if rec.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfData_GetRecords 包含空记录指针".to_owned(),
+            });
+        }
+        if out_text.is_none() {
+            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
+            let out_pt_ptr = unsafe { (api.plain_text_create)() };
+            if out_pt_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsPlainText_Create(out) 返回空指针".to_owned(),
+                });
+            }
+            let out_pt = UdmfGuard {
+                ptr: out_pt_ptr,
+                destroy: api.plain_text_destroy,
+            };
+            // SAFETY: `rec` 与 `out_pt.ptr` 均有效。
+            if unsafe { (api.record_get_plain_text)(rec, out_pt.ptr) } == 0 {
+                // SAFETY: `out_pt.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_pt`。
+                let content_ptr = unsafe { (api.plain_text_get_content)(out_pt.ptr) };
+                if content_ptr.is_null() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "OH_UdsPlainText_GetContent 返回空指针".to_owned(),
+                    });
+                }
+                // SAFETY: `content_ptr` 非空且由 `out_pt` 借用，生命周期覆盖本次拷贝。
+                let text = unsafe { std::ffi::CStr::from_ptr(content_ptr) }
+                    .to_str()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: "OH_UdsPlainText_GetContent 返回非法 UTF-8".to_owned(),
+                    })?;
+                out_text = Some(text.to_owned());
+                continue;
+            }
+        }
+        if let Some(fu_api) = api.file_uri {
+            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
+            let out_fu_ptr = unsafe { (fu_api.uds_create)() };
+            if out_fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create(out) 返回空指针".to_owned(),
+                });
+            }
+            let out_fu = UdmfGuard {
+                ptr: out_fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `rec` 与 `out_fu.ptr` 均有效。
+            if unsafe { (fu_api.record_get_file_uri)(rec, out_fu.ptr) } == 0 {
+                // SAFETY: `out_fu.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_fu`。
+                let uri_ptr = unsafe { (fu_api.uds_get_file_uri)(out_fu.ptr) };
+                if uri_ptr.is_null() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "OH_UdsFileUri_GetFileUri 返回空指针".to_owned(),
+                    });
+                }
+                // SAFETY: `uri_ptr` 非空且由 `out_fu` 借用，生命周期覆盖本次拷贝。
+                let uri = unsafe { std::ffi::CStr::from_ptr(uri_ptr) }
+                    .to_str()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: "OH_UdsFileUri_GetFileUri 返回非法 UTF-8".to_owned(),
+                    })?;
+                out_uris.push(uri.to_owned());
+            }
+        }
+    }
+
+    let _ = (&records_in, &plain_texts_in, &file_uris_in, &data);
+    Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
+        mime_types: payload.mime_types.clone(),
+        text: out_text,
+        uri_list: out_uris,
+        point: payload.point,
+    })
+}
+
+static PASTEBOARD_LIB_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+fn pasteboard_lib_available() -> bool {
+    *PASTEBOARD_LIB_AVAILABLE.get_or_init(|| {
+        // SAFETY: static NUL-terminated library name with valid `RTLD_LAZY` flag (`PENDING-HARDWARE-OHOS`).
+        let handle = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
+        !handle.is_null()
+    })
+}
+
+/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
+pub(crate) fn ohos_read_pasteboard_payload() -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    let reason = if pasteboard_lib_available() {
+        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
+    } else {
+        "libpasteboard.so unavailable"
+    };
+    Err(forma_runtime::capability_denied(
+        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+        reason,
+    ))
+}
+
+/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
+pub(crate) fn ohos_write_pasteboard_payload(
+    _payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    let reason = if pasteboard_lib_available() {
+        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
+    } else {
+        "libpasteboard.so unavailable"
+    };
+    Err(forma_runtime::capability_denied(
+        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+        reason,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy loader (`OH_ArkUI_NodeContent`, SPEC-V4-06-R1)
+//
+// Follows WINDOW_MANAGER_API: keeps `dlopen` handle open for process lifetime
+// once all symbols resolve, and calls `dlclose` only on missing-symbol failure.
+// Never uses probe-only `DlHandleGuard` here.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct NodeContentApi {
+    add_node: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+    remove_node: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+}
+
+static NODE_CONTENT_API: OnceLock<Option<NodeContentApi>> = OnceLock::new();
+
+const ARKUI_ERROR_CODE_NO_ERROR: i32 = 0;
+
+fn node_content_api(ext: &'static str) -> Result<&'static NodeContentApi, FormaError> {
+    let cached = NODE_CONTENT_API.get_or_init(|| {
+        // SAFETY: Static NUL-terminated shared library name and valid `RTLD_LAZY` flag.
+        let handle = unsafe { dlopen(c"libace_ndk.z.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is non-null from `dlopen` above.
+        let add_node = unsafe { load_sym(handle, c"OH_ArkUI_NodeContent_AddNode") };
+        // SAFETY: `handle` is non-null from `dlopen` above.
+        let remove_node = unsafe { load_sym(handle, c"OH_ArkUI_NodeContent_RemoveNode") };
+        if let (Some(add_node), Some(remove_node)) = (add_node, remove_node) {
+            // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+            Some(NodeContentApi {
+                add_node,
+                remove_node,
+            })
+        } else {
+            // SAFETY: Close uncached handle when any required symbol is missing to avoid leaking.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            None
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            ext,
+            "libace_ndk.z.so OH_ArkUI_NodeContent symbols unavailable",
+        )
+    })
+}
+
+pub(crate) fn ohos_node_content_mount(ext: &'static str) -> Result<(), FormaError> {
+    let api = node_content_api(ext)?;
+    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
+    Err(forma_runtime::capability_denied(
+        ext,
+        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+    ))
+}
+
+pub(crate) fn ohos_node_content_sync(ext: &'static str) -> Result<(), FormaError> {
+    let api = node_content_api(ext)?;
+    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
+    Err(forma_runtime::capability_denied(
+        ext,
+        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+    ))
 }

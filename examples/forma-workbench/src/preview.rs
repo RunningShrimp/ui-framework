@@ -5,34 +5,45 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "full-showcase")]
 use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
+#[cfg(feature = "full-showcase")]
 use forma_design::schema::{FieldSchema, FormSchema};
 use forma_design::{ControlKind, ControlVisualState, TabsState, Theme};
+#[cfg(feature = "full-showcase")]
+use forma_kernel::ActionIntent;
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, ColorRole, EventType, FormaError, InputSource, Key,
-    ListenerId, PixelBuffer, ReactiveGraph, Rect, ResolvedTokenSet, Role, contrast_ratio,
+    AdaptiveEnvironment, ColorRole, EventType, FormaError, InputSource, Key, ListenerId,
+    PixelBuffer, ReactiveGraph, Rect, ResolvedTokenSet, Role, contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
 use forma_runtime::{CustomPaint, EngineInput, FrameEngine};
 #[cfg(feature = "ts")]
 use forma_runtime_ts::TsRuntime;
+#[cfg(feature = "full-showcase")]
 use forma_rust_dsl::context::ViewContext;
+#[cfg(feature = "full-showcase")]
 use forma_rust_dsl::form::FormController;
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
-use forma_rust_dsl::primitives::{CollectionView, Toggle};
+#[cfg(feature = "full-showcase")]
+use forma_rust_dsl::primitives::CollectionView;
+use forma_rust_dsl::primitives::Toggle;
 use forma_rust_dsl::view::{Align, Button, Checkbox, Element, Input, Justify, Radio, Text, View};
 use forma_rust_dsl::widgets::{
-    Accordion, AlertBanner, AutoForm, Badge, BadgeTone, Card, Chip, DataTable, Divider,
-    ModalDialog, ProgressBar, SearchInput, SegmentedControl, Select, Slider, Tabs, TreeNode,
-    TreeView,
+    Accordion, Card, SearchInput, Select, Slider, Tabs, TreeNode, TreeView,
+};
+#[cfg(feature = "full-showcase")]
+use forma_rust_dsl::widgets::{
+    AlertBanner, AutoForm, Badge, BadgeTone, Chip, DataTable, Divider, ModalDialog, ProgressBar,
+    SegmentedControl,
 };
 use serde_json::{Value, json};
 
-use crate::addons::{
-    AddonState, BrandMode, SUNSET_DTCG_JSON, ThemeMode, load_sunset_dtcg_pack, platform_slug,
-};
+use crate::addons::{AddonState, BrandMode, ThemeMode, platform_slug};
+#[cfg(feature = "full-showcase")]
+use crate::addons::{SUNSET_DTCG_JSON, load_sunset_dtcg_pack};
 use crate::catalog::{FrontendKind, UseCaseEntry};
 use crate::knobs::{KnobState, KnobValue};
 
@@ -511,6 +522,7 @@ impl PreviewViewport {
     /// # Errors
     /// Returns [`FormaError`] if ticking or rendering fails.
     pub fn wheel(&mut self, delta: f32) -> Result<(), FormaError> {
+        #[cfg(feature = "full-showcase")]
         if self.active_case.id == "collection-view-10k" {
             let cur = self.knobs.number_or("scroll_px", 0.0);
             let next = (cur + f64::from(delta)).clamp(0.0, 2400.0);
@@ -524,7 +536,10 @@ impl PreviewViewport {
                 },
             );
             self.sync_live_view()?;
-        } else if let Some(root) = self.mounted.as_ref().map(|m| m.root) {
+            self.action_log.push(format!("wheel:{delta:.1}"));
+            return self.render();
+        }
+        if let Some(root) = self.mounted.as_ref().map(|m| m.root) {
             let input = EngineInput {
                 event_type: EventType::Wheel,
                 source: InputSource::Human,
@@ -953,6 +968,7 @@ impl PreviewViewport {
             }) {
                 self.story_listeners.push(lid);
             }
+            #[cfg(feature = "full-showcase")]
             if self.active_case.id == "ai-agent-workspace"
                 && action.name.starts_with("hitl:approve:")
             {
@@ -983,6 +999,7 @@ impl PreviewViewport {
                     },
                 );
             }
+            #[cfg(feature = "full-showcase")]
             "modal-dialog" => {
                 let open = !self.knobs.bool_or("open", true);
                 self.knobs.set("open", KnobValue::Bool(open));
@@ -1192,6 +1209,7 @@ impl PreviewViewport {
         let text = tokens.get(ColorRole::Text);
         let muted = tokens.get(ColorRole::TextMuted);
         let accent = tokens.get(ColorRole::Accent);
+        #[cfg(feature = "full-showcase")]
         let on_accent = tokens.get(ColorRole::OnAccent);
         let border = tokens.get(ColorRole::Border);
         let rtl = self.addons.locale.is_rtl();
@@ -1390,6 +1408,7 @@ impl PreviewViewport {
                     .push(SearchInput::new("Filter Tokens", ""))
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "modal-dialog" => {
                 let title = self.knobs.string_or("title", "Publish Design Tokens?");
                 let open = self.knobs.bool_or("open", true);
@@ -1455,6 +1474,7 @@ impl PreviewViewport {
                     .push(tree)
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "collection-view-10k" => {
                 let scroll_px = self.knobs.number_or("scroll_px", 0.0) as f32;
                 let total = self.knobs.int_or("total_rows", 10_000).max(1) as usize;
@@ -1473,6 +1493,7 @@ impl PreviewViewport {
                 .scroll_offset(scroll_px)
                 .into()
             }
+            #[cfg(feature = "full-showcase")]
             "data-table-sortable" => {
                 let compact = self.knobs.bool_or("compact", false);
                 let sort_col = self.knobs.enum_index_or("sort_col", 0).min(3);
@@ -1538,6 +1559,7 @@ impl PreviewViewport {
                     )
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "feedback-and-progress" => {
                 let progress = self.knobs.number_or("progress", 0.68) as f32;
                 let tone_idx = self.knobs.enum_index_or("tone", 0).min(3);
@@ -1642,6 +1664,7 @@ impl PreviewViewport {
                 );
                 col.into()
             }
+            #[cfg(feature = "full-showcase")]
             "ergonomic-form-card" => {
                 let sec_idx = self.knobs.enum_index_or("section", 0).min(2);
                 let name = self.knobs.string_or("display_name", "Elena Vance");
@@ -1726,6 +1749,7 @@ impl PreviewViewport {
                     .push(card)
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "adaptive-design-gallery" => {
                 let show_anatomy = self.knobs.bool_or("show_anatomy", true);
                 let show_dtcg = self.knobs.bool_or("show_dtcg", true);
@@ -1833,6 +1857,7 @@ impl PreviewViewport {
                     .open(open)
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "data-table" => {
                 let compact = self.knobs.bool_or("compact", false);
                 let rows = vec![
@@ -1862,6 +1887,7 @@ impl PreviewViewport {
                     .push(Text::new("Body"))
                     .into()
             }
+            #[cfg(feature = "full-showcase")]
             "auto-form" => {
                 let submit_label = self.knobs.string_or("submit_label", "Submit").to_owned();
                 let schema = FormSchema {
@@ -1879,6 +1905,7 @@ impl PreviewViewport {
                     Err(e) => Text::new(format!("AutoForm error: {e}")).color(text).into(),
                 }
             }
+            #[cfg(feature = "full-showcase")]
             other => {
                 crate::preview_wave8b::build_wave8b_story(other, &self.knobs, compact_w, card_w)
                     .or_else(|| {
@@ -1903,6 +1930,10 @@ impl PreviewViewport {
                             .into()
                     })
             }
+            #[cfg(not(feature = "full-showcase"))]
+            _ => Element::column(gap)
+                .push(Text::new("Unknown story").color(text))
+                .into(),
         };
 
         let mut root = Element::column(gap)
@@ -1970,6 +2001,7 @@ fn wcag_grade(ratio: f32) -> &'static str {
     }
 }
 
+#[cfg(feature = "full-showcase")]
 fn order_label(order: ButtonOrder) -> &'static str {
     match order {
         ButtonOrder::PrimaryLeading => "PrimaryLeading",

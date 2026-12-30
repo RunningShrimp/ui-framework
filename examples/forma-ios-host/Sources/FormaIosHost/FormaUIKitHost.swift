@@ -67,6 +67,33 @@ public final class FormaTextRange: UITextRange {
     }
 }
 
+/// Concrete `UITextSelectionRect` backed by a synced `FormaTextRectEntry`.
+public final class FormaTextSelectionRect: UITextSelectionRect {
+    private let entryRect: CGRect
+    private let entryDirection: NSWritingDirection
+    private let entryContainsStart: Bool
+    private let entryContainsEnd: Bool
+
+    public init(entry: FormaTextRectEntry) {
+        self.entryRect = CGRect(
+            x: entry.rect.x,
+            y: entry.rect.y,
+            width: entry.rect.width,
+            height: entry.rect.height
+        )
+        self.entryDirection = entry.isRightToLeft ? .rightToLeft : .leftToRight
+        self.entryContainsStart = entry.containsStart
+        self.entryContainsEnd = entry.containsEnd
+        super.init()
+    }
+
+    public override var rect: CGRect { entryRect }
+    public override var writingDirection: NSWritingDirection { entryDirection }
+    public override var containsStart: Bool { entryContainsStart }
+    public override var containsEnd: Bool { entryContainsEnd }
+    public override var isVertical: Bool { false }
+}
+
 /// VoiceOver element bound to a `FormaAxNode` identifier and activation closure.
 public final class FormaAccessibilityElement: UIAccessibilityElement {
     public let nodeId: UInt64
@@ -108,6 +135,18 @@ public final class FormaMetalView: UIView, UITextInput {
     /// Optional override hook called when VoiceOver activates a projected node.
     public var onAccessibilityActivate: ((UInt64) -> Bool)?
 
+    /// Optional UniFFI bridge used for live `closestPosition(to:)` hit-testing, safe-area sync, and snapshots.
+    public var uniffiBridge: FormaUniffiBridge? {
+        didSet {
+            syncSafeArea()
+        }
+    }
+
+    /// Read-only view of the configured `CADisplayLink` frame-rate range.
+    public var displayLinkPreferredFrameRateRange: CAFrameRateRange? {
+        displayLink?.preferredFrameRateRange
+    }
+
     public let sceneId: String
     public let registry: FormaSceneRegistry
 
@@ -116,6 +155,7 @@ public final class FormaMetalView: UIView, UITextInput {
     private var reduceMotionObserver: NSObjectProtocol?
     private var pointerIds: [ObjectIdentifier: UInt64] = [:]
     private var nextPointerId: UInt64 = 1
+    private var lastLiveLabels: [UInt64: String] = [:]
 
     public var markedTextStyle: [NSAttributedString.Key: Any]?
     public weak var inputDelegate: (any UITextInputDelegate)?
@@ -218,8 +258,19 @@ public final class FormaMetalView: UIView, UITextInput {
         guard displayLink == nil else { return }
         let proxy = FormaDisplayLinkProxy(owner: self)
         let link = CADisplayLink(target: proxy, selector: #selector(FormaDisplayLinkProxy.handleDisplayLink(_:)))
+        Self.applyPreferredFrameRateRange(to: link)
         link.add(to: .main, forMode: .common)
         displayLink = link
+    }
+
+    /// Applies the ProMotion 60..=120Hz preferred range from `FormaDisplayLinkPacer`.
+    public static func applyPreferredFrameRateRange(to link: CADisplayLink) {
+        let range = FormaDisplayLinkPacer.preferredFrameRateRange
+        link.preferredFrameRateRange = CAFrameRateRange(
+            minimum: range.minimum,
+            maximum: range.maximum,
+            preferred: range.preferred
+        )
     }
 
     private func stopDisplayLink() {
@@ -254,6 +305,13 @@ public final class FormaMetalView: UIView, UITextInput {
             trailing: Double(isRtl ? raw.left : raw.right)
         )
         try? registry.setSafeArea(sceneId: sceneId, insets: insets)
+        // Forward unswapped physical edges to avoid double-swapping under RTL layout.
+        try? uniffiBridge?.setSafeArea(
+            top: Double(raw.top),
+            right: Double(raw.right),
+            bottom: Double(raw.bottom),
+            left: Double(raw.left)
+        )
     }
 
     private func syncEnvironment() {
@@ -329,6 +387,18 @@ public final class FormaMetalView: UIView, UITextInput {
                     if let custom = self.onAccessibilityActivate {
                         return custom(item.id)
                     }
+                    if let bridge = self.uniffiBridge {
+                        if (try? bridge.iosSurface.platformSupported()) == true {
+                            return (try? bridge.iosSurface.pushSemanticAction(
+                                nodeId: item.id,
+                                action: .press
+                            )) != nil
+                        }
+                        return (try? bridge.session.dispatchAxAction(
+                            nodeId: item.id,
+                            action: .press
+                        )) ?? false
+                    }
                     return (try? self.registry.activateAxNode(sceneId: self.sceneId, nodeId: item.id)) ?? false
                 }
             )
@@ -343,6 +413,19 @@ public final class FormaMetalView: UIView, UITextInput {
                 height: item.frame.height
             )
             element.accessibilityTraits = Self.uiTraits(from: item.traits)
+            // Advertise non-destructive agent actions as VoiceOver custom actions (metadata only).
+            let safeActions = item.agentActions.filter { $0.risk != 2 }
+            if !safeActions.isEmpty {
+                element.accessibilityCustomActions = safeActions.map { act in
+                    UIAccessibilityCustomAction(name: act.name) { _ in false }
+                }
+            }
+            if item.liveRegion != 0 && !item.label.isEmpty && lastLiveLabels[item.id] != item.label {
+                lastLiveLabels[item.id] = item.label
+                UIAccessibility.post(notification: .announcement, argument: item.label)
+            } else if item.liveRegion == 0 {
+                lastLiveLabels.removeValue(forKey: item.id)
+            }
             return element
         }
     }
@@ -550,27 +633,70 @@ public final class FormaMetalView: UIView, UITextInput {
     public func setBaseWritingDirection(_ writingDirection: NSWritingDirection, for range: UITextRange) {}
 
     public func firstRect(for range: UITextRange) -> CGRect {
-        .zero
+        let nsRange = (range as? FormaTextRange)?.nsRange ?? NSRange(location: 0, length: 0)
+        let rect = registry.resolvedFirstRect(sceneId: sceneId, utf16Range: nsRange)
+        return CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
     public func caretRect(for position: UITextPosition) -> CGRect {
-        .zero
+        let offset = (position as? FormaTextPosition)?.offset ?? 0
+        let rect = registry.resolvedCaretRect(sceneId: sceneId, utf16Offset: offset)
+        return CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
     public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
-        []
+        guard let formaRange = range as? FormaTextRange, !formaRange.isEmpty else {
+            return []
+        }
+        return registry
+            .resolvedSelectionRects(sceneId: sceneId, utf16Range: formaRange.nsRange)
+            .map(FormaTextSelectionRect.init(entry:))
     }
 
     public func closestPosition(to point: CGPoint) -> UITextPosition? {
-        endOfDocument
+        guard point.x.isFinite, point.y.isFinite else { return nil }
+        guard let snap = registry.scene(id: sceneId)?.textGeometry else {
+            return endOfDocument
+        }
+        if let bridge = uniffiBridge {
+            guard let offset = try? bridge.closestUtf16Offset(
+                nodeId: snap.nodeId,
+                text: snap.text,
+                x: Float(point.x),
+                y: Float(point.y)
+            ) else {
+                return nil
+            }
+            return FormaTextPosition(offset: offset)
+        }
+        if let offset = registry.resolvedClosestUtf16Offset(
+            sceneId: sceneId,
+            x: Double(point.x),
+            y: Double(point.y)
+        ) {
+            return FormaTextPosition(offset: offset)
+        }
+        return endOfDocument
     }
 
     public func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
-        range.end
+        guard let formaRange = range as? FormaTextRange else {
+            return nil
+        }
+        guard let pos = closestPosition(to: point) as? FormaTextPosition else {
+            return nil
+        }
+        let clamped = min(max(pos.offset, formaRange.startOffset), formaRange.endOffset)
+        return FormaTextPosition(offset: clamped)
     }
 
     public func characterRange(at point: CGPoint) -> UITextRange? {
-        nil
+        guard point.x.isFinite, point.y.isFinite,
+              let snap = registry.scene(id: sceneId)?.textGeometry,
+              let range = snap.characterUtf16Range(x: Double(point.x), y: Double(point.y)) else {
+            return nil
+        }
+        return FormaTextRange(nsRange: range)
     }
 }
 

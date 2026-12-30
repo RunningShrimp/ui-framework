@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use forma_design::MotionPhysicsTable;
 use forma_kernel::{
-    AxStates, CommandId, EventType, FormaError, Key, NodeId, NodeTable, PointerPrecision, Rect,
-    Role, is_anchor,
+    AxStates, ChromeHitZone, CommandId, EventType, FormaError, Key, NativeViewHitResult,
+    NativeViewSlot, NodeId, NodeTable, PointerPrecision, Rect, Role, WindowChromeSpec,
+    hit_test_native_views, is_anchor, rect_contains_point, resolve_chrome_hit_zone,
+    validate_native_view_slot,
 };
-use forma_layout::{Overflow, Point};
+use forma_layout::{Display, Overflow, Point};
 
-use super::{EngineInput, FrameEngine, OverlayEntry, OverlayKind};
+use super::{EngineInput, FrameEngine, OverlayEntry, OverlayKind, PointerHitTarget};
 use crate::geometry::GeometryIndex;
 use crate::input::{
     DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, GestureBinding, GestureOutcome,
@@ -77,7 +79,7 @@ impl FrameEngine {
             .any(|entry| self.is_node_within_subtree(target, entry.node))
     }
 
-    fn hit_test_in_geometry(
+    fn hit_test_overlay_only(
         &self,
         geom: &GeometryIndex,
         min_hit: f32,
@@ -88,15 +90,42 @@ impl FrameEngine {
                 return Some(hit);
             }
         }
-        self.input.hit_test(geom, &self.ax, min_hit, point)
+        None
     }
 
-    /// P0 指针命中(逆绘制序,优先探测浮层栈顶,再探主树 `GeometryIndex`)。
-    pub fn hit_test_scrolled(
+    /// Replace the engine's embedded [`NativeViewSlot`] list after validating each slot.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::StaleNode`] if any slot has `generation == 0`, or
+    /// [`FormaError::InvalidOperation`] for non-finite/negative geometry or excess occluders.
+    pub fn set_native_view_slots(&mut self, slots: Vec<NativeViewSlot>) -> Result<(), FormaError> {
+        for slot in &slots {
+            validate_native_view_slot(slot)?;
+        }
+        self.native_view_slots = slots;
+        Ok(())
+    }
+
+    /// Clear all registered embedded native view slots.
+    pub fn clear_native_view_slots(&mut self) {
+        self.native_view_slots.clear();
+    }
+
+    /// Owned snapshot of registered embedded native view slots (zero borrowed lifetimes).
+    #[must_use]
+    pub fn native_view_slots(&self) -> Vec<NativeViewSlot> {
+        self.native_view_slots.clone()
+    }
+
+    /// Hit-test floating UI overlays, embedded [`NativeViewSlot`]s, and main-tree UI nodes.
+    ///
+    /// Precedence: floating overlays > unoccluded visible native views > UI nodes (including
+    /// occluding UI over native views).
+    pub fn hit_test_with_native_views(
         &self,
         root: NodeId,
         point: Point<f32>,
-    ) -> Result<Option<NodeId>, FormaError> {
+    ) -> Result<Option<PointerHitTarget>, FormaError> {
         self.scene.tree.flags(root)?;
         let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
         let temp;
@@ -116,7 +145,259 @@ impl FrameEngine {
             temp = built;
             &temp
         };
-        Ok(self.hit_test_in_geometry(geom, min_hit, point))
+        if let Some(overlay_hit) = self.hit_test_overlay_only(geom, min_hit, point) {
+            return Ok(Some(PointerHitTarget::UiNode(overlay_hit)));
+        }
+        if let NativeViewHitResult::NativeView(view_id) =
+            hit_test_native_views(&self.native_view_slots, point.x, point.y)
+        {
+            return Ok(Some(PointerHitTarget::NativeView(view_id)));
+        }
+        Ok(self
+            .input
+            .hit_test(geom, &self.ax, min_hit, point)
+            .map(PointerHitTarget::UiNode))
+    }
+
+    /// P0 指针命中(逆绘制序,优先探测浮层栈顶,再探主树 `GeometryIndex`)。
+    ///
+    /// 命中未被 UI 遮挡的原生视图槽位时返回 `Ok(None)`。
+    pub fn hit_test_scrolled(
+        &self,
+        root: NodeId,
+        point: Point<f32>,
+    ) -> Result<Option<NodeId>, FormaError> {
+        Ok(match self.hit_test_with_native_views(root, point)? {
+            Some(PointerHitTarget::UiNode(node)) => Some(node),
+            Some(PointerHitTarget::NativeView(_)) | None => None,
+        })
+    }
+
+    fn is_chrome_node_visible(&self, node: NodeId, node_alpha: f32) -> bool {
+        if !node_alpha.is_finite() || node_alpha <= 0.0 {
+            return false;
+        }
+        // GeometryIndex::rebuild inserts Display::None nodes before skipping their children.
+        let mut cur = Some(node);
+        for _ in 0..256 {
+            let Some(n) = cur else {
+                break;
+            };
+            if self
+                .scene
+                .styles
+                .get(n)
+                .is_some_and(|s| s.display == Display::None)
+            {
+                return false;
+            }
+            cur = self.scene.tree.parent(n).ok().flatten();
+        }
+        true
+    }
+
+    fn chrome_node_rect(
+        &self,
+        node: NodeId,
+        world_rect: Rect,
+        clip_rect: Option<Rect>,
+        min_hit_px: f32,
+        expand_if_interactive: bool,
+    ) -> Option<Rect> {
+        let candidate =
+            if expand_if_interactive && self.ax.role(node).is_ok_and(Role::is_interactive) {
+                expand_hit_slop(world_rect, min_hit_px)
+            } else {
+                world_rect
+            };
+        if !candidate.x.is_finite()
+            || !candidate.y.is_finite()
+            || !candidate.width.is_finite()
+            || !candidate.height.is_finite()
+            || candidate.width <= 0.0
+            || candidate.height <= 0.0
+        {
+            return None;
+        }
+        match clip_rect {
+            Some(clip) => candidate.intersect(clip),
+            None => Some(candidate),
+        }
+    }
+
+    fn has_interactive_or_overlay_ancestor(&self, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        for _ in 0..256 {
+            let Some(n) = cur else {
+                return false;
+            };
+            if self.ax.role(n).is_ok_and(Role::is_interactive)
+                || self.overlay_stack.iter().any(|e| e.node == n)
+            {
+                return true;
+            }
+            cur = self.scene.tree.parent(n).ok().flatten();
+        }
+        false
+    }
+
+    /// Collect visible, unclipped, non-zero-opacity interactive hit rects (plus active overlay
+    /// subtrees via `overlay_geometry`) matching `hit_test_in_geometry` / `hit_test_overlay_entry`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `root` is invalid.
+    pub fn interactive_hit_rects(&self, root: NodeId) -> Result<Vec<Rect>, FormaError> {
+        self.scene.tree.flags(root)?;
+        let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
+        let temp;
+        let geom = if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
+            &self.geometry
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
+            );
+            temp = built;
+            &temp
+        };
+        let mut rects = Vec::new();
+        for entry in self.overlay_stack.iter().rev() {
+            let Ok(subtree) = self.scene.collect_subtree(entry.node) else {
+                continue;
+            };
+            let mut subtree_set = NodeTable::new();
+            for n in subtree {
+                subtree_set.insert(n, ());
+            }
+            let mut scratch = None;
+            let ogeom = self.overlay_geometry(entry.node, geom, &mut scratch);
+            for &node in ogeom.paint_order().iter().rev() {
+                if subtree_set.get(node).is_none() {
+                    continue;
+                }
+                let Some(ge) = ogeom.get(node) else {
+                    continue;
+                };
+                if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                    continue;
+                }
+                if let Some(rect) =
+                    self.chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                {
+                    rects.push(rect);
+                }
+            }
+        }
+        for &node in geom.paint_order().iter().rev() {
+            if !self.ax.role(node).is_ok_and(Role::is_interactive) {
+                continue;
+            }
+            let Some(ge) = geom.get(node) else {
+                continue;
+            };
+            if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                continue;
+            }
+            if let Some(rect) =
+                self.chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+            {
+                rects.push(rect);
+            }
+        }
+        Ok(rects)
+    }
+
+    /// Resolve chrome hit zone while skipping `Display::None`, zero-opacity, and clipped-out
+    /// nodes even when positioned above a visible interactive button or active overlay.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `root` is invalid.
+    pub fn resolve_chrome_hit(
+        &self,
+        root: NodeId,
+        spec: &WindowChromeSpec,
+        point: Point<f32>,
+    ) -> Result<ChromeHitZone, FormaError> {
+        self.scene.tree.flags(root)?;
+        let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
+        let temp;
+        let geom = if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
+            &self.geometry
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion,
+                &self.visual.opacity,
+                &self.scene.z_indices,
+            );
+            temp = built;
+            &temp
+        };
+        for entry in self.overlay_stack.iter().rev() {
+            let Ok(subtree) = self.scene.collect_subtree(entry.node) else {
+                continue;
+            };
+            let mut subtree_set = NodeTable::new();
+            for n in subtree {
+                subtree_set.insert(n, ());
+            }
+            let mut scratch = None;
+            let ogeom = self.overlay_geometry(entry.node, geom, &mut scratch);
+            for &node in ogeom.paint_order().iter().rev() {
+                if subtree_set.get(node).is_none() {
+                    continue;
+                }
+                let Some(ge) = ogeom.get(node) else {
+                    continue;
+                };
+                if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                    continue;
+                }
+                if self
+                    .chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                    .is_some_and(|r| rect_contains_point(r, point.x, point.y))
+                {
+                    return Ok(ChromeHitZone::Client);
+                }
+            }
+        }
+        // Scan paint order directly so invisible/clipped nodes above a visible button cannot mask it.
+        for &node in geom.paint_order().iter().rev() {
+            let Some(ge) = geom.get(node) else {
+                continue;
+            };
+            if !self.is_chrome_node_visible(node, ge.node_alpha) {
+                continue;
+            }
+            if !self.has_interactive_or_overlay_ancestor(node) {
+                continue;
+            }
+            if self
+                .chrome_node_rect(node, ge.world_rect, ge.clip_rect, min_hit, true)
+                .is_some_and(|r| rect_contains_point(r, point.x, point.y))
+            {
+                return Ok(ChromeHitZone::Client);
+            }
+        }
+        Ok(resolve_chrome_hit_zone(
+            spec,
+            forma_kernel::Size {
+                width: self.viewport.width,
+                height: self.viewport.height,
+            },
+            (point.x, point.y),
+            &[],
+        ))
     }
 
     fn hit_test_overlay_entry(
@@ -354,6 +635,7 @@ impl FrameEngine {
 
     /// 取消指定指针跟踪(供 `UiCommandExecutor::DragOp::Cancel` 复用)。
     pub(crate) fn cancel_pointer_event(&mut self, pointer_id: u32) {
+        let _ = self.input.take_captured(pointer_id);
         self.input.arena.cancel_pointer(pointer_id);
     }
     /// 取走自上次读取以来积攒的全部手势结果。
@@ -457,22 +739,32 @@ impl FrameEngine {
             return false;
         }
         let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
-        let hit = self
-            .hit_test_in_geometry(&self.geometry, min_hit, point)
-            .or_else(|| {
-                self.geometry
-                    .paint_order()
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&id| {
-                        let Some(entry) = self.geometry.get(id) else {
-                            return false;
-                        };
-                        entry.clip_rect.is_none_or(|c| rect_contains(c, point))
-                            && rect_contains(entry.world_rect, point)
+        let hit =
+            if let Some(overlay_hit) = self.hit_test_overlay_only(&self.geometry, min_hit, point) {
+                Some(overlay_hit)
+            } else if matches!(
+                hit_test_native_views(&self.native_view_slots, point.x, point.y),
+                NativeViewHitResult::NativeView(_)
+            ) {
+                return false;
+            } else {
+                self.input
+                    .hit_test(&self.geometry, &self.ax, min_hit, point)
+                    .or_else(|| {
+                        self.geometry
+                            .paint_order()
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&id| {
+                                let Some(entry) = self.geometry.get(id) else {
+                                    return false;
+                                };
+                                entry.clip_rect.is_none_or(|c| rect_contains(c, point))
+                                    && rect_contains(entry.world_rect, point)
+                            })
                     })
-            });
+            };
         let Some(node) = hit else {
             return false;
         };

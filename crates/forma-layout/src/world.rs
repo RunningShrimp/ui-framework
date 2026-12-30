@@ -18,6 +18,19 @@ use taffy::{
     compute_leaf_layout, compute_root_layout, round_layout,
 };
 
+/// 水平布局书写方向（`SPEC-V4-04-R4`）。
+///
+/// 注意：与 `forma_runtime::LayoutDirection::{Row, Column}`（Flex 主轴方向线协议枚举）正交；
+/// 同域导入两个 crate 时须显式限定 `forma_layout::LayoutDirection`。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum LayoutDirection {
+    /// 从左到右（默认；`padding.left`/`margin.left`/`border.left`/`inset.left` 为起始侧）。
+    #[default]
+    Ltr,
+    /// 从右到左（`left` 字段视作逻辑 `start`，`right` 字段视作逻辑 `end`，结果沿父容器宽镜像）。
+    Rtl,
+}
+
 /// 每节点布局风格表:内核 `NodeId` → Taffy `Style`。
 pub type StyleTable = NodeTable<Style>;
 
@@ -46,6 +59,9 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
+    /// 仅在 RTL 模式下记录本轮写入 `unrounded` 的节点集,避免脏重排二次镜像干净后代。
+    track_written: bool,
+    written_unrounded: RefCell<BTreeSet<NodeId>>,
     /// 多槽 LRU 兄弟链游标缓存:嵌套容器交替调用 `get_child_id` 时避免 O(N^2) 回扫且零堆分配。
     child_cursor: RefCell<[Option<(NodeId, usize, NodeId)>; CHILD_CURSOR_CAP]>,
     /// 遍历途中 `first_child()/next_sibling()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
@@ -105,9 +121,8 @@ impl LayoutWorld<'_, '_> {
         Some(cur)
     }
 
-    /// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。
-    ///
-    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。
+    /// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`, LTR)。
+    #[cfg(test)]
     pub fn compute_with_scale(
         &mut self,
         root: NodeId,
@@ -115,8 +130,29 @@ impl LayoutWorld<'_, '_> {
         available_h: f32,
         scale_factor: f32,
     ) -> Result<(), FormaError> {
+        self.compute_with_scale_and_direction(
+            root,
+            available_w,
+            available_h,
+            scale_factor,
+            LayoutDirection::Ltr,
+        )
+    }
+
+    /// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。
+    ///
+    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。
+    pub fn compute_with_scale_and_direction(
+        &mut self,
+        root: NodeId,
+        available_w: f32,
+        available_h: f32,
+        scale_factor: f32,
+        direction: LayoutDirection,
+    ) -> Result<(), FormaError> {
         self.tree.flags(root)?;
         self.broken.set(false);
+        self.written_unrounded.borrow_mut().clear();
         // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
         // set_unrounded_layout 写回(compute_cached_layout 不做这两件事)。
         compute_root_layout(
@@ -127,6 +163,9 @@ impl LayoutWorld<'_, '_> {
                 height: sanitize_available(available_h),
             },
         );
+        if direction == LayoutDirection::Rtl {
+            self.mirror_written_rtl(root);
+        }
         let scale = if scale_factor > 0.0 && scale_factor.is_finite() {
             scale_factor
         } else {
@@ -142,6 +181,40 @@ impl LayoutWorld<'_, '_> {
             return Err(FormaError::StaleNode);
         }
         Ok(())
+    }
+
+    /// 仅对本轮新写入 `unrounded` 的节点执行单遍水平镜像与逻辑边距互换。
+    fn mirror_written_rtl(&mut self, root: NodeId) {
+        let written: Vec<NodeId> = self.written_unrounded.borrow().iter().copied().collect();
+        for node in written {
+            if self.style_ref(node).display == Display::None {
+                continue;
+            }
+            let Some(mut layout) = self.cache.unrounded.get(node).copied() else {
+                continue;
+            };
+            core::mem::swap(&mut layout.padding.left, &mut layout.padding.right);
+            core::mem::swap(&mut layout.border.left, &mut layout.border.right);
+            core::mem::swap(&mut layout.margin.left, &mut layout.margin.right);
+            if node != root {
+                let parent = match self.tree.parent(node) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        self.broken.set(true);
+                        None
+                    }
+                };
+                if let Some(parent) = parent
+                    && let Some(parent_w) = self.cache.unrounded.get(parent).map(|p| p.size.width)
+                    && parent_w.is_finite()
+                    && layout.location.x.is_finite()
+                    && layout.size.width.is_finite()
+                {
+                    layout.location.x = parent_w - layout.location.x - layout.size.width;
+                }
+            }
+            self.cache.unrounded.insert(node, layout);
+        }
     }
 }
 
@@ -201,9 +274,11 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: TaffyNodeId, layout: &Layout) {
-        self.cache
-            .unrounded
-            .insert(self.kernel_id(node_id), *layout);
+        let kernel_id = self.kernel_id(node_id);
+        if self.track_written {
+            self.written_unrounded.borrow_mut().insert(kernel_id);
+        }
+        self.cache.unrounded.insert(kernel_id, *layout);
     }
 
     fn compute_child_layout(&mut self, node_id: TaffyNodeId, inputs: LayoutInput) -> LayoutOutput {
@@ -579,6 +654,20 @@ pub fn run_layout_with_text(
     )
 }
 
+/// 对根执行一次指定书写方向的完整布局（`SPEC-V4-04-R4`）。
+pub fn run_layout_with_direction(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    cache: &mut LayoutCacheTable,
+    direction: LayoutDirection,
+) -> Result<(), FormaError> {
+    run_layout_with_text_dpr_dir(
+        tree, root, viewport, styles, cache, None, None, 1.0, direction,
+    )
+}
+
 /// 同 [`run_layout_with_text`],另按 `scale_factor` 对最终布局执行 DPR 对齐取整。
 ///
 /// `scale_factor > 0.0 && scale_factor.is_finite()` 时将位置与尺寸对齐至
@@ -595,30 +684,118 @@ pub fn run_layout_with_text_dpr(
     dirty_roots: Option<&[NodeId]>,
     scale_factor: f32,
 ) -> Result<(), FormaError> {
+    run_layout_with_text_dpr_dir(
+        tree,
+        root,
+        viewport,
+        styles,
+        cache,
+        leaf_bridge,
+        dirty_roots,
+        scale_factor,
+        LayoutDirection::Ltr,
+    )
+}
+
+/// Add finite non-negative pixel insets `(top, right, bottom, left)` onto `style.padding`,
+/// resolving authored percentage padding against `viewport.width` per CSS box-model rules.
+///
+/// If `style.box_sizing == taffy::BoxSizing::ContentBox` and an explicit fixed width/height
+/// is set, leaves `box_sizing` intact and subtracts the added insets from the fixed dimension
+/// (clamped at `0.0`) so the root outer box stays pinned to the viewport.
+///
+/// # Physical edge contract under RTL
+/// Hardware `left`/`right` insets are physical screen edges. Because [`LayoutDirection::Rtl`]
+/// swaps `layout.padding.left`/`right` in `mirror_written_rtl`, callers invoking
+/// [`run_layout_with_text_dpr_dir`] with [`LayoutDirection::Rtl`] MUST swap `(left, right)`
+/// into `(top, left, bottom, right)` so physical hardware cutouts/hinges never mirror.
+pub fn add_root_inset_padding(
+    style: &mut Style,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+    viewport: Size<f32>,
+) {
+    use taffy::{BoxSizing, Dimension, LengthPercentage, ResolveOrZero};
+
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let add_t = sanitize(top);
+    let add_r = sanitize(right);
+    let add_b = sanitize(bottom);
+    let add_l = sanitize(left);
+    let ctx = viewport.width.is_finite().then_some(viewport.width);
+
+    let base_t = style.padding.top.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_r = style.padding.right.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_b = style.padding.bottom.resolve_or_zero(ctx, |_, _| 0.0);
+    let base_l = style.padding.left.resolve_or_zero(ctx, |_, _| 0.0);
+
+    style.padding.top = LengthPercentage::length(base_t + add_t);
+    style.padding.right = LengthPercentage::length(base_r + add_r);
+    style.padding.bottom = LengthPercentage::length(base_b + add_b);
+    style.padding.left = LengthPercentage::length(base_l + add_l);
+
+    if style.box_sizing == BoxSizing::ContentBox {
+        if let Some(fixed_w) = style.size.width.into_option() {
+            style.size.width = Dimension::length((fixed_w - add_l - add_r).max(0.0));
+        }
+        if let Some(fixed_h) = style.size.height.into_option() {
+            style.size.height = Dimension::length((fixed_h - add_t - add_b).max(0.0));
+        }
+    }
+}
+
+/// 同 [`run_layout_with_text_dpr`],另支持 `LayoutDirection::{Ltr, Rtl}` 水平镜像（`SPEC-V4-04-R4`）。
+///
+/// 切换 `direction` 时自动全量失效缓存；同方向脏重排仅镜像本轮写入节点，不重复翻转干净后代。
+#[allow(clippy::too_many_arguments)]
+pub fn run_layout_with_text_dpr_dir(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    cache: &mut LayoutCacheTable,
+    leaf_bridge: Option<&mut dyn LeafTextBridge>,
+    dirty_roots: Option<&[NodeId]>,
+    scale_factor: f32,
+    direction: LayoutDirection,
+) -> Result<(), FormaError> {
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
 
+    let direction_changed = cache.last_direction != Some(direction);
     match dirty_roots {
-        Some(roots) => {
+        Some(roots) if !direction_changed => {
             let dirty_set = collect_dirty_nodes(tree, roots);
             for &id in &dirty_set {
                 cache.measure_clear(id);
             }
         }
-        None => {
+        _ => {
             cache.clear();
         }
-    };
+    }
+    // Re-set after `cache.clear()` in both branches so subsequent dirty reruns see the active direction.
+    cache.last_direction = Some(direction);
     let mut world = LayoutWorld {
         tree,
         styles,
         default_style: Style::default(),
         cache,
         leaf_bridge,
+        track_written: direction == LayoutDirection::Rtl,
+        written_unrounded: RefCell::new(BTreeSet::new()),
         child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
         broken: Cell::new(false),
     };
-    world.compute_with_scale(root, viewport.width, viewport.height, scale_factor)
+    world.compute_with_scale_and_direction(
+        root,
+        viewport.width,
+        viewport.height,
+        scale_factor,
+        direction,
+    )
 }
 
 #[cfg(test)]
@@ -935,6 +1112,14 @@ mod tests {
                     line_height_px: None,
                     spans: alloc::vec::Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
             fn measure(&mut self, leaf: &crate::LeafText, _available: Option<f32>) -> (f32, f32) {
@@ -1009,6 +1194,14 @@ mod tests {
                     line_height_px: None,
                     spans: alloc::vec::Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
             fn measure(&mut self, _leaf: &crate::LeafText, available: Option<f32>) -> (f32, f32) {
@@ -1202,6 +1395,8 @@ mod tests {
             default_style: Style::default(),
             cache: &mut cache,
             leaf_bridge: None,
+            track_written: false,
+            written_unrounded: RefCell::new(BTreeSet::new()),
             child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
             broken: Cell::new(false),
         };
@@ -1271,6 +1466,8 @@ mod tests {
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
+                track_written: false,
+                written_unrounded: RefCell::new(BTreeSet::new()),
                 child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
@@ -1301,6 +1498,8 @@ mod tests {
                 default_style: Style::default(),
                 cache: &mut cache,
                 leaf_bridge: None,
+                track_written: false,
+                written_unrounded: RefCell::new(BTreeSet::new()),
                 child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
                 broken: Cell::new(false),
             };
@@ -1386,6 +1585,8 @@ mod tests {
             default_style: Style::default(),
             cache: &mut cache,
             leaf_bridge: None,
+            track_written: false,
+            written_unrounded: RefCell::new(BTreeSet::new()),
             child_cursor: RefCell::new([None; CHILD_CURSOR_CAP]),
             broken: Cell::new(false),
         };
@@ -1494,6 +1695,14 @@ mod tests {
                     line_height_px: None,
                     spans: Vec::new(),
                     multiline: false,
+                    align: crate::LeafTextAlign::Start,
+                    overflow: crate::LeafTextOverflow::Clip,
+                    max_lines: None,
+                    italic: false,
+                    font_family: crate::LeafFontFamily::EmbeddedNotoSans,
+                    scale_factor: 1.0,
+                    direction: crate::LeafTextDirection::Auto,
+                    locale: None,
                 })
             }
 
@@ -1542,5 +1751,175 @@ mod tests {
             assert!(l.size.width.is_finite() && l.size.width >= 0.0);
             assert!(l.size.height.is_finite() && l.size.height >= 0.0);
         }
+    }
+
+    #[test]
+    fn rtl_layout_mirrors_flex_grid_block_and_logical_insets() {
+        use taffy::prelude::FromLength;
+        let viewport = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+
+        // Flex Column with narrow FlexStart child (40px in 200px) lands at x=160.
+        let mut col_tree = NodeArena::new();
+        let mut col_styles = StyleTable::new();
+        let col_root = col_tree.create_node();
+        col_styles.insert(
+            col_root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: Some(taffy::AlignItems::FlexStart),
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        );
+        let col_child = leaf(&mut col_tree, col_root, &mut col_styles, 40.0, 20.0);
+        let mut col_cache = LayoutCacheTable::new();
+        run_layout_with_direction(
+            &col_tree,
+            col_root,
+            viewport,
+            &col_styles,
+            &mut col_cache,
+            LayoutDirection::Rtl,
+        )
+        .unwrap();
+        assert_eq!(col_cache.final_layout(col_child).unwrap().location.x, 160.0);
+
+        // Display::Grid 2-column (50px, 100px in 200px) mirrors to x=150 and x=50.
+        let mut g_tree = NodeArena::new();
+        let mut g_styles = StyleTable::new();
+        let g_root = g_tree.create_node();
+        g_styles.insert(
+            g_root,
+            Style {
+                display: Display::Grid,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(60.0),
+                },
+                grid_template_columns: alloc::vec![
+                    taffy::GridTemplateComponent::Single(taffy::TrackSizingFunction::from_length(
+                        50.0_f32
+                    )),
+                    taffy::GridTemplateComponent::Single(taffy::TrackSizingFunction::from_length(
+                        100.0_f32
+                    )),
+                ],
+                ..Style::default()
+            },
+        );
+        let g0 = g_tree.create_node();
+        let g1 = g_tree.create_node();
+        g_tree.insert_child(g_root, g0, InsertPos::Append).unwrap();
+        g_tree.insert_child(g_root, g1, InsertPos::Append).unwrap();
+        g_styles.insert(g0, Style::default());
+        g_styles.insert(g1, Style::default());
+        let mut g_cache = LayoutCacheTable::new();
+        run_layout_with_direction(
+            &g_tree,
+            g_root,
+            viewport,
+            &g_styles,
+            &mut g_cache,
+            LayoutDirection::Rtl,
+        )
+        .unwrap();
+        assert_eq!(g_cache.final_layout(g0).unwrap().location.x, 150.0);
+        assert_eq!(g_cache.final_layout(g1).unwrap().location.x, 50.0);
+
+        // Display::Block mirrors child box with asymmetric horizontal margin/padding.
+        let mut b_tree = NodeArena::new();
+        let mut b_styles = StyleTable::new();
+        let b_root = b_tree.create_node();
+        b_styles.insert(
+            b_root,
+            Style {
+                display: Display::Block,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(80.0),
+                },
+                padding: taffy::Rect {
+                    left: taffy::LengthPercentage::length(10.0),
+                    right: taffy::LengthPercentage::length(30.0),
+                    top: taffy::LengthPercentage::length(0.0),
+                    bottom: taffy::LengthPercentage::length(0.0),
+                },
+                ..Style::default()
+            },
+        );
+        let b_child = leaf(&mut b_tree, b_root, &mut b_styles, 50.0, 20.0);
+        let mut b_cache = LayoutCacheTable::new();
+        run_layout_with_direction(
+            &b_tree,
+            b_root,
+            viewport,
+            &b_styles,
+            &mut b_cache,
+            LayoutDirection::Rtl,
+        )
+        .unwrap();
+        let b_root_l = b_cache.final_layout(b_root).unwrap();
+        assert_eq!(b_root_l.padding.left, 30.0);
+        assert_eq!(b_root_l.padding.right, 10.0);
+        assert_eq!(b_cache.final_layout(b_child).unwrap().location.x, 140.0);
+    }
+
+    #[test]
+    fn add_root_inset_padding_resolves_percent_and_preserves_border_box() {
+        let viewport = Size {
+            width: 400.0,
+            height: 800.0,
+        };
+        let mut border_box = Style {
+            size: Size {
+                width: Dimension::length(400.0),
+                height: Dimension::length(800.0),
+            },
+            padding: taffy::Rect {
+                left: taffy::LengthPercentage::percent(0.05),
+                right: taffy::LengthPercentage::length(10.0),
+                top: taffy::LengthPercentage::percent(0.025),
+                bottom: taffy::LengthPercentage::length(4.0),
+            },
+            ..Style::default()
+        };
+        add_root_inset_padding(&mut border_box, 44.0, 8.0, 300.0, 12.0, viewport);
+        assert_eq!(border_box.size.width.into_option(), Some(400.0));
+        assert_eq!(border_box.size.height.into_option(), Some(800.0));
+        assert_eq!(
+            border_box.padding.left,
+            taffy::LengthPercentage::length(32.0)
+        );
+        assert_eq!(
+            border_box.padding.right,
+            taffy::LengthPercentage::length(18.0)
+        );
+        assert_eq!(
+            border_box.padding.top,
+            taffy::LengthPercentage::length(54.0)
+        );
+        assert_eq!(
+            border_box.padding.bottom,
+            taffy::LengthPercentage::length(304.0)
+        );
+
+        let mut content_box = Style {
+            box_sizing: taffy::BoxSizing::ContentBox,
+            size: Size {
+                width: Dimension::length(400.0),
+                height: Dimension::length(800.0),
+            },
+            ..Style::default()
+        };
+        add_root_inset_padding(&mut content_box, 44.0, 8.0, 300.0, 12.0, viewport);
+        assert_eq!(content_box.size.width.into_option(), Some(380.0));
+        assert_eq!(content_box.size.height.into_option(), Some(456.0));
     }
 }

@@ -284,6 +284,18 @@ impl MountedApp {
         self.engine.theme()
     }
 
+    /// 焦点文本域的 P7 输入法光标矩形(世界逻辑 px, `SPEC-V4-05-R1`)。
+    #[must_use]
+    pub fn ime_cursor_rect(&self) -> Option<forma_runtime::ImeCursorRect> {
+        self.engine.ime_cursor_rect()
+    }
+
+    /// 当前宿主诊断快照(CPU/场景水位与末帧耗时, `SPEC-V4-05-R1`)。
+    #[must_use]
+    pub fn host_diagnostics(&self, render_level: u8) -> forma_runtime::HostDiagnostics {
+        self.engine.host_diagnostics(render_level)
+    }
+
     /// 只读访问底层 [`ReactiveGraph`]。
     #[must_use]
     pub const fn graph(&self) -> &ReactiveGraph {

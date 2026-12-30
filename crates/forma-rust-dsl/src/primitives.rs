@@ -160,7 +160,11 @@ impl RichEditor {
             .padding(8.0)
             .height(self.height)
             .clip()
-            .push(Text::new(self.value.clone()).color(Input::TEXT))
+            .push(
+                Text::new(self.value.clone())
+                    .color(Input::TEXT)
+                    .multiline(true),
+            )
     }
 }
 
@@ -555,5 +559,72 @@ mod tests {
             track.control_kind,
             Some(ControlKind::Switch { checked: true })
         ));
+    }
+
+    #[test]
+    fn rich_editor_mounts_multiline_true_across_mount_and_diff() {
+        let graph = forma_kernel::ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 200.0,
+        });
+        let v1 = View::from(RichEditor::new("notes", "line1\nline2"));
+        let mut mounted = crate::mount::mount(&mut engine, None, &v1).unwrap();
+        let editor_node = mounted.root;
+        let children = engine.tree().children(editor_node).unwrap();
+        let text_leaf = children[0];
+        let _ = engine.tick(&graph, mounted.root).unwrap();
+        engine.set_focus(Some(editor_node)).unwrap();
+        engine.set_text_caret(text_leaf, "line1\nline2".len());
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[forma_runtime::EngineInput {
+                    event_type: forma_kernel::EventType::KeyDown,
+                    source: forma_kernel::InputSource::Human,
+                    at: forma_layout::Point { x: 0.0, y: 0.0 },
+                    delta: 0.0,
+                    key: Some(forma_kernel::Key::Enter),
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            engine.leaf_text(text_leaf).map(|l| l.content.as_str()),
+            Some("line1\nline2\n"),
+            "RichEditor must mount with multiline: true so Enter inserts newline"
+        );
+        let v2 = View::from(RichEditor::new("notes", "a\nb\nc"));
+        crate::mount::update(&mut engine, &mut mounted, &v2).unwrap();
+        let _ = engine.tick(&graph, mounted.root).unwrap();
+        engine.set_text_caret(text_leaf, "a\nb\nc".len());
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[forma_runtime::EngineInput {
+                    event_type: forma_kernel::EventType::KeyDown,
+                    source: forma_kernel::InputSource::Human,
+                    at: forma_layout::Point { x: 0.0, y: 0.0 },
+                    delta: 0.0,
+                    key: Some(forma_kernel::Key::Enter),
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            engine.leaf_text(text_leaf).map(|l| l.content.as_str()),
+            Some("a\nb\nc\n"),
+            "RichEditor must retain multiline: true after diff update"
+        );
+        let Element { children: ch, .. } = RichEditor::new("notes", "x\ny").to_element();
+        let View::Text(t) = &ch[0] else {
+            panic!("expected Text child");
+        };
+        assert!(
+            t.multiline,
+            "RichEditor text child must set multiline: true"
+        );
     }
 }

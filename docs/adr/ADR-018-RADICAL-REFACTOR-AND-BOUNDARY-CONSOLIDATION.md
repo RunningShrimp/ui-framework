@@ -24,7 +24,7 @@
 | **L3** | `forma-runtime` | `kernel`/`layout`/`text`/`design` | 合并 `forma-engine` + `forma-shell` + `forma-shell-native`，对外提供 `AppRunner`、`WindowSession`、`FrameEngine` 门面 |
 | **L3** | `forma-platform` | `kernel`/`layout`（必要时 `render`） | 收敛 7 端适配为 `cfg`/feature 门控模块；**严禁依赖 `forma-rust-dsl`/`forma-design`/`forma-runtime`** |
 | **L3** | `forma-rust-dsl`、`forma-runtime-ts` | `kernel`/`design`/`runtime` | 对等前端，统一发射 `UiCommand` IR，移除 `runtime-ts` 对 `render`/`text` 的直连 |
-| **L4** | `forma-ax` | `kernel`/`design`/`runtime`/`render` | 吸收 `compact`/`hitl`/`transaction`；拆分 `Transport`/`UseCases`/`Governance` |
+| **L4** | `forma-ax` | `kernel`/`design`/`runtime`/`render`（Windows 目标追加 `forma-platform`，`default-features = false`，承载安全命名管道封装，保持 `#![forbid(unsafe_code)]`） | 吸收 `compact`/`hitl`/`transaction`；拆分 `Transport`/`UseCases`/`Governance` |
 | **L4** | `forma-cli` | `kernel`/`design`/`runtime`/`render`/`ax` | 收敛为 6 个真命令 + `cargo metadata` `arch-lint`，替代 `forma-harness` |
 
 - `forma-parity` 迁出 `crates/` 至 `tests/parity/`；`forma-acceptance-app` 与 `forma-shell-web-demo` 迁至 `examples/`。

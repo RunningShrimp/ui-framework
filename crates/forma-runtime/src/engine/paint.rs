@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use forma_design::{FocusKind, FocusRingSpec};
 use forma_kernel::{
-    AxStates, ColorRole, FormaError, FramePhase, FrameStats, NodeId, NodeTable, Paint, Path,
-    PathCommand, PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem, Stroke,
+    AxStates, ColorRole, FormaError, FramePhase, FrameStats, NativeViewSlot, NodeId, NodeTable,
+    Paint, Path, PathCommand, PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem,
+    Stroke,
 };
 
 use super::{FrameEngine, MAX_DAMAGE_RECTS, MemoryWatermark, TableCounts};
@@ -139,6 +140,33 @@ fn translate_scene_item(item: &SceneItem, dx: f32, dy: f32, clip: Option<Rect>) 
                 bounds: shift_rect(*bounds),
                 clip: merge_clip(*inner),
             }
+        }
+        SceneItem::NativeViewSlot(slot) => {
+            // Preserve empty clip when ancestor clip is disjoint so hidden views never become unclipped.
+            let merged_clip = match (slot.clip_rect.map(shift_rect), clip) {
+                (Some(a), Some(b)) => Some(a.intersect(b).unwrap_or(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                })),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            SceneItem::NativeViewSlot(NativeViewSlot {
+                view_id: slot.view_id,
+                rect: shift_rect(slot.rect),
+                clip_radius: slot.clip_radius,
+                clip_rect: merged_clip,
+                z_order: slot.z_order,
+                occluding_rects: slot
+                    .occluding_rects
+                    .iter()
+                    .copied()
+                    .map(shift_rect)
+                    .collect(),
+            })
         }
         other => other.clone(),
     }
@@ -348,6 +376,7 @@ fn scene_item_bounds(item: &SceneItem) -> Rect {
                 *clip,
             )
         }
+        SceneItem::NativeViewSlot(slot) => (slot.rect, slot.clip_rect),
         SceneItem::PushLayer { clip, .. } => (clip.map_or(empty, |c| c.rect), None),
         SceneItem::PopLayer => (empty, None),
     };
@@ -831,6 +860,7 @@ impl FrameEngine {
         }
         self.refresh_glyphs();
         let scene = self.record_scene(root)?;
+        self.last_render_batches = count_render_batches(&scene.items);
         let prev_items = self
             .last_scene
             .as_ref()
@@ -902,6 +932,7 @@ impl FrameEngine {
                 .as_ref()
                 .map_or(0, |s| std::mem::size_of_val(s.items.as_slice()) as u64),
             backend: self.backend.backend_kind(),
+            gpu_bytes: self.backend.gpu_memory_bytes(),
         }
     }
 
@@ -939,10 +970,10 @@ impl FrameEngine {
             cursors: self.cursors.len(),
             focusables: self.focusables.len(),
             focus_orders: self.focus_orders.len(),
-            ax_live_regions: self.ax_live_regions.len(),
+            ax_live_regions: self.ax.live_region_count(),
             node_transitions: self.node_transitions.len(),
             when_states: self.when_states.len(),
-            agent_actions: self.agent_actions.len(),
+            agent_actions: self.ax.agent_action_count(),
             text_backgrounds: self.editor.text_backgrounds.len(),
             text_underlines: self.editor.text_underlines.len(),
             state_store_entries: self.state_store.total_entries(),
@@ -954,4 +985,46 @@ impl FrameEngine {
             protected_nodes: self.protected_nodes.len(),
         }
     }
+}
+
+fn clip_bits(clip: Option<Rect>) -> Option<[u32; 4]> {
+    clip.map(|r| {
+        [
+            r.x.to_bits(),
+            r.y.to_bits(),
+            r.width.to_bits(),
+            r.height.to_bits(),
+        ]
+    })
+}
+
+fn count_render_batches(items: &[SceneItem]) -> u32 {
+    if items.is_empty() {
+        return 0;
+    }
+    let mut batches = 0u32;
+    let mut prev_key: Option<(core::mem::Discriminant<SceneItem>, Option<[u32; 4]>)> = None;
+    for item in items {
+        let clip = match item {
+            SceneItem::PushLayer { .. } | SceneItem::PopLayer => {
+                batches = batches.saturating_add(1);
+                prev_key = None;
+                continue;
+            }
+            SceneItem::Rect { clip, .. }
+            | SceneItem::Path { clip, .. }
+            | SceneItem::RoundedRect { clip, .. }
+            | SceneItem::BoxShadow { clip, .. }
+            | SceneItem::BackdropBlur { clip, .. }
+            | SceneItem::Image { clip, .. }
+            | SceneItem::GlyphRun { clip, .. } => *clip,
+            SceneItem::NativeViewSlot(slot) => slot.clip_rect,
+        };
+        let key = (core::mem::discriminant(item), clip_bits(clip));
+        if prev_key != Some(key) {
+            batches = batches.saturating_add(1);
+            prev_key = Some(key);
+        }
+    }
+    batches
 }

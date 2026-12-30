@@ -17,10 +17,12 @@ pub mod outline;
 pub mod spec;
 
 pub use cache::{CacheStats, TextMeasurement};
-pub use editing::{next_grapheme_boundary, prev_grapheme_boundary};
-pub use engine::{ShapedGlyphRun, ShapedGlyphRuns, TextEngine};
+pub use editing::{
+    next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
+};
+pub use engine::{ImeHitTestLine, ShapedGlyphRun, ShapedGlyphRuns, TextEngine};
 pub use outline::FontFaceMeta;
 pub use spec::{
-    FontFamily, FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign, TextCacheKey,
-    TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
+    FontFamily, FontStack, GlyphRenderConfig, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign,
+    TextCacheKey, TextDirection, TextOverflow, TextSpanSpec, TextSpec, TextStyleSpec,
 };

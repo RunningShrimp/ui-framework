@@ -2,7 +2,7 @@
 //!
 //! 全部 `extern "C"` 与 `unsafe` 收口于 [`super::ffi`];本模块在所有宿主平台上可编译与单测。
 
-use forma_kernel::{AxStates, FormaError, Role};
+use forma_kernel::{AxRelation, AxStates, FormaError, LiveRegion, RiskTier, Role};
 use forma_runtime::ImeEvent;
 
 /// IME 光标矩形(逻辑 dp,用于候选窗定位)。
@@ -346,9 +346,14 @@ pub fn map_ohos_a11y_action(
 }
 
 /// 投射给 `ArkUI_AccessibilityElementInfo` 的无障碍节点快照。
+///
+/// NOTE: `harmonyos/ffi.rs` currently writes the 6 existing `libace_ndk.z.so` API 26 setters;
+/// `live_region`, `relations`, `agent_actions`, and extended state bits (`0..=13`) are retained
+/// here in Rust and flagged `NEEDS-ABI-V3` for future ArkTS push/callback C-ABI exports
+/// (`FORMA_OHOS_ABI_VERSION` remains frozen at `2`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OhosA11yElement {
-    /// 与 AccessKit v3 一致的打包节点 ID(`index << 32 | generation`)。
+    /// 与 AccessKit v4 一致的打包节点 ID(`index << 32 | generation`)。
     pub element_id: u64,
     /// `forma_kernel::Role as u8` 原始角色值。
     pub role: u8,
@@ -356,6 +361,8 @@ pub struct OhosA11yElement {
     pub component_type: String,
     /// 节点无障碍文本名称。
     pub text: String,
+    /// 原始 `AxStates` 位集(bits `0..=13`)。
+    pub states: u16,
     /// 是否聚焦。
     pub focused: bool,
     /// 是否启用。
@@ -366,28 +373,48 @@ pub struct OhosA11yElement {
     pub expanded: bool,
     /// 是否处于选择态。
     pub selected: bool,
+    /// 是否必填。
+    pub required: bool,
+    /// 是否只读。
+    pub readonly: bool,
+    /// 是否支持多选。
+    pub multiselectable: bool,
+    /// 是否校验非法。
+    pub invalid: bool,
+    /// 是否忙碌。
+    pub busy: bool,
+    /// 是否按下。
+    pub pressed: bool,
+    /// 是否不确定态。
+    pub indeterminate: bool,
+    /// 是否有弹出层。
+    pub has_popup: bool,
+    /// 是否模态。
+    pub modal: bool,
     /// 逻辑矩形 `[x, y, width, height]`。
     pub rect: Option<[f32; 4]>,
+    /// 实时播报策略(`SPEC-V4-06-R4`)。
+    pub live_region: LiveRegion,
+    /// 出向语义关系(`(AxRelation, target_packed_id)`)。
+    pub relations: Vec<(AxRelation, u64)>,
+    /// 节点 Agent 工具动作元数据(`(name, description, risk)`)。
+    pub agent_actions: Vec<(String, String, RiskTier)>,
 }
 
-/// 解码 AccessKit v3 增量线格式字节并投射为 [`OhosA11yElement`] 列表。
+/// 解码 AccessKit v4 增量线格式字节并投射为 [`OhosA11yElement`] 列表。
 ///
 /// # Errors
-/// 载荷版本不符、截断、非法 UTF-8 或尾部有残留字节时返回 [`FormaError::InvalidOperation`]。
+/// 载荷版本不符、截断、非法 UTF-8、越界判别值或尾部有残留字节时返回 [`FormaError::InvalidOperation`]。
 pub fn project_accesskit_to_ohos_elements(
     bytes: &[u8],
 ) -> Result<Vec<OhosA11yElement>, FormaError> {
     let Some(decoded) = crate::common::accesskit_decode::decode_tree_update(bytes) else {
-        return Err(invalid_ime_a11y("AccessKit v3 语义更新载荷非法"));
+        return Err(invalid_ime_a11y("AccessKit v4 语义更新载荷非法"));
     };
-    Ok(decoded
-        .changed
-        .iter()
-        .map(|node| element_from_wire(node.id, node.role, &node.name, node.states, node.rect))
-        .collect())
+    Ok(decoded.changed.iter().map(element_from_wire).collect())
 }
 
-/// 维护鸿蒙无障碍元素镜像表并支持 AccessKit v3 增量合并。
+/// 维护鸿蒙无障碍元素镜像表并支持 AccessKit v4 增量合并。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OhosAccessibilityBridge {
     elements: Vec<OhosA11yElement>,
@@ -401,19 +428,19 @@ impl OhosAccessibilityBridge {
         Self::default()
     }
 
-    /// 合并一段 AccessKit v3 增量线格式载荷并返回当前活跃元素数。
+    /// 合并一段 AccessKit v4 增量线格式载荷并返回当前活跃元素数。
     ///
     /// # Errors
     /// 载荷非法时整体拒绝并返回 [`FormaError::InvalidOperation`],不污染既有表。
-    pub fn apply_v3_update(&mut self, bytes: &[u8]) -> Result<usize, FormaError> {
+    pub fn apply_accesskit_update(&mut self, bytes: &[u8]) -> Result<usize, FormaError> {
         let Some(decoded) = crate::common::accesskit_decode::decode_tree_update(bytes) else {
-            return Err(invalid_ime_a11y("AccessKit v3 语义更新载荷非法"));
+            return Err(invalid_ime_a11y("AccessKit v4 语义更新载荷非法"));
         };
         crate::common::accesskit_decode::merge_ax_update(
             &mut self.elements,
             &mut self.focus,
             &decoded,
-            |node| element_from_wire(node.id, node.role, &node.name, node.states, node.rect),
+            element_from_wire,
             |el| el.element_id,
         );
         Ok(self.elements.len())
@@ -432,24 +459,52 @@ impl OhosAccessibilityBridge {
     }
 }
 
-fn element_from_wire(
-    id: u64,
-    role: u8,
-    name: &str,
-    states: u16,
-    rect: Option<[f32; 4]>,
-) -> OhosA11yElement {
+fn element_from_wire(node: &crate::common::accesskit_decode::DecodedNode) -> OhosA11yElement {
+    let states = node.states;
     OhosA11yElement {
-        element_id: id,
-        role,
-        component_type: arkui_component_type(role).to_owned(),
-        text: name.to_owned(),
+        element_id: node.id,
+        role: node.role,
+        component_type: arkui_component_type(node.role).to_owned(),
+        text: node.name.clone(),
+        states,
         focused: (states & AxStates::FOCUSED.bits()) != 0,
         enabled: (states & AxStates::DISABLED.bits()) == 0,
         checked: (states & AxStates::CHECKED.bits()) != 0,
         expanded: (states & AxStates::EXPANDED.bits()) != 0,
         selected: (states & AxStates::SELECTED.bits()) != 0,
-        rect,
+        required: (states & AxStates::REQUIRED.bits()) != 0,
+        readonly: (states & AxStates::READONLY.bits()) != 0,
+        multiselectable: (states & AxStates::MULTISELECTABLE.bits()) != 0,
+        invalid: (states & AxStates::INVALID.bits()) != 0,
+        busy: (states & AxStates::BUSY.bits()) != 0,
+        pressed: (states & AxStates::PRESSED.bits()) != 0,
+        indeterminate: (states & AxStates::INDETERMINATE.bits()) != 0,
+        has_popup: (states & AxStates::HAS_POPUP.bits()) != 0,
+        modal: (states & AxStates::MODAL.bits()) != 0,
+        rect: node.rect,
+        live_region: node.live_region,
+        relations: node.relations_tuples(),
+        agent_actions: node.agent_action_tuples(),
+    }
+}
+
+/// Maps an [`OhosSemanticAction`] to the runtime [`forma_runtime::AxAction`] contract.
+#[cfg_attr(not(all(target_os = "linux", target_env = "ohos")), allow(dead_code))]
+pub(crate) fn ohos_semantic_to_ax_action(
+    action: OhosSemanticAction,
+) -> Option<forma_runtime::AxAction> {
+    match action {
+        OhosSemanticAction::Press => Some(forma_runtime::AxAction::Press),
+        OhosSemanticAction::Focus => Some(forma_runtime::AxAction::Focus),
+        OhosSemanticAction::ScrollForward => {
+            Some(forma_runtime::AxAction::ScrollBy { dx: 0.0, dy: 120.0 })
+        }
+        OhosSemanticAction::ScrollBackward => Some(forma_runtime::AxAction::ScrollBy {
+            dx: 0.0,
+            dy: -120.0,
+        }),
+        OhosSemanticAction::SetText(text) => Some(forma_runtime::AxAction::SetValue(text)),
+        OhosSemanticAction::LongPress | OhosSemanticAction::ClearFocus => None,
     }
 }
 
@@ -568,6 +623,29 @@ mod tests {
             generation: 2,
         };
         tree.register(node, Role::Button, "确认").unwrap();
+        let helper = NodeId {
+            index: 8,
+            generation: 2,
+        };
+        tree.register(helper, Role::Text, "提示").unwrap();
+        tree.update_states(
+            node,
+            AxStates::INVALID
+                .union(AxStates::BUSY)
+                .union(AxStates::MODAL),
+        )
+        .unwrap();
+        tree.set_live_region(node, Some(LiveRegion::Assertive));
+        tree.set_relation(node, AxRelation::LabelledBy, Some(helper))
+            .unwrap();
+        tree.set_agent_actions(
+            node,
+            vec![forma_kernel::AxAgentAction {
+                name: String::from("confirm"),
+                description: String::from("确认提交"),
+                risk: RiskTier::ReversibleMutation,
+            }],
+        );
         tree.update_rect(
             node,
             Rect {
@@ -582,31 +660,62 @@ mod tests {
         let bytes = encode_tree_update(&update, &tree);
 
         let mut ax_bridge = OhosAccessibilityBridge::new();
-        assert_eq!(ax_bridge.apply_v3_update(&bytes).unwrap(), 1);
+        assert_eq!(ax_bridge.apply_accesskit_update(&bytes).unwrap(), 2);
         let elements = ax_bridge.elements();
-        assert_eq!(elements.len(), 1);
-        assert_eq!(elements[0].component_type, "Button");
-        assert_eq!(elements[0].text, "确认");
-        assert_eq!(elements[0].rect, Some([10.0, 20.0, 120.0, 44.0]));
-        assert!(elements[0].enabled);
+        assert_eq!(elements.len(), 2);
+        let packed_btn = (u64::from(node.index) << 32) | u64::from(node.generation);
+        let packed_helper = (u64::from(helper.index) << 32) | u64::from(helper.generation);
+        let btn = elements
+            .iter()
+            .find(|e| e.element_id == packed_btn)
+            .unwrap();
+        assert_eq!(btn.component_type, "Button");
+        assert_eq!(btn.text, "确认");
+        assert_eq!(btn.rect, Some([10.0, 20.0, 120.0, 44.0]));
+        assert!(btn.enabled);
+        assert!(btn.invalid);
+        assert!(btn.busy);
+        assert!(btn.modal);
+        assert_eq!(btn.live_region, LiveRegion::Assertive);
+        assert_eq!(btn.relations, vec![(AxRelation::LabelledBy, packed_helper)]);
+        assert_eq!(btn.agent_actions.len(), 1);
 
         let projected = project_accesskit_to_ohos_elements(&bytes).unwrap();
         assert_eq!(projected, elements);
 
-        let mapped =
-            map_ohos_a11y_action(elements[0].element_id, a11y_action_code::CLICK, None).unwrap();
+        let mapped = map_ohos_a11y_action(btn.element_id, a11y_action_code::CLICK, None).unwrap();
         assert_eq!(
             mapped,
             OhosA11yInput {
-                node_id: elements[0].element_id,
+                node_id: btn.element_id,
                 action: OhosSemanticAction::Press,
             }
         );
-        assert!(
-            map_ohos_a11y_action(elements[0].element_id, a11y_action_code::SET_TEXT, None).is_err()
+        assert_eq!(
+            ohos_semantic_to_ax_action(mapped.action),
+            Some(forma_runtime::AxAction::Press)
         );
-        assert!(map_ohos_a11y_action(elements[0].element_id, 0xFFFF, None).is_err());
-        assert!(ax_bridge.apply_v3_update(&[0xFF]).is_err());
+        let set_text = map_ohos_a11y_action(
+            btn.element_id,
+            a11y_action_code::SET_TEXT,
+            Some(String::from("hi")),
+        )
+        .unwrap();
+        assert_eq!(
+            ohos_semantic_to_ax_action(set_text.action),
+            Some(forma_runtime::AxAction::SetValue(String::from("hi")))
+        );
+        assert!(map_ohos_a11y_action(btn.element_id, a11y_action_code::SET_TEXT, None).is_err());
+        assert!(map_ohos_a11y_action(btn.element_id, 0xFFFF, None).is_err());
+        assert!(ax_bridge.apply_accesskit_update(&[0xFF]).is_err());
+        assert!(
+            crate::resolve_a11y_reverse_action(
+                (99u64 << 32) | 1,
+                &[packed_btn, packed_helper],
+                forma_runtime::AxAction::Press
+            )
+            .is_none()
+        );
     }
 
     #[test]

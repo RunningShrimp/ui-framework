@@ -27,6 +27,7 @@ pub mod platform;
 pub mod present;
 pub mod reactor;
 mod render;
+pub mod router;
 mod scene;
 mod state_store;
 pub mod surface;
@@ -34,7 +35,7 @@ pub mod telemetry;
 mod text_edit;
 mod visual;
 
-pub use accesskit_wire::encode_tree_update;
+pub use accesskit_wire::{ACCESSKIT_WIRE_VERSION, MAX_WIRE_AGENT_ACTIONS, encode_tree_update};
 pub use bridge::TextBridgeAdapter;
 pub use command::{
     CommandContext, CommandHandler, CommandOutcome, CommandRegistry, CommandSpec, PayloadValue,
@@ -46,21 +47,26 @@ pub use compute::{
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
 pub use engine::{
-    AxAction, EngineInput, ExtendedEngineInput, FrameEngine, ImeCursorRect, MemoryWatermark,
-    OverlayEntry, OverlayKind, TableCounts, TelemetryClock, TickReport, parse_key_name,
+    AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, HostDiagnostics,
+    ImeCursorRect, ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind,
+    PointerHitTarget, TableCounts, TelemetryClock, TickReport, parse_key_name,
+    resolve_effective_root_insets,
 };
 pub use forma_design::{
-    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SpringSpec,
-    Springs, Theme,
+    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, Platform,
+    SafeAreaInsets, SpringSpec, Springs, Theme, ThemeAppearance, ThemeProvider,
 };
-pub use forma_kernel::RenderBackend;
-pub use forma_layout::{LeafSpan, Point, Size};
+pub use forma_kernel::{FoldPosture, FoldState, RenderBackend};
+pub use forma_layout::{LeafSpan, LeafTextDirection, Point, Size};
+pub use forma_text::GlyphRenderConfig;
 pub use headless::HeadlessShell;
 pub use hitl::{
     ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_OUTSTANDING_APPROVALS,
     MAX_PENDING_APPROVALS,
 };
-pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
+pub use host::{
+    HostLoopConfig, HostTickReport, MonotonicClock, SystemMonotonicClock, UnifiedHostLoop,
+};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,
@@ -86,8 +92,9 @@ pub use motion::{
 };
 pub use paint::{CustomPaint, CustomPaintFn};
 pub use platform::{
-    BaseWindowTable, ImeEvent, Modifiers, PlatformCapabilities, PlatformEvent, PointerKind,
-    WindowEntry, WindowEvent, capability_denied,
+    BaseWindowTable, ImeEvent, MAX_WINDOWS_PIPE_PATH_LEN, Modifiers, PlatformCapabilities,
+    PlatformEvent, PointerKind, WINDOWS_PIPE_PREFIX, WindowEntry, WindowEvent, capability_denied,
+    validate_windows_pipe_name,
 };
 pub use present::{
     MemoryTarget, PresentDecision, PresentFrame, PresentOutcome, PresentPlanner, PresentReport,
@@ -98,8 +105,14 @@ pub use reactor::{
     ReactorTickStats, ReactorWaiter, ReactorWaker, TimerHeap, TimerId, VirtualWaiter, WakeReason,
 };
 pub use render::NullBackend;
+pub use router::{
+    GuardDecision, MAX_ROUTE_DEPTH, MAX_ROUTE_REDIRECTS, MAX_ROUTE_STACK_DEPTH, MAX_ROUTER_PARAMS,
+    NavigationOutcome, RouteContext, RouteDefinition, RouteGuard, RouteMatch, Router,
+    join_route_pattern, normalize_route,
+};
 pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
+pub use telemetry::ProfilerSnapshot;
 pub use text_edit::MAX_EDIT_HISTORY;
 pub use visual::NodeTokenInfo;
 

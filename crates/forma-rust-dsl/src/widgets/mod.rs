@@ -295,13 +295,16 @@ pub use bars::{DockTab, DockTabs, StatusBar, ToolBar, ToolBarItem};
 pub use data::{DataTable, TreeNode, TreeView};
 pub use display::{
     Avatar, AvatarGroup, Badge, BadgeTone, Card, Chip, Divider, EmptyState, Skeleton, StatusDot,
+    perf_hud,
 };
 pub use feedback::{AlertBanner, ProgressBar, ToastStack};
 pub use forms::{Combobox, FormField, NumberInput, OtpInput};
 pub use input::{
     FileUploadDropzone, FilterBar, Rating, SearchInput, SeekBar, ShortcutRecorder, Slider,
 };
-pub use layout::{Accordion, AdaptiveShell, ContainerQueryBox, ResponsiveGrid, SplitPane};
+pub use layout::{
+    Accordion, AdaptiveShell, ContainerQueryBox, FocusScope, ResponsiveGrid, SplitPane,
+};
 pub use log_viewer::{LogEntry, LogLevel, LogViewer};
 pub use menus::{CommandItem, CommandPalette, MenuBar};
 pub use mobile::{

@@ -1,0 +1,382 @@
+{
+  "schema_version": "1.0",
+  "platforms": {
+    "Windows": {
+      "window_lifecycle": [
+        "CreateWindowExW",
+        "WndProc",
+        "DwmSetWindowAttribute",
+        "DwmExtendFrameIntoClientArea",
+        "GetDpiForWindow",
+        "WM_DPICHANGED"
+      ],
+      "graphics_surface": [
+        "ID3D12Device",
+        "ID3D11Device",
+        "IDXGISwapChain3",
+        "IDCompositionDevice",
+        "wgpu::Backends::DX12",
+        "VkWin32SurfaceCreateInfoKHR"
+      ],
+      "text_font": [
+        "IDWriteFactory",
+        "IDWriteTextLayout"
+      ],
+      "ime_input_clipboard_dnd": [
+        "ImmGetContext",
+        "WM_IME_COMPOSITION",
+        "ITfThreadMgr",
+        "WM_POINTERDOWN",
+        "GetPointerPenInfo",
+        "RegisterDragDrop",
+        "OpenClipboard"
+      ],
+      "a11y_semantic": [
+        "IRawElementProviderSimple",
+        "UiaReturnRawElementProvider",
+        "accesskit_windows"
+      ],
+      "system_shell_hybrid": [
+        "Shell_NotifyIconW",
+        "CreatePopupMenu",
+        "RegisterHotKey",
+        "IFileOpenDialog",
+        "SetParent",
+        "ICoreWebView2"
+      ]
+    },
+    "Linux": {
+      "Wayland": {
+        "window_lifecycle": [
+          "wl_display_connect",
+          "wl_compositor",
+          "wl_surface",
+          "xdg_wm_base",
+          "xdg_toplevel",
+          "zxdg_toplevel_decoration_v1",
+          "wp_fractional_scale_v1"
+        ],
+        "graphics_surface": [
+          "VkWaylandSurfaceCreateInfoKHR",
+          "EGL_PLATFORM_WAYLAND_KHR"
+        ],
+        "text_font": [],
+        "ime_input_clipboard_dnd": [
+          "wl_seat",
+          "wl_pointer",
+          "wl_keyboard",
+          "wl_touch",
+          "zwp_text_input_v3",
+          "zwp_tablet_manager_v2",
+          "wl_data_device"
+        ],
+        "a11y_semantic": [],
+        "system_shell_hybrid": [
+          "wl_subcompositor"
+        ]
+      },
+      "X11": {
+        "window_lifecycle": [
+          "XOpenDisplay",
+          "xcb_connect",
+          "XCreateWindow",
+          "xcb_create_window",
+          "_NET_WM_STATE",
+          "_MOTIF_WM_HINTS",
+          "XRRGetScreenResources"
+        ],
+        "graphics_surface": [
+          "VkXlibSurfaceCreateInfoKHR",
+          "VkXcbSurfaceCreateInfoKHR",
+          "glXCreateContextAttribsARB"
+        ],
+        "text_font": [],
+        "ime_input_clipboard_dnd": [
+          "XIQueryDevice",
+          "XOpenIM",
+          "XCreateIC",
+          "Xutf8LookupString",
+          "XdndEnter",
+          "XSetSelectionOwner"
+        ],
+        "a11y_semantic": [],
+        "system_shell_hybrid": [
+          "XReparentWindow"
+        ]
+      },
+      "Shared": {
+        "window_lifecycle": [],
+        "graphics_surface": [
+          "VkInstance",
+          "wgpu::Backends::VULKAN",
+          "wgpu::Backends::GL"
+        ],
+        "text_font": [
+          "fontconfig",
+          "FT_Init_FreeType",
+          "hb_shape"
+        ],
+        "ime_input_clipboard_dnd": [],
+        "a11y_semantic": [
+          "AT-SPI2",
+          "org.a11y.atspi",
+          "accesskit_unix"
+        ],
+        "system_shell_hybrid": [
+          "org.freedesktop.portal.FileChooser",
+          "org.freedesktop.portal.Settings",
+          "org.freedesktop.Notifications",
+          "org.kde.StatusNotifierItem",
+          "com.canonical.dbusmenu"
+        ]
+      }
+    },
+    "macOS": {
+      "window_lifecycle": [
+        "NSApplication",
+        "NSWindow",
+        "NSView",
+        "NSWindowStyleMaskFullSizeContentView",
+        "titlebarAppearsTransparent",
+        "NSVisualEffectView",
+        "backingScaleFactor",
+        "CVDisplayLink",
+        "CADisplayLink"
+      ],
+      "graphics_surface": [
+        "MTLCreateSystemDefaultDevice",
+        "MTLDevice",
+        "CAMetalLayer",
+        "wgpu::Backends::METAL",
+        "wantsExtendedDynamicRangeContent",
+        "kCGColorSpaceExtendedLinearDisplayP3"
+      ],
+      "text_font": [
+        "CTFontCreateWithName",
+        "CTLineCreateWithAttributedString"
+      ],
+      "ime_input_clipboard_dnd": [
+        "NSTextInputClient",
+        "setMarkedText",
+        "NSPasteboard",
+        "NSDraggingDestination"
+      ],
+      "a11y_semantic": [
+        "NSAccessibilityProtocol",
+        "accesskit_macos"
+      ],
+      "system_shell_hybrid": [
+        "NSStatusBar",
+        "NSMenu",
+        "NSOpenPanel",
+        "UNUserNotificationCenter",
+        "RegisterEventHotKey",
+        "WKWebView"
+      ]
+    },
+    "HarmonyOS-PC": {
+      "window_lifecycle": [
+        "OH_WindowManager",
+        "window.createWindow",
+        "setWindowDecorVisible",
+        "setWindowTitleButtonVisible",
+        "setWindowLimits",
+        "display.getAllDisplays",
+        "deviceInfo.deviceType"
+      ],
+      "graphics_surface": [
+        "OH_NativeXComponent",
+        "OH_ArkUI_NodeContent",
+        "OH_NativeWindow",
+        "vkCreateSurfaceOHOS",
+        "OH_NativeVSync_RequestFrame"
+      ],
+      "text_font": [
+        "OH_Drawing_TypographyCreate"
+      ],
+      "ime_input_clipboard_dnd": [
+        "OH_InputMethodController",
+        "OH_TextEditorProxy",
+        "OH_NativeXComponent_RegisterKeyEventCallback",
+        "OH_NativeXComponent_RegisterMouseEventCallback",
+        "OH_NativeXComponent_RegisterAxisEventCallback",
+        "OH_UdmfData",
+        "OH_Pasteboard"
+      ],
+      "a11y_semantic": [
+        "ArkUI_AccessibilityProvider"
+      ],
+      "system_shell_hybrid": [
+        "DocumentViewPicker",
+        "notificationManager",
+        "desktop menu/tray/shortcut APIs"
+      ]
+    },
+    "HarmonyOS-Mobile": {
+      "window_lifecycle": [
+        "UIAbility",
+        "AbilityStage",
+        "WindowStage",
+        "getWindowAvoidArea",
+        "TYPE_SYSTEM",
+        "TYPE_CUTOUT",
+        "TYPE_KEYBOARD",
+        "TYPE_NAVIGATION_INDICATOR",
+        "display.isFoldable",
+        "display.getFoldStatus",
+        "foldStatusChange"
+      ],
+      "graphics_surface": [
+        "OH_NativeXComponent",
+        "OH_NativeWindow",
+        "vkCreateSurfaceOHOS",
+        "OH_NativeVSync_RequestFrame"
+      ],
+      "text_font": [
+        "OH_Drawing_TypographyCreate"
+      ],
+      "ime_input_clipboard_dnd": [
+        "OH_InputMethodController",
+        "OH_NativeXComponent_GetTouchEvent",
+        "OH_ArkUI_Gesture",
+        "OH_Pasteboard"
+      ],
+      "a11y_semantic": [
+        "ArkUI_AccessibilityProvider"
+      ],
+      "system_shell_hybrid": [
+        "abilityAccessCtrl",
+        "onNewWant",
+        "PhotoViewPicker",
+        "notificationManager"
+      ]
+    },
+    "Web": {
+      "window_lifecycle": [
+        "web_sys::Window",
+        "HtmlCanvasElement",
+        "wasm_bindgen",
+        "request_animation_frame",
+        "device_pixel_ratio",
+        "ResizeObserver",
+        "prefers-color-scheme"
+      ],
+      "graphics_surface": [
+        "web_sys::Gpu",
+        "wgpu::Backends::BROWSER_WEBGPU",
+        "WebGl2RenderingContext",
+        "CanvasRenderingContext2d",
+        "webglcontextlost"
+      ],
+      "text_font": [
+        "FontFace"
+      ],
+      "ime_input_clipboard_dnd": [
+        "CompositionEvent",
+        "PointerEvent",
+        "WheelEvent",
+        "KeyboardEvent",
+        "navigator.clipboard",
+        "DataTransfer"
+      ],
+      "a11y_semantic": [
+        "ARIA DOM mirror",
+        "role",
+        "aria-label",
+        "aria-live"
+      ],
+      "system_shell_hybrid": [
+        "Notification",
+        "showOpenFilePicker",
+        "History::push_state"
+      ]
+    },
+    "Android": {
+      "window_lifecycle": [
+        "ANativeActivity",
+        "android_activity",
+        "GameActivity",
+        "ANativeWindow",
+        "JNIEnv",
+        "WindowInsetsCompat",
+        "DisplayCutout",
+        "FoldingFeature",
+        "AChoreographer_postFrameCallback64"
+      ],
+      "graphics_surface": [
+        "vkCreateAndroidSurfaceKHR",
+        "EGL_DEFAULT_DISPLAY",
+        "AHardwareBuffer",
+        "SurfaceHolder.Callback"
+      ],
+      "text_font": [],
+      "ime_input_clipboard_dnd": [
+        "InputMethodManager",
+        "InputConnection",
+        "AInputEvent",
+        "AMotionEvent",
+        "TOOL_TYPE_STYLUS",
+        "ClipboardManager",
+        "startDragAndDrop"
+      ],
+      "a11y_semantic": [
+        "AccessibilityNodeProvider",
+        "AccessibilityNodeInfo"
+      ],
+      "system_shell_hybrid": [
+        "NotificationManager",
+        "requestPermissions",
+        "ACTION_OPEN_DOCUMENT",
+        "ACTION_VIEW",
+        "SurfaceView",
+        "TextureView"
+      ]
+    },
+    "iOS": {
+      "window_lifecycle": [
+        "UIApplication",
+        "UISceneDelegate",
+        "UIWindow",
+        "UIView",
+        "safeAreaInsets",
+        "CADisplayLink",
+        "maximumFramesPerSecond",
+        "UITraitCollection"
+      ],
+      "graphics_surface": [
+        "CAMetalLayer",
+        "MTLCreateSystemDefaultDevice",
+        "wgpu::Backends::METAL",
+        "kCGColorSpaceDisplayP3"
+      ],
+      "text_font": [],
+      "ime_input_clipboard_dnd": [
+        "UITextInput",
+        "UIKeyInput",
+        "UITouch",
+        "UITouchTypePencil",
+        "UIGestureRecognizer",
+        "UIPasteboard",
+        "UIDragInteraction"
+      ],
+      "a11y_semantic": [
+        "UIAccessibilityElement",
+        "UIAccessibilityContainer"
+      ],
+      "system_shell_hybrid": [
+        "UNUserNotificationCenter",
+        "UIDocumentPickerViewController",
+        "continueUserActivity",
+        "WKWebView"
+      ]
+    }
+  },
+  "maturity_rubric": {
+    "L0": "Missing/absent (or docs/TODO/comments only).",
+    "L1": "Stub/skeleton/empty/no-op/mock/fake/dead-param/build-only without real implementation.",
+    "L2": "Partial real implementation backed by genuine code (file:line) & real native/core symbols, but incomplete edge cases or missing real cross-platform automated tests.",
+    "L3": "Production-grade real implementation covering edge cases + lifecycle + non-mock automated verification tests (subject to Stage 3 RedTeam verification).",
+    "L4": "Surpasses Qt/Flutter/Tauri with verified architectural/performance/UX edge + quantitative proof (subject to Stage 3 RedTeam verification).",
+    "L1-FakeGreen": "Reserved for Stage 3/4 adjudication when an L2+/L3/L4 claim is debunked by RedTeam or Func-vs-Tech mismatch."
+  }
+}

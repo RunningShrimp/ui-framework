@@ -16,7 +16,8 @@ pub mod inputs;
 pub mod overlays;
 
 pub use collections::{
-    DragDropState, PaginationState, VirtualAnchor, VirtualWindow, VirtualWindowState,
+    DragDropState, FenwickHeights, PaginationState, RecycledSlot, VirtualAnchor, VirtualWindow,
+    VirtualWindowState, clamp_sticky_header_y,
 };
 pub use core::{
     OverlayState, SELECTION_MARKER_PX, SliderState, StateChange, TabsState, selection_label_rgba,

@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use forma_design::VirtualWindowState;
 use forma_kernel::{FormaError, ReactiveGraph};
 use forma_runtime::{FrameEngine, Size};
 use forma_rust_dsl::{CollectionView, Text, View, mount, sync_semantics, update};
@@ -18,8 +19,11 @@ const SCROLL_STEP_PX: f32 = 40.0;
 /// Minimum full iterations enforced by `SPEC-01-AC8`.
 pub const MIN_RUNS: usize = 3;
 
+/// Conservative default p95 regression ceiling for `forma bench --check` (ms).
+pub const DEFAULT_MAX_P95_MS: f64 = 250.0;
+
 /// `forma bench` configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BenchConfig {
     /// Number of full iterations (`>= 3`).
     pub runs: usize,
@@ -31,6 +35,12 @@ pub struct BenchConfig {
     pub gpu: bool,
     /// Emit structured JSON output.
     pub json: bool,
+    /// Fail with `EXIT_GATE` if latency or virtualization window regresses.
+    pub check: bool,
+    /// Optional p95 latency ceiling in ms used when `check` is enabled.
+    pub max_p95_ms: Option<f64>,
+    /// Benchmark headless variable-height `VirtualWindowState` (`SPEC-V4-05-R3`).
+    pub variable_height: bool,
 }
 
 impl Default for BenchConfig {
@@ -41,6 +51,9 @@ impl Default for BenchConfig {
             frames: 24,
             gpu: false,
             json: false,
+            check: false,
+            max_p95_ms: None,
+            variable_height: false,
         }
     }
 }
@@ -99,6 +112,36 @@ pub fn validate(config: &BenchConfig) -> Result<(), String> {
     }
     if config.frames == 0 {
         return Err("--frames must be >= 1".into());
+    }
+    if let Some(ms) = config.max_p95_ms
+        && !(ms.is_finite() && ms > 0.0)
+    {
+        return Err("--max-p95-ms must be finite and > 0".into());
+    }
+    Ok(())
+}
+
+/// Enforce regression ceilings when `config.check` is enabled (`SPEC-V4-03-R5`).
+pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<(), String> {
+    if !config.check {
+        return Ok(());
+    }
+    let ceiling = config.max_p95_ms.unwrap_or(DEFAULT_MAX_P95_MS);
+    if !report.p95_ms.is_finite() || report.p95_ms > ceiling {
+        return Err(format!(
+            "bench gate failed: p95_ms={:.3} exceeds max_p95_ms={ceiling:.3}",
+            report.p95_ms
+        ));
+    }
+    if report
+        .runs
+        .iter()
+        .any(|run| run.window_rows == 0 || run.window_rows > report.items)
+    {
+        return Err(format!(
+            "bench gate failed: virtualization window_rows out of range (items={})",
+            report.items
+        ));
     }
     Ok(())
 }
@@ -198,6 +241,56 @@ fn measure_run(
     ))
 }
 
+fn measure_variable_window_run(
+    run_index: usize,
+    config: &BenchConfig,
+    all_samples: &mut Vec<f64>,
+) -> (BenchRun, &'static str) {
+    let run_start = Instant::now();
+    let mut vw = VirtualWindowState::new(config.items, ROW_HEIGHT, VIEWPORT_H).with_overscan(2);
+    for idx in 0..config.items {
+        if idx % 7 == 0 {
+            vw.record_height(idx, 104.0);
+        } else if idx % 5 == 0 {
+            vw.record_height(idx, 24.0);
+        }
+    }
+    let _warm = vw.reconcile_slots();
+    let ttff_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+
+    let max_scroll = vw.max_scroll();
+    let next_section = Some(config.items.min(50));
+    let mut samples = Vec::with_capacity(config.frames);
+    for frame in 1..=config.frames {
+        let offset = if max_scroll > 0.0 {
+            ((frame as f64) / (config.frames as f64) * f64::from(max_scroll)) as f32
+        } else {
+            0.0
+        };
+        let frame_start = Instant::now();
+        vw.set_scroll_offset(offset);
+        let _win = vw.window();
+        let _slots = vw.reconcile_slots();
+        let _sticky = vw.sticky_header_y(0, next_section, 32.0);
+        let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        samples.push(ms);
+        all_samples.push(ms);
+    }
+
+    (
+        BenchRun {
+            run_index,
+            ttff_ms,
+            p50_ms: percentile(&samples, 0.50).unwrap_or(0.0),
+            p95_ms: percentile(&samples, 0.95).unwrap_or(0.0),
+            p99_ms: percentile(&samples, 0.99).unwrap_or(0.0),
+            duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,
+            window_rows: vw.active_slot_count(),
+        },
+        "headless-state-machine",
+    )
+}
+
 /// Execute all benchmark iterations and aggregate honestly across every sample.
 pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
     if let Err(msg) = validate(config) {
@@ -206,13 +299,22 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
     let mut runs = Vec::with_capacity(config.runs);
     let mut all_samples = Vec::with_capacity(config.runs.saturating_mul(config.frames));
     let mut backend_name = "cpu";
+    let workload = if config.variable_height {
+        "virtual-window-variable"
+    } else {
+        "collection-view"
+    };
     for i in 0..config.runs {
-        let (run, name) = measure_run(i, config, &mut all_samples)?;
+        let (run, name) = if config.variable_height {
+            measure_variable_window_run(i, config, &mut all_samples)
+        } else {
+            measure_run(i, config, &mut all_samples)?
+        };
         backend_name = name;
         runs.push(run);
     }
     Ok(BenchReport {
-        workload: "collection-view",
+        workload,
         backend: backend_name,
         items: config.items,
         frames_per_run: config.frames,
@@ -275,6 +377,9 @@ mod tests {
             frames: 4,
             gpu: false,
             json: true,
+            check: false,
+            max_p95_ms: None,
+            variable_height: false,
         };
         let report = run_bench(&config).unwrap();
         assert_eq!(report.runs.len(), 3);
@@ -305,5 +410,75 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn bench_check_enforces_p95_threshold() {
+        let report = BenchReport {
+            workload: "collection-view",
+            backend: "cpu",
+            items: 100,
+            frames_per_run: 4,
+            runs: vec![BenchRun {
+                run_index: 0,
+                ttff_ms: 1.0,
+                p50_ms: 2.0,
+                p95_ms: 5.0,
+                p99_ms: 6.0,
+                duration_ms: 10.0,
+                window_rows: 16,
+            }],
+            p50_ms: 2.0,
+            p95_ms: 5.0,
+            p99_ms: 6.0,
+            rss_bytes: None,
+            artifact_bytes: Some(1),
+        };
+        let ok_cfg = BenchConfig {
+            check: true,
+            max_p95_ms: Some(10.0),
+            ..BenchConfig::default()
+        };
+        assert!(check_thresholds(&ok_cfg, &report).is_ok());
+
+        let fail_cfg = BenchConfig {
+            check: true,
+            max_p95_ms: Some(1.0),
+            ..BenchConfig::default()
+        };
+        assert!(check_thresholds(&fail_cfg, &report).is_err());
+
+        assert!(
+            validate(&BenchConfig {
+                max_p95_ms: Some(f64::NAN),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_p95_ms: Some(0.0),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bench_variable_height_reports_virtual_window_workload() {
+        let config = BenchConfig {
+            runs: 3,
+            items: 1000,
+            frames: 8,
+            variable_height: true,
+            ..BenchConfig::default()
+        };
+        let report = run_bench(&config).unwrap();
+        assert_eq!(report.workload, "virtual-window-variable");
+        assert_eq!(report.backend, "headless-state-machine");
+        assert_eq!(report.runs.len(), 3);
+        for run in &report.runs {
+            assert!(run.window_rows > 0 && run.window_rows < 60);
+        }
     }
 }

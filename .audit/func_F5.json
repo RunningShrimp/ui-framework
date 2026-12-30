@@ -1,0 +1,931 @@
+{
+  "schema_version": "1.0",
+  "track": "functional",
+  "domain_id": "F5_hybrid_a11y_sys",
+  "summary": "FormaUI's F5 domain is strongly asymmetric between its kernel/AI-agent tooling and its OS/UX bridges. On the strength side, headless kernel Role+AccessibleName enforcement, the `forma-ax` MCP server (`@eN` compact snapshots, HITL gating, SHA-256 `AuditJournal`, zero-iframe A2UI sandbox, `LiveAxBridge`), and `forma-cli` (`forma mcp serve`, `forma audit`, `forma inspect`, `forma test --matrix-dlp`) reach production-tested L3 on Windows, Linux, and macOS via CI (`ci.yml` + `e2e-governance-smoke.sh`). On the gap side, hybrid native view embedding (WebView/Video/Map/platform views), OS notifications (toast/badge/callbacks), and runtime permission prompts are completely absent (L0) across all 8 platforms. Native file dialogs exist only as Open-only blocking dialogs on Windows (`GetOpenFileNameW`) and macOS (`NSOpenPanel`, post-selection extension filtering, unused `NSSavePanel` feature), while Linux Wayland returns `CapabilityDenied` and all mobile/OHOS/Web targets are L0. Deep links exist only as Web URL hash routing in `forma-shell-web-demo` (L2, cron CDP E2E) and OHOS continuation/CLI intent export stubs (L1, no `onNewWant`/URI scheme). Screen reader bridges are partial L2 on macOS (`NSAccessibilityElement` flat list, roles 14..26 collapsed to `AXGroup`, state bits 8..13 dropped), Windows (single focused-node COM `IRawElementProviderSimple` with null `GetPatternProvider` and zero fragment tree), Web (flat DOM/ARIA mirror, no `.focus()` or reverse events), and Android (`AccessibilityNodeProvider` only in `examples/android-e2e` with synthetic pointer clicks, build-only CI); Linux (zero AT-SPI2 DBus), HarmonyOS-PC/Mobile (`OH_ArkUI_AccessibilityElementInfoSet*` never called outside unit tests), and iOS (standalone Swift `FormaAccessibilityElement` unlinked to Rust core, untested on Simulator) remain L1. `LiveRegion` is stored in `forma-runtime` and encoded in FUIC v2 but never transmitted in AccessKit v3 wire or emitted to any OS screen reader. `forma-inspect` GUI supports macOS/Windows/Linux-Wayland, and `TsRuntime::reload_script` works in-process, but `forma dev` explicitly lacks live hot-reload RPC for TS/DTCG changes.",
+  "benchmark_gaps": {
+    "vs_qt": [
+      "No hybrid native view embedding (Qt provides QWebEngineView/QQuickWebEngineView, QMediaPlayer/QVideoWidget, QWindow::createWindowContainer with Z-order/clip/focus/input integration); FormaUI is L0 on all 8 platforms.",
+      "File dialogs are open-only blocking calls on Windows (`GetOpenFileNameW`) and macOS (`NSOpenPanel`) with no save dialog, folder picker, or Linux Portal/mobile/Web support (Qt QFileDialog covers open/save/dir/async across desktop, mobile, and WASM).",
+      "No OS notifications, tray toast callbacks, runtime permission API (Qt QPermission), or desktop/mobile deep-link URI dispatch (QDesktopServices/url handler).",
+      "Accessibility lacks tree hierarchy (parent/children), action/value/text/scroll patterns (Win32 `GetPatternProvider` returns null), live-region announcements, AT-SPI2 DBus on Linux, ArkUI runtime registration on OHOS, and Rust-linked UIKit VoiceOver on iOS (Qt implements full UIA/AT-SPI2/NSAccessibility/Android/iOS hierarchies).",
+      "No live stateful hot-reload RPC or QML/GammaRay-equivalent live inspector attached across mobile, Web, and HarmonyOS targets."
+    ],
+    "vs_flutter": [
+      "No PlatformView/TextureRegistry hybrid composition for WebView, Video, or Map surfaces (Flutter supports hybrid composition, virtual display, texture embedding, rounded clipping, and gesture arenas across Android/iOS/desktop/Web).",
+      "No plugin-equivalent or HAL surface for save/folder dialogs, local OS notifications, runtime permissions, or native Universal Links / App Links / custom URL schemes (only Web hash routing in the demo shell).",
+      "Although `forma-runtime` defines `LiveRegion`, AccessKit v3 wire omits hierarchy, live regions, descriptions, errors, and value ranges, and `take_semantic_actions` has zero non-test callers outside `examples/android-e2e`; Flutter's `Semantics` tree bridges hierarchy, announcements, custom actions, and live regions on all major targets.",
+      "Missing live stateful hot reload across running apps: `forma dev` prints that no live hot-reload RPC exists for TS/DTCG edits and falls back to full `cargo build` + restart for Rust, versus Flutter's sub-second stateful Hot Reload and cross-platform DevTools Inspector.",
+      "Only area ahead of Flutter architecturally is the built-in governed AI-agent semantic MCP server (`forma-ax`: `@eN` token-budgeted snapshots, HITL ledger, SHA-256 `AuditJournal`, zero-iframe A2UI sandbox)."
+    ],
+    "vs_tauri": [
+      "No WebView embedding capability (`WebView2`/`WKWebView`/`WebKitGTK` are Tauri's core runtime) and zero native child view interleaving for maps/video/web content.",
+      "Missing Tauri's first-party system UX parity (`tauri-plugin-dialog` open/save/dir/message across desktop+mobile, `tauri-plugin-notification` toast/badge/click handlers, `tauri-plugin-deep-link` URL schemes/App Links/Universal Links).",
+      "No browser-level DevTools inspector or Vite/bundler HMR dev loop on Web, macOS, Windows, Linux, or mobile (FormaUI Web demo has no WASM HMR and `forma dev` has no live RPC reload).",
+      "Desktop and Web OS accessibility lag browser-backed Tauri apps for complex widgets (no Win32 fragment tree or patterns, no macOS ADR-021 roles/states, no Linux AT-SPI2 DBus, no Web `aria-live`/focus sync/reverse clicks), although FormaUI surpasses Tauri on governed headless MCP semantic inspection (`forma-ax`)."
+    ]
+  },
+  "domain_platform_ratings": {
+    "Windows": "L2",
+    "Linux": "L1",
+    "macOS": "L2",
+    "HarmonyOS-PC": "L1",
+    "HarmonyOS-Mobile": "L1",
+    "Web": "L1",
+    "Android": "L1",
+    "iOS": "L1"
+  },
+  "items": [
+    {
+      "item_id": "F5-01",
+      "title": "Native View Hybrid Embedding (WebView / Video / Map / Platform View)",
+      "cross_ref_tags": ["hybrid_native_view_embed"],
+      "description": "End-to-end UX for embedding native OS views (WebView, Video player, Map, platform views) inside FormaUI scenes with Z-order interleaving, rounded/scroll clipping, input/gesture passthrough, hit-testing, focus sync, and scroll sync.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:56-75"],
+          "implementation_depth": "Absent: zero ICoreWebView2, SetParent, HWND child-view hosting, hole-punch compositing, or external texture embedding APIs anywhere in win32 backend.",
+          "test_verification": "none",
+          "gap_notes": "No WebView/Video/Map/platform-view embedding; only declarative mockup `VideoTile` (`Role::Generic`) exists in `examples/forma-workbench/src/kits/media.rs:195-240`."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:45-47"],
+          "implementation_depth": "Absent: zero wl_subcompositor, WebKitGTK, XReparentWindow, video/map view embedding, Z-order interleaving, or input passthrough APIs.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No `wl_subcompositor` subsurface or foreign-window embedding; only single-surface `wl_shm` / `xdg_toplevel` rendering exists.",
+            "X11": "No X11 backend or `XReparentWindow` child-window embedding exists anywhere in the repo."
+          },
+          "gap_notes": "No native view hybrid composition on Wayland, GTK4, or X11."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:49-54"],
+          "implementation_depth": "Absent: zero WKWebView, AVPlayerView, MKMapView, NSView subview embedding, Z-order interleaving, clip sync, or hit-test passthrough APIs.",
+          "test_verification": "none",
+          "gap_notes": "No AppKit native platform-view embedding or external media texture slot."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/module.json5:7-11"],
+          "implementation_depth": "Absent: zero OH_ArkUI_NodeContent, Web component interleaving, XComponent child slot, or video/map embedding on HarmonyOS PC/2in1.",
+          "test_verification": "none",
+          "gap_notes": "Shared single XComponent canvas only; no PC hybrid native view embedding or separate PC target."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/module.json5:7-11"],
+          "implementation_depth": "Absent: zero OH_ArkUI_NodeContent, Web/Video/Map native embedding, Z-order hole-punching, or gesture passthrough on HarmonyOS Mobile.",
+          "test_verification": "none",
+          "gap_notes": "Shared single XComponent touch canvas only; no ArkUI NodeContent embedding."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": ["crates/forma-ax/src/genui.rs:22-58", "apps/forma-inspect/src/ui/log_pane.rs:31"],
+          "implementation_depth": "Absent: zero iframe, HTML overlay platform view, video/map DOM element interleaving, or pointer passthrough APIs (A2UI explicitly blocks `<iframe`).",
+          "test_verification": "none",
+          "gap_notes": "Only a single `<canvas>` host plus hidden IME `<input>` and hidden ARIA `<div>`; no embedded web/video/map DOM views."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:22-46"],
+          "implementation_depth": "Absent: zero WebView, TextureView, hybrid SurfaceView child composition, AHardwareBuffer external video texture, or gesture passthrough.",
+          "test_verification": "none",
+          "gap_notes": "Only hosts FormaUI's own single `FormaSurfaceView`; no embedded Android View / WebView / ExoPlayer / MapView slot."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95-115"],
+          "implementation_depth": "Absent: zero WKWebView, AVPlayer, MKMapView, UIView subview interleaving, rounded mask sync, or touch/focus passthrough.",
+          "test_verification": "none",
+          "gap_notes": "Only a single `FormaMetalView` (`CAMetalLayer`); no UIKit platform-view embedding."
+        }
+      }
+    },
+    {
+      "item_id": "F5-02",
+      "title": "Native File & Folder Open/Save Dialogs",
+      "cross_ref_tags": ["system_dialogs_notif_perm_deeplink"],
+      "description": "User-facing native file open, file save, and folder picker dialogs with extension filtering, multi-select, non-blocking presentation, focus restoration, and authorization guards.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/win32/ffi.rs:1525-1591",
+            "crates/forma-platform/src/win32/bridge.rs:282-304",
+            "crates/forma-platform/src/win32/bridge.rs:489-504",
+            "crates/forma-platform/src/win32/surface.rs:324-331"
+          ],
+          "implementation_depth": "Real Win32 `GetOpenFileNameW` dialog supporting title, `OFN_ALLOWMULTISELECT` multi-select path joining, extension filter string, and `guard_file_dialog` authorization check.",
+          "test_verification": "unit-only",
+          "gap_notes": "Uses legacy blocking `GetOpenFileNameW` instead of modern `IFileOpenDialog`; no save dialog (`GetSaveFileNameW`), no folder picker, `open_native_file_picker` hardcodes `title: \"Open\"` with empty extensions, defaults to `file_dialog_authorized = false`, and CI only unit-tests auth guards without driving the modal OS dialog."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:598-604",
+            "crates/forma-platform/src/linux/ffi.rs:450-520"
+          ],
+          "implementation_depth": "Wayland exposes `open_file_dialog` which runs `guard_file_dialog` and unconditionally returns `Err(CapabilityDenied(\"XDG desktop portal transport pending-hardware\"))`; GTK4 FFI binds zero file chooser symbols.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "L1 stub only (`linux/wayland/mod.rs:598-604`); no `org.freedesktop.portal.FileChooser` DBus transport.",
+            "X11": "L0 absent: no X11 backend or file dialog transport exists."
+          },
+          "gap_notes": "No real open/save/folder dialog on Wayland, GTK4, or X11."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/macos/ffi.rs:805-848",
+            "crates/forma-platform/src/macos/bridge.rs:209-221",
+            "crates/forma-platform/src/macos/bridge.rs:379-391",
+            "crates/forma-platform/Cargo.toml:52"
+          ],
+          "implementation_depth": "Real AppKit `NSOpenPanel::openPanel` with title, `setAllowsMultipleSelection`, canonicalized path collection, main-thread guard, and `guard_file_dialog` authorization check.",
+          "test_verification": "unit-only",
+          "gap_notes": "`req.extensions` is filtered post-selection (`ffi.rs:835-845`) instead of restricting selectable files via `allowedContentTypes`; `setCanChooseDirectories(false)` disables folder picking; `NSSavePanel` is enabled in `Cargo.toml:52` but never called; uses blocking `runModal()` instead of async sheet; CI unit tests auth guard only."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["crates/forma-kernel/src/extension.rs:835-840"],
+          "implementation_depth": "Absent: no `DocumentViewPicker` or desktop save/folder picker bridge; `OsShellBridge::open_file_dialog` defaults to `CapabilityDenied`.",
+          "test_verification": "none",
+          "gap_notes": "Zero OHOS picker API calls anywhere in `forma-platform/src/harmonyos` or `examples/forma-ohos-host`."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["crates/forma-kernel/src/extension.rs:835-840"],
+          "implementation_depth": "Absent: no `PhotoViewPicker` or `DocumentViewPicker` bridge; `OsShellBridge::open_file_dialog` defaults to `CapabilityDenied`.",
+          "test_verification": "none",
+          "gap_notes": "Zero OHOS media/document picker API calls."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:78-105"],
+          "implementation_depth": "Absent: no `showOpenFilePicker`, `showSaveFilePicker`, `showDirectoryPicker`, or `<input type=\"file\">` bridge in `forma-platform/src/web`.",
+          "test_verification": "none",
+          "gap_notes": "No Web file/folder open or save dialog UX."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["crates/forma-kernel/src/extension.rs:835-840"],
+          "implementation_depth": "Absent: no `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`, or `ACTION_OPEN_DOCUMENT_TREE` intent bridge in `forma-platform/src/android` or `examples/android-e2e`.",
+          "test_verification": "none",
+          "gap_notes": "Zero SAF document picker support on Android."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1-3"],
+          "implementation_depth": "Absent: no `UIDocumentPickerViewController` or `PHPickerViewController` integration in `forma-platform/src/ios` or `examples/forma-ios-host`.",
+          "test_verification": "none",
+          "gap_notes": "Zero native file/photo picker support on iOS."
+        }
+      }
+    },
+    {
+      "item_id": "F5-03",
+      "title": "OS Notifications (Toast, App Icon Badge, Click Callback)",
+      "cross_ref_tags": ["system_dialogs_notif_perm_deeplink"],
+      "description": "Native operating system notifications including toast/banner dispatch, app icon badge counts, grouping/actions, and click/dismiss callbacks routed back to the app.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:56-75"],
+          "implementation_depth": "Absent: zero `Shell_NotifyIconW`, WinRT ToastNotification, app badge, or notification click callback APIs.",
+          "test_verification": "none",
+          "gap_notes": "Only in-canvas `Toast` / `Badge` UI widgets exist (e.g., `packages/forma-ts/src/generated_ir.js:121`), not OS notifications."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:45-47"],
+          "implementation_depth": "Absent: zero `org.freedesktop.Notifications` DBus client, desktop badge, or notification activation callback.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No freedesktop DBus notification client exists.",
+            "X11": "No X11 backend or notification client exists."
+          },
+          "gap_notes": "Only in-canvas toast/badge widgets exist."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:49-54"],
+          "implementation_depth": "Absent: zero `UNUserNotificationCenter`, dock badge, or notification response delegate APIs.",
+          "test_verification": "none",
+          "gap_notes": "No native macOS notifications or dock badge count control."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114"],
+          "implementation_depth": "Absent: zero `@kit.NotificationKit` / `notificationManager` publish, badge, or click-want callback APIs.",
+          "test_verification": "none",
+          "gap_notes": "Shared OHOS host has no notification support on PC/2in1."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114"],
+          "implementation_depth": "Absent: zero `notificationManager` publish, badge, or click callback APIs.",
+          "test_verification": "none",
+          "gap_notes": "Shared OHOS host has no mobile notification support."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:78-105"],
+          "implementation_depth": "Absent: zero Web `Notification` API, `navigator.setAppBadge`, or Service Worker notification click handlers.",
+          "test_verification": "none",
+          "gap_notes": "`Notification` is not even enabled in `web-sys` features."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["scripts/android/AndroidManifest.xml:1-27"],
+          "implementation_depth": "Absent: zero `NotificationManager`, notification channels, `POST_NOTIFICATIONS` permission, badge, or PendingIntent click callback.",
+          "test_verification": "none",
+          "gap_notes": "No OS notification integration in `examples/android-e2e` or `forma-platform/src/android`."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1-3"],
+          "implementation_depth": "Absent: zero `UNUserNotificationCenter`, local notification scheduling, icon badge, or delegate callback.",
+          "test_verification": "none",
+          "gap_notes": "No iOS notification support."
+        }
+      }
+    },
+    {
+      "item_id": "F5-04",
+      "title": "Runtime Permission Prompts & Status Query",
+      "cross_ref_tags": ["system_dialogs_notif_perm_deeplink"],
+      "description": "User-facing OS runtime permission checks, prompt flows, rationale hooks, and permanently-denied settings guidance (camera, mic, location, notifications, storage).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/src/lib.rs:240-270"],
+          "implementation_depth": "Absent: zero WinRT capability/privacy settings query or OS permission prompt APIs (`guard_clipboard_write`/`guard_file_dialog` are internal booleans only).",
+          "test_verification": "none",
+          "gap_notes": "Internal authorization flags exist in `Win32ShellBridge` but do not integrate with OS runtime permission UX."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/src/lib.rs:240-270"],
+          "implementation_depth": "Absent: zero XDG Portal permission store or runtime OS capability prompts.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No XDG Portal permissions interface exists.",
+            "X11": "No X11 backend exists."
+          },
+          "gap_notes": "No OS runtime permission API."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/src/lib.rs:240-270"],
+          "implementation_depth": "Absent: zero TCC / `AVCaptureDevice` / `UNUserNotificationCenter` / `CLLocationManager` permission prompt or status query APIs.",
+          "test_verification": "none",
+          "gap_notes": "Only internal boolean authorization guards exist in `MacShellBridge`."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/module.json5:1-39"],
+          "implementation_depth": "Absent: zero `abilityAccessCtrl.requestPermissionsFromUser`, status check, or `requestPermissions` declarations in `module.json5`.",
+          "test_verification": "none",
+          "gap_notes": "No OHOS PC runtime permission UX."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["examples/forma-ohos-host/entry/src/main/module.json5:1-39"],
+          "implementation_depth": "Absent: zero `abilityAccessCtrl.requestPermissionsFromUser`, status check, or `requestPermissions` declarations in `module.json5`.",
+          "test_verification": "none",
+          "gap_notes": "No OHOS Mobile runtime permission UX."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:78-105"],
+          "implementation_depth": "Absent: zero `navigator.permissions.query()` or media/notification permission prompt wrappers.",
+          "test_verification": "none",
+          "gap_notes": "No browser permissions API integration."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["scripts/android/AndroidManifest.xml:1-27"],
+          "implementation_depth": "Absent: zero `checkSelfPermission`, `requestPermissions`, `onRequestPermissionsResult`, or `<uses-permission>` entries.",
+          "test_verification": "none",
+          "gap_notes": "No Android runtime permission prompt/rationale UX."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1-3"],
+          "implementation_depth": "Absent: zero iOS authorization status queries or permission prompt APIs.",
+          "test_verification": "none",
+          "gap_notes": "No iOS runtime permission UX."
+        }
+      }
+    },
+    {
+      "item_id": "F5-05",
+      "title": "Deep Links, URL Schemes, Universal/App Links & onNewWant",
+      "cross_ref_tags": ["system_dialogs_notif_perm_deeplink"],
+      "description": "Inbound deep-link routing, custom URL schemes, Universal Links / App Links, HarmonyOS `onNewWant`, and browser URL synchronization.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:56-75"],
+          "implementation_depth": "Absent: zero protocol-handler URI parsing, single-instance forwarding, or OS deep-link event in `forma-platform/src/win32`.",
+          "test_verification": "none",
+          "gap_notes": "`examples/forma-workbench/src/router.rs:1-160` provides a pure-Rust hash codec only; no Win32 URI activation hook exists."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:45-47"],
+          "implementation_depth": "Absent: zero `.desktop` scheme handler, DBus single-instance URI dispatch, or XDG open-URI callback.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No URI activation/deep-link event channel exists.",
+            "X11": "No X11 backend exists."
+          },
+          "gap_notes": "No Linux deep-link integration."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/Cargo.toml:49-54"],
+          "implementation_depth": "Absent: zero `NSAppleEventManager` `kAEGetURL`, `application(_:open:)`, or Universal Link `NSUserActivity` handler.",
+          "test_verification": "none",
+          "gap_notes": "No macOS URL scheme or Universal Link handling."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:27-46",
+            "examples/forma-ohos-host/entry/src/main/module.json5:27-34",
+            "crates/forma-cli/src/ohos_intents.rs:104-160"
+          ],
+          "implementation_depth": "Shared `EntryAbility` implements `onCreate` continuation FHMC restore and `onContinue` export, plus CLI `export-ohos-intents` emits `insight_intent.json`; zero `onNewWant`, `want.uri`, or custom URL scheme skill filters.",
+          "test_verification": "build-only",
+          "gap_notes": "No PC-specific deep link or file-open Want handler; `module.json5` only registers `action.system.home` and `ohos_intents.rs` is a standalone offline CLI generator; OHOS target is build-only in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:27-46",
+            "examples/forma-ohos-host/entry/src/main/module.json5:27-34",
+            "crates/forma-cli/src/ohos_intents.rs:104-160"
+          ],
+          "implementation_depth": "Handles `LaunchReason.CONTINUATION` FHMC payload on `onCreate`/`onContinue` and provides offline `forma export-ohos-intents`; zero `onNewWant`, App Linking, or `want.uri` routing.",
+          "test_verification": "build-only",
+          "gap_notes": "`module.json5` declares no URI scheme/domain `uris` skills; `onNewWant` is missing so warm-launch intents/deep links are dropped; OHOS target is build-only in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "examples/forma-shell-web-demo/src/web.rs:99-114",
+            "examples/forma-shell-web-demo/src/web.rs:189-193",
+            "examples/forma-shell-web-demo/src/web.rs:241-277",
+            "examples/forma-shell-web-demo/src/web.rs:440-452",
+            "examples/forma-workbench/src/router.rs:1-160",
+            "tests/e2e/e2e.mjs:113-119",
+            ".github/workflows/e2e-cron.yml:1-20"
+          ],
+          "implementation_depth": "Real bidirectional URL hash deep-linking in `forma-shell-web-demo`: parses and syncs percent-encoded `RouterState` (`case`, `platform`, `theme`, `brand`, `device`, `scale`, `locale`, `overlay`, `align`, `zoom`, `pan`, `k.*`) via `window.location.hash` and `history.replaceState`.",
+          "test_verification": "real-test",
+          "gap_notes": "Demo-level only (not a reusable `forma-platform/src/web` router API); hash-only with no History API path routing, `pushState` back/forward stack, or `popstate` listener; CDP E2E runs on daily cron (`e2e-cron.yml`) rather than push/PR CI."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["scripts/android/AndroidManifest.xml:20-23"],
+          "implementation_depth": "Absent: manifest only declares `MAIN`/`LAUNCHER` intent filter; zero `ACTION_VIEW`/`BROWSABLE`, App Links, or `onNewIntent` URI forwarding.",
+          "test_verification": "none",
+          "gap_notes": "No Android deep-link or App Link support."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:595-652"],
+          "implementation_depth": "Absent: `FormaSceneDelegate` implements only `willConnectTo` and `sceneDidDisconnect`; zero `scene(_:openURLContexts:)` or `scene(_:continue:)` Universal Link handlers.",
+          "test_verification": "none",
+          "gap_notes": "No iOS URL scheme or Universal Link support."
+        }
+      }
+    },
+    {
+      "item_id": "F5-06",
+      "title": "OS Screen Reader & Native Accessibility Bridge",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "description": "End-to-end wiring from `forma-kernel::AccessibilityTree` through AccessKit v3 wire to native OS screen-reader APIs (UIA/Narrator, AT-SPI2/Orca, NSAccessibility/VoiceOver, ArkUI, ARIA, TalkBack, iOS VoiceOver) including hierarchy, roles, states, values, and reverse actions.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/win32/ffi.rs:138-197",
+            "crates/forma-platform/src/win32/ffi.rs:274-555",
+            "crates/forma-platform/src/win32/ffi.rs:1040-1049",
+            "crates/forma-platform/src/win32/decode.rs:54-110",
+            "crates/forma-platform/src/win32/surface.rs:236-256",
+            "crates/forma-platform/src/win32/ffi.rs:2225-2295"
+          ],
+          "implementation_depth": "Real hand-rolled COM `IRawElementProviderSimple` vtable answering `WM_GETOBJECT(UiaRootObjectId)` via `UiaReturnRawElementProvider`, mapping 22 roles to `UIA_*ControlTypeId`, raising focus/layout events, and tested live with `SendMessageW` on `windows-latest` CI.",
+          "test_verification": "real-test",
+          "gap_notes": "Single window-level focused-element snapshot only (no `IRawElementProviderFragment`/`FragmentRoot` child tree); `uia_get_pattern_provider` (`ffi.rs:433-448`) always returns null (no Invoke/Toggle/Value/Text/Scroll patterns); `Alert`/`Navigation` collapse to `Group`; no `BoundingRectangle` or `IsOffscreen`; `take_semantic_actions` has zero non-test callers on Windows and `forma-workbench` does not push AccessKit."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/linux/keymap.rs:55-57",
+            "crates/forma-platform/src/linux/surface.rs:90-108",
+            "crates/forma-platform/src/linux/wayland/mod.rs:607-625"
+          ],
+          "implementation_depth": "Pure-Rust `map_atspi_action(action_index: i32)` helper and in-memory `pending_ax_actions` queue only; zero `org.a11y.atspi`, DBus, `zbus`, or `accesskit_unix` screen-reader bridge anywhere.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "L1 pure action-index queue (`linux/wayland/mod.rs:607-625`); zero AT-SPI2 DBus transport so Orca sees no nodes.",
+            "X11": "L0 absent: no X11 backend or AT-SPI2 bridge exists."
+          },
+          "gap_notes": "No end-to-end screen-reader support on Linux."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/macos/ffi.rs:85-128",
+            "crates/forma-platform/src/macos/ffi.rs:1430-1522",
+            "crates/forma-platform/src/macos/surface.rs:118-246",
+            "crates/forma-platform/src/macos/surface.rs:312-320",
+            "crates/forma-platform/src/macos/surface.rs:428-508",
+            "crates/forma-platform/src/macos/surface.rs:1599-1705"
+          ],
+          "implementation_depth": "Real `FormaAxElement` subclass of `NSAccessibilityElement` attached to `container.accessibilityChildren` with weak `accessibilityParent`, screen-flipped frames, `accessibilityPerformPress`, and AppKit focus/layout notifications tested on `macos-latest` CI.",
+          "test_verification": "real-test",
+          "gap_notes": "Flat children list (AccessKit v3 wire `accesskit_decode.rs:10-100` lacks `parent_id`/`children`); `ax_role_string` (`surface.rs:118-137`) maps only roles 0..=13, collapsing `ListItem`, `Navigation`, `Generic`, and all 10 ADR-021 roles (`Alert`/`Menu`/`Tree`/`Grid`/`ComboBox`/etc.) to `AXGroup`; `ax_states_summary` (`surface.rs:141-155`) drops bits 8..13 (`INVALID`/`BUSY`/`PRESSED`/`INDETERMINATE`/`HAS_POPUP`/`MODAL`); `accessibilityValue` omits Slider/ProgressBar/TextInput; `take_semantic_actions` has zero non-test app callers and `forma-workbench` does not call `apply_accesskit`."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:383-415",
+            "crates/forma-platform/src/harmonyos/ffi.rs:445-533",
+            "crates/forma-platform/src/harmonyos/ffi.rs:678-679",
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:205-375",
+            "crates/forma-platform/src/harmonyos/surface.rs:361-372"
+          ],
+          "implementation_depth": "Declares `OH_ArkUI_AccessibilityElementInfoSet*` externs, pure-Rust DTO/action mapping, and `write_ohos_a11y_element*` helpers, but none are called outside unit tests and `forma_xcomponent_napi.cpp` registers no `ArkUI_AccessibilityProvider`.",
+          "test_verification": "build-only",
+          "gap_notes": "Shared with HarmonyOS-Mobile; ArkUI accessibility tree is never exposed to the OS screen reader at runtime; OHOS target is build-only in CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:383-415",
+            "crates/forma-platform/src/harmonyos/ffi.rs:445-533",
+            "crates/forma-platform/src/harmonyos/ffi.rs:678-679",
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:205-375",
+            "crates/forma-platform/src/harmonyos/surface.rs:361-372"
+          ],
+          "implementation_depth": "Identical shared OHOS `OH_ArkUI_AccessibilityElementInfoSet*` externs and pure-Rust DTOs; never wired into `forma_xcomponent_napi.cpp` or an `ArkUI_AccessibilityProvider` instance.",
+          "test_verification": "build-only",
+          "gap_notes": "Zero live runtime registration; `write_ohos_a11y_element*` and `dispatch_a11y_action_from_capi` are test-only call sites; OHOS target is build-only in CI."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/web/aria_mirror.rs:1-199",
+            "crates/forma-platform/src/web/web_surface.rs:136-148",
+            "crates/forma-platform/src/web/web_surface.rs:554-564",
+            "examples/forma-shell-web-demo/src/web.rs:187-188",
+            "tests/e2e/e2e.mjs:115-116"
+          ],
+          "implementation_depth": "Real keyed-diff hidden DOM/ARIA mirror mapping all 27 `Role` values to WAI-ARIA roles, setting `aria-label`, `aria-disabled`, `aria-checked`, and `tabindex`, invoked on every dirty frame in `forma-shell-web-demo`.",
+          "test_verification": "real-test",
+          "gap_notes": "Flat sibling `<div>`s (no nested DOM hierarchy or `aria-owns`); never calls `.focus()` when `node.focused` changes; omits `aria-expanded`, `aria-selected`, `aria-pressed`, `aria-invalid`, `aria-valuemin/max/now`, and `aria-describedby`; zero DOM click/focus reverse action wiring back into `FrameEngine`; CDP E2E checks `debug_ax_count() > 0` without asserting ARIA DOM attributes."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:165-315",
+            "examples/android-e2e/src/host.rs:587",
+            "examples/android-e2e/src/host.rs:1074-1145",
+            "crates/forma-platform/src/android/surface.rs:228-253"
+          ],
+          "implementation_depth": "Real `AccessibilityNodeProvider` (`createAccessibilityNodeInfo`, `performAction`) wired via JNI `nativeGetAxNodes`/`nativePerformAxAction` to `AndroidSurface::apply_accesskit` inside `examples/android-e2e`.",
+          "test_verification": "build-only",
+          "gap_notes": "Provider lives only in `examples/android-e2e`, not reusable in `crates/forma-platform/src/android`; flat child list; `roleToClassName` maps only 9 roles; hardcodes `setClickable(true)` on every node; `AX_ACTION_CLICK` synthesizes pointer down/up at rect center instead of invoking semantic action (fails when `rect` is `None`); `AX_ACTION_ACCESSIBILITY_FOCUS` is a no-op returning `true`; missing long-click/set-text/scroll actions; GitHub CI is `cargo check` build-only (emulator script is local-only)."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:71-88",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:313-362",
+            "crates/forma-platform/src/ios/surface.rs:231-256",
+            "crates/forma-platform/src/ios/ffi.rs:3"
+          ],
+          "implementation_depth": "`FormaUIKitHost.swift` defines `FormaAccessibilityElement: UIAccessibilityElement` mapping 8 traits and `accessibilityActivate()`, but `examples/forma-ios-host` is a standalone pure-Swift package that does not import `FormaUniffi` or call any Rust FFI; `crates/forma-platform/src/ios` holds only an in-memory `IosAxElement` Vec with zero UIKit calls.",
+          "test_verification": "build-only",
+          "gap_notes": "Disconnected from Rust `AccessibilityTree` / AccessKit v3; `#if canImport(UIKit)` code is not compiled during macOS `swift test` CI; misses `accessibilityIncrement`/`Decrement`/`Scroll` and live notifications."
+        }
+      }
+    },
+    {
+      "item_id": "F5-07",
+      "title": "Dynamic Live Regions, Focus Announcements & Semantic Wire Richness",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "description": "Propagation of `LiveRegion::{Off, Polite, Assertive}`, spoken announcements, focus transitions, parent/child tree hierarchy, numeric ranges, descriptions, and error messages from runtime modifiers through AccessKit v3 wire to OS assistive technologies.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-runtime/src/engine/text.rs:336-356",
+            "crates/forma-runtime/src/accesskit_wire.rs:35-91",
+            "crates/forma-platform/src/win32/ffi.rs:540-550"
+          ],
+          "implementation_depth": "Emits `UIA_AutomationFocusChangedEventId` and `UIA_LayoutInvalidatedEventId` only; `LiveRegion` exists in `forma-runtime` (`ax_live_regions`) but is dropped before `accesskit_wire` and never mapped to `UIA_LiveRegionChangedEventId` or `UIA_LiveSettingPropertyId`.",
+          "test_verification": "unit-only",
+          "gap_notes": "Wire v3 carries no `live_region`, `parent_id`, `value`/`min`/`max`, `description`, or `error_message`; `engine/paint.rs:942` only counts `ax_live_regions.len()`."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": ["crates/forma-runtime/src/accesskit_wire.rs:35-91"],
+          "implementation_depth": "Absent: zero AT-SPI2 announcement/state-change/live-region emission on Linux; wire v3 omits live-region metadata.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No AT-SPI2 DBus event or live-region channel.",
+            "X11": "No X11 backend or AT-SPI2 event channel."
+          },
+          "gap_notes": "`ModifierOp::AxLive` is dead at the Linux OS layer."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-runtime/src/engine/text.rs:336-356",
+            "crates/forma-runtime/src/accesskit_wire.rs:35-91",
+            "crates/forma-platform/src/macos/ffi.rs:1474-1497"
+          ],
+          "implementation_depth": "Posts `NSAccessibilityFocusedUIElementChangedNotification` and `NSAccessibilityLayoutChangedNotification`, but never posts `NSAccessibilityAnnouncementRequestedNotification` and never reads `LiveRegion` from wire v3.",
+          "test_verification": "unit-only",
+          "gap_notes": "Dynamic alerts, toast announcements, and polite/assertive live regions are never announced to VoiceOver."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:383-415"],
+          "implementation_depth": "Absent: zero ArkUI accessibility announcement or live-region event API calls on HarmonyOS PC/2in1.",
+          "test_verification": "none",
+          "gap_notes": "`LiveRegion` never reaches ArkUI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:383-415"],
+          "implementation_depth": "Absent: zero ArkUI accessibility announcement or live-region event API calls on HarmonyOS Mobile.",
+          "test_verification": "none",
+          "gap_notes": "`LiveRegion` never reaches ArkUI."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/web/aria_mirror.rs:84-103",
+            "packages/forma-ts/src/forma.js:568",
+            "crates/forma-runtime/src/modifier.rs:259-265"
+          ],
+          "implementation_depth": "Forma-TS encodes `LIVE_REGION` in FUIC v2 and `aria_mirror.rs` maps `Role::Alert`/`Role::Status` to `role=\"alert\"`/`\"status\"`, but emits zero `aria-live`/`aria-atomic` attributes and never calls `.focus()` or triggers announcements.",
+          "test_verification": "unit-only",
+          "gap_notes": "Custom `ModifierOp::AxLive(Polite|Assertive)` on arbitrary nodes is silently dropped in the DOM mirror; focus changes set `tabindex=\"0\"` without moving DOM focus."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:195-315"],
+          "implementation_depth": "Absent: zero `setLiveRegion`, `announceForAccessibility`, or `sendAccessibilityEvent` calls in `FormaSurfaceView.java` or `host.rs`.",
+          "test_verification": "none",
+          "gap_notes": "TalkBack receives no focus-change, state-change, or live-region announcement events."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:313-362"],
+          "implementation_depth": "Absent: zero `UIAccessibility.post(notification:argument:)` calls for `.announcement`, `.layoutChanged`, or `.screenChanged`.",
+          "test_verification": "none",
+          "gap_notes": "VoiceOver on iOS receives no dynamic announcements or layout/focus notifications."
+        }
+      }
+    },
+    {
+      "item_id": "F5-08",
+      "title": "Role + AccessibleName Enforcement & AI-Agent Semantic Tree / Action Server (MCP, @eN, HITL, GenUI)",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "description": "Strict interactive `Role` + non-empty `AccessibleName` enforcement across kernel/DSL/IR, token-budgeted `@eN` semantic projection & diffing, governed MCP tool/action invocation (`forma-ax` + `forma mcp serve`), HITL gating for destructive actions, SHA-256 `AuditJournal`, and zero-iframe A2UI sandbox.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L3",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "crates/forma-kernel/src/accesskit.rs:430-445",
+            "crates/forma-runtime/src/modifier.rs:1174",
+            "crates/forma-runtime/src/ir.rs:2748",
+            "crates/forma-ax/src/compact.rs:22-79",
+            "crates/forma-ax/src/server.rs:45-80",
+            "crates/forma-ax/src/live.rs:33-77",
+            "crates/forma-cli/src/mcp_serve.rs:1-85",
+            "scripts/e2e-governance-smoke.sh:1-80",
+            ".github/workflows/ci.yml:45-68"
+          ],
+          "implementation_depth": "Production pure-Rust enforcement rejecting empty/whitespace `AccessibleName` for interactive roles (`MissingAccessibleName`), `@eN` projection capped at 150 nodes / 2500 tokens with incremental diff, 11 governed MCP tools with HITL proof check, zero-iframe A2UI allowlist, `LiveAxBridge` loopback HTTP+SSE, and `forma mcp serve` verified end-to-end with SHA-256 `audit-*.jsonl` chain on `windows-latest` CI.",
+          "test_verification": "real-test",
+          "gap_notes": "`forma-workbench` and `forma-hmi-twin` do not yet mount `LiveAxBridge` by default (only `apps/forma-inspect/src/self_ax.rs` mounts it in a GUI app); Unix socket transport is unavailable on Windows (uses loopback TCP)."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "crates/forma-kernel/src/accesskit.rs:430-445",
+            "crates/forma-runtime/src/modifier.rs:1174",
+            "crates/forma-runtime/src/ir.rs:2748",
+            "crates/forma-ax/src/compact.rs:22-79",
+            "crates/forma-ax/src/server.rs:45-80",
+            "crates/forma-ax/src/live.rs:33-77",
+            "crates/forma-cli/src/mcp_serve.rs:1-85",
+            "scripts/e2e-governance-smoke.sh:1-80",
+            ".github/workflows/ci.yml:45-68"
+          ],
+          "implementation_depth": "Production pure-Rust Role+Name enforcement, `@eN` compact projection/diff, 11 governed MCP tools with HITL gating, zero-iframe A2UI sandbox, `LiveAxBridge` loopback TCP + `0600` Unix socket + SSE, and `forma mcp serve` governance ledger verified by `e2e-governance-smoke.sh` on `ubuntu-latest` CI.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Protocol-independent MCP/Role+Name server works fully; `forma-workbench` Wayland GUI does not mount `LiveAxBridge` by default.",
+            "X11": "Protocol-independent headless MCP server works; no X11 GUI window host exists."
+          },
+          "gap_notes": "Headless/MCP server is production-tested, though OS AT-SPI2 bridging remains absent (tracked in F5-06)."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "crates/forma-kernel/src/accesskit.rs:430-445",
+            "crates/forma-runtime/src/modifier.rs:1174",
+            "crates/forma-runtime/src/ir.rs:2748",
+            "crates/forma-ax/src/compact.rs:22-79",
+            "crates/forma-ax/src/server.rs:45-80",
+            "crates/forma-ax/src/live.rs:33-77",
+            "crates/forma-cli/src/mcp_serve.rs:1-85",
+            "scripts/e2e-governance-smoke.sh:1-80",
+            ".github/workflows/ci.yml:45-68"
+          ],
+          "implementation_depth": "Production pure-Rust Role+Name enforcement, `@eN` compact projection/diff, 11 governed MCP tools with HITL gating, zero-iframe A2UI sandbox, `LiveAxBridge` loopback TCP + `0600` Unix socket + SSE, and `forma mcp serve` governance ledger verified by `e2e-governance-smoke.sh` on `macos-latest` CI.",
+          "test_verification": "real-test",
+          "gap_notes": "`forma-workbench` does not mount `LiveAxBridge` by default; `apps/forma-inspect/src/self_ax.rs` demonstrates live self-inspection."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "bindings/forma-ohos-napi/src/capi.rs:618",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Kernel Role+Name validation compiles for `aarch64-unknown-linux-ohos` and `forma-ohos-napi` exposes `ax_count` (tested only on `ubuntu-latest` host); no `forma-ax` MCP server or live semantic export runs on OHOS PC.",
+          "test_verification": "build-only",
+          "gap_notes": "OHOS target is `cargo check` build-only in CI; no on-device MCP/action server or AI semantic export."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "bindings/forma-ohos-napi/src/capi.rs:618",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical shared OHOS build; kernel Role+Name check compiles and `forma-ohos-napi` exposes integer `ax_count` only, with no on-device MCP/AI semantic tree server.",
+          "test_verification": "build-only",
+          "gap_notes": "No on-device `@eN` export or action invocation; CI is build-only for OHOS."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "examples/forma-shell-web-demo/src/web.rs:187-188",
+            "tests/e2e/e2e.mjs:115-116",
+            ".github/workflows/e2e-cron.yml:1-20"
+          ],
+          "implementation_depth": "Kernel `Role` + non-empty `AccessibleName` enforcement and semantic tree run inside the wasm32 Web demo, verified via Chrome CDP `debug_ax_count() > 0` on daily cron CI.",
+          "test_verification": "real-test",
+          "gap_notes": "`forma-ax` `LiveAxBridge` HTTP/SSE/UDS MCP server requires `std::net` and does not run in browser WASM; no WebMCP browser-extension or `window.__forma.invoke_action` semantic API."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Kernel Role+Name validation cross-checks on `aarch64-linux-android` in CI; no `forma-ax` MCP server or AI action-invocation bridge hosted in `examples/android-e2e`.",
+          "test_verification": "build-only",
+          "gap_notes": "Android is build-only (`cargo check`) in GitHub CI."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-kernel/src/accesskit.rs:332-342",
+            "bindings/forma-uniffi/src/session.rs:994",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Kernel Role+Name validation cross-checks on `aarch64-apple-ios` and standalone `forma-uniffi` exports JSON accessibility tree, but `examples/forma-ios-host` does not link `FormaUniffi` or host `forma-ax` MCP.",
+          "test_verification": "build-only",
+          "gap_notes": "iOS target is build-only in GitHub CI; no on-device MCP server."
+        }
+      }
+    },
+    {
+      "item_id": "F5-09",
+      "title": "Runtime UI / Semantic Tree Inspector & A11y Checker UX",
+      "cross_ref_tags": ["devex_hotreload_inspector_ci"],
+      "description": "Developer-facing runtime UI and `@eN` semantic tree inspector (`Forma-Inspect`), visual diagnostic overlays (`hit_rects`, `voronoi`, `apca`, `focus_order`, `ax_tags`), automated ergonomics/a11y checker (`forma audit`, `forma test --matrix-dlp`), and Workbench inspector addons.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "apps/forma-inspect/src/main.rs:795-801",
+            "apps/forma-inspect/src/ui/mod.rs:32-50",
+            "apps/forma-inspect/src/ui/overlay_pane.rs:1-95",
+            "crates/forma-ax/src/audit.rs:180-275",
+            "crates/forma-cli/src/audit.rs:1-120",
+            "crates/forma-cli/src/test_cmd.rs:28-36",
+            "examples/forma-workbench/src/addons.rs:68-120",
+            ".github/workflows/ci.yml:45-46"
+          ],
+          "implementation_depth": "3-pane `Forma-Inspect` desktop debugger targets `Win32Surface` with Tree/Overlay/Calls/Logs/A2UI/Audit tabs, 5 diagnostic pixel overlays, and `forma audit` / `forma inspect` / `forma test --matrix-dlp` sweeping 7 DLPs for EI-01..05/07/08 + WCAG/APCA contrast.",
+          "test_verification": "real-test",
+          "gap_notes": "EI-06 is explicitly exempted (`audit.rs:216-220`: engine lacks corner_radius/safe_insets geometry fields); standalone `apps/forma-inspect` tests only execute on `ubuntu-latest` in `ci.yml:183-190`, not `windows-latest`; no live Win32 GUI inspector E2E."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "apps/forma-inspect/src/main.rs:840-846",
+            "apps/forma-inspect/src/ui/tree_pane.rs:1-60",
+            "apps/forma-inspect/src/ui/overlay_pane.rs:1-95",
+            "crates/forma-ax/src/audit.rs:180-275",
+            "crates/forma-ax/src/overlay.rs:1-35",
+            "crates/forma-cli/src/inspect.rs:1-80",
+            "crates/forma-cli/src/test_cmd.rs:28-36",
+            ".github/workflows/ci.yml:183-199"
+          ],
+          "implementation_depth": "Full `Forma-Inspect` test suite runs on `ubuntu-latest` CI alongside `forma-cli` (`audit`/`inspect`/`test --matrix-dlp`), `forma-ax::overlay` pixel annotators, and `LiveAxBridge` self-inspection; Wayland GUI builds under `--features linux-wayland`.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "GUI compiles via `cargo check --features linux-wayland` (`ci.yml:198`), with no live compositor GUI E2E test.",
+            "X11": "No X11 GUI host exists for `Forma-Inspect` or `forma-workbench`."
+          },
+          "gap_notes": "EI-06 is exempted; no live compositor E2E for the GUI inspector app."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "apps/forma-inspect/src/main.rs:751-760",
+            "apps/forma-inspect/src/ui/mod.rs:32-50",
+            "apps/forma-inspect/src/ui/overlay_pane.rs:1-95",
+            "crates/forma-ax/src/audit.rs:180-275",
+            "crates/forma-cli/src/audit.rs:1-120",
+            "crates/forma-cli/src/test_cmd.rs:28-36",
+            "examples/forma-workbench/src/addons.rs:68-120",
+            ".github/workflows/ci.yml:45-46"
+          ],
+          "implementation_depth": "`Forma-Inspect` desktop debugger targets `MacSurface` with 5 diagnostic pixel overlays, `@eN` tree pane, SHA-256 journal verifier, and self-MCP; `forma-ax`/`forma-cli` a11y audit suites run on `macos-latest` CI.",
+          "test_verification": "real-test",
+          "gap_notes": "EI-06 is exempted (`audit.rs:216-220`); standalone `apps/forma-inspect` tests only run on `ubuntu-latest` in CI, not `macos-latest`; no live AppKit inspector E2E."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
+          "implementation_depth": "Absent: `forma-inspect` has no HarmonyOS backend or remote `LiveAxBridge` attachment path on OHOS PC/2in1.",
+          "test_verification": "none",
+          "gap_notes": "No on-device or remote inspector/overlay UX for HarmonyOS PC."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
+          "implementation_depth": "Absent: `forma-inspect` has no HarmonyOS backend or remote `LiveAxBridge` attachment path on OHOS Mobile.",
+          "test_verification": "none",
+          "gap_notes": "No on-device or remote inspector/overlay UX for HarmonyOS Mobile."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-workbench/src/addons.rs:68-120",
+            "examples/forma-shell-web-demo/src/web.rs:418-433"
+          ],
+          "implementation_depth": "Workbench 9-bit `InspectorFlags` overlay model and `debug_stats()` JSON probe exist in the wasm32 demo, but `Forma-Inspect` and `forma audit`/`forma inspect` cannot run on or attach to browser WASM.",
+          "test_verification": "unit-only",
+          "gap_notes": "No browser DevTools extension, live Web semantic inspector panel, or remote attach protocol."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
+          "implementation_depth": "Absent: no on-device inspector overlay or `LiveAxBridge` attach support in `examples/android-e2e`.",
+          "test_verification": "none",
+          "gap_notes": "No Android inspector/a11y checker UX."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
+          "implementation_depth": "Absent: no on-device inspector overlay or `LiveAxBridge` attach support in `examples/forma-ios-host`.",
+          "test_verification": "none",
+          "gap_notes": "No iOS inspector/a11y checker UX."
+        }
+      }
+    },
+    {
+      "item_id": "F5-10",
+      "title": "Developer Hot Reload & Live Diagnostics Feedback Loop",
+      "cross_ref_tags": ["devex_hotreload_inspector_ci"],
+      "description": "Stateful hot reload preserving UI signals, DTCG token live refresh, file watching (`forma dev`), error rollback preserving the last healthy frame, and in-app error/diagnostic overlay feedback.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime-ts/src/bridge.rs:678-740",
+            "crates/forma-runtime-ts/src/bridge.rs:1119-1246",
+            "crates/forma-runtime-ts/src/hot_reload.rs:1-72",
+            "crates/forma-cli/src/dev.rs:5",
+            "crates/forma-cli/src/dev.rs:373-388",
+            ".github/workflows/ci.yml:45-46"
+          ],
+          "implementation_depth": "In-process `TsRuntime::reload_script` atomically swaps QuickJS context while preserving keyed `SignalSnapshot` entries and rolling back on syntax/runtime errors (tested on `windows-latest` CI); `forma dev` watches mtimes and runs `cargo build` + restart for Rust changes.",
+          "test_verification": "real-test",
+          "gap_notes": "`forma dev` (`dev.rs:5,373-379`) explicitly reports that no live hot-reload RPC exists for TS/DTCG changes (only prints stderr); no in-window red-box error overlay; Rust edits trigger full rebuild + process restart rather than stateful reload."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime-ts/src/bridge.rs:678-740",
+            "crates/forma-runtime-ts/src/bridge.rs:1119-1246",
+            "crates/forma-runtime-ts/src/hot_reload.rs:1-72",
+            "crates/forma-cli/src/dev.rs:5",
+            "crates/forma-cli/src/dev.rs:373-388",
+            ".github/workflows/ci.yml:45-46"
+          ],
+          "implementation_depth": "In-process atomic `TsRuntime::reload_script` with `SignalSnapshot` state preservation and error rollback (tested on `ubuntu-latest` CI), plus `forma dev` zero-dep mtime watcher triggering Rust rebuild/restart.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "No live hot-reload RPC or in-window Wayland error overlay; CLI stderr output only.",
+            "X11": "No X11 GUI host or error overlay exists."
+          },
+          "gap_notes": "No live TS/DTCG hot-reload RPC transport from `forma dev` to running GUI processes."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime-ts/src/bridge.rs:678-740",
+            "crates/forma-runtime-ts/src/bridge.rs:1119-1246",
+            "crates/forma-runtime-ts/src/hot_reload.rs:1-72",
+            "crates/forma-cli/src/dev.rs:5",
+            "crates/forma-cli/src/dev.rs:373-388",
+            ".github/workflows/ci.yml:45-46"
+          ],
+          "implementation_depth": "In-process atomic `TsRuntime::reload_script` preserving keyed `SignalSnapshot` entries with rollback on error (tested on `macos-latest` CI), plus `forma dev` mtime watcher and Rust rebuild/restart.",
+          "test_verification": "real-test",
+          "gap_notes": "`forma dev` cannot push TS/DTCG edits to a running app (no live hot-reload RPC); no in-window diagnostic error overlay."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": ["crates/forma-cli/src/dev.rs:373-379"],
+          "implementation_depth": "Absent: no live hot-reload RPC, hdc push-reload loop, or on-device diagnostic overlay for HarmonyOS PC/2in1.",
+          "test_verification": "none",
+          "gap_notes": "Manual HAP rebuild/install only."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": ["crates/forma-cli/src/dev.rs:373-379"],
+          "implementation_depth": "Absent: no live hot-reload RPC, hdc push-reload loop, or on-device diagnostic overlay for HarmonyOS Mobile.",
+          "test_verification": "none",
+          "gap_notes": "Manual HAP rebuild/install only."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": ["crates/forma-cli/src/dev.rs:373-379"],
+          "implementation_depth": "Absent: no WASM HMR, dev server live-reload socket, or browser error overlay; updates require manual rebuild via `scripts/check-web-e2e.sh`.",
+          "test_verification": "none",
+          "gap_notes": "No Web hot-reload DX loop."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [".github/workflows/ci.yml:146-161"],
+          "implementation_depth": "`forma-runtime-ts` (containing `reload_script`) cross-checks on `aarch64-linux-android` via NDK in CI, but no live reload RPC or ADB push-reload loop is wired into `examples/android-e2e`.",
+          "test_verification": "build-only",
+          "gap_notes": "No Android device/emulator hot-reload loop; build-only in GitHub CI."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": ["examples/forma-ios-host/Package.swift:1-3"],
+          "implementation_depth": "Absent: `examples/forma-ios-host` does not embed `forma-runtime-ts`, and no live hot-reload RPC or Simulator reload loop exists.",
+          "test_verification": "none",
+          "gap_notes": "`scripts/check-ios-rquickjs.sh` is local-only and not wired into GitHub CI."
+        }
+      }
+    }
+  ],
+  "l3_l4_claims": [
+    {
+      "item_id": "F5-08",
+      "platform": "Windows",
+      "level": "L3",
+      "justification": "Pure-Rust `Role::is_interactive()` + non-empty `AccessibleName` enforcement (`forma-kernel/src/accesskit.rs:332-342,430-445`, `forma-runtime/src/modifier.rs:1174`, `ir.rs:2748`), token-budgeted `@eN` compact snapshots (`forma-ax/src/compact.rs:22-79`), 11 governed MCP tools with HITL proof check (`forma-ax/src/server.rs:45-80`), zero-iframe A2UI sandbox (`genui.rs:22-58`), and `forma mcp serve` SHA-256 `audit-*.jsonl` hash chain verified end-to-end by `scripts/e2e-governance-smoke.sh` on `windows-latest` in `.github/workflows/ci.yml:45-68`."
+    },
+    {
+      "item_id": "F5-08",
+      "platform": "Linux",
+      "level": "L3",
+      "justification": "Same pure-Rust enforcement and governed MCP stack plus `0600` Unix socket + loopback HTTP/SSE `LiveAxBridge` (`forma-ax/src/live.rs:33-77`), verified end-to-end by `cargo test --workspace` and `scripts/e2e-governance-smoke.sh` on `ubuntu-latest` in `.github/workflows/ci.yml:45-68` (plus `apps/forma-inspect` tests at `ci.yml:183-190`)."
+    },
+    {
+      "item_id": "F5-08",
+      "platform": "macOS",
+      "level": "L3",
+      "justification": "Same pure-Rust enforcement and governed MCP stack plus `0600` Unix socket + loopback HTTP/SSE `LiveAxBridge` (`forma-ax/src/live.rs:33-77`), verified end-to-end by `cargo test --workspace` and `scripts/e2e-governance-smoke.sh` on `macos-latest` in `.github/workflows/ci.yml:45-68`."
+    }
+  ]
+}

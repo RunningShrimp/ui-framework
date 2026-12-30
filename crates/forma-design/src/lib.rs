@@ -18,6 +18,7 @@ pub mod color;
 pub mod dlp;
 pub mod dtcg;
 pub mod environment;
+pub mod i18n;
 pub mod icons;
 pub(crate) mod math;
 pub mod meta;
@@ -33,6 +34,7 @@ pub mod style;
 pub mod theme;
 pub mod typography;
 
+pub use color::{ColorSpace, WideColor, parse_dtcg_wide_color};
 pub use dlp::{
     Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusStyle,
     MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale,
@@ -44,6 +46,7 @@ pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
     PointerPrecision, SafeAreaInsets, WindowSizeClass, resolve,
 };
+pub use i18n::{I18nCatalog, PluralCategory, TextDirection, is_rtl_locale, plural_category_for};
 pub use icons::{IconCmd, IconId, IconPath, IconRegistry};
 pub use meta::{BehaviorProbeMeta, ComponentMeta, PartMeta, PropKind, PropMeta, SlotMeta};
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs, duration_ms, sample};
@@ -63,10 +66,10 @@ pub use schema::{
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
-    ComboboxState, DateRangeState, DragDropState, FieldState, FieldValidation, FormState,
-    MenuState, NumberInputState, OverlayState, PaginationState, RangeSliderState, SliderState,
-    StateChange, TabsState, ToastEntry, ToastQueueState, VirtualAnchor, VirtualWindow,
-    VirtualWindowState,
+    ComboboxState, DateRangeState, DragDropState, FenwickHeights, FieldState, FieldValidation,
+    FormState, MenuState, NumberInputState, OverlayState, PaginationState, RangeSliderState,
+    RecycledSlot, SliderState, StateChange, TabsState, ToastEntry, ToastQueueState, VirtualAnchor,
+    VirtualWindow, VirtualWindowState, clamp_sticky_header_y,
 };
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba};
 pub use style::{
@@ -74,5 +77,5 @@ pub use style::{
     PartId, PartStyle, allows_default_submit, apca_lc, emit_focus_ring, enforce_apca_body_contrast,
     enforce_hit_target, guard_resolved_material,
 };
-pub use theme::{ControlSkinSpec, Theme};
+pub use theme::{ControlSkinSpec, Theme, ThemeAppearance, ThemeProvider};
 pub use typography::{TextRole, role_weight, text_metrics};

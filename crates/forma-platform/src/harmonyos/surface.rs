@@ -3,14 +3,14 @@
 //! 通过 [`HarmonySurfaceAdapter`] 驱动 `OH_ArkUI_SurfaceHolder` 生命周期、避让区与
 //! `VK_OHOS_SURFACE` GPU 直通(不可用时自动回退 `OH_NativeWindow` CPU 拷贝,`SPEC-V3-03-R1`)。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_kernel::{FormaError, KeyModifiers, NodeId, PointerButton};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
-    Size, Surface, WindowId, WindowSpec,
+    AxAction, PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget,
+    ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
 
 use crate::OpaqueWindowHandle;
@@ -18,8 +18,10 @@ use crate::common::surface_core::SurfaceCore;
 
 use crate::harmonyos::desktop_2in1::ImmersiveTitlebarChain;
 use crate::harmonyos::ffi;
-use crate::harmonyos::framebuffer::HarmonyFormFactor;
-use crate::harmonyos::ime_a11y::OhosA11yInput;
+use crate::harmonyos::framebuffer::{HarmonyFormFactor, NativeRegionRect, sanitize_damage_region};
+use crate::harmonyos::ime_a11y::{
+    OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, ohos_semantic_to_ax_action,
+};
 use crate::harmonyos::keymap::map_harmonyos_key;
 use crate::harmonyos::stage::{
     HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosPresentPath,
@@ -51,11 +53,14 @@ pub struct HarmonyosSurface {
     last_window: Option<WindowId>,
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
+    vsync: crate::harmonyos::OhosVsyncDriver,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
     pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
+    ax_bridge: OhosAccessibilityBridge,
+    pending_a11y_actions: VecDeque<(u64, AxAction)>,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -85,11 +90,14 @@ impl HarmonyosSurface {
             last_window: None,
             pending_window: None,
             form_factor,
+            vsync: crate::harmonyos::OhosVsyncDriver::new(),
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
             pending_pointer_buttons: Vec::new(),
             pending_key_modifiers: Vec::new(),
             pending_wheel_2d: Vec::new(),
+            ax_bridge: OhosAccessibilityBridge::new(),
+            pending_a11y_actions: VecDeque::new(),
         }
     }
 
@@ -97,6 +105,17 @@ impl HarmonyosSurface {
     #[must_use]
     pub const fn form_factor(&self) -> HarmonyFormFactor {
         self.form_factor
+    }
+
+    /// 返回鸿蒙 VSync 驱动只读引用（`SPEC-V4-01-R4`）。
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &crate::harmonyos::OhosVsyncDriver {
+        &self.vsync
+    }
+
+    /// 返回鸿蒙 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
+    pub fn vsync_driver_mut(&mut self) -> &mut crate::harmonyos::OhosVsyncDriver {
+        &mut self.vsync
     }
 
     /// 返回最近活跃窗口的表面适配器(无打开窗口时返回默认适配器)。
@@ -158,6 +177,31 @@ impl HarmonyosSurface {
         Ok(())
     }
 
+    /// 读取 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::read_pasteboard_payload`，未就绪诚实拒绝）。
+    ///
+    /// # Errors
+    /// 目标或符号不可用时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+    }
+
+    /// 写入 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::write_pasteboard_payload`，未就绪诚实拒绝）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+    }
+
+    /// 排空待消费跨窗口拖放事件（非 `Pc2In1` 形态恒空；`PENDING-HARDWARE-OHOS`）。
+    pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+        let _ = crate::harmonyos::pc_ffi::validate_udmf_drag_allowed(self.form_factor);
+        Vec::new()
+    }
+
     /// 宿主投递 KeyCode:未知键返回 `None` 并安全忽略(严禁误发 `Escape`)。
     pub fn push_key_code(&mut self, id: WindowId, key_code: i32, shift: bool) {
         if let Some(key) = map_harmonyos_key(key_code) {
@@ -208,6 +252,61 @@ impl HarmonyosSurface {
         }
         self.core
             .push_native(NativeEvent::PointerPressed { id, x, y });
+    }
+
+    /// 宿主投递无损多模态指针/触控/手写笔采样(`SPEC-V4-04-R1`)。
+    pub fn push_pointer_sample(
+        &mut self,
+        id: WindowId,
+        event_type: forma_kernel::EventType,
+        sample: forma_kernel::PointerSample,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        self.core.push_native(NativeEvent::Pointer {
+            id,
+            event_type,
+            sample: sample.sanitized(),
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损双轴滚动/动量阶段事件(`SPEC-V4-04-R1`)。
+    pub fn push_scroll(
+        &mut self,
+        id: WindowId,
+        x: f32,
+        y: f32,
+        delta: forma_kernel::ScrollDelta,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.core.push_native(NativeEvent::Scroll {
+            id,
+            x,
+            y,
+            delta,
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损 4 修饰键键盘事件(`SPEC-V4-04-R1`)。
+    pub fn push_key_multimodal(
+        &mut self,
+        id: WindowId,
+        key_code: i32,
+        pressed: bool,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if let Some(key) = map_harmonyos_key(key_code) {
+            self.core.push_native(NativeEvent::Key {
+                id,
+                key,
+                pressed,
+                modifiers,
+            });
+        }
     }
 
     /// 宿主投递带按键身份的鼠标/指针事件(`Primary`/`Secondary`/`Middle`/`Back`/`Forward`)。
@@ -371,6 +470,71 @@ impl HarmonyosSurface {
         ffi::dispatch_a11y_action_from_capi(element_id, action_code, text_arg)
     }
 
+    /// Applies an AccessKit v4 semantic update to the embedded `OhosAccessibilityBridge`
+    /// (`Pc2In1` and `Mobile` share identical bridge semantics).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `bytes` is malformed.
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        self.ax_bridge.apply_accesskit_update(bytes).map(|_| ())
+    }
+
+    /// Returns owned snapshots of live HarmonyOS accessibility elements.
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<OhosA11yElement> {
+        self.ax_bridge.elements()
+    }
+
+    /// Returns the currently focused accessibility element ID, if any.
+    #[must_use]
+    pub const fn accessibility_focus(&self) -> Option<u64> {
+        self.ax_bridge.focus()
+    }
+
+    /// Queues a bounded reverse semantic action (validated against live nodes on drain).
+    pub fn push_semantic_action(&mut self, raw_id: u64, action: AxAction) {
+        while self.pending_a11y_actions.len() >= MAX_SIDE_QUEUE_EVENTS {
+            let _ = self.pending_a11y_actions.pop_front();
+        }
+        self.pending_a11y_actions.push_back((raw_id, action));
+    }
+
+    /// Maps an ArkUI accessibility action code and queues it if supported.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown codes or missing `SET_TEXT` text.
+    pub fn push_ohos_a11y_action(
+        &mut self,
+        element_id: i64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<bool, FormaError> {
+        let mapped = self.map_a11y_action(element_id, action_code, text_arg)?;
+        if let Some(action) = ohos_semantic_to_ax_action(mapped.action) {
+            self.push_semantic_action(mapped.node_id, action);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Drains queued reverse semantic actions, filtering stale/unknown node IDs.
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        let live: Vec<u64> = self
+            .ax_bridge
+            .elements()
+            .into_iter()
+            .map(|e| e.element_id)
+            .collect();
+        self.pending_a11y_actions
+            .drain(..)
+            .filter_map(|(raw_id, action)| {
+                crate::resolve_a11y_reverse_action(raw_id, &live, action)
+            })
+            .collect()
+    }
+
     /// 按窗口独立调整视口尺寸(更新该窗口状态机与尺寸并仅推送该窗口的 [`ShellEvent::Resized`])。
     ///
     /// # Errors
@@ -448,6 +612,8 @@ impl Default for HarmonyosSurface {
         Self::new()
     }
 }
+
+impl crate::shell::OsShell for HarmonyosSurface {}
 
 impl Surface for HarmonyosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
@@ -539,19 +705,50 @@ impl PresentTarget for HarmonyosSurface {
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("鸿蒙 窗口 {window:?} 缺少表面适配器"),
                 })?;
-        let decision = adapter.plan_present((pixels.width, pixels.height), &damage);
-        if decision == PresentDecision::Skip {
-            return Ok(PresentOutcome::SkippedStatic);
+        let (plan_damage, clamped): (Vec<forma_kernel::Rect>, Vec<NativeRegionRect>) =
+            if damage.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let sanitized = sanitize_damage_region(&damage, pixels.width, pixels.height);
+                let logical = sanitized
+                    .iter()
+                    .map(|r| forma_kernel::Rect {
+                        x: r.x as f32,
+                        y: r.y as f32,
+                        width: r.w as f32,
+                        height: r.h as f32,
+                    })
+                    .collect();
+                (logical, sanitized)
+            };
+        let decision = adapter.plan_present((pixels.width, pixels.height), &plan_damage);
+        let flush_damage = match decision {
+            PresentDecision::Skip => return Ok(PresentOutcome::SkippedStatic),
+            PresentDecision::Full => None,
+            PresentDecision::Partial(_) => {
+                if clamped.is_empty() {
+                    return Ok(PresentOutcome::SkippedStatic);
+                }
+                Some(clamped.as_slice())
+            }
+        };
+        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect) {
+            let reason = match ffi::probe_vulkan_ohos_surface(native_window.addr() as u64) {
+                Err(err) => err.to_string(),
+                Ok(()) => "forma-render lacks OhosNativeWindow wgpu swapchain; CpuPixels present uses NativeWindowCpu".to_owned(),
+            };
+            adapter.fallback_to_cpu(reason);
         }
-        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
-            && let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64)
-        {
-            adapter.fallback_to_cpu(err.to_string());
+        let stats = ffi::flush_frame(native_window, &pixels, flush_damage, FENCE_WAIT_TIMEOUT_MS)?;
+        if stats.skipped {
+            Ok(PresentOutcome::SkippedStatic)
+        } else if stats.rect_count > 0 {
+            Ok(PresentOutcome::PresentedPartial {
+                rects: u32::try_from(stats.rect_count).unwrap_or(u32::MAX),
+            })
+        } else {
+            Ok(PresentOutcome::PresentedFull)
         }
-        // `ffi::flush_frame` 当前提交 `Region { rectangles: null, rect_number: 0 }`(全帧),
-        // 故须如实上报 `PresentedFull`,直至局部脏区矩形直通 NativeWindow。
-        ffi::flush_frame(native_window, &pixels, FENCE_WAIT_TIMEOUT_MS)?;
-        Ok(PresentOutcome::PresentedFull)
     }
 }
 
@@ -586,7 +783,10 @@ mod tests {
     fn harmonyos_surface_capabilities_honest_for_both_form_factors() {
         let mobile = HarmonyosSurface::new();
         assert_eq!(mobile.form_factor(), HarmonyFormFactor::Mobile);
-        assert_eq!(mobile.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
+        assert_eq!(
+            mobile.capabilities(),
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::SAFE_AREA
+        );
         assert_eq!(mobile.present_path(), None);
         assert!(
             !mobile
@@ -596,16 +796,30 @@ mod tests {
         assert!(
             !mobile
                 .capabilities()
-                .contains(PlatformCapabilities::SAFE_AREA)
+                .contains(PlatformCapabilities::WINDOW_DECOR)
+        );
+        assert!(
+            !mobile
+                .capabilities()
+                .contains(PlatformCapabilities::MOUSE_POINTER)
+        );
+        assert!(
+            !mobile
+                .capabilities()
+                .contains(PlatformCapabilities::UDMF_DRAG_DROP)
         );
         assert!(format!("{mobile:?}").contains("HarmonyosSurface"));
 
         let pc = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
         assert_eq!(pc.form_factor(), HarmonyFormFactor::Pc2In1);
-        assert_eq!(pc.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
-        assert!(
-            !pc.capabilities()
-                .contains(PlatformCapabilities::MULTI_WINDOW)
+        assert_ne!(mobile.capabilities(), pc.capabilities());
+        assert_eq!(
+            pc.capabilities(),
+            PlatformCapabilities::PRESENT_PIXELS
+                | PlatformCapabilities::MULTI_WINDOW
+                | PlatformCapabilities::WINDOW_DECOR
+                | PlatformCapabilities::MOUSE_POINTER
+                | PlatformCapabilities::UDMF_DRAG_DROP
         );
         assert!(!pc.capabilities().contains(PlatformCapabilities::SAFE_AREA));
     }
@@ -645,10 +859,10 @@ mod tests {
         let mut surface = HarmonyosSurface::new();
         surface.attach_window(dummy_window()).unwrap();
         let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
-        assert_eq!(
+        assert!(matches!(
             surface.present_path(),
-            Some(OhosPresentPath::NativeWindowCpu)
-        );
+            Some(OhosPresentPath::VulkanDirect | OhosPresentPath::NativeWindowCpu)
+        ));
         assert_eq!(surface.poll(), vec![ShellEvent::Opened { id }]);
 
         // Hidden state skips present before invoking `ffi::flush_frame`.
@@ -826,16 +1040,18 @@ mod tests {
         );
         assert!(surface.window_adapter(w2).unwrap().holder().can_present());
 
+        let w2_path = surface.window_adapter(w2).unwrap().active_present_path();
+        assert!(matches!(
+            w2_path,
+            Some(OhosPresentPath::VulkanDirect | OhosPresentPath::NativeWindowCpu)
+        ));
         // Closing w1 must not destroy w2's adapter or present path.
         surface.close(w1).unwrap();
         assert!(!surface.is_open(w1));
         assert!(surface.window_adapter(w1).is_none());
         assert!(surface.resize_window(w1, 640, 480).is_err());
         assert!(surface.is_open(w2));
-        assert_eq!(
-            surface.present_path(),
-            Some(OhosPresentPath::NativeWindowCpu)
-        );
+        assert_eq!(surface.present_path(), w2_path);
         assert!(surface.window_adapter(w2).unwrap().holder().can_present());
     }
 
@@ -1043,5 +1259,30 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ohos_vsync_driver_new_reports_valid_refresh_hz() {
+        use crate::VsyncDriver;
+
+        let driver = crate::harmonyos::OhosVsyncDriver::new();
+        assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+    }
+
+    #[test]
+    fn harmonyos_mobile_and_pc_deny_cursor_honestly() {
+        let mut mobile = HarmonyosSurface::new();
+        let mut pc = HarmonyosSurface::with_form_factor(OhosFormFactor::Pc2In1);
+        for surface in [&mut mobile, &mut pc] {
+            assert!(
+                !surface
+                    .capabilities()
+                    .contains(PlatformCapabilities::CURSOR)
+            );
+            assert!(matches!(
+                surface.set_cursor(WindowId(1), forma_kernel::CursorIcon::Pointer),
+                Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
+            ));
+        }
     }
 }

@@ -7,11 +7,15 @@
 
 pub mod addons;
 pub mod catalog;
+#[cfg(feature = "full-showcase")]
 pub mod kits;
 pub mod knobs;
 pub mod preview;
+#[cfg(feature = "full-showcase")]
 mod preview_wave8b;
+#[cfg(feature = "full-showcase")]
 mod preview_wave8c;
+#[cfg(feature = "full-showcase")]
 mod preview_wave8d;
 pub mod router;
 pub mod ui;

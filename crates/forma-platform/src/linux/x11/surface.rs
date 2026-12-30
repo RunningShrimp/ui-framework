@@ -1,0 +1,1546 @@
+//! Pure-Rust Linux X11 11.0 window surface implementing [`Surface`] and [`PresentTarget`].
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+use std::time::Instant;
+
+use forma_kernel::{
+    ClipboardPayload, CursorIcon, DragDropEvent, FormaError, Modifiers, NodeId, Rect, ScrollDelta,
+    ScrollPhase,
+};
+use forma_runtime::native::NativeEvent;
+use forma_runtime::{
+    AxAction, ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
+    ShellEvent, Size, Surface, WindowId, WindowSpec, capability_denied,
+};
+
+use crate::common::blit::{checked_packed_rgba_frame, clamp_damage_rect};
+use crate::common::surface_core::SurfaceCore;
+
+use super::clipboard::{CLIPBOARD_REPLY_TIMEOUT, ClipboardAtoms, X11ClipboardState};
+use super::dnd::{XdndAtoms, XdndState};
+use super::input::{XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers};
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+use super::wire::IO_TIMEOUT;
+use super::wire::{
+    ATOM_ATOM, ATOM_CARDINAL, EV_BUTTON_PRESS, EV_BUTTON_RELEASE, EV_CLIENT_MESSAGE,
+    EV_CONFIGURE_NOTIFY, EV_EXPOSE, EV_FOCUS_IN, EV_FOCUS_OUT, EV_KEY_PRESS, EV_KEY_RELEASE,
+    EV_MOTION_NOTIFY, EV_SELECTION_CLEAR, EV_SELECTION_NOTIFY, EV_SELECTION_REQUEST, EXT,
+    X11Connection, invalid_op, parse_display_target,
+};
+use super::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11WmState};
+
+/// Default polling interval for X11 socket event draining.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+#[derive(Clone, Copy, Debug)]
+struct WmAtoms {
+    wm_protocols: u32,
+    wm_delete_window: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    motif_wm_hints: u32,
+    net_wm_state: u32,
+    net_wm_state_max_v: u32,
+    net_wm_state_max_h: u32,
+    net_wm_state_fullscreen: u32,
+    net_wm_moveresize: u32,
+}
+
+impl WmAtoms {
+    fn intern(conn: &mut X11Connection, utf8_string: u32) -> Result<Self, FormaError> {
+        Ok(Self {
+            wm_protocols: conn.intern_atom("WM_PROTOCOLS")?,
+            wm_delete_window: conn.intern_atom("WM_DELETE_WINDOW")?,
+            net_wm_name: conn.intern_atom("_NET_WM_NAME")?,
+            utf8_string,
+            motif_wm_hints: conn.intern_atom("_MOTIF_WM_HINTS")?,
+            net_wm_state: conn.intern_atom("_NET_WM_STATE")?,
+            net_wm_state_max_v: conn.intern_atom("_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_max_h: conn.intern_atom("_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_wm_state_fullscreen: conn.intern_atom("_NET_WM_STATE_FULLSCREEN")?,
+            net_wm_moveresize: conn.intern_atom("_NET_WM_MOVERESIZE")?,
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+struct ShmState {
+    shmseg: u32,
+    segment: super::ffi::ShmSegment,
+    width: u32,
+    height: u32,
+    in_flight_events: usize,
+}
+
+struct X11WindowEntry {
+    window_id: u32,
+    gc_id: u32,
+    phys_width: u32,
+    phys_height: u32,
+    scale_factor: f32,
+    last_pointer: (f32, f32),
+    last_root_pointer: (i16, i16),
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    shm: Option<ShmState>,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    shm_failed: bool,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+    gpu_bridge: Option<super::ffi::X11GpuBridge>,
+}
+
+/// Pure-Rust Linux X11 11.0 backend implementing [`Surface`] and [`PresentTarget`].
+pub struct X11Surface {
+    core: SurfaceCore<u32>,
+    windows: BTreeMap<WindowId, X11WindowEntry>,
+    conn: X11Connection,
+    display_spec: Option<String>,
+    screen_num: usize,
+    scale_factor: f32,
+    client_side_decorations: bool,
+    wm_atoms: WmAtoms,
+    clip_atoms: ClipboardAtoms,
+    xdnd_atoms: XdndAtoms,
+    keyboard_map: BTreeMap<u8, u32>,
+    cursor_font: Option<u32>,
+    cursor_cache: BTreeMap<CursorIcon, u32>,
+    clipboard: X11ClipboardState,
+    xdnd: XdndState,
+    xim: XimState,
+    drop_events: Vec<X11DropEvent>,
+    drag_trackers: BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
+    chrome_specs: BTreeMap<WindowId, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
+    #[cfg(feature = "linux-atspi")]
+    atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState,
+    pending_ax_actions: Vec<(NodeId, AxAction)>,
+    present_mode: X11PresentMode,
+    // Populated during `connect()` so `PresentTarget::supports_scene_direct(&self)` stays pure `&self`.
+    #[cfg_attr(
+        not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")),
+        allow(dead_code)
+    )]
+    vulkan_xcb_probe: bool,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+    gpu_consecutive_failures: u8,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+    gpu_fallback_cpu: bool,
+}
+
+impl X11Surface {
+    /// Connects to the X11 server specified by `DISPLAY` (or `config.display`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] for missing `DISPLAY`, TCP-only `DISPLAY`,
+    /// unreachable socket, or auth rejection.
+    /// Returns [`FormaError::InvalidOperation`] for malformed display or reply frames.
+    pub fn connect(config: X11DisplayConfig) -> Result<Self, FormaError> {
+        let display_str = match config.display.clone() {
+            Some(d) => d,
+            None => std::env::var("DISPLAY")
+                .map_err(|_| capability_denied(EXT, "DISPLAY environment variable is not set"))?,
+        };
+        let target = parse_display_target(&display_str)?;
+        let mut conn = X11Connection::connect(&target, config.xauthority_path.as_deref())?;
+        let scale_factor = conn.query_scale_factor();
+        let clip_atoms = ClipboardAtoms::intern(&mut conn)?;
+        let wm_atoms = WmAtoms::intern(&mut conn, clip_atoms.utf8_string)?;
+        let xdnd_atoms = XdndAtoms::intern(&mut conn, clip_atoms.incr)?;
+        let keyboard_map = conn.get_keyboard_mapping().unwrap_or_default();
+        let cursor_font = if let Ok(fid) = conn.alloc_xid()
+            && let Ok(seq) = conn.open_font(fid, "cursor")
+            && conn.sync_input_focus().is_ok()
+            && conn.take_error_for_seq(seq).is_none()
+        {
+            Some(fid)
+        } else {
+            None
+        };
+
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+        let vulkan_xcb_probe = target.screen_num == 0
+            && super::ffi::probe_vulkan_xcb_available(config.display.as_deref());
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
+        let vulkan_xcb_probe = false;
+
+        Ok(Self {
+            core: SurfaceCore::new(),
+            windows: BTreeMap::new(),
+            conn,
+            display_spec: config.display,
+            screen_num: target.screen_num,
+            scale_factor,
+            client_side_decorations: config.client_side_decorations,
+            wm_atoms,
+            clip_atoms,
+            xdnd_atoms,
+            keyboard_map,
+            cursor_font,
+            cursor_cache: BTreeMap::new(),
+            clipboard: X11ClipboardState::new(),
+            xdnd: XdndState::new(),
+            xim: XimState::new(),
+            drop_events: Vec::new(),
+            drag_trackers: BTreeMap::new(),
+            chrome_specs: BTreeMap::new(),
+            #[cfg(feature = "linux-atspi")]
+            atspi_bridge: None,
+            #[cfg(feature = "linux-atspi")]
+            atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState::new(
+                crate::linux::atspi_dbus::DEFAULT_ATSPI_APP_NAME,
+            ),
+            pending_ax_actions: Vec::new(),
+            present_mode: X11PresentMode::PutImage,
+            vulkan_xcb_probe,
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+            gpu_consecutive_failures: 0,
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+            gpu_fallback_cpu: false,
+        })
+    }
+
+    /// Convenience connector using an explicit display string or socket path.
+    ///
+    /// # Errors
+    /// Same as [`Self::connect`].
+    pub fn connect_display(display: &str) -> Result<Self, FormaError> {
+        Self::connect(X11DisplayConfig {
+            display: Some(display.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    /// Returns the active frame-presentation transport.
+    #[must_use]
+    pub fn present_mode(&self) -> X11PresentMode {
+        self.present_mode
+    }
+
+    /// Returns the current negotiated DPI scale factor (`>= 0.5`).
+    #[must_use]
+    pub fn display_scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// Connects the AT-SPI2 D-Bus bridge from `AT_SPI_BUS_ADDRESS` or `DBUS_SESSION_BUS_ADDRESS`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when `linux-atspi` is disabled or bus unavailable.
+    pub fn connect_atspi(&mut self) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_from_env(
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Connects the AT-SPI2 D-Bus bridge to an explicit bus address (e.g. `unix:path=...`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when `linux-atspi` is disabled or handshake fails.
+    pub fn connect_atspi_with(&mut self, address: &str) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            let bridge = crate::linux::atspi_dbus::AtSpiDbusBridge::connect_address(
+                address,
+                crate::linux::atspi_dbus::AtSpiBridgeConfig::new(),
+            )?;
+            bridge.seed_elements_from(&self.atspi_tree);
+            self.atspi_bridge = Some(bridge);
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = address;
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Decodes and incrementally merges an AccessKit v4 semantic tree update for AT-SPI2.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] without `linux-atspi`;
+    /// [`FormaError::InvalidOperation`] for invalid payloads.
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_tree.apply_accesskit(bytes)?;
+            if let Some(bridge) = self.atspi_bridge.as_ref() {
+                bridge.apply_accesskit(bytes)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            let _ = bytes;
+            Err(capability_denied(
+                "a11y.atspi_dbus",
+                "AT-SPI2 bridge requires feature linux-atspi",
+            ))
+        }
+    }
+
+    /// Returns owned snapshots of live AT-SPI2 accessibility elements.
+    #[cfg(feature = "linux-atspi")]
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<crate::linux::atspi_dbus::AtSpiAxElement> {
+        self.atspi_tree.elements()
+    }
+
+    /// Returns the currently focused packed node ID in AT-SPI2 state, if any.
+    #[must_use]
+    pub const fn accessibility_focus(&self) -> Option<u64> {
+        #[cfg(feature = "linux-atspi")]
+        {
+            self.atspi_tree.focus()
+        }
+        #[cfg(not(feature = "linux-atspi"))]
+        {
+            None
+        }
+    }
+
+    /// Validates and queues an AT-SPI2 `Action::DoAction` callback against `live_nodes`.
+    pub fn handle_atspi_action(
+        &mut self,
+        node_id: u64,
+        action_index: i32,
+        live_nodes: &[u64],
+    ) -> bool {
+        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {
+            return false;
+        };
+        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {
+            return false;
+        };
+        self.pending_ax_actions.push(resolved);
+        true
+    }
+
+    /// Drains validated AT-SPI2 reverse semantic actions.
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        #[cfg(feature = "linux-atspi")]
+        if let Some(bridge) = self.atspi_bridge.as_ref() {
+            self.pending_ax_actions
+                .extend(bridge.take_semantic_actions());
+        }
+        core::mem::take(&mut self.pending_ax_actions)
+    }
+
+    /// Updates `_MOTIF_WM_HINTS` server-side/client-side decoration mode.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is unknown/closed or socket write fails.
+    pub fn set_decorations(&mut self, id: WindowId, decorated: bool) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let hints: [u32; 5] = [2, 0, u32::from(decorated), 0, 0]; // MWM_HINTS_DECORATIONS
+        let mut bytes = [0u8; 20];
+        for (i, v) in hints.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        self.conn.change_property(
+            wid,
+            self.wm_atoms.motif_wm_hints,
+            self.wm_atoms.motif_wm_hints,
+            32,
+            &bytes,
+        )
+    }
+
+    /// Sends `_NET_WM_STATE` toggle request for `state` on `id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is unknown/closed or socket write fails.
+    pub fn set_wm_state(
+        &mut self,
+        id: WindowId,
+        state: X11WmState,
+        enabled: bool,
+    ) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let action: u32 = u32::from(enabled);
+        let (a1, a2) = match state {
+            X11WmState::Maximized => (
+                self.wm_atoms.net_wm_state_max_v,
+                self.wm_atoms.net_wm_state_max_h,
+            ),
+            X11WmState::Fullscreen => (self.wm_atoms.net_wm_state_fullscreen, 0),
+        };
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&self.wm_atoms.net_wm_state.to_le_bytes());
+        ev[12..16].copy_from_slice(&action.to_le_bytes());
+        ev[16..20].copy_from_slice(&a1.to_le_bytes());
+        ev[20..24].copy_from_slice(&a2.to_le_bytes());
+        ev[24..28].copy_from_slice(&1u32.to_le_bytes()); // source indication: app
+        let root = self.conn.setup.root_window;
+        // SubstructureRedirect | SubstructureNotify
+        self.conn.send_event(root, (1 << 19) | (1 << 20), &ev)
+    }
+
+    /// Triggers EWMH `_NET_WM_MOVERESIZE` interactive move guarded by `resolve_chrome_hit_zone`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is closed, pointer is outside a drag
+    /// region, or socket write fails.
+    pub fn begin_interactive_move(&mut self, id: WindowId) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let Some(entry) = self.windows.get(&id) else {
+            return Err(invalid_op("X11 window not found"));
+        };
+        let (root_x, root_y) = entry.last_root_pointer;
+        let pointer = entry.last_pointer;
+        let scale = entry.scale_factor.max(0.5);
+        let size = forma_kernel::Size {
+            width: entry.phys_width as f32 / scale,
+            height: entry.phys_height as f32 / scale,
+        };
+        if let Some((spec, interactive)) = self.chrome_specs.get(&id) {
+            let zone = forma_kernel::resolve_chrome_hit_zone(spec, size, pointer, interactive);
+            if zone != forma_kernel::ChromeHitZone::Drag {
+                return Err(invalid_op(
+                    "X11 interactive move denied outside drag region",
+                ));
+            }
+        }
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&self.wm_atoms.net_wm_moveresize.to_le_bytes());
+        ev[12..16].copy_from_slice(&i32::from(root_x).to_le_bytes());
+        ev[16..20].copy_from_slice(&i32::from(root_y).to_le_bytes());
+        ev[20..24].copy_from_slice(&8u32.to_le_bytes()); // _NET_WM_MOVERESIZE_MOVE
+        ev[24..28].copy_from_slice(&1u32.to_le_bytes()); // button 1
+        ev[28..32].copy_from_slice(&1u32.to_le_bytes()); // source indication: app
+        let root = self.conn.setup.root_window;
+        self.conn.send_event(root, (1 << 19) | (1 << 20), &ev)
+    }
+
+    /// Requests programmatic window resize (`ConfigureWindow`) in logical px (scaled to physical).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if dimensions are zero or window is closed.
+    pub fn resize_window(
+        &mut self,
+        id: WindowId,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FormaError> {
+        if width == 0 || height == 0 {
+            return Err(invalid_op("resize dimensions must be non-zero"));
+        }
+        let (wid, scale) = {
+            let entry = self
+                .windows
+                .get(&id)
+                .ok_or_else(|| invalid_op(format!("unknown X11 window {id:?}")))?;
+            (entry.window_id, entry.scale_factor)
+        };
+        let phys_w = (width as f32 * scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+        let phys_h = (height as f32 * scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+        self.conn.configure_window_size(wid, phys_w, phys_h)?;
+        self.apply_window_resize(id, phys_w, phys_h);
+        Ok(())
+    }
+
+    /// Claims `CLIPBOARD` selection ownership via `SetSelectionOwner` (guarded by `guard_clipboard_write`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unauthorized or disconnected;
+    /// [`FormaError::InvalidOperation`] if `text` exceeds `MAX_CLIPBOARD_BYTES` or no window is open.
+    pub fn set_clipboard_text(&mut self, authorized: bool, text: &str) -> Result<(), FormaError> {
+        // Check authorization first so unauthorized calls return CapabilityDenied even with no open window.
+        crate::guard_clipboard_write(authorized, text)?;
+        let owner_wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot claim X11 CLIPBOARD without an open window"))?;
+        self.clipboard
+            .set_owner_text(&mut self.conn, self.clip_atoms, owner_wid, authorized, text)
+    }
+
+    /// Requests current `CLIPBOARD` contents via `ConvertSelection` and bounded `SelectionNotify` wait.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when disconnected or `INCR` exceeds supported protocol;
+    /// [`FormaError::InvalidOperation`] if no window is open, UTF-8 is invalid, or payload exceeds `MAX_CLIPBOARD_BYTES`.
+    pub fn request_clipboard_text(&mut self) -> Result<Option<String>, FormaError> {
+        let wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot read X11 CLIPBOARD without an open window"))?;
+        self.clipboard.request_text(
+            &mut self.conn,
+            self.clip_atoms,
+            wid,
+            CLIPBOARD_REPLY_TIMEOUT,
+        )
+    }
+
+    /// Claims `CLIPBOARD` ownership for a rich [`ClipboardPayload`] (atomic: validates/encodes before `SetSelectionOwner`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] when unauthorized;
+    /// [`FormaError::InvalidOperation`] if payload is invalid or no window is open.
+    pub fn set_clipboard_payload(
+        &mut self,
+        authorized: bool,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::guard_clipboard_payload_write(authorized, payload)?;
+        let owner_wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot claim X11 CLIPBOARD without an open window"))?;
+        self.clipboard.set_owner_payload(
+            &mut self.conn,
+            self.clip_atoms,
+            owner_wid,
+            authorized,
+            payload,
+        )
+    }
+
+    /// Requests current rich `CLIPBOARD` contents via `TARGETS` + per-target bounded `ConvertSelection`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] on `INCR`; [`FormaError::InvalidOperation`] on invalid UTF-8/image/bounds.
+    pub fn request_clipboard_payload(&mut self) -> Result<Option<ClipboardPayload>, FormaError> {
+        let wid = self
+            .first_window_xid()
+            .ok_or_else(|| invalid_op("cannot read X11 CLIPBOARD without an open window"))?;
+        self.clipboard.request_payload(
+            &mut self.conn,
+            self.clip_atoms,
+            wid,
+            CLIPBOARD_REPLY_TIMEOUT,
+        )
+    }
+
+    /// Drains unified [`DragDropEvent`]s for the specified window.
+    pub fn drain_drag_drop_events(&mut self, id: WindowId) -> Vec<DragDropEvent> {
+        self.drag_trackers
+            .get_mut(&id)
+            .map(crate::common::drag_drop::DragDropTracker::drain)
+            .unwrap_or_default()
+    }
+
+    /// Updates IME preedit cursor rectangle for XIM candidate positioning.
+    pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
+        self.xim.update_caret_rect(rect);
+    }
+
+    /// Drains decoded [`NativeEvent`]s produced since the last call.
+    pub fn drain_native_events(&mut self) -> Vec<NativeEvent> {
+        self.core.drain_native()
+    }
+
+    /// Drains decoded `XdndDrop` file-drop events since the last call.
+    pub fn drain_drop_events(&mut self) -> Vec<X11DropEvent> {
+        std::mem::take(&mut self.drop_events)
+    }
+
+    #[cfg(test)]
+    pub(super) fn conn_mut(&mut self) -> &mut X11Connection {
+        &mut self.conn
+    }
+
+    #[cfg(test)]
+    pub(super) fn window_xid(&self, id: WindowId) -> Option<u32> {
+        self.windows.get(&id).map(|e| e.window_id)
+    }
+
+    fn live_window_xid(&self, id: WindowId) -> Result<u32, FormaError> {
+        self.windows
+            .get(&id)
+            .map(|e| e.window_id)
+            .ok_or_else(|| invalid_op(format!("X11 window {id:?} is not open")))
+    }
+
+    fn first_window_xid(&self) -> Option<u32> {
+        self.windows.values().next().map(|e| e.window_id)
+    }
+
+    fn find_window_by_xid(&self, wid: u32) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .find(|(_, e)| e.window_id == wid)
+            .map(|(id, _)| *id)
+    }
+
+    fn apply_window_resize(&mut self, id: WindowId, phys_w: u32, phys_h: u32) {
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return;
+        };
+        if entry.phys_width == phys_w && entry.phys_height == phys_h {
+            return;
+        }
+        entry.phys_width = phys_w;
+        entry.phys_height = phys_h;
+        let scale = entry.scale_factor;
+        let logical_w = (phys_w as f32 / scale).round().max(1.0) as u32;
+        let logical_h = (phys_h as f32 / scale).round().max(1.0) as u32;
+        if let Some(win) = self.core.get_mut(id) {
+            win.width = logical_w;
+            win.height = logical_h;
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        if let Some(old_shm) = entry.shm.take() {
+            // Gracefully detach even if the server already closed the socket.
+            let _ = self.conn.send_shm_detach(old_shm.shmseg);
+            let _ = self.conn.sync_input_focus();
+            drop(old_shm);
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+        if let Some(bridge) = entry.gpu_bridge.as_mut() {
+            bridge
+                .backend
+                .resize(phys_w.max(1) as u16, phys_h.max(1) as u16);
+        }
+        self.core.push_event(ShellEvent::Resized {
+            id,
+            width: logical_w,
+            height: logical_h,
+            scale_factor: scale,
+        });
+    }
+
+    fn process_event_packet(&mut self, pkt: [u8; 32]) {
+        let code = pkt[0] & 0x7F;
+        match code {
+            EV_KEY_PRESS | EV_KEY_RELEASE => {
+                let keycode = pkt[1];
+                let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                let state = u16::from_le_bytes([pkt[28], pkt[29]]);
+                let Some(id) = self.find_window_by_xid(wid) else {
+                    return;
+                };
+                let keysym = self.keyboard_map.get(&keycode).copied().unwrap_or(0);
+                let decoded = decode_x11_key(keysym, state);
+                let shift = (state & super::input::X11_SHIFT_MASK) != 0;
+                if let Some(key) = decoded.key {
+                    if code == EV_KEY_PRESS {
+                        self.core
+                            .push_native(NativeEvent::KeyPressed { id, key, shift });
+                    } else {
+                        self.core
+                            .push_native(NativeEvent::KeyReleased { id, key, shift });
+                    }
+                }
+                if code == EV_KEY_PRESS
+                    && let Some(text) = decoded.text
+                {
+                    self.core.push_event(ShellEvent::TextInput { id, text });
+                }
+            }
+            EV_BUTTON_PRESS | EV_BUTTON_RELEASE => {
+                let detail = pkt[1];
+                let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
+                let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
+                let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
+                let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
+                let state = u16::from_le_bytes([pkt[28], pkt[29]]);
+                let Some(id) = self.find_window_by_xid(wid) else {
+                    return;
+                };
+                let decoded = decode_x11_button(detail);
+                if code == EV_BUTTON_RELEASE && decoded.ignore_release {
+                    return;
+                }
+                let Some(entry) = self.windows.get_mut(&id) else {
+                    return;
+                };
+                let x = f32::from(ex) / entry.scale_factor;
+                let y = f32::from(ey) / entry.scale_factor;
+                entry.last_pointer = (x, y);
+                entry.last_root_pointer = (rx, ry);
+                if decoded.scroll_delta_x.is_some() || decoded.scroll_delta_y.is_some() {
+                    let delta = ScrollDelta {
+                        dx: decoded.scroll_delta_x.unwrap_or(0.0),
+                        dy: decoded.scroll_delta_y.unwrap_or(0.0),
+                        phase: ScrollPhase::Update,
+                    };
+                    self.core.push_native(NativeEvent::Scroll {
+                        id,
+                        x,
+                        y,
+                        delta,
+                        modifiers: Modifiers::from_key_modifiers(decode_x11_modifiers(state)),
+                    });
+                } else if decoded.button.is_some() {
+                    if code == EV_BUTTON_PRESS {
+                        self.core
+                            .push_native(NativeEvent::PointerPressed { id, x, y });
+                    } else {
+                        self.core
+                            .push_native(NativeEvent::PointerReleased { id, x, y });
+                    }
+                }
+            }
+            EV_MOTION_NOTIFY => {
+                let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
+                let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
+                let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
+                let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
+                let Some(id) = self.find_window_by_xid(wid) else {
+                    return;
+                };
+                if let Some(entry) = self.windows.get_mut(&id) {
+                    let x = f32::from(ex) / entry.scale_factor;
+                    let y = f32::from(ey) / entry.scale_factor;
+                    entry.last_pointer = (x, y);
+                    entry.last_root_pointer = (rx, ry);
+                    self.core
+                        .push_native(NativeEvent::PointerMoved { id, x, y });
+                }
+            }
+            EV_FOCUS_IN | EV_FOCUS_OUT => {
+                let wid = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                if let Some(id) = self.find_window_by_xid(wid) {
+                    self.core.set_focus(id, code == EV_FOCUS_IN);
+                }
+            }
+            EV_EXPOSE => {
+                let wid = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                let count = u16::from_le_bytes([pkt[16], pkt[17]]);
+                if count == 0
+                    && let Some(id) = self.find_window_by_xid(wid)
+                {
+                    self.core.push_event(ShellEvent::RedrawRequested { id });
+                }
+            }
+            EV_CONFIGURE_NOTIFY => {
+                self.xdnd.on_configure_notify(&pkt);
+                let wid = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                let w = u32::from(u16::from_le_bytes([pkt[20], pkt[21]])).max(1);
+                let h = u32::from(u16::from_le_bytes([pkt[22], pkt[23]])).max(1);
+                if let Some(id) = self.find_window_by_xid(wid) {
+                    self.apply_window_resize(id, w, h);
+                }
+            }
+            EV_SELECTION_CLEAR => {
+                let sel = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                self.clipboard.on_selection_clear(sel, self.clip_atoms);
+            }
+            EV_SELECTION_REQUEST => {
+                let _ =
+                    self.clipboard
+                        .handle_selection_request(&mut self.conn, self.clip_atoms, &pkt);
+            }
+            EV_SELECTION_NOTIFY => {
+                let lookup_map: Vec<(u32, WindowId)> = self
+                    .windows
+                    .iter()
+                    .map(|(id, e)| (e.window_id, *id))
+                    .collect();
+                let (legacy, unified) = self.xdnd.handle_selection_notify(
+                    &mut self.conn,
+                    self.xdnd_atoms,
+                    &pkt,
+                    |wid| {
+                        lookup_map
+                            .iter()
+                            .find(|(x, _)| *x == wid)
+                            .map(|(_, id)| *id)
+                    },
+                );
+                if let Some(drop_ev) = legacy {
+                    self.drop_events.push(drop_ev);
+                }
+                if let Some((wid, ev)) = unified
+                    && let Some(id) = self.find_window_by_xid(wid)
+                {
+                    let _ = self.drag_trackers.entry(id).or_default().push(ev);
+                }
+            }
+            EV_CLIENT_MESSAGE => {
+                let wid = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                let msg_type = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                let d0 = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                if msg_type == self.wm_atoms.wm_protocols && d0 == self.wm_atoms.wm_delete_window {
+                    if let Some(id) = self.find_window_by_xid(wid) {
+                        self.core.push_event(ShellEvent::CloseRequested { id });
+                    }
+                } else if let Some((target_wid, ev)) =
+                    self.xdnd
+                        .handle_client_message(&mut self.conn, self.xdnd_atoms, &pkt)
+                    && let Some(id) = self.find_window_by_xid(target_wid)
+                {
+                    let _ = self.drag_trackers.entry(id).or_default().push(ev);
+                }
+            }
+            _ => {
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                if let Some(shm) = self.conn.shm_ext
+                    && code == shm.first_event
+                {
+                    let seg = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                    for entry in self.windows.values_mut() {
+                        if let Some(s) = entry.shm.as_mut()
+                            && s.shmseg == seg
+                        {
+                            s.in_flight_events = s.in_flight_events.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn release_shm_graceful(&mut self, shm: ShmState) {
+        // Ignore ShmDetach/sync errors when the X server already closed the socket;
+        // `ShmSegment::drop` always cleans up `shmdt` and `IPC_RMID`.
+        let _ = self.conn.send_shm_detach(shm.shmseg);
+        let _ = self.conn.sync_input_focus();
+        drop(shm);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    fn ensure_shm_state(
+        &mut self,
+        id: WindowId,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, FormaError> {
+        if self.conn.shm_ext.is_none() {
+            return Ok(false);
+        }
+        let need_create = match self.windows.get(&id) {
+            Some(entry) if entry.shm_failed => return Ok(false),
+            Some(entry) => match entry.shm.as_ref() {
+                Some(s) => s.width != width || s.height != height,
+                None => true,
+            },
+            None => return Err(invalid_op(format!("unknown X11 window {id:?}"))),
+        };
+        if !need_create {
+            return Ok(true);
+        }
+        if let Some(old) = self.windows.get_mut(&id).and_then(|e| e.shm.take()) {
+            self.release_shm_graceful(old);
+        }
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| invalid_op("MIT-SHM frame size overflow"))?;
+        let mut segment = match super::ffi::ShmSegment::create(byte_len) {
+            Ok(seg) => seg,
+            Err(_) => {
+                if let Some(e) = self.windows.get_mut(&id) {
+                    e.shm_failed = true;
+                }
+                return Ok(false);
+            }
+        };
+        let shmid = segment.shmid_u32()?;
+        let shmseg = self.conn.alloc_xid()?;
+        let attach_seq = self.conn.send_shm_attach(shmseg, shmid)?;
+        let sync_ok = self.conn.sync_input_focus().is_ok();
+        let attach_err = self.conn.take_error_for_seq(attach_seq);
+        if !sync_ok || attach_err.is_some() {
+            // Segment Drop performs shmdt + IPC_RMID automatically.
+            drop(segment);
+            if let Some(e) = self.windows.get_mut(&id) {
+                e.shm_failed = true;
+            }
+            return Ok(false);
+        }
+        // Schedule kernel reclamation immediately after server attached.
+        segment.mark_rmid();
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.shm = Some(ShmState {
+                shmseg,
+                segment,
+                width,
+                height,
+                in_flight_events: 0,
+            });
+        }
+        Ok(true)
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_present_shm_rect(
+        &mut self,
+        id: WindowId,
+        wid: u32,
+        gc: u32,
+        rgba: &[u8],
+        frame_w: usize,
+        frame_h: usize,
+        rects: &[(usize, usize, usize, usize)],
+    ) -> Result<bool, FormaError> {
+        if !self.ensure_shm_state(id, frame_w as u32, frame_h as u32)? {
+            return Ok(false);
+        }
+        let (shmseg, in_flight_events) = match self.windows.get(&id).and_then(|e| e.shm.as_ref()) {
+            Some(s) => (s.shmseg, s.in_flight_events),
+            None => return Ok(false),
+        };
+        if in_flight_events > 0 {
+            let remaining = self.conn.wait_shm_completion(
+                shmseg,
+                in_flight_events,
+                Instant::now() + IO_TIMEOUT,
+            );
+            let cleared = if remaining == 0 {
+                true
+            } else if self.conn.sync_input_focus().is_ok() {
+                // Strip any late prior-frame completions before resetting in_flight_events
+                // so they cannot prematurely satisfy the next frame's wait counter.
+                self.conn.drain_shm_completions(shmseg);
+                true
+            } else {
+                false
+            };
+            if let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut()) {
+                // Only clear to 0 once all completions arrived or the sync barrier succeeded.
+                s.in_flight_events = if cleared { 0 } else { remaining };
+            }
+            if !cleared {
+                return Err(capability_denied(EXT, "MIT-SHM sync barrier failed"));
+            }
+        }
+        // Pack all clamped damage rectangles into the SHM segment before issuing ShmPutImage.
+        let mut temp_row = vec![0u8; frame_w.saturating_mul(4)];
+        for &(x0, y0, x1, y1) in rects {
+            let rw = x1.saturating_sub(x0);
+            for y in y0..y1 {
+                self.conn
+                    .pack_row_into_slice(rgba, frame_w, x0, y, rw, &mut temp_row[..rw * 4])?;
+                if let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut()) {
+                    let row_start = y
+                        .checked_mul(frame_w)
+                        .and_then(|p| p.checked_add(x0))
+                        .and_then(|p| p.checked_mul(4))
+                        .ok_or_else(|| invalid_op("SHM row offset overflow"))?;
+                    let slice = s.segment.as_mut_slice();
+                    let row_end = row_start
+                        .checked_add(rw * 4)
+                        .ok_or_else(|| invalid_op("SHM row end overflow"))?;
+                    if row_end > slice.len() {
+                        return Err(invalid_op("SHM write out of bounds"));
+                    }
+                    slice[row_start..row_end].copy_from_slice(&temp_row[..rw * 4]);
+                }
+            }
+        }
+        let tw = u16::try_from(frame_w).map_err(|_| invalid_op("SHM width exceeds u16"))?;
+        let th = u16::try_from(frame_h).map_err(|_| invalid_op("SHM height exceeds u16"))?;
+        let mut sent_events = 0usize;
+        let send_res =
+            super::wire::send_shm_rects_counted(rects, &mut sent_events, |(x0, y0, x1, y1)| {
+                let rw = x1.saturating_sub(x0);
+                let rh = y1.saturating_sub(y0);
+                self.conn.send_shm_put_image(
+                    wid,
+                    gc,
+                    tw,
+                    th,
+                    u16::try_from(x0).map_err(|_| invalid_op("SHM src_x exceeds u16"))?,
+                    u16::try_from(y0).map_err(|_| invalid_op("SHM src_y exceeds u16"))?,
+                    u16::try_from(rw).map_err(|_| invalid_op("SHM src_w exceeds u16"))?,
+                    u16::try_from(rh).map_err(|_| invalid_op("SHM src_h exceeds u16"))?,
+                    i16::try_from(x0).map_err(|_| invalid_op("SHM dst_x exceeds i16"))?,
+                    i16::try_from(y0).map_err(|_| invalid_op("SHM dst_y exceeds i16"))?,
+                    shmseg,
+                )
+            });
+        if sent_events > 0
+            && let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut())
+        {
+            s.in_flight_events = s.in_flight_events.saturating_add(sent_events);
+        }
+        send_res?;
+        self.present_mode = X11PresentMode::MitShm;
+        Ok(true)
+    }
+}
+
+impl Surface for X11Surface {
+    fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        let scale = if spec.scale_factor.is_finite()
+            && spec.scale_factor > 0.0
+            && (spec.scale_factor - 1.0).abs() > f32::EPSILON
+        {
+            spec.scale_factor.clamp(0.5, 4.0)
+        } else {
+            self.scale_factor
+        };
+        let logical_w = spec.width.max(1);
+        let logical_h = spec.height.max(1);
+        let phys_w = (logical_w as f32 * scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+        let phys_h = (logical_h as f32 * scale)
+            .round()
+            .clamp(1.0, f32::from(u16::MAX)) as u32;
+
+        let wid = self.conn.alloc_xid()?;
+        let gc_id = self.conn.alloc_xid()?;
+        self.conn.create_window(wid, phys_w, phys_h)?;
+        self.conn.create_gc(gc_id, wid)?;
+        self.conn.change_property(
+            wid,
+            self.wm_atoms.wm_protocols,
+            ATOM_ATOM,
+            32,
+            &self.wm_atoms.wm_delete_window.to_le_bytes(),
+        )?;
+        self.conn.change_property(
+            wid,
+            self.wm_atoms.net_wm_name,
+            self.wm_atoms.utf8_string,
+            8,
+            spec.title.as_bytes(),
+        )?;
+        let decorated = !self.client_side_decorations;
+        let hints: [u32; 5] = [2, 0, u32::from(decorated), 0, 0];
+        let mut hint_bytes = [0u8; 20];
+        for (i, v) in hints.iter().enumerate() {
+            hint_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        self.conn.change_property(
+            wid,
+            self.wm_atoms.motif_wm_hints,
+            self.wm_atoms.motif_wm_hints,
+            32,
+            &hint_bytes,
+        )?;
+        self.xdnd
+            .advertise_aware(&mut self.conn, self.xdnd_atoms, wid)?;
+        if let Ok(pid_atom) = self.conn.intern_atom("_NET_WM_PID") {
+            let _ = self.conn.change_property(
+                wid,
+                pid_atom,
+                ATOM_CARDINAL,
+                32,
+                &std::process::id().to_le_bytes(),
+            );
+        }
+        self.conn.map_window(wid)?;
+        self.conn.sync_input_focus()?;
+
+        let mut logical_spec = spec.clone();
+        logical_spec.width = logical_w;
+        logical_spec.height = logical_h;
+        logical_spec.scale_factor = scale;
+        let id = self.core.insert_window(wid, &logical_spec, true);
+        self.windows.insert(
+            id,
+            X11WindowEntry {
+                window_id: wid,
+                gc_id,
+                phys_width: phys_w,
+                phys_height: phys_h,
+                scale_factor: scale,
+                last_pointer: (0.0, 0.0),
+                last_root_pointer: (0, 0),
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                shm: None,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                shm_failed: false,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+                gpu_bridge: None,
+            },
+        );
+        Ok(id)
+    }
+
+    fn poll(&mut self) -> Vec<ShellEvent> {
+        self.conn.drain_available_nonblocking();
+        while let Some(pkt) = self.conn.pop_event() {
+            self.process_event_packet(pkt);
+        }
+        let lookup_map: Vec<(u32, WindowId)> = self
+            .windows
+            .iter()
+            .map(|(id, e)| (e.window_id, *id))
+            .collect();
+        let (legacy, unified) = self
+            .xdnd
+            .poll_timeout(&mut self.conn, self.xdnd_atoms, |wid| {
+                lookup_map
+                    .iter()
+                    .find(|(x, _)| *x == wid)
+                    .map(|(_, id)| *id)
+            });
+        if let Some(drop_ev) = legacy {
+            self.drop_events.push(drop_ev);
+        }
+        if let Some((wid, ev)) = unified
+            && let Some(id) = self.find_window_by_xid(wid)
+        {
+            let _ = self.drag_trackers.entry(id).or_default().push(ev);
+        }
+        self.core.drain_events()
+    }
+
+    fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        let Some(_) = self.core.close_window_checked(id, "X11")? else {
+            return Ok(());
+        };
+        if let Some(entry) = self.windows.remove(&id) {
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            let mut entry = entry;
+            // 1. Drop Vulkan XCB GPU bridge strictly before Destroying the X11 Window XID.
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+            drop(entry.gpu_bridge.take());
+            // 2. Detach MIT-SHM gracefully even if socket is already closed, then drop ShmSegment.
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            if let Some(shm) = entry.shm.take() {
+                self.release_shm_graceful(shm);
+            }
+            // 3. Free GC and DestroyWindow.
+            self.xdnd.remove_window(entry.window_id);
+            self.drag_trackers.remove(&id);
+            self.chrome_specs.remove(&id);
+            let _ = self.conn.free_gc(entry.gc_id);
+            let _ = self.conn.destroy_window(entry.window_id);
+        }
+        Ok(())
+    }
+
+    fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
+        self.core.set_title_checked(id, title, "X11")?;
+        let wid = self.live_window_xid(id)?;
+        self.conn.change_property(
+            wid,
+            self.wm_atoms.net_wm_name,
+            self.wm_atoms.utf8_string,
+            8,
+            title.as_bytes(),
+        )
+    }
+
+    fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        self.core.request_redraw_checked(id, "X11")
+    }
+
+    fn size(&self, id: WindowId) -> Option<Size<f32>> {
+        self.core.size(id)
+    }
+
+    fn scale_factor(&self, id: WindowId) -> Option<f32> {
+        self.core.scale_factor(id)
+    }
+
+    fn is_open(&self, id: WindowId) -> bool {
+        self.core.is_open(id)
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        let base = PlatformCapabilities::PRESENT_PIXELS
+            .union(PlatformCapabilities::MULTI_WINDOW)
+            .union(PlatformCapabilities::CLIPBOARD)
+            .union(PlatformCapabilities::WINDOW_CHROME)
+            .union(crate::linux::portal_shell_caps());
+        if self.cursor_font.is_some() {
+            base.union(PlatformCapabilities::CURSOR)
+        } else {
+            base
+        }
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let Some(font_id) = self.cursor_font else {
+            return Err(capability_denied(
+                "cursor",
+                "X11 cursor font could not be opened",
+            ));
+        };
+        let cid = if let Some(&cached) = self.cursor_cache.get(&cursor) {
+            cached
+        } else {
+            let new_cid = self.conn.alloc_xid()?;
+            self.conn
+                .create_glyph_cursor(new_cid, font_id, x11_cursor_glyph(cursor))?;
+            self.cursor_cache.insert(cursor, new_cid);
+            new_cid
+        };
+        self.conn.set_window_cursor_xid(wid, cid)
+    }
+}
+
+impl crate::shell::OsShell for X11Surface {
+    fn apply_window_chrome(
+        &mut self,
+        window: WindowId,
+        spec: &forma_kernel::WindowChromeSpec,
+    ) -> Result<(), FormaError> {
+        self.set_title(window, &spec.title)?;
+        self.set_decorations(window, spec.decorations)?;
+        self.client_side_decorations = !spec.decorations;
+        let entry = self
+            .chrome_specs
+            .entry(window)
+            .or_insert_with(|| (spec.clone(), Vec::new()));
+        entry.0 = spec.clone();
+        Ok(())
+    }
+
+    fn set_chrome_interactive_rects(
+        &mut self,
+        window: WindowId,
+        rects: &[Rect],
+    ) -> Result<(), FormaError> {
+        let _ = self.live_window_xid(window)?;
+        let entry = self
+            .chrome_specs
+            .entry(window)
+            .or_insert_with(|| (forma_kernel::WindowChromeSpec::default(), Vec::new()));
+        entry.1 = rects.to_vec();
+        Ok(())
+    }
+
+    fn save_file_dialog(
+        &mut self,
+        authorized: bool,
+        spec: &crate::shell::SaveFileDialogSpec,
+    ) -> Result<Option<String>, FormaError> {
+        if !authorized {
+            return Err(capability_denied(
+                "file_dialog",
+                "save file dialog denied for unauthorized context",
+            ));
+        }
+        spec.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::save_file_chooser(spec);
+            }
+        }
+        Err(capability_denied(
+            "file_dialog",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        spec.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable() {
+                return crate::linux::portal::add_notification(spec);
+            }
+        }
+        Err(capability_denied(
+            "notifications",
+            "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
+        ))
+    }
+}
+
+const fn x11_cursor_glyph(cursor: CursorIcon) -> u16 {
+    match cursor {
+        CursorIcon::Default => 68,
+        CursorIcon::Pointer => 60,
+        CursorIcon::Text => 152,
+        CursorIcon::Move => 52,
+        CursorIcon::Grab | CursorIcon::Grabbing => 58,
+        CursorIcon::NotAllowed => 0,
+        CursorIcon::ResizeHorizontal => 108,
+        CursorIcon::ResizeVertical => 116,
+    }
+}
+
+impl PresentTarget for X11Surface {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        let entry = self.windows.get(&window)?;
+        Some(Size {
+            width: entry.phys_width as f32,
+            height: entry.phys_height as f32,
+        })
+    }
+
+    fn supports_scene_direct(&self) -> bool {
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+        {
+            !self.windows.is_empty()
+                && !self.gpu_fallback_cpu
+                && self.screen_num == 0
+                && self.vulkan_xcb_probe
+                && crate::common::scene_direct_supported(true, false)
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
+        {
+            let _ = (self.screen_num, self.vulkan_xcb_probe, &self.display_spec);
+            false
+        }
+    }
+
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (wid, gc, phys_w, phys_h) = {
+            let entry = self
+                .windows
+                .get(&window)
+                .ok_or_else(|| invalid_op(format!("X11 window {window:?} is not open")))?;
+            (
+                entry.window_id,
+                entry.gc_id,
+                entry.phys_width,
+                entry.phys_height,
+            )
+        };
+
+        match frame {
+            PresentFrame::SceneDirect {
+                scene,
+                damage,
+                viewport: _,
+                scale_factor: _,
+            } => {
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+                {
+                    if !self.supports_scene_direct() {
+                        return Err(capability_denied(
+                            EXT,
+                            "Vulkan XCB SceneDirect unavailable; falling back to CpuPixels",
+                        ));
+                    }
+                    let need_attach = self
+                        .windows
+                        .get(&window)
+                        .is_some_and(|e| e.gpu_bridge.is_none());
+                    if need_attach {
+                        let _ = self.conn.sync_input_focus();
+                        let visual_id = self.conn.setup.visual.root_visual;
+                        match super::ffi::X11GpuBridge::attach(
+                            self.display_spec.as_deref(),
+                            wid,
+                            visual_id,
+                            phys_w.max(1) as u16,
+                            phys_h.max(1) as u16,
+                        ) {
+                            Ok(bridge) => {
+                                if let Some(entry) = self.windows.get_mut(&window) {
+                                    entry.gpu_bridge = Some(bridge);
+                                }
+                                self.present_mode = X11PresentMode::VulkanXcb;
+                            }
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.gpu_consecutive_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    true,
+                                );
+                                self.vulkan_xcb_probe = false;
+                                if self.present_mode == X11PresentMode::VulkanXcb {
+                                    self.present_mode = X11PresentMode::PutImage;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let (res, exhausted) = if let Some(bridge) = self
+                        .windows
+                        .get_mut(&window)
+                        .and_then(|e| e.gpu_bridge.as_mut())
+                    {
+                        let skipped_before = bridge.backend.skipped_present_count();
+                        let submit = if damage.is_empty() {
+                            bridge.backend.present_frame(&scene).map(|_| ())
+                        } else {
+                            bridge
+                                .backend
+                                .present_frame_damaged(&scene, &damage)
+                                .map(|_| ())
+                        };
+                        let exhausted = bridge.backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        let outcome = submit.map(|()| {
+                            if bridge.backend.skipped_present_count() > skipped_before {
+                                PresentOutcome::SkippedStatic
+                            } else if damage.is_empty() {
+                                PresentOutcome::PresentedFull
+                            } else {
+                                PresentOutcome::PresentedPartial {
+                                    rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                                }
+                            }
+                        });
+                        (outcome, exhausted)
+                    } else {
+                        return Err(invalid_op("missing X11 GPU bridge"));
+                    };
+                    match res {
+                        Ok(outcome) => {
+                            self.gpu_consecutive_failures = 0;
+                            Ok(outcome)
+                        }
+                        Err(err) => {
+                            if let Some(entry) = self.windows.get_mut(&window) {
+                                drop(entry.gpu_bridge.take());
+                            }
+                            crate::common::record_gpu_surface_failure(
+                                &mut self.gpu_consecutive_failures,
+                                &mut self.gpu_fallback_cpu,
+                                exhausted,
+                            );
+                            if self.gpu_fallback_cpu {
+                                self.vulkan_xcb_probe = false;
+                                self.present_mode = X11PresentMode::PutImage;
+                            }
+                            Err(err)
+                        }
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
+                {
+                    let _ = (scene, damage);
+                    Err(capability_denied(
+                        EXT,
+                        "Vulkan XCB SceneDirect requires Linux and gpu feature",
+                    ))
+                }
+            }
+            PresentFrame::CpuPixels { pixels, damage } => {
+                if pixels.width != phys_w || pixels.height != phys_h {
+                    return Err(capability_denied(
+                        EXT,
+                        format!(
+                            "CpuPixels size {}x{} does not match X11 target {}x{}",
+                            pixels.width, pixels.height, phys_w, phys_h
+                        ),
+                    ));
+                }
+                let _ = checked_packed_rgba_frame(
+                    "X11",
+                    pixels.width,
+                    pixels.height,
+                    pixels.rgba.len(),
+                )?;
+                let rects = resolve_damage_rects(&damage, phys_w, phys_h);
+                if rects.is_empty() {
+                    return Ok(PresentOutcome::SkippedStatic);
+                }
+
+                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                if self.try_present_shm_rect(
+                    window,
+                    wid,
+                    gc,
+                    &pixels.rgba,
+                    phys_w as usize,
+                    phys_h as usize,
+                    &rects,
+                )? {
+                    return Ok(if damage.is_empty() {
+                        PresentOutcome::PresentedFull
+                    } else {
+                        PresentOutcome::PresentedPartial {
+                            rects: u32::try_from(rects.len()).unwrap_or(u32::MAX),
+                        }
+                    });
+                }
+
+                for &(x0, y0, x1, y1) in &rects {
+                    self.conn.put_image_rect(
+                        wid,
+                        gc,
+                        &pixels.rgba,
+                        phys_w as usize,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                    )?;
+                }
+                self.present_mode = X11PresentMode::PutImage;
+                Ok(if damage.is_empty() {
+                    PresentOutcome::PresentedFull
+                } else {
+                    PresentOutcome::PresentedPartial {
+                        rects: u32::try_from(rects.len()).unwrap_or(u32::MAX),
+                    }
+                })
+            }
+        }
+    }
+}
+
+impl Drop for X11Surface {
+    fn drop(&mut self) {
+        let entries: Vec<X11WindowEntry> =
+            std::mem::take(&mut self.windows).into_values().collect();
+        self.drag_trackers.clear();
+        for entry in entries {
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            let mut entry = entry;
+            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+            drop(entry.gpu_bridge.take());
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            if let Some(shm) = entry.shm.take() {
+                self.release_shm_graceful(shm);
+            }
+            self.xdnd.remove_window(entry.window_id);
+            let _ = self.conn.free_gc(entry.gc_id);
+            let _ = self.conn.destroy_window(entry.window_id);
+        }
+        for (_, cid) in std::mem::take(&mut self.cursor_cache) {
+            let _ = self.conn.free_cursor(cid);
+        }
+        if let Some(fid) = self.cursor_font.take() {
+            let _ = self.conn.close_font(fid);
+        }
+    }
+}
+
+fn resolve_damage_rects(
+    damage: &[Rect],
+    width: u32,
+    height: u32,
+) -> Vec<(usize, usize, usize, usize)> {
+    if damage.is_empty() {
+        return clamp_damage_rect(None, width, height).into_iter().collect();
+    }
+    let mut out = Vec::with_capacity(damage.len());
+    for rect in damage {
+        if let Some(clamped) = clamp_damage_rect(Some(*rect), width, height) {
+            out.push(clamped);
+        }
+    }
+    out
+}

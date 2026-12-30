@@ -1,0 +1,72 @@
+{
+  "entries": {
+    "cpu/default": {
+      "backend": "cpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_cpu",
+      "scene": "default",
+      "sha256": "46cdbd4b66edb4a5fb569e4fb53731d727c615852397c03d32f12a0ebd3bea72",
+      "width": 320
+    },
+    "cpu/glyph-atlas": {
+      "backend": "cpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_cpu",
+      "scene": "glyph-atlas",
+      "sha256": "41441e614018c9782570ff3b39d56c085fc82ed386206ae106406fc5135d0cdf",
+      "width": 320
+    },
+    "cpu/primitives": {
+      "backend": "cpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_cpu",
+      "scene": "primitives",
+      "sha256": "fd076755d23f27a116b9dc4fa1e29f9524706ab9321072e1a94525243f6953fc",
+      "width": 320
+    },
+    "gpu/default": {
+      "backend": "gpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_gpu",
+      "scene": "default",
+      "sha256": "fe2f5a0a3858e2f9f417d313c3252d4920c580a48efb6b82be129743a218ca35",
+      "width": 320
+    },
+    "gpu/glyph-atlas": {
+      "backend": "gpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_gpu",
+      "scene": "glyph-atlas",
+      "sha256": "9528fb5c7b87f52b471f2d31122ae0a7b6ab1b72ffb9e5d81b1dda83e4b1eaba",
+      "width": 320
+    },
+    "gpu/primitives": {
+      "backend": "gpu",
+      "height": 240,
+      "platform": "macos-aarch64",
+      "renderer": "vello_gpu",
+      "scene": "primitives",
+      "sha256": "3f8275c9cd1aeb03d960badfb2da23b108ff44e92ec3bce1c307b53d3cdb476a",
+      "width": 320
+    },
+    "web/workbench-default": {
+      "backend": "web",
+      "height": 700,
+      "platform": "macos-aarch64",
+      "renderer": "webgpu",
+      "scene": "workbench-default",
+      "sha256": "ee0522696853e0ae2229ebe1fba41e860c9f902eb1bc5ef89e4b975dfaed22e0",
+      "width": 1120
+    }
+  },
+  "schema_version": 1,
+  "thresholds": {
+    "max_channel_diff": 2,
+    "min_ssim": 0.995
+  }
+}

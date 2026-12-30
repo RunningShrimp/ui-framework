@@ -1,6 +1,7 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import formaHost from 'libforma_ohos_host.so';
 
 const LOG_DOMAIN: number = 0xF026;
@@ -21,11 +22,42 @@ function avoidAreaTypeName(areaType: window.AvoidAreaType): string {
   }
 }
 
+function isPcDeviceType(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '2in1' || normalized === 'pc';
+}
+
+function foldStateCode(status: display.FoldStatus): number {
+  switch (status) {
+    case display.FoldStatus.FOLD_STATUS_EXPANDED:
+      return 1;
+    case display.FoldStatus.FOLD_STATUS_HALF_FOLDED:
+      return 2;
+    case display.FoldStatus.FOLD_STATUS_FOLDED:
+      return 3;
+    default:
+      return 0;
+  }
+}
+
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
+  private isPcFormFactor: boolean = false;
+  private contentLoaded: boolean = false;
+  private pcDecorConfigured: boolean = false;
+  private foldListenerRegistered: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    hilog.warn(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate reason=%{public}d', launchParam.launchReason);
+    this.isPcFormFactor = isPcDeviceType(deviceInfo.deviceType);
+    formaHost.setFormFactor(this.isPcFormFactor);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'EntryAbility onCreate reason=%{public}d deviceType=%{public}s pc=%{public}s',
+      launchParam.launchReason,
+      deviceInfo.deviceType,
+      String(this.isPcFormFactor)
+    );
     if (launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION && want.parameters) {
       const fhmcPayload = want.parameters['fhmc'] as ArrayBuffer | undefined;
       if (fhmcPayload instanceof ArrayBuffer && fhmcPayload.byteLength > 0) {
@@ -73,6 +105,8 @@ export default class EntryAbility extends UIAbility {
         formaHost.onWindowResize(size.width, size.height);
         hilog.warn(LOG_DOMAIN, LOG_TAG, 'windowSizeChange %{public}dx%{public}d', size.width, size.height);
       });
+      this.setupFoldPostureListener();
+      this.applyPcWindowChrome();
     });
 
     windowStage.loadContent('pages/Index', (err) => {
@@ -80,15 +114,47 @@ export default class EntryAbility extends UIAbility {
         hilog.error(LOG_DOMAIN, LOG_TAG, 'loadContent failed code=%{public}d', err.code);
         return;
       }
+      this.contentLoaded = true;
+      this.applyPcWindowChrome();
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
     });
   }
 
   onWindowStageDestroy(): void {
+    this.contentLoaded = false;
+    this.pcDecorConfigured = false;
+    if (this.foldListenerRegistered) {
+      try {
+        display.off('foldStatusChange');
+      } catch (err) {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'display.off foldStatusChange failed: %{public}s', String(err));
+      }
+      this.foldListenerRegistered = false;
+    }
     if (this.mainWindow) {
       this.mainWindow.off('avoidAreaChange');
       this.mainWindow.off('windowSizeChange');
       this.mainWindow = undefined;
+    }
+  }
+
+  private applyPcWindowChrome(): void {
+    if (!this.isPcFormFactor || !this.mainWindow || !this.contentLoaded || this.pcDecorConfigured) {
+      return;
+    }
+    this.pcDecorConfigured = true;
+    try {
+      this.mainWindow.setWindowDecorVisible(false);
+      this.mainWindow.setWindowTitleButtonVisible(true, true, true);
+      // Note: WindowLimits defaults to px (`@ohos.window.d.ts:1540`; `pixelUnit` is API 22+).
+      this.mainWindow.setWindowLimits({
+        minWidth: 640,
+        minHeight: 480
+      }).catch((err: Object) => {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'setWindowLimits failed: %{public}s', String(err));
+      });
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'PC window chrome setup failed: %{public}s', String(err));
     }
   }
 
@@ -98,6 +164,41 @@ export default class EntryAbility extends UIAbility {
       this.sendAvoidArea(areaType, area);
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'getWindowAvoidArea failed: %{public}s', String(err));
+    }
+  }
+
+  private setupFoldPostureListener(): void {
+    try {
+      if (!display.isFoldable()) {
+        return;
+      }
+      this.pushFoldPosture(display.getFoldStatus());
+      display.on('foldStatusChange', (status: display.FoldStatus) => {
+        this.pushFoldPosture(status);
+      });
+      this.foldListenerRegistered = true;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'foldStatusChange setup failed: %{public}s', String(err));
+    }
+  }
+
+  private pushFoldPosture(status: display.FoldStatus): void {
+    try {
+      let x = 0;
+      let y = 0;
+      let width = 0;
+      let height = 0;
+      const region = display.getCurrentFoldCreaseRegion();
+      if (region && region.creaseRects && region.creaseRects.length > 0) {
+        const first = region.creaseRects[0];
+        x = first.left;
+        y = first.top;
+        width = first.width;
+        height = first.height;
+      }
+      formaHost.onFoldPosture(true, foldStateCode(status), x, y, width, height);
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'pushFoldPosture failed: %{public}s', String(err));
     }
   }
 

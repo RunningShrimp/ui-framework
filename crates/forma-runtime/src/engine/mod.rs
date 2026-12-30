@@ -6,6 +6,7 @@
 mod paint;
 mod selection;
 mod text;
+pub use text::resolve_effective_root_insets;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,13 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use forma_design::{MotionPhysicsTable, Theme};
+use forma_design::{MotionPhysicsTable, SafeAreaInsets, Theme};
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
-    FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
-    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome,
-    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier, SurfaceRole,
-    TouchBatch, VirtualClock, run_layout_passes,
+    AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, CursorIcon, EventBus,
+    EventType, FoldPosture, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key,
+    KeyModifiers, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NativeViewId, NativeViewSlot,
+    NodeArena, NodeId, NodeTable, PassOutcome, PointerButton, PointerSample, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, ScrollDelta, SurfaceRole, TouchBatch, UiEvent,
+    VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -32,14 +34,12 @@ use forma_text::{CacheStats, TextEngine};
 use crate::bridge::TextBridgeAdapter;
 use crate::geometry::GeometryIndex;
 use crate::input::{GestureOutcome, InputRouter};
-use crate::modifier::{
-    CursorKind, LiveRegion, ModifierOp, ModifierTransition, VisualStateSelector,
-};
+use crate::modifier::{CursorKind, ModifierOp, ModifierTransition, VisualStateSelector};
 use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
 use crate::state_store::NodeStateStore;
-use crate::telemetry::PhaseHistogram;
+use crate::telemetry::{PhaseHistogram, ProfilerSnapshot};
 use crate::text_edit::TextEditorService;
 use crate::visual::VisualThemeService;
 
@@ -98,6 +98,23 @@ pub struct OverlayEntry {
     pub modal_scrim: bool,
 }
 
+/// Owned snapshot of the focused editable node's text geometry (world coordinates).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusedTextGeometry {
+    /// Focused editable leaf text node ID.
+    pub node: NodeId,
+    /// Current UTF-8 text content.
+    pub text: String,
+    /// Caret UTF-8 byte offset, if explicitly set.
+    pub caret_byte: Option<usize>,
+    /// Caret rectangle in world coordinates (falls back to non-zero empty-text caret when absent).
+    pub caret_rect: Option<Rect>,
+    /// Active selection UTF-8 byte interval `[start, end)`.
+    pub selection: Option<(usize, usize)>,
+    /// Selection rectangles in world coordinates.
+    pub selection_rects: Vec<Rect>,
+}
+
 /// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限。
 #[must_use]
 pub const fn composite_layout_cap() -> u32 {
@@ -132,6 +149,70 @@ pub struct ImeCursorRect {
     pub width: f32,
     /// 光标高度。
     pub height: f32,
+}
+
+/// Owned focused-text layout snapshot mapping view-local `(x, y)` (top-left logical dp)
+/// to UTF-16 code unit offsets for AppKit `NSTextInputClient::characterIndexForPoint:`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImeHitTestSnapshot {
+    /// Focused text leaf origin X in window-content top-left logical dp.
+    pub origin_x: f32,
+    /// Focused text leaf origin Y in window-content top-left logical dp.
+    pub origin_y: f32,
+    /// Ordered `(line_top, line_bottom, stops)` in layout-local logical dp;
+    /// each stop is `(layout_x, utf16_offset)`.
+    pub lines: Vec<forma_text::ImeHitTestLine>,
+}
+
+impl ImeHitTestSnapshot {
+    /// Hit-test a view-local top-left point `(view_x, view_y)` and return the nearest UTF-16 offset.
+    #[must_use]
+    pub fn hit_test(&self, view_x: f32, view_y: f32) -> Option<usize> {
+        if !view_x.is_finite() || !view_y.is_finite() || self.lines.is_empty() {
+            return None;
+        }
+        let lx = view_x - self.origin_x;
+        let ly = view_y - self.origin_y;
+        let (_, _, stops) = self.lines.iter().min_by(|(t0, b0, _), (t1, b1, _)| {
+            let d0 = if ly < *t0 {
+                *t0 - ly
+            } else if ly > *b0 {
+                ly - *b0
+            } else {
+                0.0
+            };
+            let d1 = if ly < *t1 {
+                *t1 - ly
+            } else if ly > *b1 {
+                ly - *b1
+            } else {
+                0.0
+            };
+            d0.total_cmp(&d1)
+        })?;
+        stops
+            .iter()
+            .min_by(|(x0, o0), (x1, o1)| {
+                (*x0 - lx)
+                    .abs()
+                    .total_cmp(&(*x1 - lx).abs())
+                    .then_with(|| o0.cmp(o1))
+            })
+            .map(|&(_, offset)| offset)
+    }
+}
+
+/// Cache key for `ImeHitTestSnapshot` (includes monotonic `edit_revision` so same-length edits
+/// and style updates always invalidate the cached snapshot).
+pub(crate) type ImeHitTestCacheKey = (NodeId, u64, u32, u32, u32, u32);
+
+/// Unified hit-test outcome distinguishing UI nodes from embedded native views (`SPEC-V4-06-R1`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PointerHitTarget {
+    /// Hit landed on a retained UI node (including floating overlays and occluding UI over native views).
+    UiNode(NodeId),
+    /// Hit landed on an unoccluded, visible region of a [`NativeViewSlot`].
+    NativeView(NativeViewId),
 }
 
 /// 跨端无障碍反向语义动作(VoiceOver / UIA / AT-SPI2 统一注入,SPEC-V3-02-R4)。
@@ -199,6 +280,33 @@ pub enum ExtendedEngineInput {
         node_id: NodeId,
         /// 语义动作。
         action: AxAction,
+    },
+    /// 无损多模态指针/触控/手写笔事件（`SPEC-V4-04-R1`）。
+    PointerEvent {
+        /// 指针事件类型。
+        event_type: EventType,
+        /// 完整指针采样。
+        sample: PointerSample,
+        /// 4 位结构化修饰键快照。
+        modifiers: Modifiers,
+        /// 输入来源。
+        source: InputSource,
+    },
+    /// 系统取消指定指针跟踪（不合成 `PointerUp`/`Click`）。
+    CancelPointer {
+        /// 被取消的指针 ID。
+        pointer_id: u32,
+    },
+    /// 无损双轴滚动/动量阶段事件（`+dx` 向右、`+dy` 向下）。
+    Scroll {
+        /// 视口坐标(逻辑 px)。
+        at: Point<f32>,
+        /// 双轴增量与阶段。
+        delta: ScrollDelta,
+        /// 4 位结构化修饰键快照。
+        modifiers: Modifiers,
+        /// 输入来源。
+        source: InputSource,
     },
 }
 
@@ -380,6 +488,26 @@ pub struct MemoryWatermark {
     pub retained_scene_bytes: u64,
     /// 当前后端类别。
     pub backend: BackendKind,
+    /// Live GPU allocation bytes reported by `RenderBackend::gpu_memory_bytes()` (`None` on CPU backends).
+    pub gpu_bytes: Option<u64>,
+}
+
+/// Flat owned diagnostic envelope for non-desktop & web HUDs (`SPEC-V4-05-R1`).
+///
+/// Covers CPU/scene watermarks; Task 5 (`W40-WP5`) wires `RenderBackend::gpu_memory_bytes()`
+/// and `ProfilerSnapshot` directly in `apps/forma-inspect/`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostDiagnostics {
+    /// Active render backend discriminant (`forma_kernel::BackendKind`).
+    pub backend: BackendKind,
+    /// Current backing pixel buffer size in bytes.
+    pub pixel_buffer_bytes: u64,
+    /// Current retained scene command size in bytes.
+    pub retained_scene_bytes: u64,
+    /// Most recent whole-frame duration in microseconds (`telemetry().frame_last_ns() / 1_000`).
+    pub last_frame_us: u64,
+    /// Active `RenderLevel` discriminant (`0..=3`).
+    pub render_level: u8,
 }
 
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
@@ -400,11 +528,15 @@ pub struct FrameEngine {
     ax: AccessibilityTree,
     backend: Box<dyn RenderBackend>,
     viewport: Size<f32>,
+    safe_area: SafeAreaInsets,
+    fold_posture: FoldPosture,
     clock: VirtualClock,
     blocked_actions: u32,
     frame: u64,
     last_report: Option<TickReport>,
     last_frame_stats: Option<FrameStats>,
+    last_reactive_eval_count: u64,
+    last_render_batches: u32,
     last_reactive_errors: Vec<FormaError>,
     last_scene: Option<Arc<RecordedSceneFrame>>,
     last_layout_root: Option<NodeId>,
@@ -420,17 +552,21 @@ pub struct FrameEngine {
     cursors: NodeTable<CursorKind>,
     focusables: NodeTable<bool>,
     focus_orders: NodeTable<i16>,
-    ax_live_regions: NodeTable<LiveRegion>,
     node_transitions: NodeTable<Vec<ModifierTransition>>,
     when_states: NodeTable<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
-    agent_actions: NodeTable<Vec<(String, String, RiskTier)>>,
     shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
+    last_pointer_sample: Option<PointerSample>,
+    last_scroll_delta: Option<ScrollDelta>,
+    last_pointer_hit: Option<NodeId>,
+    active_cursor: CursorIcon,
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
     active_touches: TouchBatch,
+    native_view_slots: Vec<NativeViewSlot>,
     last_ime_cursor_rect: Option<ImeCursorRect>,
+    cached_ime_hit_test: Option<(ImeHitTestCacheKey, ImeHitTestSnapshot)>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
 }
@@ -458,11 +594,15 @@ impl FrameEngine {
             ax: AccessibilityTree::default(),
             backend: Box::new(NullBackend::default()),
             viewport,
+            safe_area: SafeAreaInsets::zero(),
+            fold_posture: FoldPosture::default(),
             clock: VirtualClock::new(0),
             blocked_actions: 0,
             frame: 0,
             last_report: None,
             last_frame_stats: None,
+            last_reactive_eval_count: 0,
+            last_render_batches: 0,
             last_reactive_errors: Vec::new(),
             last_scene: None,
             last_layout_root: None,
@@ -478,17 +618,21 @@ impl FrameEngine {
             cursors: NodeTable::new(),
             focusables: NodeTable::new(),
             focus_orders: NodeTable::new(),
-            ax_live_regions: NodeTable::new(),
             node_transitions: NodeTable::new(),
             when_states: NodeTable::new(),
-            agent_actions: NodeTable::new(),
             shortcut_bindings: Vec::new(),
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
+            last_pointer_sample: None,
+            last_scroll_delta: None,
+            last_pointer_hit: None,
+            active_cursor: CursorIcon::Default,
             pending_pointer_buttons: Vec::new(),
             active_touches: TouchBatch::new(),
+            native_view_slots: Vec::new(),
             last_ime_cursor_rect: None,
+            cached_ime_hit_test: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: monotonic_now_ns,
         }
@@ -646,6 +790,16 @@ impl FrameEngine {
     pub fn last_frame_stats(&self) -> Option<&FrameStats> {
         self.last_frame_stats.as_ref()
     }
+    /// Snapshot of reactive flush and render batch/draw-call counters for the last frame.
+    #[must_use]
+    pub fn profiler_snapshot(&self) -> ProfilerSnapshot {
+        ProfilerSnapshot {
+            reactive_eval_count: self.last_reactive_eval_count,
+            reactive_duration_us: self.telemetry.last_ns(FramePhase::ReactiveFlush) / 1_000,
+            render_batches: self.last_render_batches,
+            draw_calls: self.last_frame_stats.as_ref().map_or(0, |s| s.draw_calls),
+        }
+    }
     /// 最近一帧汇流的响应式错误详情(保留完整 `FormaError`)。
     #[must_use]
     pub fn last_reactive_errors(&self) -> &[FormaError] {
@@ -697,6 +851,21 @@ impl FrameEngine {
     #[must_use]
     pub fn last_pointer_button(&self) -> Option<PointerButton> {
         self.last_pointer_button
+    }
+    /// 最近一次无损多模态指针采样。
+    #[must_use]
+    pub fn last_pointer_sample(&self) -> Option<PointerSample> {
+        self.last_pointer_sample
+    }
+    /// 最近一次无损双轴滚动增量与阶段。
+    #[must_use]
+    pub fn last_scroll_delta(&self) -> Option<ScrollDelta> {
+        self.last_scroll_delta
+    }
+    /// 当前悬停命中的有效 OS 光标图标（`SPEC-V4-04-R1`）。
+    #[must_use]
+    pub fn active_cursor(&self) -> CursorIcon {
+        self.active_cursor
     }
     /// 排空非主键/显式按键指针事件队列 `(hit_target, button, event_type, at)`（如右键菜单触发）。
     pub fn drain_pointer_button_events(
@@ -810,7 +979,7 @@ impl FrameEngine {
             }
         }
     }
-    /// 带基础输入与扩展输入队列驱动一帧(零破坏并行入口,SPEC-V3-02-R1/R2/R4)。
+    /// 带基础输入与扩展输入队列驱动一帧(在 P0 守卫内执行全部扩展输入,SPEC-V3-02/V4-04)。
     pub fn tick_with_extended_inputs(
         &mut self,
         graph: &ReactiveGraph,
@@ -818,85 +987,19 @@ impl FrameEngine {
         inputs: &[EngineInput],
         extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
-        let mut combined = inputs.to_vec();
-        for item in extended {
-            match item {
-                ExtendedEngineInput::Key {
-                    key,
-                    key_name,
-                    modifiers,
-                    pressed,
-                    source,
-                } => {
-                    self.last_key_modifiers = *modifiers;
-                    if let Some(name) = key_name.as_deref() {
-                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
-                    }
-                    let resolved_key =
-                        (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
-                    if let Some(k) = resolved_key {
-                        combined.push(EngineInput {
-                            event_type: if *pressed {
-                                EventType::KeyDown
-                            } else {
-                                EventType::KeyUp
-                            },
-                            source: *source,
-                            at: Point { x: 0.0, y: 0.0 },
-                            delta: 0.0,
-                            key: Some(k),
-                            shift: modifiers.contains(KeyModifiers::SHIFT),
-                        });
-                    }
-                }
-                ExtendedEngineInput::Pointer {
-                    event_type,
-                    button,
-                    at,
-                    source,
-                } => {
-                    self.last_pointer_button = Some(*button);
-                    if *button == PointerButton::Primary {
-                        combined.push(EngineInput {
-                            event_type: *event_type,
-                            source: *source,
-                            at: *at,
-                            delta: 0.0,
-                            key: None,
-                            shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
-                        });
-                    } else {
-                        // Preserve non-primary button events (e.g. Secondary right-click) with hit target.
-                        let hit = self.hit_test_scrolled(root, *at).ok().flatten();
-                        self.pending_pointer_buttons
-                            .push((hit, *button, *event_type, *at));
-                    }
-                }
-                ExtendedEngineInput::Touch(batch) => {
-                    self.active_touches = *batch;
-                }
-                ExtendedEngineInput::ImePreedit {
-                    text,
-                    cursor_utf16: _,
-                } => {
-                    if text.is_empty() {
-                        let _ = self.cancel_composition_to_focus();
-                    } else {
-                        let _ = self.update_composition_to_focus(text);
-                    }
-                }
-                ExtendedEngineInput::ImeCommit { text } => {
-                    if !self.commit_composition_to_focus(text) && self.begin_composition_to_focus()
-                    {
-                        let _ = self.commit_composition_to_focus(text);
-                    }
-                }
-                ExtendedEngineInput::SemanticAction { node_id, action } => {
-                    let _ = self.apply_semantic_action(root, *node_id, action.clone())?;
-                }
+        self.scheduler.begin_frame()?;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_frame_with_extended(graph, root, inputs, extended)
+        }));
+        graph.set_write_guard(None);
+        self.scheduler.end_frame();
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                self.scene.mark_structure_dirty();
+                std::panic::resume_unwind(payload);
             }
         }
-        self.tick_with_inputs(graph, root, &combined)
     }
 
     /// 帧生命周期控制:检查是否允许进入新帧(供单元测试验证守卫)。
@@ -968,7 +1071,7 @@ impl FrameEngine {
     ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_frame(graph, root, inputs)
+            self.run_frame_with_extended(graph, root, inputs, &[])
         }));
         graph.set_write_guard(None);
         self.scheduler.end_frame();
@@ -984,31 +1087,35 @@ impl FrameEngine {
 
     /// 取消指定指针的捕获与手势竞技场跟踪;若任一状态被清除则返回 `true`。
     pub fn cancel_pointer(&mut self, pointer_id: u32) -> bool {
-        let cleared_capture = self.input.captured_target.take().is_some();
+        let cleared_capture = self.input.take_captured(pointer_id).is_some();
         let cleared_arena = self
             .input
             .arena
             .captured_pointer_target(pointer_id)
             .is_some();
         self.input.arena.cancel_pointer(pointer_id);
-        cleared_capture || cleared_arena
+        let cleared_drag = if self.editor.dragging_pointer == Some(pointer_id) {
+            self.editor.dragging_node = None;
+            self.editor.dragging_pointer = None;
+            self.editor.drag_selection_moved = false;
+            true
+        } else {
+            false
+        };
+        cleared_capture || cleared_arena || cleared_drag
     }
 
-    /// 丢弃指针 0 捕获与手势跟踪状态。
-    fn clear_pointer_zero(&mut self) {
-        let _ = self.cancel_pointer(0);
-    }
-
-    /// P0 统一投递指针 0 事件到手势竞技场并追加待处理结果。
-    fn feed_p0_gesture(
+    /// P0 统一投递指定指针事件到手势竞技场并追加待处理结果。
+    fn feed_gesture(
         &mut self,
+        pointer_id: u32,
         event_type: EventType,
         target: Option<NodeId>,
         at: Point<f32>,
         drag_threshold: f32,
     ) -> bool {
         let (outcomes, suppress) = self.input.arena.feed_pointer(
-            0,
+            pointer_id,
             event_type,
             target,
             at,
@@ -1018,6 +1125,219 @@ impl FrameEngine {
         );
         self.pending_gesture_outcomes.extend(outcomes);
         suppress
+    }
+
+    /// Resolve a hit-test node to its owning `(Role::TextInput, text_leaf)` pair, if any.
+    fn editable_text_target_for_hit(&self, hit: NodeId) -> Option<(NodeId, NodeId)> {
+        if self.ax.role(hit) == Ok(forma_kernel::Role::TextInput) {
+            let leaf =
+                self.editor
+                    .text_edit_target(&self.scene.tree, &self.ax, &self.scene, hit)?;
+            return Some((hit, leaf));
+        }
+        self.scene.leaf_texts.get(hit)?;
+        let mut cursor = self.scene.tree.parent(hit).ok().flatten();
+        while let Some(anc) = cursor {
+            if self.ax.role(anc) == Ok(forma_kernel::Role::TextInput) {
+                return (self.editor.text_edit_target(
+                    &self.scene.tree,
+                    &self.ax,
+                    &self.scene,
+                    anc,
+                ) == Some(hit))
+                .then_some((anc, hit));
+            }
+            cursor = self.scene.tree.parent(anc).ok().flatten();
+        }
+        None
+    }
+
+    /// 路由单条带显式 `pointer_id` 的 P0 指针事件;返回 `None` 表示被模态浮层/遮罩拦截。
+    /// `primary_shift` 为 `Some(shift)` 表示主键按下/移动/抬起,`None` 表示非主键。
+    fn route_p0_pointer(
+        &mut self,
+        root: NodeId,
+        pointer_id: u32,
+        event_type: EventType,
+        at: Point<f32>,
+        drag_threshold: f32,
+        primary_shift: Option<bool>,
+    ) -> Result<Option<(Option<NodeId>, NodeId, bool)>, FormaError> {
+        let hit_target = self.hit_test_with_native_views(root, at)?;
+        let hit = match hit_target {
+            Some(PointerHitTarget::UiNode(node)) => Some(node),
+            Some(PointerHitTarget::NativeView(_)) | None => None,
+        };
+        let hits_native_view = matches!(hit_target, Some(PointerHitTarget::NativeView(_)));
+        match event_type {
+            EventType::PointerDown => {
+                if let Some(top) = self.overlay_stack.last().copied()
+                    && (top.dismiss_on_outside || top.modal_scrim)
+                    && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
+                {
+                    if top.dismiss_on_outside {
+                        let _ = self.pop_overlay();
+                    }
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                if self.blocked_by_modal_scrim(hit) {
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                if hits_native_view {
+                    let _ = self.input.take_captured(pointer_id);
+                    return Ok(None);
+                }
+                if let Some(h) = hit {
+                    self.input.set_captured(pointer_id, h);
+                } else {
+                    let _ = self.input.take_captured(pointer_id);
+                }
+                if let Some(shift) = primary_shift
+                    && let Some(h) = hit
+                    && let Some((owner_input, text_target)) = self.editable_text_target_for_hit(h)
+                {
+                    // Focus the owning Role::TextInput and suppress GestureArena drag capture so
+                    // selecting text does not scroll parent containers.
+                    let _ = self.set_focus(Some(owner_input));
+                    let _ = self.drag_select_text(text_target, at.x, at.y, shift);
+                    self.editor.dragging_node = Some(text_target);
+                    self.editor.dragging_pointer = Some(pointer_id);
+                    self.editor.drag_selection_moved = false;
+                    return Ok(Some((Some(h), h, false)));
+                }
+                let gesture_target = self.resolve_gesture_target(hit);
+                self.feed_gesture(
+                    pointer_id,
+                    EventType::PointerDown,
+                    gesture_target,
+                    at,
+                    drag_threshold,
+                );
+                Ok(Some((
+                    hit,
+                    hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                    false,
+                )))
+            }
+            EventType::PointerMove => {
+                if self.editor.dragging_pointer == Some(pointer_id)
+                    && let Some(text_target) = self.editor.dragging_node
+                {
+                    let captured = self
+                        .input
+                        .arena
+                        .captured_pointer_target(pointer_id)
+                        .or(self.input.captured(pointer_id));
+                    let guard_target = captured.unwrap_or(text_target);
+                    if self.blocked_by_modal_scrim(Some(guard_target)) {
+                        let _ = self.cancel_pointer(pointer_id);
+                        self.last_pointer_hit = None;
+                        self.active_cursor = CursorIcon::Default;
+                        return Ok(None);
+                    }
+                    let prev_sel = self.editor.selection.get(text_target).copied();
+                    let _ = self.drag_select_text(text_target, at.x, at.y, true);
+                    if self.editor.selection.get(text_target).copied() != prev_sel {
+                        self.editor.drag_selection_moved = true;
+                    }
+                    self.last_pointer_hit = Some(guard_target);
+                    self.active_cursor = CursorIcon::Text;
+                    return Ok(Some((Some(guard_target), guard_target, false)));
+                }
+                if let Some(locked) = self.input.arena.captured_pointer_target(pointer_id) {
+                    if self.blocked_by_modal_scrim(Some(locked)) {
+                        let _ = self.cancel_pointer(pointer_id);
+                        self.last_pointer_hit = None;
+                        self.active_cursor = CursorIcon::Default;
+                        return Ok(None);
+                    }
+                    self.last_pointer_hit = Some(locked);
+                    self.active_cursor = self.effective_cursor(locked);
+                    self.feed_gesture(
+                        pointer_id,
+                        EventType::PointerMove,
+                        Some(locked),
+                        at,
+                        drag_threshold,
+                    );
+                    Ok(Some((Some(locked), locked, false)))
+                } else if self.blocked_by_modal_scrim(hit) || hits_native_view {
+                    self.last_pointer_hit = None;
+                    self.active_cursor = CursorIcon::Default;
+                    Ok(None)
+                } else {
+                    self.last_pointer_hit = hit;
+                    self.active_cursor =
+                        hit.map_or(CursorIcon::Default, |n| self.effective_cursor(n));
+                    Ok(Some((
+                        hit,
+                        hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                        false,
+                    )))
+                }
+            }
+            EventType::PointerUp => {
+                if self.editor.dragging_pointer == Some(pointer_id) {
+                    let text_target = self.editor.dragging_node.take();
+                    self.editor.dragging_pointer = None;
+                    let moved = core::mem::take(&mut self.editor.drag_selection_moved);
+                    let captured = self.input.captured(pointer_id);
+                    if let Some(target) = captured.or(hit).or(text_target) {
+                        if self.blocked_by_modal_scrim(Some(target)) {
+                            let _ = self.input.take_captured(pointer_id);
+                            return Ok(None);
+                        }
+                        return Ok(Some((Some(target), target, moved)));
+                    }
+                    let _ = self.input.take_captured(pointer_id);
+                    return Ok(None);
+                }
+                let locked = self.input.arena.captured_pointer_target(pointer_id);
+                let locked_allowed = locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
+                if !locked_allowed && self.blocked_by_modal_scrim(hit) {
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                let was_dragging_before = self.input.arena.is_pointer_dragging(pointer_id);
+                let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
+                let suppress = self.feed_gesture(
+                    pointer_id,
+                    EventType::PointerUp,
+                    up_target,
+                    at,
+                    drag_threshold,
+                );
+                if was_dragging_before
+                    && let Some(drag_target) = locked
+                    && locked_allowed
+                {
+                    let hit_out = (!self.blocked_by_modal_scrim(hit)).then_some(hit).flatten();
+                    Ok(Some((hit_out, drag_target, suppress)))
+                } else if let Some(target) = hit {
+                    if self.blocked_by_modal_scrim(hit) {
+                        let _ = self.input.take_captured(pointer_id);
+                        return Ok(None);
+                    }
+                    Ok(Some((Some(target), target, suppress)))
+                } else {
+                    let _ = self.input.take_captured(pointer_id);
+                    Ok(None)
+                }
+            }
+            EventType::Wheel | EventType::Click => {
+                if self.blocked_by_modal_scrim(hit) || hits_native_view {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    hit,
+                    hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                    false,
+                )))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// 处理单条 P0 输入;返回 `None` 表示事件被模态浮层/遮罩拦截吞掉。
@@ -1032,109 +1352,14 @@ impl FrameEngine {
             | EventType::PointerUp
             | EventType::PointerMove
             | EventType::Click
-            | EventType::Wheel => {
-                let hit = self.hit_test_scrolled(root, input.at)?;
-                match input.event_type {
-                    EventType::PointerDown => {
-                        if let Some(top) = self.overlay_stack.last().copied()
-                            && (top.dismiss_on_outside || top.modal_scrim)
-                            && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
-                        {
-                            if top.dismiss_on_outside {
-                                let _ = self.pop_overlay();
-                            }
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        if self.blocked_by_modal_scrim(hit) {
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        self.input.captured_target = hit;
-                        let gesture_target = self.resolve_gesture_target(hit);
-                        self.feed_p0_gesture(
-                            EventType::PointerDown,
-                            gesture_target,
-                            input.at,
-                            drag_threshold,
-                        );
-                        Ok(Some((
-                            hit,
-                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                            false,
-                        )))
-                    }
-                    EventType::PointerMove => {
-                        if let Some(locked) = self.input.arena.captured_pointer_target(0) {
-                            if self.blocked_by_modal_scrim(Some(locked)) {
-                                self.clear_pointer_zero();
-                                return Ok(None);
-                            }
-                            self.feed_p0_gesture(
-                                EventType::PointerMove,
-                                Some(locked),
-                                input.at,
-                                drag_threshold,
-                            );
-                            Ok(Some((Some(locked), locked, false)))
-                        } else if self.blocked_by_modal_scrim(hit) {
-                            Ok(None)
-                        } else {
-                            Ok(Some((
-                                hit,
-                                hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                                false,
-                            )))
-                        }
-                    }
-                    EventType::PointerUp => {
-                        let locked = self.input.arena.captured_pointer_target(0);
-                        let locked_allowed =
-                            locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
-                        if !locked_allowed && self.blocked_by_modal_scrim(hit) {
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        let was_dragging_before = self.input.arena.active_drag_delta().is_some();
-                        let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
-                        let suppress = self.feed_p0_gesture(
-                            EventType::PointerUp,
-                            up_target,
-                            input.at,
-                            drag_threshold,
-                        );
-                        if was_dragging_before
-                            && let Some(drag_target) = locked
-                            && locked_allowed
-                        {
-                            let hit_out =
-                                (!self.blocked_by_modal_scrim(hit)).then_some(hit).flatten();
-                            Ok(Some((hit_out, drag_target, suppress)))
-                        } else if let Some(target) = hit {
-                            if self.blocked_by_modal_scrim(hit) {
-                                self.input.captured_target = None;
-                                return Ok(None);
-                            }
-                            Ok(Some((Some(target), target, suppress)))
-                        } else {
-                            self.input.captured_target = None;
-                            Ok(None)
-                        }
-                    }
-                    // Block Wheel and direct Click behind active modal scrim.
-                    EventType::Wheel | EventType::Click => {
-                        if self.blocked_by_modal_scrim(hit) {
-                            return Ok(None);
-                        }
-                        Ok(Some((
-                            hit,
-                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                            false,
-                        )))
-                    }
-                    _ => Ok(None),
-                }
-            }
+            | EventType::Wheel => self.route_p0_pointer(
+                root,
+                0,
+                input.event_type,
+                input.at,
+                drag_threshold,
+                Some(input.shift),
+            ),
             EventType::KeyDown => {
                 // 解析 Escape 真实目标以避免 run_frame 与 apply_key_action 双重派发 KeyDown。
                 let target = if input.key == Some(Key::Escape) {
@@ -1155,71 +1380,386 @@ impl FrameEngine {
         }
     }
 
-    fn run_frame(
+    fn dispatch_legacy_p0_input(
+        &mut self,
+        root: NodeId,
+        input: &EngineInput,
+        drag_threshold: f32,
+    ) -> Result<(), FormaError> {
+        let Some((hit_target, dispatch_target, suppress_click)) =
+            self.route_p0_input(root, input, drag_threshold)?
+        else {
+            return Ok(());
+        };
+        self.bus.dispatch(
+            &self.scene.tree,
+            input.event_type,
+            input.source,
+            dispatch_target,
+        )?;
+        if input.event_type == EventType::PointerUp {
+            let captured = self.input.take_captured(0);
+            if let Some(hit) = hit_target
+                && captured == Some(hit)
+                && !suppress_click
+            {
+                self.bus
+                    .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
+            }
+        }
+        if input.event_type == EventType::Wheel
+            && let Some(hit) = hit_target
+        {
+            self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
+        }
+        if input.event_type == EventType::KeyDown {
+            match input.key {
+                Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
+                    self.apply_key_action(root, input)?;
+                }
+                Some(
+                    k @ (Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::Home
+                    | Key::End
+                    | Key::Backspace
+                    | Key::Delete),
+                ) => {
+                    self.apply_text_key_to_focus(k, input.shift);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_touch_batch(
+        &mut self,
+        root: NodeId,
+        batch: TouchBatch,
+        drag_threshold: f32,
+    ) -> Result<(), FormaError> {
+        let prev = self.active_touches;
+        // Pre-resolve hit tests for all new touches before mutating state so Err leaves active_touches intact.
+        let mut added_hits: Vec<(forma_kernel::TouchPoint, Option<NodeId>)> =
+            Vec::with_capacity(batch.len());
+        for idx in 0..batch.len() {
+            let Some(pt) = batch.get(idx) else {
+                continue;
+            };
+            let existed = (0..prev.len()).any(|j| prev.get(j).is_some_and(|p| p.id == pt.id));
+            if !existed {
+                let hit = self.hit_test_scrolled(root, Point { x: pt.x, y: pt.y })?;
+                added_hits.push((pt, hit));
+            }
+        }
+        // 1. Lifted touches (present in prev, absent in batch): lift only that pointer_id.
+        for idx in 0..prev.len() {
+            let Some(pt) = prev.get(idx) else {
+                continue;
+            };
+            let still_down = (0..batch.len()).any(|j| batch.get(j).is_some_and(|n| n.id == pt.id));
+            if !still_down {
+                let target = self.input.arena.captured_pointer_target(pt.id);
+                let _ = self.feed_gesture(
+                    pt.id,
+                    EventType::PointerUp,
+                    target,
+                    Point { x: pt.x, y: pt.y },
+                    drag_threshold,
+                );
+                let _ = self.input.take_captured(pt.id);
+            }
+        }
+        // 2. Continuing touches reuse captured target without re-hit-testing.
+        for idx in 0..batch.len() {
+            let Some(pt) = batch.get(idx) else {
+                continue;
+            };
+            let existed = (0..prev.len()).any(|j| prev.get(j).is_some_and(|p| p.id == pt.id));
+            if existed {
+                let target = self.input.arena.captured_pointer_target(pt.id);
+                let _ = self.feed_gesture(
+                    pt.id,
+                    EventType::PointerMove,
+                    target,
+                    Point { x: pt.x, y: pt.y },
+                    drag_threshold,
+                );
+            }
+        }
+        // 3. Added touches enforce overlay outside-dismiss and modal scrim matching route_p0_pointer.
+        for (pt, hit) in added_hits {
+            if let Some(top) = self.overlay_stack.last().copied()
+                && (top.dismiss_on_outside || top.modal_scrim)
+                && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
+            {
+                if top.dismiss_on_outside {
+                    let _ = self.pop_overlay();
+                }
+                let _ = self.cancel_pointer(pt.id);
+                continue;
+            }
+            if self.blocked_by_modal_scrim(hit) {
+                let _ = self.cancel_pointer(pt.id);
+                continue;
+            }
+            if let Some(h) = hit {
+                self.input.set_captured(pt.id, h);
+            }
+            let gesture_target = self.resolve_gesture_target(hit);
+            let _ = self.feed_gesture(
+                pt.id,
+                EventType::PointerDown,
+                gesture_target,
+                Point { x: pt.x, y: pt.y },
+                drag_threshold,
+            );
+        }
+        self.active_touches = batch;
+        Ok(())
+    }
+
+    fn run_frame_with_extended(
         &mut self,
         graph: &ReactiveGraph,
         root: NodeId,
         inputs: &[EngineInput],
+        extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
         self.blocked_actions = 0;
         let mut stamps = [0u64; 9];
         stamps[0] = (self.telemetry_clock)();
 
-        // P0:输入派发(逆绘制序命中;活跃 modal_scrim 拦截后方指针事件)。
+        // P0:输入派发(逆绘制序命中;活跃 modal_scrim 拦截后方指针事件;扩展输入同在 P0 内执行)。
         let drag_threshold = self.current_drag_threshold();
         self.input
             .arena
             .set_viewport(self.viewport.width, self.viewport.height);
         for input in inputs {
-            let Some((hit_target, dispatch_target, suppress_click)) =
-                self.route_p0_input(root, input, drag_threshold)?
-            else {
-                continue;
-            };
-            self.bus.dispatch(
-                &self.scene.tree,
-                input.event_type,
-                input.source,
-                dispatch_target,
-            )?;
-            if input.event_type == EventType::PointerUp {
-                let captured = self.input.captured_target.take();
-                if let Some(hit) = hit_target
-                    && captured == Some(hit)
-                    && !suppress_click
-                {
-                    self.bus
-                        .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
+            self.dispatch_legacy_p0_input(root, input, drag_threshold)?;
+        }
+        for item in extended {
+            match item {
+                ExtendedEngineInput::Key {
+                    key,
+                    key_name,
+                    modifiers,
+                    pressed,
+                    source,
+                } => {
+                    self.last_key_modifiers = *modifiers;
+                    let matched_cmd = key_name.as_deref().and_then(|name| {
+                        self.dispatch_key_modifiers(name, *modifiers, *pressed, *source)
+                    });
+                    let resolved_key =
+                        (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
+                    let mut consumed_by_text = false;
+                    if *pressed
+                        && *source == InputSource::Human
+                        && matched_cmd.is_none()
+                        && self.focused_text_target().is_some()
+                    {
+                        let primary = (modifiers.contains(KeyModifiers::CTRL)
+                            || modifiers.contains(KeyModifiers::META))
+                            && !modifiers.contains(KeyModifiers::ALT);
+                        let shift = modifiers.contains(KeyModifiers::SHIFT);
+                        if primary && let Some(name) = key_name.as_deref() {
+                            consumed_by_text = match name.to_ascii_lowercase().as_str() {
+                                "a" if !shift => self.select_all_text_to_focus(),
+                                "c" if !shift => self.copy_text_selection_to_focus().is_some(),
+                                "x" if !shift => self.cut_text_selection_to_focus().is_some(),
+                                "v" if !shift => {
+                                    if let Some(payload) = self.text_clipboard() {
+                                        self.paste_text_payload_to_focus(&payload)
+                                    } else {
+                                        false
+                                    }
+                                }
+                                "z" if !shift => self.undo_text_to_focus(),
+                                "z" if shift => self.redo_text_to_focus(),
+                                "y" if !shift => self.redo_text_to_focus(),
+                                _ => false,
+                            };
+                        }
+                        if !consumed_by_text
+                            && (modifiers.contains(KeyModifiers::CTRL)
+                                || modifiers.contains(KeyModifiers::ALT))
+                            && !modifiers.contains(KeyModifiers::META)
+                        {
+                            consumed_by_text = match resolved_key {
+                                Some(k @ (Key::ArrowLeft | Key::ArrowRight)) => self
+                                    .apply_word_key_to_focus(matches!(k, Key::ArrowRight), shift),
+                                Some(k @ (Key::Backspace | Key::Delete)) => {
+                                    self.delete_word_to_focus(matches!(k, Key::Delete))
+                                }
+                                _ => false,
+                            };
+                        }
+                    }
+                    if !consumed_by_text && let Some(k) = resolved_key {
+                        let eng = EngineInput {
+                            event_type: if *pressed {
+                                EventType::KeyDown
+                            } else {
+                                EventType::KeyUp
+                            },
+                            source: *source,
+                            at: Point { x: 0.0, y: 0.0 },
+                            delta: 0.0,
+                            key: Some(k),
+                            shift: modifiers.contains(KeyModifiers::SHIFT),
+                        };
+                        self.dispatch_legacy_p0_input(root, &eng, drag_threshold)?;
+                    }
                 }
-            }
-            if input.event_type == EventType::Wheel
-                && let Some(hit) = hit_target
-            {
-                self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
-            }
-            if input.event_type == EventType::KeyDown {
-                match input.key {
-                    Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
-                        self.apply_key_action(root, input)?;
+                ExtendedEngineInput::Pointer {
+                    event_type,
+                    button,
+                    at,
+                    source,
+                } => {
+                    self.last_pointer_button = Some(*button);
+                    if *button == PointerButton::Primary {
+                        let eng = EngineInput {
+                            event_type: *event_type,
+                            source: *source,
+                            at: *at,
+                            delta: 0.0,
+                            key: None,
+                            shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
+                        };
+                        self.dispatch_legacy_p0_input(root, &eng, drag_threshold)?;
+                    } else {
+                        let hit = self.hit_test_scrolled(root, *at).ok().flatten();
+                        self.pending_pointer_buttons
+                            .push((hit, *button, *event_type, *at));
                     }
-                    Some(
-                        k @ (Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::Home
-                        | Key::End
-                        | Key::Backspace
-                        | Key::Delete),
-                    ) => {
-                        self.apply_text_key_to_focus(k, input.shift);
+                }
+                ExtendedEngineInput::PointerEvent {
+                    event_type,
+                    sample,
+                    modifiers,
+                    source,
+                } => {
+                    let clean = sample.sanitized();
+                    self.last_pointer_sample = Some(clean);
+                    if let Some(button) = clean.button {
+                        self.last_pointer_button = Some(button);
                     }
-                    _ => {}
+                    self.last_key_modifiers = (*modifiers).into();
+                    let at = Point {
+                        x: clean.x,
+                        y: clean.y,
+                    };
+                    let primary_shift = clean
+                        .button
+                        .is_none_or(|b| b == PointerButton::Primary)
+                        .then_some(modifiers.shift);
+                    let Some((hit_target, dispatch_target, suppress_click)) = self
+                        .route_p0_pointer(
+                            root,
+                            clean.pointer_id,
+                            *event_type,
+                            at,
+                            drag_threshold,
+                            primary_shift,
+                        )?
+                    else {
+                        continue;
+                    };
+                    if let Some(button) = clean.button
+                        && button != PointerButton::Primary
+                    {
+                        self.pending_pointer_buttons
+                            .push((hit_target, button, *event_type, at));
+                    }
+                    let ui_event = UiEvent::new(*event_type, *source)
+                        .with_pointer_sample(clean)
+                        .with_modifiers(*modifiers);
+                    self.bus
+                        .dispatch_event(&self.scene.tree, ui_event, dispatch_target)?;
+                    if *event_type == EventType::PointerUp {
+                        let captured = self.input.take_captured(clean.pointer_id);
+                        let is_primary = clean.button.is_none_or(|b| b == PointerButton::Primary);
+                        if is_primary
+                            && let Some(hit) = hit_target
+                            && captured == Some(hit)
+                            && !suppress_click
+                        {
+                            let click = UiEvent::new(EventType::Click, *source)
+                                .with_pointer_sample(clean)
+                                .with_modifiers(*modifiers);
+                            self.bus.dispatch_event(&self.scene.tree, click, hit)?;
+                        }
+                    }
+                }
+                ExtendedEngineInput::CancelPointer { pointer_id } => {
+                    let _ = self.cancel_pointer(*pointer_id);
+                }
+                ExtendedEngineInput::Scroll {
+                    at,
+                    delta,
+                    modifiers,
+                    source,
+                } => {
+                    self.last_scroll_delta = Some(*delta);
+                    self.last_key_modifiers = (*modifiers).into();
+                    let hit_target = self.hit_test_with_native_views(root, *at)?;
+                    let hit = match hit_target {
+                        Some(PointerHitTarget::UiNode(node)) => Some(node),
+                        Some(PointerHitTarget::NativeView(_)) => {
+                            continue;
+                        }
+                        None => None,
+                    };
+                    if self.blocked_by_modal_scrim(hit) {
+                        continue;
+                    }
+                    let dispatch_target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
+                    let wheel = UiEvent::new(EventType::Wheel, *source)
+                        .with_scroll_delta(*delta)
+                        .with_modifiers(*modifiers);
+                    self.bus
+                        .dispatch_event(&self.scene.tree, wheel, dispatch_target)?;
+                    if let Some(h) = hit
+                        && delta.dy != 0.0
+                    {
+                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?;
+                    }
+                }
+                ExtendedEngineInput::Touch(batch) => {
+                    self.apply_touch_batch(root, *batch, drag_threshold)?;
+                }
+                ExtendedEngineInput::ImePreedit {
+                    text,
+                    cursor_utf16: _,
+                } => {
+                    if text.is_empty() {
+                        let _ = self.cancel_composition_to_focus();
+                    } else {
+                        let _ = self.update_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::ImeCommit { text } => {
+                    if !self.commit_composition_to_focus(text) && self.begin_composition_to_focus()
+                    {
+                        let _ = self.commit_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::SemanticAction { node_id, action } => {
+                    let _ = self.apply_semantic_action(root, *node_id, action.clone())?;
                 }
             }
         }
 
         stamps[1] = (self.telemetry_clock)();
         self.scheduler.advance_to(FramePhase::ReactiveFlush)?;
-        if let Err(err) = graph.flush() {
+        let flush_res = graph.flush();
+        self.last_reactive_eval_count = graph.last_flush_eval_count();
+        if let Err(err) = flush_res {
             let mut details = graph.drain_errors();
             if !details.contains(&err) {
                 details.push(err.clone());
@@ -1338,33 +1878,51 @@ impl FrameEngine {
         let mut layout_passes = 0u32;
         let mut settle_round = 0u32;
         if relayout {
-            let clamped_styles = (!self.scene.content_clamps.is_empty()).then(|| {
-                let mut out = StyleTable::new();
-                self.scene.styles.for_each(|node, style| {
-                    out.insert(node, style.clone());
-                });
-                let text_scale = self.visual.adaptive_env.text_scale;
-                self.scene.content_clamps.for_each(|node, &max_ch| {
-                    let font_size = self
-                        .scene
-                        .leaf_texts
-                        .get(node)
-                        .map_or(16.0, |l| l.font_size);
-                    let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
-                    if let Some(style) = out.get_mut(node) {
-                        let next_max = match style.max_size.width.into_option() {
-                            Some(existing) if existing.is_finite() => existing.min(limit),
-                            _ => limit,
-                        };
-                        style.max_size.width = Dimension::length(next_max);
-                    } else {
-                        let mut style = Style::default();
-                        style.max_size.width = Dimension::length(limit);
-                        out.insert(node, style);
+            let root_insets = self.effective_root_insets();
+            let has_root_insets = root_insets.top > 0.0
+                || root_insets.right > 0.0
+                || root_insets.bottom > 0.0
+                || root_insets.left > 0.0;
+            let clamped_styles =
+                (!self.scene.content_clamps.is_empty() || has_root_insets).then(|| {
+                    let mut out = StyleTable::new();
+                    self.scene.styles.for_each(|node, style| {
+                        out.insert(node, style.clone());
+                    });
+                    let text_scale = self.visual.adaptive_env.text_scale;
+                    self.scene.content_clamps.for_each(|node, &max_ch| {
+                        let font_size = self
+                            .scene
+                            .leaf_texts
+                            .get(node)
+                            .map_or(16.0, |l| l.font_size);
+                        let limit = f32::from(max_ch) * font_size * text_scale * CH_WIDTH_EM;
+                        if let Some(style) = out.get_mut(node) {
+                            let next_max = match style.max_size.width.into_option() {
+                                Some(existing) if existing.is_finite() => existing.min(limit),
+                                _ => limit,
+                            };
+                            style.max_size.width = Dimension::length(next_max);
+                        } else {
+                            let mut style = Style::default();
+                            style.max_size.width = Dimension::length(limit);
+                            out.insert(node, style);
+                        }
+                    });
+                    if has_root_insets {
+                        let mut root_style = out.get(root).cloned().unwrap_or_default();
+                        forma_layout::add_root_inset_padding(
+                            &mut root_style,
+                            root_insets.top,
+                            root_insets.right,
+                            root_insets.bottom,
+                            root_insets.left,
+                            self.viewport,
+                        );
+                        out.insert(root, root_style);
                     }
+                    out
                 });
-                out
-            });
             let mut prev_sizes: NodeTable<(f32, f32)> = NodeTable::new();
             if !full_relayout {
                 self.cache.for_each_final_layout(|id, layout| {

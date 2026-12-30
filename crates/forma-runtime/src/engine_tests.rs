@@ -1053,7 +1053,8 @@ fn tick_clears_write_guard_at_frame_end() {
 fn failed_layout_releases_writes_and_allows_the_next_frame() {
     let mut engine = FrameEngine::new(viewport());
     let graph = ReactiveGraph::new();
-    let signal = graph.owner().signal(0).unwrap();
+    let owner = graph.owner();
+    let signal = owner.signal(0).unwrap();
     let stale = engine.create_node();
     engine.unmount_subtree(stale).unwrap();
     let root = sample_tree(&mut engine);
@@ -5776,7 +5777,7 @@ fn pointer_up_after_sub_threshold_move_over_scrim_does_not_leak_to_background() 
     engine.tick_with_inputs(&graph, root, &seq).unwrap();
     assert_eq!(*bg_ups.borrow(), 0, "PointerUp leaked behind scrim");
     assert_eq!(*bg_clicks.borrow(), 0, "Click leaked behind scrim");
-    assert!(engine.input.captured_target.is_none());
+    assert!(engine.input.captured(0).is_none());
 }
 
 #[test]
@@ -6182,7 +6183,7 @@ fn p7_auto_syncs_accesskit_v3_bounds_on_node_move() {
         after.x
     );
     let encoded = engine.take_encoded_ax_update().unwrap();
-    assert_eq!(encoded[0], 3);
+    assert_eq!(encoded[0], 4);
 }
 
 #[test]
@@ -6434,4 +6435,1934 @@ fn unmount_subtree_cleans_pointer_buttons_and_overlay_anchors() {
 
     engine.unmount_subtree(overlay).unwrap();
     assert!(engine.overlays().is_empty());
+}
+
+#[test]
+fn focused_text_geometry_and_closest_byte_index_use_world_offset() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let container = engine.create_node();
+    let label = engine.create_node();
+    engine
+        .insert_child(root, container, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(container, label, InsertPos::Append)
+        .unwrap();
+
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(200.0),
+                },
+                padding: forma_layout::Rect {
+                    left: forma_layout::LengthPercentage::length(20.0),
+                    top: forma_layout::LengthPercentage::length(30.0),
+                    right: forma_layout::LengthPercentage::length(0.0),
+                    bottom: forma_layout::LengthPercentage::length(0.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            container,
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(40.0),
+                },
+                padding: forma_layout::Rect {
+                    left: forma_layout::LengthPercentage::length(6.0),
+                    top: forma_layout::LengthPercentage::length(4.0),
+                    right: forma_layout::LengthPercentage::length(0.0),
+                    bottom: forma_layout::LengthPercentage::length(0.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(container, Role::TextInput, "Name")
+        .unwrap();
+    engine.set_leaf_text(label, "Hello world", 16.0, 400, None);
+    engine
+        .set_adaptive_environment(AdaptiveEnvironment {
+            text_scale: 1.25,
+            ..AdaptiveEnvironment::default()
+        })
+        .unwrap();
+
+    // Without focus, focused_text_geometry returns None.
+    engine.tick(&graph, root).unwrap();
+    assert_eq!(engine.focused_text_geometry(), None);
+
+    // Focus the Role::TextInput container (text lives on descendant leaf `label`).
+    engine.set_focus(Some(container)).unwrap();
+    engine.set_text_caret(label, 5);
+    engine.set_text_selection(label, 0, 5);
+    engine.tick(&graph, root).unwrap();
+
+    let geom = engine
+        .focused_text_geometry()
+        .expect("focused text geometry snapshot");
+    assert_eq!(geom.node, label);
+    assert_eq!(geom.text, "Hello world");
+    assert_eq!(geom.caret_byte, Some(5));
+    let caret_rect = geom.caret_rect.expect("caret rect");
+    assert!(caret_rect.width > 0.0 && caret_rect.height > 0.0);
+    assert!(
+        caret_rect.x > 26.0,
+        "expected world-offset caret x > 26, got {}",
+        caret_rect.x
+    );
+    assert!(
+        caret_rect.y >= 34.0,
+        "expected world-offset caret y >= 34, got {}",
+        caret_rect.y
+    );
+    assert_eq!(geom.selection, Some((0, 5)));
+    assert!(!geom.selection_rects.is_empty());
+    assert_eq!(engine.selection_rects(label), geom.selection_rects);
+
+    // Container resolution via text_edit_target matches direct leaf hit-testing.
+    let by_leaf = engine.closest_text_byte_index(label, caret_rect.x + 0.5, caret_rect.y + 4.0);
+    let by_container =
+        engine.closest_text_byte_index(container, caret_rect.x + 0.5, caret_rect.y + 4.0);
+    assert_eq!(by_leaf, Some(5));
+    assert_eq!(by_container, Some(5));
+    assert_eq!(engine.closest_text_byte_index(label, f32::NAN, 34.0), None);
+
+    // Empty text falls back to non-zero caret rect at world origin + inset.
+    engine.set_leaf_text(label, "", 16.0, 400, None);
+    engine.clear_text_caret(label);
+    engine.clear_text_selection(label);
+    engine.tick(&graph, root).unwrap();
+
+    let empty_geom = engine
+        .focused_text_geometry()
+        .expect("empty focused text geometry");
+    assert_eq!(empty_geom.text, "");
+    let empty_caret = empty_geom.caret_rect.expect("empty caret fallback rect");
+    assert!(empty_caret.width > 0.0 && empty_caret.height > 0.0);
+    assert!((empty_caret.x - 26.0).abs() < 0.5, "got {}", empty_caret.x);
+    assert!((empty_caret.y - 34.0).abs() < 0.5, "got {}", empty_caret.y);
+    assert_eq!(engine.closest_text_byte_index(label, 26.0, 34.0), None);
+}
+
+#[test]
+fn extended_touch_batch_tracks_real_pointer_ids_and_preserves_drag_on_second_lift() {
+    use crate::input::{Gesture, GestureAxis, GestureBinding};
+    use forma_kernel::{EventPhase, TouchPoint};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let target = engine.create_node();
+    engine
+        .insert_child(root, target, InsertPos::Append)
+        .unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine
+        .register_ax(target, Role::Button, "drag-pad")
+        .unwrap();
+    for node in [root, target] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(160.0),
+                        height: Dimension::length(160.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.register_gesture(
+        target,
+        GestureBinding {
+            gesture: Gesture::Drag {
+                axis: GestureAxis::Free,
+                threshold_dp: Some(4.0),
+            },
+            fallback: None,
+        },
+    );
+    engine.tick(&graph, root).unwrap();
+
+    let clicks = Rc::new(RefCell::new(0u32));
+    let clicks_cb = Rc::clone(&clicks);
+    engine
+        .add_listener(target, EventType::Click, EventPhase::Target, move |_| {
+            *clicks_cb.borrow_mut() += 1;
+        })
+        .unwrap();
+
+    let p1 = TouchPoint {
+        id: 1,
+        x: 20.0,
+        y: 20.0,
+        pressure: 0.6,
+    };
+    let p2 = TouchPoint {
+        id: 2,
+        x: 80.0,
+        y: 80.0,
+        pressure: 0.4,
+    };
+    let p1_moved = TouchPoint { x: 48.0, ..p1 };
+    let p2_moved = TouchPoint { x: 90.0, ..p2 };
+    let p1_far = TouchPoint { x: 64.0, ..p1 };
+
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1, p2])),
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1_moved, p2_moved])),
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1_far])),
+            ],
+        )
+        .unwrap();
+    assert!(
+        engine.is_dragging(target),
+        "lifting pointer 2 must preserve pointer 1 active drag"
+    );
+    let (drag_node, delta) = engine.active_drag_delta().expect("pointer 1 drag delta");
+    assert_eq!(drag_node, target);
+    assert!((delta.x - 44.0).abs() < f32::EPSILON);
+
+    // Canceling pointer 2 must not clear pointer 1 capture or synthesize Click.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::CancelPointer { pointer_id: 2 }],
+        )
+        .unwrap();
+    assert!(engine.is_dragging(target));
+    assert_eq!(*clicks.borrow(), 0);
+}
+
+#[test]
+fn non_primary_pointer_event_records_button_and_skips_click() {
+    use forma_kernel::{EventPhase, Modifiers, PointerKind, PointerSample};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(btn, Role::Button, "ctx-target").unwrap();
+    for node in [root, btn] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(120.0),
+                        height: Dimension::length(120.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.tick(&graph, root).unwrap();
+
+    let clicks = Rc::new(RefCell::new(0u32));
+    let clicks_cb = Rc::clone(&clicks);
+    engine
+        .add_listener(btn, EventType::Click, EventPhase::Target, move |_| {
+            *clicks_cb.borrow_mut() += 1;
+        })
+        .unwrap();
+
+    let down = PointerSample {
+        pointer_id: 1,
+        kind: PointerKind::Mouse,
+        button: Some(PointerButton::Secondary),
+        buttons_mask: 0x02,
+        x: 20.0,
+        y: 20.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+    let up = PointerSample {
+        buttons_mask: 0,
+        pressure: 0.0,
+        ..down
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: down,
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerUp,
+                    sample: up,
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(
+        *clicks.borrow(),
+        0,
+        "Secondary PointerUp must not synthesize primary Click"
+    );
+    let recorded = engine.drain_pointer_button_events();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, Some(btn));
+    assert_eq!(recorded[0].1, PointerButton::Secondary);
+    assert_eq!(recorded[0].2, EventType::PointerDown);
+    assert_eq!(recorded[1].1, PointerButton::Secondary);
+    assert_eq!(recorded[1].2, EventType::PointerUp);
+}
+
+#[test]
+fn pointer_move_keeps_locked_cursor_and_hides_cursor_behind_scrim() {
+    use forma_kernel::{CursorIcon, Modifiers, PointerKind, PointerSample};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 120.0,
+    });
+    let root = engine.create_node();
+    let grab_box = engine.create_node();
+    let text_box = engine.create_node();
+    let modal = engine.create_node();
+    engine
+        .insert_child(root, grab_box, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(root, text_box, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, modal, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::length(120.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    for node in [grab_box, text_box] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(80.0),
+                        height: Dimension::length(80.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine
+        .set_style(
+            modal,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(60.0),
+                    height: Dimension::length(60.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(grab_box, Role::Button, "grab").unwrap();
+    engine
+        .register_ax(text_box, Role::TextInput, "text")
+        .unwrap();
+    engine.register_ax(modal, Role::Dialog, "modal").unwrap();
+    engine.set_cursor(grab_box, Some(CursorIcon::Grab));
+    engine.set_cursor(text_box, Some(CursorIcon::Text));
+    engine.tick(&graph, root).unwrap();
+
+    let pt = |id: u32, x: f32, y: f32| PointerSample {
+        pointer_id: id,
+        kind: PointerKind::Mouse,
+        button: Some(PointerButton::Primary),
+        buttons_mask: 0x01,
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+
+    // Capture grab_box, drag over text_box: active_cursor must stay Grab.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: pt(1, 20.0, 20.0),
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: pt(1, 100.0, 20.0),
+                    modifiers: Modifiers::NONE,
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(engine.active_cursor(), CursorIcon::Grab);
+
+    // Release and open a modal scrim; hovering text_box behind the scrim must show Default cursor.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerUp,
+                sample: pt(1, 100.0, 20.0),
+                modifiers: Modifiers::NONE,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: modal,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: true,
+        })
+        .unwrap();
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerMove,
+                sample: pt(1, 100.0, 20.0),
+                modifiers: Modifiers::NONE,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    assert_eq!(engine.active_cursor(), CursorIcon::Default);
+}
+
+#[test]
+fn touch_batch_dismisses_outside_overlay_and_keeps_active_touches_on_stale_root() {
+    use forma_kernel::TouchPoint;
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 120.0,
+    });
+    let root = engine.create_node();
+    let overlay = engine.create_node();
+    engine
+        .insert_child(root, overlay, InsertPos::Append)
+        .unwrap();
+    for (node, w, h) in [(root, 240.0, 120.0), (overlay, 80.0, 60.0)] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(overlay, Role::Dialog, "menu").unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    // Tapping outside overlay via TouchBatch must dismiss it without capturing pointer 1.
+    let outside = TouchPoint {
+        id: 1,
+        x: 200.0,
+        y: 100.0,
+        pressure: 0.8,
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Touch(TouchBatch::from_slice(&[
+                outside,
+            ]))],
+        )
+        .unwrap();
+    assert!(
+        engine.overlays().is_empty(),
+        "outside touch must dismiss overlay"
+    );
+    assert!(engine.input.captured(1).is_none());
+
+    // Error during hit_test_scrolled for a newly added touch must leave prior active_touches intact.
+    let stale_root = NodeId {
+        index: 9999,
+        generation: 99,
+    };
+    let next = TouchPoint {
+        id: 2,
+        x: 10.0,
+        y: 10.0,
+        pressure: 0.5,
+    };
+    let err = engine.tick_with_extended_inputs(
+        &graph,
+        stale_root,
+        &[],
+        &[ExtendedEngineInput::Touch(TouchBatch::from_slice(&[next]))],
+    );
+    assert!(err.is_err());
+    assert_eq!(
+        engine.active_touches(),
+        TouchBatch::from_slice(&[outside]),
+        "failed TouchBatch must not mutate active_touches"
+    );
+}
+
+#[test]
+fn text_editor_shortcuts_and_incremental_undo_roundtrip() {
+    use forma_kernel::{ClipboardPayload, KeyModifiers, MAX_CLIPBOARD_BYTES};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(240.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            input,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(120.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(input, Role::TextInput, "Editor")
+        .unwrap();
+    engine.set_leaf_rich_text(
+        input,
+        "Hello <world>",
+        16.0,
+        400,
+        None,
+        vec![forma_layout::LeafSpan::styled(
+            0,
+            5,
+            700,
+            16.0,
+            Some([220, 40, 40, 255]),
+            false,
+            false,
+            None,
+        )],
+    );
+    engine.set_leaf_multiline(input, true);
+    engine.set_focus(Some(input)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
+    let ctrl_shift = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT);
+    let send_key = |eng: &mut FrameEngine,
+                    key_name: &str,
+                    key: Option<Key>,
+                    mods: KeyModifiers,
+                    source: InputSource| {
+        eng.tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Key {
+                key,
+                key_name: Some(key_name.to_owned()),
+                modifiers: mods,
+                pressed: true,
+                source,
+            }],
+        )
+        .unwrap();
+    };
+
+    // Ctrl+A -> Ctrl+C -> End -> Ctrl+V -> Ctrl+Z -> Ctrl+Y -> Ctrl+Z -> Ctrl+Shift+Z
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    assert_eq!(engine.editor.selection.get(input).copied(), Some((0, 13)));
+    send_key(&mut engine, "c", None, ctrl, InputSource::Human);
+    let copied = engine
+        .drain_pending_clipboard_write()
+        .expect("clipboard payload");
+    assert_eq!(copied.plain_text.as_deref(), Some("Hello <world>"));
+    let html = copied.html.as_deref().expect("rich html on styled copy");
+    assert!(
+        html.contains("&lt;world&gt;"),
+        "HTML must escape angle brackets: {html}"
+    );
+
+    // End moves to end and collapses selection, then Ctrl+V appends clipboard text.
+    send_key(
+        &mut engine,
+        "End",
+        Some(Key::End),
+        KeyModifiers::default(),
+        InputSource::Human,
+    );
+    send_key(&mut engine, "v", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Ctrl+Z restores original text AND bold/red span on 0..5.
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>")
+    );
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans[0].start,
+        0
+    );
+    assert_eq!(engine.scene.leaf_texts.get(input).unwrap().spans[0].end, 5);
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans[0].weight,
+        700
+    );
+
+    // Ctrl+Y and Ctrl+Shift+Z redo parity.
+    send_key(&mut engine, "y", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    send_key(&mut engine, "z", None, ctrl_shift, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Ctrl+A -> Ctrl+X cuts selection in a single undoable step.
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    send_key(&mut engine, "x", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("")
+    );
+    assert!(engine.drain_pending_clipboard_write().is_some());
+    send_key(&mut engine, "z", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // EI-07: Agent source must not trigger clipboard shortcuts or undo.
+    engine.set_text_clipboard(ClipboardPayload::from_plain_text("AGENT"));
+    send_key(&mut engine, "v", None, ctrl, InputSource::Agent);
+    send_key(&mut engine, "z", None, ctrl, InputSource::Agent);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Oversized ClipboardPayload is rejected by paste_text_payload.
+    let huge = ClipboardPayload::from_plain_text("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+    assert!(!engine.paste_text_payload(input, &huge));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Hello <world>Hello <world>")
+    );
+
+    // Host register_shortcut takes precedence over built-in Ctrl+A.
+    engine.set_text_selection(input, 1, 3);
+    engine.register_shortcut("a", ctrl, forma_kernel::CommandId(9001));
+    send_key(&mut engine, "a", None, ctrl, InputSource::Human);
+    assert_eq!(
+        engine.drain_triggered_shortcuts(),
+        vec![forma_kernel::CommandId(9001)]
+    );
+    assert_eq!(engine.editor.selection.get(input).copied(), Some((1, 3)));
+
+    // Word jump (Ctrl+ArrowRight / Ctrl+ArrowLeft).
+    engine.set_leaf_text(input, "alpha beta gamma", 16.0, 400, None);
+    engine.set_text_caret(input, 0);
+    send_key(
+        &mut engine,
+        "ArrowRight",
+        Some(Key::ArrowRight),
+        ctrl,
+        InputSource::Human,
+    );
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(5));
+    send_key(
+        &mut engine,
+        "ArrowLeft",
+        Some(Key::ArrowLeft),
+        ctrl,
+        InputSource::Human,
+    );
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(0));
+
+    // Composition replacing non-empty selection uses immutable orig_end ("cdef" -> "Z", not "Zdef").
+    engine.set_leaf_text(input, "cdef", 16.0, 400, None);
+    engine.set_text_selection(input, 0, 4);
+    assert!(engine.begin_composition(input));
+    assert!(engine.update_composition(input, "a"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("a")
+    );
+    assert!(engine.update_composition(input, "ab"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("ab")
+    );
+    assert!(engine.commit_composition(input, "Z"));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("Z")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("cdef")
+    );
+
+    // Coalesced backspace across a span boundary restores exact original spans on single undo.
+    let orig_spans = vec![forma_layout::LeafSpan::plain(0, 3, 700, 16.0)];
+    engine.set_leaf_rich_text(input, "abcd", 16.0, 400, None, orig_spans.clone());
+    engine.clear_text_selection(input);
+    engine.set_text_caret(input, 4);
+    assert!(engine.backspace(input));
+    assert!(engine.backspace(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("ab")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("abcd")
+    );
+    assert_eq!(
+        engine.scene.leaf_texts.get(input).unwrap().spans,
+        orig_spans
+    );
+
+    // External spans-only replacement invalidates history/redo/composition safely.
+    engine.set_leaf_rich_text(
+        input,
+        "abcd",
+        16.0,
+        400,
+        None,
+        vec![forma_layout::LeafSpan::plain(1, 2, 600, 14.0)],
+    );
+    assert!(!engine.can_undo_text(input));
+
+    // Empty/missing-geometry ArrowUp/ArrowDown return false cleanly.
+    engine.set_leaf_text(input, "", 16.0, 400, None);
+    assert!(!engine.apply_text_key(input, Key::ArrowDown, false));
+    assert!(!engine.apply_text_key(input, Key::ArrowUp, false));
+
+    // Multiline ArrowDown/ArrowUp preserve preferred_caret_x.
+    engine.set_leaf_text(input, "abcdefghij\nx\nabcdefghij", 16.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    engine.set_text_caret(input, 8);
+    assert!(engine.apply_text_key(input, Key::ArrowDown, false));
+    let line2_caret = engine.editor.caret.get(input).copied().unwrap();
+    assert!((11..=12).contains(&line2_caret), "caret={line2_caret}");
+    assert!(engine.apply_text_key(input, Key::ArrowDown, false));
+    let line3_caret = engine.editor.caret.get(input).copied().unwrap();
+    assert!(
+        line3_caret >= 18,
+        "preferred_caret_x should restore right column on line 3, got {line3_caret}"
+    );
+    assert!(engine.apply_text_key(input, Key::ArrowUp, false));
+    assert!(engine.apply_text_key(input, Key::ArrowUp, false));
+    assert_eq!(engine.editor.caret.get(input).copied(), Some(8));
+
+    // Pointer drag selection suppresses Click when dragged.
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let clicks = Arc::new(AtomicU32::new(0));
+    let clicks_cb = Arc::clone(&clicks);
+    engine
+        .add_listener(
+            input,
+            EventType::Click,
+            forma_kernel::EventPhase::Bubble,
+            move |_| {
+                clicks_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+    let down = EngineInput {
+        event_type: EventType::PointerDown,
+        source: InputSource::Human,
+        at: Point { x: 4.0, y: 8.0 },
+        delta: 0.0,
+        key: None,
+        shift: false,
+    };
+    let mov = EngineInput {
+        event_type: EventType::PointerMove,
+        at: Point { x: 80.0, y: 8.0 },
+        ..down
+    };
+    let up = EngineInput {
+        event_type: EventType::PointerUp,
+        at: Point { x: 80.0, y: 8.0 },
+        ..down
+    };
+    engine
+        .tick_with_inputs(&graph, root, &[down, mov, up])
+        .unwrap();
+    assert!(
+        engine
+            .editor
+            .selection
+            .get(input)
+            .is_some_and(|(s, e)| e > s)
+    );
+    assert_eq!(
+        clicks.load(Ordering::Relaxed),
+        0,
+        "drag selection must suppress Click"
+    );
+}
+
+#[test]
+fn text_editor_word_delete_shortcuts_support_undo_and_redo() {
+    use forma_kernel::KeyModifiers;
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 160.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(160.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            input,
+            Style {
+                size: Size {
+                    width: Dimension::length(320.0),
+                    height: Dimension::length(80.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(input, Role::TextInput, "Editor")
+        .unwrap();
+    engine.set_leaf_text(input, "alpha beta gamma", 16.0, 400, None);
+    engine.set_focus(Some(input)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let alt = KeyModifiers::from_bits(KeyModifiers::ALT);
+    let ctrl = KeyModifiers::from_bits(KeyModifiers::CTRL);
+    let send = |eng: &mut FrameEngine, key: Key, mods: KeyModifiers| {
+        eng.tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::Key {
+                key: Some(key),
+                key_name: None,
+                modifiers: mods,
+                pressed: true,
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    };
+
+    // Alt+Backspace (macOS deleteWordBackward:) deletes whole word and undoes cleanly.
+    engine.set_text_caret(input, "alpha beta gamma".len());
+    send(&mut engine, Key::Backspace, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta gamma")
+    );
+    assert!(engine.redo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Ctrl+Backspace deletes another word as a separate undo step (not coalesced across redo).
+    send(&mut engine, Key::Backspace, ctrl);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Alt+Delete (macOS deleteWordForward:) and Ctrl+Delete delete forward word and undo.
+    engine.set_text_caret(input, 0);
+    send(&mut engine, Key::Delete, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some(" beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+    send(&mut engine, Key::Delete, ctrl);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some(" beta ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("alpha beta ")
+    );
+
+    // Sequential plain Backspace followed by Alt+Backspace remain separate undo steps.
+    engine.set_leaf_text(input, "one two", 16.0, 400, None);
+    engine.set_text_caret(input, 7);
+    assert!(engine.backspace(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one tw")
+    );
+    send(&mut engine, Key::Backspace, alt);
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one ")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one tw")
+    );
+    assert!(engine.undo_text(input));
+    assert_eq!(
+        engine.leaf_text(input).map(|l| l.content.as_str()),
+        Some("one two")
+    );
+}
+
+#[test]
+fn chrome_drag_region_yields_to_interactive_button() {
+    use forma_kernel::{BackdropKind, ChromeHitZone, Rect, ResizeEdge, Role, WindowChromeSpec};
+    use forma_layout::{Dimension, Display, LengthPercentageAuto, Overflow, Position};
+
+    let abs = |left: f32, top: f32, width: f32, height: f32| forma_layout::Style {
+        position: Position::Absolute,
+        inset: forma_layout::Rect {
+            left: LengthPercentageAuto::length(left),
+            top: LengthPercentageAuto::length(top),
+            ..forma_layout::Rect::auto()
+        },
+        size: Size {
+            width: Dimension::length(width),
+            height: Dimension::length(height),
+        },
+        ..forma_layout::Style::default()
+    };
+
+    let mut engine = FrameEngine::new(Size {
+        width: 800.0,
+        height: 600.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(800.0),
+                    height: Dimension::length(600.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+
+    // Interactive button overlapping drag region (20..100, 6..34) with a non-interactive Text child.
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.set_style(btn, abs(20.0, 6.0, 80.0, 28.0)).unwrap();
+    engine.register_ax(btn, Role::Button, "Close").unwrap();
+
+    let label = engine.create_node();
+    engine.insert_child(btn, label, InsertPos::Append).unwrap();
+    engine.set_style(label, abs(8.0, 6.0, 40.0, 16.0)).unwrap();
+    engine.register_ax(label, Role::Text, "Close").unwrap();
+
+    // Invisible (opacity=0) and Display::None non-interactive shields positioned ABOVE the visible
+    // Close button must NOT mask the interactive button beneath them.
+    let shield_hidden = engine.create_node();
+    engine
+        .insert_child(root, shield_hidden, InsertPos::Append)
+        .unwrap();
+    let mut hidden_shield_style = abs(15.0, 4.0, 90.0, 32.0);
+    hidden_shield_style.display = Display::None;
+    engine
+        .set_style(shield_hidden, hidden_shield_style)
+        .unwrap();
+    let shield_alpha0 = engine.create_node();
+    engine
+        .insert_child(root, shield_alpha0, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(shield_alpha0, abs(15.0, 4.0, 90.0, 32.0))
+        .unwrap();
+    engine.set_opacity(shield_alpha0, 0.0);
+
+    // Display::None button over drag region MUST NOT block dragging.
+    let hidden_btn = engine.create_node();
+    engine
+        .insert_child(root, hidden_btn, InsertPos::Append)
+        .unwrap();
+    let mut hidden_btn_style = abs(150.0, 6.0, 80.0, 28.0);
+    hidden_btn_style.display = Display::None;
+    engine.set_style(hidden_btn, hidden_btn_style).unwrap();
+    engine
+        .register_ax(hidden_btn, Role::Button, "Hidden")
+        .unwrap();
+
+    // Zero-opacity button over drag region MUST NOT block dragging.
+    let transparent_btn = engine.create_node();
+    engine
+        .insert_child(root, transparent_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(transparent_btn, abs(240.0, 6.0, 80.0, 28.0))
+        .unwrap();
+    engine.set_opacity(transparent_btn, 0.0);
+    engine
+        .register_ax(transparent_btn, Role::Button, "Transparent")
+        .unwrap();
+
+    // Button clipped outside overflow: Hidden parent over drag region MUST NOT block dragging.
+    let clip_parent = engine.create_node();
+    engine
+        .insert_child(root, clip_parent, InsertPos::Append)
+        .unwrap();
+    let mut clip_style = abs(400.0, 6.0, 30.0, 28.0);
+    clip_style.overflow = Point {
+        x: Overflow::Hidden,
+        y: Overflow::Hidden,
+    };
+    engine.set_style(clip_parent, clip_style).unwrap();
+    let clipped_btn = engine.create_node();
+    engine
+        .insert_child(clip_parent, clipped_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(clipped_btn, abs(80.0, 0.0, 60.0, 28.0))
+        .unwrap();
+    engine
+        .register_ax(clipped_btn, Role::Button, "Clipped")
+        .unwrap();
+
+    // Active overlay over drag region MUST yield Client.
+    let overlay = engine.create_node();
+    engine
+        .insert_child(root, overlay, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(overlay, abs(580.0, 4.0, 100.0, 32.0))
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+
+    // Small 16x16 button to verify Coarse hit slop expands hit rect.
+    let tiny_btn = engine.create_node();
+    engine
+        .insert_child(root, tiny_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(tiny_btn, abs(700.0, 12.0, 16.0, 16.0))
+        .unwrap();
+    engine.register_ax(tiny_btn, Role::Button, "Tiny").unwrap();
+
+    let graph = ReactiveGraph::new();
+    let _ = engine.tick(&graph, root).unwrap();
+
+    let spec = WindowChromeSpec {
+        title: "Frameless".to_owned(),
+        decorations: false,
+        transparent_titlebar: true,
+        drag_regions: vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 40.0,
+        }],
+        resize_border_px: 6.0,
+        backdrop: BackdropKind::Mica,
+    };
+
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 50.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 35.0, y: 18.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 350.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 2.0, y: 2.0 })
+            .unwrap(),
+        ChromeHitZone::Resize(ResizeEdge::TopLeft)
+    );
+    // Hidden, zero-opacity, and clipped buttons must NOT block drag.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 180.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 270.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 500.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Drag
+    );
+    // Active overlay must return Client.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 610.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    // NaN point and native-decorated spec return Client.
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(
+                root,
+                &spec,
+                Point {
+                    x: f32::NAN,
+                    y: 10.0,
+                }
+            )
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+    let native_spec = WindowChromeSpec::with_title("Native");
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &native_spec, Point { x: 350.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+
+    // Verify Coarse hit slop expands the 16x16 button rect (center 708, 20; 44dp slop reaches x=690).
+    let mut env = engine.adaptive_environment();
+    env.primary_pointer = forma_kernel::PointerPrecision::Coarse;
+    engine.set_adaptive_environment(env).unwrap();
+    let rects = engine.interactive_hit_rects(root).unwrap();
+    assert!(
+        rects
+            .iter()
+            .any(|r| forma_kernel::rect_contains_point(*r, 690.0, 20.0)),
+        "coarse hit slop rect should cover (690, 20): {rects:?}"
+    );
+    assert_eq!(
+        engine
+            .resolve_chrome_hit(root, &spec, Point { x: 690.0, y: 20.0 })
+            .unwrap(),
+        ChromeHitZone::Client
+    );
+}
+
+#[test]
+fn root_layout_applies_live_safe_area_and_keyboard_insets() {
+    let mut engine = FrameEngine::new(Size {
+        width: 390.0,
+        height: 844.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(390.0),
+                    height: Dimension::length(844.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            child,
+            Style {
+                flex_grow: 1.0,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+
+    let insets = forma_design::SafeAreaInsets {
+        top: 44.0,
+        right: 8.0,
+        bottom: 300.0,
+        left: 12.0,
+    };
+    engine.set_safe_area(insets).unwrap();
+    assert_eq!(engine.safe_area(), insets);
+    let _ = engine.tick(&graph, root).unwrap();
+
+    let root_layout = engine.cache().final_layout(root).unwrap();
+    assert!((root_layout.size.width - 390.0).abs() <= 1.0);
+    assert!((root_layout.size.height - 844.0).abs() <= 1.0);
+    assert!((root_layout.padding.top - 44.0).abs() <= 1.0);
+    assert!((root_layout.padding.right - 8.0).abs() <= 1.0);
+    assert!((root_layout.padding.bottom - 300.0).abs() <= 1.0);
+    assert!((root_layout.padding.left - 12.0).abs() <= 1.0);
+    assert_eq!(engine.content_inset(root), Some((12.0, 44.0)));
+
+    let child_rect = engine.world_rect(child).unwrap();
+    assert!((child_rect.x - 12.0).abs() <= 1.0);
+    assert!((child_rect.y - 44.0).abs() <= 1.0);
+    assert!((child_rect.width - 370.0).abs() <= 1.0);
+    assert!((child_rect.height - 500.0).abs() <= 1.0);
+
+    // Re-applying identical values (including -0.0) keeps scene_reused == true.
+    let mut engine_same = FrameEngine::new(Size {
+        width: 390.0,
+        height: 844.0,
+    });
+    let root2 = engine_same.create_node();
+    engine_same
+        .set_safe_area(forma_design::SafeAreaInsets {
+            top: -0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: -0.0,
+        })
+        .unwrap();
+    let _ = engine_same.tick(&graph, root2).unwrap();
+    engine_same
+        .set_safe_area(forma_design::SafeAreaInsets::zero())
+        .unwrap();
+    let report = engine_same.tick(&graph, root2).unwrap();
+    assert!(report.scene_reused);
+
+    // Reject negative and NaN without overwriting prior valid state.
+    assert!(matches!(
+        engine.set_safe_area(forma_design::SafeAreaInsets {
+            bottom: -5.0,
+            ..insets
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        engine.set_safe_area(forma_design::SafeAreaInsets {
+            top: f32::NAN,
+            ..insets
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(engine.safe_area(), insets);
+
+    // Authored root style remains untouched across ephemeral overlay.
+    assert_eq!(
+        engine.style(root).unwrap().padding.top,
+        forma_layout::LengthPercentage::length(0.0)
+    );
+}
+
+#[test]
+fn fold_posture_zero_hinge_rect_matches_none() {
+    let build_scene = |posture: forma_kernel::FoldPosture, safe: forma_design::SafeAreaInsets| {
+        let mut engine = FrameEngine::new(Size {
+            width: 800.0,
+            height: 800.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.create_node();
+        let child = engine.create_node();
+        engine.insert_child(root, child, InsertPos::Append).unwrap();
+        engine
+            .set_style(
+                root,
+                Style {
+                    display: forma_layout::Display::Flex,
+                    flex_direction: forma_layout::FlexDirection::Column,
+                    size: Size {
+                        width: Dimension::length(800.0),
+                        height: Dimension::length(800.0),
+                    },
+                    ..Style::default()
+                },
+            )
+            .unwrap();
+        engine
+            .set_style(
+                child,
+                Style {
+                    flex_grow: 1.0,
+                    size: Size {
+                        width: Dimension::percent(1.0),
+                        height: Dimension::auto(),
+                    },
+                    ..Style::default()
+                },
+            )
+            .unwrap();
+        engine.set_safe_area(safe).unwrap();
+        engine.set_fold_posture(posture).unwrap();
+        let _ = engine.tick(&graph, root).unwrap();
+        (
+            engine.effective_hinge_rect(),
+            engine.effective_root_insets(),
+            engine.cache().final_layout(root).unwrap(),
+            engine.world_rect(child).unwrap(),
+            engine.content_inset(root),
+            engine,
+            root,
+        )
+    };
+
+    let none_posture = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: None,
+    };
+    let zero_w = forma_kernel::FoldPosture {
+        hinge_rect: Some(Rect {
+            x: 400.0,
+            y: 0.0,
+            width: 0.0,
+            height: 800.0,
+        }),
+        ..none_posture
+    };
+    let zero_all = forma_kernel::FoldPosture {
+        hinge_rect: Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }),
+        ..none_posture
+    };
+    let base = build_scene(none_posture, forma_design::SafeAreaInsets::zero());
+    for z in [zero_w, zero_all] {
+        let got = build_scene(z, forma_design::SafeAreaInsets::zero());
+        assert_eq!(got.0, None);
+        assert_eq!(got.1, base.1);
+        assert_eq!(got.2, base.2);
+        assert_eq!(got.3, base.3);
+        assert_eq!(got.4, base.4);
+    }
+
+    // Interior vertical hinge with asymmetric safe_area subtracts safe_area before choosing pane:
+    // left_usable = 390 - 100 = 290; right_usable = (800 - 0) - 410 = 390 -> keep right pane!
+    let v_hinge = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: Some(Rect {
+            x: 390.0,
+            y: 0.0,
+            width: 20.0,
+            height: 800.0,
+        }),
+    };
+    let asym_safe = forma_design::SafeAreaInsets {
+        left: 100.0,
+        ..forma_design::SafeAreaInsets::zero()
+    };
+    let v_res = build_scene(v_hinge, asym_safe);
+    assert_eq!(v_res.1.left, 410.0);
+    assert_eq!(v_res.1.right, 0.0);
+    assert!((v_res.3.x - 410.0).abs() <= 1.0);
+    assert!((v_res.3.width - 390.0).abs() <= 1.0);
+
+    // Interior horizontal hinge tie-break favors top pane; asymmetric top safe_area flips to bottom.
+    let h_hinge = forma_kernel::FoldPosture {
+        is_foldable: true,
+        state: forma_kernel::FoldState::HalfOpened,
+        hinge_rect: Some(Rect {
+            x: 0.0,
+            y: 390.0,
+            width: 800.0,
+            height: 20.0,
+        }),
+    };
+    let h_tie = build_scene(h_hinge, forma_design::SafeAreaInsets::zero());
+    assert_eq!(h_tie.1.bottom, 410.0);
+    assert_eq!(h_tie.1.top, 0.0);
+    let h_asym = build_scene(
+        h_hinge,
+        forma_design::SafeAreaInsets {
+            top: 80.0,
+            ..forma_design::SafeAreaInsets::zero()
+        },
+    );
+    assert_eq!(h_asym.1.top, 410.0);
+    assert_eq!(h_asym.1.bottom, 0.0);
+
+    // Closed, !is_foldable, and near-full (0, 0, 800, 799.6) yield None and match base.
+    for ignored in [
+        forma_kernel::FoldPosture {
+            state: forma_kernel::FoldState::Closed,
+            ..v_hinge
+        },
+        forma_kernel::FoldPosture {
+            is_foldable: false,
+            ..v_hinge
+        },
+        forma_kernel::FoldPosture {
+            hinge_rect: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 799.6,
+            }),
+            ..v_hinge
+        },
+    ] {
+        let got = build_scene(ignored, forma_design::SafeAreaInsets::zero());
+        assert_eq!(got.0, None);
+        assert_eq!(got.3, base.3);
+    }
+
+    // Extreme safe_area + hinge >= viewport clamps content box cleanly to 0 without NaN/panic.
+    let extreme = build_scene(
+        v_hinge,
+        forma_design::SafeAreaInsets {
+            left: 500.0,
+            right: 500.0,
+            ..forma_design::SafeAreaInsets::zero()
+        },
+    );
+    assert!(extreme.3.width.is_finite() && extreme.3.width == 0.0);
+    assert!(extreme.2.size.width.is_finite());
+
+    // Negative-width hinge rejected without overwriting prior valid state.
+    let mut engine = v_res.5;
+    assert!(matches!(
+        engine.set_fold_posture(forma_kernel::FoldPosture {
+            hinge_rect: Some(Rect {
+                x: 390.0,
+                y: 0.0,
+                width: -4.0,
+                height: 800.0,
+            }),
+            ..v_hinge
+        }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(engine.fold_posture(), v_hinge);
+}
+
+#[test]
+fn profiler_snapshot_tracks_reactive_evals_batches_and_reused_draw_calls() {
+    struct CountingBackend {
+        draws: u32,
+    }
+    impl RenderBackend for CountingBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::VelloCpuHeadless
+        }
+        fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+            forma_kernel::RenderCapabilities {
+                supports_readback: false,
+                max_layers: 8,
+            }
+        }
+        fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            self.draws = frame.items.len() as u32;
+            Ok(FrameStats {
+                raster_time_ns: 0,
+                draw_calls: self.draws,
+                gpu_time_ns: 0,
+            })
+        }
+        fn submit_frame_damaged(
+            &mut self,
+            frame: &RecordedSceneFrame,
+            _damage: &[Rect],
+        ) -> Result<FrameStats, FormaError> {
+            self.submit_frame(frame)
+        }
+        fn readback_rgba(
+            &mut self,
+            _region: Option<Rect>,
+        ) -> Result<forma_kernel::PixelBuffer, FormaError> {
+            Err(FormaError::InvalidOperation {
+                reason: String::from("unused"),
+            })
+        }
+        fn sample_luminance_stats(&self, _region: Rect) -> Option<forma_kernel::LuminanceStats> {
+            None
+        }
+    }
+
+    let mut engine = FrameEngine::new(viewport());
+    engine.set_backend(Box::new(CountingBackend { draws: 0 }));
+    let root = sample_tree(&mut engine);
+    for child in engine.tree().children(root).unwrap() {
+        engine.set_color(child, [10, 20, 30, 255]);
+    }
+    let graph = ReactiveGraph::new();
+    let owner = graph.owner();
+    let sig = owner.signal(1i32).unwrap();
+    let s1 = sig.clone();
+    let memo = owner.memo(move |c| Ok(s1.get(c)? + 10)).unwrap();
+    let m1 = memo.clone();
+    let _eff = owner
+        .effect(move |c| {
+            let _ = m1.get(c)?;
+            Ok(())
+        })
+        .unwrap();
+
+    engine.tick(&graph, root).unwrap();
+    let first: ProfilerSnapshot = engine.profiler_snapshot();
+    assert_eq!(first.reactive_eval_count, 2);
+    assert!(first.render_batches > 0);
+    assert!(first.draw_calls > 0);
+    assert_eq!(
+        engine.memory_watermark().backend,
+        BackendKind::VelloCpuHeadless
+    );
+    assert_eq!(engine.memory_watermark().gpu_bytes, None);
+
+    // Unchanged frame reuses scene -> draw_calls is 0 while render_batches is preserved.
+    engine.tick(&graph, root).unwrap();
+    let reused = engine.profiler_snapshot();
+    assert_eq!(reused.reactive_eval_count, 0);
+    assert_eq!(reused.render_batches, first.render_batches);
+    assert_eq!(reused.draw_calls, 0);
+}
+
+#[test]
+fn native_view_occluding_hit_test_and_clipped_off_view() {
+    use forma_kernel::{
+        EventPhase, NativeViewId, NativeViewSlot, PointerKind, PointerSample, ScrollDelta,
+        ScrollPhase,
+    };
+
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 300.0,
+    });
+    let root = engine.create_node();
+    let focused = engine.create_node();
+    let btn = engine.create_node();
+    let popup = engine.create_node();
+    engine
+        .insert_child(root, focused, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.insert_child(root, popup, InsertPos::Append).unwrap();
+
+    for (node, w, h, pos, left, top) in [
+        (
+            root,
+            300.0,
+            300.0,
+            forma_layout::Position::Relative,
+            0.0,
+            0.0,
+        ),
+        (
+            focused,
+            40.0,
+            40.0,
+            forma_layout::Position::Absolute,
+            0.0,
+            0.0,
+        ),
+        (
+            btn,
+            60.0,
+            40.0,
+            forma_layout::Position::Absolute,
+            80.0,
+            80.0,
+        ),
+        (
+            popup,
+            80.0,
+            60.0,
+            forma_layout::Position::Absolute,
+            180.0,
+            20.0,
+        ),
+    ] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    position: pos,
+                    inset: forma_layout::Rect {
+                        left: forma_layout::LengthPercentageAuto::length(left),
+                        top: forma_layout::LengthPercentageAuto::length(top),
+                        right: forma_layout::LengthPercentageAuto::auto(),
+                        bottom: forma_layout::LengthPercentageAuto::auto(),
+                    },
+                    size: forma_layout::Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine
+        .register_ax(focused, Role::Button, "Focused".to_string())
+        .unwrap();
+    engine
+        .register_ax(btn, Role::Button, "OverlayBtn".to_string())
+        .unwrap();
+    engine
+        .register_ax(popup, Role::Dialog, "Popup".to_string())
+        .unwrap();
+    engine.set_focus(Some(focused)).unwrap();
+
+    let root_hits = Rc::new(RefCell::new(0u32));
+    let focused_hits = Rc::new(RefCell::new(0u32));
+    let move_hits = Rc::new(RefCell::new(0u32));
+    let wheel_hits = Rc::new(RefCell::new(0u32));
+    for (node, evt, counter) in [
+        (root, EventType::PointerDown, Rc::clone(&root_hits)),
+        (focused, EventType::PointerDown, Rc::clone(&focused_hits)),
+        (root, EventType::PointerMove, Rc::clone(&move_hits)),
+        (focused, EventType::PointerMove, Rc::clone(&move_hits)),
+        (root, EventType::Wheel, Rc::clone(&wheel_hits)),
+        (focused, EventType::Wheel, Rc::clone(&wheel_hits)),
+    ] {
+        let c_bubble = Rc::clone(&counter);
+        engine
+            .bus
+            .add_listener(node, evt, EventPhase::Target, move |_ev| {
+                *counter.borrow_mut() += 1;
+            })
+            .unwrap();
+        engine
+            .bus
+            .add_listener(node, evt, EventPhase::Bubble, move |_ev| {
+                *c_bubble.borrow_mut() += 1;
+            })
+            .unwrap();
+    }
+
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).unwrap();
+
+    let nv_id = NativeViewId {
+        index: 3,
+        generation: 1,
+    };
+    engine
+        .set_native_view_slots(vec![NativeViewSlot {
+            view_id: nv_id,
+            rect: Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            },
+            clip_radius: 8.0,
+            clip_rect: Some(Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            }),
+            z_order: 1,
+            occluding_rects: vec![Rect {
+                x: 80.0,
+                y: 80.0,
+                width: 60.0,
+                height: 40.0,
+            }],
+        }])
+        .unwrap();
+
+    // 1. Click inside occluding_rects hits UI button.
+    assert_eq!(
+        engine
+            .hit_test_with_native_views(root, Point { x: 100.0, y: 100.0 })
+            .unwrap(),
+        Some(PointerHitTarget::UiNode(btn))
+    );
+    assert_eq!(
+        engine
+            .hit_test_scrolled(root, Point { x: 100.0, y: 100.0 })
+            .unwrap(),
+        Some(btn)
+    );
+
+    // 2. Click outside occluding_rects hits native view & dispatches zero UI events.
+    let native_pt = Point { x: 55.0, y: 55.0 };
+    assert_eq!(
+        engine.hit_test_with_native_views(root, native_pt).unwrap(),
+        Some(PointerHitTarget::NativeView(nv_id))
+    );
+    assert_eq!(engine.hit_test_scrolled(root, native_pt).unwrap(), None);
+
+    let sample = |x: f32, y: f32| PointerSample {
+        pointer_id: 7,
+        kind: PointerKind::Mouse,
+        x,
+        y,
+        button: Some(PointerButton::Primary),
+        buttons_mask: 1,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+    };
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: sample(native_pt.x, native_pt.y),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: sample(native_pt.x + 2.0, native_pt.y + 2.0),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::Scroll {
+                    at: native_pt,
+                    delta: ScrollDelta {
+                        dx: 0.0,
+                        dy: 24.0,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(*root_hits.borrow(), 0);
+    assert_eq!(*focused_hits.borrow(), 0);
+    assert_eq!(*move_hits.borrow(), 0);
+    assert_eq!(*wheel_hits.borrow(), 0);
+    assert!(!engine.scroll_by(native_pt, 24.0));
+
+    // 3. Clicking native view outside dismiss_on_outside overlay still dismisses overlay.
+    engine
+        .push_overlay(OverlayEntry {
+            node: popup,
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 1);
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerDown,
+                sample: sample(native_pt.x, native_pt.y),
+                modifiers: Modifiers::default(),
+                source: InputSource::Human,
+            }],
+        )
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 0);
+
+    // 4. Captured pointer drag continues delivering PointerMove over native view.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerDown,
+                    sample: sample(100.0, 100.0),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::PointerEvent {
+                    event_type: EventType::PointerMove,
+                    sample: sample(native_pt.x, native_pt.y),
+                    modifiers: Modifiers::default(),
+                    source: InputSource::Human,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(*move_hits.borrow(), 1);
+
+    // 5. Fully scrolled-off native view yields zero ghost interception (falls through to root).
+    engine
+        .set_native_view_slots(vec![NativeViewSlot {
+            view_id: nv_id,
+            rect: Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 140.0,
+                height: 140.0,
+            },
+            clip_radius: 8.0,
+            clip_rect: Some(Rect {
+                x: 40.0,
+                y: 250.0,
+                width: 140.0,
+                height: 40.0,
+            }),
+            z_order: 1,
+            occluding_rects: Vec::new(),
+        }])
+        .unwrap();
+    assert_eq!(
+        engine.hit_test_with_native_views(root, native_pt).unwrap(),
+        Some(PointerHitTarget::UiNode(root))
+    );
 }

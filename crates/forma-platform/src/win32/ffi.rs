@@ -6,90 +6,146 @@
 #![allow(unsafe_code)]
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use forma_kernel::{
-    CommandItem, CommandTree, FileDialogRequest, FormaError, KeyModifiers, MAX_MENU_DEPTH,
-    NativeBackdrop, PointerButton, Role,
+    AxStates, ClipboardPayload, CommandItem, CommandTree, DragDropEvent, FileDialogRequest,
+    FormaError, KeyModifiers, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILE_URIS,
+    MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES,
+    MAX_MENU_DEPTH, NativeBackdrop, PointerButton, Role,
 };
 use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
-    E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS,
-    GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, SysAllocString,
+    BOOL, CloseHandle, E_FAIL, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, ERROR_BROKEN_PIPE,
+    ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, FreeLibrary, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+    LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocString,
     VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush,
+    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, InvalidateRect,
-    ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits, ValidateRect,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, ClientToScreen, DIB_RGB_COLORS, GetDC,
+    InvalidateRect, ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits,
+    ValidateRect,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    WriteFile,
+};
+use windows_sys::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows_sys::Win32::System::Ole::{
+    CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT_COPY, OleInitialize, OleUninitialize, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PeekNamedPipe,
+};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4};
 use windows_sys::Win32::UI::Accessibility::{
-    HCF_HIGHCONTRASTON, HIGHCONTRASTW, ProviderOptions, ProviderOptions_ServerSideProvider,
-    ProviderOptions_UseComThreading, UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_LayoutInvalidatedEventId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    Assertive as LIVE_SETTING_ASSERTIVE, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
+    Off as LIVE_SETTING_OFF, Polite as LIVE_SETTING_POLITE, ProviderOptions,
+    ProviderOptions_ServerSideProvider, ProviderOptions_UseComThreading, ToggleState,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_AutomationFocusChangedEventId,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_ControllerForPropertyId,
+    UIA_DataGridControlTypeId, UIA_DescribedByPropertyId, UIA_E_ELEMENTNOTENABLED,
+    UIA_EditControlTypeId, UIA_FullDescriptionPropertyId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_Invoke_InvokedEventId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_LabeledByPropertyId, UIA_LayoutInvalidatedEventId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
     UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
     UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_WindowControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
     UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OPENFILENAMEW,
+    CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
+    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
-    GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
     ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows_sys::Win32::UI::Shell::{
+    DROPFILES, DragQueryFileW, HDROP, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
-    GetClientRect, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetMenu, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetClientRect, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, IsZoomed, LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING,
+    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetMenu, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows_sys::core::{GUID, HRESULT};
+use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
 use crate::win32::decode::{
-    AxUpdateDelta, DEFAULT_DPI, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, SPI_SETANIMATION_CODE,
-    SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, UIA_WINDOW_CONTROL_TYPE_ID,
+    AxUpdateDelta, CDERR_DIALOGFAILURE_CODE, DEFAULT_DPI, EnvironmentEvent,
+    FNERR_BUFFERTOOSMALL_CODE, FNERR_INVALIDFILENAME_CODE, FNERR_SUBCLASSFAILURE_CODE,
+    MAX_AX_ACTION_QUEUE, MAX_ENV_EVENT_QUEUE, MAX_UIA_VALUE_UNITS, SPI_SETANIMATION_CODE,
+    SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, TOGGLE_STATE_INDETERMINATE,
+    TOGGLE_STATE_OFF, TOGGLE_STATE_ON, UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID,
+    UIA_TOGGLE_PATTERN_ID, UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind,
     Utf16CharDecoder, Win32HostAxState, classify_imm_buffer_bytes, classify_setting_change,
-    decode_apps_use_light_theme, decode_win32_modifiers, decode_win32_pointer_button,
-    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, ime_caret_point,
-    logical_to_physical, push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events,
+    classify_uia_pattern_id, decode_apps_use_light_theme, decode_bounded_utf16_z,
+    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
+    dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
+    map_open_file_dialog_result, push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events,
     signed_hiword, signed_loword, take_ime_end_should_cancel, uia_control_type_id,
+    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states,
+    uia_toggle_state_from_ax_states,
 };
 
 const _: () = {
@@ -99,6 +155,25 @@ const _: () = {
     assert!(SPI_SETHIGHCONTRAST_CODE == SPI_SETHIGHCONTRAST);
     assert!(SPI_SETANIMATION_CODE == SPI_SETANIMATION);
     assert!(SPI_SETCLIENTAREAANIMATION_CODE == SPI_SETCLIENTAREAANIMATION);
+    assert!(FNERR_BUFFERTOOSMALL_CODE == FNERR_BUFFERTOOSMALL);
+    assert!(FNERR_INVALIDFILENAME_CODE == FNERR_INVALIDFILENAME);
+    assert!(FNERR_SUBCLASSFAILURE_CODE == FNERR_SUBCLASSFAILURE);
+    assert!(CDERR_DIALOGFAILURE_CODE == CDERR_DIALOGFAILURE);
+    assert!(UIA_INVOKE_PATTERN_ID == UIA_InvokePatternId);
+    assert!(UIA_VALUE_PATTERN_ID == UIA_ValuePatternId);
+    assert!(UIA_SELECTION_ITEM_PATTERN_ID == UIA_SelectionItemPatternId);
+    assert!(UIA_TOGGLE_PATTERN_ID == UIA_TogglePatternId);
+    assert!(TOGGLE_STATE_OFF == ToggleState_Off);
+    assert!(TOGGLE_STATE_ON == ToggleState_On);
+    assert!(TOGGLE_STATE_INDETERMINATE == ToggleState_Indeterminate);
+    assert!(super::decode::uia_live_setting(forma_kernel::LiveRegion::Off) == LIVE_SETTING_OFF);
+    assert!(
+        super::decode::uia_live_setting(forma_kernel::LiveRegion::Polite) == LIVE_SETTING_POLITE
+    );
+    assert!(
+        super::decode::uia_live_setting(forma_kernel::LiveRegion::Assertive)
+            == LIVE_SETTING_ASSERTIVE
+    );
     assert!(UIA_WINDOW_CONTROL_TYPE_ID == UIA_WindowControlTypeId);
     assert!(uia_control_type_id(Role::Button as u8) == UIA_ButtonControlTypeId);
     assert!(uia_control_type_id(Role::Switch as u8) == UIA_ButtonControlTypeId);
@@ -129,36 +204,98 @@ const _: () = {
     assert!(uia_control_type_id(Role::Status as u8) == UIA_StatusBarControlTypeId);
 };
 
-// Standard COM interface IDs (IUnknown and IRawElementProviderSimple from UIAutomationCore.idl).
+// Standard COM interface IDs (from UIAutomationCore.idl).
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+const LOCALE_NAME_MAX_LENGTH: usize = 85;
+
+/// 查询 Windows 当前用户默认 BCP 47 区域名（`GetUserDefaultLocaleName`）。
+pub(crate) fn query_system_locale() -> Option<String> {
+    let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
+    // SAFETY: `buf` holds `LOCALE_NAME_MAX_LENGTH` (85) writable UTF-16 code units matching Win32 docs.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32) };
+    if len <= 0 || (len as usize) > LOCALE_NAME_MAX_LENGTH {
+        return None;
+    }
+    let slice = &buf[..(len as usize).saturating_sub(1)];
+    let raw = String::from_utf16_lossy(slice);
+    (!raw.is_empty()).then_some(raw)
+}
+
 const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_0046);
 const IID_IRAW_ELEMENT_PROVIDER_SIMPLE: GUID =
     GUID::from_u128(0xD6DD_68D1_86FD_4332_8666_9ABE_DEA2_D24C);
+const IID_IINVOKE_PROVIDER: GUID = GUID::from_u128(0x54FC_B24B_E18E_47A2_B4D3_ECCB_E775_99A2);
+const IID_IVALUE_PROVIDER: GUID = GUID::from_u128(0xC793_5180_6FB3_4201_B174_7DF7_3ADB_F64A);
+const IID_ITOGGLE_PROVIDER: GUID = GUID::from_u128(0x56D0_0BD0_C4F4_433C_A836_1A52_A57E_0892);
+const IID_ISELECTION_ITEM_PROVIDER: GUID =
+    GUID::from_u128(0x2ACA_D808_B2D4_452D_A407_91FF_1AD1_67B2);
 
-#[derive(Clone, Debug)]
+type UiaActionHook = Arc<dyn Fn(u64, AxAction) + Send + Sync>;
+
+#[derive(Clone)]
 struct Win32UiaSnapshot {
     hwnd: isize,
+    window_id: u64,
     window_title: String,
     has_focused_name: bool,
+    focused_node_id: Option<u64>,
+    states: u16,
+    value: String,
     name: String,
     control_type_id: i32,
     automation_id: String,
     is_enabled: bool,
     is_keyboard_focusable: bool,
     has_keyboard_focus: bool,
+    live_setting: i32,
+    full_description: String,
+    on_action: Option<UiaActionHook>,
+}
+
+impl std::fmt::Debug for Win32UiaSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Win32UiaSnapshot")
+            .field("hwnd", &self.hwnd)
+            .field("window_id", &self.window_id)
+            .field("window_title", &self.window_title)
+            .field("has_focused_name", &self.has_focused_name)
+            .field("focused_node_id", &self.focused_node_id)
+            .field("states", &self.states)
+            .field("value", &self.value)
+            .field("name", &self.name)
+            .field("control_type_id", &self.control_type_id)
+            .field("automation_id", &self.automation_id)
+            .field("is_enabled", &self.is_enabled)
+            .field("is_keyboard_focusable", &self.is_keyboard_focusable)
+            .field("has_keyboard_focus", &self.has_keyboard_focus)
+            .field("has_action_hook", &self.on_action.is_some())
+            .finish()
+    }
 }
 
 impl Win32UiaSnapshot {
-    fn for_window(hwnd: isize, title: &str) -> Self {
+    fn for_window(hwnd: isize, window_id: u64, title: &str) -> Self {
         Self {
             hwnd,
+            window_id,
             window_title: title.to_owned(),
             has_focused_name: false,
+            focused_node_id: None,
+            states: 0,
+            value: String::new(),
             name: title.to_owned(),
             control_type_id: UIA_WindowControlTypeId,
             automation_id: "forma-window".to_owned(),
             is_enabled: true,
             is_keyboard_focusable: true,
             has_keyboard_focus: false,
+            live_setting: 0,
+            full_description: String::new(),
+            on_action: None,
         }
     }
 
@@ -172,7 +309,12 @@ impl Win32UiaSnapshot {
     fn apply_ax_state(&mut self, ax_state: &Win32HostAxState, window_focused: bool) {
         if let Some(el) = ax_state.focused_element() {
             let has_name = !el.name.is_empty();
+            if self.focused_node_id != Some(el.id) {
+                self.value.clear();
+            }
             self.has_focused_name = has_name;
+            self.focused_node_id = Some(el.id);
+            self.states = el.states;
             self.name = if has_name {
                 el.name
             } else {
@@ -184,16 +326,78 @@ impl Win32UiaSnapshot {
             self.is_keyboard_focusable = el.enabled;
             // Only the focused HWND reports UIA keyboard focus for the shared AX focus node.
             self.has_keyboard_focus = window_focused && el.enabled;
+            self.live_setting = super::decode::uia_live_setting(el.live_region);
+            self.full_description = super::decode::format_uia_full_description(&el.agent_actions);
         } else {
             self.has_focused_name = false;
+            self.focused_node_id = None;
+            self.states = 0;
+            self.value.clear();
             self.name = self.window_title.clone();
             self.control_type_id = UIA_WindowControlTypeId;
             self.automation_id = "forma-window".to_owned();
             self.is_enabled = true;
             self.is_keyboard_focusable = true;
             self.has_keyboard_focus = false;
+            self.live_setting = 0;
+            self.full_description.clear();
         }
     }
+}
+
+static PENDING_UIA_ACTIONS: OnceLock<Mutex<VecDeque<RawEvent>>> = OnceLock::new();
+
+fn pending_uia_actions() -> &'static Mutex<VecDeque<RawEvent>> {
+    PENDING_UIA_ACTIONS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn push_uia_action(window_id: u64, node_id: u64, action: AxAction) {
+    if let Ok(mut queue) = pending_uia_actions().lock() {
+        push_bounded_fifo(
+            &mut queue,
+            RawEvent {
+                id: window_id,
+                kind: RawKind::SemanticAction { node_id, action },
+            },
+            MAX_AX_ACTION_QUEUE,
+        );
+    }
+}
+
+fn drain_pending_uia_actions() -> Vec<RawEvent> {
+    pending_uia_actions()
+        .lock()
+        .map(|mut queue| queue.drain(..).collect())
+        .unwrap_or_default()
+}
+
+fn com_catch_hresult<F: FnOnce() -> HRESULT>(f: F) -> HRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(E_FAIL)
+}
+
+fn com_catch_u32<F: FnOnce() -> u32>(f: F) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(0)
+}
+
+fn dispatch_uia_action(
+    is_enabled: bool,
+    window_id: u64,
+    focused_node_id: Option<u64>,
+    on_action: Option<UiaActionHook>,
+    action: AxAction,
+) -> HRESULT {
+    if !is_enabled {
+        return UIA_E_ELEMENTNOTENABLED as HRESULT;
+    }
+    let Some(node_id) = focused_node_id else {
+        return S_OK;
+    };
+    if let Some(cb) = on_action {
+        cb(node_id, action);
+    } else if window_id != 0 {
+        push_uia_action(window_id, node_id, action);
+    }
+    S_OK
 }
 
 static UIA_SNAPSHOTS: OnceLock<Mutex<BTreeMap<isize, Arc<Mutex<Win32UiaSnapshot>>>>> =
@@ -203,11 +407,13 @@ fn uia_snapshots() -> &'static Mutex<BTreeMap<isize, Arc<Mutex<Win32UiaSnapshot>
     UIA_SNAPSHOTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn register_uia_snapshot(hwnd: isize, title: &str) {
+fn register_uia_snapshot(hwnd: isize, window_id: u64, title: &str) {
     if let Ok(mut map) = uia_snapshots().lock() {
         map.insert(
             hwnd,
-            Arc::new(Mutex::new(Win32UiaSnapshot::for_window(hwnd, title))),
+            Arc::new(Mutex::new(Win32UiaSnapshot::for_window(
+                hwnd, window_id, title,
+            ))),
         );
     }
 }
@@ -326,9 +532,584 @@ fn new_uia_provider_with_snapshot(
     }))
 }
 
+#[repr(C)]
+struct IInvokeProviderVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    invoke: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IValueProviderVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    set_value: unsafe extern "system" fn(this: *mut core::ffi::c_void, val: PCWSTR) -> HRESULT,
+    get_value:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, p_ret_val: *mut BSTR) -> HRESULT,
+    get_is_read_only:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, p_ret_val: *mut BOOL) -> HRESULT,
+}
+
+#[repr(C)]
+struct IToggleProviderVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    toggle: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> HRESULT,
+    get_toggle_state: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        p_ret_val: *mut ToggleState,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct ISelectionItemProviderVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    select: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> HRESULT,
+    add_to_selection: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> HRESULT,
+    remove_from_selection: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> HRESULT,
+    get_is_selected:
+        unsafe extern "system" fn(this: *mut core::ffi::c_void, p_ret_val: *mut BOOL) -> HRESULT,
+    get_selection_container: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        p_ret_val: *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+trait UiaPatternVtbl: 'static {
+    const IID: GUID;
+}
+
+impl UiaPatternVtbl for IInvokeProviderVtbl {
+    const IID: GUID = IID_IINVOKE_PROVIDER;
+}
+
+impl UiaPatternVtbl for IValueProviderVtbl {
+    const IID: GUID = IID_IVALUE_PROVIDER;
+}
+
+impl UiaPatternVtbl for IToggleProviderVtbl {
+    const IID: GUID = IID_ITOGGLE_PROVIDER;
+}
+
+impl UiaPatternVtbl for ISelectionItemProviderVtbl {
+    const IID: GUID = IID_ISELECTION_ITEM_PROVIDER;
+}
+
+#[repr(C)]
+struct UiaPatternObj<V: 'static> {
+    lp_vtbl: *const V,
+    ref_count: AtomicU32,
+    snapshot: Arc<Mutex<Win32UiaSnapshot>>,
+}
+
+static INVOKE_PROVIDER_VTBL: IInvokeProviderVtbl = IInvokeProviderVtbl {
+    query_interface: pattern_query_interface::<IInvokeProviderVtbl>,
+    add_ref: pattern_add_ref::<IInvokeProviderVtbl>,
+    release: pattern_release::<IInvokeProviderVtbl>,
+    invoke: invoke_pattern_invoke,
+};
+
+static VALUE_PROVIDER_VTBL: IValueProviderVtbl = IValueProviderVtbl {
+    query_interface: pattern_query_interface::<IValueProviderVtbl>,
+    add_ref: pattern_add_ref::<IValueProviderVtbl>,
+    release: pattern_release::<IValueProviderVtbl>,
+    set_value: value_pattern_set_value,
+    get_value: value_pattern_get_value,
+    get_is_read_only: value_pattern_get_is_read_only,
+};
+
+static TOGGLE_PROVIDER_VTBL: IToggleProviderVtbl = IToggleProviderVtbl {
+    query_interface: pattern_query_interface::<IToggleProviderVtbl>,
+    add_ref: pattern_add_ref::<IToggleProviderVtbl>,
+    release: pattern_release::<IToggleProviderVtbl>,
+    toggle: toggle_pattern_toggle,
+    get_toggle_state: toggle_pattern_get_toggle_state,
+};
+
+static SELECTION_ITEM_PROVIDER_VTBL: ISelectionItemProviderVtbl = ISelectionItemProviderVtbl {
+    query_interface: pattern_query_interface::<ISelectionItemProviderVtbl>,
+    add_ref: pattern_add_ref::<ISelectionItemProviderVtbl>,
+    release: pattern_release::<ISelectionItemProviderVtbl>,
+    select: selection_item_select,
+    add_to_selection: selection_item_add_to_selection,
+    remove_from_selection: selection_item_remove_from_selection,
+    get_is_selected: selection_item_get_is_selected,
+    get_selection_container: selection_item_get_selection_container,
+};
+
+fn new_pattern_obj<V: 'static>(
+    vtbl: &'static V,
+    snapshot: Arc<Mutex<Win32UiaSnapshot>>,
+) -> *mut core::ffi::c_void {
+    Box::into_raw(Box::new(UiaPatternObj {
+        lp_vtbl: vtbl,
+        ref_count: AtomicU32::new(1),
+        snapshot,
+    }))
+    .cast()
+}
+
+unsafe extern "system" fn pattern_query_interface<V: UiaPatternVtbl>(
+    this: *mut core::ffi::c_void,
+    riid: *const GUID,
+    ppv_object: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv_object.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: ppv_object was checked non-null; clear out-param before returning.
+    unsafe {
+        *ppv_object = null_mut();
+    }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: riid was checked non-null and valid for the call duration.
+        let target = unsafe { &*riid };
+        if guid_eq(target, &IID_IUNKNOWN) || guid_eq(target, &V::IID) {
+            // SAFETY: this points to a live UiaPatternObj<V>.
+            let _ = unsafe { pattern_add_ref::<V>(this) };
+            // SAFETY: ppv_object was checked non-null.
+            unsafe {
+                *ppv_object = this;
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })
+}
+
+unsafe extern "system" fn pattern_add_ref<V: 'static>(this: *mut core::ffi::c_void) -> u32 {
+    com_catch_u32(|| {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: caller upholds COM contract that `this` points to a live UiaPatternObj<V>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<V>>() };
+        obj.ref_count
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    })
+}
+
+unsafe extern "system" fn pattern_release<V: 'static>(this: *mut core::ffi::c_void) -> u32 {
+    com_catch_u32(|| {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: caller upholds COM contract that `this` points to a live UiaPatternObj<V>.
+        let prev = unsafe {
+            let obj = &*this.cast::<UiaPatternObj<V>>();
+            obj.ref_count.fetch_sub(1, Ordering::Release)
+        };
+        if prev == 1 {
+            fence(Ordering::Acquire);
+            // SAFETY: refcount reached zero, so this thread owns the Box exclusively.
+            unsafe {
+                drop(Box::from_raw(this.cast::<UiaPatternObj<V>>()));
+            }
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    })
+}
+
+unsafe extern "system" fn invoke_pattern_invoke(this: *mut core::ffi::c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IInvokeProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IInvokeProviderVtbl>>() };
+        let Ok((hwnd, window_id, focused_node_id, is_enabled, on_action)) =
+            obj.snapshot.lock().map(|g| {
+                (
+                    g.hwnd,
+                    g.window_id,
+                    g.focused_node_id,
+                    g.is_enabled,
+                    g.on_action.clone(),
+                )
+            })
+        else {
+            return E_FAIL;
+        };
+        let hr = dispatch_uia_action(
+            is_enabled,
+            window_id,
+            focused_node_id,
+            on_action,
+            AxAction::Press,
+        );
+        if hr == S_OK && hwnd != 0 {
+            let provider =
+                UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&obj.snapshot)));
+            // SAFETY: provider is a live IRawElementProviderSimple held by UiaProviderGuard.
+            unsafe {
+                let _ = UiaRaiseAutomationEvent(provider.as_ptr(), UIA_Invoke_InvokedEventId);
+            }
+        }
+        hr
+    })
+}
+
+unsafe extern "system" fn value_pattern_set_value(
+    this: *mut core::ffi::c_void,
+    val: PCWSTR,
+) -> HRESULT {
+    if this.is_null() || val.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        let mut units = Vec::new();
+        for idx in 0..MAX_UIA_VALUE_UNITS {
+            // SAFETY: Win32 IValueProvider::SetValue guarantees `val` points to readable
+            // NUL-terminated UTF-16 memory for the call duration; MAX_UIA_VALUE_UNITS bounds scan.
+            let unit = unsafe { core::ptr::read_unaligned(val.add(idx)) };
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        let text = decode_bounded_utf16_z(&units, MAX_UIA_VALUE_UNITS);
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IValueProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IValueProviderVtbl>>() };
+        let Ok((window_id, focused_node_id, is_enabled, states, on_action)) =
+            obj.snapshot.lock().map(|g| {
+                (
+                    g.window_id,
+                    g.focused_node_id,
+                    g.is_enabled,
+                    g.states,
+                    g.on_action.clone(),
+                )
+            })
+        else {
+            return E_FAIL;
+        };
+        if !is_enabled || uia_is_read_only_from_ax_states(states) {
+            return UIA_E_ELEMENTNOTENABLED as HRESULT;
+        }
+        let hr = dispatch_uia_action(
+            is_enabled,
+            window_id,
+            focused_node_id,
+            on_action,
+            AxAction::SetValue(text.clone()),
+        );
+        if hr == S_OK {
+            let Ok(mut guard) = obj.snapshot.lock() else {
+                return E_FAIL;
+            };
+            if focused_node_id.is_some()
+                && guard.focused_node_id == focused_node_id
+                && guard.is_enabled
+                && !uia_is_read_only_from_ax_states(guard.states)
+            {
+                guard.value = text;
+            }
+        }
+        hr
+    })
+}
+
+unsafe extern "system" fn value_pattern_get_value(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut BSTR,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
+    unsafe {
+        *p_ret_val = null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IValueProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IValueProviderVtbl>>() };
+        let Ok(value) = obj.snapshot.lock().map(|g| g.value.clone()) else {
+            return E_FAIL;
+        };
+        let units = wide_no_embedded_nul(&value);
+        // SAFETY: units has no embedded NULs and a trailing NUL terminator alive during SysAllocString.
+        let bstr = unsafe { SysAllocString(units.as_ptr()) };
+        if bstr.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = bstr;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn value_pattern_get_is_read_only(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut BOOL,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
+    unsafe {
+        *p_ret_val = 0;
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IValueProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IValueProviderVtbl>>() };
+        let Ok(states) = obj.snapshot.lock().map(|g| g.states) else {
+            return E_FAIL;
+        };
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = i32::from(uia_is_read_only_from_ax_states(states));
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn toggle_pattern_toggle(this: *mut core::ffi::c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IToggleProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IToggleProviderVtbl>>() };
+        let Ok((window_id, focused_node_id, is_enabled, on_action)) =
+            obj.snapshot.lock().map(|g| {
+                (
+                    g.window_id,
+                    g.focused_node_id,
+                    g.is_enabled,
+                    g.on_action.clone(),
+                )
+            })
+        else {
+            return E_FAIL;
+        };
+        let hr = dispatch_uia_action(
+            is_enabled,
+            window_id,
+            focused_node_id,
+            on_action,
+            AxAction::Press,
+        );
+        if hr == S_OK {
+            let Ok(mut guard) = obj.snapshot.lock() else {
+                return E_FAIL;
+            };
+            if focused_node_id.is_some() && guard.focused_node_id == focused_node_id {
+                let checked_bit = AxStates::CHECKED.bits();
+                let indet_bit = AxStates::INDETERMINATE.bits();
+                let next_checked =
+                    (guard.states & indet_bit) != 0 || (guard.states & checked_bit) == 0;
+                guard.states &= !indet_bit;
+                if next_checked {
+                    guard.states |= checked_bit;
+                } else {
+                    guard.states &= !checked_bit;
+                }
+            }
+        }
+        hr
+    })
+}
+
+unsafe extern "system" fn toggle_pattern_get_toggle_state(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut ToggleState,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
+    unsafe {
+        *p_ret_val = ToggleState_Off;
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<IToggleProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<IToggleProviderVtbl>>() };
+        let Ok(states) = obj.snapshot.lock().map(|g| g.states) else {
+            return E_FAIL;
+        };
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = uia_toggle_state_from_ax_states(states);
+        }
+        S_OK
+    })
+}
+
+fn update_selection_item_state(
+    obj: &UiaPatternObj<ISelectionItemProviderVtbl>,
+    set_selected: bool,
+    raise_selected_event: bool,
+) -> HRESULT {
+    let Ok((hwnd, window_id, focused_node_id, is_enabled, on_action)) =
+        obj.snapshot.lock().map(|g| {
+            (
+                g.hwnd,
+                g.window_id,
+                g.focused_node_id,
+                g.is_enabled,
+                g.on_action.clone(),
+            )
+        })
+    else {
+        return E_FAIL;
+    };
+    let hr = dispatch_uia_action(
+        is_enabled,
+        window_id,
+        focused_node_id,
+        on_action,
+        AxAction::Press,
+    );
+    if hr == S_OK {
+        let Ok(mut guard) = obj.snapshot.lock() else {
+            return E_FAIL;
+        };
+        let same_focus = focused_node_id.is_some() && guard.focused_node_id == focused_node_id;
+        if same_focus {
+            if set_selected {
+                guard.states |= AxStates::SELECTED.bits();
+            } else {
+                guard.states &= !AxStates::SELECTED.bits();
+            }
+        }
+        drop(guard);
+        if same_focus && raise_selected_event && hwnd != 0 {
+            let provider =
+                UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&obj.snapshot)));
+            // SAFETY: provider is a live IRawElementProviderSimple held by UiaProviderGuard.
+            unsafe {
+                let _ = UiaRaiseAutomationEvent(
+                    provider.as_ptr(),
+                    UIA_SelectionItem_ElementSelectedEventId,
+                );
+            }
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn selection_item_select(this: *mut core::ffi::c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<ISelectionItemProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<ISelectionItemProviderVtbl>>() };
+        update_selection_item_state(obj, true, true)
+    })
+}
+
+unsafe extern "system" fn selection_item_add_to_selection(this: *mut core::ffi::c_void) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<ISelectionItemProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<ISelectionItemProviderVtbl>>() };
+        update_selection_item_state(obj, true, false)
+    })
+}
+
+unsafe extern "system" fn selection_item_remove_from_selection(
+    this: *mut core::ffi::c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<ISelectionItemProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<ISelectionItemProviderVtbl>>() };
+        update_selection_item_state(obj, false, false)
+    })
+}
+
+unsafe extern "system" fn selection_item_get_is_selected(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut BOOL,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
+    unsafe {
+        *p_ret_val = 0;
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaPatternObj<ISelectionItemProviderVtbl>.
+        let obj = unsafe { &*this.cast::<UiaPatternObj<ISelectionItemProviderVtbl>>() };
+        let Ok(states) = obj.snapshot.lock().map(|g| g.states) else {
+            return E_FAIL;
+        };
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = i32::from(uia_is_selected_from_ax_states(states));
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn selection_item_get_selection_container(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
+    unsafe {
+        *p_ret_val = null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| S_OK)
+}
+
 fn create_uia_provider(hwnd: isize) -> *mut UiaElementProvider {
     let snapshot = uia_snapshot_for(hwnd)
-        .unwrap_or_else(|| Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, ""))));
+        .unwrap_or_else(|| Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, 0, ""))));
     new_uia_provider_with_snapshot(snapshot)
 }
 
@@ -374,72 +1155,87 @@ unsafe extern "system" fn uia_query_interface(
     if this.is_null() || riid.is_null() {
         return E_POINTER;
     }
-    // SAFETY: riid was checked non-null and points to a valid GUID for the call duration.
-    let target = unsafe { &*riid };
-    if guid_eq(target, &IID_IUNKNOWN) || guid_eq(target, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE) {
-        // SAFETY: this is a valid live UiaElementProvider pointer.
-        let _ = unsafe { uia_add_ref(this) };
-        // SAFETY: ppv_object was checked non-null.
-        unsafe {
-            *ppv_object = this;
+    com_catch_hresult(|| {
+        // SAFETY: riid was checked non-null and points to a valid GUID for the call duration.
+        let target = unsafe { &*riid };
+        if guid_eq(target, &IID_IUNKNOWN) || guid_eq(target, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE) {
+            // SAFETY: this is a valid live UiaElementProvider pointer.
+            let _ = unsafe { uia_add_ref(this) };
+            // SAFETY: ppv_object was checked non-null.
+            unsafe {
+                *ppv_object = this;
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
         }
-        S_OK
-    } else {
-        E_NOINTERFACE
-    }
+    })
 }
 
 unsafe extern "system" fn uia_add_ref(this: *mut core::ffi::c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
-    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
-    provider
-        .ref_count
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1)
+    com_catch_u32(|| {
+        if this.is_null() {
+            return 0;
+        }
+        // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
+        let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+        provider
+            .ref_count
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    })
 }
 
 unsafe extern "system" fn uia_release(this: *mut core::ffi::c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
-    let prev = unsafe {
-        let provider = &*this.cast::<UiaElementProvider>();
-        provider.ref_count.fetch_sub(1, Ordering::Release)
-    };
-    if prev == 1 {
-        // Synchronize-with prior Release decrements before destroying the allocation.
-        fence(Ordering::Acquire);
-        // SAFETY: refcount reached zero, so this thread holds exclusive ownership of the Box.
-        unsafe {
-            drop(Box::from_raw(this.cast::<UiaElementProvider>()));
+    com_catch_u32(|| {
+        if this.is_null() {
+            return 0;
         }
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
+        // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
+        let prev = unsafe {
+            let provider = &*this.cast::<UiaElementProvider>();
+            provider.ref_count.fetch_sub(1, Ordering::Release)
+        };
+        if prev == 1 {
+            // Synchronize-with prior Release decrements before destroying the allocation.
+            fence(Ordering::Acquire);
+            // SAFETY: refcount reached zero, so this thread holds exclusive ownership of the Box.
+            unsafe {
+                drop(Box::from_raw(this.cast::<UiaElementProvider>()));
+            }
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    })
 }
 
 unsafe extern "system" fn uia_get_provider_options(
     this: *mut core::ffi::c_void,
     p_ret_val: *mut ProviderOptions,
 ) -> HRESULT {
-    if this.is_null() || p_ret_val.is_null() {
+    if p_ret_val.is_null() {
         return E_POINTER;
     }
-    // SAFETY: p_ret_val was checked non-null.
+    // SAFETY: p_ret_val was checked non-null; clear out-param before returning.
     unsafe {
-        *p_ret_val = ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading;
+        *p_ret_val = 0;
     }
-    S_OK
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading;
+        }
+        S_OK
+    })
 }
 
 unsafe extern "system" fn uia_get_pattern_provider(
     this: *mut core::ffi::c_void,
-    _pattern_id: UIA_PATTERN_ID,
+    pattern_id: UIA_PATTERN_ID,
     p_ret_val: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
     if p_ret_val.is_null() {
@@ -452,7 +1248,27 @@ unsafe extern "system" fn uia_get_pattern_provider(
     if this.is_null() {
         return E_POINTER;
     }
-    S_OK
+    com_catch_hresult(|| {
+        let Some(kind) = classify_uia_pattern_id(pattern_id) else {
+            return S_OK;
+        };
+        // SAFETY: caller guarantees `this` is a live UiaElementProvider.
+        let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+        let snapshot = Arc::clone(&provider.snapshot);
+        let obj_ptr = match kind {
+            UiaPatternKind::Invoke => new_pattern_obj(&INVOKE_PROVIDER_VTBL, snapshot),
+            UiaPatternKind::Value => new_pattern_obj(&VALUE_PROVIDER_VTBL, snapshot),
+            UiaPatternKind::Toggle => new_pattern_obj(&TOGGLE_PROVIDER_VTBL, snapshot),
+            UiaPatternKind::SelectionItem => {
+                new_pattern_obj(&SELECTION_ITEM_PROVIDER_VTBL, snapshot)
+            }
+        };
+        // SAFETY: p_ret_val was checked non-null.
+        unsafe {
+            *p_ret_val = obj_ptr;
+        }
+        S_OK
+    })
 }
 
 unsafe extern "system" fn uia_get_property_value(
@@ -471,30 +1287,48 @@ unsafe extern "system" fn uia_get_property_value(
     if this.is_null() {
         return E_POINTER;
     }
-    // SAFETY: caller guarantees `this` is a live UiaElementProvider.
-    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
-    let Ok(snap) = provider.snapshot.lock().map(|g| g.clone()) else {
-        return S_OK;
-    };
-    if property_id == UIA_NamePropertyId {
-        set_variant_bstr(out, &snap.name)
-    } else if property_id == UIA_ControlTypePropertyId {
-        set_variant_i4(out, snap.control_type_id);
-        S_OK
-    } else if property_id == UIA_AutomationIdPropertyId {
-        set_variant_bstr(out, &snap.automation_id)
-    } else if property_id == UIA_IsEnabledPropertyId {
-        set_variant_bool(out, snap.is_enabled);
-        S_OK
-    } else if property_id == UIA_IsKeyboardFocusablePropertyId {
-        set_variant_bool(out, snap.is_keyboard_focusable);
-        S_OK
-    } else if property_id == UIA_HasKeyboardFocusPropertyId {
-        set_variant_bool(out, snap.has_keyboard_focus);
-        S_OK
-    } else {
-        S_OK
-    }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaElementProvider.
+        let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+        let Ok(snap) = provider.snapshot.lock().map(|g| g.clone()) else {
+            return E_FAIL;
+        };
+        if property_id == UIA_NamePropertyId {
+            set_variant_bstr(out, &snap.name)
+        } else if property_id == UIA_ControlTypePropertyId {
+            set_variant_i4(out, snap.control_type_id);
+            S_OK
+        } else if property_id == UIA_AutomationIdPropertyId {
+            set_variant_bstr(out, &snap.automation_id)
+        } else if property_id == UIA_IsEnabledPropertyId {
+            set_variant_bool(out, snap.is_enabled);
+            S_OK
+        } else if property_id == UIA_IsKeyboardFocusablePropertyId {
+            set_variant_bool(out, snap.is_keyboard_focusable);
+            S_OK
+        } else if property_id == UIA_HasKeyboardFocusPropertyId {
+            set_variant_bool(out, snap.has_keyboard_focus);
+            S_OK
+        } else if property_id == UIA_LiveSettingPropertyId {
+            set_variant_i4(out, snap.live_setting);
+            S_OK
+        } else if property_id == UIA_FullDescriptionPropertyId {
+            if snap.full_description.is_empty() {
+                S_OK
+            } else {
+                set_variant_bstr(out, &snap.full_description)
+            }
+        } else if property_id == UIA_LabeledByPropertyId
+            || property_id == UIA_DescribedByPropertyId
+            || property_id == UIA_ControllerForPropertyId
+        {
+            // UIA requires VT_UNKNOWN / SAFEARRAY(VT_UNKNOWN) element providers for relation
+            // properties; leave VT_EMPTY until fragment-tree element providers are wired.
+            S_OK
+        } else {
+            S_OK
+        }
+    })
 }
 
 unsafe extern "system" fn uia_get_host_raw_element_provider(
@@ -511,14 +1345,18 @@ unsafe extern "system" fn uia_get_host_raw_element_provider(
     if this.is_null() {
         return E_POINTER;
     }
-    // SAFETY: caller guarantees `this` is a live UiaElementProvider.
-    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
-    let hwnd = provider.snapshot.lock().map(|g| g.hwnd).unwrap_or(0);
-    if hwnd == 0 {
-        return S_OK;
-    }
-    // SAFETY: hwnd is non-zero and cleared on WM_DESTROY/destroy; p_ret_val was checked non-null.
-    unsafe { UiaHostProviderFromHwnd(hwnd as HWND, p_ret_val) }
+    com_catch_hresult(|| {
+        // SAFETY: caller guarantees `this` is a live UiaElementProvider.
+        let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+        let Ok(hwnd) = provider.snapshot.lock().map(|g| g.hwnd) else {
+            return E_FAIL;
+        };
+        if hwnd == 0 {
+            return S_OK;
+        }
+        // SAFETY: hwnd is non-zero and cleared on WM_DESTROY/destroy; p_ret_val was checked non-null.
+        unsafe { UiaHostProviderFromHwnd(hwnd as HWND, p_ret_val) }
+    })
 }
 
 /// 同步指定窗口的 UIA 快照并在窗口存活时按需发送 UIA 焦点/布局事件。
@@ -614,12 +1452,23 @@ pub enum RawKind {
         /// 按键。
         button: PointerButton,
     },
-    /// 滚轮(视口物理 px,垂直增量逻辑 px)。
+    /// 滚轮(视口物理 px,垂直增量逻辑 px;保持历史极性不动)。
     Wheel {
         /// 视口 x。
         x: f32,
         /// 视口 y。
         y: f32,
+        /// 垂直增量(px)。
+        delta_y: f32,
+    },
+    /// 双轴滚轮(视口物理 px,规范符号 `+dx` 向右、`+dy` 向下)。
+    Wheel2D {
+        /// 视口 x。
+        x: f32,
+        /// 视口 y。
+        y: f32,
+        /// 水平增量(px)。
+        delta_x: f32,
         /// 垂直增量(px)。
         delta_y: f32,
     },
@@ -662,12 +1511,16 @@ pub enum RawKind {
         command_id: String,
     },
     /// UIA 反向语义动作请求。
-    #[allow(dead_code)] // Constructed by COM IInvokeProvider vtable (pending-hardware).
     SemanticAction {
         /// 目标打包节点 ID。
         node_id: u64,
         /// 动作。
         action: AxAction,
+    },
+    /// OLE `IDropTarget` 跨应用拖放事件。
+    DragDrop {
+        /// 规范化拖放事件。
+        event: DragDropEvent,
     },
 }
 
@@ -749,7 +1602,10 @@ struct UiState {
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
     ime_committed: BTreeMap<isize, bool>,
     ime_cursor_rects: BTreeMap<isize, ImeCursorRect>,
+    window_cursors: BTreeMap<isize, forma_kernel::CursorIcon>,
     default_ime_cursor_rect: Option<ImeCursorRect>,
+    drop_registered: BTreeMap<isize, bool>,
+    ole_guard: Option<OleInitGuard>,
 }
 
 thread_local! {
@@ -763,9 +1619,530 @@ thread_local! {
             utf16_decoders: BTreeMap::new(),
             ime_committed: BTreeMap::new(),
             ime_cursor_rects: BTreeMap::new(),
+            window_cursors: BTreeMap::new(),
             default_ime_cursor_rect: None,
+            drop_registered: BTreeMap::new(),
+            ole_guard: None,
         })
     };
+}
+
+struct OleInitGuard {
+    should_uninit: bool,
+}
+
+impl OleInitGuard {
+    fn ensure_on_thread() -> bool {
+        UI.with(|ui| {
+            let mut state = ui.borrow_mut();
+            if let Some(ref g) = state.ole_guard {
+                return g.should_uninit;
+            }
+            // SAFETY: initializes STA OLE apartment on the UI thread; skipped on RPC_E_CHANGED_MODE.
+            let hr = unsafe { OleInitialize(null()) };
+            if hr == S_OK || hr == S_FALSE {
+                state.ole_guard = Some(Self {
+                    should_uninit: true,
+                });
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                state.ole_guard = Some(Self {
+                    should_uninit: false,
+                });
+                false
+            } else {
+                false
+            }
+        })
+    }
+}
+
+impl Drop for OleInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matched with a prior `OleInitialize` returning `S_OK` or `S_FALSE`.
+            unsafe { OleUninitialize() };
+        }
+    }
+}
+
+struct StgMediumGuard(STGMEDIUM);
+
+impl Drop for StgMediumGuard {
+    fn drop(&mut self) {
+        // SAFETY: constructed immediately after a successful `IDataObject::GetData` call.
+        unsafe { ReleaseStgMedium(&mut self.0) };
+    }
+}
+
+const IID_IDROPTARGET: GUID = GUID::from_u128(0x0000_0122_0000_0000_C000_0000_0000_0046);
+
+#[repr(C)]
+struct IDataObjectVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut IDataObjectRaw,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut IDataObjectRaw) -> u32,
+    release: unsafe extern "system" fn(*mut IDataObjectRaw) -> u32,
+    get_data:
+        unsafe extern "system" fn(*mut IDataObjectRaw, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
+}
+
+#[repr(C)]
+struct IDataObjectRaw {
+    vtbl: *const IDataObjectVtbl,
+}
+
+#[repr(C)]
+struct IDropTargetVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut DropTargetObj) -> u32,
+    release: unsafe extern "system" fn(*mut DropTargetObj) -> u32,
+    drag_enter: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *mut IDataObjectRaw,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+    drag_over: unsafe extern "system" fn(*mut DropTargetObj, u32, POINTL, *mut u32) -> HRESULT,
+    drag_leave: unsafe extern "system" fn(*mut DropTargetObj) -> HRESULT,
+    drop: unsafe extern "system" fn(
+        *mut DropTargetObj,
+        *mut IDataObjectRaw,
+        u32,
+        POINTL,
+        *mut u32,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct DropTargetObj {
+    vtbl: *const IDropTargetVtbl,
+    refs: AtomicU32,
+    hwnd: isize,
+    window_id: u64,
+}
+
+static DROP_TARGET_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: dt_query_interface,
+    add_ref: dt_add_ref,
+    release: dt_release,
+    drag_enter: dt_drag_enter,
+    drag_over: dt_drag_over,
+    drag_leave: dt_drag_leave,
+    drop: dt_drop,
+};
+
+unsafe extern "system" fn dt_query_interface(
+    this: *mut DropTargetObj,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable per COM contract.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is verified non-null; `GUID` is `#[repr(C)] Copy`.
+    let iid = unsafe { *riid };
+    if guid_eq(&iid, &IID_IUNKNOWN) || guid_eq(&iid, &IID_IDROPTARGET) {
+        unsafe {
+            *ppv = this.cast();
+            let _ = dt_add_ref(this);
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn dt_add_ref(this: *mut DropTargetObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a valid heap-allocated `DropTargetObj` while refcount > 0.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn dt_release(this: *mut DropTargetObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` was allocated via `Box::into_raw`; free exactly once when count hits 0.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe {
+            drop(Box::from_raw(this));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+
+fn screen_point_to_logical(hwnd: isize, pt: POINTL) -> (f32, f32) {
+    let mut client = POINT { x: pt.x, y: pt.y };
+    // SAFETY: `client` is a valid stack `POINT`; `hwnd` is a live window handle.
+    unsafe {
+        let _ = ScreenToClient(hwnd as HWND, &mut client);
+        let raw_dpi = GetDpiForWindow(hwnd as HWND);
+        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+        let scale = f32::from(dpi as u16) / f32::from(DEFAULT_DPI as u16);
+        let eff = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        (client.x as f32 / eff, client.y as f32 / eff)
+    }
+}
+
+fn read_hglobal_bytes(handle: *mut core::ffi::c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: `GlobalSize` and `GlobalLock` operate on the caller's live HGLOBAL; RAII unlocks.
+    unsafe {
+        let size = GlobalSize(handle);
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock = GlobalLockGuard { handle };
+        let mut out = vec![0u8; size];
+        core::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), size);
+        Some(out)
+    }
+}
+
+fn read_hdrop_uris(handle: *mut core::ffi::c_void) -> Vec<String> {
+    if handle.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `handle` is a live `CF_HDROP` `HGLOBAL`; `DragQueryFileW` copies into bounded stack/vec buffers.
+    unsafe {
+        let count = DragQueryFileW(handle as HDROP, u32::MAX, null_mut(), 0);
+        let capped = (count as usize).min(MAX_CLIPBOARD_FILE_URIS);
+        let mut out = Vec::with_capacity(capped);
+        for idx in 0..capped {
+            let needed = DragQueryFileW(handle as HDROP, idx as u32, null_mut(), 0);
+            if needed == 0 || needed as usize > MAX_CLIPBOARD_URI_BYTES {
+                continue;
+            }
+            let mut buf = vec![0u16; needed as usize + 1];
+            let written = DragQueryFileW(
+                handle as HDROP,
+                idx as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            );
+            if written > 0 {
+                let path = String::from_utf16_lossy(&buf[..written as usize]);
+                let uri = crate::common::clipboard_codec::path_to_file_uri(&path);
+                if uri.len() <= MAX_CLIPBOARD_URI_BYTES && !uri.chars().any(char::is_control) {
+                    out.push(uri);
+                }
+            }
+        }
+        out
+    }
+}
+
+unsafe fn query_data_object_hglobal(
+    data_obj: *mut IDataObjectRaw,
+    cf: u16,
+) -> Option<StgMediumGuard> {
+    if data_obj.is_null() {
+        return None;
+    }
+    // SAFETY: caller verified `data_obj` is non-null COM `IDataObject*` with standard vtable slot 3.
+    unsafe {
+        let vtbl = (*data_obj).vtbl;
+        if vtbl.is_null() {
+            return None;
+        }
+        let fmt = FORMATETC {
+            cfFormat: cf,
+            ptd: null_mut(),
+            dwAspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL as u32,
+        };
+        let mut medium: STGMEDIUM = core::mem::zeroed();
+        let hr = ((*vtbl).get_data)(data_obj, &fmt, &mut medium);
+        if hr < 0 {
+            return None;
+        }
+        // Wrap immediately on S_OK/hr >= 0 so non-TYMED_HGLOBAL mediums are still released.
+        let guard = StgMediumGuard(medium);
+        if guard.0.tymed != TYMED_HGLOBAL as u32 {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+fn read_data_object_payload(data_obj: *mut IDataObjectRaw) -> ClipboardPayload {
+    let mut payload = ClipboardPayload::default();
+    if data_obj.is_null() {
+        return payload;
+    }
+    // SAFETY: each `StgMediumGuard` releases its medium before returning.
+    unsafe {
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_UNICODETEXT as u16)
+            && let Some(bytes) =
+                read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_BYTES.saturating_mul(2) + 2)
+        {
+            let mut units = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            payload.plain_text = crate::win32::decode::decode_clipboard_utf16_units(&units);
+        }
+        let cf_html = register_html_format();
+        if cf_html != 0
+            && let Some(med) = query_data_object_hglobal(data_obj, cf_html as u16)
+            && let Some(bytes) = read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_HTML_WIRE_BYTES)
+            && let Ok(html) = crate::common::clipboard_codec::decode_cf_html(&bytes)
+        {
+            payload.html = Some(html);
+        }
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_DIBV5)
+            .or_else(|| query_data_object_hglobal(data_obj, CF_DIB))
+            && let Some(bytes) = read_hglobal_bytes(med.0.u.hGlobal, MAX_CLIPBOARD_IMAGE_WIRE_BYTES)
+            && let Ok(img) = crate::common::clipboard_codec::decode_dib(&bytes)
+        {
+            payload.image_rgba = Some(img);
+        }
+        if let Some(med) = query_data_object_hglobal(data_obj, CF_HDROP) {
+            payload.file_uris = read_hdrop_uris(med.0.u.hGlobal);
+        }
+    }
+    payload
+}
+
+unsafe extern "system" fn dt_drag_enter(
+    this: *mut DropTargetObj,
+    data_obj: *mut IDataObjectRaw,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let payload = read_data_object_payload(data_obj);
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        let items = if !payload.file_uris.is_empty() {
+            payload.file_uris
+        } else {
+            let mut m = Vec::new();
+            if payload.plain_text.is_some() {
+                m.push("text/plain".to_owned());
+            }
+            if payload.html.is_some() {
+                m.push("text/html".to_owned());
+            }
+            if payload.image_rgba.is_some() {
+                m.push("image/bmp".to_owned());
+            }
+            m
+        };
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Enter(items, x, y),
+            },
+        );
+        // SAFETY: `pdw_effect` checked non-null above.
+        unsafe { *pdw_effect = DROPEFFECT_COPY };
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drag_over(
+    this: *mut DropTargetObj,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Over(x, y),
+            },
+        );
+        // SAFETY: `pdw_effect` checked non-null above.
+        unsafe { *pdw_effect = DROPEFFECT_COPY };
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drag_leave(this: *mut DropTargetObj) -> HRESULT {
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let win_id = unsafe { (*this).window_id };
+        push(
+            win_id,
+            RawKind::DragDrop {
+                event: DragDropEvent::Leave,
+            },
+        );
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+unsafe extern "system" fn dt_drop(
+    this: *mut DropTargetObj,
+    data_obj: *mut IDataObjectRaw,
+    _grf_key_state: u32,
+    pt: POINTL,
+    pdw_effect: *mut u32,
+) -> HRESULT {
+    if pdw_effect.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_FAIL;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `this` is valid for the duration of this COM call.
+        let (hwnd, win_id) = unsafe { ((*this).hwnd, (*this).window_id) };
+        let payload = read_data_object_payload(data_obj);
+        let (x, y) = screen_point_to_logical(hwnd, pt);
+        if !payload.is_empty() && payload.validate().is_ok() {
+            push(
+                win_id,
+                RawKind::DragDrop {
+                    event: DragDropEvent::Drop(payload, x, y),
+                },
+            );
+            // SAFETY: `pdw_effect` checked non-null above.
+            unsafe { *pdw_effect = DROPEFFECT_COPY };
+        } else {
+            push(
+                win_id,
+                RawKind::DragDrop {
+                    event: DragDropEvent::Leave,
+                },
+            );
+            unsafe { *pdw_effect = 0 };
+        }
+    }));
+    if res.is_ok() { S_OK } else { E_FAIL }
+}
+
+fn register_html_format() -> u32 {
+    static CF_HTML: OnceLock<u32> = OnceLock::new();
+    *CF_HTML.get_or_init(|| {
+        let name = wide("HTML Format");
+        // SAFETY: `name` is NUL-terminated UTF-16.
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    })
+}
+
+fn register_drop_target(hwnd: isize, window_id: u64) {
+    if !OleInitGuard::ensure_on_thread() {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(DropTargetObj {
+        vtbl: &DROP_TARGET_VTBL,
+        refs: AtomicU32::new(1),
+        hwnd,
+        window_id,
+    }));
+    // SAFETY: `OleInitialize` succeeded on this thread; `raw` implements COM `IDropTarget`.
+    let hr = unsafe { RegisterDragDrop(hwnd as HWND, raw.cast()) };
+    // Balance our initial refcount (Windows retains its own ref on S_OK).
+    unsafe {
+        let _ = dt_release(raw);
+    }
+    if hr == S_OK {
+        UI.with(|ui| {
+            ui.borrow_mut().drop_registered.insert(hwnd, true);
+        });
+    }
+}
+
+fn revoke_drop_target_idempotent(hwnd: isize) {
+    let was_registered = UI.with(|ui| {
+        ui.borrow_mut()
+            .drop_registered
+            .remove(&hwnd)
+            .unwrap_or(false)
+    });
+    if was_registered {
+        // SAFETY: paired with a successful `RegisterDragDrop(hwnd, _)` before `DestroyWindow`.
+        unsafe {
+            let _ = RevokeDragDrop(hwnd as HWND);
+        }
+    }
+}
+
+fn apply_cursor_icon(cursor: forma_kernel::CursorIcon) {
+    let idc = match cursor {
+        forma_kernel::CursorIcon::Default => IDC_ARROW,
+        forma_kernel::CursorIcon::Pointer
+        | forma_kernel::CursorIcon::Grab
+        | forma_kernel::CursorIcon::Grabbing => IDC_HAND,
+        forma_kernel::CursorIcon::Text => IDC_IBEAM,
+        forma_kernel::CursorIcon::Move => IDC_SIZEALL,
+        forma_kernel::CursorIcon::NotAllowed => IDC_NO,
+        forma_kernel::CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+        forma_kernel::CursorIcon::ResizeVertical => IDC_SIZENS,
+    };
+    // SAFETY: `LoadCursorW(null, IDC_*)` loads a documented system cursor resource;
+    // `SetCursor` accepts either a valid system `HCURSOR` or null.
+    unsafe {
+        let hcursor = LoadCursorW(null_mut(), idc);
+        if !hcursor.is_null() {
+            let _ = SetCursor(hcursor);
+        }
+    }
+}
+
+pub(crate) fn set_window_cursor(hwnd: isize, cursor: forma_kernel::CursorIcon) {
+    UI.with(|ui| {
+        ui.borrow_mut().window_cursors.insert(hwnd, cursor);
+    });
+    apply_cursor_icon(cursor);
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -776,6 +2153,298 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn push(id: u64, kind: RawKind) {
     UI.with(|ui| ui.borrow_mut().queue.push_back(RawEvent { id, kind }));
+}
+
+#[derive(Clone)]
+struct WindowChromeCache {
+    spec: forma_kernel::WindowChromeSpec,
+    interactive_rects: Vec<forma_kernel::Rect>,
+}
+
+thread_local! {
+    // Isolated from `UI` RefCell so SetWindowPos(SWP_FRAMECHANGED) re-entering WM_NCCALCSIZE never panics.
+    static CHROME_STATE: RefCell<BTreeMap<isize, WindowChromeCache>> = const { RefCell::new(BTreeMap::new()) };
+    static HOTKEY_EVENTS: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    let mut idx = 0usize;
+    for unit in text.encode_utf16() {
+        if idx + 1 >= N {
+            break;
+        }
+        dst[idx] = unit;
+        idx += 1;
+    }
+    dst[idx] = 0;
+}
+
+pub(crate) fn apply_window_chrome_cache(hwnd: isize, spec: &forma_kernel::WindowChromeSpec) {
+    CHROME_STATE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            let entry = map.entry(hwnd).or_insert_with(|| WindowChromeCache {
+                spec: spec.clone(),
+                interactive_rects: Vec::new(),
+            });
+            entry.spec = spec.clone();
+        }
+    });
+    if !is_hwnd_live(hwnd) {
+        return;
+    }
+    // SAFETY: hwnd verified live via is_hwnd_live; zero-sized reposition triggers WM_NCCALCSIZE.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd as HWND,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub(crate) fn set_chrome_interactive_rects(hwnd: isize, rects: &[forma_kernel::Rect]) {
+    CHROME_STATE.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            let entry = map.entry(hwnd).or_insert_with(|| WindowChromeCache {
+                spec: forma_kernel::WindowChromeSpec::default(),
+                interactive_rects: Vec::new(),
+            });
+            entry.interactive_rects = rects.to_vec();
+        }
+    });
+}
+
+pub(crate) fn create_popup_window(
+    parent_hwnd: isize,
+    id: u64,
+    anchor_x: f32,
+    anchor_y_bottom: f32,
+    width: u32,
+    height: u32,
+) -> Result<isize, FormaError> {
+    let class_name = wide("FormaUIWin32Window");
+    // SAFETY: `parent_hwnd` is verified live by caller; returns 0 on error which falls back to DEFAULT_DPI.
+    let raw_dpi = unsafe { GetDpiForWindow(parent_hwnd as HWND) };
+    let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+    let (client_x, client_y, phys_w, phys_h) = crate::win32::decode::scale_win32_popup_geometry(
+        anchor_x,
+        anchor_y_bottom,
+        width,
+        height,
+        dpi,
+    );
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    // SAFETY: `pt` is a valid stack POINT and `parent_hwnd` is live for the call.
+    if unsafe { ClientToScreen(parent_hwnd as HWND, &mut pt) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "ClientToScreen failed for popup anchor".to_owned(),
+        });
+    }
+    // SAFETY: no pointer arguments; returns current module HINSTANCE.
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+    // SAFETY: class_name is NUL-terminated for the call; parent_hwnd is live owner HWND.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP | WS_VISIBLE,
+            pt.x,
+            pt.y,
+            phys_w.max(1).min(i32::MAX as u32) as i32,
+            phys_h.max(1).min(i32::MAX as u32) as i32,
+            parent_hwnd as HWND,
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "CreateWindowExW popup failed".to_owned(),
+        });
+    }
+    UI.with(|ui| {
+        ui.borrow_mut().windows.insert(hwnd as isize, id);
+    });
+    Ok(hwnd as isize)
+}
+
+pub(crate) fn save_file_dialog(
+    hwnd: isize,
+    spec: &crate::shell::SaveFileDialogSpec,
+) -> Result<Option<String>, FormaError> {
+    let mut buf = vec![0u16; 32_768];
+    if let Some(name) = spec.default_name.as_deref() {
+        let mut idx = 0usize;
+        for u in name.encode_utf16() {
+            if idx + 1 >= buf.len() {
+                break;
+            }
+            buf[idx] = u;
+            idx += 1;
+        }
+    }
+    let title = wide(&spec.title);
+    let initial_dir = spec.default_dir.as_deref().map(wide);
+    let cleaned_exts: Vec<String> = spec
+        .extensions
+        .iter()
+        .map(|ext| ext.trim_start_matches('.').to_owned())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let filter_units = if cleaned_exts.is_empty() {
+        None
+    } else {
+        let patterns: Vec<String> = cleaned_exts.iter().map(|ext| format!("*.{ext}")).collect();
+        let mut units: Vec<u16> = "Allowed Files".encode_utf16().collect();
+        units.push(0);
+        units.extend(patterns.join(";").encode_utf16());
+        units.push(0);
+        units.push(0);
+        Some(units)
+    };
+    let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if spec.overwrite_prompt {
+        flags |= OFN_OVERWRITEPROMPT;
+    }
+    // SAFETY: OPENFILENAMEW is plain C data; zeroed sets unused pointers/flags to null/0.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd as HWND;
+    ofn.lpstrFilter = filter_units.as_ref().map_or(null(), |u| u.as_ptr());
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrInitialDir = initial_dir.as_ref().map_or(null(), |u| u.as_ptr());
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = flags;
+    // SAFETY: all pointers reference local buffers alive throughout GetSaveFileNameW.
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if ok == 0 {
+        // SAFETY: CommDlgExtendedError reads thread-local dialog status.
+        let code = unsafe { CommDlgExtendedError() };
+        if code == 0 {
+            return Ok(None);
+        }
+        return Err(FormaError::InvalidOperation {
+            reason: format!("GetSaveFileNameW failed (code={code})"),
+        });
+    }
+    let path = buf
+        .split(|&u| u == 0)
+        .next()
+        .map(String::from_utf16_lossy)
+        .unwrap_or_default();
+    Ok((!path.is_empty()).then_some(path))
+}
+
+pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused handles and buffers.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    nid.uFlags = NIF_TIP;
+    copy_utf16_fixed(&mut nid.szTip, tooltip);
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_ADD) failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_DELETE) failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn send_balloon_notification(
+    hwnd: isize,
+    uid: u32,
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    silent: bool,
+) -> Result<(), FormaError> {
+    // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd as HWND;
+    nid.uID = uid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = if silent {
+        NIIF_INFO | NIIF_NOSOUND
+    } else {
+        NIIF_INFO
+    };
+    let full_body = crate::win32::decode::format_win32_balloon_body(subtitle, body);
+    copy_utf16_fixed(&mut nid.szInfoTitle, title);
+    copy_utf16_fixed(&mut nid.szInfo, &full_body);
+    // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "Shell_NotifyIconW(NIM_MODIFY) notification failed".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn register_global_hotkey(
+    hwnd: isize,
+    id: i32,
+    shortcut: &str,
+) -> Result<(), FormaError> {
+    let Some((mods, vk)) = crate::win32::decode::parse_win32_hotkey(shortcut) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported Win32 hotkey shortcut `{shortcut}`"),
+        });
+    };
+    // SAFETY: hwnd is caller-owned window (or 0 for thread queue); mods/vk validated above.
+    if unsafe { RegisterHotKey(hwnd as HWND, id, mods, vk) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("RegisterHotKey failed for `{shortcut}`"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn unregister_global_hotkey(hwnd: isize, id: i32) -> Result<(), FormaError> {
+    // SAFETY: matches a prior RegisterHotKey call on the same owner thread/hwnd.
+    if unsafe { UnregisterHotKey(hwnd as HWND, id) } == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("UnregisterHotKey failed for id {id}"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn drain_hotkey_events() -> Vec<i32> {
+    HOTKEY_EVENTS.with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    })
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -792,6 +2461,92 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: 回调只在消息泵线程执行,所有指针来自系统传入的合法消息参数。
         unsafe {
             match msg {
+                WM_NCCALCSIZE => {
+                    let cache = CHROME_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|m| m.get(&(hwnd as isize)).cloned())
+                    });
+                    if let Some(cache) = cache
+                        && !cache.spec.decorations
+                        && wparam != 0
+                    {
+                        // SAFETY: Win32 guarantees lparam points to a valid NCCALCSIZE_PARAMS when wparam != 0.
+                        let params = lparam as *mut NCCALCSIZE_PARAMS;
+                        if !params.is_null() && IsZoomed(hwnd) != 0 {
+                            let raw_dpi = GetDpiForWindow(hwnd);
+                            let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+                            let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi)
+                                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                            (*params).rgrc[0].left += frame_x;
+                            (*params).rgrc[0].top += frame_y;
+                            (*params).rgrc[0].right -= frame_x;
+                            (*params).rgrc[0].bottom -= frame_y;
+                        }
+                        return 0;
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_NCHITTEST => {
+                    let cache = CHROME_STATE.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|m| m.get(&(hwnd as isize)).cloned())
+                    });
+                    if let Some(cache) = cache
+                        && (!cache.spec.decorations || cache.spec.transparent_titlebar)
+                    {
+                        let mut pt = POINT {
+                            x: signed_loword(lparam),
+                            y: signed_hiword(lparam),
+                        };
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let raw_dpi = GetDpiForWindow(hwnd);
+                        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+                        let logical_pt =
+                            crate::win32::decode::logical_point_from_physical(pt.x, pt.y, dpi);
+                        let logical_size = crate::win32::decode::logical_size_from_physical(
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            dpi,
+                        );
+                        return match crate::win32::decode::classify_win32_nchittest(
+                            &cache.spec,
+                            logical_size,
+                            logical_pt,
+                            &cache.interactive_rects,
+                        ) {
+                            crate::win32::decode::Win32NcHitResult::DefWindowProc => {
+                                DefWindowProcW(hwnd, msg, wparam, lparam)
+                            }
+                            crate::win32::decode::Win32NcHitResult::Client => HTCLIENT as LRESULT,
+                            crate::win32::decode::Win32NcHitResult::Caption => HTCAPTION as LRESULT,
+                            crate::win32::decode::Win32NcHitResult::Resize(edge) => match edge {
+                                forma_kernel::ResizeEdge::Top => HTTOP as LRESULT,
+                                forma_kernel::ResizeEdge::Bottom => HTBOTTOM as LRESULT,
+                                forma_kernel::ResizeEdge::Left => HTLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::Right => HTRIGHT as LRESULT,
+                                forma_kernel::ResizeEdge::TopLeft => HTTOPLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::TopRight => HTTOPRIGHT as LRESULT,
+                                forma_kernel::ResizeEdge::BottomLeft => HTBOTTOMLEFT as LRESULT,
+                                forma_kernel::ResizeEdge::BottomRight => HTBOTTOMRIGHT as LRESULT,
+                            },
+                        };
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_HOTKEY => {
+                    HOTKEY_EVENTS.with(|cell| {
+                        if let Ok(mut q) = cell.try_borrow_mut() {
+                            push_bounded_fifo(&mut q, wparam as i32, MAX_ENV_EVENT_QUEUE);
+                        }
+                    });
+                    0
+                }
                 WM_SIZE => {
                     let mut rect: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rect);
@@ -855,7 +2610,13 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_DESTROY => {
+                    revoke_drop_target_idempotent(hwnd as isize);
                     clear_uia_snapshot(hwnd as isize);
+                    CHROME_STATE.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.remove(&(hwnd as isize));
+                        }
+                    });
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
                         // Windows destroys any HMENU currently attached to hwnd during WM_DESTROY,
@@ -955,6 +2716,40 @@ unsafe extern "system" fn wnd_proc(
                         },
                     );
                     0
+                }
+                WM_MOUSEHWHEEL => {
+                    // Win32 +120 = wheel tilt right, matching canonical +dx = scroll right.
+                    let delta = ((wparam >> 16) as u16 as i16) as f32;
+                    let mut point = POINT {
+                        x: signed_loword(lparam),
+                        y: signed_hiword(lparam),
+                    };
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    push(
+                        id,
+                        RawKind::Wheel2D {
+                            x: point.x as f32,
+                            y: point.y as f32,
+                            delta_x: delta / 120.0 * 40.0,
+                            delta_y: 0.0,
+                        },
+                    );
+                    0
+                }
+                WM_SETCURSOR => {
+                    if signed_loword(lparam) == HTCLIENT as i32 {
+                        let cursor = UI.with(|ui| {
+                            ui.borrow()
+                                .window_cursors
+                                .get(&(hwnd as isize))
+                                .copied()
+                                .unwrap_or(forma_kernel::CursorIcon::Default)
+                        });
+                        apply_cursor_icon(cursor);
+                        1
+                    } else {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     push(
@@ -1412,6 +3207,7 @@ fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
     state.utf16_decoders.remove(&hwnd);
     state.ime_committed.remove(&hwnd);
     state.ime_cursor_rects.remove(&hwnd);
+    state.window_cursors.remove(&hwnd);
     if state.windows.is_empty() {
         state.default_ime_cursor_rect = None;
     }
@@ -1420,6 +3216,141 @@ fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
 #[cfg(test)]
 pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
     UI.with(|ui| ui.borrow().ime_cursor_rects.get(&hwnd).copied())
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid native view lazy DLL loader (`WebView2Loader.dll` / `dcomp.dll`, SPEC-V4-06-R1)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct IUnknownVtbl {
+    // PENDING-SDK-VERIFY-WIN32: kept for exact `IUnknown` slot layout (`0..=2` per `unknwn.h`);
+    // live `QueryInterface`/`AddRef` dispatch is deferred until Windows SDK COM verification.
+    #[allow(dead_code)]
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> i32,
+    #[allow(dead_code)]
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+}
+
+/// Owned COM interface pointer invoking `IUnknown::Release` on `Drop` (`unknwn.h` slots 0..=2).
+#[derive(Debug)]
+struct ComPtr {
+    raw: *mut core::ffi::c_void,
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` points to a COM object whose first field is a valid `IUnknownVtbl` pointer.
+            unsafe {
+                let vtbl = *(self.raw as *const *const IUnknownVtbl);
+                if !vtbl.is_null() {
+                    let _ = ((*vtbl).release)(self.raw);
+                }
+            }
+            self.raw = null_mut();
+        }
+    }
+}
+
+/// `PENDING-SDK-VERIFY-WIN32`: higher `IDCompositionDevice` / `IDCompositionVisual` / `ICoreWebView2`
+/// vtable slot indices beyond `IUnknown` (`0..=2`) must be verified against Windows SDK headers
+/// (`dcomp.h`, `WebView2.h`) on a Windows runner before live COM dispatch.
+#[derive(Debug)]
+pub(crate) struct Win32HybridView {
+    _dcomp_visual: Option<ComPtr>,
+    _webview_controller: Option<ComPtr>,
+    last_geom: crate::win32::hybrid::Win32HybridGeometry,
+}
+
+struct Win32HybridLibs {
+    _webview2_loaded: bool,
+    _dcomp_loaded: bool,
+}
+
+static WIN32_HYBRID_LIBS: OnceLock<Option<Win32HybridLibs>> = OnceLock::new();
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn ensure_win32_hybrid_libs() -> Option<&'static Win32HybridLibs> {
+    WIN32_HYBRID_LIBS
+        .get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            let wv2_name = wide_nul("WebView2Loader.dll");
+            let dcomp_name = wide_nul("dcomp.dll");
+            // SAFETY: NUL-terminated UTF-16 DLL names.
+            let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };
+            if wv2.is_null() {
+                return None;
+            }
+            // SAFETY: NUL-terminated UTF-16 DLL name.
+            let dcomp = unsafe { LoadLibraryW(dcomp_name.as_ptr()) };
+            if dcomp.is_null() {
+                // SAFETY: `wv2` is a non-null module handle loaded above and not cached.
+                unsafe {
+                    let _ = FreeLibrary(wv2);
+                }
+                return None;
+            }
+            // SAFETY: `wv2` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
+            let has_wv2 = unsafe {
+                GetProcAddress(
+                    wv2,
+                    c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
+                )
+            };
+            // SAFETY: `dcomp` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
+            let has_dcomp =
+                unsafe { GetProcAddress(dcomp, c"DCompositionCreateDevice".as_ptr().cast()) };
+            if has_wv2.is_none() || has_dcomp.is_none() {
+                // SAFETY: Handles were loaded in this initializer and will not be cached.
+                unsafe {
+                    let _ = FreeLibrary(dcomp);
+                    let _ = FreeLibrary(wv2);
+                }
+                return None;
+            }
+            // Keep both module handles open for process lifetime so resolved function pointers remain valid.
+            Some(Win32HybridLibs {
+                _webview2_loaded: true,
+                _dcomp_loaded: true,
+            })
+        })
+        .as_ref()
+}
+
+pub(crate) fn win32_hybrid_runtime_available() -> bool {
+    ensure_win32_hybrid_libs().is_some()
+}
+
+pub(crate) fn win32_hybrid_mount(
+    _geom: &crate::win32::hybrid::Win32HybridGeometry,
+) -> Result<Win32HybridView, FormaError> {
+    if ensure_win32_hybrid_libs().is_none() {
+        return Err(forma_runtime::capability_denied(
+            "hybrid.win32",
+            "WebView2Loader.dll or dcomp.dll unavailable",
+        ));
+    }
+    Err(forma_runtime::capability_denied(
+        "hybrid.win32",
+        "PENDING-SDK-VERIFY-WIN32: live IDCompositionVisual/ICoreWebView2 COM vtable dispatch requires Windows SDK verification",
+    ))
+}
+
+pub(crate) fn win32_hybrid_sync(
+    view: &mut Win32HybridView,
+    geom: &crate::win32::hybrid::Win32HybridGeometry,
+) -> Result<(), FormaError> {
+    view.last_geom = geom.clone();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1460,12 +3391,7 @@ pub(crate) fn read_clipboard_text(hwnd: isize) -> Option<String> {
             }
             units.push(unit);
         }
-        if units.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
-            None
-        } else {
-            let decoded = String::from_utf16_lossy(&units);
-            (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
-        }
+        crate::win32::decode::decode_clipboard_utf16_units(&units)
     }
 }
 
@@ -1521,6 +3447,345 @@ pub(crate) fn write_clipboard_text(
     Ok(())
 }
 
+fn alloc_hglobal(bytes: &[u8]) -> Result<*mut core::ffi::c_void, FormaError> {
+    if bytes.is_empty() {
+        return Err(FormaError::InvalidOperation {
+            reason: "cannot allocate empty HGLOBAL".to_owned(),
+        });
+    }
+    // SAFETY: allocates moveable global memory and copies `bytes` under RAII GlobalLockGuard.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if mem.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalAlloc failed".to_owned(),
+            });
+        }
+        let dst = GlobalLock(mem).cast::<u8>();
+        if dst.is_null() {
+            let _ = GlobalFree(mem);
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalLock failed".to_owned(),
+            });
+        }
+        let _lock = GlobalLockGuard { handle: mem };
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        Ok(mem)
+    }
+}
+
+/// 读取 Win32 富剪贴板载荷（单次 `OpenClipboard` 读取 `CF_UNICODETEXT` / `HTML Format` / `CF_DIBV5|CF_DIB` / `CF_HDROP`）。
+pub(crate) fn read_clipboard_payload(hwnd: isize) -> Option<ClipboardPayload> {
+    // SAFETY: clipboard and every GlobalLock are guarded by RAII Drop guards; GlobalSize bounds all reads.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            return None;
+        }
+        let _clipboard_guard = ClipboardGuard;
+        let mut payload = ClipboardPayload::default();
+
+        let txt_h = GetClipboardData(CF_UNICODETEXT);
+        if !txt_h.is_null()
+            && let Some(bytes) =
+                read_hglobal_bytes(txt_h, MAX_CLIPBOARD_BYTES.saturating_mul(2) + 2)
+        {
+            let mut units = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            payload.plain_text = crate::win32::decode::decode_clipboard_utf16_units(&units);
+        }
+
+        let cf_html = register_html_format();
+        if cf_html != 0 {
+            let html_h = GetClipboardData(cf_html);
+            if !html_h.is_null()
+                && let Some(bytes) = read_hglobal_bytes(html_h, MAX_CLIPBOARD_HTML_WIRE_BYTES)
+                && let Ok(html) = crate::common::clipboard_codec::decode_cf_html(&bytes)
+            {
+                payload.html = Some(html);
+            }
+        }
+
+        let mut img_h = GetClipboardData(u32::from(CF_DIBV5));
+        if img_h.is_null() {
+            img_h = GetClipboardData(u32::from(CF_DIB));
+        }
+        if !img_h.is_null()
+            && let Some(bytes) = read_hglobal_bytes(img_h, MAX_CLIPBOARD_IMAGE_WIRE_BYTES)
+            && let Ok(img) = crate::common::clipboard_codec::decode_dib(&bytes)
+        {
+            payload.image_rgba = Some(img);
+        }
+
+        let hdrop_h = GetClipboardData(u32::from(CF_HDROP));
+        if !hdrop_h.is_null() {
+            payload.file_uris = read_hdrop_uris(hdrop_h);
+        }
+
+        (!payload.is_empty()).then_some(payload)
+    }
+}
+
+/// 原子写入 Win32 富剪贴板载荷（所有 `HGLOBAL` 预分配成功后才调用 `OpenClipboard`/`EmptyClipboard`）。
+pub(crate) fn write_clipboard_payload(
+    hwnd: isize,
+    payload: &ClipboardPayload,
+    authorized: bool,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(authorized, payload)?;
+    let mut staged: Vec<(u32, *mut core::ffi::c_void)> = Vec::new();
+    let free_staged = |items: &mut Vec<(u32, *mut core::ffi::c_void)>| {
+        for (_, h) in items.drain(..) {
+            // SAFETY: only frees untransferred handles still owned by this function.
+            unsafe {
+                let _ = GlobalFree(h);
+            }
+        }
+    };
+
+    if let Some(text) = payload.plain_text.as_deref() {
+        let units = wide(text);
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for u in units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((CF_UNICODETEXT, h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(html) = payload.html.as_deref() {
+        let cf_html = register_html_format();
+        if cf_html == 0 {
+            free_staged(&mut staged);
+            return Err(FormaError::InvalidOperation {
+                reason: "RegisterClipboardFormatW(HTML Format) failed".to_owned(),
+            });
+        }
+        let mut bytes = match crate::common::clipboard_codec::encode_cf_html(html) {
+            Ok(b) => b,
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        };
+        bytes.push(0);
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((cf_html, h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(img) = payload.image_rgba.as_ref() {
+        let bytes = match crate::common::clipboard_codec::encode_dib_v5(img) {
+            Ok(b) => b,
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        };
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((u32::from(CF_DIBV5), h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+    if !payload.file_uris.is_empty() {
+        let hdr_len = core::mem::size_of::<DROPFILES>();
+        let mut bytes = vec![0u8; hdr_len];
+        let hdr = DROPFILES {
+            pFiles: hdr_len as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        // SAFETY: `DROPFILES` is `#[repr(C)]` POD; copying into `bytes[..hdr_len]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&raw const hdr).cast::<u8>(),
+                bytes.as_mut_ptr(),
+                hdr_len,
+            );
+        }
+        for uri in &payload.file_uris {
+            let Some(path) = crate::common::clipboard_codec::file_uri_to_local_path(uri, true)
+            else {
+                free_staged(&mut staged);
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("unsupported non-local URI for CF_HDROP: {uri}"),
+                });
+            };
+            for u in wide(&path) {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // double-NUL terminator
+        match alloc_hglobal(&bytes) {
+            Ok(h) => staged.push((u32::from(CF_HDROP), h)),
+            Err(e) => {
+                free_staged(&mut staged);
+                return Err(e);
+            }
+        }
+    }
+
+    // SAFETY: all handles are staged prior to OpenClipboard/EmptyClipboard.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            free_staged(&mut staged);
+            return Err(FormaError::InvalidOperation {
+                reason: "OpenClipboard failed".to_owned(),
+            });
+        }
+        let _clipboard_guard = ClipboardGuard;
+        let _ = EmptyClipboard();
+        let mut iter = staged.into_iter();
+        while let Some((fmt, h)) = iter.next() {
+            if SetClipboardData(fmt, h).is_null() {
+                let _ = GlobalFree(h);
+                for (_, rem) in iter {
+                    let _ = GlobalFree(rem);
+                }
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("SetClipboardData({fmt}) failed"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 仅供 `tests/win32_clipboard.rs` 验证 `IDropTarget` 虚表序列与 `pdwEffect` 空指针守卫。
+pub(crate) fn probe_drop_target_sequence(
+    hwnd: isize,
+    window_id: u64,
+    uris: &[String],
+    x: i32,
+    y: i32,
+) -> Result<(), FormaError> {
+    let hdr_len = core::mem::size_of::<DROPFILES>();
+    let mut hdrop_bytes = vec![0u8; hdr_len];
+    let hdr = DROPFILES {
+        pFiles: hdr_len as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: 0,
+        fWide: 1,
+    };
+    // SAFETY: `DROPFILES` is POD copied into a correctly sized buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&raw const hdr).cast::<u8>(),
+            hdrop_bytes.as_mut_ptr(),
+            hdr_len,
+        );
+    }
+    for uri in uris {
+        let local =
+            crate::common::clipboard_codec::file_uri_to_local_path(uri, true).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: format!("invalid URI for Win32 mock CF_HDROP: {uri}"),
+                }
+            })?;
+        for u in wide(&local) {
+            hdrop_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    hdrop_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    #[repr(C)]
+    struct MockDataObject {
+        vtbl: *const IDataObjectVtbl,
+        bytes: Vec<u8>,
+    }
+    unsafe extern "system" fn m_qi(
+        _this: *mut IDataObjectRaw,
+        _riid: *const GUID,
+        ppv: *mut *mut core::ffi::c_void,
+    ) -> HRESULT {
+        if !ppv.is_null() {
+            unsafe { *ppv = null_mut() };
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn m_addref(_this: *mut IDataObjectRaw) -> u32 {
+        1
+    }
+    unsafe extern "system" fn m_release(_this: *mut IDataObjectRaw) -> u32 {
+        1
+    }
+    unsafe extern "system" fn m_get_data(
+        this: *mut IDataObjectRaw,
+        fmt: *const FORMATETC,
+        med: *mut STGMEDIUM,
+    ) -> HRESULT {
+        if this.is_null() || fmt.is_null() || med.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `this` is a valid `MockDataObject` pointer passed inside this function.
+        let mock = unsafe { &*this.cast::<MockDataObject>() };
+        let cf = unsafe { (*fmt).cfFormat };
+        if cf != CF_HDROP {
+            return E_FAIL;
+        }
+        let Ok(h) = alloc_hglobal(&mock.bytes) else {
+            return E_OUTOFMEMORY;
+        };
+        unsafe {
+            *med = STGMEDIUM {
+                tymed: TYMED_HGLOBAL as u32,
+                u: STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: null_mut(),
+            };
+        }
+        S_OK
+    }
+    static MOCK_VTBL: IDataObjectVtbl = IDataObjectVtbl {
+        query_interface: m_qi,
+        add_ref: m_addref,
+        release: m_release,
+        get_data: m_get_data,
+    };
+    let mut mock = MockDataObject {
+        vtbl: &MOCK_VTBL,
+        bytes: hdrop_bytes,
+    };
+    let target = Box::into_raw(Box::new(DropTargetObj {
+        vtbl: &DROP_TARGET_VTBL,
+        refs: AtomicU32::new(1),
+        hwnd,
+        window_id,
+    }));
+    let pt = POINTL { x, y };
+    let mut effect = 0u32;
+    // SAFETY: calls our own COM vtable directly with verified pointers.
+    unsafe {
+        let null_hr = dt_drag_enter(target, (&raw mut mock).cast(), 0, pt, null_mut());
+        if null_hr != E_POINTER {
+            let _ = dt_release(target);
+            return Err(FormaError::InvalidOperation {
+                reason: "IDropTarget::DragEnter must return E_POINTER on null pdwEffect".to_owned(),
+            });
+        }
+        let _ = dt_drag_enter(target, (&raw mut mock).cast(), 0, pt, &mut effect);
+        let _ = dt_drag_over(target, 0, pt, &mut effect);
+        let _ = dt_drop(target, (&raw mut mock).cast(), 0, pt, &mut effect);
+        let _ = dt_release(target);
+    }
+    Ok(())
+}
+
 /// 打开 Win32 原生文件对话框（`GetOpenFileNameW`，支持扩展名筛选与多选路径规范拼接）。
 pub(crate) fn open_file_dialog(
     hwnd: isize,
@@ -1561,7 +3826,9 @@ pub(crate) fn open_file_dialog(
     // SAFETY: all pointers reference local buffers alive across GetOpenFileNameW.
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
     if ok == 0 {
-        return Ok(Vec::new());
+        // SAFETY: CommDlgExtendedError reads the thread-local common-dialog status code.
+        let commdlg_err = unsafe { CommDlgExtendedError() };
+        return map_open_file_dialog_result(ok, commdlg_err, Vec::new());
     }
     let parts: Vec<String> = buf
         .split(|&u| u == 0)
@@ -1577,7 +3844,7 @@ pub(crate) fn open_file_dialog(
             .map(|name| format!("{dir}\\{name}"))
             .collect()
     };
-    Ok(joined
+    let filtered = joined
         .into_iter()
         .filter(|path| {
             cleaned_exts.is_empty()
@@ -1590,7 +3857,8 @@ pub(crate) fn open_file_dialog(
                             .any(|allowed| allowed.eq_ignore_ascii_case(ext))
                     })
         })
-        .collect())
+        .collect();
+    map_open_file_dialog_result(ok, 0, filtered)
 }
 
 /// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复/并发调用幂等)。
@@ -1669,7 +3937,8 @@ pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<is
     UI.with(|ui| {
         ui.borrow_mut().windows.insert(hwnd as isize, id);
     });
-    register_uia_snapshot(hwnd as isize, title);
+    register_uia_snapshot(hwnd as isize, id, title);
+    register_drop_target(hwnd as isize, id);
     Ok(hwnd as isize)
 }
 
@@ -1689,9 +3958,11 @@ pub fn pump() -> Vec<RawEvent> {
             DispatchMessageW(&msg);
         }
     }
+    let uia_events = drain_pending_uia_actions();
     UI.with(|ui| {
         let mut state = ui.borrow_mut();
-        let events = state.queue.drain(..).collect::<Vec<_>>();
+        let mut events = state.queue.drain(..).collect::<Vec<_>>();
+        events.extend(uia_events);
         events
             .into_iter()
             .filter(|event| {
@@ -1741,6 +4012,7 @@ pub fn destroy(id: u64, hwnd: isize) {
             let _guard = MenuHandle(old_menu);
         }
     }
+    revoke_drop_target_idempotent(hwnd);
     // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
     clear_uia_snapshot(hwnd);
@@ -1776,6 +4048,46 @@ pub(crate) fn set_backdrop(hwnd: isize, backdrop: NativeBackdrop) -> Result<(), 
         dwm_backdrop_value(backdrop),
         "DWMWA_SYSTEMBACKDROP_TYPE",
     )
+}
+
+/// 查询 DWM 桌面合成刷新率（Hz）。Windows 8.1+ 要求 `hwnd = NULL`，否则返回 `E_INVALIDARG`。
+pub(crate) fn query_dwm_refresh_hz() -> Option<f32> {
+    // SAFETY: DWM_TIMING_INFO is a plain-old-data C struct of integers and UNSIGNED_RATIO fields;
+    // the all-zero bit pattern is valid and cbSize is set before calling DwmGetCompositionTimingInfo.
+    let mut info: DWM_TIMING_INFO = unsafe { core::mem::zeroed() };
+    info.cbSize = core::mem::size_of::<DWM_TIMING_INFO>() as u32;
+    // SAFETY: info is a properly aligned, cbSize-initialized stack DWM_TIMING_INFO out-parameter
+    // valid for the duration of the call; hwnd = NULL is the documented desktop-composition contract.
+    let hr = unsafe { DwmGetCompositionTimingInfo(core::ptr::null_mut(), &mut info) };
+    if hr < 0 {
+        return None;
+    }
+    // Copy packed(1) ratio fields by value to avoid creating misaligned references.
+    let rate = info.rateRefresh;
+    let num = rate.uiNumerator;
+    let den = rate.uiDenominator;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let hz = (f64::from(num) / f64::from(den)) as f32;
+    Some(hz)
+}
+
+/// 阻塞等待下一 DWM 合成周期并返回单调完成时间戳（ns）；会话无合成器时返回 `None`。
+pub(crate) fn dwm_flush_and_timestamp_ns() -> Option<u64> {
+    // SAFETY: DwmFlush takes no pointers and synchronizes with the Windows DWM compositor;
+    // a negative HRESULT reports that desktop composition is unavailable (e.g. headless/Session 0).
+    let hr = unsafe { DwmFlush() };
+    (hr >= 0).then(crate::monotonic_now_ns)
+}
+
+/// 构造绑定真实 DWM API 的 [`crate::win32::decode::Win32VsyncFfi`] 函数表。
+pub(crate) fn dwm_vsync_ffi() -> crate::win32::decode::Win32VsyncFfi {
+    crate::win32::decode::Win32VsyncFfi {
+        query_refresh_hz: query_dwm_refresh_hz,
+        flush_and_timestamp_ns: dwm_flush_and_timestamp_ns,
+        now_ns: crate::monotonic_now_ns,
+    }
 }
 
 /// 设置 Windows 11 沉浸式深色标题栏(`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`)。
@@ -1854,6 +4166,556 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
     Ok(())
 }
 
+// ============================================================================
+// Windows Local Named-Pipe Transport (`SPEC-V4-02-R3`, ADR-018 single-point FFI)
+// ============================================================================
+
+const PIPE_BUFFER_BYTES: u32 = 65_536;
+const PIPE_POLL_SLICE: Duration = Duration::from_millis(1);
+const PIPE_BUSY_RETRY_SLICE: Duration = Duration::from_millis(5);
+const MAX_SID_UNITS: usize = 256;
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: HandleGuard owns the Win32 kernel handle exclusively and closes it once.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LocalFreeGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: LocalFreeGuard owns a non-null buffer allocated by Advapi32 (LocalAlloc).
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
+
+fn build_owner_only_sddl() -> Result<String, FormaError> {
+    let mut raw_token: HANDLE = null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; raw_token is a valid stack out-param.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 || raw_token.is_null() {
+        // SAFETY: GetLastError takes no arguments.
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("OpenProcessToken failed: {err}"),
+        });
+    }
+    let token_guard = HandleGuard(raw_token);
+
+    let mut needed: u32 = 0;
+    // SAFETY: querying required buffer length with null buffer is the documented contract.
+    unsafe {
+        let _ = GetTokenInformation(token_guard.0, TokenUser, null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("GetTokenInformation(size) failed: {err}"),
+        });
+    }
+    // Guarantee pointer alignment for TOKEN_USER (avoid Vec<u8> misalignment UB).
+    let words = (needed as usize)
+        .div_ceil(core::mem::size_of::<usize>())
+        .max(1);
+    let mut buf = vec![0usize; words];
+    let buf_bytes = (words * core::mem::size_of::<usize>()) as u32;
+    // SAFETY: buf is pointer-aligned and holds at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token_guard.0,
+            TokenUser,
+            buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+            buf_bytes,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("GetTokenInformation(TokenUser) failed: {err}"),
+        });
+    }
+    // SAFETY: GetTokenInformation succeeded and filled a valid TOKEN_USER at the aligned start.
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    let mut sid_ptr: PWSTR = null_mut();
+    // SAFETY: user.User.Sid points into `buf`, which stays alive for this call.
+    let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) };
+    if ok == 0 || sid_ptr.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("ConvertSidToStringSidW failed: {err}"),
+        });
+    }
+    let _sid_guard = LocalFreeGuard(sid_ptr.cast::<core::ffi::c_void>());
+    let mut units = Vec::new();
+    for idx in 0..MAX_SID_UNITS {
+        // SAFETY: Advapi32 returns a NUL-terminated UTF-16 SID string; MAX_SID_UNITS bounds scan.
+        let unit = unsafe { core::ptr::read_unaligned(sid_ptr.add(idx)) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        return Err(FormaError::InvalidOperation {
+            reason: "empty SID string from ConvertSidToStringSidW".to_owned(),
+        });
+    }
+    Ok(format!("D:P(A;;GA;;;{})", String::from_utf16_lossy(&units)))
+}
+
+fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> Result<NonZeroIsize, FormaError> {
+    let sddl = wide(&build_owner_only_sddl()?);
+    let mut sd_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: sddl is NUL-terminated UTF-16; sd_raw receives a LocalAlloc security descriptor.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_raw,
+            null_mut(),
+        )
+    };
+    if ok == 0 || sd_raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {err}"),
+        });
+    }
+    let _sd_guard = LocalFreeGuard(sd_raw);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_raw,
+        bInheritHandle: 0,
+    };
+    let wide_name = wide(pipe_name);
+    let open_mode = PIPE_ACCESS_DUPLEX
+        | if first_instance {
+            FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            0
+        };
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    // SAFETY: wide_name and sa (plus its security descriptor) stay alive during CreateNamedPipeW.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            0,
+            &sa,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("CreateNamedPipeW({pipe_name}) failed: {err}"),
+        });
+    }
+    NonZeroIsize::new(handle as isize).ok_or_else(|| FormaError::InvalidOperation {
+        reason: "CreateNamedPipeW returned null handle".to_owned(),
+    })
+}
+
+/// Safe Windows local named-pipe server listener (`\\.\pipe\forma-ax-<id>`, owner-only DACL,
+/// `PIPE_REJECT_REMOTE_CLIENTS`).
+pub struct NamedPipeListener {
+    pipe_name: String,
+    pending_handle: Option<NonZeroIsize>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+impl NamedPipeListener {
+    /// Binds the first instance of a strictly local Windows named pipe with an owner-only DACL.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] / [`FormaError::InvalidOperation`] for invalid
+    /// pipe names, or [`FormaError::Platform`] if Win32 pipe creation fails.
+    pub fn bind(pipe_name: &str) -> Result<Self, FormaError> {
+        let validated = forma_runtime::validate_windows_pipe_name(pipe_name)?;
+        let handle = create_pipe_instance(&validated, true)?;
+        Ok(Self {
+            pipe_name: validated,
+            pending_handle: Some(handle),
+            _not_sync: std::marker::PhantomData,
+        })
+    }
+
+    /// Returns the validated named-pipe path bound by this listener.
+    #[must_use]
+    pub fn pipe_name(&self) -> String {
+        self.pipe_name.clone()
+    }
+
+    /// Non-blocking accept: returns `Ok(Some(stream))` when a client connects, `Ok(None)` while
+    /// still listening. Pre-creates the replacement listening instance before handing off the
+    /// accepted handle so clients never observe a transient accept gap.
+    ///
+    /// # Errors
+    /// Returns an [`std::io::Error`] if Win32 pipe accept or replacement creation fails.
+    pub fn try_accept(&mut self) -> std::io::Result<Option<NamedPipeStream>> {
+        let handle = match self.pending_handle {
+            Some(h) => h,
+            None => {
+                let fresh = create_pipe_instance(&self.pipe_name, false)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                self.pending_handle = Some(fresh);
+                fresh
+            }
+        };
+        // SAFETY: `handle` is a live listening named-pipe instance owned by `self`.
+        let connected = unsafe { ConnectNamedPipe(handle.get() as HANDLE, null_mut()) };
+        if connected == 0 {
+            // SAFETY: GetLastError reads this thread's last Win32 error.
+            let err = unsafe { GetLastError() };
+            match err {
+                ERROR_PIPE_LISTENING => return Ok(None),
+                ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
+                    // Client connected and closed before ConnectNamedPipe polled; reset this
+                    // instance to listening (or replace it if reset fails) so accept never wedges.
+                    // SAFETY: `handle` is exclusively owned by `self.pending_handle`.
+                    let reset_ok = unsafe { DisconnectNamedPipe(handle.get() as HANDLE) };
+                    if reset_ok == 0 {
+                        let reset_err = unsafe { GetLastError() };
+                        if reset_err != ERROR_PIPE_NOT_CONNECTED
+                            && let Some(stale) = self.pending_handle.take()
+                        {
+                            let _guard = HandleGuard(stale.get() as HANDLE);
+                        }
+                    }
+                    return Ok(None);
+                }
+                ERROR_PIPE_CONNECTED => {}
+                _ => return Err(std::io::Error::from_raw_os_error(err as i32)),
+            }
+        }
+        // Pre-create replacement instance before removing the accepted handle so there is no gap.
+        let replacement = create_pipe_instance(&self.pipe_name, false);
+        let Some(accepted) = self.pending_handle.take() else {
+            return Ok(None);
+        };
+        match replacement {
+            Ok(next) => {
+                self.pending_handle = Some(next);
+                Ok(Some(NamedPipeStream {
+                    handle: accepted.get(),
+                    nonblocking: true,
+                    read_timeout: None,
+                    write_timeout: None,
+                    _not_sync: std::marker::PhantomData,
+                }))
+            }
+            Err(err) => {
+                let _guard = HandleGuard(accepted.get() as HANDLE);
+                // SAFETY: `_guard` owns `accepted` exclusively and closes it after disconnect.
+                unsafe {
+                    let _ = DisconnectNamedPipe(accepted.get() as HANDLE);
+                }
+                Err(std::io::Error::other(err.to_string()))
+            }
+        }
+    }
+}
+
+impl Drop for NamedPipeListener {
+    fn drop(&mut self) {
+        if let Some(handle) = self.pending_handle.take() {
+            let _guard = HandleGuard(handle.get() as HANDLE);
+        }
+    }
+}
+
+/// Safe Windows local named-pipe stream supporting deadline-bounded `Read` / `Write` and
+/// non-blocking mode (`SPEC-V4-02-R3`).
+pub struct NamedPipeStream {
+    handle: isize,
+    nonblocking: bool,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+impl NamedPipeStream {
+    /// Sets non-blocking I/O behavior for subsequent reads and writes.
+    ///
+    /// # Errors
+    /// Infallible in the current implementation; returns `std::io::Result<()>` to mirror sockets.
+    pub fn set_nonblocking(&mut self, nonblocking: bool) -> std::io::Result<()> {
+        self.nonblocking = nonblocking;
+        Ok(())
+    }
+
+    /// Sets the deadline applied to blocking reads.
+    ///
+    /// # Errors
+    /// Infallible in the current implementation; returns `std::io::Result<()>` to mirror sockets.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.read_timeout = timeout;
+        Ok(())
+    }
+
+    /// Sets the deadline applied to blocking writes.
+    ///
+    /// # Errors
+    /// Infallible in the current implementation; returns `std::io::Result<()>` to mirror sockets.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.write_timeout = timeout;
+        Ok(())
+    }
+
+    /// Non-blocking no-op preserving the socket-like shutdown interface.
+    ///
+    /// Neither `FlushFileBuffers` (can block indefinitely on stalled clients) nor
+    /// `DisconnectNamedPipe` (discards unread buffered bytes before clients drain HTTP replies)
+    /// is called here; dropping the handle invokes `CloseHandle`, letting Windows `npfs.sys`
+    /// deliver buffered bytes until the peer drains them and observes `ERROR_BROKEN_PIPE`.
+    ///
+    /// # Errors
+    /// Infallible in the current implementation; returns `std::io::Result<()>` to mirror sockets.
+    pub fn shutdown(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for NamedPipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = self.read_timeout.map(|d| Instant::now() + d);
+        loop {
+            if self.nonblocking || deadline.is_some() {
+                let mut avail: u32 = 0;
+                // SAFETY: `self.handle` is a live pipe handle; null read buffer queries avail bytes.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.handle as HANDLE,
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        &mut avail,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    return match err {
+                        ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(0),
+                        ERROR_NO_DATA => {
+                            if self.nonblocking {
+                                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                            }
+                            if let Some(dl) = deadline
+                                && Instant::now() >= dl
+                            {
+                                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                            }
+                            std::thread::sleep(PIPE_POLL_SLICE);
+                            continue;
+                        }
+                        _ => Err(std::io::Error::from_raw_os_error(err as i32)),
+                    };
+                }
+                if avail == 0 {
+                    if self.nonblocking {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    }
+                    std::thread::sleep(PIPE_POLL_SLICE);
+                    continue;
+                }
+            }
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let mut bytes_read: u32 = 0;
+            // SAFETY: `buf` is valid writable memory of at least `to_read` bytes.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle as HANDLE,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut bytes_read,
+                    null_mut(),
+                )
+            };
+            if ok != 0 {
+                if bytes_read > 0 {
+                    return Ok(bytes_read as usize);
+                }
+                if self.nonblocking {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+                std::thread::sleep(PIPE_POLL_SLICE);
+                continue;
+            }
+            let err = unsafe { GetLastError() };
+            match err {
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => return Ok(0),
+                ERROR_NO_DATA => {
+                    if self.nonblocking {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    }
+                    std::thread::sleep(PIPE_POLL_SLICE);
+                }
+                _ => return Err(std::io::Error::from_raw_os_error(err as i32)),
+            }
+        }
+    }
+}
+
+impl Write for NamedPipeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = self.write_timeout.map(|d| Instant::now() + d);
+        let to_write = buf.len().min(u32::MAX as usize) as u32;
+        loop {
+            let mut written: u32 = 0;
+            // SAFETY: `buf` is valid readable memory of at least `to_write` bytes.
+            let ok = unsafe {
+                WriteFile(
+                    self.handle as HANDLE,
+                    buf.as_ptr(),
+                    to_write,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+            if ok != 0 {
+                if written > 0 {
+                    return Ok(written as usize);
+                }
+                if self.nonblocking {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
+                std::thread::sleep(PIPE_POLL_SLICE);
+                continue;
+            }
+            let err = unsafe { GetLastError() };
+            match err {
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "named pipe disconnected",
+                    ));
+                }
+                ERROR_NO_DATA => {
+                    if self.nonblocking {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    }
+                    std::thread::sleep(PIPE_POLL_SLICE);
+                }
+                _ => return Err(std::io::Error::from_raw_os_error(err as i32)),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for NamedPipeStream {
+    fn drop(&mut self) {
+        if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE as isize {
+            let _guard = HandleGuard(self.handle as HANDLE);
+            self.handle = 0;
+        }
+    }
+}
+
+/// Connects to a strictly local Windows named pipe (`\\.\pipe\forma-ax-<id>`), retrying
+/// `ERROR_PIPE_BUSY` until `timeout` expires.
+///
+/// # Errors
+/// Returns [`FormaError::CapabilityDenied`] / [`FormaError::InvalidOperation`] for invalid
+/// pipe names, or [`FormaError::Platform`] if `CreateFileW` fails or times out.
+pub fn connect_named_pipe(
+    pipe_name: &str,
+    timeout: Duration,
+) -> Result<NamedPipeStream, FormaError> {
+    let validated = forma_runtime::validate_windows_pipe_name(pipe_name)?;
+    let wide_name = wide(&validated);
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: wide_name is NUL-terminated UTF-16 and alive for CreateFileW.
+        let handle = unsafe {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            return Ok(NamedPipeStream {
+                handle: handle as isize,
+                nonblocking: false,
+                read_timeout: Some(timeout),
+                write_timeout: Some(timeout),
+                _not_sync: std::marker::PhantomData,
+            });
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
+            std::thread::sleep(PIPE_BUSY_RETRY_SLICE);
+            continue;
+        }
+        return Err(FormaError::Platform {
+            code: err,
+            message: format!("CreateFileW({validated}) failed: {err}"),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1880,7 +4742,7 @@ mod tests {
 
     #[test]
     fn uia_provider_query_interface_and_refcount_balance() {
-        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Test")));
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, 0, "Test")));
         let provider = new_uia_provider_with_snapshot(snapshot);
         let raw = provider.cast::<core::ffi::c_void>();
 
@@ -1931,7 +4793,7 @@ mod tests {
 
     #[test]
     fn uia_provider_options_patterns_and_host_provider_guards() {
-        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Opts")));
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, 0, "Opts")));
         let guard = UiaProviderGuard(new_uia_provider_with_snapshot(snapshot));
         let raw = guard.as_ptr();
 
@@ -1947,15 +4809,26 @@ mod tests {
         );
 
         assert_eq!(
-            unsafe { uia_get_pattern_provider(raw, 10000, null_mut()) },
+            unsafe { uia_get_pattern_provider(raw, UIA_InvokePatternId, null_mut()) },
             E_POINTER
         );
-        let mut pattern: *mut core::ffi::c_void = raw;
+        let mut pattern: *mut core::ffi::c_void = null_mut();
         assert_eq!(
-            unsafe { uia_get_pattern_provider(raw, 10000, &mut pattern) },
+            unsafe { uia_get_pattern_provider(raw, UIA_InvokePatternId, &mut pattern) },
             S_OK
         );
-        assert!(pattern.is_null());
+        assert!(!pattern.is_null());
+        assert_eq!(
+            unsafe { pattern_release::<IInvokeProviderVtbl>(pattern) },
+            0
+        );
+
+        let mut unsupported: *mut core::ffi::c_void = raw;
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, 99_999, &mut unsupported) },
+            S_OK
+        );
+        assert!(unsupported.is_null());
 
         assert_eq!(
             unsafe { uia_get_host_raw_element_provider(raw, null_mut()) },
@@ -1971,7 +4844,11 @@ mod tests {
 
     #[test]
     fn uia_provider_property_values_cover_window_fallback_and_focused_element() {
-        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Forma Window")));
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(
+            0,
+            0,
+            "Forma Window",
+        )));
         let guard = UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&snapshot)));
         let raw = guard.as_ptr();
 
@@ -2150,7 +5027,7 @@ mod tests {
     #[test]
     fn uia_snapshot_clear_detaches_hwnd_for_surviving_provider() {
         let synthetic_hwnd: isize = -0x5A5A;
-        register_uia_snapshot(synthetic_hwnd, "Detaching");
+        register_uia_snapshot(synthetic_hwnd, 0, "Detaching");
         let provider = UiaProviderGuard(create_uia_provider(synthetic_hwnd));
         assert!(uia_snapshot_for(synthetic_hwnd).is_some());
 
@@ -2366,5 +5243,252 @@ mod tests {
         });
         assert_eq!(ime_cursor_rect_for_window(h2), None);
         assert_eq!(default_ime_cursor_rect_for_test(), None);
+    }
+
+    #[test]
+    fn uia_get_pattern_provider_returns_four_patterns_and_catches_panic() {
+        let mut tree = AccessibilityTree::default();
+        let node = NodeId {
+            index: 5,
+            generation: 1,
+        };
+        let packed = (u64::from(node.index) << 32) | u64::from(node.generation);
+        tree.register(node, Role::Button, "Action").unwrap();
+        tree.set_focus(Some(node)).unwrap();
+        let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let mut ax = Win32HostAxState::new();
+        ax.apply_accesskit(&bytes).unwrap();
+
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, 42, "Pat")));
+        let recorded = Arc::new(Mutex::new(Vec::<(u64, AxAction)>::new()));
+        let rec_clone = Arc::clone(&recorded);
+        {
+            let mut g = snapshot.lock().unwrap();
+            g.apply_ax_state(&ax, true);
+            g.on_action = Some(Arc::new(move |id, act| {
+                rec_clone.lock().unwrap().push((id, act));
+            }));
+        }
+
+        let guard = UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&snapshot)));
+        let raw = guard.as_ptr();
+        let bogus = GUID::from_u128(0xDEAD_BEEF_1111_2222_3333_4444_5555_6666);
+
+        // 1. IInvokeProvider
+        let mut inv_ptr: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_InvokePatternId, &mut inv_ptr) },
+            S_OK
+        );
+        assert!(!inv_ptr.is_null());
+        let mut qi: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe {
+                pattern_query_interface::<IInvokeProviderVtbl>(inv_ptr, &IID_IUNKNOWN, &mut qi)
+            },
+            S_OK
+        );
+        assert_eq!(unsafe { pattern_release::<IInvokeProviderVtbl>(qi) }, 1);
+        assert_eq!(
+            unsafe {
+                pattern_query_interface::<IInvokeProviderVtbl>(
+                    inv_ptr,
+                    &IID_IINVOKE_PROVIDER,
+                    &mut qi,
+                )
+            },
+            S_OK
+        );
+        assert_eq!(unsafe { pattern_release::<IInvokeProviderVtbl>(qi) }, 1);
+        qi = inv_ptr;
+        assert_eq!(
+            unsafe { pattern_query_interface::<IInvokeProviderVtbl>(inv_ptr, &bogus, &mut qi) },
+            E_NOINTERFACE
+        );
+        assert!(qi.is_null());
+        assert_eq!(unsafe { invoke_pattern_invoke(inv_ptr) }, S_OK);
+        assert_eq!(
+            unsafe { pattern_release::<IInvokeProviderVtbl>(inv_ptr) },
+            0
+        );
+
+        // 2. IValueProvider
+        let mut val_ptr: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_ValuePatternId, &mut val_ptr) },
+            S_OK
+        );
+        assert!(!val_ptr.is_null());
+        assert_eq!(
+            unsafe { value_pattern_set_value(val_ptr, null()) },
+            E_POINTER
+        );
+        let hello = wide("hello");
+        assert_eq!(
+            unsafe { value_pattern_set_value(val_ptr, hello.as_ptr()) },
+            S_OK
+        );
+        let mut bstr: BSTR = null_mut();
+        assert_eq!(unsafe { value_pattern_get_value(val_ptr, &mut bstr) }, S_OK);
+        unsafe {
+            assert_eq!(read_bstr(bstr), "hello");
+            SysFreeString(bstr);
+        }
+        let mut is_ro: BOOL = 1;
+        assert_eq!(
+            unsafe { value_pattern_get_is_read_only(val_ptr, &mut is_ro) },
+            S_OK
+        );
+        assert_eq!(is_ro, 0);
+        assert_eq!(
+            unsafe { value_pattern_get_value(val_ptr, null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(unsafe { pattern_release::<IValueProviderVtbl>(val_ptr) }, 0);
+
+        // 3. IToggleProvider
+        let mut tog_ptr: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_TogglePatternId, &mut tog_ptr) },
+            S_OK
+        );
+        assert!(!tog_ptr.is_null());
+        let mut tstate: ToggleState = -1;
+        assert_eq!(
+            unsafe { toggle_pattern_get_toggle_state(tog_ptr, &mut tstate) },
+            S_OK
+        );
+        assert_eq!(tstate, ToggleState_Off);
+        assert_eq!(unsafe { toggle_pattern_toggle(tog_ptr) }, S_OK);
+        assert_eq!(
+            unsafe { toggle_pattern_get_toggle_state(tog_ptr, &mut tstate) },
+            S_OK
+        );
+        assert_eq!(tstate, ToggleState_On);
+        assert_eq!(
+            unsafe { pattern_release::<IToggleProviderVtbl>(tog_ptr) },
+            0
+        );
+
+        // 4. ISelectionItemProvider
+        let mut sel_ptr: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_SelectionItemPatternId, &mut sel_ptr) },
+            S_OK
+        );
+        assert!(!sel_ptr.is_null());
+        assert_eq!(unsafe { selection_item_select(sel_ptr) }, S_OK);
+        let mut is_sel: BOOL = 0;
+        assert_eq!(
+            unsafe { selection_item_get_is_selected(sel_ptr, &mut is_sel) },
+            S_OK
+        );
+        assert_eq!(is_sel, 1);
+        assert_eq!(
+            unsafe { selection_item_remove_from_selection(sel_ptr) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { selection_item_get_is_selected(sel_ptr, &mut is_sel) },
+            S_OK
+        );
+        assert_eq!(is_sel, 0);
+        assert_eq!(unsafe { selection_item_add_to_selection(sel_ptr) }, S_OK);
+        assert_eq!(
+            unsafe { selection_item_get_is_selected(sel_ptr, &mut is_sel) },
+            S_OK
+        );
+        assert_eq!(is_sel, 1);
+        let mut container: *mut core::ffi::c_void = sel_ptr;
+        assert_eq!(
+            unsafe { selection_item_get_selection_container(sel_ptr, &mut container) },
+            S_OK
+        );
+        assert!(container.is_null());
+        assert_eq!(
+            unsafe { pattern_release::<ISelectionItemProviderVtbl>(sel_ptr) },
+            0
+        );
+
+        let calls = recorded.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[0], (packed, AxAction::Press));
+        assert_eq!(calls[1], (packed, AxAction::SetValue("hello".to_owned())));
+        drop(calls);
+
+        // Simulated panic inside action hook must return E_FAIL without unwinding or poisoning.
+        snapshot.lock().unwrap().on_action = Some(Arc::new(|_, _| panic!("boom")));
+        let mut p_inv: *mut core::ffi::c_void = null_mut();
+        let mut p_val: *mut core::ffi::c_void = null_mut();
+        let mut p_tog: *mut core::ffi::c_void = null_mut();
+        let mut p_sel: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_InvokePatternId, &mut p_inv) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_ValuePatternId, &mut p_val) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_TogglePatternId, &mut p_tog) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, UIA_SelectionItemPatternId, &mut p_sel) },
+            S_OK
+        );
+        let should_not_persist = wide("mutated");
+        assert_eq!(unsafe { invoke_pattern_invoke(p_inv) }, E_FAIL);
+        assert_eq!(
+            unsafe { value_pattern_set_value(p_val, should_not_persist.as_ptr()) },
+            E_FAIL
+        );
+        assert_eq!(unsafe { toggle_pattern_toggle(p_tog) }, E_FAIL);
+        assert_eq!(unsafe { selection_item_select(p_sel) }, E_FAIL);
+        assert_eq!(snapshot.lock().unwrap().value, "hello");
+        assert_eq!(unsafe { pattern_release::<IInvokeProviderVtbl>(p_inv) }, 0);
+        assert_eq!(unsafe { pattern_release::<IValueProviderVtbl>(p_val) }, 0);
+        assert_eq!(unsafe { pattern_release::<IToggleProviderVtbl>(p_tog) }, 0);
+        assert_eq!(
+            unsafe { pattern_release::<ISelectionItemProviderVtbl>(p_sel) },
+            0
+        );
+
+        // Disabled & readonly guards return UIA_E_ELEMENTNOTENABLED.
+        {
+            let mut g = snapshot.lock().unwrap();
+            g.on_action = None;
+            g.is_enabled = false;
+        }
+        assert_eq!(
+            dispatch_uia_action(false, 42, Some(packed), None, AxAction::Press),
+            UIA_E_ELEMENTNOTENABLED as HRESULT
+        );
+
+        // Worker-thread action delivery drains via ffi::pump() on UI thread.
+        let win_id = 777u64;
+        UI.with(|ui| {
+            ui.borrow_mut().windows.insert(0x7777, win_id);
+        });
+        std::thread::spawn(move || {
+            let _ = dispatch_uia_action(true, win_id, Some(packed), None, AxAction::Press);
+        })
+        .join()
+        .unwrap();
+        let pumped = pump();
+        assert!(pumped.iter().any(|ev| {
+            ev.id == win_id
+                && matches!(
+                    ev.kind,
+                    RawKind::SemanticAction {
+                        node_id,
+                        action: AxAction::Press
+                    } if node_id == packed
+                )
+        }));
+        UI.with(|ui| {
+            ui.borrow_mut().windows.remove(&0x7777);
+        });
     }
 }

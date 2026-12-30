@@ -371,6 +371,35 @@ mod gtk_ffi {
             }
         }
 
+        /// 设置窗口或部件光标样式(`SPEC-V4-04-R1`;调用方不持有返回句柄引用)。
+        pub(crate) fn set_cursor(&self, cursor: forma_kernel::CursorIcon) {
+            if self.is_destroyed() || self.widget.is_null() {
+                return;
+            }
+            let css_name = match cursor {
+                forma_kernel::CursorIcon::Default => "default",
+                forma_kernel::CursorIcon::Pointer => "pointer",
+                forma_kernel::CursorIcon::Text => "text",
+                forma_kernel::CursorIcon::Move => "move",
+                forma_kernel::CursorIcon::Grab => "grab",
+                forma_kernel::CursorIcon::Grabbing => "grabbing",
+                forma_kernel::CursorIcon::NotAllowed => "not-allowed",
+                forma_kernel::CursorIcon::ResizeHorizontal => "ew-resize",
+                forma_kernel::CursorIcon::ResizeVertical => "ns-resize",
+            };
+            if let Ok(c_name) = CString::new(css_name) {
+                // SAFETY: `c_name` is NUL-terminated; `self.widget` is non-null and live;
+                // `gtk_widget_set_cursor` takes its own reference, so we release ours with `g_object_unref`.
+                unsafe {
+                    let gdk_cursor = gdk_cursor_new_from_name(c_name.as_ptr(), ptr::null_mut());
+                    if !gdk_cursor.is_null() {
+                        gtk_widget_set_cursor(self.widget, gdk_cursor);
+                        g_object_unref(gdk_cursor);
+                    }
+                }
+            }
+        }
+
         /// 断开所有输入信号回调并销毁窗口。
         pub(crate) fn destroy(&mut self) {
             self.disconnect_signals();
@@ -510,6 +539,12 @@ mod gtk_ffi {
 
         /// 向部件挂载事件控制器(GTK4 接管控制器引用)。
         pub fn gtk_widget_add_controller(widget: *mut GtkWidget, controller: *mut c_void);
+
+        /// 按 CSS 名称创建 `GdkCursor`。
+        pub fn gdk_cursor_new_from_name(name: *const c_char, fallback: *mut c_void) -> *mut c_void;
+
+        /// 为部件设置光标(`NULL` 恢复父级默认)。
+        pub fn gtk_widget_set_cursor(widget: *mut GtkWidget, cursor: *mut c_void);
     }
 
     #[cfg_attr(feature = "gtk", link(name = "glib-2.0"))]

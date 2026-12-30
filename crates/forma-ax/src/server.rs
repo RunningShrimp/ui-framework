@@ -322,7 +322,7 @@ impl AxServer {
             tool_spec(
                 TOOL_INSPECT_TREE,
                 "Inspect the @eN compact semantic tree (interactive anchors + semantic containers). Pass root=\"@eN\" to publish one subtree.",
-                r#"{"type":"object","properties":{"diff":{"type":"boolean"},"interactive_only":{"type":"boolean"},"root":{"type":"string"}}}"#,
+                r#"{"type":"object","properties":{"diff":{"type":"boolean"},"interactive_only":{"type":"boolean"},"root":{"type":"string"},"since_gen":{"type":"integer","minimum":0}}}"#,
                 RiskTier::ReadOnly,
             ),
             tool_spec(

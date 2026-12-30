@@ -1,22 +1,74 @@
 //! 文本/字形缓存、场景图与无障碍/事件总线/后端命令以及视觉主题门面。
 
-use forma_design::{BoxShadowSpec, FocusRingSpec};
+use forma_design::{BoxShadowSpec, FocusRingSpec, SafeAreaInsets};
 use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, ColorRole, DirtyFlags, DispatchReport,
-    EnvironmentSignal, EventPhase, EventType, FormaError, InputSource, InsertPos, Key,
+    EnvironmentSignal, EventPhase, EventType, FoldPosture, FormaError, InputSource, InsertPos, Key,
     LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer, Rect, RenderBackend,
     ResolvedMaterial, ResolvedTokenSet, Role, Stroke, SurfaceRole, TreeUpdate, UiEvent,
 };
 use forma_layout::{LeafSpan, Size, Style};
 
 use super::FrameEngine;
-use crate::bridge::{text_spans_at_scale, text_style_at_scale};
+use crate::bridge::{text_spans_at_scale, text_spec_at_scale};
 use crate::modifier::{
     CursorKind, LiveRegion, ModifierOp, ModifierTransition, RadiusSpec, VisualStateSelector,
 };
 use crate::paint::CustomPaint;
 use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
 use crate::visual::NodeTokenInfo;
+
+/// Resolve physical `(top, right, bottom, left)` root insets merging `safe_area` with any active
+/// foldable hinge crease (`SPEC-V4-04-R5`).
+///
+/// Hardware `left`/`right` edges and interior vertical-hinge tie-breaking always use physical
+/// screen coordinates (never mirrored under `LayoutDirection::Rtl`).
+#[must_use]
+pub fn resolve_effective_root_insets(
+    safe_area: SafeAreaInsets,
+    posture: FoldPosture,
+    viewport: Size<f32>,
+) -> SafeAreaInsets {
+    let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let mut out = SafeAreaInsets {
+        top: sanitize(safe_area.top),
+        right: sanitize(safe_area.right),
+        bottom: sanitize(safe_area.bottom),
+        left: sanitize(safe_area.left),
+    };
+    let Some(hinge) = posture.effective_hinge_rect(viewport.width, viewport.height) else {
+        return out;
+    };
+    const EDGE_EPS: f32 = 0.5;
+    if hinge.height >= hinge.width {
+        if hinge.x <= EDGE_EPS && hinge.x + hinge.width < viewport.width - EDGE_EPS {
+            out.left = out.left.max(hinge.x + hinge.width);
+        } else if hinge.x + hinge.width >= viewport.width - EDGE_EPS && hinge.x > EDGE_EPS {
+            out.right = out.right.max(viewport.width - hinge.x);
+        } else {
+            let leading_usable = (hinge.x - out.left).max(0.0);
+            let trailing_usable = ((viewport.width - out.right) - (hinge.x + hinge.width)).max(0.0);
+            if leading_usable >= trailing_usable {
+                out.right = out.right.max(viewport.width - hinge.x);
+            } else {
+                out.left = out.left.max(hinge.x + hinge.width);
+            }
+        }
+    } else if hinge.y <= EDGE_EPS && hinge.y + hinge.height < viewport.height - EDGE_EPS {
+        out.top = out.top.max(hinge.y + hinge.height);
+    } else if hinge.y + hinge.height >= viewport.height - EDGE_EPS && hinge.y > EDGE_EPS {
+        out.bottom = out.bottom.max(viewport.height - hinge.y);
+    } else {
+        let top_usable = (hinge.y - out.top).max(0.0);
+        let bottom_usable = ((viewport.height - out.bottom) - (hinge.y + hinge.height)).max(0.0);
+        if top_usable >= bottom_usable {
+            out.bottom = out.bottom.max(viewport.height - hinge.y);
+        } else {
+            out.top = out.top.max(hinge.y + hinge.height);
+        }
+    }
+    out
+}
 
 impl FrameEngine {
     // -----------------------------------------------------------------------
@@ -72,11 +124,11 @@ impl FrameEngine {
             self.cursors.remove(node);
             self.focusables.remove(node);
             self.focus_orders.remove(node);
-            self.ax_live_regions.remove(node);
             self.node_transitions.remove(node);
             self.when_states.remove(node);
-            self.agent_actions.remove(node);
             let _ = self.ax.unregister(node);
+            // Also drop pre-registration metadata if this node was never passed to register_ax.
+            self.ax.clear_node_metadata(node);
             self.bus.remove_node_listeners(node);
             self.input.clear_if_captured(node);
             if current_focus == Some(node) {
@@ -92,6 +144,13 @@ impl FrameEngine {
             if !self.protected_nodes.is_empty() {
                 self.bus.arm_approval_shield(self.protected_nodes.keys());
             }
+        }
+        if self
+            .last_pointer_hit
+            .is_some_and(|hit| removed.get(hit).is_some())
+        {
+            self.last_pointer_hit = None;
+            self.active_cursor = CursorKind::Default;
         }
         if self
             .last_layout_root
@@ -275,6 +334,11 @@ impl FrameEngine {
                 self.cursors.remove(node);
             }
         }
+        if let Some(hit) = self.last_pointer_hit
+            && self.is_node_within_subtree(hit, node)
+        {
+            self.active_cursor = self.effective_cursor(hit);
+        }
     }
 
     /// 查询节点自身显式光标形状。
@@ -334,11 +398,7 @@ impl FrameEngine {
 
     /// 设置或清除节点无障碍实时播报策略(`ax_live`)。
     pub fn set_ax_live(&mut self, node: NodeId, live: Option<LiveRegion>) {
-        let changed = match live {
-            Some(region) => self.ax_live_regions.insert(node, region) != Some(region),
-            None => self.ax_live_regions.remove(node).is_some(),
-        };
-        if changed {
+        if self.ax.set_live_region(node, live) {
             let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
         }
     }
@@ -346,16 +406,13 @@ impl FrameEngine {
     /// 查询节点无障碍实时播报策略。
     #[must_use]
     pub fn ax_live(&self, node: NodeId) -> Option<LiveRegion> {
-        self.ax_live_regions.get(node).copied()
+        self.ax.live_region_opt(node)
     }
 
     /// 查询全部已配置 `ax_live` 的 `(NodeId, LiveRegion)` 列表(无借用生命周期)。
     #[must_use]
     pub fn ax_live_entries(&self) -> Vec<(NodeId, LiveRegion)> {
-        let mut out = Vec::with_capacity(self.ax_live_regions.len());
-        self.ax_live_regions
-            .for_each(|node, &region| out.push((node, region)));
-        out
+        self.ax.live_region_entries()
     }
 
     /// 设置节点声明式过渡列表(空列表自动移除稀疏项)。
@@ -475,12 +532,15 @@ impl FrameEngine {
         node: NodeId,
         actions: Vec<(String, String, forma_kernel::RiskTier)>,
     ) {
-        if actions.is_empty() {
-            if self.agent_actions.remove(node).is_some() {
-                let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
-            }
-        } else {
-            self.agent_actions.insert(node, actions);
+        let converted = actions
+            .into_iter()
+            .map(|(name, description, risk)| forma_kernel::AxAgentAction {
+                name,
+                description,
+                risk,
+            })
+            .collect();
+        if self.ax.set_agent_actions(node, converted) {
             let _ = self.scene.tree.set_flags(node, DirtyFlags::SEMANTICS);
         }
     }
@@ -488,19 +548,21 @@ impl FrameEngine {
     /// 查询节点 Agent 工具动作列表(owned 副本)。
     #[must_use]
     pub fn agent_actions(&self, node: NodeId) -> Vec<(String, String, forma_kernel::RiskTier)> {
-        self.agent_actions.get(node).cloned().unwrap_or_default()
+        self.ax
+            .agent_actions(node)
+            .into_iter()
+            .map(|act| (act.name, act.description, act.risk))
+            .collect()
     }
 
     /// 查询全部已配置 Agent 工具动作的扁平列表(无借用生命周期)。
     #[must_use]
     pub fn agent_action_entries(&self) -> Vec<(NodeId, String, String, forma_kernel::RiskTier)> {
-        let mut out = Vec::new();
-        self.agent_actions.for_each(|node, list| {
-            for (name, description, risk) in list {
-                out.push((node, name.clone(), description.clone(), *risk));
-            }
-        });
-        out
+        self.ax
+            .agent_action_entries()
+            .into_iter()
+            .map(|(node, act)| (node, act.name, act.description, act.risk))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -572,12 +634,12 @@ impl FrameEngine {
         Ok(())
     }
 
-    /// 取出增量无障碍树更新(AccessKit v3)。
+    /// 取出增量无障碍树更新(AccessKit v4)。
     pub fn take_ax_tree_update(&mut self) -> Option<TreeUpdate> {
         self.ax.take_tree_update()
     }
 
-    /// 取出增量无障碍树更新并按 AccessKit v3 线格式编码。
+    /// 取出增量无障碍树更新并按 AccessKit v4 线格式编码。
     pub fn take_encoded_ax_update(&mut self) -> Option<Vec<u8>> {
         let update = self.ax.take_tree_update()?;
         Some(crate::accesskit_wire::encode_tree_update(&update, &self.ax))
@@ -897,6 +959,72 @@ impl FrameEngine {
         Ok(())
     }
 
+    /// Update live safe-area insets (including IME keyboard inset) and mark layout dirty if changed.
+    /// Normalizes `-0.0` to `+0.0`; rejects negative or non-finite values without mutating prior state.
+    pub fn set_safe_area(&mut self, insets: SafeAreaInsets) -> Result<(), FormaError> {
+        let normalized = insets.validated_normalized()?;
+        if self.safe_area != normalized {
+            self.safe_area = normalized;
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    /// Read the current raw live safe-area insets (`Copy`, flat).
+    #[must_use]
+    pub const fn safe_area(&self) -> SafeAreaInsets {
+        self.safe_area
+    }
+
+    /// Update foldable posture and optional hinge rectangle; normalizes `-0.0` and zero-area rects,
+    /// and marks layout dirty only when the effective posture changes. Rejects non-finite or
+    /// negative-size `hinge_rect` without mutating prior state.
+    pub fn set_fold_posture(&mut self, posture: FoldPosture) -> Result<(), FormaError> {
+        posture.validate()?;
+        let canonical = posture.canonicalized();
+        let prev_eff = (
+            self.fold_posture.is_foldable,
+            self.fold_posture.state,
+            self.fold_posture
+                .effective_hinge_rect(self.viewport.width, self.viewport.height),
+        );
+        let next_eff = (
+            canonical.is_foldable,
+            canonical.state,
+            canonical.effective_hinge_rect(self.viewport.width, self.viewport.height),
+        );
+        self.fold_posture = canonical;
+        if prev_eff != next_eff {
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    /// Read the current canonicalized foldable posture (`Copy`, flat).
+    #[must_use]
+    pub const fn fold_posture(&self) -> FoldPosture {
+        self.fold_posture
+    }
+
+    /// Return the active viewport-intersecting hinge rect, or `None` when absent/zero-area/closed/full.
+    #[must_use]
+    pub fn effective_hinge_rect(&self) -> Option<Rect> {
+        self.fold_posture
+            .effective_hinge_rect(self.viewport.width, self.viewport.height)
+    }
+
+    /// Return the merged `(top, right, bottom, left)` insets injected into root layout this frame.
+    #[must_use]
+    pub fn effective_root_insets(&self) -> SafeAreaInsets {
+        resolve_effective_root_insets(self.safe_area, self.fold_posture, self.viewport)
+    }
+
+    /// Read a node's `(left, top)` content inset from the current `GeometryIndex`.
+    #[must_use]
+    pub fn content_inset(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.geometry.get(node).map(|entry| entry.content_inset)
+    }
+
     // -----------------------------------------------------------------------
     // 文本与编辑服务命令
     // -----------------------------------------------------------------------
@@ -924,6 +1052,7 @@ impl FrameEngine {
     /// 设置叶子是否多行编辑。
     pub fn set_leaf_multiline(&mut self, node: NodeId, multiline: bool) {
         self.scene.set_leaf_multiline(node, multiline);
+        self.editor.bump_revision();
     }
 
     /// 设置富文本叶子载荷(保留既有 `multiline` 属性, SPEC-02-R2.5)。
@@ -976,9 +1105,17 @@ impl FrameEngine {
             if available <= 0.0 {
                 continue;
             }
-            let spec = text_style_at_scale(leaf, self.visual.adaptive_env.text_scale);
-            let measured = self.text.measure(&leaf.content, &spec, Some(available));
-            if (measured.height - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
+            let spec = text_spec_at_scale(leaf, self.visual.adaptive_env.text_scale);
+            let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
+                spec.scale_factor
+            } else {
+                1.0
+            };
+            let span_specs = text_spans_at_scale(leaf, self.visual.adaptive_env.text_scale);
+            let measured =
+                self.text
+                    .measure_spec_rich(&leaf.content, &spec, &span_specs, Some(available));
+            if (measured.height / dpr - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
                 return true;
             }
         }
@@ -999,8 +1136,54 @@ impl FrameEngine {
         self.editor.text_backgrounds.clear();
         self.editor.text_underlines.clear();
         self.editor.registered_font_ids.clear();
+        self.editor.bump_revision();
         self.cache.clear();
         self.scene.mark_structure_dirty();
+    }
+
+    /// Update BiDi base direction and optional BCP 47 locale on a leaf text node (`SPEC-V4-05-R1`).
+    ///
+    /// Returns `true` iff the node exists and either `direction` or `locale` changed.
+    pub fn set_leaf_text_bidi(
+        &mut self,
+        node: NodeId,
+        direction: forma_layout::LeafTextDirection,
+        locale: Option<String>,
+    ) -> bool {
+        let changed = match self.scene.leaf_texts.get_mut(node) {
+            Some(leaf) if leaf.direction != direction || leaf.locale != locale => {
+                leaf.direction = direction;
+                leaf.locale = locale;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.scene.mark_layout_node_dirty(node);
+            let _ = self.scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        }
+        changed
+    }
+
+    /// Prewarm the shape cache using [`forma_text::GlyphRenderConfig`] (`SPEC-V4-05-R1`).
+    ///
+    /// `antialias` and `subpixel_positioning` are reserved no-ops in the current CPU/shape-cache
+    /// backend. Returns the number of printable ASCII entries prewarmed.
+    pub fn apply_glyph_config(&mut self, config: &forma_text::GlyphRenderConfig) -> usize {
+        self.text.prewarm_ascii(config)
+    }
+
+    /// Snapshot CPU/scene memory watermarks and last-frame timing for HUDs (`SPEC-V4-05-R1`).
+    #[must_use]
+    pub fn host_diagnostics(&self, render_level: u8) -> super::HostDiagnostics {
+        let watermark = self.memory_watermark();
+        super::HostDiagnostics {
+            backend: watermark.backend,
+            pixel_buffer_bytes: watermark.pixel_buffer_bytes,
+            retained_scene_bytes: watermark.retained_scene_bytes,
+            last_frame_us: self.telemetry().frame_last_ns() / 1_000,
+            render_level,
+        }
     }
 
     /// 返回渲染后端字体字节注册失败累计次数（诊断面，不静默吞错）。
@@ -1076,13 +1259,24 @@ impl FrameEngine {
             let x = geom.world_rect.x + geom.content_inset.0;
             let y = geom.world_rect.y + geom.content_inset.1;
             let available = geom.content_width;
-            let spec = text_style_at_scale(leaf, text_scale);
+            let spec = text_spec_at_scale(leaf, text_scale);
+            let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
+                spec.scale_factor
+            } else {
+                1.0
+            };
             let span_specs = text_spans_at_scale(leaf, text_scale);
             let key = GlyphCacheKey {
                 content: leaf.content.clone(),
                 font_size_bits: leaf.font_size.to_bits(),
                 font_weight: leaf.weight,
+                italic: leaf.italic,
                 line_height_bits: leaf.line_height_px.map(f32::to_bits),
+                align: leaf.align,
+                max_lines: leaf.max_lines,
+                overflow: leaf.overflow,
+                font_family: leaf.font_family.clone(),
+                scale_factor_bits: dpr.to_bits(),
                 spans: leaf.spans.iter().map(CachedSpanKey::from_span).collect(),
                 text_scale_bits: text_scale.to_bits(),
                 x_bits: x.to_bits(),
@@ -1111,16 +1305,55 @@ impl FrameEngine {
                 }
             } else {
                 self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
+                self.editor.bump_revision();
                 self.editor.glyph_runs.remove(node);
                 self.editor.text_backgrounds.remove(node);
                 self.editor.text_underlines.remove(node);
-                let shaped = self.text.shape_glyph_runs(
+                let shape_origin = if (dpr - 1.0).abs() > f32::EPSILON {
+                    (0.0, 0.0)
+                } else {
+                    (x, y)
+                };
+                let mut shaped = self.text.shape_glyph_runs_spec(
                     &leaf.content,
                     &spec,
                     &span_specs,
                     Some(available),
-                    (x, y),
+                    shape_origin,
                 );
+                if (dpr - 1.0).abs() > f32::EPSILON {
+                    // `parley` lays out in physical px (`dpr * dp`), while `forma-render` consumes
+                    // `SceneItem::GlyphRun` in logical dp anchored at `(x, y)`.
+                    for s in &mut shaped.runs {
+                        s.run.font_size /= dpr;
+                        for g in &mut s.run.glyphs {
+                            g.x = x + g.x / dpr;
+                            g.y = y + g.y / dpr;
+                        }
+                        s.bounds = Rect {
+                            x: x + s.bounds.x / dpr,
+                            y: y + s.bounds.y / dpr,
+                            width: s.bounds.width / dpr,
+                            height: s.bounds.height / dpr,
+                        };
+                    }
+                    for (r, _) in &mut shaped.backgrounds {
+                        *r = Rect {
+                            x: x + r.x / dpr,
+                            y: y + r.y / dpr,
+                            width: r.width / dpr,
+                            height: r.height / dpr,
+                        };
+                    }
+                    for (r, _) in &mut shaped.underlines {
+                        *r = Rect {
+                            x: x + r.x / dpr,
+                            y: y + r.y / dpr,
+                            width: r.width / dpr,
+                            height: r.height / dpr,
+                        };
+                    }
+                }
                 let mut runs = Vec::with_capacity(shaped.runs.len());
                 for s in shaped.runs {
                     let font_id = s.run.font_id;
@@ -1155,7 +1388,7 @@ impl FrameEngine {
                 self.editor.glyph_keys.insert(node, key);
             }
             if let Some(&(sel_start, sel_end)) = self.editor.selection.get(node) {
-                let rects = self.text.selection_rects(
+                let rects = self.text.selection_rects_spec(
                     &leaf.content,
                     &spec,
                     &span_specs,
@@ -1169,34 +1402,38 @@ impl FrameEngine {
                         rects
                             .into_iter()
                             .map(|r| Rect {
-                                x: x + r.x,
-                                y: y + r.y,
-                                width: r.width,
-                                height: r.height,
+                                x: x + r.x / dpr,
+                                y: y + r.y / dpr,
+                                width: r.width / dpr,
+                                height: r.height / dpr,
                             })
                             .collect(),
                     );
                 }
             }
             if let Some(&index) = self.editor.caret.get(node)
-                && let Some(r) =
-                    self.text
-                        .caret_rect(&leaf.content, &spec, &span_specs, Some(available), index)
+                && let Some(r) = self.text.caret_rect_spec(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    index,
+                )
             {
                 self.editor.caret_rects.insert(
                     node,
                     Rect {
-                        x: x + r.x,
-                        y: y + r.y,
-                        width: r.width,
-                        height: r.height,
+                        x: x + r.x / dpr,
+                        y: y + r.y / dpr,
+                        width: r.width / dpr,
+                        height: r.height / dpr,
                     },
                 );
             }
         }
     }
 
-    fn focused_text_target(&self) -> Option<NodeId> {
+    pub(super) fn focused_text_target(&self) -> Option<NodeId> {
         self.ax.focus().and_then(|n| {
             self.editor
                 .text_edit_target(&self.scene.tree, &self.ax, &self.scene, n)
@@ -1231,8 +1468,71 @@ impl FrameEngine {
         self.editor.clear_caret(node);
         self.scene.mark_geometry_dirty();
     }
-    /// 处理文本编辑按键。
+    /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x`)。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
+        if matches!(key, Key::ArrowUp | Key::ArrowDown) {
+            let Some(leaf) = self.scene.leaf_texts.get(node).cloned() else {
+                return false;
+            };
+            if leaf.content.is_empty() {
+                return false;
+            }
+            let Some(geom) = self.geometry.get(node) else {
+                return false;
+            };
+            let available = geom.content_width;
+            let text_scale = self.visual.adaptive_env.text_scale;
+            let spec = text_spec_at_scale(&leaf, text_scale);
+            let span_specs = text_spans_at_scale(&leaf, text_scale);
+            let len = leaf.content.len();
+            let current = self.editor.caret.get(node).copied().unwrap_or(0).min(len);
+            let Some(cr) = self.text.caret_rect_spec(
+                &leaf.content,
+                &spec,
+                &span_specs,
+                Some(available),
+                current,
+            ) else {
+                return false;
+            };
+            let tx = self
+                .editor
+                .preferred_caret_x
+                .get(node)
+                .copied()
+                .unwrap_or(cr.x);
+            let up = matches!(key, Key::ArrowUp);
+            let measured_height = self
+                .text
+                .measure_spec_rich(&leaf.content, &spec, &span_specs, Some(available))
+                .height;
+            let ty = if up {
+                cr.y - cr.height * 0.5
+            } else {
+                cr.y + cr.height * 1.5
+            };
+            let next = if up && cr.y <= 0.5 {
+                0
+            } else if !up && ty >= measured_height {
+                len
+            } else {
+                self.text
+                    .closest_byte_index_spec(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        tx,
+                        ty,
+                    )
+                    .unwrap_or(current)
+            };
+            self.editor.preferred_caret_x.insert(node, tx);
+            self.editor
+                .move_caret_to(node, len, current, next, shift, true);
+            self.scene.mark_geometry_dirty();
+            return true;
+        }
         let consumed = self
             .editor
             .apply_text_key(&mut self.scene, node, key, shift);
@@ -1240,6 +1540,185 @@ impl FrameEngine {
             self.scene.mark_geometry_dirty();
         }
         consumed
+    }
+
+    /// 全选指定文本节点内容。
+    pub fn select_all_text(&mut self, node: NodeId) -> bool {
+        let ok = self.editor.select_all(&self.scene, node);
+        if ok {
+            self.scene.mark_geometry_dirty();
+        }
+        ok
+    }
+
+    /// 全选当前焦点文本节点内容。
+    pub fn select_all_text_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::select_all_text)
+    }
+
+    /// 复制指定文本节点选区为 [`forma_kernel::ClipboardPayload`]。
+    pub fn copy_text_selection(&mut self, node: NodeId) -> Option<forma_kernel::ClipboardPayload> {
+        self.editor.copy_selection(&self.scene, node)
+    }
+
+    /// 复制当前焦点文本节点选区为 [`forma_kernel::ClipboardPayload`]。
+    pub fn copy_text_selection_to_focus(&mut self) -> Option<forma_kernel::ClipboardPayload> {
+        let node = self.focused_text_target()?;
+        self.copy_text_selection(node)
+    }
+
+    /// 剪切指定文本节点选区(单撤销步)并返回 [`forma_kernel::ClipboardPayload`]。
+    pub fn cut_text_selection(&mut self, node: NodeId) -> Option<forma_kernel::ClipboardPayload> {
+        let payload = self.editor.cut_selection(&mut self.scene, node)?;
+        self.scene.mark_geometry_dirty();
+        Some(payload)
+    }
+
+    /// 剪切当前焦点文本节点选区并返回 [`forma_kernel::ClipboardPayload`]。
+    pub fn cut_text_selection_to_focus(&mut self) -> Option<forma_kernel::ClipboardPayload> {
+        let node = self.focused_text_target()?;
+        self.cut_text_selection(node)
+    }
+
+    /// 将经 `validate()` 校验的 [`forma_kernel::ClipboardPayload`] 粘贴至指定节点。
+    pub fn paste_text_payload(
+        &mut self,
+        node: NodeId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> bool {
+        let ok = self.editor.paste_payload(&mut self.scene, node, payload);
+        if ok {
+            self.scene.mark_geometry_dirty();
+        }
+        ok
+    }
+
+    /// 将经 `validate()` 校验的 [`forma_kernel::ClipboardPayload`] 粘贴至焦点文本节点。
+    pub fn paste_text_payload_to_focus(
+        &mut self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> bool {
+        let Some(node) = self.focused_text_target() else {
+            return false;
+        };
+        self.paste_text_payload(node, payload)
+    }
+
+    /// 同步引擎内剪贴板回退缓存(如宿主从 OS `OsShellBridge::read_clipboard_payload` 注入)。
+    pub fn set_text_clipboard(&mut self, payload: forma_kernel::ClipboardPayload) {
+        self.editor.clipboard = Some(payload);
+    }
+
+    /// 返回当前引擎内剪贴板载荷副本。
+    #[must_use]
+    pub fn text_clipboard(&self) -> Option<forma_kernel::ClipboardPayload> {
+        self.editor.clipboard.clone()
+    }
+
+    /// 排空待刷出至 OS `OsShellBridge::write_clipboard_payload` 的剪贴板载荷。
+    pub fn drain_pending_clipboard_write(&mut self) -> Option<forma_kernel::ClipboardPayload> {
+        self.editor.pending_clipboard_write.take()
+    }
+
+    /// 对当前焦点文本节点执行词级跳转(`Ctrl/Alt + ArrowLeft/ArrowRight`)。
+    pub fn apply_word_key_to_focus(&mut self, forward: bool, shift: bool) -> bool {
+        self.with_focused_editor(|s, n| {
+            let ok = s.editor.apply_word_key(&s.scene, n, forward, shift);
+            if ok {
+                s.scene.mark_geometry_dirty();
+            }
+            ok
+        })
+    }
+
+    /// 对当前焦点文本节点执行词级删除(`Ctrl/Alt + Backspace/Delete`,单撤销步)。
+    pub fn delete_word_to_focus(&mut self, forward: bool) -> bool {
+        self.with_focused_editor(|s, n| {
+            let ok = s.editor.delete_word(&mut s.scene, n, forward);
+            if ok {
+                s.scene.mark_geometry_dirty();
+            }
+            ok
+        })
+    }
+
+    /// 按世界坐标拖拽选择文本(`extend == false` 设定锚点与光标;`true` 扩展选区)。
+    pub fn drag_select_text(
+        &mut self,
+        node: NodeId,
+        world_x: f32,
+        world_y: f32,
+        extend: bool,
+    ) -> bool {
+        let target = if self.scene.leaf_texts.get(node).is_some() {
+            node
+        } else {
+            let Some(t) =
+                self.editor
+                    .text_edit_target(&self.scene.tree, &self.ax, &self.scene, node)
+            else {
+                return false;
+            };
+            t
+        };
+        let Some(byte_idx) = self.closest_text_byte_index(target, world_x, world_y) else {
+            return false;
+        };
+        let Some(len) = self.scene.leaf_texts.get(target).map(|l| l.content.len()) else {
+            return false;
+        };
+        let current = self.editor.caret.get(target).copied().unwrap_or(0).min(len);
+        self.editor
+            .move_caret_to(target, len, current, byte_idx, extend, false);
+        self.scene.mark_geometry_dirty();
+        true
+    }
+
+    /// Compute the revision key for the focused IME hit-test snapshot.
+    pub(crate) fn ime_hit_test_cache_key(&self) -> Option<super::ImeHitTestCacheKey> {
+        let node = self.focused_text_target()?;
+        let geom = self.geometry.get(node)?;
+        let origin_x = geom.world_rect.x + geom.content_inset.0;
+        let origin_y = geom.world_rect.y + geom.content_inset.1;
+        let available = geom.content_width;
+        let text_scale = self.visual.adaptive_env.text_scale;
+        Some((
+            node,
+            self.editor.edit_revision,
+            origin_x.to_bits(),
+            origin_y.to_bits(),
+            available.to_bits(),
+            text_scale.to_bits(),
+        ))
+    }
+
+    /// Return the cached or freshly built [`super::ImeHitTestSnapshot`] for the focused text leaf.
+    pub fn focused_ime_hit_test_snapshot(&mut self) -> Option<super::ImeHitTestSnapshot> {
+        let key = self.ime_hit_test_cache_key()?;
+        if let Some((cached_key, cached_snap)) = &self.cached_ime_hit_test
+            && *cached_key == key
+        {
+            return Some(cached_snap.clone());
+        }
+        let node = key.0;
+        let leaf = self.scene.leaf_texts.get(node)?.clone();
+        let geom = self.geometry.get(node)?;
+        let origin_x = geom.world_rect.x + geom.content_inset.0;
+        let origin_y = geom.world_rect.y + geom.content_inset.1;
+        let available = geom.content_width;
+        let text_scale = self.visual.adaptive_env.text_scale;
+        let spec = text_spec_at_scale(&leaf, text_scale);
+        let span_specs = text_spans_at_scale(&leaf, text_scale);
+        let lines =
+            self.text
+                .ime_hit_test_lines(&leaf.content, &spec, &span_specs, Some(available));
+        let snap = super::ImeHitTestSnapshot {
+            origin_x,
+            origin_y,
+            lines,
+        };
+        self.cached_ime_hit_test = Some((key, snap.clone()));
+        Some(snap)
     }
     /// 在文本节点插入字符。
     pub fn insert_text(&mut self, node: NodeId, text: &str) -> bool {
@@ -1327,6 +1806,115 @@ impl FrameEngine {
         let node = self.focused_text_target()?;
         let rect = self.editor.caret_rects.get(node).copied()?;
         Some((node, rect))
+    }
+
+    /// Owned selection rectangles (world coordinates) for `node`; empty if none.
+    #[must_use]
+    pub fn selection_rects(&self, node: NodeId) -> Vec<Rect> {
+        self.editor
+            .selection_rects
+            .get(node)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Focused `TextInput` geometry snapshot, or `None` when no text input is focused.
+    ///
+    /// When `editor.caret_rects.get(node)` is `None` (empty `""` text or unset caret),
+    /// computes a fallback caret via `TextEngine::caret_rect` or `caret_rect_for_empty`,
+    /// translated into world coordinates.
+    #[must_use]
+    pub fn focused_text_geometry(&mut self) -> Option<super::FocusedTextGeometry> {
+        let node = self.focused_text_target()?;
+        let leaf = self.scene.leaf_texts.get(node)?.clone();
+        let caret_byte = self.editor.caret.get(node).copied();
+        let selection = self.editor.selection.get(node).copied();
+        let selection_rects = self
+            .editor
+            .selection_rects
+            .get(node)
+            .cloned()
+            .unwrap_or_default();
+        let caret_rect = self.editor.caret_rects.get(node).copied().or_else(|| {
+            let geom = self.geometry.get(node)?;
+            let x = geom.world_rect.x + geom.content_inset.0;
+            let y = geom.world_rect.y + geom.content_inset.1;
+            let available = geom.content_width;
+            let text_scale = self.visual.adaptive_env.text_scale;
+            let spec = text_spec_at_scale(&leaf, text_scale);
+            let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
+                spec.scale_factor
+            } else {
+                1.0
+            };
+            let span_specs = text_spans_at_scale(&leaf, text_scale);
+            let local = self
+                .text
+                .caret_rect_spec(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    caret_byte.unwrap_or(0),
+                )
+                .unwrap_or_else(|| self.text.caret_rect_for_empty(&spec));
+            Some(Rect {
+                x: x + local.x / dpr,
+                y: y + local.y / dpr,
+                width: local.width / dpr,
+                height: local.height / dpr,
+            })
+        });
+        Some(super::FocusedTextGeometry {
+            node,
+            text: leaf.content,
+            caret_byte,
+            caret_rect,
+            selection,
+            selection_rects,
+        })
+    }
+
+    /// Hit-test a world-space point `(world_x, world_y)` inside `node`'s text layout.
+    ///
+    /// Resolves `Role::TextInput` containers via `text_edit_target` when `node` does not
+    /// directly hold a leaf text payload.
+    pub fn closest_text_byte_index(
+        &mut self,
+        node: NodeId,
+        world_x: f32,
+        world_y: f32,
+    ) -> Option<usize> {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return None;
+        }
+        let target = if self.scene.leaf_texts.get(node).is_some() {
+            node
+        } else {
+            self.editor
+                .text_edit_target(&self.scene.tree, &self.ax, &self.scene, node)?
+        };
+        let leaf = self.scene.leaf_texts.get(target)?.clone();
+        let geom = self.geometry.get(target)?;
+        let origin_x = geom.world_rect.x + geom.content_inset.0;
+        let origin_y = geom.world_rect.y + geom.content_inset.1;
+        let available = geom.content_width;
+        let text_scale = self.visual.adaptive_env.text_scale;
+        let spec = text_spec_at_scale(&leaf, text_scale);
+        let dpr = if spec.scale_factor.is_finite() && spec.scale_factor > 0.0 {
+            spec.scale_factor
+        } else {
+            1.0
+        };
+        let span_specs = text_spans_at_scale(&leaf, text_scale);
+        self.text.closest_byte_index_spec(
+            &leaf.content,
+            &spec,
+            &span_specs,
+            Some(available),
+            (world_x - origin_x) * dpr,
+            (world_y - origin_y) * dpr,
+        )
     }
 }
 

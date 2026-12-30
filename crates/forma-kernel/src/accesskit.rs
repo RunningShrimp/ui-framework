@@ -300,13 +300,86 @@ pub struct TreeUpdate {
     pub focus: Option<NodeId>,
 }
 
-/// 节点间无障碍语义关系(WAI-ARIA / AccessKit 最小闭集)。
+/// Accessibility live-region announcement policy (`SPEC-V4-06-R4`, `no_std + alloc`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
+pub enum LiveRegion {
+    /// Suppress live announcements.
+    #[default]
+    Off = 0,
+    /// Announce politely when the screen reader is idle (`aria-live="polite"`).
+    Polite = 1,
+    /// Interrupt current speech immediately (`aria-live="assertive"`).
+    Assertive = 2,
+}
+
+impl LiveRegion {
+    /// Stable wire discriminant (`Off=0`, `Polite=1`, `Assertive=2`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire discriminant; returns `None` outside `0..=2`.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Off),
+            1 => Some(Self::Polite),
+            2 => Some(Self::Assertive),
+            _ => None,
+        }
+    }
+}
+
+/// 节点间无障碍语义关系(WAI-ARIA / AccessKit,`SPEC-V4-06-R4`)。
+/// 既有判别值 0/1 保持稳定;`LabelledBy` 与 `Controls` 追加在 2/3。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(u8)]
 pub enum AxRelation {
     /// 补充说明节点(`aria-describedby`)。
-    DescribedBy,
+    DescribedBy = 0,
     /// 校验错误消息节点(`aria-errormessage`)。
-    ErrorMessage,
+    ErrorMessage = 1,
+    /// 标签引用节点(`aria-labelledby`)。
+    LabelledBy = 2,
+    /// 受控目标节点(`aria-controls`)。
+    Controls = 3,
+}
+
+impl AxRelation {
+    /// Total number of defined relation discriminants.
+    pub const COUNT: usize = 4;
+
+    /// Stable wire discriminant (`0..=3`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire discriminant; returns `None` outside `0..=3`.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DescribedBy),
+            1 => Some(Self::ErrorMessage),
+            2 => Some(Self::LabelledBy),
+            3 => Some(Self::Controls),
+            _ => None,
+        }
+    }
+}
+
+/// Owned agent-action metadata stored alongside a semantic node (`SPEC-V4-06-R4`).
+/// Named `AxAgentAction` to avoid colliding with `forma_ax::AgentActionSpec`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxAgentAction {
+    /// Action identifier.
+    pub name: String,
+    /// Human-readable description.
+    pub description: String,
+    /// Risk tier governing HITL enforcement.
+    pub risk: crate::extension::RiskTier,
 }
 
 /// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
@@ -316,6 +389,8 @@ pub enum AxRelation {
 pub struct AccessibilityTree {
     entries: alloc::collections::BTreeMap<NodeId, AxEntry>,
     relations: alloc::collections::BTreeMap<(NodeId, AxRelation), NodeId>,
+    live_regions: alloc::collections::BTreeMap<NodeId, LiveRegion>,
+    agent_actions: alloc::collections::BTreeMap<NodeId, Vec<AxAgentAction>>,
     changed: alloc::collections::BTreeSet<NodeId>,
     removed: alloc::collections::BTreeSet<NodeId>,
     focus: Option<NodeId>,
@@ -379,6 +454,8 @@ impl AccessibilityTree {
             }
             true
         });
+        self.live_regions.remove(&node);
+        self.agent_actions.remove(&node);
         if self.focus == Some(node) {
             self.focus = None;
             self.focus_dirty = true;
@@ -415,6 +492,114 @@ impl AccessibilityTree {
     #[must_use]
     pub fn relation(&self, node: NodeId, rel: AxRelation) -> Option<NodeId> {
         self.relations.get(&(node, rel)).copied()
+    }
+
+    /// 读取指定节点的全部出向语义关系(按 [`AxRelation`] 判别值严格升序)。
+    #[must_use]
+    pub fn relations_of(&self, node: NodeId) -> Vec<(AxRelation, NodeId)> {
+        self.relations
+            .range((node, AxRelation::DescribedBy)..=(node, AxRelation::Controls))
+            .map(|(&(_, rel), &target)| (rel, target))
+            .collect()
+    }
+
+    /// 设置或清除节点实时播报策略(`Some(Off)` 与 `None` 等价,保持稀疏映射紧凑)。
+    /// 允许在 `register` 之前调用以兼容 IR 预登记路径。
+    pub fn set_live_region(&mut self, node: NodeId, live: Option<LiveRegion>) -> bool {
+        let changed = match live {
+            Some(region) if region != LiveRegion::Off => {
+                self.live_regions.insert(node, region) != Some(region)
+            }
+            _ => self.live_regions.remove(&node).is_some(),
+        };
+        if changed && self.entries.contains_key(&node) {
+            self.changed.insert(node);
+        }
+        changed
+    }
+
+    /// 查询节点实时播报策略(未配置返回 [`LiveRegion::Off`])。
+    #[must_use]
+    pub fn live_region(&self, node: NodeId) -> LiveRegion {
+        self.live_regions
+            .get(&node)
+            .copied()
+            .unwrap_or(LiveRegion::Off)
+    }
+
+    /// 查询节点显式配置的实时播报策略(保持 `FrameEngine::ax_live` 可选语义)。
+    #[must_use]
+    pub fn live_region_opt(&self, node: NodeId) -> Option<LiveRegion> {
+        self.live_regions.get(&node).copied()
+    }
+
+    /// 返回全部已配置实时播报策略的 `(NodeId, LiveRegion)` 排序快照。
+    #[must_use]
+    pub fn live_region_entries(&self) -> Vec<(NodeId, LiveRegion)> {
+        self.live_regions.iter().map(|(&n, &r)| (n, r)).collect()
+    }
+
+    /// 已配置非 `Off` 实时播报策略的节点数。
+    #[must_use]
+    pub fn live_region_count(&self) -> usize {
+        self.live_regions.len()
+    }
+
+    /// 设置或清除节点的 Agent 工具动作元数据(空列表移除条目)。
+    /// 允许在 `register` 之前调用以兼容 IR 预登记路径。
+    pub fn set_agent_actions(&mut self, node: NodeId, actions: Vec<AxAgentAction>) -> bool {
+        let changed = if actions.is_empty() {
+            self.agent_actions.remove(&node).is_some()
+        } else {
+            self.agent_actions.insert(node, actions).as_ref() != self.agent_actions.get(&node)
+        };
+        if changed && self.entries.contains_key(&node) {
+            self.changed.insert(node);
+        }
+        changed
+    }
+
+    /// 读取节点的 Agent 工具动作元数据(owned 副本)。
+    #[must_use]
+    pub fn agent_actions(&self, node: NodeId) -> Vec<AxAgentAction> {
+        self.agent_actions.get(&node).cloned().unwrap_or_default()
+    }
+
+    /// 返回全部已配置 Agent 工具动作的扁平排序快照。
+    #[must_use]
+    pub fn agent_action_entries(&self) -> Vec<(NodeId, AxAgentAction)> {
+        let mut out = Vec::new();
+        for (&node, list) in &self.agent_actions {
+            for act in list {
+                out.push((node, act.clone()));
+            }
+        }
+        out
+    }
+
+    /// 至少配置了一条 Agent 工具动作的节点数。
+    #[must_use]
+    pub fn agent_action_count(&self) -> usize {
+        self.agent_actions.len()
+    }
+
+    /// 清理节点关联的侧表元数据(`live_regions`/`agent_actions`/`relations`)而不写入 `removed`。
+    pub fn clear_node_metadata(&mut self, node: NodeId) {
+        self.live_regions.remove(&node);
+        self.agent_actions.remove(&node);
+        let changed = &mut self.changed;
+        self.relations.retain(|&(src, _), &mut dst| {
+            if src == node {
+                return false;
+            }
+            if dst == node {
+                if self.entries.contains_key(&src) {
+                    changed.insert(src);
+                }
+                return false;
+            }
+            true
+        });
     }
 
     /// 发布节点布局矩形镜像(ADR-010):未注册节点报
@@ -627,6 +812,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::RiskTier;
     use alloc::format;
     use alloc::vec;
 
@@ -985,5 +1171,100 @@ mod tests {
         tree.set_relation(input, AxRelation::DescribedBy, None)
             .unwrap();
         assert_eq!(tree.relation(input, AxRelation::DescribedBy), None);
+    }
+
+    #[test]
+    fn live_region_relations_and_agent_actions_roundtrip_and_cleanup() {
+        assert_eq!(LiveRegion::default(), LiveRegion::Off);
+        assert_eq!(
+            LiveRegion::from_u8(LiveRegion::Off.as_u8()),
+            Some(LiveRegion::Off)
+        );
+        assert_eq!(
+            LiveRegion::from_u8(LiveRegion::Polite.as_u8()),
+            Some(LiveRegion::Polite)
+        );
+        assert_eq!(
+            LiveRegion::from_u8(LiveRegion::Assertive.as_u8()),
+            Some(LiveRegion::Assertive)
+        );
+        assert_eq!(LiveRegion::from_u8(3), None);
+
+        assert_eq!(AxRelation::COUNT, 4);
+        assert_eq!(AxRelation::DescribedBy.as_u8(), 0);
+        assert_eq!(AxRelation::ErrorMessage.as_u8(), 1);
+        assert_eq!(AxRelation::LabelledBy.as_u8(), 2);
+        assert_eq!(AxRelation::Controls.as_u8(), 3);
+        assert_eq!(AxRelation::from_u8(4), None);
+
+        let mut tree = AccessibilityTree::default();
+        let btn = nid(10, 1);
+        let lbl = nid(11, 1);
+        let desc = nid(12, 1);
+        let err = nid(13, 1);
+        let panel = nid(14, 1);
+
+        // Pre-registration metadata (matching ir.rs SetModifiers before register_ax) must persist.
+        assert!(!tree.set_live_region(btn, Some(LiveRegion::Off)));
+        assert!(tree.set_live_region(btn, Some(LiveRegion::Assertive)));
+        let action = AxAgentAction {
+            name: String::from("export"),
+            description: String::from("导出报告"),
+            risk: RiskTier::Destructive,
+        };
+        assert!(tree.set_agent_actions(btn, vec![action.clone()]));
+
+        tree.register(btn, Role::Button, "保存").unwrap();
+        tree.register(lbl, Role::Text, "标签").unwrap();
+        tree.register(desc, Role::Text, "说明").unwrap();
+        tree.register(err, Role::Text, "错误").unwrap();
+        tree.register(panel, Role::TabPanel, "面板").unwrap();
+
+        assert_eq!(tree.live_region(btn), LiveRegion::Assertive);
+        assert_eq!(tree.live_region_opt(btn), Some(LiveRegion::Assertive));
+        assert_eq!(tree.live_region_count(), 1);
+        assert_eq!(tree.agent_actions(btn), vec![action]);
+        assert_eq!(tree.agent_action_count(), 1);
+
+        // Insert out of order; relations_of must return strictly ascending discriminant order.
+        tree.set_relation(btn, AxRelation::Controls, Some(panel))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::LabelledBy, Some(lbl))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::ErrorMessage, Some(err))
+            .unwrap();
+        tree.set_relation(btn, AxRelation::DescribedBy, Some(desc))
+            .unwrap();
+        assert_eq!(
+            tree.relations_of(btn),
+            vec![
+                (AxRelation::DescribedBy, desc),
+                (AxRelation::ErrorMessage, err),
+                (AxRelation::LabelledBy, lbl),
+                (AxRelation::Controls, panel),
+            ]
+        );
+
+        tree.unregister(btn).unwrap();
+        assert_eq!(tree.live_region(btn), LiveRegion::Off);
+        assert_eq!(tree.live_region_count(), 0);
+        assert!(tree.agent_actions(btn).is_empty());
+        assert_eq!(tree.agent_action_count(), 0);
+        assert!(tree.relations_of(btn).is_empty());
+
+        // Pre-registration metadata on a never-registered node is cleared cleanly.
+        let orphan = nid(99, 3);
+        assert!(tree.set_live_region(orphan, Some(LiveRegion::Polite)));
+        assert!(tree.set_agent_actions(
+            orphan,
+            vec![AxAgentAction {
+                name: String::from("ping"),
+                description: String::from("ok"),
+                risk: RiskTier::ReadOnly,
+            }]
+        ));
+        tree.clear_node_metadata(orphan);
+        assert_eq!(tree.live_region_count(), 0);
+        assert_eq!(tree.agent_action_count(), 0);
     }
 }

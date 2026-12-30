@@ -36,7 +36,13 @@ pub struct IosSurface {
     #[cfg(feature = "gpu")]
     gpu_backend: Option<forma_render::GpuWindowBackend>,
     #[cfg(feature = "gpu")]
+    gpu_recovery_gen: u64,
+    #[cfg(feature = "gpu")]
     gpu_size: (u16, u16),
+    #[cfg(feature = "gpu")]
+    gpu_fallback_cpu: bool,
+    #[cfg(feature = "gpu")]
+    consecutive_gpu_failures: u8,
     core: SurfaceCore<OpaqueLayerHandle>,
     active_window: Option<WindowId>,
     pending_layer: Option<OpaqueLayerHandle>,
@@ -48,6 +54,7 @@ pub struct IosSurface {
     #[cfg(feature = "gpu")]
     registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     host: IosHostState,
+    drag_tracker: crate::common::drag_drop::DragDropTracker,
 }
 
 impl std::fmt::Debug for IosSurface {
@@ -76,7 +83,13 @@ impl IosSurface {
             #[cfg(feature = "gpu")]
             gpu_backend: None,
             #[cfg(feature = "gpu")]
+            gpu_recovery_gen: 0,
+            #[cfg(feature = "gpu")]
             gpu_size: (0, 0),
+            #[cfg(feature = "gpu")]
+            gpu_fallback_cpu: false,
+            #[cfg(feature = "gpu")]
+            consecutive_gpu_failures: 0,
             core: SurfaceCore::new(),
             active_window: None,
             pending_layer: None,
@@ -87,7 +100,63 @@ impl IosSurface {
             #[cfg(feature = "gpu")]
             registered_fonts: BTreeMap::new(),
             host: IosHostState::new(),
+            drag_tracker: crate::common::drag_drop::DragDropTracker::new(),
         }
+    }
+
+    /// 读取 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "iOS UIPasteboard requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
+        ))
+    }
+
+    /// 写入 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn write_clipboard_payload(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "clipboard",
+            "iOS UIPasteboard requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
+        ))
+    }
+
+    /// 发起 iOS 拖放（缺乏 `UIDragInteraction` / `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    pub fn start_drag_drop(
+        &mut self,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(forma_runtime::capability_denied(
+            "drag_drop",
+            "iOS UIDragInteraction requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
+        ))
+    }
+
+    /// 供未来 Swift 宿主桥投递校验后的跨应用拖放事件。
+    ///
+    /// # Errors
+    /// 事件坐标非有限或载荷非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn push_drag_drop_event(
+        &mut self,
+        event: forma_kernel::DragDropEvent,
+    ) -> Result<(), FormaError> {
+        self.drag_tracker.push(event)
+    }
+
+    /// 排空待消费跨应用拖放事件。
+    pub fn drain_drag_drop_events(&mut self) -> Vec<forma_kernel::DragDropEvent> {
+        self.drag_tracker.drain()
     }
 
     /// 挂接宿主 Swift 传入的安全不透明 `CALayer` 句柄;在 `open` 时生效。
@@ -129,6 +198,67 @@ impl IosSurface {
         }
         self.core
             .push_native(NativeEvent::PointerReleased { id, x, y });
+    }
+
+    /// 宿主投递无损多模态指针/触控/Apple Pencil 采样(`SPEC-V4-04-R1`)。
+    pub fn push_pointer_sample(
+        &mut self,
+        id: WindowId,
+        event_type: forma_kernel::EventType,
+        sample: forma_kernel::PointerSample,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !self.is_active_open(id) {
+            return;
+        }
+        self.core.push_native(NativeEvent::Pointer {
+            id,
+            event_type,
+            sample: sample.sanitized(),
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损双轴滚动/动量阶段事件(`SPEC-V4-04-R1`)。
+    pub fn push_scroll(
+        &mut self,
+        id: WindowId,
+        x: f32,
+        y: f32,
+        delta: forma_kernel::ScrollDelta,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !x.is_finite() || !y.is_finite() || !self.is_active_open(id) {
+            return;
+        }
+        self.core.push_native(NativeEvent::Scroll {
+            id,
+            x,
+            y,
+            delta,
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损 4 修饰键键盘事件(`SPEC-V4-04-R1`)。
+    pub fn push_key_multimodal(
+        &mut self,
+        id: WindowId,
+        usage: u32,
+        pressed: bool,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !self.is_active_open(id) {
+            return;
+        }
+        if let Some(key) = map_ios_key(usage) {
+            self.core.push_native(NativeEvent::Key {
+                id,
+                key,
+                pressed,
+                modifiers,
+            });
+        }
     }
 
     /// `UITextInput` 文本提交(忽略空文本与未知/已关闭窗口)。
@@ -366,6 +496,8 @@ impl Default for IosSurface {
     }
 }
 
+impl crate::shell::OsShell for IosSurface {}
+
 impl Surface for IosSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         if self.active_window.is_some() {
@@ -443,7 +575,10 @@ impl PresentTarget for IosSurface {
 
     #[cfg(feature = "gpu")]
     fn supports_scene_direct(&self) -> bool {
-        self.active_window.is_some_and(|id| self.core.is_open(id))
+        crate::common::scene_direct_supported(
+            self.active_window.is_some_and(|id| self.core.is_open(id)),
+            self.gpu_fallback_cpu,
+        )
     }
 
     #[cfg(feature = "gpu")]
@@ -500,8 +635,30 @@ impl PresentTarget for IosSurface {
                             ),
                         });
                     };
+                    if self.gpu_fallback_cpu {
+                        return Err(FormaError::CapabilityDenied {
+                            extension: String::from("render-gpu-window"),
+                            reason: String::from("iOS GPU recovery exhausted; fallback to CPU"),
+                        });
+                    }
                     if self.gpu_backend.is_none() {
-                        let mut backend = ffi::attach_gpu_window(layer, pw, ph)?;
+                        let mut backend = match ffi::attach_gpu_window(layer, pw, ph) {
+                            Ok(backend) => backend,
+                            Err(err) => {
+                                crate::common::record_gpu_surface_failure(
+                                    &mut self.consecutive_gpu_failures,
+                                    &mut self.gpu_fallback_cpu,
+                                    false,
+                                );
+                                return Err(err);
+                            }
+                        };
+                        #[cfg(target_os = "ios")]
+                        ffi::configure_metal_layer_color_space(
+                            layer,
+                            backend.effective_color_space(),
+                        );
+                        self.gpu_recovery_gen = backend.recovery_generation();
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, Arc::clone(bytes))?;
                         }
@@ -513,12 +670,23 @@ impl PresentTarget for IosSurface {
                         backend.resize(pw, ph);
                         self.gpu_size = (pw, ph);
                     }
-                    let result = if let Some(backend) = self.gpu_backend.as_mut() {
-                        if damage.is_empty() {
+                    let (result, exhausted) = if let Some(backend) = self.gpu_backend.as_mut() {
+                        let res = if damage.is_empty() {
                             backend.present_frame(&scene).map(|_| ())
                         } else {
                             backend.present_frame_damaged(&scene, &damage).map(|_| ())
+                        };
+                        if backend.recovery_generation() != self.gpu_recovery_gen {
+                            #[cfg(target_os = "ios")]
+                            ffi::configure_metal_layer_color_space(
+                                layer,
+                                backend.effective_color_space(),
+                            );
+                            self.gpu_recovery_gen = backend.recovery_generation();
                         }
+                        let exhausted = backend.device_recovery_state()
+                            == forma_render::DeviceRecoveryState::FailedFallbackCpu;
+                        (res, exhausted)
                     } else {
                         return Err(FormaError::CapabilityDenied {
                             extension: "render-gpu-window".to_owned(),
@@ -526,8 +694,15 @@ impl PresentTarget for IosSurface {
                         });
                     };
                     if result.is_err() {
-                        // 报错即丢弃后端,允许下一帧重新挂接恢复。
+                        // 报错即丢弃后端并记录失败预算,达上限后锁定 CPU 回落。
                         self.release_gpu_backend();
+                        crate::common::record_gpu_surface_failure(
+                            &mut self.consecutive_gpu_failures,
+                            &mut self.gpu_fallback_cpu,
+                            exhausted,
+                        );
+                    } else {
+                        self.consecutive_gpu_failures = 0;
                     }
                     result?;
                     return Ok(if damage.is_empty() {
@@ -985,5 +1160,14 @@ mod tests {
                 height: 8.0,
             })
         );
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CURSOR)
+        );
+        assert!(matches!(
+            surface.set_cursor(second, forma_kernel::CursorIcon::Pointer),
+            Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
+        ));
     }
 }

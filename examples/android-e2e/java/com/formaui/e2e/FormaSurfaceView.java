@@ -230,7 +230,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
                 if (row == null) {
                     continue;
                 }
-                String[] parts = row.split("\t", 8);
+                String[] parts = row.split("\t", 11);
                 if (parts.length < 8) {
                     continue;
                 }
@@ -282,6 +282,30 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
                 }
                 node.setClickable(true);
                 node.setVisibleToUser(true);
+                if (parts.length >= 9) {
+                    try {
+                        int live = Integer.parseInt(parts[8]);
+                        if (live >= 0 && live <= 2) {
+                            node.setLiveRegion(live);
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                if (parts.length >= 10 && !parts[9].isEmpty()) {
+                    node.getExtras().putString("forma_relations", parts[9]);
+                    for (String pair : parts[9].split(",")) {
+                        String[] kv = pair.split(":", 2);
+                        if (kv.length == 2 && "2".equals(kv[0])) {
+                            try {
+                                node.setLabeledBy(FormaSurfaceView.this, Integer.parseInt(kv[1]));
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+                }
+                if (parts.length >= 11 && !parts[10].isEmpty()) {
+                    node.getExtras().putString("forma_agent_actions", parts[10]);
+                }
                 node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
                 node.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
                 return node;
@@ -323,6 +347,25 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native void nativeOnTextInput(String text);
     private static native void nativeOnComposition(int phase, String text);
     static native void nativeOnSafeArea(float top, float right, float bottom, float left);
+    static native void nativeOnFoldPosture(
+            boolean isFoldable,
+            int state,
+            float x,
+            float y,
+            float width,
+            float height);
+
+    /** Pure-SDK entry point for hosts forwarding AndroidX {@code FoldingFeature} posture data. */
+    public static void dispatchFoldPosture(
+            boolean isFoldable,
+            int state,
+            float x,
+            float y,
+            float width,
+            float height) {
+        nativeOnFoldPosture(isFoldable, state, x, y, width, height);
+    }
+    static native void nativeOnDisplayDensity(float density);
     static native void nativeOnBackInvoked();
     static native void nativeOnEnvironment(
             boolean isDark,

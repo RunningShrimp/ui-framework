@@ -3,7 +3,7 @@
 //! 把内核三基元(`@eN` 紧凑树、accesskit 语义树、HITL 台账)包装为 Agent 可调用的
 //! [`AxServer`]。M1 只做工具面内核;JSON-RPC 传输层属 AX-M2。
 //!
-//! 依赖收口:kernel + render + runtime + design;禁依赖 harness/test/shell/前端。
+//! 依赖收口:kernel + render + runtime + design(Windows 目标门控加 forma-platform,ADR-018);禁依赖 harness/test/shell/前端。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,10 +25,12 @@ pub use audit::{
     ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
 };
 pub use compact::{
-    CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
-    MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
-    render_compact_from, render_compact_with, render_diff,
+    CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, GenDelta, MAX_COMPACT_NODES,
+    MAX_COMPACT_TOKENS, MAX_REMOVED_GEN_HISTORY, MAX_SELECTED_REFS, Projection, is_anchor,
+    render_compact, render_compact_from, render_compact_with, render_diff,
 };
+#[cfg(windows)]
+pub use forma_platform::win32::{NamedPipeStream, connect_named_pipe};
 pub use genui::{
     A2uiCompileResult, A2uiCompiler, A2uiSandboxReport, DEFAULT_ALLOWED_PROPS,
     DEFAULT_ALLOWED_SCHEMES, DIAG_EI07_HITL_GATED, MAX_GENUI_BYTES, MAX_GENUI_DEPTH,

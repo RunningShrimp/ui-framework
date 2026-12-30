@@ -5,8 +5,12 @@
 //! 落地后改由组合根注入)。
 
 use forma_kernel::{NodeId, NodeTable};
-use forma_layout::{LeafText, LeafTextBridge};
-use forma_text::{FontStack, TextEngine, TextSpanSpec, TextStyleSpec};
+use forma_layout::{
+    LeafFontFamily, LeafText, LeafTextAlign, LeafTextBridge, LeafTextDirection, LeafTextOverflow,
+};
+use forma_text::{
+    FontFamily, TextAlign, TextDirection, TextEngine, TextOverflow, TextSpanSpec, TextSpec,
+};
 
 /// 把 [`forma_text::TextEngine`] 适配为布局叶子测量桥(详设 §4)。
 pub struct TextBridgeAdapter<'a> {
@@ -42,62 +46,48 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     }
 
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
-        // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高同源),
-        // 并带上环境倍率(AX-M17)。
-        let spec = text_style_at_scale(leaf, self.text_scale);
-        let m = if leaf.spans.is_empty() {
-            self.text.measure(&leaf.content, &spec, available)
-        } else {
-            let spans = text_spans_at_scale(leaf, self.text_scale);
-            self.text
-                .measure_rich(&leaf.content, &spec, &spans, available)
-        };
+        // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高、对齐、溢出与 DPR 同源),
+        // 并带上环境倍率(AX-M17);测量输出除回 DPR 保持 Taffy 始终工作在逻辑 dp。
+        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let dpr = effective_scale(leaf.scale_factor);
+        let spans = text_spans_at_scale(leaf, self.text_scale);
+        let m = self
+            .text
+            .measure_spec_rich(&leaf.content, &spec, &spans, available);
         // 量宽一律向上取整再加 0.5px,吸收塑形亚像素舍入(§4.4)。
-        // 否则「宽度恰好等于整行」时末字被挤到第二行,而高度仍按一行返回:
-        // 嵌套自动宽列里长描述曾复现(原生窗口 demo,avail 恰等于文本宽)。
-        let width = m.width.ceil() + 0.5;
-        (width, m.height)
+        let width = (m.width / dpr).ceil() + 0.5;
+        (width, m.height / dpr)
     }
 
     /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
     /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
-        let spec = text_style_at_scale(leaf, self.text_scale);
+        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let dpr = effective_scale(leaf.scale_factor);
         let spans = text_spans_at_scale(leaf, self.text_scale);
-        let natural = if spans.is_empty() {
-            self.text.measure(&leaf.content, &spec, None)
-        } else {
-            self.text.measure_rich(&leaf.content, &spec, &spans, None)
-        };
-        let min_width = natural.min_content_width.max(1.0);
-        let wrapped = if spans.is_empty() {
-            self.text.measure(&leaf.content, &spec, Some(min_width))
-        } else {
-            self.text
-                .measure_rich(&leaf.content, &spec, &spans, Some(min_width))
-        };
-        (min_width, wrapped.height)
+        let natural = self
+            .text
+            .measure_spec_rich(&leaf.content, &spec, &spans, None);
+        let min_width = (natural.min_content_width / dpr).max(1.0);
+        let wrapped = self
+            .text
+            .measure_spec_rich(&leaf.content, &spec, &spans, Some(min_width));
+        (min_width, wrapped.height / dpr)
     }
 
     fn measure_baseline(&mut self, leaf: &LeafText, available: Option<f32>) -> Option<f32> {
-        let spec = text_style_at_scale(leaf, self.text_scale);
-        let m = if leaf.spans.is_empty() {
-            self.text.measure(&leaf.content, &spec, available)
-        } else {
-            let spans = text_spans_at_scale(leaf, self.text_scale);
-            self.text
-                .measure_rich(&leaf.content, &spec, &spans, available)
-        };
-        m.first_baseline
+        let spec = text_spec_at_scale(leaf, self.text_scale);
+        let dpr = effective_scale(leaf.scale_factor);
+        let spans = text_spans_at_scale(leaf, self.text_scale);
+        let m = self
+            .text
+            .measure_spec_rich(&leaf.content, &spec, &spans, available);
+        m.first_baseline.map(|bl| bl / dpr)
     }
 }
 
-/// 叶子文本 → 文本层样式规格的唯一出口(E-M7 详设 §2.1)。
-///
-/// 字号、字重、行高都取自叶子载荷:行高必须有限且 > 0,否则按 `None`
-/// (字体度量默认)处理——非法行高在这里统一兜底,调用点不再各自判断。
 /// 生效倍率:有限且 > 0 才采用,否则按 1.0(非法环境值不应把文本量成 0)。
-fn effective_scale(text_scale: f32) -> f32 {
+pub(crate) fn effective_scale(text_scale: f32) -> f32 {
     if text_scale.is_finite() && text_scale > 0.0 {
         text_scale
     } else {
@@ -105,20 +95,48 @@ fn effective_scale(text_scale: f32) -> f32 {
     }
 }
 
-/// [`text_style`] 的带倍率版本:字号与行高同乘 `text_scale`(AX-M17 详设 §2.3)。
-///
-/// 叶子字号是「已含角色字号的最终字号」,环境倍率直接在其上相乘;
-/// 行高缩放后仍须有限且 > 0,否则退回字体度量默认。
-pub(crate) fn text_style_at_scale(leaf: &LeafText, text_scale: f32) -> TextStyleSpec {
+/// 叶子文本 → 完整 [`TextSpec`] 的唯一出口(含对齐/溢出/最大行/斜体/字体族/DPR)。
+pub(crate) fn text_spec_at_scale(leaf: &LeafText, text_scale: f32) -> TextSpec {
     let scale = effective_scale(text_scale);
-    TextStyleSpec {
+    let embedded_noto = matches!(leaf.font_family, LeafFontFamily::EmbeddedNotoSans);
+    let font_family = match &leaf.font_family {
+        LeafFontFamily::EmbeddedNotoSans | LeafFontFamily::SansSerif => FontFamily::SansSerif,
+        LeafFontFamily::SystemUi => FontFamily::SystemUi,
+        LeafFontFamily::Serif => FontFamily::Serif,
+        LeafFontFamily::Monospace => FontFamily::Monospace,
+        LeafFontFamily::Named(name) => FontFamily::Named(name.clone()),
+    };
+    let align = match leaf.align {
+        LeafTextAlign::Start => TextAlign::Start,
+        LeafTextAlign::Center => TextAlign::Center,
+        LeafTextAlign::End => TextAlign::End,
+        LeafTextAlign::Justify => TextAlign::Justify,
+    };
+    let overflow = match leaf.overflow {
+        LeafTextOverflow::Clip => TextOverflow::Clip,
+        LeafTextOverflow::Ellipsis => TextOverflow::Ellipsis,
+    };
+    TextSpec {
+        font_family,
+        embedded_noto,
         font_size: leaf.font_size * scale,
         weight: leaf.weight,
-        stack: FontStack::EmbeddedNotoSans,
+        italic: leaf.italic,
         line_height_px: leaf
             .line_height_px
             .map(|px| px * scale)
             .filter(|px| px.is_finite() && *px > 0.0),
+        align,
+        max_lines: leaf.max_lines,
+        overflow,
+        scale_factor: effective_scale(leaf.scale_factor),
+        available_width: None,
+        direction: match leaf.direction {
+            LeafTextDirection::Auto => TextDirection::Auto,
+            LeafTextDirection::Ltr => TextDirection::Ltr,
+            LeafTextDirection::Rtl => TextDirection::Rtl,
+        },
+        locale: leaf.locale.clone(),
     }
 }
 
@@ -145,6 +163,8 @@ pub(crate) fn text_spans_at_scale(leaf: &LeafText, text_scale: f32) -> Vec<TextS
 mod tests {
     use super::*;
 
+    use forma_text::{FontStack, TextStyleSpec};
+
     fn leaf(text: &str, size: f32, weight: u16) -> LeafText {
         LeafText {
             content: text.to_owned(),
@@ -153,6 +173,14 @@ mod tests {
             line_height_px: None,
             spans: Vec::new(),
             multiline: false,
+            align: LeafTextAlign::Start,
+            overflow: LeafTextOverflow::Clip,
+            max_lines: None,
+            italic: false,
+            font_family: LeafFontFamily::EmbeddedNotoSans,
+            scale_factor: 1.0,
+            direction: LeafTextDirection::Auto,
+            locale: None,
         }
     }
 
@@ -226,6 +254,14 @@ mod tests {
                 line_height_px: None,
                 spans: Vec::new(),
                 multiline: false,
+                align: LeafTextAlign::Start,
+                overflow: LeafTextOverflow::Clip,
+                max_lines: None,
+                italic: false,
+                font_family: LeafFontFamily::EmbeddedNotoSans,
+                scale_factor: 1.0,
+                direction: LeafTextDirection::Auto,
+                locale: None,
             },
         );
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
@@ -271,14 +307,14 @@ mod tests {
             let mut item = leaf("x", 14.0, 400);
             item.line_height_px = Some(bad);
             assert_eq!(
-                text_style_at_scale(&item, 1.0).line_height_px,
+                text_spec_at_scale(&item, 1.0).line_height_px,
                 None,
                 "line height {bad}"
             );
         }
         let mut item = leaf("x", 14.0, 400);
         item.line_height_px = Some(30.0);
-        assert_eq!(text_style_at_scale(&item, 1.0).line_height_px, Some(30.0));
+        assert_eq!(text_spec_at_scale(&item, 1.0).line_height_px, Some(30.0));
     }
 
     // AX-M17 §2.3:倍率同时作用于字号、行高与 span 字号;偏移与字重不变。
@@ -288,7 +324,7 @@ mod tests {
         item.line_height_px = Some(20.0);
         item.spans
             .push(forma_layout::LeafSpan::plain(0, 1, 700, 28.0));
-        let spec = text_style_at_scale(&item, 1.5);
+        let spec = text_spec_at_scale(&item, 1.5);
         assert_eq!(spec.font_size, 21.0);
         assert_eq!(spec.line_height_px, Some(30.0));
         let spans = text_spans_at_scale(&item, 1.5);
@@ -301,7 +337,7 @@ mod tests {
     fn invalid_text_scale_falls_back_to_one() {
         let item = leaf("x", 14.0, 400);
         for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(text_style_at_scale(&item, bad).font_size, 14.0);
+            assert_eq!(text_spec_at_scale(&item, bad).font_size, 14.0);
         }
     }
 
@@ -320,5 +356,52 @@ mod tests {
             .measure(&item, Some(400.0));
         assert_eq!(height, base_height * 2.0);
         assert!(width > 60.0, "倍率放大后量宽应同步变宽,实际 {width}");
+    }
+
+    #[test]
+    fn text_bridge_adapter_divides_hidpi_metrics_to_logical_dp() {
+        let mut engine = TextEngine::new();
+        engine.register_embedded_noto_sans();
+        let texts = NodeTable::new();
+        let l1 = leaf("Hello world wrapping check", 16.0, 400);
+        let mut l2 = l1.clone();
+        l2.scale_factor = 2.0;
+        let (w1, h1) = TextBridgeAdapter::new(&mut engine, &texts).measure(&l1, Some(300.0));
+        let (w2, h2) = TextBridgeAdapter::new(&mut engine, &texts).measure(&l2, Some(300.0));
+        assert!(
+            (w2 - w1).abs() < 2.0,
+            "HiDPI scale_factor=2.0 must not double logical width: w1={w1}, w2={w2}"
+        );
+        assert!(
+            (h2 - h1).abs() < 2.0,
+            "HiDPI scale_factor=2.0 must not double logical height: h1={h1}, h2={h2}"
+        );
+        let (min1, mh1) = TextBridgeAdapter::new(&mut engine, &texts).measure_min_content(&l1);
+        let (min2, mh2) = TextBridgeAdapter::new(&mut engine, &texts).measure_min_content(&l2);
+        assert!((min2 - min1).abs() < 2.0, "min1={min1}, min2={min2}");
+        // 4 wrapped lines may differ by up to 0.5dp/line due to 1x vs 2x integer pixel quantization.
+        assert!((mh2 - mh1).abs() <= 2.5, "mh1={mh1}, mh2={mh2}");
+        let b1 = TextBridgeAdapter::new(&mut engine, &texts).measure_baseline(&l1, Some(300.0));
+        let b2 = TextBridgeAdapter::new(&mut engine, &texts).measure_baseline(&l2, Some(300.0));
+        let (Some(b1), Some(b2)) = (b1, b2) else {
+            panic!("expected baselines, got b1={b1:?}, b2={b2:?}");
+        };
+        assert!((b2 - b1).abs() < 2.0, "b1={b1}, b2={b2}");
+    }
+
+    #[test]
+    fn text_spec_at_scale_forwards_direction_and_locale() {
+        for (leaf_dir, expected_dir) in [
+            (LeafTextDirection::Auto, TextDirection::Auto),
+            (LeafTextDirection::Ltr, TextDirection::Ltr),
+            (LeafTextDirection::Rtl, TextDirection::Rtl),
+        ] {
+            let mut item = leaf("مرحبا", 16.0, 400);
+            item.direction = leaf_dir;
+            item.locale = Some("ar-SA".to_owned());
+            let spec = text_spec_at_scale(&item, 1.0);
+            assert_eq!(spec.direction, expected_dir);
+            assert_eq!(spec.locale.as_deref(), Some("ar-SA"));
+        }
     }
 }

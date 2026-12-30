@@ -57,6 +57,14 @@ jobs:
       - name: codegen-ir --check
         run: cargo run -q -p forma-cli -- codegen-ir --check
 
+      # Single-source-of-truth Forma-TS vs forma-rust-dsl widget catalog zero-diff gate (SPEC-V4-05-R2).
+      - name: codegen-ir --check-widget-catalog
+        run: cargo run -q -p forma-cli -- codegen-ir --check-widget-catalog
+
+      # Cross-DLP headless semantic + EI-01..08 + APCA sweep (7 DLPs × 2 schemes × 3 scales × 2 viewports).
+      - name: matrix-dlp
+        run: cargo run -q -p forma-cli -- test --matrix-dlp
+
       # E6 G2: forma-kernel reproducible build (double-run hash match).
       - name: g2 reproducible build
         run: bash scripts/reproducible-build.sh forma-kernel
@@ -85,12 +93,66 @@ jobs:
           echo "uniffi entries in root Cargo.lock: $count"
           [ "$count" -eq 0 ]
 
+      # Lavapipe Vulkan software rasterizer (GPU tests) + weston (headless Wayland SceneDirect) + xvfb (headless X11) + GTK4 headers/libs (gtk feature link check).
+      - name: linux install vulkan lavapipe, weston, xvfb & gtk4 dev
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers weston xvfb libgtk-4-dev
+          if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
+            echo "ERROR: Lavapipe Vulkan ICD not found under /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+
       # Wave 22 A3: pure-Rust wayland-client/wayland-protocols + fbdev require no libwayland-dev headers.
       - name: linux wayland & fbdev clippy/test
         if: runner.os == 'Linux'
         run: |
           cargo clippy -p forma-platform --features "linux-wayland,fbdev" --all-targets -- -D warnings
           cargo test -p forma-platform --features "linux-wayland,fbdev"
+
+      # Wave 38: PR-blocking headless weston + Lavapipe zero-copy SceneDirect smoke test.
+      - name: linux wayland headless SceneDirect smoke
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          WESTON_PID=""
+          cleanup() {
+            if [ -n "$WESTON_PID" ]; then
+              kill "$WESTON_PID" 2>/dev/null || true
+              wait "$WESTON_PID" 2>/dev/null || true
+            fi
+            rm -rf "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          weston --backend=headless-backend.so --socket=forma-test --width=640 --height=480 &
+          WESTON_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S "$XDG_RUNTIME_DIR/forma-test" ] && break
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/forma-test"
+          WAYLAND_DISPLAY=forma-test cargo test -p forma-platform --features "linux-wayland,gpu" -- --ignored wayland_scene_direct_accepts_surface_with_zero_shm_writes --nocapture
+
+      # Wave 38: PR-blocking headless Xvfb X11 backend unit + live smoke tests.
+      - name: linux x11 xvfb tests & live smoke
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          xvfb-run -a cargo test -p forma-platform --features linux-x11
+          xvfb-run -a cargo test -p forma-platform --features linux-x11 -- --ignored x11_live_xvfb_smoke --nocapture
+
+      # Wave 36: gtk-ffi omits #[link(name = "gtk-4")], so also link-build --features gtk against libgtk-4-dev.
+      - name: linux gtk-ffi test & gtk link check
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo test -p forma-platform --features gtk-ffi
+          cargo test --no-run -p forma-platform --features gtk
 
       - name: workbench linux-wayland check
         if: runner.os == 'Linux'
@@ -118,7 +180,7 @@ jobs:
         if: runner.os == 'Linux'
         run: npm --prefix packages/forma-ts test
 
-      # Linux/macOS 额外跑 no_std、GPU 与 wasm 门禁;Windows 无 wasm32 target,跳过。
+      # Linux/macOS 额外跑 no_std 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'
         run: cargo build -p forma-kernel --no-default-features
@@ -131,21 +193,38 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo test -p forma-text --no-default-features --lib
 
-      # wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.
+      - name: windows dx12 warp check
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          sysroot="${SYSTEMROOT:-${SystemRoot:-/c/Windows}}"
+          for dll in d3d12.dll d3d10warp.dll; do
+            if [ ! -f "$sysroot/System32/$dll" ]; then
+              echo "ERROR: $sysroot/System32/$dll not found; DX12 WARP unavailable on Windows runner" >&2
+              exit 1
+            fi
+          done
+
+      # wgpu/vello run on Metal (macOS), Vulkan Lavapipe (Linux), and DX12 WARP (Windows).
       - name: gpu check (forma-render)
-        if: runner.os != 'Windows'
         run: cargo check -p forma-render --features gpu
 
-      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.
+      # Strict GPU suite (Task 1 removes all SKIPPED early returns): fails loudly if no adapter works.
       - name: gpu test (forma-render)
-        if: runner.os != 'Windows'
         run: cargo test -p forma-render --features gpu -- --nocapture
+
+      - name: gpu test (forma-platform)
+        run: cargo test -p forma-platform --features gpu -- --nocapture
 
       - name: wasm32 web
         if: runner.os != 'Windows'
         run: |
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-platform --target wasm32-unknown-unknown
+
+      - name: stage ios host FormaUniffi XCFramework (macOS debug)
+        if: runner.os == 'macOS'
+        run: bash scripts/build-ios-xcframework.sh --macos-only --debug --stage-ios-host
 
       - name: ios host swift tests
         if: runner.os == 'macOS'
@@ -211,6 +290,56 @@ jobs:
       - name: forma-inspect linux-wayland check
         run: cargo check --manifest-path apps/forma-inspect/Cargo.toml --features linux-wayland
 
+      # PENDING-CI-OHOS-SDK: ubuntu-latest lacks the HarmonyOS NDK/sysroot, so the real stripped
+      # libforma_ohos_napi.so <= 2,500,000 B assertion runs inside scripts/build-ohos-host.sh on
+      # hosts with DevEco Studio SDK. Do not proxy with a host .so; wire into CI once an OHOS SDK
+      # runner is provisioned.
+      - name: binding size-profile & OHOS gate guard
+        run: |
+          set -euo pipefail
+          if [ -e bindings/forma-ohos-napi/Cargo.lock ]; then
+            echo "ERROR: stray bindings/forma-ohos-napi/Cargo.lock must not exist" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          ohos = tomllib.loads(Path("bindings/forma-ohos-napi/Cargo.toml").read_text(encoding="utf-8"))
+          for prof_name in ("release", "release-small"):
+              prof = ohos.get("profile", {}).get(prof_name, {})
+              assert prof.get("opt-level") == "z", f"forma-ohos-napi profile.{prof_name}.opt-level != 'z'"
+              assert prof.get("lto") in (True, "fat"), f"forma-ohos-napi profile.{prof_name}.lto invalid"
+              assert prof.get("codegen-units") == 1, f"forma-ohos-napi profile.{prof_name}.codegen-units != 1"
+              assert prof.get("strip") in (True, "symbols"), f"forma-ohos-napi profile.{prof_name}.strip invalid"
+              assert prof.get("panic") == "abort", f"forma-ohos-napi profile.{prof_name}.panic != 'abort'"
+          assert ohos["dependencies"]["forma-render"].get("default-features") is False, (
+              "forma-ohos-napi forma-render must set default-features = false"
+          )
+
+          uniffi = tomllib.loads(Path("bindings/forma-uniffi/Cargo.toml").read_text(encoding="utf-8"))
+          u_rel = uniffi.get("profile", {}).get("release", {})
+          assert u_rel.get("opt-level") == "z", "forma-uniffi profile.release.opt-level != 'z'"
+          assert u_rel.get("lto") in (True, "fat"), "forma-uniffi profile.release.lto invalid"
+          assert u_rel.get("codegen-units") == 1, "forma-uniffi profile.release.codegen-units != 1"
+          assert u_rel.get("strip") in (True, "symbols"), "forma-uniffi profile.release.strip invalid"
+          for prof_name in ("release", "release-small"):
+              prof = uniffi.get("profile", {}).get(prof_name, {})
+              assert prof.get("panic") != "abort", (
+                  f"forma-uniffi profile.{prof_name} must NOT set panic = 'abort' (breaks catch_unwind)"
+              )
+
+          script = Path("scripts/build-ohos-host.sh").read_text(encoding="utf-8")
+          gate_start = script.find("MAX_OHOS_NAPI_SO_BYTES=2500000")
+          assert gate_start != -1, "scripts/build-ohos-host.sh missing MAX_OHOS_NAPI_SO_BYTES=2500000"
+          gate_block = script[gate_start:gate_start + 500]
+          assert '-gt "$MAX_OHOS_NAPI_SO_BYTES"' in gate_block, (
+              "scripts/build-ohos-host.sh size gate missing -gt \"$MAX_OHOS_NAPI_SO_BYTES\""
+          )
+          assert "exit 1" in gate_block, "scripts/build-ohos-host.sh size gate missing exit 1"
+          print("PASS: binding size profiles, forma-uniffi unwind safety, and OHOS gate script intact")
+          PY
+
   embedded-bare-metal:
     name: embedded bare-metal (thumbv8m.main + thumbv7em + riscv32imac)
     runs-on: ubuntu-latest
@@ -247,3 +376,128 @@ jobs:
               ls -lh "target/${target}/release"/libforma_*.rlib
             fi
           done
+
+  web-cdp-smoke:
+    name: web cdp smoke (wasm32 + chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: resolve wasm-bindgen version
+        id: wb
+        run: |
+          set -euo pipefail
+          ver=$(awk '/^name = "wasm-bindgen"$/{f=1; next} /^[[:space:]]*$/{f=0} f && /^version = "/{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$ver" ]; then
+            echo "ERROR: could not resolve wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "wasm-bindgen version from Cargo.lock: $ver"
+
+      - uses: actions/cache@v4
+        id: wb-cache
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ steps.wb.outputs.version }}
+
+      - name: install wasm-bindgen-cli
+        if: steps.wb-cache.outputs.cache-hit != 'true'
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked
+
+      - uses: actions/cache@v4
+        id: binaryen-cache
+        with:
+          path: ~/.local/binaryen-134
+          key: ${{ runner.os }}-binaryen-version_134.a-x86_64-linux
+
+      - name: install pinned binaryen version_134.a (SHA-256 verified)
+        if: steps.binaryen-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-x86_64-linux.tar.gz"
+          # Real SHA-256 verified from WebAssembly/binaryen releases API & .sha256 asset for version_134.a.
+          SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+          TMP_TAR=$(mktemp "${TMPDIR:-/tmp}/binaryen.XXXXXX.tar.gz")
+          trap 'rm -f "$TMP_TAR"' EXIT
+          curl -fsSL "$URL" -o "$TMP_TAR"
+          echo "${SHA256}  ${TMP_TAR}" | sha256sum -c -
+          mkdir -p "$HOME/.local/binaryen-134"
+          tar -xzf "$TMP_TAR" --strip-components=1 -C "$HOME/.local/binaryen-134"
+
+      - name: add binaryen to PATH
+        run: echo "$HOME/.local/binaryen-134/bin" >> "$GITHUB_PATH"
+
+      - name: run web bundle budget & chrome cdp smoke
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: |
+          set -euo pipefail
+          installed=$(wasm-bindgen --version | awk '{print $2}')
+          if [ "$installed" != "$WB_VERSION" ]; then
+            echo "ERROR: wasm-bindgen mismatch (got '$installed', expected '$WB_VERSION')" >&2
+            exit 1
+          fi
+          wasm-opt --version | grep -q '134'
+          bash scripts/check-web-e2e.sh
+
+  miri:
+    name: miri (forma-kernel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: miri (forma-kernel)
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+        run: cargo miri test -p forma-kernel
+
+  asan-lsan:
+    name: asan/lsan (forma-render & forma-platform CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      # Intentionally omits `--features gpu` to avoid false-positive LSan reports inside Mesa/Lavapipe C drivers.
+      - name: asan/lsan (forma-render & forma-platform CPU)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          LSAN_OPTIONS: "print_suppressions=0"
+        run: |
+          set -euo pipefail
+          TARGET=$(rustc -vV | awk '/^host:/ {print $2}')
+          cargo test --target "$TARGET" -p forma-render --lib
+          cargo test --target "$TARGET" -p forma-platform --lib
+
+  bench-gate:
+    name: forma bench --check (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - name: forma bench --check (release)
+        run: cargo run --release -p forma-cli -- bench --runs 3 --items 1000 --frames 24 --check --max-p95-ms 50.0 --json

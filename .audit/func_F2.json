@@ -1,0 +1,1338 @@
+{
+  "schema_version": "1.0",
+  "track": "functional",
+  "domain_id": "F2_text_ime_i18n",
+  "summary": "FormaUI has a real pure-Rust Parley 0.14.0 text shaping core with deterministic LRU caches, UAX #29 grapheme-safe editing, coalesced 32-step undo/redo, rich span styling, and embedded Noto Sans Latin/SC fallback fonts. Desktop OS IME integration is genuine on macOS (NSTextInputClient with main-thread CI tests), Windows (IMM32 with windows-latest tests), and Linux Wayland (zwp_text_input_v3 with pure-Rust state tests, no live compositor E2E), while Web mounts a hidden DOM <input> CompositionEvent bridge. However, end-user UX parity across all 8 canonical platforms is severely incomplete: Linux X11/XIM is completely absent (L0) and GTK4 GtkIMContext is comment-only; HarmonyOS-PC and HarmonyOS-Mobile share an identical touch-only build-only target with no @kit.IMEKit attachment and unused notify_ime_cursor_update FFI; Android InputConnection ignores preedit/cancel, sends an empty string on finishComposingText(), and lacks cursor anchoring; iOS UITextInput operates on an isolated FormaImeState returning .zero caret/first rects and stubbing closestPosition/writing direction. Core UX gaps affect every platform: no copy/cut/paste wired into text editing, no Ctrl/Cmd+Z/A shortcuts, no mouse/touch caret placement or drag selection, no ArrowUp/ArrowDown or word navigation, no visual preedit underline, RichEditor omits multiline:true, FrameEngine hardcodes TextStyleSpec/EmbeddedNotoSans (bypassing TextSpec alignment/ellipsis/italic/scale_factor/FontFamily), embedded fonts lack Arabic/Hebrew/Indic/Thai/JP/KR/Emoji/COLR tables, set_fallbacks overwrites Hani system fallbacks, renderers ignore GlyphRunData::is_color and offer zero subpixel/LCD AA or hinting, and i18n/l10n lacks OS locale detection (L0 across all 8 platforms), message catalogs, plurals, formatting, and real RTL layout mirroring. Zero cells qualify for L3 or L4.",
+  "benchmark_gaps": {
+    "vs_qt": [
+      "Editing UX: Qt 6 provides QTextEdit/QPlainTextEdit/QLineEdit with full mouse click/drag/double-click word/triple-click line selection, ArrowUp/ArrowDown/PageUp/PageDown/word navigation, Ctrl+Z/Y/C/X/V/A shortcuts, context menu, and rich QTextDocument undo commands. FormaUI wires only ArrowLeft/ArrowRight/Home/End/Backspace/Delete in crates/forma-runtime/src/engine/mod.rs:1203-1215 with no pointer caret hit-test, no clipboard editing wiring, and no RichEditor multiline flag.",
+      "Complex scripts & OpenType: Qt 6 ships HarfBuzz + platform font stacks (DirectWrite/CoreText/Fontconfig) with explicit OpenType feature flags, BiDi paragraph direction + visual caret/split cursor, color emoji (COLR/CBDT/sbix), and CJK kinsoku/fallback chains. FormaUI exposes no base direction or OpenType feature API in TextSpec, hardcodes EmbeddedNotoSans in TextBridgeAdapter, calls set_fallbacks (replacing Hani), ships zero embedded Arabic/Hebrew/Indic/Thai/JP/KR/Emoji fonts, and ignores GlyphRunData::is_color in CPU/GPU renderers.",
+      "Glyph clarity & HiDPI: Qt 6 supports native DirectWrite ClearType, CoreText smoothing, FreeType LCD subpixel AA, and configurable hinting across fractional DPI. FormaUI renders exclusively with vello_cpu RenderMode::OptimizeSpeed and vello AaConfig::Area with zero subpixel AA or hinting APIs and does not pass window DPR scale_factor into FrameEngine's TextStyleSpec.",
+      "IME & Linux/desktop parity: Qt 6 supports Win32 TSF + IMM32, macOS NSTextInputClient (incl. attributedSubstring/characterIndexForPoint/doCommandBySelector), Linux X11 XIM + Wayland text-input-v3 + IBus/Fcitx5 GTK/Qt plugins, Android InputConnection, and iOS UITextInput with caret anchoring and soft keyboard types. FormaUI has zero Linux X11/XIM support, unattached HarmonyOS IME, buggy Android finishComposingText(\"\"), disconnected iOS UITextInput returning .zero rects, off-screen Web <input> candidate anchor (left:-9999px), no Win32 TSF or dead keys, and no preedit underline styling.",
+      "i18n/l10n & RTL: Qt 6 includes QLocale (OS detection on all targets), Qt Linguist (.ts/.qm) catalogs with plurals, QDateTime/QLocale number/currency formatting, and QApplication::setLayoutDirection(Qt::RightToLeft) layout mirroring. FormaUI has zero OS locale API calls, zero message catalogs/plurals/formatters, and no Taffy RTL layout mirroring."
+    ],
+    "vs_flutter": [
+      "Editing UX: Flutter's EditableText/TextField delivers cross-platform caret/drag selection, iOS/Android loupe & selection handles, clipboard cut/copy/paste toolbar, undo/redo shortcuts, vertical/word navigation, IME composing underline, and autofill/password masking. FormaUI lacks touch handles, magnifier, clipboard integration, Ctrl/Cmd+Z/A bindings, vertical/word navigation, password/obscure input, and visual preedit underline.",
+      "Text layout & rich text: Flutter's TextPainter/Paragraph exposes TextDirection, TextAlign, maxLines, TextOverflow.ellipsis preserving RichText spans, TextHeightBehavior, StrutStyle, FontFeature, InlineSpan/WidgetSpan attachments, and color emoji rendering. FormaUI drops rich spans during ellipsis truncation (crates/forma-text/src/engine.rs:639), does not wire TextSpec fields (align/max_lines/overflow/italic/family/scale_factor) through LeafText/TextBridgeAdapter, and lacks strikethrough, inline attachments, and OpenType feature controls.",
+      "Mobile soft keyboard & IME: Flutter's TextInputConnection exposes TextInputType (email/number/phone/url/multiline), TextInputAction (done/search/send/next), show/hide, autofill hints, composing range styling, and live caret transform for candidate anchoring on Android/iOS/HarmonyOS/desktop/Web. FormaUI exposes none of these metadata fields and hardcodes Android inputType=TYPE_CLASS_TEXT, Web type=\"text\", and no iOS keyboardType/returnKeyType/resignFirstResponder.",
+      "i18n/l10n & RTL: Flutter provides PlatformDispatcher.locale/locales, gen_l10n/ARB/intl message catalogs, CLDR plurals, date/number/currency formatting, and Directionality(textDirection: TextDirection.rtl) automatic mirroring. FormaUI provides zero OS locale queries, zero catalogs/formatters, and only a demo-only Workbench LocaleOption toggle that appends \" [RTL]\" and sets Align::End without true layout mirroring.",
+      "Cross-platform test coverage: Flutter verifies text editing, IME, BiDi, emoji, and mobile keyboard behavior via widget/integration tests across platforms. FormaUI runs real tests only on Windows/Linux/macOS desktop CI (no live Wayland/Android/iOS/OHOS/Web-IME tests; Android/iOS/HarmonyOS are build-only in GitHub Actions)."
+    ],
+    "vs_tauri": [
+      "Zero-effort native text editing & IME: Tauri delegates rendering/input to the OS WebView (WKWebView/WebView2/WebKitGTK/Android WebView/WKWebView iOS), immediately inheriting full contenteditable/input editing, mouse/touch selection handles, spellcheck, autocorrect, OS clipboard (plain + HTML), undo/redo, dead keys, TSF/XIM/IBus/Fcitx5/NSTextInputClient/InputConnection/UITextInput, accurate candidate window anchoring, and mobile virtual keyboard types/actions. FormaUI self-renders onto canvases/framebuffers and currently misses most of those behaviors.",
+      "System fonts, complex scripts, BiDi & color emoji: Tauri's WebView automatically uses OS font fallback stacks for Arabic, Hebrew, Indic, Thai, Japanese, Korean, Traditional Chinese, and full-color emoji (COLR/Apple Color Emoji/Segoe UI Emoji/Noto Color Emoji), plus native subpixel/ClearType/CoreText AA, CSS font-feature-settings, writing-mode, and Unicode BiDi (dir=\"auto\"/\"rtl\"). FormaUI ships only NotoSans Latin + NotoSansSC (no emoji/Arabic/Hebrew/JP/KR/Indic/Thai), lacks subpixel AA/hinting, ignores is_color in renderers, and exposes no base direction or OpenType feature API.",
+      "Web/OS i18n & RTL mirroring: Tauri apps get navigator.language/languages, Intl.PluralRules/DateTimeFormat/NumberFormat, CSS logical properties (margin-inline-start), and automatic :dir(rtl) mirroring out of the box. FormaUI has zero OS locale API calls, zero Intl/ICU formatting, zero message catalogs, and no RTL mirroring in Taffy/DSL."
+    ]
+  },
+  "domain_platform_ratings": {
+    "Windows": "L2",
+    "Linux": "L2",
+    "macOS": "L2",
+    "HarmonyOS-PC": "L1",
+    "HarmonyOS-Mobile": "L1",
+    "Web": "L2",
+    "Android": "L1",
+    "iOS": "L1"
+  },
+  "items": [
+    {
+      "item_id": "F2-01",
+      "title": "Single/Multiline Text Editing, Caret & Selection UX",
+      "cross_ref_tags": [
+        "rich_text_editing_selection"
+      ],
+      "description": "User-facing editable input UX across single-line (Input) and multiline (RichEditor/LeafText::multiline) fields: caret placement, keyboard navigation (ArrowLeft/Right/Up/Down, Home/End, word jump), Shift/mouse/touch drag selection, selection highlight rectangles, Space/Enter editing semantics, and interactive focus routing.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime/src/text_edit.rs:260-303",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "crates/forma-runtime/src/engine/selection.rs:703-746",
+            "crates/forma-runtime/src/host.rs:272-292",
+            "crates/forma-rust-dsl/src/primitives.rs:155-167",
+            "crates/forma-rust-dsl/src/view.rs:1839-1869",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real FrameEngine TextEditorService with selection_rects, caret_rects, ArrowLeft/Right/Home/End/Backspace/Delete, Shift selection, Space/multiline-Enter in apply_key_action, tested on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No ArrowUp/ArrowDown vertical nav, no word jump (Ctrl+Arrow), no Ctrl+A select-all, no pointer click caret hit-test or drag/double-click selection, RichEditor::to_element() never sets multiline:true, and host.rs:273 skips Space/Enter insert_text."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime/src/text_edit.rs:260-303",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "crates/forma-runtime/src/engine/selection.rs:703-746",
+            "crates/forma-platform/src/linux/wayland/mod.rs:475-510",
+            "crates/forma-platform/src/linux/surface.rs:62-75",
+            ".github/workflows/ci.yml:20-46",
+            ".github/workflows/ci.yml:87-92"
+          ],
+          "implementation_depth": "Shared FrameEngine TextEditorService executes on ubuntu-latest CI with keyboard forwarding through Wayland/GTK4 surface structs.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "wl_keyboard and keymap forward keys/text into FrameEngine in pure-Rust tests (.github/workflows/ci.yml:87-92), with no live Wayland compositor E2E test.",
+            "X11": "L0 absent: no X11/Xlib/XCB backend or keyboard/text event loop exists anywhere in the repository."
+          },
+          "gap_notes": "Missing X11 backend entirely; no ArrowUp/ArrowDown, word nav, Ctrl+A, mouse click/drag selection, or automatic multiline:true on RichEditor; no live Wayland compositor E2E."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-runtime/src/text_edit.rs:260-303",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "crates/forma-runtime/src/engine/selection.rs:703-746",
+            "crates/forma-runtime/src/host.rs:272-292",
+            "crates/forma-platform/src/macos/ffi.rs:340-388",
+            "crates/forma-rust-dsl/src/primitives.rs:155-167",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real FrameEngine TextEditorService wired via AppKit MacSurface key/text dispatch, verified by workspace tests on macos-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No ArrowUp/ArrowDown, word jump (Option+Arrow), Cmd+A select-all, mouse click-to-place caret or drag selection, doCommandBySelector is no-op, and RichEditor::to_element() does not set multiline:true."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:862-970",
+            "bindings/forma-ohos-napi/src/lib.rs:263-317",
+            "crates/forma-rust-dsl/src/primitives.rs:155-167",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Shared OHOS target only exposes raw NAPI onTextInput/onComposition entrypoints; no XComponent key/mouse callbacks are registered and CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No OHOS-PC keyboard/mouse editing wiring, no caret/selection interaction, no physical desktop text editor verification on 2in1 hardware/emulator."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:862-970",
+            "examples/forma-ohos-host/entry/src/main/ets/pages/Index.ets:1-29",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical shared OHOS XComponent host as HarmonyOS-PC with touch-only callbacks and uninvoked NAPI text entrypoints; build-only cross-check in CI.",
+          "test_verification": "build-only",
+          "gap_notes": "No touch caret placement, drag selection handles, magnifier loupe, double-tap word select, or OHOS device E2E editing tests."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:258-390",
+            "crates/forma-platform/src/web/web_surface.rs:715-734",
+            "examples/forma-shell-web-demo/src/web.rs:118-145",
+            "crates/forma-runtime/src/text_edit.rs:260-303",
+            ".github/workflows/e2e-cron.yml:23-77"
+          ],
+          "implementation_depth": "WebSurface forwards DOM ArrowLeft/Right/Home/End/Backspace/Delete and TextInput events from canvas and hidden <input> to wasm32 FrameEngine.",
+          "test_verification": "build-only",
+          "gap_notes": "Demo host web.rs:118-145 appends directly to search_query bypassing TextEditorService; e2e-cron.yml does not test text editing/selection; no mouse caret hit-test, drag selection, Ctrl+A, word jump, or ArrowUp/ArrowDown."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:115-162",
+            "examples/android-e2e/src/host.rs:805-824",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "Android E2E host appends committed text into host.search_query without routing through FrameEngine TextEditorService; CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No touch caret placement, selection handles, magnifier, InputConnection setSelection/deleteSurroundingText, or live emulator editing tests in GitHub Actions."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:400-575",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:320-382",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Swift UITextInput mutates an isolated in-memory FormaImeState disconnected from FrameEngine TextEditorService; closestPosition returns endOfDocument and selectionRects returns [].",
+          "test_verification": "build-only",
+          "gap_notes": "swift test runs FormaHostCore on macOS host (not iOS Simulator); tap-to-place caret, drag handles, loupe, and FrameEngine sync are unimplemented."
+        }
+      }
+    },
+    {
+      "item_id": "F2-02",
+      "title": "Grapheme Cluster Navigation, Deletion & Undo/Redo History",
+      "cross_ref_tags": [
+        "rich_text_editing_selection"
+      ],
+      "description": "UAX #29 grapheme-cluster-safe cursor stepping and deletion (ZWJ emoji families, flag sequences, combining marks, CRLF) plus coalesced undo/redo history preserving rich spans and single-step IME commit undo.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-103",
+            "crates/forma-runtime/src/text_edit.rs:14-39",
+            "crates/forma-runtime/src/text_edit.rs:306-556",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "examples/forma-acceptance-app/tests/editor.rs:143-160",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real unicode-segmentation UAX #29 boundaries plus 32-snapshot coalesced undo/redo with span restoration and single-step IME commit undo, tested in windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y keyboard shortcut routing in engine/mod.rs or host.rs; fixed MAX_EDIT_HISTORY=32 clones full String/spans per snapshot (no rope/piece-table)."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-103",
+            "crates/forma-runtime/src/text_edit.rs:14-39",
+            "crates/forma-runtime/src/text_edit.rs:306-556",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "examples/forma-acceptance-app/tests/editor.rs:143-160",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Identical pure-Rust UAX #29 grapheme editing and 32-step undo/redo engine verified in ubuntu-latest workspace CI tests.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Grapheme/undo engine logic is protocol-agnostic; Wayland key dispatch forwards ArrowLeft/Right/Backspace/Delete without Ctrl+Z/Y binding.",
+            "X11": "L0 absent: no X11 backend exists to deliver keyboard events to the editor."
+          },
+          "gap_notes": "No Ctrl+Z/Ctrl+Shift+Z/Ctrl+Y shortcut dispatch, fixed 32-snapshot full-clone stack, and no X11 backend."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-103",
+            "crates/forma-runtime/src/text_edit.rs:14-39",
+            "crates/forma-runtime/src/text_edit.rs:306-556",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215",
+            "examples/forma-acceptance-app/tests/editor.rs:143-160",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real UAX #29 grapheme editing and 32-step coalesced undo/redo engine verified in macos-latest workspace CI tests.",
+          "test_verification": "real-test",
+          "gap_notes": "No Cmd+Z / Cmd+Shift+Z keyboard shortcut dispatch, no NSUndoManager bridge, and fixed 32-snapshot full-String clone history."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-61",
+            "crates/forma-runtime/src/text_edit.rs:496-556",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Pure-Rust grapheme/undo logic compiles for aarch64-unknown-linux-ohos, but host registers no key callbacks and CI is build-only.",
+          "test_verification": "build-only",
+          "gap_notes": "No Ctrl+Z/Y shortcut wiring, no OHOS-PC undo/redo menu integration, and no device tests."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-61",
+            "crates/forma-runtime/src/text_edit.rs:496-556",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Pure-Rust grapheme/undo logic compiles for shared OHOS target without host undo/redo trigger UI or device tests.",
+          "test_verification": "build-only",
+          "gap_notes": "No mobile undo/redo gesture or edit-menu trigger; build-only CI cross-check."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-61",
+            "crates/forma-runtime/src/text_edit.rs:496-556",
+            "crates/forma-platform/src/web/web_surface.rs:260-305",
+            ".github/workflows/ci.yml:136-140"
+          ],
+          "implementation_depth": "Pure-Rust UAX #29 grapheme boundaries and 32-step undo/redo compile into wasm32, with key events dispatched from WebSurface.",
+          "test_verification": "build-only",
+          "gap_notes": "No Ctrl/Cmd+Z or Ctrl+Y browser shortcut interception, no DOM beforeinput history sync, and e2e-cron does not test grapheme deletion or undo/redo."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/editing.rs:29-61",
+            "examples/android-e2e/src/host.rs:805-824",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "Pure-Rust grapheme/undo engine compiles for aarch64-linux-android, but Android E2E host bypasses TextEditorService and CI is build-only.",
+          "test_verification": "build-only",
+          "gap_notes": "No undo/redo shortcut or ActionMode wiring and no Android CI emulator tests."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:328-340",
+            "crates/forma-text/src/editing.rs:29-61",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Swift FormaImeState::deleteBackward removes one Swift Character (grapheme cluster) locally, disconnected from Rust undo/redo stack; build-only iOS CI.",
+          "test_verification": "build-only",
+          "gap_notes": "No NSUndoManager or shake/3-finger-swipe undo integration, and no iOS Simulator/device tests."
+        }
+      }
+    },
+    {
+      "item_id": "F2-03",
+      "title": "Rich Text Spans, Styling & Inline Decorations",
+      "cross_ref_tags": [
+        "rich_text_editing_selection",
+        "text_shaping_complex_scripts"
+      ],
+      "description": "Byte-ranged rich text spans (weight, size, color, italic, underline, background), span migration across edits, syntax-highlighted CodeView spans, and paragraph-level typography properties (alignment, ellipsis, max_lines, font family).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/spec.rs:431-457",
+            "crates/forma-text/src/engine.rs:635-650",
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-text/src/engine.rs:1170-1240",
+            "crates/forma-layout/src/leaf.rs:17-50",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            "crates/forma-runtime/src/text_edit.rs:42-93",
+            "crates/forma-rust-dsl/src/mount.rs:730-752",
+            "crates/forma-rust-dsl/src/widgets/text_code.rs:17-160"
+          ],
+          "implementation_depth": "Real multi-span weight/size/color/italic/underline/background shaping with merged decoration rects, edit span migration, and CodeView syntax highlights tested on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "FrameEngine uses TextStyleSpec (not TextSpec), leaving TextAlign/TextOverflow::Ellipsis/max_lines/italic/FontFamily unwired from LeafText; ellipsis at engine.rs:639 passes &[] dropping all spans; no strikethrough, wavy underline, hyperlinks, inline widgets, or RichEditor span editing."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:635-650",
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            "crates/forma-runtime/src/text_edit.rs:42-93",
+            "crates/forma-rust-dsl/src/mount.rs:730-752",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real multi-span shaping, decoration rects, and edit span migration tested in ubuntu-latest workspace CI.",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Rich span pixels are rendered in software/GPU offscreen buffer and presented over wl_shm in Wayland mode (no live compositor test in CI).",
+            "X11": "L0 absent: no X11 window/presentation backend exists in the repository."
+          },
+          "gap_notes": "Same TextStyleSpec wiring gap, ellipsis drops spans at engine.rs:639, no strikethrough/inline objects/RichEditor formatting API, and no X11 presentation."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:635-650",
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            "crates/forma-runtime/src/text_edit.rs:42-93",
+            "crates/forma-rust-dsl/src/mount.rs:730-752",
+            ".github/workflows/ci.yml:20-46",
+            ".github/workflows/ci.yml:130-134"
+          ],
+          "implementation_depth": "Real multi-span shaping, span migration, and CodeView rendering verified on macos-latest CPU/GPU CI.",
+          "test_verification": "real-test",
+          "gap_notes": "FrameEngine omits TextSpec align/ellipsis/max_lines/italic/FontFamily; ellipsis drops spans at engine.rs:639; no strikethrough, wavy underline, hyperlinks, inline widgets, or RichEditor span toolbar APIs."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Shared pure-Rust multi-span shaping compiles for aarch64-unknown-linux-ohos; CI is build-only cargo check with no OHOS render test.",
+          "test_verification": "build-only",
+          "gap_notes": "No device/emulator visual verification on OHOS-PC; inherits TextStyleSpec and ellipsis span-drop gaps."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical shared pure-Rust multi-span shaping compiles for aarch64-unknown-linux-ohos; CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No device/emulator rich-text verification in CI; inherits TextStyleSpec, ellipsis span-drop, and missing strikethrough/hyperlink gaps."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            "crates/forma-rust-dsl/src/mount.rs:730-752",
+            ".github/workflows/ci.yml:136-140"
+          ],
+          "implementation_depth": "Pure-Rust multi-span shaping and decoration rects compile into wasm32 Workbench/Canvas2D pipeline with no DOM rich-text fallback.",
+          "test_verification": "build-only",
+          "gap_notes": "e2e-cron does not verify rich-text span pixel rendering; inherits TextStyleSpec, ellipsis span-drop, and missing strikethrough/hyperlink/inline-widget gaps."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "Pure-Rust multi-span shaping compiles for aarch64-linux-android; CI is build-only cargo check with no emulator test.",
+          "test_verification": "build-only",
+          "gap_notes": "No Android device/emulator verification; inherits TextStyleSpec, ellipsis span-drop, and missing strikethrough/hyperlink gaps."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:675-875",
+            "crates/forma-runtime/src/bridge.rs:112-142",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Pure-Rust multi-span shaping compiles for aarch64-apple-ios; CI is build-only cargo check with no Simulator test.",
+          "test_verification": "build-only",
+          "gap_notes": "No iOS Simulator/device rich-text verification; inherits TextStyleSpec, ellipsis span-drop, and missing strikethrough/hyperlink gaps."
+        }
+      }
+    },
+    {
+      "item_id": "F2-04",
+      "title": "Rich Text Copy, Cut & Paste Clipboard Integration",
+      "cross_ref_tags": [
+        "rich_text_editing_selection"
+      ],
+      "description": "Integration of OS clipboard (plain text plus HTML/RTF rich text) with TextEditorService selection via Ctrl/Cmd+C, Ctrl/Cmd+X, Ctrl/Cmd+V shortcuts and Edit/context menus.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/win32/ffi.rs:1431-1520",
+            "crates/forma-platform/src/win32/bridge.rs:448-480",
+            "crates/forma-runtime/src/host.rs:262-292",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215"
+          ],
+          "implementation_depth": "Standalone Win32 OpenClipboard/SetClipboardData plain-text API exists, but runtime/editor contains zero calls to read_clipboard or write_clipboard and no Ctrl+C/X/V wiring.",
+          "test_verification": "unit-only",
+          "gap_notes": "Users cannot copy, cut, or paste inside any text input; no HTML/RTF clipboard format; no right-click edit context menu."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1382-1440",
+            "crates/forma-platform/src/linux/wayland/mod.rs:554-590",
+            "crates/forma-runtime/src/host.rs:262-292",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215"
+          ],
+          "implementation_depth": "Wayland wl_data_device plain-text clipboard API exists standalone, but runtime/editor contains zero copy/cut/paste integration or Ctrl+C/X/V bindings.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "wl_data_device read/write API exists in wire.rs (unit-tested without compositor), never invoked by TextEditorService or host.rs.",
+            "X11": "L0 absent: no X11 selection/clipboard (XSetSelectionOwner) exists anywhere in the repo."
+          },
+          "gap_notes": "Zero editor copy/cut/paste wiring, no HTML/RTF clipboard, no context menu, and no X11 clipboard."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/macos/bridge.rs:337-365",
+            "crates/forma-runtime/src/host.rs:262-292",
+            "crates/forma-runtime/src/engine/mod.rs:1200-1215"
+          ],
+          "implementation_depth": "Standalone AppKit NSPasteboard plain-text API exists in MacShellBridge, but runtime/editor contains zero read_clipboard/write_clipboard calls and no Cmd+C/X/V wiring.",
+          "test_verification": "unit-only",
+          "gap_notes": "Users cannot copy, cut, or paste in text inputs; no RTF/HTML pasteboard formats or right-click edit context menu."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-runtime/src/host.rs:262-292"
+          ],
+          "implementation_depth": "Absent: no OH_Pasteboard calls and no editor copy/cut/paste wiring.",
+          "test_verification": "none",
+          "gap_notes": "No OH_Pasteboard integration, no Ctrl+C/X/V shortcuts, no rich-text MIME support, and no context menu."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-runtime/src/host.rs:262-292"
+          ],
+          "implementation_depth": "Absent: no OH_Pasteboard calls and no touch Copy/Cut/Paste selection menu.",
+          "test_verification": "none",
+          "gap_notes": "No OH_Pasteboard or mobile floating Copy/Cut/Paste popup menu."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:160-390"
+          ],
+          "implementation_depth": "Absent: no navigator.clipboard API calls and no DOM copy/cut/paste listeners.",
+          "test_verification": "none",
+          "gap_notes": "Hidden <input> ignores paste/copy/cut events; no clipboard integration in WebSurface or FrameEngine."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:141-162"
+          ],
+          "implementation_depth": "Absent: no ClipboardManager calls and no ActionMode copy/cut/paste menu.",
+          "test_verification": "none",
+          "gap_notes": "No ClipboardManager integration, no long-press Copy/Cut/Paste bar, and no keyboard Ctrl+C/X/V wiring."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:360-575"
+          ],
+          "implementation_depth": "Absent: no UIPasteboard calls and no UIEditMenuInteraction copy/cut/paste menu.",
+          "test_verification": "none",
+          "gap_notes": "No UIPasteboard integration, no long-press Copy/Cut/Paste callout, and no Cmd+C/X/V wiring."
+        }
+      }
+    },
+    {
+      "item_id": "F2-05",
+      "title": "Complex Script Shaping, CJK Line Breaking & Font Fallback Chain",
+      "cross_ref_tags": [
+        "text_shaping_complex_scripts"
+      ],
+      "description": "Parley 0.14.0/HarfBuzz shaping, ICU4X CJK dictionary line breaking (cjk-segmentation feature), embedded Noto Sans Latin + SC fallback fonts, dynamic register_font_data, multi-script fallback coverage (Japanese, Korean, Traditional Chinese, Indic, Thai, Arabic, Hebrew), OpenType feature controls (ligatures/kerning/tabular figures), and vertical text.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/Cargo.toml:14-27",
+            "crates/forma-text/src/engine.rs:242-322",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-text/src/engine.rs:1299-1310",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real Parley 0.14.0 shaping with ICU4X CJK segmentation, embedded NotoSans-Regular.ttf (621 KiB: Latin/Greek/Cyrillic/combining/GSUB/GPOS) and NotoSansSC-Regular.otf (1.82 MiB: SC Han/GSUB/GPOS), tested on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "set_fallbacks at engine.rs:283 overwrites system Hani fallback chain with SC-only font; embedded fonts lack Hiragana/Hangul/Arabic/Hebrew/Devanagari/Thai/Emoji; bridge.rs:116 hardcodes EmbeddedNotoSans; no OpenType feature API (liga/kern/tnum), no kinsoku tuning, no vertical writing mode, and no Indic/Thai/Arabic shaping tests."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/Cargo.toml:14-27",
+            "crates/forma-text/src/engine.rs:242-322",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-text/src/engine.rs:1299-1310",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:20-46",
+            ".github/workflows/ci.yml:127-130"
+          ],
+          "implementation_depth": "Real Parley shaping with ICU4X CJK dictionary breaking and embedded Noto Latin/SC fallback, tested in ubuntu-latest CI (including no-default-features lib tests).",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Shaping runs in-process before wl_shm presentation; minimal containers rely on embedded Noto Latin/SC with no system Arabic/Hebrew/JP/KR/Emoji fonts guaranteed.",
+            "X11": "L0 absent: no X11 window/presentation backend exists in the repository."
+          },
+          "gap_notes": "set_fallbacks overwrites Hani fallback; embedded fonts miss JP/KR/Arabic/Hebrew/Indic/Thai/Emoji; no fontconfig policy API, no OpenType feature API, no vertical writing mode, no X11 backend."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/Cargo.toml:14-27",
+            "crates/forma-text/src/engine.rs:242-322",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-text/src/engine.rs:1299-1310",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real Parley shaping with embedded Noto Latin/SC fallback and ICU4X CJK breaking tested on macos-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No CoreText shaping/fallback integration; set_fallbacks overwrites Hani with SC-only font; embedded fonts lack JP/KR/Arabic/Hebrew/Indic/Thai/Emoji; no OpenType feature API, no vertical writing mode, and no complex-script ligature tests."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:242-322",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Shared pure-Rust Parley shaping compiles for aarch64-unknown-linux-ohos; zero OH_Drawing integration and CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No OH_Drawing/system font fallback integration, no OHOS device shaping tests, inherits missing non-SC scripts and OpenType feature API gaps."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:242-322",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical shared pure-Rust Parley shaping compiles for aarch64-unknown-linux-ohos; zero OH_Drawing integration and build-only CI.",
+          "test_verification": "build-only",
+          "gap_notes": "No OH_Drawing/system font fallback integration, no OHOS device shaping tests, inherits missing non-SC scripts and OpenType feature API gaps."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-text/Cargo.toml:14-23",
+            "crates/forma-text/src/engine.rs:242-322",
+            "examples/forma-shell-web-demo/src/web.rs:315-321",
+            ".github/workflows/ci.yml:136-140"
+          ],
+          "implementation_depth": "Pure-Rust Parley shaping compiles to wasm32 with embedded Latin/SC fonts, opt-outable cjk-segmentation (~3MB savings), and register_font_bytes dynamic loader.",
+          "test_verification": "build-only",
+          "gap_notes": "No browser FontFace or system font fallback access; disabling cjk-segmentation drops dictionary CJK line breaking; embedded fonts miss JP/KR/Arabic/Hebrew/Indic/Thai/Emoji; e2e-cron does not test complex scripts."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:242-322",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "Pure-Rust Parley shaping compiles for aarch64-linux-android; no Android system font XML fallback config and CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No Android device shaping/fallback tests, inherits missing non-SC scripts, set_fallbacks overwrite, and OpenType feature API gaps."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/engine.rs:242-322",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Pure-Rust Parley shaping compiles for aarch64-apple-ios; zero CoreText integration and CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No CoreText system font cascade, no iOS Simulator/device shaping tests, inherits missing non-SC scripts and OpenType feature API gaps."
+        }
+      }
+    },
+    {
+      "item_id": "F2-06",
+      "title": "RTL / BiDi Text Layout & Mixed-Direction Cursor UX",
+      "cross_ref_tags": [
+        "text_shaping_complex_scripts",
+        "i18n_l10n_locale"
+      ],
+      "description": "Right-to-left Arabic/Hebrew paragraph shaping, mixed LTR/RTL BiDi reordering, explicit base paragraph direction API (LTR/RTL/Auto), visual vs logical caret movement, split caret at direction boundaries, and BiDi selection rectangles.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-runtime/src/text_edit.rs:274-281"
+          ],
+          "implementation_depth": "Parley 0.14.0 includes internal BiDi shaping, but TextSpec/LeafText expose no base direction API, embedded fonts lack Arabic/Hebrew glyphs, and zero BiDi tests exist.",
+          "test_verification": "none",
+          "gap_notes": "No dir=ltr|rtl|auto API, no Arabic/Hebrew cmap coverage in embedded Noto fonts, logical-only caret stepping (no visual BiDi nav or split caret), and no BiDi selection tests."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-runtime/src/text_edit.rs:274-281"
+          ],
+          "implementation_depth": "Parley BiDi is compiled in without any exposed base direction API, embedded Arabic/Hebrew font, visual BiDi cursor, or automated BiDi tests.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "Protocol-agnostic text engine lacks base direction API, Arabic/Hebrew embedded fonts, and BiDi cursor UX.",
+            "X11": "L0 absent: no X11 backend exists in the repository."
+          },
+          "gap_notes": "No base direction API, no embedded Arabic/Hebrew fonts, logical-only caret stepping, zero BiDi tests, and no X11 backend."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734",
+            "crates/forma-runtime/src/text_edit.rs:274-281"
+          ],
+          "implementation_depth": "Parley BiDi is compiled in without base direction API, embedded Arabic/Hebrew glyphs, visual BiDi caret, or automated BiDi tests.",
+          "test_verification": "none",
+          "gap_notes": "No base direction API, no CoreText fallback wiring, logical-only caret movement, no split caret, and zero BiDi tests."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734"
+          ],
+          "implementation_depth": "Shared Parley BiDi compiles for OHOS target without base direction API, embedded Arabic/Hebrew fonts, or BiDi tests.",
+          "test_verification": "none",
+          "gap_notes": "Zero Arabic/Hebrew/BiDi API, fonts, visual caret, or device tests."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734"
+          ],
+          "implementation_depth": "Identical shared Parley BiDi compiles for OHOS target without base direction API, embedded Arabic/Hebrew fonts, or BiDi tests.",
+          "test_verification": "none",
+          "gap_notes": "Zero Arabic/Hebrew/BiDi API, fonts, visual caret, or device tests."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734"
+          ],
+          "implementation_depth": "Shared Parley BiDi compiles to wasm32 without base direction API, embedded Arabic/Hebrew fonts, or browser BiDi tests.",
+          "test_verification": "none",
+          "gap_notes": "No browser system font access for Arabic/Hebrew, no base direction API, no visual BiDi caret, and zero BiDi E2E tests."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143",
+            "crates/forma-text/src/engine.rs:675-734"
+          ],
+          "implementation_depth": "Shared Parley BiDi compiles for Android without base direction API, embedded Arabic/Hebrew fonts, or BiDi tests.",
+          "test_verification": "none",
+          "gap_notes": "Zero Arabic/Hebrew/BiDi API, fonts, visual caret, or emulator tests."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:542-550",
+            "crates/forma-text/src/spec.rs:26-38",
+            "crates/forma-text/src/spec.rs:106-143"
+          ],
+          "implementation_depth": "UITextInput::baseWritingDirection always returns .natural and setBaseWritingDirection is an empty no-op; Rust core exposes no base direction API or Arabic/Hebrew embedded fonts.",
+          "test_verification": "none",
+          "gap_notes": "Explicitly stubbed writing-direction API on iOS, zero embedded Arabic/Hebrew glyphs, no split caret, and zero BiDi tests."
+        }
+      }
+    },
+    {
+      "item_id": "F2-07",
+      "title": "Glyph Clarity, Subpixel/AA, Color Emoji & HiDPI Rendering UX",
+      "cross_ref_tags": [
+        "glyph_atlas_subpixel_render",
+        "text_shaping_complex_scripts"
+      ],
+      "description": "Rasterized glyph crispness across scales: atlas caching, subpixel/LCD AA (ClearType/CoreText/FreeType), hinting controls, dynamic font sizing (text_scale 0.8-3.0), HiDPI DPR scaling, and color emoji (COLR/CBDT/sbix) rendering.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-render/src/gpu.rs:485-530",
+            "crates/forma-render/src/gpu_window.rs:1056",
+            "crates/forma-text/src/outline.rs:46-55",
+            "crates/forma-text/src/engine.rs:825",
+            "crates/forma-text/src/engine.rs:1344-1350",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            "crates/forma-design/src/environment.rs:244",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real vello_cpu atlas_cache(true) and vello draw_glyphs rendering with variable font coords and dynamic text_scale (0.8-3.0) wired through bridge.rs, tested on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No ClearType/LCD subpixel AA or hinting (CPU uses RenderMode::OptimizeSpeed, GPU uses AaConfig::Area); GlyphRunData::is_color is never branched on by CPU/GPU renderers; embedded fonts lack emoji/COLR tables; FrameEngine uses TextStyleSpec omitting TextSpec::scale_factor (DPR)."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-render/src/gpu.rs:485-530",
+            "crates/forma-render/src/gpu_window.rs:1056",
+            "crates/forma-text/src/outline.rs:46-55",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real vello_cpu atlas_cache glyph rasterization and dynamic text_scale tested on ubuntu-latest CI (note linux/ffi.rs:1140 subpixel field is DRM connector metadata, not glyph AA).",
+          "test_verification": "real-test",
+          "sub_protocol_notes": {
+            "Wayland": "Presents CPU-rendered RGBA8 glyphs over wl_shm; no fractional-scale glyph re-hinting or live compositor screenshot verification.",
+            "X11": "L0 absent: no X11 window/presentation backend exists in the repository."
+          },
+          "gap_notes": "No FreeType/fontconfig subpixel AA or hinting; dead is_color flag in renderers; no embedded color emoji font; DPR scale_factor omitted from TextStyleSpec; no X11 backend."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-render/src/gpu.rs:485-530",
+            "crates/forma-render/src/gpu_window.rs:1056",
+            "crates/forma-text/src/outline.rs:46-55",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:20-46",
+            ".github/workflows/ci.yml:130-134"
+          ],
+          "implementation_depth": "Real vello_cpu atlas_cache and Metal vello draw_glyphs rendering with variable coords and text_scale, tested on macos-latest CPU/GPU CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No CoreText smoothing/subpixel AA or hinting; dead is_color flag in CPU/GPU renderers; no embedded emoji/COLR font or Apple Color Emoji test; DPR scale_factor omitted from TextStyleSpec."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Compiles CPU vello_cpu glyph renderer over OH_NativeWindow fallback (Vulkan probe unconditionally returns Err); CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No GPU glyph path, no subpixel/hinting, dead is_color, no emoji font, and no OHOS-PC HiDPI visual test."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical CPU vello_cpu glyph renderer over OH_NativeWindow fallback; CI is build-only cargo check.",
+          "test_verification": "build-only",
+          "gap_notes": "No GPU glyph path, no subpixel/hinting, dead is_color, no emoji font, and no OHOS-Mobile HiDPI visual test."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-platform/src/web/canvas.rs:218-249",
+            "crates/forma-runtime/src/bridge.rs:112-123",
+            ".github/workflows/ci.yml:136-140"
+          ],
+          "implementation_depth": "Pure-Rust vello_cpu atlas_cache glyph rasterization blits to Canvas2D ImageData on wasm32 (WebGPU probe falls back to Canvas2D) with dynamic text_scale support.",
+          "test_verification": "build-only",
+          "gap_notes": "No WebGPU glyph rendering, no subpixel AA/hinting, dead is_color flag, no embedded color emoji, and e2e-cron does not assert glyph crispness or HiDPI scaling."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-render/src/gpu.rs:485-530",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "CPU/GPU glyph renderer compiles for aarch64-linux-android; CI is build-only cargo check with no emulator rendering test.",
+          "test_verification": "build-only",
+          "gap_notes": "No subpixel/hinting, dead is_color, no emoji font, DPR scale_factor omitted from TextStyleSpec, and no Android visual test in CI."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-render/src/lib.rs:458-530",
+            "crates/forma-render/src/gpu.rs:485-530",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "CPU/GPU glyph renderer compiles for aarch64-apple-ios; CI is build-only cargo check with no Simulator rendering test.",
+          "test_verification": "build-only",
+          "gap_notes": "No CoreText/subpixel/hinting, dead is_color, no emoji font, DPR scale_factor omitted from TextStyleSpec, and no iOS visual test in CI."
+        }
+      }
+    },
+    {
+      "item_id": "F2-08",
+      "title": "OS IME Composition & Preedit Lifecycle (Start/Update/Commit/Cancel)",
+      "cross_ref_tags": [
+        "ime_composition_preedit"
+      ],
+      "description": "Native OS IME composition lifecycle forwarding start, preedit updates with visual differentiation, preedit cursor position, commit, cancel, and empty-preedit clearing across all 8 platforms.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/win32/ffi.rs:988-1039",
+            "crates/forma-platform/src/win32/ffi.rs:1086-1118",
+            "crates/forma-platform/src/win32/decode.rs:369-388",
+            "crates/forma-platform/src/win32/decode.rs:437-463",
+            "crates/forma-platform/src/win32/surface.rs:1040-1075",
+            "crates/forma-runtime/src/engine/mod.rs:878-892",
+            "crates/forma-runtime/src/host.rs:246-260",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real IMM32 WM_IME_STARTCOMPOSITION/WM_IME_COMPOSITION/WM_IME_ENDCOMPOSITION, ImmGetCompositionStringW, UTF-16 surrogate pair decoding, empty-preedit clear, and commit-suppresses-cancel guard tested on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "Legacy IMM32 only (no modern TSF ITfThreadMgr); cursor_utf16 ignored in engine/mod.rs:880; no preedit underline/clause styling in TextEditorService; host.rs:255 lacks begin+commit fallback; no live IME UI E2E test."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1012-1071",
+            "crates/forma-platform/src/linux/wayland/state.rs:1242-1365",
+            "crates/forma-platform/src/linux/wayland/tests.rs:963-1123",
+            "crates/forma-platform/src/linux/surface.rs:84-87",
+            ".github/workflows/ci.yml:87-92"
+          ],
+          "implementation_depth": "Real Wayland zwp_text_input_v3 protocol client with double-buffered commit-before-preedit ordering, enable/disable/commit, UTF-16 clamping, and leave-cancels-composition unit tests.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "Real zwp_text_input_v3 client in wire.rs/state.rs; pending_preedit_cursor discarded at state.rs:1318 (_cursor), no delete_surrounding_text handler, and no live compositor E2E test in CI.",
+            "X11": "L0 absent: zero X11/XIM (XOpenIM, XCreateIC, Xutf8LookupString) exists anywhere in the repo. GTK4 GtkIMContext is doc-comment only at linux/surface.rs:84."
+          },
+          "gap_notes": "X11/XIM completely absent; GTK4 GtkIMContext unimplemented; Wayland drops cursor-in-preedit and delete_surrounding_text; no preedit underline styling; no live Wayland compositor E2E."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/macos/ffi.rs:340-505",
+            "crates/forma-platform/src/macos/surface.rs:280-302",
+            "crates/forma-platform/tests/macos_ime.rs:30-140",
+            "crates/forma-runtime/src/engine/mod.rs:878-892",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real AppKit NSTextInputClient on FormaContentView (setMarkedText/insertText/unmarkText/markedRange/selectedRange/keyDown->interpretKeyEvents) verified by main-thread integration test macos_ime.rs in macos-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "attributedSubstringForProposedRange returns null_mut() (ffi.rs:446-457), characterIndexForPoint returns 0 (ffi.rs:501-503), doCommandBySelector is empty no-op (ffi.rs:405-407), validAttributesForMarkedText is empty, cursor_utf16 is discarded in engine/mod.rs:880, and no preedit underline renders."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:56-200",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114",
+            "examples/forma-ohos-host/entry/src/main/ets/pages/Index.ets:1-29",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:862-970",
+            "bindings/forma-ohos-napi/src/capi.rs:225-295"
+          ],
+          "implementation_depth": "Pure-Rust OhosImeBridge and raw C-ABI/NAPI onComposition entrypoints exist, but ArkTS never imports @kit.IMEKit or calls onComposition; ohos-napi feature is empty and CI is build-only.",
+          "test_verification": "build-only",
+          "gap_notes": "No OH_InputMethodController_Attach or @kit.IMEKit integration on HarmonyOS-PC, no preedit underline, and no device/emulator IME test."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ime_a11y.rs:56-200",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114",
+            "examples/forma-ohos-host/entry/src/main/ets/pages/Index.ets:1-29",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:862-970",
+            "bindings/forma-ohos-napi/src/capi.rs:225-295"
+          ],
+          "implementation_depth": "Identical shared OHOS target/host as HarmonyOS-PC: pure-Rust OhosImeBridge and uninvoked NAPI onComposition stubs; build-only CI.",
+          "test_verification": "build-only",
+          "gap_notes": "No @kit.IMEKit / OH_InputMethodController attachment, no preedit underline, and no device IME test in GitHub Actions."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:121-136",
+            "crates/forma-platform/src/web/web_surface.rs:315-389",
+            "examples/forma-shell-web-demo/src/web.rs:118-145",
+            ".github/workflows/e2e-cron.yml:23-77"
+          ],
+          "implementation_depth": "Real hidden <input> DOM bridge listening to compositionstart/compositionupdate/compositionend/input with is_composing dedup and Drop listener cleanup.",
+          "test_verification": "build-only",
+          "gap_notes": "Demo host web.rs bypasses TextEditorService into plain search_query; no preedit underline rendering; e2e-cron.yml does not test IME composition in Chrome CDP; compositionend empty-data cancel vs commit is ambiguous."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:141-162",
+            "examples/android-e2e/src/host.rs:805-824",
+            "examples/android-e2e/src/host.rs:956-978",
+            ".github/workflows/ci.yml:146-172"
+          ],
+          "implementation_depth": "Minimal BaseInputConnection overrides commitText/setComposingText/finishComposingText only; finishComposingText() sends empty \"\" (bug wipes composing text if wired) and host.rs ignores Begin/Preedit/Cancel.",
+          "test_verification": "build-only",
+          "gap_notes": "No deleteSurroundingText/setSelection/sendKeyEvent, Begin/Preedit/Cancel dropped in host.rs, empty-string finishComposingText bug, and build-only CI."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:360-500",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:320-382",
+            ".github/workflows/ci.yml:142-144",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Swift FormaMetalView implements UITextInput over isolated in-memory FormaImeState not wired into Rust FrameEngine; setMarkedText ignores selectedRange.",
+          "test_verification": "build-only",
+          "gap_notes": "swift test runs on macOS host (not iOS Simulator/device); disconnected from Rust engine text buffer and lacks preedit underline styling."
+        }
+      }
+    },
+    {
+      "item_id": "F2-09",
+      "title": "IME Candidate Window Anchoring & Dead-Key Composition",
+      "cross_ref_tags": [
+        "ime_composition_preedit"
+      ],
+      "description": "Positioning the OS IME candidate window near the active caret rectangle (multi-window isolated, DPI/Y-flip accurate) and handling dead-key accent composition (e.g. acute/circumflex + vowel).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/win32/ffi.rs:992",
+            "crates/forma-platform/src/win32/ffi.rs:997",
+            "crates/forma-platform/src/win32/ffi.rs:1120-1155",
+            "crates/forma-platform/src/win32/ffi.rs:1389-1416",
+            "crates/forma-platform/src/win32/ffi.rs:2310-2370",
+            "crates/forma-platform/src/win32/decode.rs:504-531",
+            "crates/forma-platform/src/win32/surface.rs:198-224",
+            "crates/forma-platform/src/win32/surface.rs:1418-1460",
+            "crates/forma-runtime/src/host.rs:537-563",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real per-window ImmSetCompositionWindow(CFS_POINT) called on WM_IME_STARTCOMPOSITION and WM_IME_COMPOSITION with isolation tests on windows-latest CI.",
+          "test_verification": "real-test",
+          "gap_notes": "No ImmSetCandidateWindow(CFS_CANDIDATEPOS), ime_caret_point passes logical f32 without DPI scaling verification, and zero WM_DEADCHAR/WM_SYSDEADCHAR dead-key handling."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1039",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1368-1379",
+            "crates/forma-platform/src/linux/wayland/state.rs:1369-1384",
+            "crates/forma-platform/src/linux/wayland/mod.rs:494-502",
+            "crates/forma-platform/src/linux/surface.rs:84-87",
+            ".github/workflows/ci.yml:87-92"
+          ],
+          "implementation_depth": "Real Wayland zwp_text_input_v3::set_cursor_rectangle(x, y, w, h) + commit() wired via WaylandWindowSurface with pure-Rust state tests.",
+          "test_verification": "unit-only",
+          "sub_protocol_notes": {
+            "Wayland": "Sends set_cursor_rectangle + commit on enter/update; zero xkb_compose dead-key composition and no live compositor E2E test.",
+            "X11": "L0 absent: no XIM spot-location or X11 dead-key support. GTK4 GtkIMContext is comment-only at linux/surface.rs:84."
+          },
+          "gap_notes": "No xkb_compose dead-key support, no live Wayland compositor test, no X11/XIM, and GTK4 GtkIMContext absent."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/macos/ffi.rs:340-388",
+            "crates/forma-platform/src/macos/ffi.rs:466-503",
+            "crates/forma-platform/src/macos/surface.rs:280-286",
+            "crates/forma-platform/tests/macos_ime.rs:93-112",
+            "crates/forma-runtime/src/host.rs:537-563",
+            ".github/workflows/ci.yml:20-46"
+          ],
+          "implementation_depth": "Real firstRectForCharacterRange:actualRange: with Y-flip, convertRect_toView, convertRectToScreen, and per-window isolation verified by macos_ime.rs CI test; dead keys route via interpretKeyEvents:.",
+          "test_verification": "real-test",
+          "gap_notes": "Ignores requested character range (always returns single caret rect even for multi-line/selection spans); characterIndexForPoint always returns 0; no dedicated automated dead-key composition test."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:361-434",
+            "crates/forma-platform/src/harmonyos/ffi.rs:677",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "OH_CursorInfo_Create/OH_InputMethodProxy_NotifyCursorUpdate FFI wrapper exists with zero production callers (only null-pointer unit test at ffi.rs:677).",
+          "test_verification": "unit-only",
+          "gap_notes": "Never attached to live OH_InputMethodProxy; zero dead-key handling; build-only OHOS CI."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:361-434",
+            "crates/forma-platform/src/harmonyos/ffi.rs:677",
+            ".github/workflows/ci.yml:163-172"
+          ],
+          "implementation_depth": "Identical unused OH_InputMethodProxy_NotifyCursorUpdate FFI wrapper with zero production callers (only null-pointer unit test at ffi.rs:677).",
+          "test_verification": "unit-only",
+          "gap_notes": "Never attached to live OH_InputMethodProxy; zero dead-key handling; build-only OHOS CI."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:131-134"
+          ],
+          "implementation_depth": "Absent: hidden <input> is statically pinned at position:fixed;left:-9999px;top:0 with no caret-rect repositioning or dead-key tests.",
+          "test_verification": "none",
+          "gap_notes": "Candidate window anchors off-screen or at browser default corner; no set_ime_cursor_rect implementation in web module."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:141-162"
+          ],
+          "implementation_depth": "Absent: zero InputMethodManager.updateCursorAnchorInfo or CursorAnchorInfo calls anywhere in Android host.",
+          "test_verification": "none",
+          "gap_notes": "IME candidate window/suggestion strip has no caret coordinate tracking; no dead-key handling."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:552-562"
+          ],
+          "implementation_depth": "Absent: firstRect(for:) and caretRect(for:) both return .zero, and selectionRects(for:) returns [].",
+          "test_verification": "none",
+          "gap_notes": "Dictation/candidate/autocorrect popovers and hardware dead-key caret tracking cannot anchor to active text position."
+        }
+      }
+    },
+    {
+      "item_id": "F2-10",
+      "title": "Mobile Soft Keyboard Control (Type, Action, Secure Entry & Dismiss)",
+      "cross_ref_tags": [
+        "ime_composition_preedit"
+      ],
+      "description": "Configuring virtual/soft keyboard layout (text/email/number/phone/url/password), return/IME action button (Done/Search/Send/Next/Newline), autocorrect/autocapitalize flags, explicit show/hide/dismiss, and keyboard avoid-area insets.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-rust-dsl/src/view.rs:1758-1775",
+            "crates/forma-layout/src/leaf.rs:17-30"
+          ],
+          "implementation_depth": "Absent: no InputPane touch-keyboard control and no input-type/secure/action metadata on LeafText or Input.",
+          "test_verification": "none",
+          "gap_notes": "No Windows tablet/2-in-1 soft keyboard type, action, or show/hide support; no password masking field."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:1024-1071",
+            "crates/forma-layout/src/leaf.rs:17-30"
+          ],
+          "implementation_depth": "Absent: Wayland zwp_text_input_v3 never calls set_content_type and LeafText/Input lack keyboard-type/secure metadata.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "Does not invoke zwp_text_input_v3::set_content_type; no OSK show/hide control.",
+            "X11": "L0 absent: no X11 backend exists in the repository."
+          },
+          "gap_notes": "No soft keyboard hints, no content_type hints for tablet/embedded Wayland, no password masking, and no X11 backend."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-rust-dsl/src/view.rs:1758-1775",
+            "crates/forma-layout/src/leaf.rs:17-30"
+          ],
+          "implementation_depth": "Absent: no secure/password text entry, autocorrect, or content-type metadata on Input/LeafText.",
+          "test_verification": "none",
+          "gap_notes": "No secure input (password masking) or text-content-type autofill hints."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114"
+          ],
+          "implementation_depth": "Absent: no @kit.IMEKit attach, keyboard type, enter key action, secure entry, or show/hide API.",
+          "test_verification": "none",
+          "gap_notes": "No keyboard type/action/secure/dismiss metadata or OHOS inputMethod API calls."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:14-15",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:66",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:97-100"
+          ],
+          "implementation_depth": "Forwards window.AvoidAreaType.TYPE_KEYBOARD inset changes as JSON avoid area, but zero @kit.IMEKit show/hide/type/action/secure APIs exist.",
+          "test_verification": "build-only",
+          "gap_notes": "No TextInputType, EnterKeyType, showSoftKeyboard/hideSoftKeyboard, or password masking; build-only CI."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:126-129"
+          ],
+          "implementation_depth": "Absent: hidden <input> hardcodes type=\"text\" and autocomplete=\"off\" with no inputmode, enterkeyhint, password type, or mobile dismiss control.",
+          "test_verification": "none",
+          "gap_notes": "Mobile browsers always show default text keyboard with no numeric/email/search/done hint or blur() dismiss API."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:136-144",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:193-198"
+          ],
+          "implementation_depth": "Hardcodes onCheckIsTextEditor()=true, inputType=TYPE_CLASS_TEXT, imeOptions=IME_FLAG_NO_EXTRACT_UI, and merges WindowInsets.Type.ime() into safe area insets.",
+          "test_verification": "build-only",
+          "gap_notes": "Zero InputMethodManager.showSoftInput/hideSoftInputFromWindow, no dynamic email/number/password/multiline inputType, no IME_ACTION_DONE/SEARCH/SEND, build-only CI."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:360-385"
+          ],
+          "implementation_depth": "FormaMetalView conforms to UIKeyInput/UITextInput enabling the default iOS keyboard, with zero keyboardType/returnKeyType/isSecureTextEntry/textContentType/resignFirstResponder customization.",
+          "test_verification": "build-only",
+          "gap_notes": "Cannot select numeric/email/URL/password keyboards, customize Return key action, control autocorrect, or dismiss keyboard programmatically; build-only CI."
+        }
+      }
+    },
+    {
+      "item_id": "F2-11",
+      "title": "OS Locale Detection & Dynamic Locale Switching",
+      "cross_ref_tags": [
+        "i18n_l10n_locale"
+      ],
+      "description": "Querying host operating system locale/preferred languages via native APIs, propagating OS locale updates dynamically at runtime, and exposing reactive locale switching to apps.",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:121"
+          ],
+          "implementation_depth": "Absent: zero GetUserDefaultLocaleName/GetLocaleInfoEx calls exist; EnvironmentInput::locale defaults to static \"en\".",
+          "test_verification": "none",
+          "gap_notes": "Cannot detect Windows user locale or respond to WM_SETTINGCHANGE(\"intl\") locale changes."
+        },
+        "Linux": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:121"
+          ],
+          "implementation_depth": "Absent: zero LANG/LC_ALL/LC_MESSAGES/setlocale or portal locale query calls exist anywhere in crates/forma-platform/src/linux/.",
+          "test_verification": "none",
+          "sub_protocol_notes": {
+            "Wayland": "No locale env or xdg-desktop-portal Settings locale query.",
+            "X11": "L0 absent: no X11 backend or locale query exists."
+          },
+          "gap_notes": "No OS locale detection or dynamic locale switching on Linux."
+        },
+        "macOS": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:121"
+          ],
+          "implementation_depth": "Absent: zero CFLocale/NSLocale/preferredLanguages calls exist anywhere in crates/forma-platform/src/macos/.",
+          "test_verification": "none",
+          "gap_notes": "Cannot read macOS preferred languages or react to NSCurrentLocaleDidChangeNotification."
+        },
+        "HarmonyOS-PC": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:49-53"
+          ],
+          "implementation_depth": "Absent: onConfigurationUpdate reads only colorMode; zero i18n.System.getSystemLocale or language change forwarding exists.",
+          "test_verification": "none",
+          "gap_notes": "Cannot detect HarmonyOS-PC system locale or dynamically switch locale."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:49-53"
+          ],
+          "implementation_depth": "Absent: onConfigurationUpdate reads only colorMode; zero i18n.System.getSystemLocale or language change forwarding exists.",
+          "test_verification": "none",
+          "gap_notes": "Cannot detect HarmonyOS-Mobile system locale or dynamically switch locale."
+        },
+        "Web": {
+          "level": "L0",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:121-160"
+          ],
+          "implementation_depth": "Absent: zero navigator.language/navigator.languages or languagechange listener calls exist in crates/forma-platform/src/web/.",
+          "test_verification": "none",
+          "gap_notes": "Cannot read browser locale or react to languagechange events."
+        },
+        "Android": {
+          "level": "L0",
+          "evidence": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:1-55"
+          ],
+          "implementation_depth": "Absent: zero Locale.getDefault()/getLocales() or ACTION_LOCALE_CHANGED forwarding exists in Android host.",
+          "test_verification": "none",
+          "gap_notes": "Cannot detect Android system/per-app locale or react to locale configuration changes."
+        },
+        "iOS": {
+          "level": "L0",
+          "evidence": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:578-587"
+          ],
+          "implementation_depth": "Absent: FormaEnvironmentState captures only isDark/highContrast/reduceMotion; zero Locale.preferredLanguages or currentLocaleDidChangeNotification calls exist.",
+          "test_verification": "none",
+          "gap_notes": "Cannot detect iOS preferred languages or react to locale changes."
+        }
+      }
+    },
+    {
+      "item_id": "F2-12",
+      "title": "Message Catalogs, Plurals, Formatting & RTL Layout Mirroring",
+      "cross_ref_tags": [
+        "i18n_l10n_locale"
+      ],
+      "description": "Translation message catalogs, CLDR pluralization, locale-aware number/currency/date/time formatting, and automatic RTL layout mirroring (row reversal, start/end padding and icon flipping).",
+      "platform_matrix": {
+        "Windows": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811",
+            "examples/forma-workbench/src/preview.rs:1120-1124",
+            "examples/forma-workbench/src/preview.rs:1197-1208"
+          ],
+          "implementation_depth": "Only dead-param EnvironmentInput::locale (unused for official packs), unconsumed EnvOverride::Locale IR DTO, and Workbench demo knob appending \" [RTL]\" / Align::End.",
+          "test_verification": "mock-only",
+          "gap_notes": "Zero message catalogs (.ftl/.po/.arb), zero pluralization or number/date/currency formatters, and zero Taffy RTL layout mirroring."
+        },
+        "Linux": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811",
+            "examples/forma-workbench/src/preview.rs:1120-1124",
+            "examples/forma-workbench/src/preview.rs:1197-1208"
+          ],
+          "implementation_depth": "Same unconsumed EnvOverride::Locale DTO, dead EnvironmentInput::locale fallback check, and Workbench demo-only RTL alignment toggle.",
+          "test_verification": "mock-only",
+          "sub_protocol_notes": {
+            "Wayland": "No catalogs, formatters, or Taffy RTL layout mirroring under Wayland.",
+            "X11": "L0 absent: no X11 backend exists in the repository."
+          },
+          "gap_notes": "Zero message catalogs, plurals, date/number/currency formatting, or real RTL layout mirroring; X11 absent."
+        },
+        "macOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811",
+            "examples/forma-workbench/src/preview.rs:1120-1124",
+            "examples/forma-workbench/src/preview.rs:1197-1208"
+          ],
+          "implementation_depth": "Same unconsumed EnvOverride::Locale DTO, dead EnvironmentInput::locale fallback check, and Workbench demo-only RTL toggle.",
+          "test_verification": "mock-only",
+          "gap_notes": "Zero message catalogs, plurals, date/number/currency formatting, or real RTL layout mirroring."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811"
+          ],
+          "implementation_depth": "Shared core carries only unused EnvironmentInput::locale field and unconsumed EnvOverride::Locale IR wire variant.",
+          "test_verification": "none",
+          "gap_notes": "Zero catalogs, plurals, formatters, or Taffy RTL layout mirroring."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811"
+          ],
+          "implementation_depth": "Shared core carries only unused EnvironmentInput::locale field and unconsumed EnvOverride::Locale IR wire variant.",
+          "test_verification": "none",
+          "gap_notes": "Zero catalogs, plurals, formatters, or Taffy RTL layout mirroring."
+        },
+        "Web": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "packages/forma-ts/src/forma.js:231-233",
+            "crates/forma-runtime/src/ir.rs:777-811",
+            "examples/forma-workbench/src/preview.rs:1120-1124",
+            "examples/forma-workbench/src/preview.rs:1197-1208"
+          ],
+          "implementation_depth": "Forma-TS encodes EnvOverride::Locale wire variant with no runtime consumer; Workbench demo toggles \" [RTL]\" suffix and Align::End only.",
+          "test_verification": "mock-only",
+          "gap_notes": "Zero Intl/ICU4X formatting, message catalogs, plurals, or real RTL layout mirroring."
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811"
+          ],
+          "implementation_depth": "Shared core carries only unused EnvironmentInput::locale field and unconsumed EnvOverride::Locale IR wire variant.",
+          "test_verification": "none",
+          "gap_notes": "Zero catalogs, plurals, formatters, or Taffy RTL layout mirroring."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-design/src/environment.rs:100",
+            "crates/forma-design/src/environment.rs:283-289",
+            "crates/forma-runtime/src/ir.rs:777-811"
+          ],
+          "implementation_depth": "Shared core carries only unused EnvironmentInput::locale field and unconsumed EnvOverride::Locale IR wire variant.",
+          "test_verification": "none",
+          "gap_notes": "Zero catalogs, plurals, formatters, or Taffy RTL layout mirroring."
+        }
+      }
+    }
+  ],
+  "l3_l4_claims": []
+}
