@@ -1,21 +1,22 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "track": "technical",
   "domain_id": "T1_render_graphics",
-  "summary": "FormaUI has a genuine dual-engine Rust graphics stack (forma-render with vello_cpu 0.5.0 / glifo 0.6.0 + optional wgpu 29.0.4 / vello 0.9.0 / Dual-Kawase WGSL blur, plus forma-text with parley 0.14.0 / harfrust 0.16.2 / fontique 0.14.0 and O(1) bounded LRU caches) and real native surface adapters on macOS (CAMetalLayer + NSVisualEffectView), Windows (Win32Hwnd + DwmSetWindowAttribute), iOS (CAMetalLayer + IOSurface CVPixelBuffer), and Android (ANativeWindow). However, maturity is capped at L2 across capable platforms and L1 on HarmonyOS-PC/HarmonyOS-Mobile due to concrete architectural and CI gaps: (1) GPU window pipelines are offscreen-copy/blit-only (no render_to_surface), hardcoded to wgpu::Backends::PRIMARY (excluding GL/GLES/WebGL2 despite the gles Cargo feature), PowerPreference::LowPower, PresentMode::Fifo, and 8-bit non-sRGB formats (rejecting HDR/EDR/Display P3); (2) macOS requires FORMA_GPU=1, Windows/Linux/iOS/Android/OHOS have NO live GPU CI tests (Windows CI omits --features gpu entirely!), and supports_scene_direct() hardcodes gpu_available: true on macOS/Windows/Android; (3) Linux Wayland's GpuSurfaceSource::WaylandSurface mapping is unreachable behind a zero-unsafe blocker, X11 is 100% absent, HarmonyOS Vulkan is unconditionally stubbed to Err, and WebGPU is probe-only hardcoded to Canvas2d; (4) zero device.on_uncaptured_error / set_device_lost_callback recovery, unbounded fonts HashMap caches in CpuBackend/GpuBackend/GpuWindowBackend, dead parallel feature (num_threads=0 hardcoded in CpuBackend::new), ignored damage in GpuBackend/Win32 CPU/macOS CPU/iOS CPU/OHOS, no opaque occlusion culling or RenderGraph DAG, no subpixel LCD/SDF glyphs, no color-emoji platform loader, incomplete frameless/backdrop integration, and ZERO hybrid native-view/WebView/video texture embedding (L0 on all 8 platforms).",
+  "summary": "FormaUI renders via a shared L1 dual-backend stack (vello_cpu 0.5.0 default headless/WASM/OHOS rasterizer + optional wgpu 29 / vello 0.9.0 GPU backend under `feature = \"gpu\"`). Desktop platforms (macOS Metal, Windows DX12 WARP, Linux Wayland+Lavapipe) execute real GPU rendering and single-Forma-encoder Dual-Kawase nested blur, with cross-backend goldens (`tests/goldens/`, macos-aarch64 baselines) checked on virtualized/software drivers. Major technical gaps remain across the stack: (1) HarmonyOS-PC and HarmonyOS-Mobile only dynamically probe `libvulkan.so` (`VK_OHOS_surface`) without creating a swapchain, reject `SceneDirect`, and unconditionally fall back to `NativeWindowCpu`; (2) Web negotiates WebGPU/WebGL2/Canvas2D solely to blit `CpuPixels` (`vello` GPU is disabled on wasm32, `SceneDirect` rejected); (3) WideColor/Display P3/HDR floats exist solely inside `forma-design` with zero consumers in `forma-kernel`/`forma-render`/`forma-platform` (`SceneItem` is `[u8; 4]`, offscreen & Dual-Kawase pools are hardcoded `Rgba8Unorm`), `GpuWindowBackend::attach_with_config` has zero callers so macOS/iOS always configure `kCGColorSpaceSRGB` with EDR disabled, and non-Apple targets are gated to `SdrSrgb`; (4) `vello 0.9.0` creates private internal `CommandEncoder` + `queue.submit` calls per segment (`UPSTREAM-VELLO-0.9-ENCODER`) and unpremultiplies `Rgba8Unorm` output (`fine.wgsl:1393-1395`), creating an alpha-convention tension with `dual_kawase.rs` `fs_composite` if a translucent base is ever used; (5) 3 pre-W41 `gpu_available()` early returns remain in `crates/forma-render/src/gpu.rs:2613,2648,2740`; (6) Linux X11 `SceneDirect` never calls `register_font_bytes`, dropping all `GlyphRun`s; (7) hybrid native view mounting is live only on Web DOM (`web/hybrid.rs`) and fail-closed on all 7 native platforms.",
   "architectural_risks": [
-    "Hardcoded wgpu::Backends::PRIMARY in crates/forma-render/src/common.rs:499-509 excludes GL/GLES/WebGL2 backends even though Cargo.toml:22 enables the 'gles' feature, and locks swapchain creation to 8-bit Rgba8Unorm/Bgra8Unorm (explicitly rejecting *Srgb, Rgba16Float, and Rgb10a2Unorm in gpu_window.rs:383-392), blocking Wide Color Gamut (Display P3 / scRGB) and HDR/EDR.",
-    "Fake GPU readiness gating: MacSurface::supports_scene_direct (macos/surface.rs:995-1011), Win32Surface::supports_scene_direct (win32/surface.rs:652-667), and AndroidSurface::supports_scene_direct (android/surface.rs:365-378) call forma_render::ladder::decide with hardcoded compositor_materials: true and gpu_available: true instead of probing forma_render::gpu::gpu_available(), and IosSurface::supports_scene_direct (ios/surface.rs:444-446) returns true unconditionally when a window is open.",
-    "Missing GPU device-loss recovery & validation hooks: neither GpuBackend nor GpuWindowBackend registers device.on_uncaptured_error or device.set_device_lost_callback. On Outdated/Lost, acquire_presentable (gpu_window.rs:753-781) only calls surface.configure once without recreating wgpu::Device/Queue/vello::Renderer, and macos/surface.rs:788-795 silently drops gpu_backend and falls back to CPU NSBitmapImageRep.",
-    "Unbounded font/uniform memory growth & cache mismatch: CpuBackend (lib.rs:146,189-211), GpuBackend (gpu.rs:58-72,188), and GpuWindowBackend (gpu_window.rs:125) store fonts in HashMap<u64, CachedFont> with NO eviction cap, forma-runtime/src/engine/text.rs:1100-1135 tracks registered_font_ids in an unbounded Vec<u64> with O(n) contains(), while forma-text/src/engine.rs:489-500 evicts font_blobs FIFO at MAX_FONT_BLOBS_ENTRIES=64 (risking missing_font_count drops if evicted before sync_fonts_to_target). DualKawasePipelines blur_uniforms/comp_uniforms also grow monotonically without shrink.",
-    "Vello 0.9 image atlas churn workaround: ImageBlobCache::mark_all_dirty_if_patchless (gpu.rs:152-172) marks all up to 64 cached images dirty on every patchless frame to work around vello 0.9 freeing its persistent 1024x1024 image atlas, risking texture re-upload spikes.",
-    "Dual-Kawase submission amplification: DualKawasePipelines::apply_backdrop_blur (dual_kawase.rs:385-635) copies the full-resolution target into orig_tex and allocates a new CommandEncoder + BindGroups + TextureViews + queue.submit() PER BackdropBlur item (plus separate queue.submit() in blit_over at line 637-692). Nested BackdropBlur inside PushLayer silently degrades to a tinted rounded rect on both CPU (lib.rs:435-454) and GPU (gpu.rs:405-432).",
-    "Broken partial redraw promises: GpuBackend::submit_frame_damaged (gpu.rs:964-971) completely ignores _damage; GpuWindowBackend::present_bitmap_damaged (gpu_window.rs:840-885) copies the full frame; GpuWindowBackend::present_frame_damaged (gpu_window.rs:965-1095) falls back to full frame if ANY BackdropBlur exists anywhere in the scene, merges all rects into one union_bbox without item culling, and copies full offscreen to surface_tex. CPU presenters on macOS, Windows, GTK4, iOS, and OHOS ignore damage rects entirely.",
-    "Dead multithreading feature: Cargo.toml:31 exposes feature 'parallel' (vello_cpu/multithreading), yet CpuBackend::new (lib.rs:173) and CpuBackend::resize (lib.rs:233) hardcode num_threads = 0 (single-threaded); num_threads = 4 is only exercised inside a unit test (lib.rs:1954).",
-    "Non-deterministic glyph atlas packing: examples/forma-workbench/tests/spec04_workbench.rs:292-300 documents that glifo 0.6.0 packs glyphs at history-dependent (x, y) offsets inside a 4096x4096 atlas page, producing deterministic +/-1-LSB AA edge rounding (584 edge-only pixels, 0.25% of 360x640) between warm and cold atlases.",
-    "CI blind spots for GPU & non-desktop backends: .github/workflows/ci.yml:133-138 skips 'forma-render --features gpu' on Windows (DX12 never compiled or tested in CI); Linux GPU tests print SKIPPED without an adapter; Android, iOS, HarmonyOS-Mobile, and HarmonyOS-PC are strictly cargo check build-only; Web Chrome CDP E2E runs only on daily cron (e2e-cron.yml); GTK4 is never tested in CI.",
-    "Zero hybrid native-view / external texture compositing across all 8 platforms (SceneItem has no NativeView/ExternalTexture variant; no WKWebView, ICoreWebView2, wl_subcompositor, OH_ArkUI_NodeContent, AHardwareBuffer import, or hole-punching Z-order compositor).",
-    "Complete X11 absence and unsplit HarmonyOS-PC/Mobile: Linux X11 has zero backend/deps (GpuSurfaceSource::X11Window hits CapabilityDenied); HarmonyOS-PC shares identical cfg(all(target_os = \"linux\", target_env = \"ohos\")) code, EntryAbility, and PRESENT_PIXELS capability with Mobile while desktop_2in1.rs is pure-Rust validation logic with zero OS API calls."
+    "UPSTREAM-VELLO-0.9-ENCODER: `vello::Renderer::render_to_texture` creates and submits its own private `CommandEncoder` (`vello-0.9.0/src/wgpu_engine.rs:393-394,757`). Forma's 'single encoder' invariant covers only Forma-owned passes; a 3-blur scene with 1 interleaved segment executes 3 real GPU submits (2 vello internal + 1 Forma) and scales up to `MAX_OVERLAY_SEGMENTS + 1 = 9` submits/frame.",
+    "Alpha blending convention mismatch in Dual-Kawase: `vello 0.9.0` unpremultiplies RGB before storing `Rgba8Unorm` (`vello_shaders-0.9.0/shader/fine.wgsl:1393-1395`); `blit_over` uses `wgpu::BlendState::ALPHA_BLENDING` (`dual_kawase.rs:404`), which yields premultiplied RGB whenever `dst.a < 1.0`, while `fs_composite` (`dual_kawase.rs:173-195`) assumes premultiplied `blurred`/`orig` (and `gpu.rs:2495` tests it with manually seeded premultiplied `(0,64,0,128)`). Safe only while `seg0` uses opaque black (`gpu.rs:1090`).",
+    "8-bit sRGB pipeline bottleneck + unwired Apple HDR/P3: `WideColor` (`crates/forma-design/src/color.rs:86-245`) has zero consumers outside `forma-design`; `SceneItem` uses `[u8; 4]`, and offscreen/blur/overlay textures are hardcoded `Rgba8Unorm` (`common.rs:818`, `dual_kawase.rs:382,515,553`). `GpuWindowBackend::attach_with_config` (`gpu_window.rs:1293`) has zero callers outside `attach()` (`gpu_window.rs:1283`), so macOS/iOS always pass `SdrSrgb` and configure `kCGColorSpaceSRGB` with `wantsExtendedDynamicRangeContent = false`. On non-Apple targets, `gpu_window.rs:1190-1194` forces `SdrSrgb`, yet `pick_surface_format_for` for `SdrSrgb` (`gpu_window.rs:839-846`) still falls back to `Rgb10a2Unorm`/`Rgba16Float` with P3/HDR transfer shaders and zero OS colorspace metadata if 8-bit formats are absent.",
+    "HarmonyOS GPU gap: `ffi::probe_vulkan_ohos_surface` (`harmonyos/ffi.rs:375-465`) only probes `dlopen(\"libvulkan.so\")`, `vkCreateSurfaceOHOS`, and `VK_OHOS_surface`; `GpuSurfaceSource::OhosNativeWindow` is rejected in `gpu_window.rs:1073`; `HarmonyosSurface::present_frame` rejects `SceneDirect` (`harmonyos/surface.rs:691-698`) and unconditionally falls back to `NativeWindowCpu` (`harmonyos/surface.rs:735-741`).",
+    "Web has no GPU vector rasterizer: `wgpu`/`vello` GPU feature is disabled on `wasm32` (`gpu_window.rs:84`). `WebGpuCanvasTarget` rejects `SceneDirect` (`web/canvas.rs:1406`) and uploads `CpuPixels` every frame via `js_sys::Uint8Array::from` (`web/canvas.rs:832`) + fullscreen blit. `WebGpuPresenter` lacks `device.lost` auto-recovery and omits `colorSpace`/`toneMapping` in `configure()` (`web/canvas.rs:746`).",
+    "Pre-W41 silent/early-return GPU tests remain in `crates/forma-render/src/gpu.rs`: `gpu_backend_allocated_bytes_reports_live_vram` (`gpu.rs:2613`, silent return), `video_texture_zero_cpu_readback` (`gpu.rs:2648`, `PENDING-HARDWARE-GPU` return), and `three_blurs_including_nested_encode_in_single_command_encoder` (`gpu.rs:2740`, `PENDING-HARDWARE-GPU` return).",
+    "Linux X11 `SceneDirect` correctness bugs: `crates/forma-platform/src/linux/x11/` contains zero calls to `register_font_bytes`, so all GPU `GlyphRun`s are silently skipped on X11; `present_frame` ignores `viewport` and `scale_factor` (`x11/surface.rs:1332-1333`), hardcodes `screen: 0` (`gpu_window.rs:1030`), permanently locks into CPU fallback on the first attach failure (`exhausted = true` at `x11/surface.rs:1365`), and `platform-matrix.yml:linux-x11` runs neither `--features gpu` nor golden checks.",
+    "Cross-driver golden coverage gap: `tests/goldens/manifest.json` contains 7 `macos-aarch64` baselines only (`default`, `primitives`, `glyph-atlas`, `workbench-default`, thresholds `max_channel_diff: 2`, `min_ssim: 0.995`). CI runs exclusively on virtualized/software rasterizers (DX12 WARP, Mesa Lavapipe, Chrome SwiftShader, macos-latest); `linux-x11`, `ios-simulator`, `android-emulator` (exit 2), `harmonyos-pc` (exit 2), and `harmonyos-mobile` (exit 2) run zero golden parity checks, and `CPU_GPU_SCENES` omit `BackdropBlur`, HDR/P3, and DPR>1.",
+    "External texture import is counter-only: `GpuBackend::register_external_texture_import` (`gpu.rs:1330`) checks `generation != 0` and `TEXTURE_BINDING` then only calls `record_gpu_import()` without retaining, binding, or compositing the `wgpu::Texture`.",
+    "Unbounded `active_atlas_map` & CPU-only deterministic glyph atlas: `CpuBackend::deterministic_atlas` defaults to `false` (`lib.rs:197`), is absent on `GpuBackend`/`GpuWindowBackend`, and `active_atlas_map` (`lib.rs:159,637,780`) grows without LRU eviction.",
+    "Damaged blur full-segment re-rasterization & CPU/GPU blur divergence: when dirty rect hits any blur halo, `GpuBackend::render_offscreen_damaged` (`gpu.rs:1451-1505`) re-rasterizes all vector segments via `vello` at full `(w,h)` (scissoring only Forma blits/blurs). `CpuBackend` only blurs top-level items (`transform_stack.is_empty()` at `lib.rs:678`) with 3-pass box blur vs GPU Dual-Kawase, and `GpuBackend::on_resize` (`gpu.rs:1759`) retains stale `damage_offscreen` until next differently sized damaged frame.",
+    "ImageBlobCache patchless-frame cliff: `ImageBlobCache::mark_all_dirty_if_patchless` (`gpu.rs:174`) marks every cached image dirty whenever a frame has empty `resources.patches` to work around `vello 0.9` freeing its 1024x1024 atlas, causing avoidable re-uploads.",
+    "Device recovery test gap: `GpuWindowBackend::recover_device_and_surface` (`gpu_window.rs:1400`) drops `self.surface` before rebuilding and reuses stale `self.surface_source`; unit tests (`gpu_window.rs:2986,3068`) exercise `DeviceRecoveryController` with a closure/mock rather than live `GpuWindowBackend` surface loss."
   ],
   "domain_platform_ratings": {
     "Windows": "L2",
@@ -30,1250 +31,1068 @@
   "items": [
     {
       "item_id": "T1-01",
-      "title": "Multi-Backend GPU Rendering Pipelines & Native Surface Attachment",
+      "title": "Multi-backend GPU Pipeline (wgpu 29 / vello 0.9.0), Software Fallback Ladder & SceneDirect Surface Attachment",
       "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
-      "description": "Evaluates real wgpu 29.0.4 + vello 0.9.0 GPU backend initialization, surface creation, offscreen-to-swapchain copy/blit presentation, command encoding, error paths, and cross-platform wiring across Metal, DX12, Vulkan, WebGPU, WebGL2, and GLES. Because vello 0.9 lacks render_to_surface, GpuWindowBackend renders to an Rgba8Unorm offscreen texture then copies (Rgba8Unorm) or executes a fullscreen-triangle WGSL blit (Bgra8Unorm) onto the swapchain. GpuSurfaceSource defines 7 variants, yet map_surface_target only compiles 4 (AppleMetalLayer, Win32Hwnd, WaylandSurface, AndroidNativeWindow) and rejects X11Window, OhosNativeWindow, and WebCanvas unconditionally with CapabilityDenied.",
+      "description": "Evaluates real GPU backend initialization, 4-level fallback ladder (`ladder::decide`), `DeviceRecoveryController`, and per-platform `GpuSurfaceSource` -> `wgpu::Surface` attachment for `SceneDirect` presentation.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/Cargo.toml:22-28",
-            "crates/forma-render/src/common.rs:499-529",
-            "crates/forma-render/src/gpu_window.rs:458-478",
-            "crates/forma-platform/src/win32/ffi.rs:1360-1385",
-            "crates/forma-platform/src/win32/surface.rs:652-667",
-            "crates/forma-platform/src/win32/surface.rs:738-765",
-            ".github/workflows/ci.yml:133-138"
+            "crates/forma-render/Cargo.toml:21-22",
+            "crates/forma-render/src/gpu.rs:41-64",
+            "crates/forma-render/src/gpu_window.rs:957-973",
+            "crates/forma-platform/src/win32/ffi.rs:3155-3174",
+            "crates/forma-platform/src/win32/surface.rs:1024-1126",
+            ".github/workflows/platform-matrix.yml:35-69"
           ],
           "native_api_symbols": [
-            "wgpu::Instance::create_surface_unsafe",
-            "wgpu::Backends::PRIMARY",
+            "wgpu::Backends::DX12",
+            "wgpu::SurfaceTargetUnsafe::RawHandle",
             "wgpu::rwh::Win32WindowHandle",
-            "wgpu::rwh::WindowsDisplayHandle",
-            "GetModuleHandleW"
+            "CreateWindowExW"
           ],
-          "implementation_depth": "Real Win32Hwnd -> wgpu::rwh::Win32WindowHandle surface bridge in map_surface_target (DX12/Vulkan selected via Backends::PRIMARY, omitting GL despite gles feature) with lazy GpuWindowBackend attachment inside Win32Surface::present_frame(SceneDirect), font replay, and ordered teardown (gpu_backends cleared before DestroyWindow). However, supports_scene_direct() hardcodes gpu_available: true instead of calling gpu_available(); PowerPreference::LowPower, Features::empty(), and PresentMode::Fifo are hardcoded; no direct DX12/ID3D12/DXGI or render_to_surface path exists; and ci.yml:133-138 explicitly skips 'forma-render --features gpu' on Windows.",
-          "test_verification": "unit-only",
-          "lifecycle_and_risks": "Zero Windows GPU/DX12 compile or runtime execution in GitHub Actions (ci.yml skips runner.os == 'Windows' for gpu check/test); fake supports_scene_direct() can report true on software-only adapters and trigger first-frame attach failure; no device.set_device_lost_callback or on_uncaptured_error registered."
+          "gaps": "CI runs on windows-latest DX12 WARP (`d3d12.dll`/`d3d10warp.dll`) with no physical GPU CI and no live `Win32Surface` `SceneDirect` window E2E test; `present_frame` does not resize `backend` if caller overrides `viewport`/`scale_factor`; `recover_device_and_surface` is untested on a live `HWND` surface."
         },
         "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-render/src/common.rs:499-509",
-            "crates/forma-render/src/gpu_window.rs:47-51",
-            "crates/forma-render/src/gpu_window.rs:480-508",
-            "crates/forma-render/src/gpu_window.rs:526-532",
-            "crates/forma-platform/src/linux/wayland/mod.rs:821-829",
-            "crates/forma-platform/src/linux/surface.rs:307-312",
-            ".github/workflows/ci.yml:133-138"
-          ],
-          "native_api_symbols": [
-            "wgpu::rwh::WaylandDisplayHandle",
-            "wgpu::rwh::WaylandWindowHandle",
-            "wgpu::Backends::PRIMARY"
-          ],
-          "implementation_depth": "Headless GpuBackend compiles with wgpu Vulkan/GLES features (though Backends::PRIMARY omits GL) and gpu_window.rs:480-508 implements WaylandDisplayHandle/WaylandWindowHandle mapping, yet NO Linux window surface can reach it: WaylandWindowSurface::present_frame(SceneDirect) unconditionally returns Err(CapabilityDenied) citing zero-unsafe blocker because pure-Rust wayland-client 0.31 lacks client_system raw pointers; GTK4 LinuxSurface unconditionally rejects SceneDirect; and X11Window hits the catch-all CapabilityDenied.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "GpuSurfaceSource::WaylandSurface raw-handle mapping exists in gpu_window.rs:480-508 but is dead/unreachable from WaylandWindowSurface (linux/wayland/mod.rs:821-829 returns CapabilityDenied and falls back to wl_shm).",
-            "X11": "Completely absent: zero X11/Xlib/XCB dependencies or surface creation calls; GpuSurfaceSource::X11Window falls through to CapabilityDenied at gpu_window.rs:526-532."
-          },
-          "lifecycle_and_risks": "Linux desktop apps cannot use GPU presentation at all (CPU wl_shm / gdk_memory_texture_new only). CI runs forma-render --features gpu on ubuntu-latest without a GPU adapter, visibly skipping real Vulkan tests."
-        },
-        "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/common.rs:499-529",
-            "crates/forma-render/src/gpu.rs:743-789",
-            "crates/forma-render/src/gpu_window.rs:443-456",
-            "crates/forma-render/src/gpu_window.rs:619-716",
-            "crates/forma-platform/src/macos/ffi.rs:1074-1108",
-            "crates/forma-platform/src/macos/surface.rs:765-795",
-            "crates/forma-platform/src/macos/surface.rs:856-865",
-            "crates/forma-platform/src/macos/surface.rs:995-1011",
-            ".github/workflows/ci.yml:130-134"
+            "crates/forma-render/src/gpu_window.rs:974-1055",
+            "crates/forma-platform/src/linux/wayland/ffi.rs:30-50",
+            "crates/forma-platform/src/linux/wayland/wire.rs:2066",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1516-1625",
+            "crates/forma-platform/src/linux/x11/ffi.rs:251-262,425-583",
+            "crates/forma-platform/src/linux/x11/surface.rs:1329-1435",
+            ".github/workflows/ci.yml:139",
+            ".github/workflows/platform-matrix.yml:123-180,215-245"
           ],
           "native_api_symbols": [
+            "wgpu::Backends::VULKAN",
+            "wgpu::rwh::WaylandDisplayHandle",
+            "wgpu::rwh::WaylandWindowHandle",
+            "wgpu::rwh::XcbDisplayHandle",
+            "wgpu::rwh::XcbWindowHandle",
+            "vkGetPhysicalDeviceXcbPresentationSupportKHR",
+            "vkCreateXcbSurfaceKHR",
+            "vkCreateInstance"
+          ],
+          "gaps": "Wayland `SceneDirect` is verified live on headless weston + Lavapipe with zero `wl_shm` writes; however, X11 `SceneDirect` omits `register_font_bytes` (zero matches in `crates/forma-platform/src/linux/x11/`), ignores `viewport`/`scale_factor`, hardcodes XCB `screen: 0`, permanently latches CPU fallback on first attach failure (`exhausted = true` at `x11/surface.rs:1365`), and `linux-x11` CI skips `--features gpu`."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence": [
+            "crates/forma-render/Cargo.toml:21-22",
+            "crates/forma-render/src/ladder.rs:54-106",
+            "crates/forma-render/src/gpu.rs:41-64",
+            "crates/forma-render/src/gpu_window.rs:945-956,1169,1400",
+            "crates/forma-platform/src/macos/ffi.rs:2059-2090",
+            "crates/forma-platform/src/macos/surface.rs:1635-1690",
+            ".github/workflows/ci.yml:210-217",
+            ".github/workflows/platform-matrix.yml:272-295"
+          ],
+          "native_api_symbols": [
+            "wgpu::Backends::METAL",
             "CAMetalLayer",
             "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer",
-            "wgpu::Instance::create_surface_unsafe",
-            "wgpu::Backends::PRIMARY",
-            "vello::Renderer::render_to_texture"
+            "wgpu::Device::set_device_lost_callback"
           ],
-          "implementation_depth": "Most complete GPU path in the repo: CAMetalLayer is attached via SurfaceTargetUnsafe::CoreAnimationLayer, negotiated to Bgra8Unorm with a cached fullscreen-triangle WGSL PresentBlitPipeline (LoadOp::Clear full-frame optimization for Apple TBDR) or Rgba8Unorm direct copy, with ordered Drop (gpu_backend before gpu_layer/window) and macOS CI Metal tests. Gaps: GPU layer creation is env-gated behind FORMA_GPU=1 (macos/surface.rs:856), supports_scene_direct() hardcodes gpu_available: true, blit() silently drops gpu_backend on error to fall back to CPU, and present_mode is locked to Fifo with PowerPreference::LowPower.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Offscreen-to-swapchain copy/blit adds extra memory bandwidth vs direct render_to_surface; no device_lost/uncaptured_error callback; silent CPU fallback masks Metal swapchain faults; env-gating leaves default macOS builds on CPU NSBitmapImageRep."
+          "gaps": "Real Metal `SceneDirect`, fallback ladder, and `cpu,gpu` goldens pass on `macos-latest`; minor caveats: `vello 0.9.0` lacks `render_to_surface` (requires offscreen blit), `recover_device_and_surface` is only mock-controller tested rather than live `CAMetalLayer` device loss, and CI runner is virtualized."
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
-            "crates/forma-platform/src/harmonyos/surface.rs:528-534",
-            "crates/forma-render/src/gpu_window.rs:54-57",
-            "crates/forma-render/src/gpu_window.rs:526-532"
+            "crates/forma-platform/src/harmonyos/ffi.rs:375-465",
+            "crates/forma-render/src/gpu_window.rs:1073",
+            "crates/forma-platform/src/harmonyos/surface.rs:691-698,735-741",
+            ".github/workflows/platform-matrix.yml:806"
           ],
           "native_api_symbols": [
-            "OH_ArkUI_XComponent_GetNativeWindow"
+            "dlopen(\"libvulkan.so\")",
+            "vkCreateSurfaceOHOS",
+            "vkEnumerateInstanceExtensionProperties",
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Stubbed denial only: shared with HarmonyOS-Mobile, GpuSurfaceSource::OhosNativeWindow falls through to Err(CapabilityDenied) in map_surface_target, probe_vulkan_ohos_surface unconditionally returns Err (zero Vulkan ICD / vkCreateSurfaceOHOS linkage), and HarmonyosSurface::present_frame(SceneDirect) always returns Err(CapabilityDenied). No PC-specific GPU or Vulkan code exists.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "100% CPU-bound OH_NativeWindow path; GitHub Actions only executes cargo check for aarch64-unknown-linux-ohos."
+          "gaps": "Probe-only: `probe_vulkan_ohos_surface` never creates a `VkInstance`/`VkSurfaceKHR`/swapchain; `GpuSurfaceSource::OhosNativeWindow` is rejected with `CapabilityDenied`; `SceneDirect` is rejected and unconditionally falls back to `NativeWindowCpu`; `harmonyos-pc` CI job is `runner-pending` (exit 2)."
         },
         "HarmonyOS-Mobile": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
-            "crates/forma-platform/src/harmonyos/surface.rs:528-534",
-            "crates/forma-render/src/gpu_window.rs:54-57",
-            "crates/forma-render/src/gpu_window.rs:526-532"
+            "crates/forma-platform/src/harmonyos/ffi.rs:375-465",
+            "crates/forma-render/src/gpu_window.rs:1073",
+            "crates/forma-platform/src/harmonyos/surface.rs:691-698,735-741",
+            ".github/workflows/platform-matrix.yml:709"
           ],
           "native_api_symbols": [
-            "OH_ArkUI_XComponent_GetNativeWindow"
+            "dlopen(\"libvulkan.so\")",
+            "vkCreateSurfaceOHOS",
+            "vkEnumerateInstanceExtensionProperties",
+            "OH_NativeWindow_NativeWindowRequestBuffer",
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Identical to HarmonyOS-PC: probe_vulkan_ohos_surface unconditionally returns Err with comment noting VK_OHOS_SURFACE swapchain awaits Vulkan driver linkage; GpuSurfaceSource::OhosNativeWindow and PresentFrame::SceneDirect unconditionally return Err(CapabilityDenied). Only OH_NativeWindow CPU path is reachable.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No hardware GPU acceleration on OHOS mobile; no EGL/GLES or Vulkan surface creation; GitHub Actions is build-only."
+          "gaps": "Distinct mobile target (`HarmonyFormFactor::Mobile`), same Vulkan gap: probe-only `libvulkan.so`, no `OhosNativeWindow` `wgpu` swapchain, `SceneDirect` rejected, unconditional fallback to `NativeWindowCpu`; `harmonyos-mobile` CI job is `runner-pending` (exit 2)."
         },
         "Web": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/canvas.rs:216-294",
-            "crates/forma-render/src/gpu_window.rs:64-67",
-            "crates/forma-render/src/gpu_window.rs:526-532",
-            "crates/forma-render/src/common.rs:499-509"
+            "crates/forma-render/src/gpu_window.rs:84",
+            "crates/forma-platform/src/web/canvas.rs:547-550,675-766,1085-1120,1216,1268,1406-1409",
+            ".github/workflows/platform-matrix.yml:331-416"
           ],
           "native_api_symbols": [
-            "js_sys::Reflect::get",
-            "web_sys::window"
+            "web_sys::Gpu",
+            "WebGl2RenderingContext",
+            "CanvasRenderingContext2d",
+            "HtmlCanvasElement",
+            "webglcontextlost"
           ],
-          "implementation_depth": "Probe-only stub: WebGpuCanvasTarget (web/canvas.rs:235-294) synchronously checks navigator.gpu via js_sys::Reflect::get, hardcodes active_backend to WebRenderBackendKind::Canvas2d, and forwards every present_frame straight to CanvasTarget (ImageData + put_image_data). GpuSurfaceSource::WebCanvas returns Err(CapabilityDenied), and zero WebGl2RenderingContext or wgpu WebGPU surface pipeline exists (Backends::PRIMARY omits GL/WebGL2).",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No GPU acceleration in browsers (Canvas2D CPU ImageData only); no webglcontextlost or WebGPU device.lost handling; ci.yml runs cargo build --target wasm32-unknown-unknown only."
+          "gaps": "No `wgpu`/`vello` GPU rasterizer on `wasm32`: `SceneDirect` is rejected on both `CanvasTarget` and `WebGpuCanvasTarget`; WebGPU/WebGL2 only upload `CpuPixels` (`vello_cpu`) via `writeTexture`/`texImage2D` and draw a fullscreen blit triangle. `WebGpuPresenter` copies via `js_sys::Uint8Array::from` and lacks `device.lost` auto-recovery; `CanvasTarget` listens to `webglcontextlost` rather than 2D `contextlost`."
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:509-525",
-            "crates/forma-platform/src/android/ffi.rs:119-138",
-            "crates/forma-platform/src/android/surface.rs:365-378",
-            "crates/forma-platform/src/android/surface.rs:402-484",
-            "examples/android-e2e/src/host.rs:546",
-            "examples/android-e2e/src/host.rs:841",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-render/src/gpu_window.rs:999-1017",
+            "crates/forma-platform/src/android/ffi.rs:144-174,551-569",
+            "crates/forma-platform/src/android/surface.rs:480-593",
+            ".github/workflows/platform-matrix.yml:450-566"
           ],
           "native_api_symbols": [
+            "ANativeWindow_acquire",
+            "ANativeWindow_release",
+            "ANativeWindow_lock",
+            "ANativeWindow_unlockAndPost",
             "wgpu::rwh::AndroidNdkWindowHandle",
-            "wgpu::rwh::AndroidDisplayHandle",
-            "wgpu::Instance::create_surface_unsafe"
+            "wgpu::Backends::VULKAN"
           ],
-          "implementation_depth": "Real AndroidNdkWindowHandle surface bridge in gpu_window.rs:509-525 wired from AndroidSurface::present_frame(SceneDirect) with lazy attach, font replay, resize tracking via stored_size, and error-drop recovery (gpu_backends dropped before ANativeWindow_release). Gaps: supports_scene_direct() hardcodes gpu_available: true; examples/android-e2e/src/host.rs:546,841 only ever submits CpuPixels (never SceneDirect); Backends::PRIMARY excludes GLES fallback on older GPUs; and no Android GPU CI test runs.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Unverified on real Vulkan/Android drivers in CI (portable-cross-check is cargo check only); lacking GLES fallback excludes older/emulator devices without Vulkan 1.1+ support; no device_lost recreation."
+          "gaps": "Real `AndroidNativeWindow` bridge with `ANativeWindow` refcounting, resize sync, and drop-order safety, but CI runs NDK build-only (`android-emulator` exits 2 `runner-pending`) with zero live Vulkan runtime verification on Android API 35 or hardware."
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:443-456",
-            "crates/forma-platform/src/ios/ffi.rs:168-186",
-            "crates/forma-platform/src/ios/surface.rs:444-530",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95-145",
-            ".github/workflows/ci.yml:142-144",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-render/src/gpu_window.rs:945-956",
+            "crates/forma-platform/src/ios/ffi.rs:170-185",
+            "crates/forma-platform/src/ios/surface.rs:640-700",
+            ".github/workflows/platform-matrix.yml:570-620"
           ],
           "native_api_symbols": [
             "CAMetalLayer",
+            "wgpu::Backends::METAL",
             "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer",
-            "wgpu::Instance::create_surface_unsafe"
+            "CVPixelBufferCreate"
           ],
-          "implementation_depth": "Real Rust CAMetalLayer bridge sharing target_vendor = \"apple\" path with macOS, wired in IosSurface::present_frame(SceneDirect) with physical-dim validation, lazy attach, font replay, resize detection (gpu_size != (pw, ph)), and drop-before-layer teardown. Gaps: supports_scene_direct() unconditionally returns true when a window is open (no adapter probe); Swift host FormaMetalView (FormaUIKitHost.swift:95-145) configures its own CAMetalLayer (.bgra8Unorm) and CADisplayLink but is NOT wired to Rust IosSurface/GpuWindowBackend; and GH Actions runs only cargo check (aarch64-apple-ios) and macOS host swift test.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "End-to-end Swift UIKit -> Rust Metal rendering path is unverified on iOS Simulator/device in CI; no MTLDevice loss or background-suspension GPU teardown handler in FormaMetalView."
+          "gaps": "Real `CAMetalLayer` `SceneDirect` bridge with resize sync; CI runs `ios-simulator` (`check-ios-sim.sh --run-sim --skip-rquickjs`), but omits `forma-render --features gpu` golden parity and physical iOS GPU verification."
         }
       }
     },
     {
       "item_id": "T1-02",
-      "title": "Software Rasterizer Fallback, Embedded Strip Renderer & Render Ladder",
+      "title": "Single-Encoder Dual-Kawase Nested Blur, Dirty-Rect Halo Expansion, vello Internal Submits & Alpha Blending Parity",
       "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
-      "description": "Audits vello_cpu 0.5.0 CpuBackend completeness, SIMD/multithreading reality, GPU-to-CPU parity, silent fallback behavior, ladder.rs four-level decision engine, packages/forma-render-embedded no_std StripRenderer, and each platform's CPU pixel presenter.",
+      "description": "Audits `DualKawasePipelines`, two-bank ping-pong mip pool, `FrameCompositeOp` painter's-order segmentation, `UPSTREAM-VELLO-0.9-ENCODER` accounting, `expand_dirty_for_blurs`, and `ALPHA_BLENDING` vs premultiplied alpha parity against `vello_shaders-0.9.0/shader/fine.wgsl` and `CpuBackend`.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/Cargo.toml:31",
-            "crates/forma-render/src/lib.rs:120-126",
-            "crates/forma-render/src/lib.rs:173",
-            "crates/forma-render/src/lib.rs:233",
-            "crates/forma-render/src/ladder.rs:51-101",
-            "crates/forma-platform/src/win32/surface.rs:777-786",
-            "crates/forma-platform/src/win32/ffi.rs:1792-1853"
+            "crates/forma-render/src/dual_kawase.rs:16,74,173-195,382,397-405,492-555,1051",
+            "crates/forma-render/src/gpu.rs:20-34,454,760,877,1027,1090,1205,1451,2495,2735",
+            ".github/workflows/platform-matrix.yml:55-63"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::new_with",
-            "vello_cpu::Level::try_detect",
-            "StretchDIBits",
-            "SetStretchBltMode",
-            "GetDC"
+            "wgpu::Backends::DX12",
+            "wgpu::CommandEncoder",
+            "wgpu::BlendState::ALPHA_BLENDING",
+            "wgpu::TextureFormat::Rgba8Unorm"
           ],
-          "implementation_depth": "Full-featured CpuBackend (rects, paths, rounded rects, linear/radial gradients, box shadows, images, 3-pass sliding-window box blur, layers, GlyphRun via glifo) with SIMD level auto-detection (Level::try_detect) and pixel-parity tests against GPU on macOS. CPU presentation uses StretchDIBits 32bpp top-down BI_RGB. Gaps: Cargo feature 'parallel' is dead in production because CpuBackend::new/resize hardcode num_threads = 0 (single-threaded); convert_rgba_to_bgra_opaque strips alpha channel (breaking translucent Mica/Acrylic); COLORONCOLOR drops scanlines on dimension mismatch; and damage rects are ignored.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Single-threaded CPU rasterization bottlenecks large HiDPI frames even with --features parallel; ladder.rs inputs (driver_outdated, power_saver, gpu_device_lost_unrecoverable) are never populated from real Win32 OS probes; GetDC/ReleaseDC paired safely per call."
+          "gaps": "Tested on DX12 WARP (`three_blurs_including_nested_encode_in_single_command_encoder`, `dirty_rect_outside_blur_halo_skips_blur_passes`), but: `vello 0.9.0` adds 1 private submit per segment (`wgpu_engine.rs:393,757`); `fs_composite` expects premultiplied RGB while `vello` stores straight RGBA (`fine.wgsl:1393-1395`) and `blit_over` uses `ALPHA_BLENDING`; damaged halo hits re-rasterize all segments at full `(w,h)`; non-axis-aligned/translucent nested blurs degrade to flat tinted rects; test `gpu.rs:2740` has early return if `!gpu_available()`."
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:120-126",
-            "crates/forma-render/src/lib.rs:173",
-            "crates/forma-platform/src/linux/wayland/wire.rs:112-260",
-            "crates/forma-platform/src/linux/ffi.rs:389-428",
-            "crates/forma-platform/src/linux/fbdev.rs:64-103",
-            "packages/forma-render-embedded/src/raster.rs:511-596",
-            ".github/workflows/ci.yml:87-96"
+            "crates/forma-render/src/dual_kawase.rs:16,74,173-195,382,397-405,1051",
+            "crates/forma-render/src/gpu.rs:20-34,760,877,1027,1205,1451,2495,2735",
+            ".github/workflows/platform-matrix.yml:167-176"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::new_with",
-            "wl_shm_pool::create_buffer",
-            "gdk_memory_texture_new",
-            "gtk_picture_set_paintable"
+            "wgpu::Backends::VULKAN",
+            "wgpu::CommandEncoder",
+            "wgpu::BlendState::ALPHA_BLENDING",
+            "wgpu::TextureFormat::Rgba8Unorm"
           ],
-          "implementation_depth": "Same deterministic single-threaded CpuBackend (num_threads=0 dead parallel feature) plus three Linux CPU sinks: Wayland double-buffered wl_shm_pool (unlinked tempfile under XDG_RUNTIME_DIR, RGBA->ARGB8888 copy via seek+write_all instead of mmap zero-copy), GTK4 g_bytes_new + gdk_memory_texture_new (allocates/copies every frame), and zero-unsafe fbdev Rgb565/Xrgb8888/Argb8888 + no_std StripRenderer (approximates BackdropBlur as flat tinted rrect, skips GlyphRun/PushLayer/PopLayer). CI runs workspace & mock wayland/fbdev unit tests, zero live compositor or GTK4 tests.",
-          "test_verification": "real-test",
-          "sub_protocol_notes": {
-            "Wayland": "Real wl_shm double buffering with retired pool queue (wire.rs:235-260), but uses seek+write_all syscalls on tempfile instead of direct mmap ring write; untested against a live compositor in CI.",
-            "X11": "No X11 PutImage/MIT-SHM fallback exists."
-          },
-          "lifecycle_and_risks": "Per-frame RGBA->ARGB8888 conversion + tempfile write_all syscall adds CPU/copy overhead on Wayland; GTK4 path lacks CI coverage and copies full buffer via g_bytes_new every frame."
+          "gaps": "Same `vello` internal submit, straight-vs-premultiplied alpha tension, full-segment halo re-rasterization, and `gpu.rs:2740` early-return caveats; verified on Lavapipe in `linux-wayland` only (`linux-x11` skips GPU tests)."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:120-126",
-            "crates/forma-render/src/lib.rs:173",
-            "crates/forma-render/src/lib.rs:1954",
-            "crates/forma-platform/src/macos/surface.rs:765-820",
-            "crates/forma-platform/src/macos/ffi.rs:1185-1285"
+            "crates/forma-render/src/dual_kawase.rs:16,74,173-195,382,397-405,492-555,1051",
+            "crates/forma-render/src/gpu.rs:20-34,454,760,877,1027,1090,1205,1451,2495,2735",
+            "crates/forma-render/src/lib.rs:678,866-965",
+            ".github/workflows/platform-matrix.yml:280-295"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::new_with",
-            "NSBitmapImageRep",
-            "NSImage",
-            "NSImageView::setImage",
-            "NSWindow::display"
+            "wgpu::Backends::METAL",
+            "wgpu::CommandEncoder",
+            "wgpu::BlendState::ALPHA_BLENDING",
+            "wgpu::TextureFormat::Rgba8Unorm"
           ],
-          "implementation_depth": "Deterministic CpuBackend with byte-exact tests (damaged repaint, sliding-window box blur, paint IR, COLR, unpremultiply) and macOS GPU parity tests (m3_gpu_luminance_matches_cpu_within_tolerance, m3_gpu_scrim_alpha_blend_matches_cpu). Gaps: CpuBackend::new/resize hardcode num_threads=0 even when 'parallel' is enabled (only unit test line 1954 uses 4 threads); MacSurface::blit() silently drops gpu_backend and falls back to CPU on GPU error or Retina dim mismatch (macos/surface.rs:788-804); ffi::show_rgba allocates a brand-new NSBitmapImageRep + NSImage per frame and calls synchronous window.display().",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Silent GPU->CPU fallback hides hardware presentation failures from telemetry; per-frame NSBitmapImageRep allocation churns AppKit heap on CPU path; no CGContext/IOSurface backing reuse."
+          "gaps": "Same `UPSTREAM-VELLO-0.9-ENCODER` multi-submit reality (2 vello + 1 Forma = 3 submits in 3-blur stress test), straight-vs-premul `fs_composite` coupling to opaque `seg0`, 8-bit `Rgba8Unorm` blur pool, CPU/GPU blur algorithm divergence (CPU top-level 3-pass box blur vs GPU Dual-Kawase), and `gpu.rs:2740` early return."
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:8-38",
-            "crates/forma-platform/src/harmonyos/surface.rs:536-553",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:350-430"
+            "crates/forma-render/src/lib.rs:678,866-965",
+            "crates/forma-platform/src/harmonyos/surface.rs:691-698,735-741"
           ],
           "native_api_symbols": [
-            "OH_NativeWindow_GetBufferHandleFromNative",
-            "OH_NativeWindow_NativeWindowFlushBuffer",
-            "OH_NativeWindow_NativeWindowAbortBuffer"
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Shared with HarmonyOS-Mobile: CpuBackend renders into OH_NativeWindow mapped memory via BlitRgbaScaled (C++ host) or copy_rgba_rows_by_stride (Rust adapter) with full-frame Region { rects: null, rect_number: 0 }. No PC-specific rasterizer tuning, no multithreading (num_threads=0), and no PC 2in1 CI or emulator script.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Unverified on HarmonyOS PC hardware/emulator; software full-frame scaling on large 2in1 desktop displays suffers severe CPU bottleneck."
+          "gaps": "No GPU `DualKawasePipelines` execution on OHOS (`OhosNativeWindow` unsupported); falls back to CPU 3-pass box blur limited to `transform_stack.is_empty()` (`lib.rs:678`)."
         },
         "HarmonyOS-Mobile": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:31-38",
-            "crates/forma-platform/src/harmonyos/surface.rs:536-553",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:350-430",
-            "scripts/test-ohos-hap.sh:21"
+            "crates/forma-render/src/lib.rs:678,866-965",
+            "crates/forma-platform/src/harmonyos/surface.rs:691-698,735-741"
           ],
           "native_api_symbols": [
-            "OH_NativeWindow_GetBufferHandleFromNative",
-            "OH_NativeWindow_NativeWindowFlushBuffer",
-            "OH_NativeWindow_NativeWindowAbortBuffer",
-            "mmap",
-            "munmap"
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Genuine OH_NativeWindow CPU presentation path with format/bounds/stride validation, fence error abort (OH_NativeWindow_NativeWindowAbortBuffer), fallback mmap/munmap when virAddr is null, and BlitRgbaScaled. However, Region is always null/0 (full frame), CpuBackend runs single-threaded (num_threads=0), and GitHub Actions only performs cargo check (local test-ohos-hap.sh targets 'Mate 90 Pro' emulator outside CI).",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Properly aborts buffer on error/OOM and unmaps temporary mmap; lacks GPU fallback, partial damage flush, and GitHub Actions emulator verification."
+          "gaps": "No GPU `DualKawasePipelines` execution on OHOS; CPU 3-pass top-level box blur only."
         },
         "Web": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:173",
-            "crates/forma-render/src/lib.rs:1110-1114",
-            "crates/forma-platform/src/web/canvas.rs:141-208",
-            "examples/forma-shell-web-demo/src/web.rs:6-7",
-            ".github/workflows/e2e-cron.yml:23-77"
+            "crates/forma-render/src/gpu_window.rs:84",
+            "crates/forma-render/src/lib.rs:678,866-965",
+            "crates/forma-platform/src/web/canvas.rs:1406-1409"
           ],
           "native_api_symbols": [
-            "web_sys::ImageData::new_with_u8_clamped_array_and_sh",
-            "CanvasRenderingContext2d::put_image_data"
+            "CanvasRenderingContext2d",
+            "WebGl2RenderingContext"
           ],
-          "implementation_depth": "Real WASM CpuBackend (single-threaded; raster_time_ns reported as 0 on bare wasm32 because std::time::Instant is unavailable) outputting RGBA8 to CanvasTarget via ImageData + put_image_data, supporting both full-frame and per-rect dirty uploads with overflow checks. Demo host renders 1120x700 logical frames to an offscreen canvas and stretches via drawImage to 2240x1400 on 2x displays. Real headless Chrome CDP E2E runs daily in e2e-cron.yml.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Per-dirty-rect path allocates a fresh Vec<u8> copy and JS ImageData object per rect; Web E2E runs on daily cron rather than push/PR CI; no Web Worker / OffscreenCanvas parallel rasterization."
+          "gaps": "No GPU `DualKawasePipelines` on `wasm32` (`gpu` feature disabled); relies solely on `CpuBackend` 3-pass top-level box blur."
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/android/surface.rs:258-267",
-            "crates/forma-platform/src/android/ffi.rs:252-337",
-            "crates/forma-platform/src/android/damage.rs:16-39",
-            "examples/android-e2e/src/host.rs:546"
+            "crates/forma-render/src/dual_kawase.rs:382,397-405,1051",
+            "crates/forma-render/src/gpu.rs:1027,1205,2735",
+            "crates/forma-platform/src/android/surface.rs:531-560"
           ],
           "native_api_symbols": [
-            "ANativeWindow_lock",
-            "ANativeWindow_unlockAndPost"
+            "wgpu::Backends::VULKAN",
+            "wgpu::CommandEncoder",
+            "wgpu::BlendState::ALPHA_BLENDING"
           ],
-          "implementation_depth": "Genuine ANativeWindow CPU row-band blit with strict stride/height/format validation (WINDOW_FORMAT_RGBA_8888/RGBX_8888), paired unlockAndPost even on validation error, and vertical dirty-row coalescing via rows_for_damage. Gaps: convert_rgba_opaque strips alpha, CpuBackend is single-threaded (num_threads=0), and GH Actions is build-only (check-android-run.sh is local-only).",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No GPU fallback verification on Android devices in CI; unverified performance at 120Hz or 4K mobile resolutions under single-threaded CPU rasterization."
+          "gaps": "Shared `DualKawasePipelines` code compiles via `forma-render --features gpu`, but carries the same `vello` submit/alpha/8-bit defects and has zero runtime execution in CI (`android-emulator` exits 2)."
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/ios/ffi.rs:33-152",
-            "crates/forma-platform/src/ios/surface.rs:463",
-            "crates/forma-platform/src/ios/surface.rs:540-560"
+            "crates/forma-render/src/dual_kawase.rs:382,397-405,1051",
+            "crates/forma-render/src/gpu.rs:1027,1205,2735",
+            "crates/forma-platform/src/ios/surface.rs:645-685"
           ],
           "native_api_symbols": [
-            "CVPixelBufferCreate",
-            "CVPixelBufferLockBaseAddress",
-            "CVPixelBufferUnlockBaseAddress",
-            "CVPixelBufferRelease",
-            "kCVPixelBufferIOSurfacePropertiesKey"
+            "wgpu::Backends::METAL",
+            "wgpu::CommandEncoder",
+            "wgpu::BlendState::ALPHA_BLENDING"
           ],
-          "implementation_depth": "Real IOSurface-backed 32BGRA CVPixelBuffer RAII wrapper (OwnedPixelBuffer) with CFType dictionary callbacks to avoid dangling keys, checked row-stride blit, guaranteed unlock on error, and CVPixelBufferRelease on Drop/resize. Gaps: CpuBackend is single-threaded (num_threads=0), damage rects are ignored, convert_rgba_to_bgra_opaque strips alpha, and GH Actions runs no iOS Simulator/device test.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Memory lifecycle is cleanly paired (CVPixelBufferRelease + CFRelease), but unverified under iOS Simulator/device CI; Swift host does not wire Rust IosSurface."
+          "gaps": "Shared Metal `DualKawasePipelines` code path exists; same `vello` submit/alpha/8-bit caveats and no `forma-render` blur stress tests executed inside `ios-simulator` CI job."
         }
       }
     },
     {
       "item_id": "T1-03",
-      "title": "Retained Scene, Dirty-Rect Partial Redraw, Culling & Draw-Call Batching",
+      "title": "Display P3 / HDR Extended-Linear Swapchain Negotiation, WideColor Precision & Metal Colorspace Wiring",
       "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
-      "description": "Audits whether FormaUI implements a RenderGraph DAG, retained scene reuse, opaque occlusion/frustum culling, draw-call batching/instancing, and accurate dirty-rect partial redraw across CPU, GPU, and platform presenters. Reality: there is NO RenderGraph DAG (no pass culling or transient aliasing), NO opaque occlusion culling, and NO draw-call batching/instancing — scene recording is a flat linear Vec<SceneItem> with whole-scene reuse (scene_reused) and index-wise diffing (damage_between). CPU partial redraw is real and byte-exact; GPU partial redraw has major gaps.",
+      "description": "Audits end-to-end wide-gamut / HDR fidelity from `forma-design::color::WideColor` through `SceneItem`, `DualKawasePipelines`, `PresentBlitPipeline`, `pick_surface_format_for`, non-Apple `Rgb10a2Unorm` gating, and Apple `CAMetalLayer` `setColorspace:`/`wantsExtendedDynamicRangeContent` wiring.",
       "platform_matrix": {
         "Windows": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-runtime/src/engine/paint.rs:435-470",
-            "crates/forma-runtime/src/engine/paint.rs:830-865",
-            "crates/forma-render/src/lib.rs:626-733",
-            "crates/forma-render/src/gpu.rs:964-971",
-            "crates/forma-render/src/gpu_window.rs:840-885",
-            "crates/forma-render/src/gpu_window.rs:965-1095",
-            "crates/forma-platform/src/win32/surface.rs:777-786"
+            "crates/forma-design/src/color.rs:86-245",
+            "crates/forma-kernel/src/extension.rs:790-850",
+            "crates/forma-render/src/gpu_window.rs:780-846,1190-1194,1283"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::reset_with",
-            "wgpu::CommandEncoder::copy_texture_to_texture",
-            "StretchDIBits"
+            "wgpu::TextureFormat::Rgba8Unorm",
+            "wgpu::TextureFormat::Rgb10a2Unorm"
           ],
-          "implementation_depth": "Retained scene reuse + linear index diffing (damage_between, conservative full-viewport fallback on any layer/blur change or >MAX_DAMAGE_RECTS). CpuBackend::draw_damaged performs genuine partial tile rasterization (reusing damage_ctx/damage_pixmap, >50% area or >32 rect fallback, exact blur read-halo intersection check). Gaps: GpuBackend::submit_frame_damaged ignores _damage completely; GpuWindowBackend::present_frame_damaged merges damage to one union_bbox, re-encodes the entire scene with NO item culling, copies full offscreen to swapchain, and falls back to full frame if ANY BackdropBlur exists; present_bitmap_damaged copies full frame; Win32 CPU StretchDIBits ignores damage entirely.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Index-wise diffing causes cascading invalidation when inserting/removing one item early in the scene list; zero occlusion culling means covered layers still rasterize; draw_calls counter reports item count (0 on bitmap presents) rather than actual GPU draw/dispatch calls."
+          "gaps": "Explicitly gated to `ColorSpacePreference::SdrSrgb` (`gpu_window.rs:1190-1194`) with no DXGI scRGB/HDR10 metadata; `WideColor` unused outside `forma-design`; `SdrSrgb` fallback list still permits `Rgb10a2Unorm`/`Rgba16Float` without metadata if 8-bit formats are absent."
         },
         "Linux": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-runtime/src/engine/paint.rs:435-470",
-            "crates/forma-render/src/lib.rs:626-733",
-            "crates/forma-platform/src/linux/wayland/mod.rs:835-890",
-            "crates/forma-platform/src/linux/surface.rs:306-325",
-            "packages/forma-render-embedded/src/lib.rs:49"
+            "crates/forma-design/src/color.rs:86-245",
+            "crates/forma-render/src/gpu_window.rs:780-846,1190-1194"
           ],
           "native_api_symbols": [
-            "wl_surface::damage_buffer",
-            "vello_cpu::RenderContext::reset_with",
-            "gtk_picture_set_paintable"
+            "wgpu::TextureFormat::Rgba8Unorm",
+            "wgpu::TextureFormat::Rgb10a2Unorm"
           ],
-          "implementation_depth": "Shared retained-scene reuse and CpuBackend::draw_damaged partial tile rasterization (plus StripRenderer strip-level dirty-rect culling in forma-render-embedded). Wayland clips and forwards damage rects to wl_surface::damage_buffer via clip_damage_rect and tracks frame callbacks with WaylandFramePacer. GTK4 LinuxSurface ignores damage and uploads full texture via gtk_picture_set_paintable. No RenderGraph DAG, occlusion culling, or batching.",
-          "test_verification": "real-test",
-          "sub_protocol_notes": {
-            "Wayland": "Real partial wl_surface::damage_buffer forwarding on CPU wl_shm frames (mod.rs:845-890), returning PresentedPartial; untested on a live compositor in CI.",
-            "X11": "No X11 damage extension or surface presenter exists."
-          },
-          "lifecycle_and_risks": "Wayland still rewrites the entire slot via write_all even for small damage rects (only compositor upload region is narrowed); GpuBackend::submit_frame_damaged ignores _damage."
+          "gaps": "Gated to `SdrSrgb`; neither Wayland `wp_color_management_v1` nor X11 ICC/DeepColor colorspace metadata is wired; `WideColor` unused outside `forma-design`."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/engine/paint.rs:435-470",
-            "crates/forma-render/src/lib.rs:626-733",
-            "crates/forma-render/src/gpu.rs:964-971",
-            "crates/forma-render/src/gpu_window.rs:840-885",
-            "crates/forma-render/src/gpu_window.rs:965-1095",
-            "crates/forma-platform/src/macos/surface.rs:783-819"
+            "crates/forma-design/src/color.rs:86-245",
+            "crates/forma-kernel/src/extension.rs:790-850",
+            "crates/forma-render/src/common.rs:818",
+            "crates/forma-render/src/gpu_window.rs:583-619,780-846,1283,1293,2536,2650",
+            "crates/forma-platform/src/macos/ffi.rs:2121-2149",
+            "crates/forma-platform/src/macos/surface.rs:1092-1097,1118,1640-1654,1672"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::reset_with",
-            "wgpu::CommandEncoder::copy_texture_to_texture",
-            "NSWindow::display"
+            "CAMetalLayer",
+            "setColorspace:",
+            "setWantsExtendedDynamicRangeContent:",
+            "kCGColorSpaceExtendedLinearDisplayP3",
+            "kCGColorSpaceDisplayP3",
+            "kCGColorSpaceSRGB",
+            "CGColorSpaceCreateWithName"
           ],
-          "implementation_depth": "Byte-exact CpuBackend::draw_damaged verified by automated macOS tests (including non-zero origin and BackdropBlur read-halo outside clip). GPU SceneDirect invokes present_frame_damaged with reusable damage_offscreen texture and non-zero origin copy_region_at, skipping acquire/present on empty damage. Gaps: GpuBackend::submit_frame_damaged ignores _damage; present_frame_damaged falls back to full frame if ANY BackdropBlur exists in the scene and performs no item culling; present_bitmap_damaged copies full frame; macOS CPU path drops pending_damage and repaints full NSImage + window.display().",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Presence of a single glassmorphism header forces full-frame GPU re-render on every cursor blink; no RenderGraph pass reordering or opaque occlusion culling."
+          "gaps": "Real `PresentBlitPipeline` P3/EDR shaders and `CAMetalLayer` colorspace/EDR helpers exist, BUT `attach_with_config` has zero callers so `macos/surface.rs` always configures `kCGColorSpaceSRGB` with EDR=`false`. Pipeline textures are hardcoded `Rgba8Unorm` (no HDR >1.0 or out-of-sRGB P3 values survive rasterization), `WideColor` never leaves `forma-design`, and `SrgbToDisplayP3Encoded` (`Rgb10a2Unorm`) lacks a GPU pixel test."
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:536-553",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:415-425"
+            "crates/forma-render/src/gpu_window.rs:1073,1190-1194",
+            "crates/forma-platform/src/harmonyos/surface.rs:735-741"
           ],
           "native_api_symbols": [
             "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Shared with Mobile: plan_present skips identical static frames (SkippedStatic), and CpuBackend can rasterize dirty tiles internally, but HarmonyOS NativeWindow flush always submits Region { rects: null, rect_number: 0 } (full frame) and honestly returns PresentedFull. No PC-specific GPU/damage code.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Full-frame memory copy to NativeWindow on every dirty tick; unverified on OHOS PC hardware."
+          "gaps": "No HDR/P3 swapchain or `OH_NativeWindow` colorspace metadata; 8-bit `NativeWindowCpu` path only."
         },
         "HarmonyOS-Mobile": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:536-553",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:415-425"
+            "crates/forma-render/src/gpu_window.rs:1073,1190-1194",
+            "crates/forma-platform/src/harmonyos/surface.rs:735-741"
           ],
           "native_api_symbols": [
             "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Retained scene + static-frame skip via HarmonySurfaceAdapter::plan_present + internal CpuBackend::draw_damaged. However, OH_NativeWindow_NativeWindowFlushBuffer receives Region { rects: null, rect_number: 0 } (full-frame damage), honestly returning PresentedFull rather than partial damage rects.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Full-frame compositor upload wastes mobile memory bandwidth on small edits; build-only in GH Actions."
+          "gaps": "No HDR/P3 swapchain or `OH_NativeWindow` colorspace metadata; 8-bit `NativeWindowCpu` path only."
         },
         "Web": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:626-733",
-            "crates/forma-platform/src/web/canvas.rs:159-207",
-            ".github/workflows/e2e-cron.yml:23-77"
+            "crates/forma-platform/src/web/canvas.rs:740-750,761-785"
           ],
           "native_api_symbols": [
-            "CanvasRenderingContext2d::put_image_data",
-            "web_sys::ImageData::new_with_u8_clamped_array_and_sh"
+            "web_sys::Gpu"
           ],
-          "implementation_depth": "Real end-to-end CPU partial redraw: CpuBackend::draw_damaged updates only damaged tiles, and CanvasTarget loops over damage rects calling put_image_data(x0, y0) with clamped bounds and overflow checks. No RenderGraph, occlusion culling, or batching.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Many small damage rects allocate one Vec<u8> and ImageData per rect (no coalescing in CanvasTarget); Web demo stretches full offscreen canvas via drawImage; Web E2E runs on daily cron only."
+          "gaps": "`WebGpuPresenter::negotiate` passes only `device`, `format`, and `alphaMode: \"premultiplied\"` to `configure()` with no `colorSpace: \"display-p3\"` or `toneMapping`; upload texture is hardcoded `rgba8unorm`."
         },
         "Android": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/android/damage.rs:16-39",
-            "crates/forma-platform/src/android/ffi.rs:252-337",
-            "crates/forma-platform/src/android/surface.rs:463-467"
+            "crates/forma-render/src/gpu_window.rs:780-846,1190-1194",
+            "crates/forma-platform/src/android/ffi.rs:207"
           ],
           "native_api_symbols": [
-            "ANativeWindow_lock",
-            "ANativeWindow_unlockAndPost"
+            "ANativeWindow_setBuffersGeometry",
+            "WINDOW_FORMAT_RGBA_8888"
           ],
-          "implementation_depth": "CPU path coalesces damage rects into a contiguous vertical row span y0..y1 (rows_for_damage) passed as in_out_dirty to ANativeWindow_lock (two small rects at top and bottom force uploading the entire middle band). GPU SceneDirect path calls present_frame_damaged (union bbox, full-frame fallback on blur).",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Vertical-band coalescing over-invalidates when disjoint top/bottom regions update; unverified on Android hardware in GH Actions."
+          "gaps": "Gated to `SdrSrgb` with no `ANativeWindow_setBuffersDataSpace` / HDR metadata; CPU fallback hardcodes `WINDOW_FORMAT_RGBA_8888`."
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:463",
-            "crates/forma-platform/src/ios/surface.rs:515-525",
-            "crates/forma-platform/src/ios/surface.rs:540-560"
+            "crates/forma-design/src/color.rs:86-245",
+            "crates/forma-render/src/gpu_window.rs:1283,1293",
+            "crates/forma-platform/src/ios/ffi.rs:170-185,190-248",
+            "crates/forma-platform/src/ios/surface.rs:645-685"
           ],
           "native_api_symbols": [
-            "CVPixelBufferLockBaseAddress",
-            "vello::Renderer::render_to_texture"
+            "CAMetalLayer",
+            "setColorspace:",
+            "setWantsExtendedDynamicRangeContent:",
+            "kCGColorSpaceExtendedLinearDisplayP3",
+            "kCGColorSpaceDisplayP3",
+            "kCGColorSpaceSRGB",
+            "CGColorSpaceCreateWithName",
+            "objc_msgSend"
           ],
-          "implementation_depth": "GPU SceneDirect path forwards damage to GpuWindowBackend::present_frame_damaged (single union bbox, full-frame fallback on blur, no item culling). CPU path ignores damage entirely (CpuPixels { pixels, .. }) and blits the full CVPixelBuffer.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Full-frame CVPixelBuffer copy on CPU path; no partial Metal scissor blit from offscreen texture; build-only in GH Actions."
+          "gaps": "Pure-C `objc_msgSend` helper with `respondsToSelector:` guard is wired into `ios/surface.rs:657,681`, but `attach_gpu_window` passes `SdrSrgb` (`attach_with_config` unwired) so EDR/P3 are never requested on real windows, and `forma-render` remains strictly 8-bit `Rgba8Unorm`."
         }
       }
     },
     {
       "item_id": "T1-04",
-      "title": "Glyph Atlas, Subpixel/LCD/SDF Rendering & Font Cache Lifecycle",
-      "cross_ref_tags": ["glyph_atlas_subpixel_render"],
-      "description": "Audits glyph rasterization, atlas packing, subpixel/LCD/SDF support, variable-font coordinates, color glyph rendering, and font/atlas VRAM reclamation across CpuBackend (vello_cpu 0.5.0 / glifo 0.6.0), GpuBackend/GpuWindowBackend (vello 0.9.0), and embedded StripRenderer.",
+      "title": "VRAM ByteBudgetLru, External Texture Import & Cross-Driver Golden / CI Verification Honesty",
+      "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
+      "description": "Audits O(1) `ByteBudgetLru` VRAM/RAM bounds (`32/32/64/64 MiB`), `ImageBlobCache` patchless-frame workaround, `register_external_texture_import` authenticity, pre-W41 `gpu_available()` early returns, and `tests/goldens/` cross-driver parity coverage in CI.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:135-213",
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-render/src/lib.rs:2594-2636",
-            "crates/forma-render/src/common.rs:601-614",
-            "crates/forma-runtime/src/engine/text.rs:1100-1135",
-            "examples/forma-workbench/tests/spec04_workbench.rs:292-300"
+            "crates/forma-render/src/cache.rs:12-60,80-175",
+            "crates/forma-render/src/gpu.rs:174-191,1330-1350,1759-1775,2613,2648,2740",
+            "tests/goldens/manifest.json:1-72",
+            "crates/forma-cli/src/capture.rs:40-52,1290-1400",
+            ".github/workflows/platform-matrix.yml:55-69"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello_cpu::peniko::FontData",
-            "vello_cpu::Glyph"
+            "wgpu::Backends::DX12",
+            "wgpu::TextureUsages::TEXTURE_BINDING",
+            "wgpu::BufferUsages::MAP_READ"
           ],
-          "implementation_depth": "Real glifo 0.6.0 glyph atlas caching via atlas_cache(true), F2Dot14 normalized variable-font axes, stable Arc<[u8]> Blob handle reuse (preventing Blob::id() cache busting), TTC header validation, missing_font_count diagnostics, and synthetic COLR glyph test. Gaps: zero subpixel/LCD/ClearType RGB striping, zero MSDF/SDF glyph atlas, zero IDWrite/DirectWrite integration; GlyphRunData::is_color is ignored (no sbix/CBDT emoji loader); fonts HashMap has NO eviction cap (unbounded retention); registered_font_ids is an O(n) Vec; and glifo 0.6.0 packs glyphs at history-dependent (x, y) offsets in a 4096x4096 page yielding +/-1-LSB AA edge rounding.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Dynamic font loading leaks memory forever in CpuBackend/GpuBackend/GpuWindowBackend fonts HashMap and runtime registered_font_ids Vec; atlas eviction/VRAM pressure is completely opaque inside glifo/vello."
+          "gaps": "Runs `cpu,gpu` golden check against `macos-aarch64` baselines (`max_channel_diff: 2`, `min_ssim: 0.995`) on DX12 WARP only (no physical GPU vendors). `gpu.rs:2613,2648,2740` retain pre-W41 `gpu_available()` early returns; `register_external_texture_import` is counter-only; `on_resize` retains stale `damage_offscreen`; `CPU_GPU_SCENES` omit blur/HDR/DPR>1."
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:135-213",
-            "crates/forma-render/src/lib.rs:458-508",
-            "packages/forma-render-embedded/src/raster.rs:595-596",
-            "examples/forma-workbench/tests/spec04_workbench.rs:292-300"
+            "crates/forma-render/src/cache.rs:12-60",
+            "crates/forma-render/src/gpu.rs:174-191,1330,2613,2648,2740",
+            "tests/goldens/manifest.json:1-72",
+            ".github/workflows/platform-matrix.yml:167-176,215-245"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello_cpu::peniko::FontData"
+            "wgpu::Backends::VULKAN",
+            "wgpu::TextureUsages::TEXTURE_BINDING",
+            "wgpu::BufferUsages::MAP_READ"
           ],
-          "implementation_depth": "Identical vello_cpu/glifo 0.6.0 grayscale-AA glyph atlas pipeline with stable Blob reuse, TTC validation, variable-font F2Dot14 coords, and COLR test. Embedded StripRenderer explicitly skips SceneItem::GlyphRun (raster.rs:596), relying on baked 1bpp bitmap font. Zero FreeType/fontconfig/LCD subpixel or SDF atlas integration.",
-          "test_verification": "real-test",
-          "sub_protocol_notes": {
-            "Wayland": "Glyphs rasterized identically into wl_shm CPU buffer; no compositor subpixel geometry hint queried from wl_output.subpixel.",
-            "X11": "No X11/Xft/Xrender glyph pipeline exists."
-          },
-          "lifecycle_and_risks": "Unbounded fonts HashMap leak; history-dependent +/-1-LSB packing in glifo 4096x4096 atlas page; no atlas compaction or eviction API."
+          "gaps": "`linux-wayland` verifies `cpu,gpu` goldens on Mesa Lavapipe (software ICD only); `linux-x11` runs zero GPU tests and zero golden checks. Same `gpu.rs:2613,2648,2740` early returns and counter-only external texture import."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-render/src/gpu.rs:31-75",
-            "crates/forma-render/src/gpu.rs:485-540",
-            "crates/forma-render/src/gpu.rs:1501-1570",
-            "crates/forma-render/src/gpu.rs:1705-1745",
-            "examples/forma-workbench/tests/spec04_workbench.rs:292-300"
+            "crates/forma-render/src/cache.rs:12-60,275-341",
+            "crates/forma-render/src/gpu.rs:174-191,1330-1350,1759,2613,2648,2740",
+            "crates/forma-render/src/gpu_window.rs:1961",
+            "tests/goldens/manifest.json:1-72",
+            ".github/workflows/platform-matrix.yml:280-295"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello::Scene::draw_glyphs",
-            "vello::peniko::FontData"
+            "wgpu::Backends::METAL",
+            "MTLDevice",
+            "wgpu::TextureUsages::TEXTURE_BINDING"
           ],
-          "implementation_depth": "Both CpuBackend (glifo 0.6.0 atlas) and GPU Metal GpuBackend/GpuWindowBackend (vello 0.9.0 draw_glyphs) are verified in CI on macos-latest with stable Blob::id() reuse, F2Dot14 variation coords, TTC bounds checking, and missing_font_count diagnostics. Gaps: ignores GlyphRunData::is_color, zero CoreText/Apple Color Emoji loader, zero subpixel/LCD/SDF rendering, unbounded fonts HashMap in all three backends, and glifo 4096x4096 history-dependent packing (+/-1-LSB on 0.25% of pixels in workbench test).",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "No VRAM budget or eviction callback for vello GPU glyph/path buffers or CachedFont map; dynamic fonts stay resident until backend drop."
+          "gaps": "Origin platform of all 7 golden PNGs (`macos-aarch64`). Same `gpu.rs:2613,2648,2740` early returns, counter-only `register_external_texture_import`, `mark_all_dirty_if_patchless` bulk re-dirtying, stale `damage_offscreen` on resize, and no `BackdropBlur`/HDR/DPR>1 golden scenes."
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283"
+            "crates/forma-render/src/cache.rs:50-175",
+            "crates/forma-platform/src/harmonyos/surface.rs:735-741",
+            ".github/workflows/platform-matrix.yml:806"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run"
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Cross-compiles the shared CPU vello_cpu/glifo 0.6.0 glyph atlas path only; zero OH_Drawing integration, zero GPU glyph rendering, zero subpixel/SDF/emoji loader, and no OHOS-PC runtime test.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Same unbounded fonts HashMap leak; completely unverified on OHOS PC hardware/emulator."
+          "gaps": "Host-only `ByteBudgetLru` unit tests; no GPU VRAM pool active and zero golden parity verification in CI (`harmonyos-pc` exits 2 `runner-pending`)."
         },
         "HarmonyOS-Mobile": {
           "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283"
+            "crates/forma-render/src/cache.rs:50-175",
+            "crates/forma-platform/src/harmonyos/surface.rs:735-741",
+            ".github/workflows/platform-matrix.yml:709"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run"
+            "OH_NativeWindow_NativeWindowFlushBuffer"
           ],
-          "implementation_depth": "Identical to HarmonyOS-PC: shared CPU glifo 0.6.0 atlas only, zero OH_Drawing_TypographyCreate or GPU glyph rendering, zero emoji/subpixel/SDF support, and GitHub Actions is build-only.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No OHOS font atlas eviction or VRAM control; no automated OHOS device test in CI."
+          "gaps": "Host-only `ByteBudgetLru` unit tests; no GPU VRAM pool active and zero golden parity verification in CI (`harmonyos-mobile` exits 2 `runner-pending`)."
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "examples/forma-shell-web-demo/src/web.rs:315-320",
-            ".github/workflows/e2e-cron.yml:23-77"
+            "crates/forma-render/src/cache.rs:50-175",
+            "tests/goldens/manifest.json:55-65",
+            "crates/forma-cli/src/capture.rs:51,1290-1400",
+            ".github/workflows/platform-matrix.yml:331-416"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello_cpu::peniko::FontData"
+            "web_sys::Gpu",
+            "WebGl2RenderingContext"
           ],
-          "implementation_depth": "Real WASM glifo 0.6.0 glyph atlas rendering inside CpuBackend with explicit register_font_bytes host export (web.rs:315). Gaps: zero browser FontFace API / native Canvas2D text rasterization, zero subpixel/SDF/color-emoji loader, unbounded fonts HashMap (critical inside WASM linear memory!), and demo stretches 1x logical glyphs to 2x HiDPI via drawImage causing soft edges.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Registering large CJK fonts keeps full copies in both TextEngine font_blobs and CpuBackend fonts HashMap inside WASM memory; glifo 4096x4096 atlas page consumes significant WASM RAM; Web E2E is cron-only."
+          "gaps": "Verifies `web/workbench-default` golden (`1120x700`, `DPR=1`) in headless Chrome CDP via SwiftShader plus `cpu,gpu` goldens on Lavapipe; lacks multi-browser (Safari/Firefox) and physical GPU golden parity, and `WebGpuPresenter` does not track/cap VRAM via `ByteBudgetLru`."
         },
         "Android": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-render/src/gpu.rs:485-540",
-            "crates/forma-platform/src/android/surface.rs:382-395"
+            "crates/forma-render/src/cache.rs:50-175",
+            "crates/forma-render/src/gpu.rs:2613,2648,2740",
+            ".github/workflows/platform-matrix.yml:450-566"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello::Scene::draw_glyphs"
+            "ANativeWindow_lock",
+            "wgpu::Backends::VULKAN"
           ],
-          "implementation_depth": "Cross-compiles CPU glifo 0.6.0 and GPU vello 0.9.0 glyph paths with register_font_bytes replay into lazy GpuWindowBackend. Zero Android system glyph rasterizer, zero subpixel/SDF/emoji loader, unbounded fonts HashMap, and build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No device test verifying glyph rendering or atlas memory footprint on Android GPUs."
+          "gaps": "NDK build-only in CI; zero Android golden parity checks (`android-emulator` exits 2 `runner-pending`)."
         },
         "iOS": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/lib.rs:458-508",
-            "crates/forma-render/src/gpu.rs:485-540",
-            "crates/forma-platform/src/ios/surface.rs:450-460"
+            "crates/forma-render/src/cache.rs:50-175",
+            ".github/workflows/platform-matrix.yml:570-620"
           ],
           "native_api_symbols": [
-            "vello_cpu::RenderContext::glyph_run",
-            "vello::Scene::draw_glyphs"
+            "CAMetalLayer",
+            "CVPixelBufferCreate"
           ],
-          "implementation_depth": "Cross-compiles CPU glifo 0.6.0 and GPU vello 0.9.0 glyph paths with register_font_bytes replay into IosSurface GpuWindowBackend. Zero CoreText/Apple Color Emoji integration, zero SDF/subpixel rendering, unbounded fonts HashMap, and build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Unverified on iOS hardware/simulator; Swift host does not wire register_font_bytes or IosSurface."
+          "gaps": "`ios-simulator` job does not execute `forma capture --check` golden parity against `tests/goldens/`."
         }
       }
     },
     {
       "item_id": "T1-05",
-      "title": "Complex Script Shaping, BiDi/RTL, Color Emoji & Font Fallback",
-      "cross_ref_tags": ["text_shaping_complex_scripts"],
-      "description": "Audits parley 0.14.0 + harfrust 0.16.2 + fontique 0.14.0 shaping, ICU4X CJK dictionary segmentation, embedded OFL fallback fonts (NotoSans-Regular.ttf ~607 KiB + NotoSansSC-Regular.otf ~1.74 MiB), O(1) bounded LRU ShapeCache/LineBreakCache (4,096 entries, 2-slot L2, full-value collision-free keys), FontFaceMeta caching, rich spans, grapheme editing, BiDi/RTL, and color-emoji support.",
+      "title": "Deterministic Glyph Atlas Packing, Subpixel Quantization & Preheat",
+      "cross_ref_tags": ["glyph_atlas_subpixel_render"],
+      "description": "Audits `GlyphAtlasKey` canonical ordering, 4-phase horizontal subpixel quantization, `SUBPIXEL_COLR`/`SUBPIXEL_BITMAP` handling, `preheat_resources` into `vello_cpu`/`glifo`, and `GlyphAtlasSnapshot` determinism.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330",
-            "crates/forma-text/src/engine.rs:491-503",
-            "crates/forma-text/src/engine.rs:760-900",
-            "crates/forma-text/src/cache.rs:68-280",
-            "crates/forma-text/src/outline.rs:46-55",
-            "Cargo.lock:642-643",
-            "Cargo.lock:1044-1045",
-            "Cargo.lock:2075-2076"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256,434-633",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new",
-            "parley::fontique::FallbackKey",
-            "ttf_parser::Face::parse",
-            "harfrust"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph",
+            "vello_cpu::RenderContext::glyph_run"
           ],
-          "implementation_depth": "Genuine complex-script shaping via parley 0.14 / harfrust 0.16.2 with ICU4X complex-scripts CJK segmentation enabled by default, O(1) 4,096-entry LRU ShapeCache + 2-slot L2 LineBreakCache, rich-span styling (weight/size/color/italic/underline/background), binary-search grapheme-safe ellipsis, monospace fallback, and font-table metadata cache (is_color_font detects COLR/sbix/CBDT). Gaps: zero IDWrite integration; TextSpec lacks explicit direction (LTR/RTL/Auto) field; zero unit tests for Arabic/Hebrew/Devanagari/RTL/Emoji shaping (only ZWJ grapheme test and Latin+CJK); embedded fonts cover only Latin+SC; and font_blobs FIFO evicts at 64 entries silently.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "If >64 fonts are shaped before sync_fonts_to_target runs, font_blobs evicts early fonts FIFO and drops glyphs via missing_font_count; duplicate skrifa versions (0.42.1 and 0.50.0) in Cargo.lock inflate build/binary size."
+          "gaps": "`deterministic_atlas` defaults to `false` (`lib.rs:197`), is implemented only on `CpuBackend` (not `GpuBackend`/`GpuWindowBackend`), and `active_atlas_map` (`lib.rs:159,637`) lacks LRU eviction."
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330",
-            "crates/forma-text/src/engine.rs:491-503",
-            "crates/forma-text/src/cache.rs:68-280",
-            "crates/forma-text/src/outline.rs:46-55",
-            ".github/workflows/ci.yml:125-128"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256,434-633",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new",
-            "parley::fontique::FallbackKey",
-            "ttf_parser::Face::parse",
-            "harfrust"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph",
+            "vello_cpu::RenderContext::glyph_run"
           ],
-          "implementation_depth": "Same parley/harfrust/fontique shaping engine tested in CI both with defaults and with --no-default-features (ci.yml:125-128). Embedded Noto Sans Latin+SC ensures deterministic shaping even in minimal headless Linux containers without system fonts. Gaps: zero direct fontconfig/FreeType integration (relies on fontique's scanner), zero Arabic/RTL/Indic/Emoji tests, no explicit TextSpec direction field, and 64-entry font_blobs FIFO eviction risk.",
-          "test_verification": "real-test",
-          "sub_protocol_notes": {
-            "Wayland": "Protocol-independent pure-Rust shaping before wl_shm pixel presentation.",
-            "X11": "No X11 backend; shaping engine itself is display-server independent."
-          },
-          "lifecycle_and_risks": "Minimal containers lack Arabic/Thai/Emoji fallback fonts; no explicit RTL paragraph base-direction override."
+          "gaps": "Same CPU-only, default-off `deterministic_atlas` and unbounded `active_atlas_map`; GPU path delegates atlas packing to `vello 0.9.0` (and X11 `SceneDirect` omits `register_font_bytes`)."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330",
-            "crates/forma-text/src/engine.rs:491-503",
-            "crates/forma-text/src/engine.rs:760-900",
-            "crates/forma-text/src/cache.rs:68-280",
-            "crates/forma-text/src/outline.rs:46-55"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256,434-633",
+            "crates/forma-render/src/lib.rs:158-245,615-645",
+            "tests/goldens/manifest.json:13-20,38-46"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new",
-            "parley::fontique::FallbackKey",
-            "ttf_parser::Face::parse",
-            "harfrust"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph",
+            "vello_cpu::RenderContext::glyph_run",
+            "vello::Scene::draw_glyphs"
           ],
-          "implementation_depth": "Real parley 0.14 + harfrust 0.16.2 + fontique 0.14 shaping with O(1) LRU ShapeCache, deterministic quantize=true, rich spans, visual_clusters() iteration, and embedded Latin+SC OFL fonts tested on macos-latest. Gaps: zero CoreText integration, no explicit base-direction RTL field in TextSpec, zero unit tests covering Arabic/Hebrew/Indic/Emoji shaping, and FIFO 64-entry font_blobs cap.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Same font_blobs 64-entry eviction hazard and lack of explicit RTL/BiDi/Emoji automated regression tests."
+          "gaps": "Insertion-order independence test and `cpu/glyph-atlas` + `gpu/glyph-atlas` goldens pass on `macos-aarch64`; however `deterministic_atlas` is default-off (`lib.rs:197`), absent on GPU backend, and `active_atlas_map` is unbounded."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph"
           ],
-          "implementation_depth": "Cross-compiles shared forma-text crate (embedded Noto Sans Latin+SC); zero OH_Drawing_TypographyCreate integration, zero OHOS system font fallback configuration, and build-only in GH Actions with no PC test.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "System font discovery inside OHOS sandbox via fontique is untested in CI; no HarmonyOS-PC shaping tests."
+          "gaps": "Pure-Rust `vello_cpu` glyph atlas shared; default-off `deterministic_atlas`, unbounded `active_atlas_map`, and zero OHOS-PC runtime CI verification (`runner-pending`)."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph"
           ],
-          "implementation_depth": "Identical to HarmonyOS-PC: shared forma-text crate compiled for aarch64-unknown-linux-ohos; zero OH_Drawing integration, zero emoji/Indic/Arabic fallback validation, and build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "No CI verification of OHOS system font enumeration or complex-script rendering on mobile."
+          "gaps": "Pure-Rust `vello_cpu` glyph atlas shared; default-off `deterministic_atlas`, unbounded `active_atlas_map`, and zero OHOS-Mobile runtime CI verification (`runner-pending`)."
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:15-21",
-            "crates/forma-text/src/engine.rs:240-330",
-            "examples/forma-shell-web-demo/src/web.rs:315-320",
-            ".github/workflows/e2e-cron.yml:23-77"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256",
+            "crates/forma-render/src/lib.rs:158-245,615-645",
+            ".github/workflows/platform-matrix.yml:415"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::fontique::FallbackKey"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph"
           ],
-          "implementation_depth": "Real WASM parley/harfrust shaping verified via daily-cron Chrome CDP E2E. To fit the 1.5 MiB gzip WASM budget, cjk-segmentation (~3 MB ICU4X dictionary) and embedded CJK font (~1.74 MiB) are feature-gated off in slim builds, degrading CJK line breaking to per-character wrap and relying on host register_font_bytes(). Zero browser FontFace API integration.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "No OS system font access in WASM sandbox; Arabic/Hebrew/Emoji/Japanese/Korean render tofu unless caller manually embeds/uploads fonts; E2E is daily cron only."
+          "gaps": "Runs via `vello_cpu` in WASM (`cpu/glyph-atlas` verified in `web-cdp` job); `deterministic_atlas` defaults to `false` and `active_atlas_map` is unbounded."
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330",
-            "crates/forma-text/src/cache.rs:68-280"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new",
-            "harfrust"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph"
           ],
-          "implementation_depth": "Cross-compiles shared parley/harfrust/fontique shaping engine with embedded Noto Sans Latin+SC. Zero Android NDK/Java font fallback bridge, zero RTL/Arabic/Emoji device tests, and build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Unverified system font directory scanning under Android 15 SELinux rules; CI does not execute on emulator."
+          "gaps": "Pure-Rust `vello_cpu` glyph atlas shared; default-off `deterministic_atlas`, unbounded `active_atlas_map`, GPU atlas unmanaged by `glyph_atlas.rs`, and zero Android runtime CI (`runner-pending`)."
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-text/Cargo.toml:14-27",
-            "crates/forma-text/src/engine.rs:240-330",
-            "crates/forma-text/src/cache.rs:68-280"
+            "crates/forma-render/src/glyph_atlas.rs:14-60,88-105,196-256",
+            "crates/forma-render/src/lib.rs:158-245,615-645"
           ],
           "native_api_symbols": [
-            "parley::LayoutContext::ranged_builder",
-            "parley::FontContext::new",
-            "harfrust"
+            "vello_cpu::Resources",
+            "vello_cpu::Glyph"
           ],
-          "implementation_depth": "Cross-compiles shared parley/harfrust/fontique shaping engine with embedded Noto Sans Latin+SC. Zero CoreText integration, zero RTL/Arabic/Emoji device tests, and build-only in GH Actions (swift test does not exercise forma-text on iOS Simulator).",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Unverified CoreText/system font discovery inside iOS sandbox; duplicate skrifa versions bloat mobile binary."
+          "gaps": "Pure-Rust `vello_cpu` glyph atlas shared; default-off `deterministic_atlas`, unbounded `active_atlas_map`, and GPU atlas unmanaged by `glyph_atlas.rs`."
         }
       }
     },
     {
       "item_id": "T1-06",
-      "title": "Blur / Glassmorphism / Vibrancy, Custom Titlebar Fusion & Backdrop Compositing",
-      "cross_ref_tags": ["frameless_titlebar_backdrop"],
-      "description": "Audits both in-app blur (DualKawasePipelines WGSL 1-5 mip iterations in dual_kawase.rs + CPU 3-pass O(w*h) sliding-window box blur in lib.rs:736-940) AND OS-level compositor backdrop/vibrancy + frameless custom titlebar fusion (native OS API required per cross_ref_tags).",
+      "title": "Complex Script Text Shaping, Embedded/System Font Fallback, COLR & BiDi",
+      "cross_ref_tags": ["text_shaping_complex_scripts"],
+      "description": "Audits `forma-text` shaping pipeline (`parley 0.14.0`, `fontique`, `ttf-parser 0.25`, `unicode-segmentation 1.14`), embedded Latin/CJK fonts, ICU4X CJ segmentation, emoji fallback, and RTL/BiDi visual hit-testing.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/surface.rs:180-195",
-            "crates/forma-platform/src/win32/ffi.rs:1633",
-            "crates/forma-platform/src/win32/ffi.rs:1756-1785",
-            "crates/forma-platform/src/win32/surface.rs:777",
-            "examples/forma-workbench/src/main.rs:624",
-            "crates/forma-render/src/dual_kawase.rs:385-692"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:7-10,294-308,406-430,837-917,1291,2144-2157",
+            "crates/forma-render/src/gpu.rs:530-560"
           ],
           "native_api_symbols": [
-            "DwmSetWindowAttribute",
-            "DWMWA_SYSTEMBACKDROP_TYPE",
-            "DWMWA_USE_IMMERSIVE_DARK_MODE"
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser",
+            "unicode_segmentation",
+            "vello::Scene::draw_glyphs"
           ],
-          "implementation_depth": "Real Windows 11 DwmSetWindowAttribute calls setting DWMWA_SYSTEMBACKDROP_TYPE (Mica=2, Acrylic=3) and DWMWA_USE_IMMERSIVE_DARK_MODE (20), wired in workbench main.rs:624, alongside CPU 3-pass box blur and WGSL Dual-Kawase (untested on Windows CI). CRITICAL GAPS: DwmExtendFrameIntoClientArea is NEVER called anywhere in the repo (so Mica/Acrylic cannot show behind client area on Win11); create_window hardcodes WS_OVERLAPPEDWINDOW (no frameless titlebar fusion); and CPU StretchDIBits forces opaque alpha (convert_rgba_to_bgra_opaque).",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Without DwmExtendFrameIntoClientArea and alpha-preserving swapchain/CPU blit, Mica/Acrylic is effectively invisible inside the client area; DualKawase submits a separate CommandEncoder/queue.submit per blur item and grows uniform Vecs monotonically."
+          "gaps": "Uses `parley`/`fontique` uniformly rather than DirectWrite (`IDWriteTextLayout`); BiDi tests rely on a synthetic in-memory Arabic+Latin TTF (`engine.rs:1953,2144`); color emoji depends on host font presence."
         },
         "Linux": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:31",
-            "crates/forma-platform/src/linux/wayland/wire.rs:361",
-            "crates/forma-platform/src/linux/wayland/wire.rs:698-715",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1315-1320",
-            "crates/forma-platform/src/linux/wayland/state.rs:943-990",
-            "crates/forma-render/src/lib.rs:736-940"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:294-308,406-430,905-917,1291,2144-2157",
+            "crates/forma-platform/src/linux/x11/surface.rs:1329-1435"
           ],
           "native_api_symbols": [
-            "zxdg_toplevel_decoration_v1::set_mode",
-            "zxdg_decoration_manager_v1::get_toplevel_decoration"
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser",
+            "unicode_segmentation"
           ],
-          "implementation_depth": "Wayland negotiates zxdg_toplevel_decoration_v1 (requests ServerSide, falls back to ClientSide state if compositor lacks manager), and in-app CPU 3-pass box blur works. However, there is NO client-side titlebar renderer, NO frameless toggle, NO Wayland blur/vibrancy protocol (ext-background-effect/kde_blur), and NO GTK4 or X11 backdrop/frameless API.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Only zxdg_toplevel_decoration_v1 SSD/CSD mode negotiation exists (requests ServerSide); zero CSD chrome rendering, zero frameless toggle, zero compositor background blur.",
-            "X11": "Completely absent: zero _MOTIF_WM_HINTS, _NET_WM_WINDOW_TYPE, or compositor blur properties."
-          },
-          "lifecycle_and_risks": "On GNOME/Mutter (which rejects ServerSide decoration), apps lack drawn CSD titlebars or drag/close controls."
+          "gaps": "Same `parley` synthetic BiDi test gap; critically, X11 `SceneDirect` omits `register_font_bytes`, so shaped `GlyphRun`s fail to draw on the X11 Vulkan path."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:360-394",
-            "crates/forma-platform/src/macos/ffi.rs:1012-1071",
-            "crates/forma-platform/tests/backdrop.rs:25-86",
-            "crates/forma-render/src/dual_kawase.rs:385-692",
-            "crates/forma-render/src/gpu.rs:405-432"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:7-10,294-308,406-430,837-917,1291,2144-2157",
+            "crates/forma-render/src/gpu.rs:530-560"
           ],
           "native_api_symbols": [
-            "NSVisualEffectView",
-            "NSVisualEffectMaterial::UnderWindowBackground",
-            "NSVisualEffectMaterial::Sidebar",
-            "NSVisualEffectBlendingMode::BehindWindow",
-            "CALayer::setCornerRadius"
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser",
+            "unicode_segmentation",
+            "vello::Scene::draw_glyphs"
           ],
-          "implementation_depth": "Real AppKit NSVisualEffectView installed BehindWindow with Active state and CALayer cornerRadius masking (Acrylic->UnderWindowBackground, Mica->Sidebar), verified on main thread by tests/backdrop.rs, plus real GPU Dual-Kawase WGSL blur verified on macos-latest (variance drop >=40% and alpha preservation tests). GAPS: apply_backdrop broadcasts a single region/radius/material to ALL open windows (no per-window ID); make_window (ffi.rs:1012-1015) omits NSWindowStyleMaskFullSizeContentView and titlebarAppearsTransparent (no frameless titlebar fusion!); GPU first-segment base_color is opaque rgb(0,0,0) (gpu.rs:638); nested BackdropBlur inside PushLayer silently degrades to tinted rounded rect; and DualKawase submits per-blur CommandEncoders and never shrinks uniform Vecs.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "DualKawase pool clears ALL 32 cached mip textures abruptly when len >= 32 during resize jitter; multi-window apps clobber backdrop state across windows; NSWindow opaque backing masks vibrancy unless transparent layers are cleared."
+          "gaps": "Does not integrate CoreText (`CTLineCreateWithAttributedString`) directly; Arabic/RTL verified with synthetic minimal TTF only; no real Indic/Thai/color-emoji fixture test."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:38-180"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:294-308,406-430,1291"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "Pure-Rust state-machine DTO only: ImmersiveTitlebarChain enforces a 5-step ordering validation in memory with ZERO native FFI/ArkTS calls to setWindowDecorVisible, setWindowDecorHeight, setWindowTitleButtonVisible, or OS blur/vibrancy APIs.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Cannot hide system titlebar, bind drag regions, or composite PC desktop vibrancy at runtime."
+          "native_api_symbols": [
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser"
+          ],
+          "gaps": "No `OH_Drawing_TypographyCreate` native shaper bridge; relies on embedded Noto Sans/SC + `parley`, unverified on OHOS-PC runtime CI."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:512-555"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:294-308,406-430,1291"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "No OS compositor blur/vibrancy or frameless titlebar native APIs exist (in-app CPU box blur only)."
+          "native_api_symbols": [
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser"
+          ],
+          "gaps": "No `OH_Drawing_TypographyCreate` native shaper bridge; unverified on OHOS-Mobile runtime CI."
         },
         "Web": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/canvas.rs:1-294",
-            "crates/forma-platform/src/web/web_surface.rs:1-160"
+            "crates/forma-text/Cargo.toml:15-24",
+            "crates/forma-text/src/engine.rs:294-308,406-430,1291"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero CSS backdrop-filter, Window Controls Overlay, or browser vibrancy integration (in-app CPU box blur only)."
+          "native_api_symbols": [
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser"
+          ],
+          "gaps": "WASM builds disable `system-fonts` (`parley/system`) and `cjk-segmentation` (`parley/complex-scripts`) to save ~3 MiB, degrading CJK line wrapping to character breaks and relying on bundled/loaded fonts rather than browser `FontFace` shaping."
         },
         "Android": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/android/surface.rs:290-355",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:1-50"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:294-308,406-430,1291"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero Window.setBackgroundBlurRadius or RenderEffect OS backdrop blur integration (in-app CPU box blur only)."
+          "native_api_symbols": [
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser"
+          ],
+          "gaps": "Uses `parley`/`fontique` with embedded Noto fallback; zero Android runtime CI verification (`android-emulator` exits 2)."
         },
         "iOS": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:365-440",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95-150"
+            "crates/forma-text/Cargo.toml:14-30",
+            "crates/forma-text/src/engine.rs:294-308,406-430,1291"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero UIVisualEffectView / UIBlurEffect OS material compositing integration (in-app blur only)."
+          "native_api_symbols": [
+            "parley::Layout",
+            "parley::fontique::FallbackKey",
+            "parley::fontique::Script",
+            "ttf_parser"
+          ],
+          "gaps": "Uses `parley`/`fontique` rather than CoreText; complex-script/emoji tests not run with real system fonts on iOS device CI."
         }
       }
     },
     {
       "item_id": "T1-07",
-      "title": "Wide Color Gamut (Display P3 / scRGB), HDR/EDR & Color Management",
-      "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
-      "description": "Audits native wide-color-gamut (Display P3 / scRGB), HDR/EDR (>1.0 luminance), linear-space blending, and ICC/colorspace swapchain negotiation. Reality: forma-design/src/color.rs:46-55,226 parses Display P3 design tokens ONLY to gamut-map them DOWN into 8-bit sRGB; GpuWindowBackend::pick_surface_format (gpu_window.rs:383-391) explicitly rejects *Srgb, Rgba16Float, and Rgb10a2Unorm; all offscreen/Dual-Kawase textures hardcode Rgba8Unorm; and every platform hardcodes 8-bit sRGB/DeviceRGB/ARGB8888 output with zero HDR/EDR/P3 metadata.",
+      "title": "Multi-Window Independent Swapchains & Heterogeneous DPI Scaling",
+      "cross_ref_tags": ["multi_window_lifecycle", "heterogeneous_dpi_scaling"],
+      "description": "Audits per-window independent GPU swapchain ownership (`GpuWindowBackend` maps) and dynamic per-monitor/fractional DPI resize handling across all 8 platforms.",
       "platform_matrix": {
         "Windows": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "crates/forma-render/src/common.rs:622-645",
-            "crates/forma-design/src/color.rs:46-55",
-            "crates/forma-platform/src/win32/ffi.rs:1792-1812"
+            "crates/forma-platform/src/win32/ffi.rs:101,1799,2477,2569-2584,3919",
+            "crates/forma-platform/src/win32/surface.rs:541,1084-1102",
+            "crates/forma-platform/src/win32/decode.rs:629"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero DXGI_COLOR_SPACE/scRGB/HDR10/Rgba16Float support; Display P3 tokens are clamped to 8-bit sRGB."
+          "native_api_symbols": [
+            "CreateWindowExW",
+            "GetDpiForWindow",
+            "WM_DPICHANGED",
+            "SetProcessDpiAwarenessContext"
+          ],
+          "gaps": "`SceneDirect` `present_frame` omits `backend.resize` on caller viewport/scale override (relies solely on `WM_SIZE` at `win32/surface.rs:541`); no dual-monitor heterogeneous DPI automated CI test."
         },
         "Linux": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "crates/forma-platform/src/linux/wayland/wire.rs:226",
-            "crates/forma-platform/src/linux/ffi.rs:414",
-            "crates/forma-design/src/color.rs:46-55"
+            "crates/forma-platform/src/linux/wayland/wire.rs:386,1499-1512,1743",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1232,1615-1620",
+            "crates/forma-platform/src/linux/x11/wire.rs:1144-1160",
+            "crates/forma-platform/src/linux/x11/surface.rs:619,1159,1332-1333"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "wl_shm hardcoded to Format::Argb8888; zero wp_color_management_v1 / wp_color_representation_v1 support.",
-            "X11": "Completely absent; zero ICC / Deep Color support."
-          },
-          "lifecycle_and_risks": "Zero HDR, wide gamut, or linear-light color pipeline; GTK4 hardcoded to GDK_MEMORY_R8G8B8A8."
+          "native_api_symbols": [
+            "wp_fractional_scale_v1",
+            "wp_viewporter",
+            "XRRGetScreenResources"
+          ],
+          "gaps": "Wayland negotiates `wp_fractional_scale_v1::PreferredScale` and resizes per-window `gpu_backends` in `present_frame`; X11 computes scale from RandR/screen mm at connect time (`query_scale_factor`) but ignores `viewport`/`scale_factor` in `SceneDirect`; no multi-output heterogeneous DPI CI test."
         },
         "macOS": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "crates/forma-platform/src/macos/ffi.rs:1074-1078",
-            "crates/forma-platform/src/macos/ffi.rs:1202-1215",
-            "crates/forma-design/src/color.rs:46-55"
+            "crates/forma-platform/src/macos/ffi.rs:2361",
+            "crates/forma-platform/src/macos/surface.rs:956-967,1388,1640-1660"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "CAMetalLayer never sets wantsExtendedDynamicRangeContent, colorspace (kCGColorSpaceDisplayP3 / ExtendedLinearDisplayP3), or fp16 pixelFormat; CPU path hardcodes NSDeviceRGBColorSpace."
+          "native_api_symbols": [
+            "NSWindow",
+            "CAMetalLayer",
+            "backingScaleFactor"
+          ],
+          "gaps": "Per-window `CAMetalLayer` + `GpuWindowBackend` with `set_layer_drawable_size`/`set_layer_contents_scale` on resize; no multi-display mixed-DPI CI test and `SceneDirect` relies on resize event rather than per-frame override sync."
         },
         "HarmonyOS-PC": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:364-366"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:42",
+            "crates/forma-platform/src/harmonyos/surface.rs:52,618-639",
+            "crates/forma-platform/src/harmonyos/ffi.rs:1277",
+            "crates/forma-render/src/gpu_window.rs:1073"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Only 8-bit NATIVEBUFFER_PIXEL_FMT_RGBA_8888/RGBX_8888 accepted; zero P3/HDR metadata."
+          "native_api_symbols": [
+            "OH_WindowManager_GetWindowProperties",
+            "OH_NativeWindow_NativeWindowRequestBuffer"
+          ],
+          "gaps": "Declares `MULTI_WINDOW` with per-window `adapters` map and lazy `OH_WindowManager_GetWindowProperties`, but has no independent GPU swapchains (`OhosNativeWindow` rejected) and `harmonyos-pc` CI is `runner-pending`."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:364-366"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:38-40",
+            "crates/forma-platform/src/harmonyos/surface.rs:618-639"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Only 8-bit RGBA_8888/RGBX_8888 accepted; zero P3/HDR metadata."
+          "native_api_symbols": [
+            "OH_NativeWindow_NativeWindowRequestBuffer"
+          ],
+          "gaps": "Single-window mobile form factor (omits `MULTI_WINDOW`), yet `open()` does not reject a second window unlike iOS; no GPU swapchain and `harmonyos-mobile` CI is `runner-pending`."
         },
         "Web": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "crates/forma-platform/src/web/canvas.rs:141-155"
+            "crates/forma-platform/src/web/web_surface.rs:166,991,1042,1080",
+            "crates/forma-platform/src/web/canvas.rs:172-177,556,1344"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Default sRGB Canvas2D ImageData only; zero colorSpace: 'display-p3' or HDR canvas tone mapping."
+          "native_api_symbols": [
+            "web_sys::Window",
+            "device_pixel_ratio",
+            "HtmlCanvasElement"
+          ],
+          "gaps": "Single-canvas `WindowId` binding (no multi-window swapchains); reads `window.device_pixel_ratio()` and resizes canvas backing store, but renders via CPU at DPR."
         },
         "Android": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "crates/forma-platform/src/android/ffi.rs:384-386"
+            "crates/forma-platform/src/android/surface.rs:428-429,497-552,648",
+            "crates/forma-platform/src/android/ffi.rs:144-174"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Only 8-bit WINDOW_FORMAT_RGBA_8888/RGBX_8888; zero ADataSpace Display P3 / scRGB / HDR support."
+          "native_api_symbols": [
+            "ANativeWindow_acquire",
+            "ANativeWindow_release"
+          ],
+          "gaps": "Single-window only (`MULTI_WINDOW` absent); resizes `GpuWindowBackend` from caller `scale_factor`, but lacks live Android display-density/multi-window metrics verification (`android-emulator` exits 2)."
         },
         "iOS": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:383-391",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:127"
+            "crates/forma-platform/src/ios/surface.rs:327-338,446,502-516,670,783",
+            "crates/forma-platform/src/ios/ffi.rs:170-185"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "FormaMetalView hardcodes metalLayer?.pixelFormat = .bgra8Unorm with zero kCGColorSpaceDisplayP3 or EDR configuration."
+          "native_api_symbols": [
+            "CAMetalLayer",
+            "CVPixelBufferCreate"
+          ],
+          "gaps": "Explicitly enforces single-window (`open()` rejects 2nd window), validates `scale_factor`, and calls `backend.resize(pw, ph)`; no iPadOS multi-scene `UIScene` windows or physical multi-display ProMotion CI."
         }
       }
     },
     {
       "item_id": "T1-08",
-      "title": "GPU VRAM/Resource Reclamation, Device-Lost Recovery, HiDPI Dynamic Resize & Multi-Window Swapchains",
-      "cross_ref_tags": ["multi_window_lifecycle", "heterogeneous_dpi_scaling"],
-      "description": "Audits GPU surface/texture/buffer lifetime, Drop ordering, VRAM accounting, swapchain Outdated/Lost recovery, per-monitor/fractional HiDPI dynamic resize, and independent multi-window swapchains across all 8 platforms.",
+      "title": "Frameless Titlebar & Compositor Backdrop Blur Integration",
+      "cross_ref_tags": ["frameless_titlebar_backdrop"],
+      "description": "Audits native OS frameless window styling and compositor-level blur/Mica/Acrylic/vibrancy materials.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:110-127",
-            "crates/forma-render/src/gpu_window.rs:753-781",
-            "crates/forma-render/src/gpu_window.rs:1098-1126",
-            "crates/forma-platform/src/win32/surface.rs:42",
-            "crates/forma-platform/src/win32/surface.rs:102-109",
-            "crates/forma-platform/src/win32/surface.rs:595-605",
-            "crates/forma-platform/src/win32/surface.rs:738-752",
-            "crates/forma-platform/src/win32/ffi.rs:801-836",
-            "crates/forma-platform/src/win32/ffi.rs:1635-1645"
+            "crates/forma-platform/src/win32/ffi.rs:33-34,152-154,4028-4049",
+            "crates/forma-platform/src/win32/decode.rs:761-765",
+            "crates/forma-platform/src/win32/surface.rs:277-293"
           ],
           "native_api_symbols": [
-            "GetDpiForWindow",
-            "WM_DPICHANGED",
-            "AdjustWindowRectExForDpi",
-            "SetWindowPos",
-            "wgpu::Surface::configure",
-            "DestroyWindow"
+            "DwmSetWindowAttribute",
+            "DWMWA_SYSTEMBACKDROP_TYPE"
           ],
-          "implementation_depth": "Real multi-window BTreeMap<u64, GpuWindowBackend> (MULTI_WINDOW advertised), safe Drop/close order (gpu_backends cleared before DestroyWindow), real Win32 per-monitor DPI handling (GetDpiForWindow, WM_DPICHANGED SetWindowPos suggested rect, AdjustWindowRectExForDpi), and resize() clearing offscreen/damage_offscreen/upload_tex/blit cache/blur pool (skipping 0x0 minimized). Gaps: RawKind::Dpi alone does not resize gpu_backends (relies on follow-up WM_SIZE); SceneDirect never verifies backend matches (pw, ph); zero device_lost/on_uncaptured_error callbacks (acquire_presentable only calls configure once); and gpu_memory_bytes() undercounts damage_offscreen, upload_tex, blur pool (<=32 mips), orig_tex, overlay_tex, vello atlases, and unbounded fonts HashMap.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "True GPU driver reset/TDR cannot recover in-place without recreating Device/Queue/Renderer; DPI change without WM_SIZE leaves stale swapchain dimensions; blur_uniforms/comp_uniforms never shrink."
+          "gaps": "Applies whole-window Windows 11 Mica/Acrylic (`DWMSBT_MAINWINDOW=2`, `DWMSBT_TRANSIENTWINDOW=3`) via `DwmSetWindowAttribute`; no `DwmExtendFrameIntoClientArea` / region-clipped DirectComposition brush sync and no visual backdrop verification on `windows-latest`."
         },
         "Linux": {
-          "level": "L2",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:112-260",
-            "crates/forma-platform/src/linux/wayland/wire.rs:358-395",
-            "crates/forma-platform/src/linux/wayland/state.rs:1010-1080",
-            "crates/forma-platform/src/linux/surface.rs:160-175",
-            "crates/forma-platform/src/linux/surface.rs:287-293"
+            "crates/forma-platform/src/linux/wayland/wire.rs:370,780-794",
+            "crates/forma-platform/src/linux/x11/surface.rs:58-62,347-367"
           ],
           "native_api_symbols": [
-            "xdg_toplevel",
-            "wl_shm_pool",
-            "wl_buffer",
-            "wl_output"
+            "zxdg_toplevel_decoration_v1",
+            "_MOTIF_WM_HINTS",
+            "_NET_WM_STATE"
           ],
-          "implementation_depth": "Wayland implements real multi-window xdg_toplevel lifecycle (MULTI_WINDOW cap) with DoubleShmPool and bounded RetiredPoolQueue so resizing never destroys compositor-busy wl_buffers, proper destruction order (decoration -> xdg_toplevel -> xdg_surface -> wl_surface -> buffers -> pools), and hot-unplug wl_output integer scale tracking (WaylandOutputTracker). GTK4 advertises MULTI_WINDOW but never updates entry.scale_factor on DPI change (surface.rs:160-175). Gaps: NO wp_fractional_scale_v1 / wp_viewport (1.25x/1.5x fractional DPI unsupported), zero GPU swapchains on Wayland/GTK4, and X11 completely absent.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Real multi-window SHM pool & retired-buffer safety + integer wl_output.scale tracking (state.rs:1010-1080); lacks wp_fractional_scale_v1/wp_viewport and GPU swapchains; untested against a live compositor in CI.",
-            "X11": "Completely absent: zero X11 multi-window or XRandR/DPI scaling code."
-          },
-          "lifecycle_and_risks": "Fractional HiDPI displays render blurry or mis-scaled; GTK4 ignores runtime DPI changes; retired pool queue caps at MAX_RETIRED_SHM_POOLS and returns Err if compositor stalls wl_buffer.release."
+          "gaps": "SSD/CSD titlebar mode negotiation exists on Wayland and X11, but zero OS compositor backdrop blur integration (`org_kde_kwin_blur` / ext-background-effect-v1 absent)."
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-render/src/gpu_window.rs:110-127",
-            "crates/forma-render/src/gpu_window.rs:753-781",
-            "crates/forma-render/src/gpu_window.rs:1098-1126",
-            "crates/forma-platform/src/macos/surface.rs:36-47",
-            "crates/forma-platform/src/macos/surface.rs:668-705",
-            "crates/forma-platform/src/macos/surface.rs:892-898",
-            "crates/forma-platform/src/macos/ffi.rs:1319"
+            "crates/forma-platform/src/macos/ffi.rs:1736-1746,2039-2044",
+            "crates/forma-platform/src/macos/surface.rs:477-514"
           ],
           "native_api_symbols": [
-            "NSWindow::backingScaleFactor",
-            "CAMetalLayer::setDrawableSize",
-            "CAMetalLayer::setContentsScale",
-            "wgpu::Surface::configure"
+            "NSWindowStyleMaskFullSizeContentView",
+            "NSVisualEffectView",
+            "NSWindowOrderingMode"
           ],
-          "implementation_depth": "Real multi-window BTreeMap<u64, MacWindow> with independent GpuWindowBackend swapchains (Drop order: gpu_backend before gpu_layer/window; close() explicitly clears gpu_backend before window_close). detect_window_changes polls backingScaleFactor() and updates CAMetalLayer drawableSize, contentsScale, and backend.resize(bw, bh) when moving across heterogeneous Retina/1x monitors. Gaps: polling-based instead of NSWindowDidChangeBackingPropertiesNotification; apply_backdrop broadcasts across all windows; zero device_lost/uncaptured_error callbacks; incomplete gpu_memory_bytes() estimate; unbounded fonts HashMap.",
-          "test_verification": "real-test",
-          "lifecycle_and_risks": "Outdated/Lost only triggers single reconfigure retry (not full Device/Renderer rebuild); external window close cleanly drops gpu_backend in detect_window_changes, but silent fallback in blit() hides Metal errors."
+          "gaps": "Single per-window `NSVisualEffectView` placed behind `NSImageView` (`UnderWindowBackground`/`Sidebar`, `BehindWindow`, `Active`); not synchronized per-region with scrolled rounded-rect GPU `BackdropBlur` items."
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:19-23",
-            "crates/forma-platform/src/harmonyos/surface.rs:420-435",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:579-620"
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:150-169",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets"
           ],
           "native_api_symbols": [
-            "OH_NativeXComponent_GetXComponentSize"
+            "setWindowDecorVisible",
+            "setWindowTitleButtonVisible",
+            "setWindowLimits"
           ],
-          "implementation_depth": "Shared with Mobile: single-window only (MULTI_WINDOW NOT advertised in HarmonyFormFactor::Pc2In1::capabilities()). OnSurfaceChangedCB queries OH_NativeXComponent_GetXComponentSize and calls api->resize(sid, rw, rh). Zero multi-window swapchains, zero display.getAllDisplays / per-monitor DPI queries, and zero GPU surface lifecycle.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Cannot open multiple PC windows or adapt dynamically to heterogeneous external monitor DPIs; build-only CI."
+          "gaps": "ArkTS host manages titlebar decor (`pc_ffi::set_window_decor_visible` returns `CapabilityDenied` in Rust); zero compositor backdrop blur and `harmonyos-pc` CI is `runner-pending`."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:19-23",
-            "crates/forma-platform/src/harmonyos/surface.rs:420-435",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:579-620"
-          ],
-          "native_api_symbols": [
-            "OH_NativeXComponent_GetXComponentSize"
-          ],
-          "implementation_depth": "Single-window OH_NativeXComponent resize handling (OnSurfaceChangedCB -> api->resize) with mutex-guarded session teardown/recreation. Zero MULTI_WINDOW, zero dynamic densityPixels/DPI listener, zero GPU swapchain, and build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "CPU session resize reallocates buffers on surface change; unverified under OHOS foldable/rotation transitions in GitHub Actions."
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "gaps": "Mobile form factor has no desktop frameless titlebar or compositor backdrop blur API."
         },
         "Web": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:34",
-            "crates/forma-platform/src/web/web_surface.rs:152",
-            "crates/forma-platform/src/web/web_surface.rs:678-695",
-            "crates/forma-platform/src/web/mod.rs:204-218",
-            "examples/forma-shell-web-demo/src/web.rs:6-7",
-            "examples/forma-shell-web-demo/src/web.rs:218-230"
-          ],
-          "native_api_symbols": [
-            "web_sys::Window::device_pixel_ratio"
-          ],
-          "implementation_depth": "Fixed single WINDOW_ID = WindowId(1) (no multi-window). Reads window.device_pixel_ratio() clamped to [1.0, 4.0] via backing_size(). Gaps: zero ResizeObserver, zero matchMedia(resolution) dynamic DPR-change listener across monitors, zero WebGL/WebGPU context-loss recovery, and web demo renders 1x logical (1120x700) then stretches via drawImage to 2240x1400.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Moving a browser tab between 1x and 2x monitors will not reliably trigger crisp native-DPR re-render; Drop cleanly unbinds DOM listeners and removes hidden IME/ARIA elements."
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "gaps": "No OS frameless titlebar or compositor backdrop blur API on browser tab canvas."
         },
         "Android": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/android/surface.rs:270-285",
-            "crates/forma-platform/src/android/surface.rs:297-322",
-            "crates/forma-platform/src/android/surface.rs:344-348",
-            "crates/forma-platform/src/android/surface.rs:455-462",
-            "examples/android-e2e/src/host.rs:95-115"
-          ],
-          "native_api_symbols": [
-            "ANativeWindow_acquire",
-            "ANativeWindow_release",
-            "ANativeWindow_setBuffersGeometry",
-            "wgpu::Surface::configure"
-          ],
-          "implementation_depth": "Safe ANativeWindow refcount RAII (NativeWindowGuard in host.rs, paired acquire/release in AndroidSurface) with gpu_backends dropped before ANativeWindow_release in Drop/close, SceneDirect resize tracking via stored_size, and TERM_WINDOW/INIT_WINDOW guard in lifecycle.rs. Gaps: MULTI_WINDOW is NOT advertised (single-window host); open() passes logical spec.width/height to ANativeWindow_setBuffersGeometry without DPR scaling; zero dynamic display-density listener; zero GPU device-lost recovery; build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Surface recreation on background/foreground untested on Android hardware in GH Actions; unbounded fonts HashMap and no DisplayManager DPI hot-change handling."
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "gaps": "No frameless titlebar or native compositor backdrop blur integration."
         },
         "iOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:63-68",
-            "crates/forma-platform/src/ios/surface.rs:369-401",
-            "crates/forma-platform/src/ios/surface.rs:510-515",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:145-153",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:191-196",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:234-242",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:580-645"
-          ],
-          "native_api_symbols": [
-            "UIWindowSceneDelegate",
-            "CAMetalLayer::contentsScale",
-            "CAMetalLayer::drawableSize",
-            "CADisplayLink",
-            "CVPixelBufferRelease"
-          ],
-          "implementation_depth": "Rust IosSurface enforces single-window (denies second open() with CapabilityDenied), orders Drop so gpu_backend tears down before CVPixelBufferRelease, and resizes Metal backend when gpu_size != (pw, ph). Swift FormaUIKitHost implements multi-scene UISceneDelegate registry, CADisplayLink dirty-driven pacing, and screen.scale -> CAMetalLayer contentsScale/drawableSize sync. Gaps: Swift multi-scene host is NOT wired to Rust IosSurface; registerAppearanceTraits omits UITraitDisplayScale (no dynamic scale transition trait hook); zero device-lost recovery; build-only in GH Actions.",
-          "test_verification": "build-only",
-          "lifecycle_and_risks": "Disconnected Swift multi-scene vs single-window Rust IosSurface creates architectural asymmetry; unverified on iPadOS multi-window/Stage Manager or external displays."
+          "level": "L0",
+          "evidence": [],
+          "native_api_symbols": [],
+          "gaps": "No frameless titlebar or `UIVisualEffectView` compositor backdrop blur integration wired."
         }
       }
     },
     {
       "item_id": "T1-09",
-      "title": "Hybrid Native-View / Video / WebView Texture & Subsurface Layer Compositing",
+      "title": "Hybrid Native View Embedding, Z-Order Compositing & Clipping",
       "cross_ref_tags": ["hybrid_native_view_embed"],
-      "description": "Audits embedding of native OS views, WebViews, or external video textures inside FormaUI's scene tree with Z-order compositing, clipping synchronization, external texture import (IOSurface/AHardwareBuffer/dmabuf/ID3D11Texture2D), and input passthrough. Repo-wide inspection confirms SceneItem has NO NativeView/ExternalTexture/PlatformView variant and ZERO hybrid embedding code exists on any platform. Note: IOSurface on iOS is used solely as backing storage for FormaUI's own CPU CVPixelBuffer, and Android SurfaceView is FormaUI's own outer host container — neither embeds child native views.",
+      "description": "Audits `HybridSurfaceHost` mount/sync_geometry/unmount implementations, nested clipping (flat scroll edge + rounded corners), Z-order, and occlusion shields across all 8 platforms.",
       "platform_matrix": {
         "Windows": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/win32/ffi.rs:1630-1680"
+            "crates/forma-platform/src/win32/hybrid.rs:1-100",
+            "crates/forma-platform/src/win32/ffi.rs:3261,3344"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero ICoreWebView2, SetParent child HWND embedding, IDCompositionDevice visual tree, or ID3D11Texture2D external import."
+          "native_api_symbols": [
+            "IDCompositionDevice",
+            "ICoreWebView2"
+          ],
+          "gaps": "Geometry resolver + lazy DLL probe only; `mount()` returns `CapabilityDenied` (`PENDING-SDK-VERIFY-WIN32: live IDCompositionVisual/ICoreWebView2 COM vtable dispatch requires Windows SDK verification`)."
         },
         "Linux": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/linux/wayland/wire.rs:17-34"
+            "crates/forma-platform/src/linux/wayland/hybrid.rs:110,182-205",
+            "crates/forma-platform/src/linux/x11/hybrid.rs:170-244"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "Zero wl_subcompositor / wl_subsurface / linux-dmabuf external texture import.",
-            "X11": "Completely absent; zero XReparentWindow or XComposite embedding."
-          },
-          "lifecycle_and_risks": "No WebKitGTK/video/native child surface compositing or input passthrough routing."
+          "native_api_symbols": [
+            "wl_subcompositor",
+            "XReparentWindow",
+            "ConfigureWindow",
+            "UnmapWindow"
+          ],
+          "gaps": "Wayland `wl_subcompositor` `mount()` returns `CapabilityDenied` (`PENDING-HARDWARE-WAYLAND-COMPOSITOR`); X11 encodes real `XReparentWindow`/`ConfigureWindow`/`UnmapWindow` wire packets for pre-registered XIDs, but denies rounded clips without SHAPE extension and lacks live Xvfb hybrid compositing tests."
         },
         "macOS": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/macos/ffi.rs:1030-1045"
+            "crates/forma-platform/src/macos/hybrid.rs:133-140",
+            "crates/forma-platform/src/macos/ffi.rs:3315-3325"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero WKWebView, AVSampleBufferDisplayLayer, or external IOSurface-to-wgpu texture import (only NSImageView + optional NSVisualEffectView host stack)."
+          "native_api_symbols": [
+            "WKWebView"
+          ],
+          "gaps": "Geometry resolver + `WKWebView` class lookup only; `mac_hybrid_mount` fails closed with `CapabilityDenied` (`PENDING-HARDWARE-MACOS-WEBKIT`)."
         },
         "HarmonyOS-PC": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/harmonyos/ffi.rs:255-285"
+            "crates/forma-platform/src/harmonyos/hybrid.rs:9,100-165"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero OH_ArkUI_NodeContent hybrid child embedding or ArkWeb integration."
+          "native_api_symbols": [
+            "OH_ArkUI_NodeContent"
+          ],
+          "gaps": "Distinct multi-window `OhosPcHybridSurfaceHost` geometry (full `i32` Z-order), but `ohos_node_content_mount` is deferred (`NEEDS-ABI-V3`, `FORMA_OHOS_ABI_VERSION` frozen at 2) and returns `CapabilityDenied`."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/harmonyos/ffi.rs:255-285"
+            "crates/forma-platform/src/harmonyos/hybrid.rs:9,173-246"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero OH_ArkUI_NodeContent hybrid child embedding or external NativeImage/video texture import."
+          "native_api_symbols": [
+            "OH_ArkUI_NodeContent"
+          ],
+          "gaps": "Distinct single-window `OhosMobileHybridSurfaceHost` geometry (safe-inset clipping + clamped Z-order), deferred (`NEEDS-ABI-V3`) returning `CapabilityDenied`."
         },
         "Web": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/web/web_surface.rs:105-155"
+            "crates/forma-platform/src/web/hybrid.rs:87-224"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "No DOM overlay/iframe/video hole-punching or clip-rect synchronization (only hidden IME <input> and hidden ARIA mirror exist)."
+          "native_api_symbols": [
+            "web_sys::Document",
+            "web_sys::Element"
+          ],
+          "gaps": "Only live Rust `HybridSurfaceHost` mount in the repo: builds nested outer (`overflow: hidden`) + inner (`border-radius`) `<div>` elements plus `pointer-events: auto` occlusion shields; lacks Chrome CDP E2E tests verifying real `<iframe>`/`<video>` compositing and pointer passthrough."
         },
         "Android": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "examples/android-e2e/src/host.rs:1-90"
+            "crates/forma-platform/src/android/hybrid.rs:78-85",
+            "crates/forma-platform/src/android/ffi.rs:676-705"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero AHardwareBuffer import, SurfaceTexture/TextureView child embedding, or WebView/SurfaceControl hybrid compositing."
+          "native_api_symbols": [
+            "AHardwareBuffer_acquire",
+            "AHardwareBuffer_release"
+          ],
+          "gaps": "Lazy `libandroid.so` symbol loader + RAII `AHardwareBuffer` wrapper only; `mount()` returns `CapabilityDenied` (`PENDING-HARDWARE-ANDROID-JNI`)."
         },
         "iOS": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-kernel/src/extension.rs:300-355",
-            "crates/forma-platform/src/ios/ffi.rs:45-65"
+            "crates/forma-platform/src/ios/hybrid.rs:100-107",
+            "crates/forma-platform/src/ios/ffi.rs:425-470,497"
           ],
-          "native_api_symbols": [],
-          "implementation_depth": "",
-          "test_verification": "none",
-          "lifecycle_and_risks": "Zero WKWebView/UIView PlatformView embedding or external CVPixelBuffer/IOSurface GPU texture import (IOSurface backs FormaUI's own CPU frame buffer only)."
+          "native_api_symbols": [
+            "CVMetalTextureCacheCreate",
+            "WKWebView"
+          ],
+          "gaps": "`OwnedMetalTextureCache` + lazy `WebKit.framework` probe only; `mount()` returns `CapabilityDenied` (`PENDING-HARDWARE-IOS-SIM`)."
         }
       }
     }
   ],
-  "l3_l4_claims": []
+  "l3_l4_claims": [
+    {
+      "item_id": "T1-01",
+      "platform": "macOS",
+      "level": "L3",
+      "evidence": [
+        "crates/forma-render/Cargo.toml:21-22",
+        "crates/forma-render/src/ladder.rs:54-106",
+        "crates/forma-render/src/gpu_window.rs:945-956,1169",
+        "crates/forma-platform/src/macos/ffi.rs:2059-2090",
+        "crates/forma-platform/src/macos/surface.rs:1635-1690",
+        ".github/workflows/ci.yml:210-217",
+        ".github/workflows/platform-matrix.yml:272-295"
+      ],
+      "native_api_symbols": [
+        "wgpu::Backends::METAL",
+        "CAMetalLayer",
+        "wgpu::SurfaceTargetUnsafe::CoreAnimationLayer",
+        "wgpu::Device::set_device_lost_callback"
+      ],
+      "claim": "Real `wgpu 29` Metal + `vello 0.9.0` offscreen-to-`CAMetalLayer` `SceneDirect` pipeline with 4-level fallback ladder (`ladder::decide`) and `DeviceRecoveryController`, actively verified in CI on `macos-latest` (`forma-render --features gpu`, `forma-platform --features gpu`, `forma capture --check --backends cpu,gpu`). Live `DeviceLost` recovery on a real `CAMetalLayer` and physical-rack GPU testing remain unverified; `vello 0.9.0` performs private internal submits."
+    }
+  ]
 }
