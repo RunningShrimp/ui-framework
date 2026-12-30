@@ -66,6 +66,7 @@ struct MockConfig {
     randr_present: bool,
     randr_crtc_w: u16,
     randr_mm_w: u32,
+    shm_first_event: Option<u8>,
     get_property_mode: GetPropertyMode,
     queued_events: Arc<Mutex<Vec<[u8; 32]>>>,
     keyboard_map: BTreeMap<u8, u32>,
@@ -75,6 +76,7 @@ struct MockConfig {
 enum GetPropertyMode {
     Normal,
     TwoChunks { part1: Vec<u8>, part2: Vec<u8> },
+    UnalignedChunk { chunk: Vec<u8>, bytes_after: u32 },
     OversizedBytesAfter,
     Incr,
 }
@@ -448,6 +450,9 @@ impl MockX11Server {
                                     (utf8_atom, 0u32, part2.clone())
                                 }
                             }
+                            GetPropertyMode::UnalignedChunk { chunk, bytes_after } => {
+                                (utf8_atom, *bytes_after, chunk.clone())
+                            }
                             GetPropertyMode::OversizedBytesAfter => (
                                 utf8_atom,
                                 (MAX_CLIPBOARD_BYTES + 64) as u32,
@@ -551,6 +556,13 @@ impl MockX11Server {
                             rep[9] = randr_major;
                             rep[10] = 90;
                             rep[11] = 140;
+                        } else if name == "MIT-SHM"
+                            && let Some(first_ev) = cfg.shm_first_event
+                        {
+                            rep[8] = 1; // present
+                            rep[9] = 130;
+                            rep[10] = first_ev;
+                            rep[11] = 128;
                         }
                         let _ = stream.write_all(&rep);
                     }
@@ -682,6 +694,7 @@ fn default_mock_config() -> MockConfig {
         // 1920 px / 254 mm * 25.4 = 192.0 DPI -> 2.0 scale factor
         randr_crtc_w: 1920,
         randr_mm_w: 254,
+        shm_first_event: None,
         get_property_mode: GetPropertyMode::Normal,
         queued_events: Arc::new(Mutex::new(Vec::new())),
         keyboard_map,
@@ -1289,4 +1302,183 @@ fn x11_live_xvfb_smoke() {
     let got = x11.request_clipboard_text().unwrap();
     assert_eq!(got.as_deref(), Some("xvfb-clip-ok"));
     x11.close(id).unwrap();
+}
+
+#[test]
+fn x11_shm_multi_rect_completion_waits_for_all_events_and_accounts_partial_send() {
+    use super::wire::send_shm_rects_counted;
+    use std::time::Instant;
+
+    let mut cfg = default_mock_config();
+    cfg.shm_first_event = Some(65);
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let _ = x11.open(&WindowSpec::new("ShmCount", 16, 16)).unwrap();
+
+    let make_shm_ev = |seg: u32| {
+        let mut ev = [0u8; 32];
+        ev[0] = 65; // ShmCompletion
+        ev[12..16].copy_from_slice(&seg.to_le_bytes());
+        ev
+    };
+
+    // Deliver only 2 of 3 completions for 0x42 plus 1 unrelated completion for 0x99.
+    {
+        let mut q = server.queued_events.lock().unwrap();
+        q.push(make_shm_ev(0x42));
+        q.push(make_shm_ev(0x99));
+    }
+    server.push_event_and_sync(make_shm_ev(0x42));
+
+    let remaining =
+        x11.conn_mut()
+            .wait_shm_completion(0x42, 3, Instant::now() + Duration::from_millis(50));
+    assert_eq!(
+        remaining, 1,
+        "must not clear in_flight_events while 3rd ShmCompletion is outstanding"
+    );
+
+    // Unrelated 0x99 completion must have been preserved via deferred requeue.
+    let preserved = x11
+        .conn_mut()
+        .pop_event()
+        .expect("unrelated ShmCompletion lost");
+    assert_eq!(preserved[0], 65);
+    assert_eq!(
+        u32::from_le_bytes(preserved[12..16].try_into().unwrap()),
+        0x99
+    );
+
+    // Delivering the 3rd matching completion clears remaining to 0.
+    server.push_event_and_sync(make_shm_ev(0x42));
+    assert_eq!(
+        x11.conn_mut().wait_shm_completion(
+            0x42,
+            remaining,
+            Instant::now() + Duration::from_secs(1)
+        ),
+        0
+    );
+
+    // Mid-loop partial send failure preserves exact count of rects already written.
+    let rects = [(0, 0, 4, 4), (4, 0, 8, 4), (8, 0, 12, 4)];
+    let mut in_flight = 0usize;
+    let mut attempt = 0usize;
+    let res = send_shm_rects_counted(&rects, &mut in_flight, |_| {
+        attempt += 1;
+        if attempt == 3 {
+            Err(FormaError::InvalidOperation {
+                reason: "simulated socket write error on rect 3".to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(res, Err(FormaError::InvalidOperation { .. })));
+    assert_eq!(in_flight, 2);
+}
+
+#[test]
+fn x11_clipboard_rejects_unaligned_chunk_with_bytes_after() {
+    let mut cfg = default_mock_config();
+    cfg.get_property_mode = GetPropertyMode::UnalignedChunk {
+        chunk: b"123456".to_vec(),
+        bytes_after: 5,
+    };
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let _ = x11.open(&WindowSpec::new("ClipUnaligned", 16, 16)).unwrap();
+    assert!(matches!(
+        x11.request_clipboard_text(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[test]
+fn x11_wait_loops_filter_selection_notify_and_bound_deferred_events() {
+    use super::wire::{ATOM_NONE, ATOM_STRING, MAX_PENDING_EVENTS, push_bounded_deferred};
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    // 1. Direct bound check: evicts oldest when exceeding MAX_PENDING_EVENTS.
+    let mut deferred = VecDeque::new();
+    for i in 0..(MAX_PENDING_EVENTS + 100) {
+        let mut pkt = [0u8; 32];
+        pkt[0] = 12;
+        pkt[12..16].copy_from_slice(&(i as u32).to_le_bytes());
+        push_bounded_deferred(&mut deferred, pkt);
+    }
+    assert_eq!(deferred.len(), MAX_PENDING_EVENTS);
+    let first_tag = u32::from_le_bytes(deferred.front().unwrap()[12..16].try_into().unwrap());
+    assert_eq!(first_tag, 100);
+
+    // 2. SelectionNotify must match both requestor and target (mismatched prop=ATOM_NONE ignored).
+    let mut cfg = default_mock_config();
+    cfg.shm_first_event = Some(65);
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let _ = x11.open(&WindowSpec::new("WaitBound", 16, 16)).unwrap();
+    let wid = server.state.lock().unwrap().created_windows[0].0;
+    server.state.lock().unwrap().clipboard_bytes = b"matched-clip".to_vec();
+    let clip_atom = server.atom("CLIPBOARD");
+    let utf8_atom = server.atom("UTF8_STRING");
+
+    let mut wrong_req = [0u8; 32];
+    wrong_req[0] = 31; // SelectionNotify
+    wrong_req[8..12].copy_from_slice(&(wid + 1).to_le_bytes());
+    wrong_req[12..16].copy_from_slice(&clip_atom.to_le_bytes());
+    wrong_req[16..20].copy_from_slice(&utf8_atom.to_le_bytes());
+    wrong_req[20..24].copy_from_slice(&ATOM_NONE.to_le_bytes());
+
+    let mut wrong_target = [0u8; 32];
+    wrong_target[0] = 31; // SelectionNotify
+    wrong_target[8..12].copy_from_slice(&wid.to_le_bytes());
+    wrong_target[12..16].copy_from_slice(&clip_atom.to_le_bytes());
+    wrong_target[16..20].copy_from_slice(&ATOM_STRING.to_le_bytes());
+    wrong_target[20..24].copy_from_slice(&ATOM_NONE.to_le_bytes());
+
+    server.queued_events.lock().unwrap().push(wrong_req);
+    server.push_event_and_sync(wrong_target);
+    assert_eq!(
+        x11.request_clipboard_text().unwrap().as_deref(),
+        Some("matched-clip")
+    );
+    let mut requeued_sel_notify = 0usize;
+    while let Some(ev) = x11.conn_mut().pop_event() {
+        if ev[0] == 31 {
+            requeued_sel_notify += 1;
+        }
+    }
+    assert_eq!(requeued_sel_notify, 2);
+
+    // 3. Bursting > MAX_PENDING_EVENTS unrelated events during wait_shm_completion stays capped.
+    let burst = MAX_PENDING_EVENTS + 50;
+    {
+        let mut q = server.queued_events.lock().unwrap();
+        for i in 0..burst {
+            let mut ev = [0u8; 32];
+            ev[0] = 12; // Expose
+            ev[12..16].copy_from_slice(&(i as u32).to_le_bytes());
+            q.push(ev);
+        }
+    }
+    let last_deadline = Instant::now() + Duration::from_secs(1);
+    while !server.queued_events.lock().unwrap().is_empty() && Instant::now() < last_deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let rem =
+        x11.conn_mut()
+            .wait_shm_completion(0x42, 1, Instant::now() + Duration::from_millis(25));
+    assert_eq!(rem, 1);
+    let mut count = 0usize;
+    let mut oldest_seen = None;
+    while let Some(ev) = x11.conn_mut().pop_event() {
+        let tag = u32::from_le_bytes(ev[12..16].try_into().unwrap());
+        if oldest_seen.is_none() {
+            oldest_seen = Some(tag);
+        }
+        count += 1;
+    }
+    assert_eq!(count, MAX_PENDING_EVENTS);
+    assert_eq!(oldest_seen, Some(50));
 }

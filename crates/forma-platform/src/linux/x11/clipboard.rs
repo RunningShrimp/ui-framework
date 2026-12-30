@@ -1,6 +1,7 @@
 //! X11 `CLIPBOARD` selection state machine (`SetSelectionOwner` / `SelectionRequest` /
 //! `ConvertSelection` / multi-chunk `GetProperty` / `SelectionClear`).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use forma_kernel::{FormaError, MAX_CLIPBOARD_BYTES};
@@ -10,6 +11,7 @@ use crate::guard_clipboard_write;
 
 use super::wire::{
     ATOM_ATOM, ATOM_NONE, ATOM_STRING, EV_SELECTION_NOTIFY, EXT, X11Connection, invalid_op,
+    push_bounded_deferred,
 };
 
 pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -129,7 +131,7 @@ impl X11ClipboardState {
             0,
         )?;
         let deadline = Instant::now() + timeout;
-        let mut deferred = Vec::new();
+        let mut deferred = VecDeque::new();
         let mut result_prop: Option<u32> = None;
 
         while Instant::now() < deadline {
@@ -137,9 +139,12 @@ impl X11ClipboardState {
             while let Some(pkt) = conn.pop_event() {
                 let code = pkt[0] & 0x7F;
                 if code == EV_SELECTION_NOTIFY {
+                    let requestor = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                     let sel = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                    let target = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
                     let prop = u32::from_le_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
-                    if sel == atoms.clipboard {
+                    if sel == atoms.clipboard && requestor == window && target == atoms.utf8_string
+                    {
                         result_prop = Some(prop);
                         break;
                     }
@@ -148,7 +153,7 @@ impl X11ClipboardState {
                     let _ = self.handle_selection_request(conn, atoms, &pkt);
                     continue;
                 }
-                deferred.push(pkt);
+                push_bounded_deferred(&mut deferred, pkt);
             }
             if result_prop.is_some() {
                 break;
@@ -217,6 +222,13 @@ pub(crate) fn read_property_bounded(
         assembled.extend_from_slice(&rep.value);
         if rep.bytes_after == 0 || rep.value.is_empty() {
             break;
+        }
+        if !rep.value.len().is_multiple_of(4) {
+            return Err(invalid_op(format!(
+                "GetProperty chunk length ({}) is not a multiple of 4 while bytes_after={}",
+                rep.value.len(),
+                rep.bytes_after
+            )));
         }
         let advance_words = u32::try_from(rep.value.len() / 4)
             .map_err(|_| invalid_op("GetProperty offset overflow"))?;

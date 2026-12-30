@@ -18,7 +18,7 @@ use crate::common::blit::convert_rgba_to_bgra_opaque;
 pub(crate) const EXT: &str = "shell.linux.x11";
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PENDING_EVENTS: usize = 1024;
+pub(crate) const MAX_PENDING_EVENTS: usize = 1024;
 const MAX_PENDING_ERRORS: usize = 64;
 const MAX_XAUTH_BYTES: usize = 64 * 1024;
 const MAX_XAUTH_ENTRIES: usize = 256;
@@ -76,6 +76,29 @@ pub(crate) fn invalid_op(reason: impl Into<String>) -> FormaError {
 
 pub(crate) fn pad4(len: usize) -> usize {
     (4 - (len % 4)) % 4
+}
+
+/// Pushes an unrelated event into a synchronous-wait deferred queue, evicting the oldest when full.
+pub(crate) fn push_bounded_deferred(deferred: &mut VecDeque<[u8; 32]>, pkt: [u8; 32]) {
+    if deferred.len() >= MAX_PENDING_EVENTS {
+        let _ = deferred.pop_front();
+    }
+    deferred.push_back(pkt);
+}
+
+/// Sends each `ShmPutImage` rectangle and increments `in_flight_events` immediately after each
+/// successful wire send so mid-loop errors preserve exact completion accounting.
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+pub(crate) fn send_shm_rects_counted(
+    rects: &[(usize, usize, usize, usize)],
+    in_flight_events: &mut usize,
+    mut send_one: impl FnMut((usize, usize, usize, usize)) -> Result<(), FormaError>,
+) -> Result<(), FormaError> {
+    for &rect in rects {
+        send_one(rect)?;
+        *in_flight_events = in_flight_events.saturating_add(1);
+    }
+    Ok(())
 }
 
 /// Parsed Unix-socket X11 display destination.
@@ -1273,37 +1296,46 @@ impl X11Connection {
         Ok(())
     }
 
-    /// Waits up to `deadline` for a `ShmCompletion` event matching `shmseg`.
-    /// Returns `true` if received, `false` on timeout (caller should fall back to sync barrier).
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    pub(crate) fn wait_shm_completion(&mut self, shmseg: u32, deadline: Instant) -> bool {
+    /// Waits up to `deadline` for `expected_count` `ShmCompletion` events matching `shmseg`.
+    /// Returns the number of completions still outstanding (`0` when all arrived).
+    #[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+    pub(crate) fn wait_shm_completion(
+        &mut self,
+        shmseg: u32,
+        expected_count: usize,
+        deadline: Instant,
+    ) -> usize {
+        if expected_count == 0 {
+            return 0;
+        }
         let Some(shm) = self.shm_ext else {
-            return true;
+            return 0;
         };
-        let mut deferred = Vec::new();
-        let mut found = false;
-        while Instant::now() < deadline {
+        let mut remaining = expected_count;
+        let mut deferred = VecDeque::new();
+        while remaining > 0 && Instant::now() < deadline {
             self.drain_available_nonblocking();
-            while let Some(pkt) = self.pending_events.pop_front() {
+            while remaining > 0
+                && let Some(pkt) = self.pending_events.pop_front()
+            {
                 let code = pkt[0] & 0x7F;
                 if code == shm.first_event {
                     let pkt_seg = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                     if pkt_seg == shmseg {
-                        found = true;
-                        break;
+                        remaining = remaining.saturating_sub(1);
+                        continue;
                     }
                 }
-                deferred.push(pkt);
+                push_bounded_deferred(&mut deferred, pkt);
             }
-            if found {
-                break;
+            if remaining > 0 {
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
         }
         for pkt in deferred.into_iter().rev() {
             self.requeue_event_front(pkt);
         }
-        found
+        remaining
     }
 }
 

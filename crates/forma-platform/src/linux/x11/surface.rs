@@ -66,7 +66,7 @@ struct ShmState {
     segment: super::ffi::ShmSegment,
     width: u32,
     height: u32,
-    in_flight: bool,
+    in_flight_events: usize,
 }
 
 struct X11WindowEntry {
@@ -320,6 +320,11 @@ impl X11Surface {
         std::mem::take(&mut self.drop_events)
     }
 
+    #[cfg(test)]
+    pub(super) fn conn_mut(&mut self) -> &mut X11Connection {
+        &mut self.conn
+    }
+
     fn live_window_xid(&self, id: WindowId) -> Result<u32, FormaError> {
         self.windows
             .get(&id)
@@ -524,7 +529,7 @@ impl X11Surface {
                         if let Some(s) = entry.shm.as_mut()
                             && s.shmseg == seg
                         {
-                            s.in_flight = false;
+                            s.in_flight_events = s.in_flight_events.saturating_sub(1);
                         }
                     }
                 }
@@ -599,7 +604,7 @@ impl X11Surface {
                 segment,
                 width,
                 height,
-                in_flight: false,
+                in_flight_events: 0,
             });
         }
         Ok(true)
@@ -620,19 +625,27 @@ impl X11Surface {
         if !self.ensure_shm_state(id, frame_w as u32, frame_h as u32)? {
             return Ok(false);
         }
-        let (shmseg, in_flight) = match self.windows.get(&id).and_then(|e| e.shm.as_ref()) {
-            Some(s) => (s.shmseg, s.in_flight),
+        let (shmseg, in_flight_events) = match self.windows.get(&id).and_then(|e| e.shm.as_ref()) {
+            Some(s) => (s.shmseg, s.in_flight_events),
             None => return Ok(false),
         };
-        if in_flight {
-            let done = self
-                .conn
-                .wait_shm_completion(shmseg, Instant::now() + IO_TIMEOUT);
-            if !done {
-                let _ = self.conn.sync_input_focus();
-            }
+        if in_flight_events > 0 {
+            let remaining = self.conn.wait_shm_completion(
+                shmseg,
+                in_flight_events,
+                Instant::now() + IO_TIMEOUT,
+            );
+            let cleared = if remaining == 0 {
+                true
+            } else {
+                self.conn.sync_input_focus().is_ok()
+            };
             if let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut()) {
-                s.in_flight = false;
+                // Only clear to 0 once all completions arrived or the sync barrier succeeded.
+                s.in_flight_events = if cleared { 0 } else { remaining };
+            }
+            if !cleared {
+                return Err(capability_denied(EXT, "MIT-SHM sync barrier failed"));
             }
         }
         // Pack all clamped damage rectangles into the SHM segment before issuing ShmPutImage.
@@ -661,26 +674,31 @@ impl X11Surface {
         }
         let tw = u16::try_from(frame_w).map_err(|_| invalid_op("SHM width exceeds u16"))?;
         let th = u16::try_from(frame_h).map_err(|_| invalid_op("SHM height exceeds u16"))?;
-        for &(x0, y0, x1, y1) in rects {
-            let rw = x1.saturating_sub(x0);
-            let rh = y1.saturating_sub(y0);
-            self.conn.send_shm_put_image(
-                wid,
-                gc,
-                tw,
-                th,
-                u16::try_from(x0).map_err(|_| invalid_op("SHM src_x exceeds u16"))?,
-                u16::try_from(y0).map_err(|_| invalid_op("SHM src_y exceeds u16"))?,
-                u16::try_from(rw).map_err(|_| invalid_op("SHM src_w exceeds u16"))?,
-                u16::try_from(rh).map_err(|_| invalid_op("SHM src_h exceeds u16"))?,
-                i16::try_from(x0).map_err(|_| invalid_op("SHM dst_x exceeds i16"))?,
-                i16::try_from(y0).map_err(|_| invalid_op("SHM dst_y exceeds i16"))?,
-                shmseg,
-            )?;
+        let mut sent_events = 0usize;
+        let send_res =
+            super::wire::send_shm_rects_counted(rects, &mut sent_events, |(x0, y0, x1, y1)| {
+                let rw = x1.saturating_sub(x0);
+                let rh = y1.saturating_sub(y0);
+                self.conn.send_shm_put_image(
+                    wid,
+                    gc,
+                    tw,
+                    th,
+                    u16::try_from(x0).map_err(|_| invalid_op("SHM src_x exceeds u16"))?,
+                    u16::try_from(y0).map_err(|_| invalid_op("SHM src_y exceeds u16"))?,
+                    u16::try_from(rw).map_err(|_| invalid_op("SHM src_w exceeds u16"))?,
+                    u16::try_from(rh).map_err(|_| invalid_op("SHM src_h exceeds u16"))?,
+                    i16::try_from(x0).map_err(|_| invalid_op("SHM dst_x exceeds i16"))?,
+                    i16::try_from(y0).map_err(|_| invalid_op("SHM dst_y exceeds i16"))?,
+                    shmseg,
+                )
+            });
+        if sent_events > 0
+            && let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut())
+        {
+            s.in_flight_events = s.in_flight_events.saturating_add(sent_events);
         }
-        if let Some(s) = self.windows.get_mut(&id).and_then(|e| e.shm.as_mut()) {
-            s.in_flight = true;
-        }
+        send_res?;
         self.present_mode = X11PresentMode::MitShm;
         Ok(true)
     }
