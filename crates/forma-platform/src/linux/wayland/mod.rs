@@ -132,6 +132,8 @@ pub struct WaylandProtocolState {
     pub fractional_scale: bool,
     /// `wp_viewporter` 已绑定。
     pub viewporter: bool,
+    /// `wp_cursor_shape_manager_v1` 已绑定。
+    pub cursor_shape: bool,
     /// 协商后的窗口装饰模式。
     pub decoration_mode: WaylandDecorationMode,
     /// 逻辑宽度（dp）。
@@ -155,6 +157,7 @@ impl WaylandProtocolState {
             decoration_manager: true,
             fractional_scale: false,
             viewporter: false,
+            cursor_shape: false,
             decoration_mode: WaylandDecorationMode::ServerSide,
             logical_width: if width == 0 { 1 } else { width },
             logical_height: if height == 0 { 1 } else { height },
@@ -1156,9 +1159,42 @@ impl Surface for WaylandWindowSurface {
             if self.is_atspi_connected() {
                 caps |= PlatformCapabilities::ACCESSIBILITY;
             }
+            if self.protocol.cursor_shape {
+                caps |= PlatformCapabilities::CURSOR;
+            }
             caps
         } else {
             PlatformCapabilities::NONE
+        }
+    }
+
+    fn set_cursor(
+        &mut self,
+        id: WindowId,
+        cursor: forma_kernel::CursorIcon,
+    ) -> Result<(), FormaError> {
+        if !self.core.is_open(id) {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland window is not open".to_owned(),
+            });
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let Some(wire) = self.wire.as_mut() else {
+                return Err(forma_runtime::capability_denied(
+                    "cursor",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
+            wire.set_cursor(cursor)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = cursor;
+            Err(forma_runtime::capability_denied(
+                "cursor",
+                "Wayland cursor requires linux-wayland feature on Linux",
+            ))
         }
     }
 }

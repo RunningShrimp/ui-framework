@@ -5,7 +5,7 @@ use std::time::Duration;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::time::Instant;
 
-use forma_kernel::{FormaError, Rect};
+use forma_kernel::{CursorIcon, FormaError, Modifiers, Rect, ScrollDelta, ScrollPhase};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
     ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
@@ -17,7 +17,7 @@ use crate::common::surface_core::SurfaceCore;
 
 use super::clipboard::{CLIPBOARD_REPLY_TIMEOUT, ClipboardAtoms, X11ClipboardState};
 use super::dnd::{XdndAtoms, XdndState};
-use super::input::{XimState, decode_x11_button, decode_x11_key};
+use super::input::{XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers};
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::wire::IO_TIMEOUT;
 use super::wire::{
@@ -97,6 +97,8 @@ pub struct X11Surface {
     clip_atoms: ClipboardAtoms,
     xdnd_atoms: XdndAtoms,
     keyboard_map: BTreeMap<u8, u32>,
+    cursor_font: Option<u32>,
+    cursor_cache: BTreeMap<CursorIcon, u32>,
     clipboard: X11ClipboardState,
     xdnd: XdndState,
     xim: XimState,
@@ -134,6 +136,15 @@ impl X11Surface {
         let wm_atoms = WmAtoms::intern(&mut conn, clip_atoms.utf8_string)?;
         let xdnd_atoms = XdndAtoms::intern(&mut conn, clip_atoms.incr)?;
         let keyboard_map = conn.get_keyboard_mapping().unwrap_or_default();
+        let cursor_font = if let Ok(fid) = conn.alloc_xid()
+            && let Ok(seq) = conn.open_font(fid, "cursor")
+            && conn.sync_input_focus().is_ok()
+            && conn.take_error_for_seq(seq).is_none()
+        {
+            Some(fid)
+        } else {
+            None
+        };
 
         #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
         let vulkan_xcb_probe = target.screen_num == 0
@@ -153,6 +164,8 @@ impl X11Surface {
             clip_atoms,
             xdnd_atoms,
             keyboard_map,
+            cursor_font,
+            cursor_cache: BTreeMap::new(),
             clipboard: X11ClipboardState::new(),
             xdnd: XdndState::new(),
             xim: XimState::new(),
@@ -413,6 +426,7 @@ impl X11Surface {
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
                 let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
+                let state = u16::from_le_bytes([pkt[28], pkt[29]]);
                 let Some(id) = self.find_window_by_xid(wid) else {
                     return;
                 };
@@ -426,9 +440,19 @@ impl X11Surface {
                 let x = f32::from(ex) / entry.scale_factor;
                 let y = f32::from(ey) / entry.scale_factor;
                 entry.last_pointer = (x, y);
-                if let Some(delta_y) = decoded.scroll_delta_y {
-                    self.core
-                        .push_native(NativeEvent::Wheel { id, x, y, delta_y });
+                if decoded.scroll_delta_x.is_some() || decoded.scroll_delta_y.is_some() {
+                    let delta = ScrollDelta {
+                        dx: decoded.scroll_delta_x.unwrap_or(0.0),
+                        dy: decoded.scroll_delta_y.unwrap_or(0.0),
+                        phase: ScrollPhase::Update,
+                    };
+                    self.core.push_native(NativeEvent::Scroll {
+                        id,
+                        x,
+                        y,
+                        delta,
+                        modifiers: Modifiers::from_key_modifiers(decode_x11_modifiers(state)),
+                    });
                 } else if decoded.button.is_some() {
                     if code == EV_BUTTON_PRESS {
                         self.core
@@ -857,9 +881,47 @@ impl Surface for X11Surface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS
+        let base = PlatformCapabilities::PRESENT_PIXELS
             .union(PlatformCapabilities::MULTI_WINDOW)
-            .union(PlatformCapabilities::CLIPBOARD)
+            .union(PlatformCapabilities::CLIPBOARD);
+        if self.cursor_font.is_some() {
+            base.union(PlatformCapabilities::CURSOR)
+        } else {
+            base
+        }
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        let wid = self.live_window_xid(id)?;
+        let Some(font_id) = self.cursor_font else {
+            return Err(capability_denied(
+                "cursor",
+                "X11 cursor font could not be opened",
+            ));
+        };
+        let cid = if let Some(&cached) = self.cursor_cache.get(&cursor) {
+            cached
+        } else {
+            let new_cid = self.conn.alloc_xid()?;
+            self.conn
+                .create_glyph_cursor(new_cid, font_id, x11_cursor_glyph(cursor))?;
+            self.cursor_cache.insert(cursor, new_cid);
+            new_cid
+        };
+        self.conn.set_window_cursor_xid(wid, cid)
+    }
+}
+
+const fn x11_cursor_glyph(cursor: CursorIcon) -> u16 {
+    match cursor {
+        CursorIcon::Default => 68,
+        CursorIcon::Pointer => 60,
+        CursorIcon::Text => 152,
+        CursorIcon::Move => 52,
+        CursorIcon::Grab | CursorIcon::Grabbing => 58,
+        CursorIcon::NotAllowed => 0,
+        CursorIcon::ResizeHorizontal => 108,
+        CursorIcon::ResizeVertical => 116,
     }
 }
 
@@ -1097,6 +1159,12 @@ impl Drop for X11Surface {
             }
             let _ = self.conn.free_gc(entry.gc_id);
             let _ = self.conn.destroy_window(entry.window_id);
+        }
+        for (_, cid) in std::mem::take(&mut self.cursor_cache) {
+            let _ = self.conn.free_cursor(cid);
+        }
+        if let Some(fid) = self.cursor_font.take() {
+            let _ = self.conn.close_font(fid);
         }
     }
 }

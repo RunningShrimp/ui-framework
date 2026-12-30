@@ -95,14 +95,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
-    GetClientRect, HMENU, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetMenu, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    GetClientRect, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG,
+    PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetMenu, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_DPICHANGED, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
@@ -1376,12 +1378,23 @@ pub enum RawKind {
         /// 按键。
         button: PointerButton,
     },
-    /// 滚轮(视口物理 px,垂直增量逻辑 px)。
+    /// 滚轮(视口物理 px,垂直增量逻辑 px;保持历史极性不动)。
     Wheel {
         /// 视口 x。
         x: f32,
         /// 视口 y。
         y: f32,
+        /// 垂直增量(px)。
+        delta_y: f32,
+    },
+    /// 双轴滚轮(视口物理 px,规范符号 `+dx` 向右、`+dy` 向下)。
+    Wheel2D {
+        /// 视口 x。
+        x: f32,
+        /// 视口 y。
+        y: f32,
+        /// 水平增量(px)。
+        delta_x: f32,
         /// 垂直增量(px)。
         delta_y: f32,
     },
@@ -1510,6 +1523,7 @@ struct UiState {
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
     ime_committed: BTreeMap<isize, bool>,
     ime_cursor_rects: BTreeMap<isize, ImeCursorRect>,
+    window_cursors: BTreeMap<isize, forma_kernel::CursorIcon>,
     default_ime_cursor_rect: Option<ImeCursorRect>,
 }
 
@@ -1524,9 +1538,39 @@ thread_local! {
             utf16_decoders: BTreeMap::new(),
             ime_committed: BTreeMap::new(),
             ime_cursor_rects: BTreeMap::new(),
+            window_cursors: BTreeMap::new(),
             default_ime_cursor_rect: None,
         })
     };
+}
+
+fn apply_cursor_icon(cursor: forma_kernel::CursorIcon) {
+    let idc = match cursor {
+        forma_kernel::CursorIcon::Default => IDC_ARROW,
+        forma_kernel::CursorIcon::Pointer
+        | forma_kernel::CursorIcon::Grab
+        | forma_kernel::CursorIcon::Grabbing => IDC_HAND,
+        forma_kernel::CursorIcon::Text => IDC_IBEAM,
+        forma_kernel::CursorIcon::Move => IDC_SIZEALL,
+        forma_kernel::CursorIcon::NotAllowed => IDC_NO,
+        forma_kernel::CursorIcon::ResizeHorizontal => IDC_SIZEWE,
+        forma_kernel::CursorIcon::ResizeVertical => IDC_SIZENS,
+    };
+    // SAFETY: `LoadCursorW(null, IDC_*)` loads a documented system cursor resource;
+    // `SetCursor` accepts either a valid system `HCURSOR` or null.
+    unsafe {
+        let hcursor = LoadCursorW(null_mut(), idc);
+        if !hcursor.is_null() {
+            let _ = SetCursor(hcursor);
+        }
+    }
+}
+
+pub(crate) fn set_window_cursor(hwnd: isize, cursor: forma_kernel::CursorIcon) {
+    UI.with(|ui| {
+        ui.borrow_mut().window_cursors.insert(hwnd, cursor);
+    });
+    apply_cursor_icon(cursor);
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -1716,6 +1760,40 @@ unsafe extern "system" fn wnd_proc(
                         },
                     );
                     0
+                }
+                WM_MOUSEHWHEEL => {
+                    // Win32 +120 = wheel tilt right, matching canonical +dx = scroll right.
+                    let delta = ((wparam >> 16) as u16 as i16) as f32;
+                    let mut point = POINT {
+                        x: signed_loword(lparam),
+                        y: signed_hiword(lparam),
+                    };
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    push(
+                        id,
+                        RawKind::Wheel2D {
+                            x: point.x as f32,
+                            y: point.y as f32,
+                            delta_x: delta / 120.0 * 40.0,
+                            delta_y: 0.0,
+                        },
+                    );
+                    0
+                }
+                WM_SETCURSOR => {
+                    if signed_loword(lparam) == HTCLIENT as i32 {
+                        let cursor = UI.with(|ui| {
+                            ui.borrow()
+                                .window_cursors
+                                .get(&(hwnd as isize))
+                                .copied()
+                                .unwrap_or(forma_kernel::CursorIcon::Default)
+                        });
+                        apply_cursor_icon(cursor);
+                        1
+                    } else {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
                 }
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     push(
@@ -2173,6 +2251,7 @@ fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
     state.utf16_decoders.remove(&hwnd);
     state.ime_committed.remove(&hwnd);
     state.ime_cursor_rects.remove(&hwnd);
+    state.window_cursors.remove(&hwnd);
     if state.windows.is_empty() {
         state.default_ime_cursor_rect = None;
     }

@@ -48,8 +48,9 @@ pub use accesskit::{
 };
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{
-    ActionIntent, DispatchReport, EventBus, EventPhase, EventType, InputSource, Key, ListenerId,
-    MAX_EVENT_LISTENERS, UiEvent,
+    ActionIntent, CursorIcon, DispatchReport, EventBus, EventPhase, EventType, InputSource, Key,
+    ListenerId, MAX_EVENT_LISTENERS, Modifiers, MouseButton, PointerKind, PointerSample,
+    ScrollDelta, ScrollPhase, UiEvent,
 };
 pub use extension::{
     AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackendKind, COARSE_MIN_HIT_DP,

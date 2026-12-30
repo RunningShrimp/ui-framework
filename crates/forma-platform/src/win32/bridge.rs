@@ -9,9 +9,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
 use forma_kernel::{
-    AccessKitTreeUpdate, ColorScheme, CommandTree, ContrastMode, EnvSignalSink, EnvironmentSignal,
-    FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop, OsShellBridge, PickerFuture,
-    Rect, WindowChromeSpec,
+    AccessKitTreeUpdate, ColorScheme, CommandTree, ContrastMode, CursorIcon, EnvSignalSink,
+    EnvironmentSignal, FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop,
+    OsShellBridge, PickerFuture, Rect, WindowChromeSpec,
 };
 use forma_runtime::{Surface, WindowId};
 
@@ -94,6 +94,7 @@ pub struct Win32ShellBridge {
     dark_mode: AtomicBool,
     high_contrast: AtomicBool,
     reduced_motion: AtomicBool,
+    pending_cursor: Mutex<Option<CursorIcon>>,
 }
 
 impl Default for Win32ShellBridge {
@@ -118,6 +119,7 @@ impl Default for Win32ShellBridge {
             dark_mode: AtomicBool::new(false),
             high_contrast: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(false),
+            pending_cursor: Mutex::default(),
         }
     }
 }
@@ -150,6 +152,14 @@ impl Win32ShellBridge {
             }
             if let Some(tree) = self.take_last_menu() {
                 let _ = surface.apply_menu(id, &tree);
+            }
+            if let Some(cursor) = self
+                .pending_cursor
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                let _ = surface.set_cursor(id, cursor);
             }
         } else {
             self.active_hwnd.store(0, Ordering::Relaxed);
@@ -506,6 +516,24 @@ impl OsShellBridge for Win32ShellBridge {
             .lock()
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default()
+    }
+
+    fn set_cursor(&self, cursor: CursorIcon) -> Result<(), FormaError> {
+        #[cfg(windows)]
+        {
+            if let Ok(mut slot) = self.pending_cursor.lock() {
+                *slot = Some(cursor);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = cursor;
+            Err(forma_runtime::capability_denied(
+                "cursor",
+                "Win32 cursor requires Windows",
+            ))
+        }
     }
 }
 

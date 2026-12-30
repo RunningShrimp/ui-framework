@@ -55,7 +55,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSEnumerator", "NSRunLoop", "NSRange", "NSAttributedString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSPasteboard", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSCursor", "NSWindow", "NSView", "NSImageView", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSEvent", "NSAccessibility", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAccessibilityConstants", "NSResponder", "NSGraphics", "NSRunningApplication", "NSWorkspace", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "NSVisualEffectView", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSPasteboard", "NSTextInputClient", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 
@@ -108,6 +108,7 @@ web-sys = { version = "0.3", features = [
     "WheelEvent",
     "Element",
     "HtmlElement",
+    "CssStyleDeclaration",
     "Node",
     "MediaQueryList",
     "MediaQueryListEvent",

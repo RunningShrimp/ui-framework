@@ -223,6 +223,61 @@ impl HarmonyosSurface {
             .push_native(NativeEvent::PointerPressed { id, x, y });
     }
 
+    /// 宿主投递无损多模态指针/触控/手写笔采样(`SPEC-V4-04-R1`)。
+    pub fn push_pointer_sample(
+        &mut self,
+        id: WindowId,
+        event_type: forma_kernel::EventType,
+        sample: forma_kernel::PointerSample,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        self.core.push_native(NativeEvent::Pointer {
+            id,
+            event_type,
+            sample: sample.sanitized(),
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损双轴滚动/动量阶段事件(`SPEC-V4-04-R1`)。
+    pub fn push_scroll(
+        &mut self,
+        id: WindowId,
+        x: f32,
+        y: f32,
+        delta: forma_kernel::ScrollDelta,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.core.push_native(NativeEvent::Scroll {
+            id,
+            x,
+            y,
+            delta,
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损 4 修饰键键盘事件(`SPEC-V4-04-R1`)。
+    pub fn push_key_multimodal(
+        &mut self,
+        id: WindowId,
+        key_code: i32,
+        pressed: bool,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if let Some(key) = map_harmonyos_key(key_code) {
+            self.core.push_native(NativeEvent::Key {
+                id,
+                key,
+                pressed,
+                modifiers,
+            });
+        }
+    }
+
     /// 宿主投递带按键身份的鼠标/指针事件(`Primary`/`Secondary`/`Middle`/`Back`/`Forward`)。
     ///
     /// 仅主键同时映射至基础 [`NativeEvent`],次键等通过 [`Self::take_pointer_button_events`]
@@ -1114,5 +1169,22 @@ mod tests {
 
         let driver = crate::harmonyos::OhosVsyncDriver::new();
         assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+    }
+
+    #[test]
+    fn harmonyos_mobile_and_pc_deny_cursor_honestly() {
+        let mut mobile = HarmonyosSurface::new();
+        let mut pc = HarmonyosSurface::with_form_factor(OhosFormFactor::Pc2In1);
+        for surface in [&mut mobile, &mut pc] {
+            assert!(
+                !surface
+                    .capabilities()
+                    .contains(PlatformCapabilities::CURSOR)
+            );
+            assert!(matches!(
+                surface.set_cursor(WindowId(1), forma_kernel::CursorIcon::Pointer),
+                Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
+            ));
+        }
     }
 }

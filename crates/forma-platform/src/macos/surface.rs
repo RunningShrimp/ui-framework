@@ -10,7 +10,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, KeyModifiers, NativeBackdrop, PixelBuffer, PointerButton, Rect};
+use forma_kernel::{
+    CursorIcon, EventType, FormaError, KeyModifiers, Modifiers, NativeBackdrop, PixelBuffer,
+    PointerButton, PointerSample, Rect, ScrollDelta,
+};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
@@ -582,6 +585,24 @@ impl MacSurface {
         let height = window.height;
         let (x, y_up) = ffi::event_point(event);
         let y = height - y_up;
+        let mods = ffi::event_modifiers(event);
+        let structured_mods = Modifiers::from_key_modifiers(mods);
+        let make_sample = |button: Option<PointerButton>, x: f32, y: f32| {
+            let (tilt_x, tilt_y) = ffi::event_tilt(event);
+            PointerSample {
+                pointer_id: 0,
+                kind: ffi::event_pointer_kind(event),
+                button,
+                buttons_mask: ffi::event_buttons_mask(),
+                x,
+                y,
+                pressure: ffi::event_pressure(event),
+                tilt_x,
+                tilt_y,
+                twist: ffi::event_rotation(event),
+            }
+            .sanitized()
+        };
         let native = match ffi::event_type(event) {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
@@ -589,23 +610,43 @@ impl MacSurface {
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, true));
-                Some(NativeEvent::PointerPressed { id, x, y })
+                Some(NativeEvent::Pointer {
+                    id,
+                    event_type: EventType::PointerDown,
+                    sample: make_sample(Some(button), x, y),
+                    modifiers: structured_mods,
+                })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, false));
-                Some(NativeEvent::PointerReleased { id, x, y })
+                Some(NativeEvent::Pointer {
+                    id,
+                    event_type: EventType::PointerUp,
+                    sample: make_sample(Some(button), x, y),
+                    modifiers: structured_mods,
+                })
             }
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged
-            | NSEventType::MouseMoved => Some(NativeEvent::PointerMoved { id, x, y }),
-            NSEventType::ScrollWheel => Some(NativeEvent::Wheel {
+            | NSEventType::MouseMoved => Some(NativeEvent::Pointer {
+                id,
+                event_type: EventType::PointerMove,
+                sample: make_sample(None, x, y),
+                modifiers: structured_mods,
+            }),
+            NSEventType::ScrollWheel => Some(NativeEvent::Scroll {
                 id,
                 x,
                 y,
-                delta_y: ffi::event_scroll_y(event),
+                delta: ScrollDelta {
+                    dx: ffi::event_scroll_x(event),
+                    dy: ffi::event_scroll_y_canonical(event),
+                    phase: ffi::event_scroll_phase(event),
+                },
+                modifiers: structured_mods,
             }),
             NSEventType::KeyDown => {
                 let mods = ffi::event_modifiers(event);
@@ -1074,12 +1115,30 @@ impl Surface for MacSurface {
             | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
             | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::CLIPBOARD;
+            | PlatformCapabilities::CLIPBOARD
+            | PlatformCapabilities::CURSOR;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
             base
         }
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        if !self.windows.contains_key(&id.0) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
+        ffi::set_cursor(self.mtm, cursor);
+        Ok(())
+    }
+}
+
+impl MacSurface {
+    /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
+    pub(crate) fn apply_cursor(&self, cursor: CursorIcon) {
+        ffi::set_cursor(self.mtm, cursor);
     }
 }
 

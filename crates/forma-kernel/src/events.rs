@@ -15,8 +15,206 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use crate::FormaError;
+use crate::extension::{KeyModifiers, PointerButton};
 use crate::id::NodeId;
 use crate::tree::NodeArena;
+
+/// Reused button enum (ADR-017: zero duplication with `extension::PointerButton`).
+pub type MouseButton = PointerButton;
+
+/// Pointer device class (`SPEC-V4-04-R1`; distinct from legacy `forma_runtime::PointerKind` phase).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PointerKind {
+    /// Mouse or trackpad pointer.
+    #[default]
+    Mouse,
+    /// Touch contact point.
+    Touch,
+    /// Stylus or pen digitizer.
+    Pen,
+}
+
+/// Lossless multimodal pointer/touch/stylus sample (`no_std`, `Copy`, flat owned).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PointerSample {
+    /// Stable pointer/finger/stylus identifier.
+    pub pointer_id: u32,
+    /// Hardware device class.
+    pub kind: PointerKind,
+    /// Triggering button, if any.
+    pub button: Option<MouseButton>,
+    /// Currently pressed button bitmask.
+    pub buttons_mask: u16,
+    /// Logical viewport X coordinate.
+    pub x: f32,
+    /// Logical viewport Y coordinate.
+    pub y: f32,
+    /// Normalized contact pressure (`0.0..=1.0`).
+    pub pressure: f32,
+    /// Horizontal stylus tilt in degrees (`-90.0..=90.0`).
+    pub tilt_x: f32,
+    /// Vertical stylus tilt in degrees (`-90.0..=90.0`).
+    pub tilt_y: f32,
+    /// Stylus barrel rotation in degrees (`[0.0, 360.0)`).
+    pub twist: f32,
+}
+
+impl PointerSample {
+    /// Sanitizes non-finite values to `0.0`, clamps `pressure` to `0.0..=1.0`, `tilt` to `-90..=90`,
+    /// and wraps `twist` into `[0.0, 360.0)` using pure `core` math (`no_std`, no `f32::rem_euclid`).
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        if !self.x.is_finite() {
+            self.x = 0.0;
+        }
+        if !self.y.is_finite() {
+            self.y = 0.0;
+        }
+        self.pressure = if self.pressure.is_finite() {
+            self.pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.tilt_x = if self.tilt_x.is_finite() {
+            self.tilt_x.clamp(-90.0, 90.0)
+        } else {
+            0.0
+        };
+        self.tilt_y = if self.tilt_y.is_finite() {
+            self.tilt_y.clamp(-90.0, 90.0)
+        } else {
+            0.0
+        };
+        self.twist = if self.twist.is_finite() {
+            let mut t = self.twist % 360.0;
+            if t < 0.0 {
+                t += 360.0;
+            }
+            if t >= 360.0 { 0.0 } else { t }
+        } else {
+            0.0
+        };
+        self
+    }
+}
+
+/// Scroll/trackpad momentum phase (`SPEC-V4-04-R1`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ScrollPhase {
+    /// Gesture scroll began.
+    Begin,
+    /// Incremental scroll update.
+    #[default]
+    Update,
+    /// User gesture ended.
+    End,
+    /// OS-driven inertia/momentum update.
+    Momentum,
+}
+
+/// Two-axis scroll delta with phase (`no_std`, `Copy`).
+///
+/// Canonical sign convention across all platforms (matches DOM `WheelEvent`):
+/// `+dx` = scroll right (viewport moves right / content shifts left);
+/// `+dy` = scroll down (viewport moves down / content shifts up).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ScrollDelta {
+    /// Horizontal delta in logical pixels (`+dx` = scroll right).
+    pub dx: f32,
+    /// Vertical delta in logical pixels (`+dy` = scroll down).
+    pub dy: f32,
+    /// Scroll gesture/momentum phase.
+    pub phase: ScrollPhase,
+}
+
+/// Structured 4-modifier snapshot (`SPEC-V4-04-R1`; lossless conversion with `KeyModifiers`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct Modifiers {
+    /// Shift modifier active.
+    pub shift: bool,
+    /// Control modifier active.
+    pub ctrl: bool,
+    /// Alt / Option modifier active.
+    pub alt: bool,
+    /// Meta / Command / Super modifier active.
+    pub meta: bool,
+}
+
+impl Modifiers {
+    /// All modifiers cleared.
+    pub const NONE: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: false,
+        meta: false,
+    };
+
+    /// Losslessly packs booleans into [`KeyModifiers`].
+    #[must_use]
+    pub const fn to_key_modifiers(self) -> KeyModifiers {
+        let mut bits = KeyModifiers::NONE;
+        if self.shift {
+            bits |= KeyModifiers::SHIFT;
+        }
+        if self.ctrl {
+            bits |= KeyModifiers::CTRL;
+        }
+        if self.alt {
+            bits |= KeyModifiers::ALT;
+        }
+        if self.meta {
+            bits |= KeyModifiers::META;
+        }
+        KeyModifiers::from_bits(bits)
+    }
+
+    /// Losslessly unpacks [`KeyModifiers`] into structured booleans.
+    #[must_use]
+    pub const fn from_key_modifiers(m: KeyModifiers) -> Self {
+        Self {
+            shift: m.contains(KeyModifiers::SHIFT),
+            ctrl: m.contains(KeyModifiers::CTRL),
+            alt: m.contains(KeyModifiers::ALT),
+            meta: m.contains(KeyModifiers::META),
+        }
+    }
+}
+
+impl From<KeyModifiers> for Modifiers {
+    fn from(m: KeyModifiers) -> Self {
+        Self::from_key_modifiers(m)
+    }
+}
+
+impl From<Modifiers> for KeyModifiers {
+    fn from(m: Modifiers) -> Self {
+        m.to_key_modifiers()
+    }
+}
+
+/// Cross-platform OS cursor icon (`ADR-017`: replaces `forma_runtime::modifier::CursorKind`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CursorIcon {
+    /// Default arrow cursor.
+    #[default]
+    Default,
+    /// Interactive hand/link cursor.
+    Pointer,
+    /// Text I-beam cursor.
+    Text,
+    /// Move / pan cursor.
+    Move,
+    /// Open-hand grabbable cursor.
+    Grab,
+    /// Closed-hand grabbing cursor.
+    Grabbing,
+    /// Operation not allowed cursor.
+    NotAllowed,
+    /// Horizontal resize cursor.
+    ResizeHorizontal,
+    /// Vertical resize cursor.
+    ResizeVertical,
+}
 
 /// 监听表护栏上限(实现级护栏,防监听泄漏撑爆内存;满员拒绝新注册,
 /// 返回 [`FormaError::ListenerLimitReached`],不作静默淘汰)。
@@ -146,6 +344,9 @@ pub struct UiEvent {
     target: Option<NodeId>,
     phase: EventPhase,
     pointer_id: u32,
+    pointer_sample: Option<PointerSample>,
+    scroll_delta: Option<ScrollDelta>,
+    modifiers: Modifiers,
     propagation: Propagation,
     default_prevented: bool,
 }
@@ -160,15 +361,65 @@ impl UiEvent {
             target: None,
             phase: EventPhase::Capture,
             pointer_id: 0,
+            pointer_sample: None,
+            scroll_delta: None,
+            modifiers: Modifiers::NONE,
             propagation: Propagation::Continue,
             default_prevented: false,
         }
+    }
+
+    /// Sets the pointer identifier (`SPEC-V4-04-R1`).
+    #[must_use]
+    pub fn with_pointer_id(mut self, pointer_id: u32) -> Self {
+        self.pointer_id = pointer_id;
+        self
+    }
+
+    /// Attaches a multimodal [`PointerSample`] and syncs `pointer_id`.
+    #[must_use]
+    pub fn with_pointer_sample(mut self, sample: PointerSample) -> Self {
+        self.pointer_id = sample.pointer_id;
+        self.pointer_sample = Some(sample);
+        self
+    }
+
+    /// Attaches a two-axis [`ScrollDelta`].
+    #[must_use]
+    pub fn with_scroll_delta(mut self, delta: ScrollDelta) -> Self {
+        self.scroll_delta = Some(delta);
+        self
+    }
+
+    /// Attaches the 4-modifier snapshot.
+    #[must_use]
+    pub fn with_modifiers(mut self, modifiers: Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
     }
 
     /// 指针标识(默认 `0`)。
     #[must_use]
     pub const fn pointer_id(&self) -> u32 {
         self.pointer_id
+    }
+
+    /// Attached multimodal pointer sample, if any.
+    #[must_use]
+    pub const fn pointer_sample(&self) -> Option<PointerSample> {
+        self.pointer_sample
+    }
+
+    /// Attached two-axis scroll delta, if any.
+    #[must_use]
+    pub const fn scroll_delta(&self) -> Option<ScrollDelta> {
+        self.scroll_delta
+    }
+
+    /// Attached modifier snapshot.
+    #[must_use]
+    pub const fn modifiers(&self) -> Modifiers {
+        self.modifiers
     }
 
     /// 事件类型。
@@ -411,6 +662,17 @@ impl EventBus {
         source: InputSource,
         target: NodeId,
     ) -> Result<DispatchReport, FormaError> {
+        self.dispatch_event(tree, UiEvent::new(event_type, source), target)
+    }
+
+    /// Dispatches a pre-built [`UiEvent`] carrying multimodal payloads across
+    /// `Capture -> Target -> Bubble` after enforcing the EI-07 approval shield.
+    pub fn dispatch_event(
+        &mut self,
+        tree: &NodeArena,
+        mut event: UiEvent,
+        target: NodeId,
+    ) -> Result<DispatchReport, FormaError> {
         // 自目标上溯根节点建链,检查目标及全部祖先是否受审批盾保护(EI-07),
         // 再反转得 root..target(确定性拓扑序)。
         let mut chain = Vec::new();
@@ -423,7 +685,7 @@ impl EventBus {
             }
         }
         if self.shield_armed
-            && source == InputSource::Agent
+            && event.source == InputSource::Agent
             && let Some(&blocked) = chain.iter().find(|&&node| self.protected.contains(&node))
         {
             return Err(FormaError::SyntheticInputBlocked { node: blocked });
@@ -431,7 +693,6 @@ impl EventBus {
         chain.reverse();
         let strict_ancestors = chain.len() - 1;
 
-        let mut event = UiEvent::new(event_type, source);
         event.target = Some(target);
         let mut report = DispatchReport {
             listeners_called: 0,
@@ -1164,5 +1425,90 @@ mod tests {
     fn ui_event_pointer_id_defaults_to_zero() {
         let default_ev = UiEvent::new(EventType::PointerDown, InputSource::Human);
         assert_eq!(default_ev.pointer_id(), 0);
+    }
+
+    #[test]
+    fn native_event_multimodal_types_roundtrip_and_sanitize() {
+        use crate::extension::{KeyModifiers, PointerButton};
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let raw_sample = PointerSample {
+            pointer_id: 2,
+            kind: PointerKind::Pen,
+            button: Some(MouseButton::Secondary),
+            buttons_mask: 0x03,
+            x: f32::NAN,
+            y: 42.5,
+            pressure: 1.7,
+            tilt_x: -120.0,
+            tilt_y: f32::INFINITY,
+            twist: -10.0,
+        };
+        let clean = raw_sample.sanitized();
+        assert_eq!(clean.pointer_id, 2);
+        assert_eq!(clean.kind, PointerKind::Pen);
+        assert_eq!(clean.button, Some(PointerButton::Secondary));
+        assert_eq!(clean.buttons_mask, 0x03);
+        assert_eq!(clean.x, 0.0);
+        assert_eq!(clean.y, 42.5);
+        assert_eq!(clean.pressure, 1.0);
+        assert_eq!(clean.tilt_x, -90.0);
+        assert_eq!(clean.tilt_y, 0.0);
+        assert_eq!(clean.twist, 350.0);
+
+        let pen_sample = PointerSample {
+            pointer_id: 2,
+            kind: PointerKind::Pen,
+            button: Some(MouseButton::Secondary),
+            buttons_mask: 0x03,
+            x: 12.0,
+            y: 34.0,
+            pressure: 0.73,
+            tilt_x: -18.0,
+            tilt_y: 24.5,
+            twist: 90.0,
+        };
+        let scroll = ScrollDelta {
+            dx: -12.5,
+            dy: 4.0,
+            phase: ScrollPhase::Momentum,
+        };
+        let mods = Modifiers {
+            shift: true,
+            ctrl: true,
+            alt: true,
+            meta: true,
+        };
+        let km: KeyModifiers = mods.into();
+        assert_eq!(km.bits(), KeyModifiers::ALL);
+        assert_eq!(Modifiers::from(km), mods);
+
+        let mut bus = EventBus::new();
+        let observed = Rc::new(core::cell::RefCell::new(None));
+        let observed_cb = Rc::clone(&observed);
+        bus.add_listener(
+            leaf,
+            EventType::PointerMove,
+            EventPhase::Target,
+            move |ev| {
+                *observed_cb.borrow_mut() = Some((
+                    ev.pointer_id(),
+                    ev.pointer_sample(),
+                    ev.scroll_delta(),
+                    ev.modifiers(),
+                ));
+            },
+        )
+        .unwrap();
+
+        let event = UiEvent::new(EventType::PointerMove, InputSource::Human)
+            .with_pointer_sample(pen_sample)
+            .with_scroll_delta(scroll)
+            .with_modifiers(mods);
+        bus.dispatch_event(&tree, event, leaf).unwrap();
+        assert_eq!(
+            *observed.borrow(),
+            Some((2, Some(pen_sample), Some(scroll), mods))
+        );
+        assert_eq!(CursorIcon::default(), CursorIcon::Default);
     }
 }

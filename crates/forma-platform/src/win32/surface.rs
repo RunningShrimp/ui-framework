@@ -8,7 +8,8 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use forma_kernel::{
-    CommandTree, FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton,
+    CommandTree, CursorIcon, FileDialogRequest, FormaError, KeyModifiers, Modifiers,
+    NativeBackdrop, PointerButton, ScrollDelta, ScrollPhase,
 };
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
@@ -468,11 +469,35 @@ impl Win32Surface {
                 native_event = Some(NativeEvent::PointerReleased { id, x: lx, y: ly });
             }
             ffi::RawKind::Wheel { x, y, delta_y } => {
-                native_event = Some(NativeEvent::Wheel {
+                // Negate Win32 WM_MOUSEWHEEL polarity (+120 = scroll up) to canonical +dy = scroll down.
+                native_event = Some(NativeEvent::Scroll {
                     id,
                     x: x / ptr_scale,
                     y: y / ptr_scale,
-                    delta_y,
+                    delta: ScrollDelta {
+                        dx: 0.0,
+                        dy: -delta_y,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::from_key_modifiers(self.last_modifiers),
+                });
+            }
+            ffi::RawKind::Wheel2D {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                native_event = Some(NativeEvent::Scroll {
+                    id,
+                    x: x / ptr_scale,
+                    y: y / ptr_scale,
+                    delta: ScrollDelta {
+                        dx: delta_x,
+                        dy: delta_y,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::from_key_modifiers(self.last_modifiers),
                 });
             }
             ffi::RawKind::KeyDown { key, modifiers } => {
@@ -666,12 +691,19 @@ impl Surface for Win32Surface {
             | PlatformCapabilities::IME
             | PlatformCapabilities::CLIPBOARD
             | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::ACCESSIBILITY;
+            | PlatformCapabilities::ACCESSIBILITY
+            | PlatformCapabilities::CURSOR;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
             base
         }
+    }
+
+    fn set_cursor(&mut self, id: WindowId, cursor: CursorIcon) -> Result<(), FormaError> {
+        let hwnd = self.core.open_handle(id, "Win32")?;
+        ffi::set_window_cursor(hwnd, cursor);
+        Ok(())
     }
 }
 

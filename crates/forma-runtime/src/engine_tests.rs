@@ -5777,7 +5777,7 @@ fn pointer_up_after_sub_threshold_move_over_scrim_does_not_leak_to_background() 
     engine.tick_with_inputs(&graph, root, &seq).unwrap();
     assert_eq!(*bg_ups.borrow(), 0, "PointerUp leaked behind scrim");
     assert_eq!(*bg_clicks.borrow(), 0, "Click leaked behind scrim");
-    assert!(engine.input.captured_target.is_none());
+    assert!(engine.input.captured(0).is_none());
 }
 
 #[test]
@@ -6553,4 +6553,103 @@ fn focused_text_geometry_and_closest_byte_index_use_world_offset() {
     assert!((empty_caret.x - 26.0).abs() < 0.5, "got {}", empty_caret.x);
     assert!((empty_caret.y - 34.0).abs() < 0.5, "got {}", empty_caret.y);
     assert_eq!(engine.closest_text_byte_index(label, 26.0, 34.0), None);
+}
+
+#[test]
+fn extended_touch_batch_tracks_real_pointer_ids_and_preserves_drag_on_second_lift() {
+    use crate::input::{Gesture, GestureAxis, GestureBinding};
+    use forma_kernel::{EventPhase, TouchPoint};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let target = engine.create_node();
+    engine
+        .insert_child(root, target, InsertPos::Append)
+        .unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine
+        .register_ax(target, Role::Button, "drag-pad")
+        .unwrap();
+    for node in [root, target] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(160.0),
+                        height: Dimension::length(160.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+    engine.register_gesture(
+        target,
+        GestureBinding {
+            gesture: Gesture::Drag {
+                axis: GestureAxis::Free,
+                threshold_dp: Some(4.0),
+            },
+            fallback: None,
+        },
+    );
+    engine.tick(&graph, root).unwrap();
+
+    let clicks = Rc::new(RefCell::new(0u32));
+    let clicks_cb = Rc::clone(&clicks);
+    engine
+        .add_listener(target, EventType::Click, EventPhase::Target, move |_| {
+            *clicks_cb.borrow_mut() += 1;
+        })
+        .unwrap();
+
+    let p1 = TouchPoint {
+        id: 1,
+        x: 20.0,
+        y: 20.0,
+        pressure: 0.6,
+    };
+    let p2 = TouchPoint {
+        id: 2,
+        x: 80.0,
+        y: 80.0,
+        pressure: 0.4,
+    };
+    let p1_moved = TouchPoint { x: 48.0, ..p1 };
+    let p2_moved = TouchPoint { x: 90.0, ..p2 };
+    let p1_far = TouchPoint { x: 64.0, ..p1 };
+
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1, p2])),
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1_moved, p2_moved])),
+                ExtendedEngineInput::Touch(TouchBatch::from_slice(&[p1_far])),
+            ],
+        )
+        .unwrap();
+    assert!(
+        engine.is_dragging(target),
+        "lifting pointer 2 must preserve pointer 1 active drag"
+    );
+    let (drag_node, delta) = engine.active_drag_delta().expect("pointer 1 drag delta");
+    assert_eq!(drag_node, target);
+    assert!((delta.x - 44.0).abs() < f32::EPSILON);
+
+    // Canceling pointer 2 must not clear pointer 1 capture or synthesize Click.
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::CancelPointer { pointer_id: 2 }],
+        )
+        .unwrap();
+    assert!(engine.is_dragging(target));
+    assert_eq!(*clicks.borrow(), 0);
 }

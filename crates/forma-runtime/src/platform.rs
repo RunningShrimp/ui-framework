@@ -43,6 +43,8 @@ impl PlatformCapabilities {
     pub const MOUSE_POINTER: Self = Self(1 << 9);
     /// 支持 UDMF 统一拖拽数据载荷原生编解码（如 HarmonyOS PC `2in1`）。
     pub const UDMF_DRAG_DROP: Self = Self(1 << 10);
+    /// 支持原生 OS 光标形状同步（`SPEC-V4-04-R1`）。
+    pub const CURSOR: Self = Self(1 << 11);
 
     /// 从原始位值构造。
     #[must_use]
@@ -182,6 +184,36 @@ impl core::ops::BitOr for Modifiers {
 
     fn bitor(self, rhs: Self) -> Self::Output {
         self.union(rhs)
+    }
+}
+
+impl From<forma_kernel::Modifiers> for Modifiers {
+    fn from(m: forma_kernel::Modifiers) -> Self {
+        let mut out = Self::NONE;
+        if m.shift {
+            out = out.union(Self::SHIFT);
+        }
+        if m.ctrl {
+            out = out.union(Self::CTRL);
+        }
+        if m.alt {
+            out = out.union(Self::ALT);
+        }
+        if m.meta {
+            out = out.union(Self::META);
+        }
+        out
+    }
+}
+
+impl From<Modifiers> for forma_kernel::Modifiers {
+    fn from(m: Modifiers) -> Self {
+        Self {
+            shift: m.contains(Modifiers::SHIFT),
+            ctrl: m.contains(Modifiers::CTRL),
+            alt: m.contains(Modifiers::ALT),
+            meta: m.contains(Modifiers::META),
+        }
     }
 }
 

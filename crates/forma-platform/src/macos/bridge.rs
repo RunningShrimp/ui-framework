@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, CommandTree, ContrastMode, EnvSignalSink, EnvironmentSignal,
+    AccessKitTreeUpdate, CommandTree, ContrastMode, CursorIcon, EnvSignalSink, EnvironmentSignal,
     FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop, OsShellBridge, PickerFuture,
     Rect, WindowChromeSpec,
 };
@@ -45,6 +45,8 @@ pub struct MacShellBridge {
     file_dialog_authorized: std::sync::atomic::AtomicBool,
     /// 最近一次在主线程采样到的 macOS 深色外观状态。
     dark_mode: std::sync::atomic::AtomicBool,
+    /// 待在主线程应用的最新 OS 光标图标。
+    pending_cursor: Mutex<Option<CursorIcon>>,
 }
 
 impl Default for MacShellBridge {
@@ -64,6 +66,7 @@ impl Default for MacShellBridge {
             clipboard_authorized: std::sync::atomic::AtomicBool::new(true),
             file_dialog_authorized: std::sync::atomic::AtomicBool::new(false),
             dark_mode: std::sync::atomic::AtomicBool::new(false),
+            pending_cursor: Mutex::default(),
         }
     }
 }
@@ -167,6 +170,14 @@ impl MacShellBridge {
         // 同步到 `NSAccessibilityElement` 层级与 VoiceOver 通知。
         for update in self.take_accesskit_updates() {
             surface.apply_accesskit(&update);
+        }
+        if let Some(cursor) = self
+            .pending_cursor
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            surface.apply_cursor(cursor);
         }
     }
 
@@ -389,6 +400,13 @@ impl OsShellBridge for MacShellBridge {
             Ok(mut m) => std::mem::take(&mut *m),
             Err(_) => Vec::new(),
         }
+    }
+
+    fn set_cursor(&self, cursor: CursorIcon) -> Result<(), FormaError> {
+        if let Ok(mut slot) = self.pending_cursor.lock() {
+            *slot = Some(cursor);
+        }
+        Ok(())
     }
 }
 

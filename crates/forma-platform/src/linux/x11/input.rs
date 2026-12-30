@@ -30,6 +30,7 @@ pub(crate) struct DecodedX11Key {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DecodedX11Button {
     pub(crate) button: Option<PointerButton>,
+    pub(crate) scroll_delta_x: Option<f32>,
     pub(crate) scroll_delta_y: Option<f32>,
     pub(crate) ignore_release: bool,
 }
@@ -87,26 +88,37 @@ pub(crate) fn decode_x11_button(detail: u8) -> DecodedX11Button {
     match detail {
         4 => DecodedX11Button {
             button: None,
+            scroll_delta_x: None,
             scroll_delta_y: Some(-SCROLL_STEP_PX),
             ignore_release: true,
         },
         5 => DecodedX11Button {
             button: None,
+            scroll_delta_x: None,
             scroll_delta_y: Some(SCROLL_STEP_PX),
             ignore_release: true,
         },
-        6 | 7 => DecodedX11Button {
+        6 => DecodedX11Button {
             button: None,
+            scroll_delta_x: Some(-SCROLL_STEP_PX),
+            scroll_delta_y: None,
+            ignore_release: true,
+        },
+        7 => DecodedX11Button {
+            button: None,
+            scroll_delta_x: Some(SCROLL_STEP_PX),
             scroll_delta_y: None,
             ignore_release: true,
         },
         1..=3 | 8 | 9 => DecodedX11Button {
             button: Some(map_linux_pointer_button(u32::from(detail))),
+            scroll_delta_x: None,
             scroll_delta_y: None,
             ignore_release: false,
         },
         _ => DecodedX11Button {
             button: None,
+            scroll_delta_x: None,
             scroll_delta_y: None,
             ignore_release: false,
         },

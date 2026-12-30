@@ -651,5 +651,14 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CURSOR)
+        );
+        assert!(matches!(
+            surface.set_cursor(unknown, forma_kernel::CursorIcon::Pointer),
+            Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
+        ));
     }
 }

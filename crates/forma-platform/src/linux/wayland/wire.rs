@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use forma_kernel::{FormaError, Rect};
+use forma_kernel::{CursorIcon, FormaError, Rect, ScrollPhase};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{ImeCursorRect, ImeEvent, ShellEvent, WindowId};
 use wayland_client::backend::{ObjectId, WaylandError};
@@ -19,10 +19,13 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_surface, wl_touch,
 };
 use wayland_client::{
     Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
@@ -493,6 +496,10 @@ pub(super) struct DispatchState {
     pub(super) frame_done_events: Vec<(WindowId, u32)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    touch: Option<wl_touch::WlTouch>,
+    cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pending_cursor: Option<CursorIcon>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     clock_origin: Instant,
 }
@@ -522,8 +529,23 @@ impl DispatchState {
             frame_done_events: Vec::new(),
             pointer: None,
             keyboard: None,
+            touch: None,
+            cursor_shape_manager: None,
+            cursor_shape_device: None,
+            pending_cursor: None,
             text_input: None,
             clock_origin: Instant::now(),
+        }
+    }
+
+    fn apply_pending_cursor(&self) {
+        if let (Some(cursor), Some(device), Some(_focus), Some(serial)) = (
+            self.pending_cursor,
+            self.cursor_shape_device.as_ref(),
+            self.seat_state.pointer_focus(),
+            self.seat_state.pointer_enter_serial(),
+        ) {
+            device.set_shape(serial, map_wayland_cursor_shape(cursor));
         }
     }
 
@@ -788,10 +810,20 @@ impl Dispatch<wl_seat::WlSeat, ()> for DispatchState {
         {
             if caps.contains(wl_seat::Capability::Pointer) {
                 if state.pointer.is_none() {
-                    state.pointer = Some(seat.get_pointer(qh, ()));
+                    let ptr = seat.get_pointer(qh, ());
+                    if let Some(mgr) = state.cursor_shape_manager.as_ref() {
+                        state.cursor_shape_device = Some(mgr.get_pointer(&ptr, qh, ()));
+                    }
+                    state.pointer = Some(ptr);
                 }
-            } else if let Some(pointer) = state.pointer.take() {
-                pointer.release();
+            } else {
+                if let Some(dev) = state.cursor_shape_device.take() {
+                    dev.destroy();
+                }
+                if let Some(pointer) = state.pointer.take() {
+                    pointer.release();
+                }
+                state.seat_state.clear_pointer_serial();
             }
 
             if caps.contains(wl_seat::Capability::Keyboard) {
@@ -800,6 +832,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for DispatchState {
                 }
             } else if let Some(keyboard) = state.keyboard.take() {
                 keyboard.release();
+            }
+
+            if caps.contains(wl_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
+                }
+            } else {
+                if let Some(touch) = state.touch.take() {
+                    touch.release();
+                }
+                state.seat_state.clear_touches();
             }
         }
     }
@@ -824,10 +867,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
             } => {
                 state.clipboard_state.set_last_input_serial(serial);
                 if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                    state.seat_state.set_pointer_enter_serial(serial);
                     let ev = state
                         .seat_state
                         .on_pointer_enter(win_id, surface_x, surface_y);
                     state.native_events.push(ev);
+                    state.apply_pending_cursor();
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
@@ -855,7 +900,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 if pressed {
                     state.last_grab_serial = serial;
                 }
-                if let Some(ev) = state.seat_state.on_pointer_button(button, pressed) {
+                if let Some(ev) = state
+                    .seat_state
+                    .on_pointer_button_sample(button, pressed, 0)
+                {
                     state.native_events.push(ev);
                 }
             }
@@ -864,13 +912,84 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 value,
                 ..
             } => {
-                let is_vertical = matches!(axis, wl_pointer::Axis::VerticalScroll);
-                if let Some(ev) = state.seat_state.on_pointer_axis(is_vertical, value) {
+                let (dx, dy) = match axis {
+                    wl_pointer::Axis::VerticalScroll => (0.0, value),
+                    wl_pointer::Axis::HorizontalScroll => (value, 0.0),
+                    _ => (0.0, 0.0),
+                };
+                if (dx != 0.0 || dy != 0.0)
+                    && let Some(ev) =
+                        state
+                            .seat_state
+                            .on_pointer_axis_2d(dx, dy, ScrollPhase::Update)
+                {
                     state.native_events.push(ev);
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for DispatchState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                    let ev = state.seat_state.on_touch_down(win_id, id, x, y);
+                    state.native_events.push(ev);
+                }
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                if let Some(ev) = state.seat_state.on_touch_motion(id, x, y) {
+                    state.native_events.push(ev);
+                }
+            }
+            wl_touch::Event::Up { id, .. } => {
+                if let Some(ev) = state.seat_state.on_touch_up(id) {
+                    state.native_events.push(ev);
+                }
+            }
+            wl_touch::Event::Cancel => {
+                state
+                    .native_events
+                    .extend(state.seat_state.on_touch_cancel());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        _event: wp_cursor_shape_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ()> for DispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_cursor_shape_device_v1::WpCursorShapeDeviceV1,
+        _event: wp_cursor_shape_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -1416,6 +1535,10 @@ impl WaylandClient {
         if let (Some(seat_proxy), Some(mgr)) = (seat.as_ref(), text_input_manager.as_ref()) {
             state.text_input = Some(mgr.get_text_input(seat_proxy, &qh, ()));
         }
+        let cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1> =
+            globals.bind(&qh, 1..=1, ()).ok();
+        let has_cursor_shape = cursor_shape_manager.is_some();
+        state.cursor_shape_manager = cursor_shape_manager;
         let data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager> =
             globals.bind(&qh, 1..=3, ()).ok();
         let data_device = match (seat.as_ref(), data_device_manager.as_ref()) {
@@ -1459,6 +1582,7 @@ impl WaylandClient {
             decoration_manager: decoration_manager.is_some(),
             fractional_scale: fractional_scale_manager.is_some(),
             viewporter: viewporter.is_some(),
+            cursor_shape: has_cursor_shape,
             decoration_mode: state.decoration_mode,
             logical_width: 0,
             logical_height: 0,
@@ -2185,6 +2309,19 @@ impl WaylandClient {
         }
     }
 
+    pub(super) fn set_cursor(&mut self, cursor: CursorIcon) -> Result<(), FormaError> {
+        if self.state.cursor_shape_manager.is_none() {
+            return Err(forma_runtime::capability_denied(
+                "cursor",
+                "wp_cursor_shape_manager_v1 not advertised by Wayland compositor",
+            ));
+        }
+        self.state.pending_cursor = Some(cursor);
+        self.state.apply_pending_cursor();
+        let _ = self.conn.flush();
+        Ok(())
+    }
+
     pub(super) fn dispatch_nonblocking(&mut self) -> Result<(), FormaError> {
         if let Err(err) = self.queue.dispatch_pending(&mut self.state)
             && is_fatal_dispatch_error(&err)
@@ -2264,6 +2401,15 @@ impl Drop for WaylandClient {
         if let Some(text_input_mgr) = self.text_input_manager.take() {
             text_input_mgr.destroy();
         }
+        if let Some(dev) = self.state.cursor_shape_device.take() {
+            dev.destroy();
+        }
+        if let Some(mgr) = self.state.cursor_shape_manager.take() {
+            mgr.destroy();
+        }
+        if let Some(touch) = self.state.touch.take() {
+            touch.release();
+        }
         if let Some(pointer) = self.state.pointer.take() {
             pointer.release();
         }
@@ -2287,6 +2433,20 @@ impl Drop for WaylandClient {
         self.state.output_object_to_name.clear();
         self.wm_base.destroy();
         let _ = self.conn.flush();
+    }
+}
+
+const fn map_wayland_cursor_shape(cursor: CursorIcon) -> wp_cursor_shape_device_v1::Shape {
+    match cursor {
+        CursorIcon::Default => wp_cursor_shape_device_v1::Shape::Default,
+        CursorIcon::Pointer => wp_cursor_shape_device_v1::Shape::Pointer,
+        CursorIcon::Text => wp_cursor_shape_device_v1::Shape::Text,
+        CursorIcon::Move => wp_cursor_shape_device_v1::Shape::Move,
+        CursorIcon::Grab => wp_cursor_shape_device_v1::Shape::Grab,
+        CursorIcon::Grabbing => wp_cursor_shape_device_v1::Shape::Grabbing,
+        CursorIcon::NotAllowed => wp_cursor_shape_device_v1::Shape::NotAllowed,
+        CursorIcon::ResizeHorizontal => wp_cursor_shape_device_v1::Shape::EwResize,
+        CursorIcon::ResizeVertical => wp_cursor_shape_device_v1::Shape::NsResize,
     }
 }
 

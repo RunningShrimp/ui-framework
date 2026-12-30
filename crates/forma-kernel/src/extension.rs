@@ -838,6 +838,13 @@ pub trait OsShellBridge: Send + Sync {
             reason: String::from("file dialog capability denied on this platform"),
         })
     }
+    /// Sync native OS cursor icon (`SPEC-V4-04-R1`); unsupported platforms return `CapabilityDenied`.
+    fn set_cursor(&self, _cursor: crate::events::CursorIcon) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("cursor"),
+            reason: String::from("cursor icon not supported on this platform"),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

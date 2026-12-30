@@ -354,6 +354,7 @@ impl FrameEngine {
 
     /// 取消指定指针跟踪(供 `UiCommandExecutor::DragOp::Cancel` 复用)。
     pub(crate) fn cancel_pointer_event(&mut self, pointer_id: u32) {
+        let _ = self.input.take_captured(pointer_id);
         self.input.arena.cancel_pointer(pointer_id);
     }
     /// 取走自上次读取以来积攒的全部手势结果。

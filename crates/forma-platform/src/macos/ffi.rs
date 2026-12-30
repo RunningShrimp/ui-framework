@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use forma_kernel::{
-    CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
-    PixelBuffer, PointerButton,
+    CommandItem, CommandTree, CursorIcon, FileDialogRequest, FilePickerRequest, FormaError,
+    KeyModifiers, PixelBuffer, PointerButton, PointerKind, ScrollPhase,
 };
 use forma_runtime::{AxAction, ImeCursorRect, ImeEvent};
 use objc2::AllocAnyThread;
@@ -23,11 +23,11 @@ use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-    NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSTextInputClient,
-    NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSBitmapFormat, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
+    NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPasteboard,
+    NSPasteboardTypeString, NSTextInputClient, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -1328,8 +1328,70 @@ pub(crate) fn event_point(event: &NSEvent) -> (f32, f32) {
     (p.x as f32, p.y as f32)
 }
 
-pub(crate) fn event_scroll_y(event: &NSEvent) -> f32 {
-    event.scrollingDeltaY() as f32
+pub(crate) fn event_scroll_x(event: &NSEvent) -> f32 {
+    -(event.scrollingDeltaX() as f32)
+}
+
+pub(crate) fn event_scroll_y_canonical(event: &NSEvent) -> f32 {
+    -(event.scrollingDeltaY() as f32)
+}
+
+pub(crate) fn event_scroll_phase(event: &NSEvent) -> ScrollPhase {
+    let momentum = event.momentumPhase();
+    if momentum != NSEventPhase::None {
+        return ScrollPhase::Momentum;
+    }
+    let phase = event.phase();
+    if phase.contains(NSEventPhase::Began) {
+        ScrollPhase::Begin
+    } else if phase.contains(NSEventPhase::Ended) || phase.contains(NSEventPhase::Cancelled) {
+        ScrollPhase::End
+    } else {
+        ScrollPhase::Update
+    }
+}
+
+pub(crate) fn event_pressure(event: &NSEvent) -> f32 {
+    event.pressure()
+}
+
+pub(crate) fn event_tilt(event: &NSEvent) -> (f32, f32) {
+    let t = event.tilt();
+    ((t.x as f32) * 90.0, (t.y as f32) * 90.0)
+}
+
+pub(crate) fn event_rotation(event: &NSEvent) -> f32 {
+    event.rotation()
+}
+
+pub(crate) fn event_pointer_kind(event: &NSEvent) -> PointerKind {
+    match event.subtype() {
+        NSEventSubtype::TabletPoint | NSEventSubtype::TabletProximity => PointerKind::Pen,
+        _ => PointerKind::Mouse,
+    }
+}
+
+pub(crate) fn event_buttons_mask() -> u16 {
+    NSEvent::pressedMouseButtons() as u16
+}
+
+/// Applies the platform `NSCursor` on the main thread (`SPEC-V4-04-R1`).
+pub(crate) fn set_cursor(_mtm: MainThreadMarker, cursor: CursorIcon) {
+    let ns_cursor = match cursor {
+        CursorIcon::Default => NSCursor::arrowCursor(),
+        CursorIcon::Pointer => NSCursor::pointingHandCursor(),
+        CursorIcon::Text => NSCursor::IBeamCursor(),
+        CursorIcon::Move => NSCursor::crosshairCursor(),
+        CursorIcon::Grab => NSCursor::openHandCursor(),
+        CursorIcon::Grabbing => NSCursor::closedHandCursor(),
+        CursorIcon::NotAllowed => NSCursor::operationNotAllowedCursor(),
+        // `columnResizeCursor`/`rowResizeCursor` require macOS 15+; keep legacy selectors for older targets.
+        #[allow(deprecated)]
+        CursorIcon::ResizeHorizontal => NSCursor::resizeLeftRightCursor(),
+        #[allow(deprecated)]
+        CursorIcon::ResizeVertical => NSCursor::resizeUpDownCursor(),
+    };
+    ns_cursor.set();
 }
 
 pub(crate) fn event_key_chars(event: &NSEvent) -> Option<String> {

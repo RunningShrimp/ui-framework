@@ -94,6 +94,13 @@ impl FrameEngine {
             }
         }
         if self
+            .last_pointer_hit
+            .is_some_and(|hit| removed.get(hit).is_some())
+        {
+            self.last_pointer_hit = None;
+            self.active_cursor = CursorKind::Default;
+        }
+        if self
             .last_layout_root
             .is_some_and(|r| removed.get(r).is_some())
         {
@@ -274,6 +281,11 @@ impl FrameEngine {
             None => {
                 self.cursors.remove(node);
             }
+        }
+        if let Some(hit) = self.last_pointer_hit
+            && self.is_node_within_subtree(hit, node)
+        {
+            self.active_cursor = self.effective_cursor(hit);
         }
     }
 

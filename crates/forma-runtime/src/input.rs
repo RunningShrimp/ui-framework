@@ -259,12 +259,29 @@ fn in_edge_zone(
     viewport_w: f32,
     viewport_h: f32,
 ) -> bool {
-    let zone = zone_dp.max(0.0);
+    if !start.x.is_finite() || !start.y.is_finite() {
+        return false;
+    }
+    let zone = if zone_dp.is_finite() {
+        zone_dp.max(0.0)
+    } else {
+        return false;
+    };
     match edge {
-        Edge::Leading => (0.0..=zone).contains(&start.x),
-        Edge::Trailing => ((viewport_w - zone).max(0.0)..=viewport_w).contains(&start.x),
-        Edge::Top => (0.0..=zone).contains(&start.y),
-        Edge::Bottom => ((viewport_h - zone).max(0.0)..=viewport_h).contains(&start.y),
+        Edge::Leading => {
+            viewport_w.is_finite() && viewport_w > 0.0 && (0.0..=zone).contains(&start.x)
+        }
+        Edge::Trailing => {
+            viewport_w.is_finite()
+                && viewport_w > 0.0
+                && ((viewport_w - zone).max(0.0)..=viewport_w).contains(&start.x)
+        }
+        Edge::Top => viewport_h.is_finite() && viewport_h > 0.0 && (0.0..=zone).contains(&start.y),
+        Edge::Bottom => {
+            viewport_h.is_finite()
+                && viewport_h > 0.0
+                && ((viewport_h - zone).max(0.0)..=viewport_h).contains(&start.y)
+        }
     }
 }
 
@@ -275,6 +292,7 @@ pub struct GestureArena {
     pointers: BTreeMap<u32, PointerTrack>,
     last_tap: NodeTable<(u64, Point<f32>)>,
     pinch_state: Option<PinchState>,
+    viewport_w: Option<f32>,
     viewport_h: f32,
 }
 
@@ -285,9 +303,19 @@ impl GestureArena {
         Self::default()
     }
 
-    /// 同步视口尺寸(供 `Edge::Bottom` 等边缘区判定使用)。
-    pub fn set_viewport(&mut self, _width: f32, height: f32) {
-        self.viewport_h = height.max(0.0);
+    /// 同步视口尺寸(供 `Edge::Leading`/`Trailing`/`Top`/`Bottom` 边缘区判定使用)。
+    /// `viewport_w` 以 `Option<f32>` 存储，显式 `0.0` 不会回退到 `feed_pointer` 入参。
+    pub fn set_viewport(&mut self, width: f32, height: f32) {
+        self.viewport_w = Some(if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        });
+        self.viewport_h = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
     }
 
     /// 判断节点是否登记了至少一个手势绑定。
@@ -410,6 +438,7 @@ impl GestureArena {
                 }
 
                 // 评估目标节点绑定的手势树。
+                let effective_vw = self.viewport_w.unwrap_or(viewport_w);
                 let viewport_h = self.viewport_h;
                 if let Some(node) = target_node
                     && let Some(bindings) = self.bindings.get(node).cloned()
@@ -417,7 +446,7 @@ impl GestureArena {
                 {
                     let mut phase = GestureEvalPhase::Move {
                         now_ns,
-                        viewport_w,
+                        viewport_w: effective_vw,
                         viewport_h,
                     };
                     for (idx, binding) in bindings.iter().enumerate() {
@@ -533,8 +562,15 @@ impl GestureArena {
         self.pointers.get(&pointer_id).and_then(|t| t.target)
     }
 
-    /// 取消指定指针跟踪(如浮层外部点击关闭时防止遗留拖拽状态)。
-    pub(crate) fn cancel_pointer(&mut self, pointer_id: u32) {
+    /// 指定指针自身是否正处于活跃拖拽态（避免多指下误受其他指针拖拽影响）。
+    pub(crate) fn is_pointer_dragging(&self, pointer_id: u32) -> bool {
+        self.pointers
+            .get(&pointer_id)
+            .is_some_and(|track| track.drag_active)
+    }
+
+    /// 取消指定指针跟踪(如浮层外部点击关闭或系统 `PointerCancel` 时防止遗留拖拽状态)。
+    pub fn cancel_pointer(&mut self, pointer_id: u32) {
         self.pointers.remove(&pointer_id);
         if self.pointers.len() < 2 {
             self.pinch_state = None;
@@ -891,8 +927,8 @@ pub(crate) fn expand_hit_slop(rect: Rect, min_hit_px: f32) -> Rect {
 /// 输入路由器状态。
 #[derive(Default)]
 pub(crate) struct InputRouter {
-    /// 最近一次 `PointerDown` 捕获的目标(用于 `PointerUp` 合成 `Click`)。
-    pub(crate) captured_target: Option<NodeId>,
+    /// 按 `pointer_id` 跟踪的 `PointerDown` 捕获目标(用于 `PointerUp` 合成 `Click` 与多指独立取消)。
+    pub(crate) captured_targets: BTreeMap<u32, NodeId>,
     /// 统一手势竞技场(取代独立 `drag_state: Option<DragSession>`)。
     pub(crate) arena: GestureArena,
 }
@@ -902,11 +938,22 @@ impl InputRouter {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn captured(&self, pointer_id: u32) -> Option<NodeId> {
+        self.captured_targets.get(&pointer_id).copied()
+    }
+
+    pub(crate) fn set_captured(&mut self, pointer_id: u32, node: NodeId) {
+        self.captured_targets.insert(pointer_id, node);
+    }
+
+    pub(crate) fn take_captured(&mut self, pointer_id: u32) -> Option<NodeId> {
+        self.captured_targets.remove(&pointer_id)
+    }
+
     /// 如果捕获目标或手势绑定/活跃拖拽落于已卸载子树中,清除状态。
     pub(crate) fn clear_if_captured(&mut self, node: NodeId) {
-        if self.captured_target == Some(node) {
-            self.captured_target = None;
-        }
+        self.captured_targets.retain(|_, target| *target != node);
         self.arena.remove_node(node);
     }
 
@@ -1914,5 +1961,178 @@ mod tests {
             neg_out.is_empty(),
             "negative coord must not trigger Edge::Leading, got {neg_out:?}"
         );
+    }
+
+    #[test]
+    fn gesture_arena_multitouch_cancel_preserves_active_pointer() {
+        let mut arena = GestureArena::new();
+        arena.set_viewport(390.0, 844.0);
+        let node = NodeId {
+            index: 21,
+            generation: 0,
+        };
+        arena.register(
+            node,
+            GestureBinding {
+                gesture: Gesture::Drag {
+                    axis: GestureAxis::Free,
+                    threshold_dp: Some(4.0),
+                },
+                fallback: None,
+            },
+        );
+
+        arena.feed_pointer(
+            1,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 20.0, y: 20.0 },
+            0,
+            DRAG_THRESHOLD_FINE_DP,
+            390.0,
+        );
+        let (begin_out, _) = arena.feed_pointer(
+            1,
+            EventType::PointerMove,
+            Some(node),
+            Point { x: 40.0, y: 20.0 },
+            16_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            390.0,
+        );
+        assert!(begin_out.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag {
+                node: n,
+                phase: GesturePhase::Began,
+                ..
+            } if *n == node
+        )));
+
+        arena.feed_pointer(
+            2,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 100.0, y: 100.0 },
+            20_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            390.0,
+        );
+        arena.cancel_pointer(2);
+
+        assert!(
+            arena.is_dragging(node),
+            "canceling pointer 2 must keep pointer 1 dragging"
+        );
+        let (delta_node, delta) = arena.active_drag_delta().expect("pointer 1 drag delta");
+        assert_eq!(delta_node, node);
+        assert!((delta.x - 20.0).abs() < f32::EPSILON);
+
+        let (changed_out, _) = arena.feed_pointer(
+            1,
+            EventType::PointerMove,
+            Some(node),
+            Point { x: 55.0, y: 20.0 },
+            32_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            390.0,
+        );
+        assert!(changed_out.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag {
+                node: n,
+                phase: GesturePhase::Changed,
+                ..
+            } if *n == node
+        )));
+
+        let (end_out, suppress) = arena.feed_pointer(
+            1,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 55.0, y: 20.0 },
+            48_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            390.0,
+        );
+        assert!(suppress);
+        assert!(end_out.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag {
+                node: n,
+                phase: GesturePhase::Ended,
+                ..
+            } if *n == node
+        )));
+    }
+
+    #[test]
+    fn gesture_arena_edge_threshold_tracks_viewport_width() {
+        let mut arena = GestureArena::new();
+        let node = NodeId {
+            index: 22,
+            generation: 0,
+        };
+        arena.register(
+            node,
+            GestureBinding {
+                gesture: Gesture::EdgeSwipe {
+                    edge: Edge::Trailing,
+                    zone_dp: EDGE_SWIPE_ZONE_DP,
+                },
+                fallback: None,
+            },
+        );
+
+        let probe = |arena: &mut GestureArena, start_x: f32, stale_vw: f32| -> bool {
+            arena.feed_pointer(
+                1,
+                EventType::PointerDown,
+                Some(node),
+                Point {
+                    x: start_x,
+                    y: 100.0,
+                },
+                0,
+                DRAG_THRESHOLD_FINE_DP,
+                stale_vw,
+            );
+            let (out, _) = arena.feed_pointer(
+                1,
+                EventType::PointerMove,
+                Some(node),
+                Point {
+                    x: start_x - 30.0,
+                    y: 100.0,
+                },
+                16_000_000,
+                DRAG_THRESHOLD_FINE_DP,
+                stale_vw,
+            );
+            arena.cancel_pointer(1);
+            out.iter().any(|o| {
+                matches!(
+                    o,
+                    GestureOutcome::EdgeSwipe {
+                        edge: Edge::Trailing,
+                        ..
+                    }
+                )
+            })
+        };
+
+        // At width 390, trailing zone is [366, 390] even if a stale 1280 is passed to feed_pointer.
+        arena.set_viewport(390.0, 844.0);
+        assert!(probe(&mut arena, 380.0, 1280.0));
+        assert!(!probe(&mut arena, 360.0, 1280.0));
+
+        // At width 1280, trailing zone shifts to [1256, 1280].
+        arena.set_viewport(1280.0, 844.0);
+        assert!(!probe(&mut arena, 380.0, 390.0));
+        assert!(probe(&mut arena, 1265.0, 390.0));
+
+        // Explicit viewport width 0.0 must never fall back to feed_pointer's width arg.
+        arena.set_viewport(0.0, 844.0);
+        assert!(!probe(&mut arena, 0.0, 400.0));
     }
 }

@@ -161,6 +161,19 @@ pub trait Surface {
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities::NONE
     }
+
+    /// Update native OS cursor shape for `id` (`SPEC-V4-04-R1`).
+    /// Unsupported platforms MUST return [`FormaError::CapabilityDenied`].
+    fn set_cursor(
+        &mut self,
+        _id: WindowId,
+        _cursor: forma_kernel::CursorIcon,
+    ) -> Result<(), FormaError> {
+        Err(crate::platform::capability_denied(
+            "cursor",
+            "cursor shape not supported on this platform",
+        ))
+    }
 }
 
 /// 把壳层事件应用到引擎;返回 `true` 表示宿主应退出事件泵(关闭请求)。

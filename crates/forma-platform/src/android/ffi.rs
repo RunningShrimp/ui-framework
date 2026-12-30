@@ -186,11 +186,10 @@ pub(crate) fn drain_input_queue(
                 event = ptr::null_mut();
                 continue;
             }
-            let translated = translate_event(event.cast_const(), id, map_key);
-            let handled = i32::from(translated.is_some());
-            if let Some(native) = translated {
-                out.push(native);
-            }
+            let mut translated = Vec::new();
+            translate_events(event.cast_const(), id, map_key, &mut translated);
+            let handled = i32::from(!translated.is_empty());
+            out.extend(translated);
             unsafe { AInputQueue_finishEvent(q, event, handled) };
         }
         event = ptr::null_mut();
@@ -345,39 +344,117 @@ pub(crate) fn blit_rows(
     Ok(())
 }
 
-/// 把一个 `AInputEvent` 翻译为 `Option<NativeEvent>`(未知按键返回 `None`)。
-fn translate_event(
+/// Translates an `AInputEvent` into one or more lossless multimodal `NativeEvent`s.
+fn translate_events(
     event: *const AInputEvent,
     id: WindowId,
     map_key: fn(i32) -> Option<forma_runtime::native::NativeKey>,
-) -> Option<NativeEvent> {
+    out: &mut Vec<NativeEvent>,
+) {
     if event.is_null() {
-        return None;
+        return;
     }
-    // SAFETY: `event` 由 `AInputQueue_getEvent` 返回且未 `finishEvent`。
+    // SAFETY: `event` originates from `AInputQueue_getEvent` before `finishEvent`; every
+    // pointer index passed to `AMotionEvent_get*` is bounds-checked against `pointer_count`.
     unsafe {
         let event_type = AInputEvent_getType(event);
         if event_type == AINPUT_EVENT_TYPE_MOTION {
-            let action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-            let x = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, 0);
-            let y = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, 0);
+            let raw_action = AMotionEvent_getAction(event);
+            let action = raw_action & AMOTION_EVENT_ACTION_MASK;
+            let count = AMotionEvent_getPointerCount(event);
+            if count == 0 {
+                return;
+            }
+            let push_sample = |idx: usize, ev_type: forma_kernel::EventType, out: &mut Vec<_>| {
+                let pointer_id = AMotionEvent_getPointerId(event, idx).max(0) as u32;
+                let tool = AMotionEvent_getToolType(event, idx);
+                let kind = match tool {
+                    AINPUT_TOOL_TYPE_STYLUS | AINPUT_TOOL_TYPE_ERASER => {
+                        forma_kernel::PointerKind::Pen
+                    }
+                    AINPUT_TOOL_TYPE_MOUSE => forma_kernel::PointerKind::Mouse,
+                    _ => forma_kernel::PointerKind::Touch,
+                };
+                let tilt_rad = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_TILT, idx);
+                let orient_rad =
+                    AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_ORIENTATION, idx);
+                let tilt_deg = tilt_rad.to_degrees();
+                let sample = forma_kernel::PointerSample {
+                    pointer_id,
+                    kind,
+                    button: if ev_type == forma_kernel::EventType::PointerMove {
+                        None
+                    } else {
+                        Some(forma_kernel::MouseButton::Primary)
+                    },
+                    buttons_mask: if ev_type == forma_kernel::EventType::PointerUp {
+                        0
+                    } else {
+                        0x01
+                    },
+                    x: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_X, idx),
+                    y: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Y, idx),
+                    pressure: AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_PRESSURE, idx),
+                    tilt_x: tilt_deg * orient_rad.sin(),
+                    tilt_y: tilt_deg * orient_rad.cos(),
+                    twist: orient_rad.to_degrees(),
+                }
+                .sanitized();
+                out.push(NativeEvent::Pointer {
+                    id,
+                    event_type: ev_type,
+                    sample,
+                    modifiers: forma_kernel::Modifiers::NONE,
+                });
+            };
             match action {
-                AMOTION_EVENT_ACTION_DOWN => Some(NativeEvent::PointerPressed { id, x, y }),
-                AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved { id, x, y }),
-                AMOTION_EVENT_ACTION_UP => Some(NativeEvent::PointerReleased { id, x, y }),
-                _ => None,
+                AMOTION_EVENT_ACTION_DOWN | AMOTION_EVENT_ACTION_POINTER_DOWN => {
+                    let idx = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    if idx < count {
+                        push_sample(idx, forma_kernel::EventType::PointerDown, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_UP | AMOTION_EVENT_ACTION_POINTER_UP => {
+                    let idx = ((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                        >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT)
+                        as usize;
+                    if idx < count {
+                        push_sample(idx, forma_kernel::EventType::PointerUp, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_MOVE => {
+                    for idx in 0..count {
+                        push_sample(idx, forma_kernel::EventType::PointerMove, out);
+                    }
+                }
+                AMOTION_EVENT_ACTION_CANCEL => {
+                    for idx in 0..count {
+                        let pointer_id = AMotionEvent_getPointerId(event, idx).max(0) as u32;
+                        out.push(NativeEvent::PointerCancel { id, pointer_id });
+                    }
+                }
+                _ => {}
             }
         } else if event_type == AINPUT_EVENT_TYPE_KEY {
             let action = AKeyEvent_getAction(event);
-            if action == AKEY_EVENT_ACTION_DOWN {
-                let key = map_key(AKeyEvent_getKeyCode(event))?;
-                let shift = AKeyEvent_getMetaState(event) & 1 != 0;
-                Some(NativeEvent::KeyPressed { id, key, shift })
-            } else {
-                None
+            if action == AKEY_EVENT_ACTION_DOWN
+                && let Some(key) = map_key(AKeyEvent_getKeyCode(event))
+            {
+                let meta = AKeyEvent_getMetaState(event);
+                out.push(NativeEvent::Key {
+                    id,
+                    key,
+                    pressed: true,
+                    modifiers: forma_kernel::Modifiers {
+                        shift: (meta & 1) != 0,
+                        alt: (meta & 2) != 0,
+                        ctrl: (meta & 0x1000) != 0,
+                        meta: (meta & 0x1_0000) != 0,
+                    },
+                });
             }
-        } else {
-            None
         }
     }
 }
@@ -402,10 +479,32 @@ pub const AMOTION_EVENT_ACTION_DOWN: c_int = 0;
 pub const AMOTION_EVENT_ACTION_UP: c_int = 1;
 /// `AMOTION_EVENT_ACTION_MOVE`。
 pub const AMOTION_EVENT_ACTION_MOVE: c_int = 2;
+/// `AMOTION_EVENT_ACTION_CANCEL`。
+pub const AMOTION_EVENT_ACTION_CANCEL: c_int = 3;
+/// `AMOTION_EVENT_ACTION_POINTER_DOWN`。
+pub const AMOTION_EVENT_ACTION_POINTER_DOWN: c_int = 5;
+/// `AMOTION_EVENT_ACTION_POINTER_UP`。
+pub const AMOTION_EVENT_ACTION_POINTER_UP: c_int = 6;
+/// `AMOTION_EVENT_ACTION_POINTER_INDEX_MASK`。
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_MASK: c_int = 0xFF00;
+/// `AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT`。
+pub const AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT: c_int = 8;
 /// `AMOTION_EVENT_AXIS_X`。
 pub const AMOTION_EVENT_AXIS_X: c_int = 0;
 /// `AMOTION_EVENT_AXIS_Y`。
 pub const AMOTION_EVENT_AXIS_Y: c_int = 1;
+/// `AMOTION_EVENT_AXIS_PRESSURE`。
+pub const AMOTION_EVENT_AXIS_PRESSURE: c_int = 2;
+/// `AMOTION_EVENT_AXIS_ORIENTATION`。
+pub const AMOTION_EVENT_AXIS_ORIENTATION: c_int = 8;
+/// `AMOTION_EVENT_AXIS_TILT`。
+pub const AMOTION_EVENT_AXIS_TILT: c_int = 25;
+/// `AMOTION_TOOL_TYPE_STYLUS`。
+pub const AINPUT_TOOL_TYPE_STYLUS: c_int = 2;
+/// `AMOTION_TOOL_TYPE_MOUSE`。
+pub const AINPUT_TOOL_TYPE_MOUSE: c_int = 3;
+/// `AMOTION_TOOL_TYPE_ERASER`。
+pub const AINPUT_TOOL_TYPE_ERASER: c_int = 4;
 /// `AKEY_EVENT_ACTION_DOWN`。
 pub const AKEY_EVENT_ACTION_DOWN: c_int = 0;
 
@@ -471,9 +570,15 @@ unsafe extern "C" {
     );
     /// 事件类型(KEY/MOTION)。
     pub fn AInputEvent_getType(event: *const AInputEvent) -> c_int;
-    /// 动作掩码后的动作(DOWN/UP/MOVE)。
+    /// 动作掩码后的动作(DOWN/UP/MOVE/CANCEL/POINTER_DOWN/POINTER_UP)。
     pub fn AMotionEvent_getAction(event: *const AInputEvent) -> c_int;
-    /// 轴值(取 X/Y 坐标)。
+    /// 当前事件携带的活跃指针数量。
+    pub fn AMotionEvent_getPointerCount(event: *const AInputEvent) -> usize;
+    /// 指定索引的稳定指针 ID。
+    pub fn AMotionEvent_getPointerId(event: *const AInputEvent, pointer_index: usize) -> c_int;
+    /// 指定索引的输入工具类型(手指/手写笔/鼠标/橡皮擦)。
+    pub fn AMotionEvent_getToolType(event: *const AInputEvent, pointer_index: usize) -> c_int;
+    /// 轴值(取 X/Y/PRESSURE/ORIENTATION/TILT)。
     pub fn AMotionEvent_getAxisValue(
         event: *const AInputEvent,
         axis: c_int,

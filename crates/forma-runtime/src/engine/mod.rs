@@ -18,11 +18,11 @@ use std::time::Instant;
 
 use forma_design::{MotionPhysicsTable, Theme};
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
-    FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
-    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome,
-    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier, SurfaceRole,
-    TouchBatch, VirtualClock, run_layout_passes,
+    AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, CursorIcon, EventBus,
+    EventType, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
+    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, Modifiers, NodeArena, NodeId, NodeTable, PassOutcome,
+    PointerButton, PointerSample, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RiskTier,
+    ScrollDelta, SurfaceRole, TouchBatch, UiEvent, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -216,6 +216,33 @@ pub enum ExtendedEngineInput {
         node_id: NodeId,
         /// 语义动作。
         action: AxAction,
+    },
+    /// 无损多模态指针/触控/手写笔事件（`SPEC-V4-04-R1`）。
+    PointerEvent {
+        /// 指针事件类型。
+        event_type: EventType,
+        /// 完整指针采样。
+        sample: PointerSample,
+        /// 4 位结构化修饰键快照。
+        modifiers: Modifiers,
+        /// 输入来源。
+        source: InputSource,
+    },
+    /// 系统取消指定指针跟踪（不合成 `PointerUp`/`Click`）。
+    CancelPointer {
+        /// 被取消的指针 ID。
+        pointer_id: u32,
+    },
+    /// 无损双轴滚动/动量阶段事件（`+dx` 向右、`+dy` 向下）。
+    Scroll {
+        /// 视口坐标(逻辑 px)。
+        at: Point<f32>,
+        /// 双轴增量与阶段。
+        delta: ScrollDelta,
+        /// 4 位结构化修饰键快照。
+        modifiers: Modifiers,
+        /// 输入来源。
+        source: InputSource,
     },
 }
 
@@ -445,6 +472,10 @@ pub struct FrameEngine {
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
+    last_pointer_sample: Option<PointerSample>,
+    last_scroll_delta: Option<ScrollDelta>,
+    last_pointer_hit: Option<NodeId>,
+    active_cursor: CursorIcon,
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
     active_touches: TouchBatch,
     last_ime_cursor_rect: Option<ImeCursorRect>,
@@ -503,6 +534,10 @@ impl FrameEngine {
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
+            last_pointer_sample: None,
+            last_scroll_delta: None,
+            last_pointer_hit: None,
+            active_cursor: CursorIcon::Default,
             pending_pointer_buttons: Vec::new(),
             active_touches: TouchBatch::new(),
             last_ime_cursor_rect: None,
@@ -715,6 +750,21 @@ impl FrameEngine {
     pub fn last_pointer_button(&self) -> Option<PointerButton> {
         self.last_pointer_button
     }
+    /// 最近一次无损多模态指针采样。
+    #[must_use]
+    pub fn last_pointer_sample(&self) -> Option<PointerSample> {
+        self.last_pointer_sample
+    }
+    /// 最近一次无损双轴滚动增量与阶段。
+    #[must_use]
+    pub fn last_scroll_delta(&self) -> Option<ScrollDelta> {
+        self.last_scroll_delta
+    }
+    /// 当前悬停命中的有效 OS 光标图标（`SPEC-V4-04-R1`）。
+    #[must_use]
+    pub fn active_cursor(&self) -> CursorIcon {
+        self.active_cursor
+    }
     /// 排空非主键/显式按键指针事件队列 `(hit_target, button, event_type, at)`（如右键菜单触发）。
     pub fn drain_pointer_button_events(
         &mut self,
@@ -827,7 +877,7 @@ impl FrameEngine {
             }
         }
     }
-    /// 带基础输入与扩展输入队列驱动一帧(零破坏并行入口,SPEC-V3-02-R1/R2/R4)。
+    /// 带基础输入与扩展输入队列驱动一帧(在 P0 守卫内执行全部扩展输入,SPEC-V3-02/V4-04)。
     pub fn tick_with_extended_inputs(
         &mut self,
         graph: &ReactiveGraph,
@@ -835,85 +885,19 @@ impl FrameEngine {
         inputs: &[EngineInput],
         extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
-        let mut combined = inputs.to_vec();
-        for item in extended {
-            match item {
-                ExtendedEngineInput::Key {
-                    key,
-                    key_name,
-                    modifiers,
-                    pressed,
-                    source,
-                } => {
-                    self.last_key_modifiers = *modifiers;
-                    if let Some(name) = key_name.as_deref() {
-                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
-                    }
-                    let resolved_key =
-                        (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
-                    if let Some(k) = resolved_key {
-                        combined.push(EngineInput {
-                            event_type: if *pressed {
-                                EventType::KeyDown
-                            } else {
-                                EventType::KeyUp
-                            },
-                            source: *source,
-                            at: Point { x: 0.0, y: 0.0 },
-                            delta: 0.0,
-                            key: Some(k),
-                            shift: modifiers.contains(KeyModifiers::SHIFT),
-                        });
-                    }
-                }
-                ExtendedEngineInput::Pointer {
-                    event_type,
-                    button,
-                    at,
-                    source,
-                } => {
-                    self.last_pointer_button = Some(*button);
-                    if *button == PointerButton::Primary {
-                        combined.push(EngineInput {
-                            event_type: *event_type,
-                            source: *source,
-                            at: *at,
-                            delta: 0.0,
-                            key: None,
-                            shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
-                        });
-                    } else {
-                        // Preserve non-primary button events (e.g. Secondary right-click) with hit target.
-                        let hit = self.hit_test_scrolled(root, *at).ok().flatten();
-                        self.pending_pointer_buttons
-                            .push((hit, *button, *event_type, *at));
-                    }
-                }
-                ExtendedEngineInput::Touch(batch) => {
-                    self.active_touches = *batch;
-                }
-                ExtendedEngineInput::ImePreedit {
-                    text,
-                    cursor_utf16: _,
-                } => {
-                    if text.is_empty() {
-                        let _ = self.cancel_composition_to_focus();
-                    } else {
-                        let _ = self.update_composition_to_focus(text);
-                    }
-                }
-                ExtendedEngineInput::ImeCommit { text } => {
-                    if !self.commit_composition_to_focus(text) && self.begin_composition_to_focus()
-                    {
-                        let _ = self.commit_composition_to_focus(text);
-                    }
-                }
-                ExtendedEngineInput::SemanticAction { node_id, action } => {
-                    let _ = self.apply_semantic_action(root, *node_id, action.clone())?;
-                }
+        self.scheduler.begin_frame()?;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_frame_with_extended(graph, root, inputs, extended)
+        }));
+        graph.set_write_guard(None);
+        self.scheduler.end_frame();
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                self.scene.mark_structure_dirty();
+                std::panic::resume_unwind(payload);
             }
         }
-        self.tick_with_inputs(graph, root, &combined)
     }
 
     /// 帧生命周期控制:检查是否允许进入新帧(供单元测试验证守卫)。
@@ -985,7 +969,7 @@ impl FrameEngine {
     ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_frame(graph, root, inputs)
+            self.run_frame_with_extended(graph, root, inputs, &[])
         }));
         graph.set_write_guard(None);
         self.scheduler.end_frame();
@@ -1001,7 +985,7 @@ impl FrameEngine {
 
     /// 取消指定指针的捕获与手势竞技场跟踪;若任一状态被清除则返回 `true`。
     pub fn cancel_pointer(&mut self, pointer_id: u32) -> bool {
-        let cleared_capture = self.input.captured_target.take().is_some();
+        let cleared_capture = self.input.take_captured(pointer_id).is_some();
         let cleared_arena = self
             .input
             .arena
@@ -1011,21 +995,17 @@ impl FrameEngine {
         cleared_capture || cleared_arena
     }
 
-    /// 丢弃指针 0 捕获与手势跟踪状态。
-    fn clear_pointer_zero(&mut self) {
-        let _ = self.cancel_pointer(0);
-    }
-
-    /// P0 统一投递指针 0 事件到手势竞技场并追加待处理结果。
-    fn feed_p0_gesture(
+    /// P0 统一投递指定指针事件到手势竞技场并追加待处理结果。
+    fn feed_gesture(
         &mut self,
+        pointer_id: u32,
         event_type: EventType,
         target: Option<NodeId>,
         at: Point<f32>,
         drag_threshold: f32,
     ) -> bool {
         let (outcomes, suppress) = self.input.arena.feed_pointer(
-            0,
+            pointer_id,
             event_type,
             target,
             at,
@@ -1035,6 +1015,124 @@ impl FrameEngine {
         );
         self.pending_gesture_outcomes.extend(outcomes);
         suppress
+    }
+
+    /// 路由单条带显式 `pointer_id` 的 P0 指针事件;返回 `None` 表示被模态浮层/遮罩拦截。
+    fn route_p0_pointer(
+        &mut self,
+        root: NodeId,
+        pointer_id: u32,
+        event_type: EventType,
+        at: Point<f32>,
+        drag_threshold: f32,
+    ) -> Result<Option<(Option<NodeId>, NodeId, bool)>, FormaError> {
+        let hit = self.hit_test_scrolled(root, at)?;
+        match event_type {
+            EventType::PointerDown => {
+                if let Some(top) = self.overlay_stack.last().copied()
+                    && (top.dismiss_on_outside || top.modal_scrim)
+                    && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
+                {
+                    if top.dismiss_on_outside {
+                        let _ = self.pop_overlay();
+                    }
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                if self.blocked_by_modal_scrim(hit) {
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                if let Some(h) = hit {
+                    self.input.set_captured(pointer_id, h);
+                } else {
+                    let _ = self.input.take_captured(pointer_id);
+                }
+                let gesture_target = self.resolve_gesture_target(hit);
+                self.feed_gesture(
+                    pointer_id,
+                    EventType::PointerDown,
+                    gesture_target,
+                    at,
+                    drag_threshold,
+                );
+                Ok(Some((
+                    hit,
+                    hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                    false,
+                )))
+            }
+            EventType::PointerMove => {
+                self.last_pointer_hit = hit;
+                self.active_cursor = hit.map_or(CursorIcon::Default, |n| self.effective_cursor(n));
+                if let Some(locked) = self.input.arena.captured_pointer_target(pointer_id) {
+                    if self.blocked_by_modal_scrim(Some(locked)) {
+                        let _ = self.cancel_pointer(pointer_id);
+                        return Ok(None);
+                    }
+                    self.feed_gesture(
+                        pointer_id,
+                        EventType::PointerMove,
+                        Some(locked),
+                        at,
+                        drag_threshold,
+                    );
+                    Ok(Some((Some(locked), locked, false)))
+                } else if self.blocked_by_modal_scrim(hit) {
+                    Ok(None)
+                } else {
+                    Ok(Some((
+                        hit,
+                        hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                        false,
+                    )))
+                }
+            }
+            EventType::PointerUp => {
+                let locked = self.input.arena.captured_pointer_target(pointer_id);
+                let locked_allowed = locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
+                if !locked_allowed && self.blocked_by_modal_scrim(hit) {
+                    let _ = self.cancel_pointer(pointer_id);
+                    return Ok(None);
+                }
+                let was_dragging_before = self.input.arena.is_pointer_dragging(pointer_id);
+                let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
+                let suppress = self.feed_gesture(
+                    pointer_id,
+                    EventType::PointerUp,
+                    up_target,
+                    at,
+                    drag_threshold,
+                );
+                if was_dragging_before
+                    && let Some(drag_target) = locked
+                    && locked_allowed
+                {
+                    let hit_out = (!self.blocked_by_modal_scrim(hit)).then_some(hit).flatten();
+                    Ok(Some((hit_out, drag_target, suppress)))
+                } else if let Some(target) = hit {
+                    if self.blocked_by_modal_scrim(hit) {
+                        let _ = self.input.take_captured(pointer_id);
+                        return Ok(None);
+                    }
+                    Ok(Some((Some(target), target, suppress)))
+                } else {
+                    let _ = self.input.take_captured(pointer_id);
+                    Ok(None)
+                }
+            }
+            EventType::Wheel | EventType::Click => {
+                if self.blocked_by_modal_scrim(hit) {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    hit,
+                    hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                    false,
+                )))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// 处理单条 P0 输入;返回 `None` 表示事件被模态浮层/遮罩拦截吞掉。
@@ -1050,107 +1148,7 @@ impl FrameEngine {
             | EventType::PointerMove
             | EventType::Click
             | EventType::Wheel => {
-                let hit = self.hit_test_scrolled(root, input.at)?;
-                match input.event_type {
-                    EventType::PointerDown => {
-                        if let Some(top) = self.overlay_stack.last().copied()
-                            && (top.dismiss_on_outside || top.modal_scrim)
-                            && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
-                        {
-                            if top.dismiss_on_outside {
-                                let _ = self.pop_overlay();
-                            }
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        if self.blocked_by_modal_scrim(hit) {
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        self.input.captured_target = hit;
-                        let gesture_target = self.resolve_gesture_target(hit);
-                        self.feed_p0_gesture(
-                            EventType::PointerDown,
-                            gesture_target,
-                            input.at,
-                            drag_threshold,
-                        );
-                        Ok(Some((
-                            hit,
-                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                            false,
-                        )))
-                    }
-                    EventType::PointerMove => {
-                        if let Some(locked) = self.input.arena.captured_pointer_target(0) {
-                            if self.blocked_by_modal_scrim(Some(locked)) {
-                                self.clear_pointer_zero();
-                                return Ok(None);
-                            }
-                            self.feed_p0_gesture(
-                                EventType::PointerMove,
-                                Some(locked),
-                                input.at,
-                                drag_threshold,
-                            );
-                            Ok(Some((Some(locked), locked, false)))
-                        } else if self.blocked_by_modal_scrim(hit) {
-                            Ok(None)
-                        } else {
-                            Ok(Some((
-                                hit,
-                                hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                                false,
-                            )))
-                        }
-                    }
-                    EventType::PointerUp => {
-                        let locked = self.input.arena.captured_pointer_target(0);
-                        let locked_allowed =
-                            locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
-                        if !locked_allowed && self.blocked_by_modal_scrim(hit) {
-                            self.clear_pointer_zero();
-                            return Ok(None);
-                        }
-                        let was_dragging_before = self.input.arena.active_drag_delta().is_some();
-                        let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
-                        let suppress = self.feed_p0_gesture(
-                            EventType::PointerUp,
-                            up_target,
-                            input.at,
-                            drag_threshold,
-                        );
-                        if was_dragging_before
-                            && let Some(drag_target) = locked
-                            && locked_allowed
-                        {
-                            let hit_out =
-                                (!self.blocked_by_modal_scrim(hit)).then_some(hit).flatten();
-                            Ok(Some((hit_out, drag_target, suppress)))
-                        } else if let Some(target) = hit {
-                            if self.blocked_by_modal_scrim(hit) {
-                                self.input.captured_target = None;
-                                return Ok(None);
-                            }
-                            Ok(Some((Some(target), target, suppress)))
-                        } else {
-                            self.input.captured_target = None;
-                            Ok(None)
-                        }
-                    }
-                    // Block Wheel and direct Click behind active modal scrim.
-                    EventType::Wheel | EventType::Click => {
-                        if self.blocked_by_modal_scrim(hit) {
-                            return Ok(None);
-                        }
-                        Ok(Some((
-                            hit,
-                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
-                            false,
-                        )))
-                    }
-                    _ => Ok(None),
-                }
+                self.route_p0_pointer(root, 0, input.event_type, input.at, drag_threshold)
             }
             EventType::KeyDown => {
                 // 解析 Escape 真实目标以避免 run_frame 与 apply_key_action 双重派发 KeyDown。
@@ -1172,64 +1170,282 @@ impl FrameEngine {
         }
     }
 
-    fn run_frame(
+    fn dispatch_legacy_p0_input(
+        &mut self,
+        root: NodeId,
+        input: &EngineInput,
+        drag_threshold: f32,
+    ) -> Result<(), FormaError> {
+        let Some((hit_target, dispatch_target, suppress_click)) =
+            self.route_p0_input(root, input, drag_threshold)?
+        else {
+            return Ok(());
+        };
+        self.bus.dispatch(
+            &self.scene.tree,
+            input.event_type,
+            input.source,
+            dispatch_target,
+        )?;
+        if input.event_type == EventType::PointerUp {
+            let captured = self.input.take_captured(0);
+            if let Some(hit) = hit_target
+                && captured == Some(hit)
+                && !suppress_click
+            {
+                self.bus
+                    .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
+            }
+        }
+        if input.event_type == EventType::Wheel
+            && let Some(hit) = hit_target
+        {
+            self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
+        }
+        if input.event_type == EventType::KeyDown {
+            match input.key {
+                Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
+                    self.apply_key_action(root, input)?;
+                }
+                Some(
+                    k @ (Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Home
+                    | Key::End
+                    | Key::Backspace
+                    | Key::Delete),
+                ) => {
+                    self.apply_text_key_to_focus(k, input.shift);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_touch_batch(
+        &mut self,
+        root: NodeId,
+        batch: TouchBatch,
+        drag_threshold: f32,
+    ) -> Result<(), FormaError> {
+        let prev = self.active_touches;
+        // 1. Lifted touches (present in prev, absent in batch): lift only that pointer_id.
+        for idx in 0..prev.len() {
+            let Some(pt) = prev.get(idx) else {
+                continue;
+            };
+            let still_down = (0..batch.len()).any(|j| batch.get(j).is_some_and(|n| n.id == pt.id));
+            if !still_down {
+                let target = self.input.arena.captured_pointer_target(pt.id);
+                let _ = self.feed_gesture(
+                    pt.id,
+                    EventType::PointerUp,
+                    target,
+                    Point { x: pt.x, y: pt.y },
+                    drag_threshold,
+                );
+                let _ = self.input.take_captured(pt.id);
+            }
+        }
+        // 2. Added & continuing touches.
+        for idx in 0..batch.len() {
+            let Some(pt) = batch.get(idx) else {
+                continue;
+            };
+            let at = Point { x: pt.x, y: pt.y };
+            let existed = (0..prev.len()).any(|j| prev.get(j).is_some_and(|p| p.id == pt.id));
+            if existed {
+                let target = self.input.arena.captured_pointer_target(pt.id);
+                let _ =
+                    self.feed_gesture(pt.id, EventType::PointerMove, target, at, drag_threshold);
+            } else {
+                let hit = self.hit_test_scrolled(root, at)?;
+                if !self.blocked_by_modal_scrim(hit) {
+                    if let Some(h) = hit {
+                        self.input.set_captured(pt.id, h);
+                    }
+                    let gesture_target = self.resolve_gesture_target(hit);
+                    let _ = self.feed_gesture(
+                        pt.id,
+                        EventType::PointerDown,
+                        gesture_target,
+                        at,
+                        drag_threshold,
+                    );
+                }
+            }
+        }
+        self.active_touches = batch;
+        Ok(())
+    }
+
+    fn run_frame_with_extended(
         &mut self,
         graph: &ReactiveGraph,
         root: NodeId,
         inputs: &[EngineInput],
+        extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
         self.blocked_actions = 0;
         let mut stamps = [0u64; 9];
         stamps[0] = (self.telemetry_clock)();
 
-        // P0:输入派发(逆绘制序命中;活跃 modal_scrim 拦截后方指针事件)。
+        // P0:输入派发(逆绘制序命中;活跃 modal_scrim 拦截后方指针事件;扩展输入同在 P0 内执行)。
         let drag_threshold = self.current_drag_threshold();
         self.input
             .arena
             .set_viewport(self.viewport.width, self.viewport.height);
         for input in inputs {
-            let Some((hit_target, dispatch_target, suppress_click)) =
-                self.route_p0_input(root, input, drag_threshold)?
-            else {
-                continue;
-            };
-            self.bus.dispatch(
-                &self.scene.tree,
-                input.event_type,
-                input.source,
-                dispatch_target,
-            )?;
-            if input.event_type == EventType::PointerUp {
-                let captured = self.input.captured_target.take();
-                if let Some(hit) = hit_target
-                    && captured == Some(hit)
-                    && !suppress_click
-                {
-                    self.bus
-                        .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
+            self.dispatch_legacy_p0_input(root, input, drag_threshold)?;
+        }
+        for item in extended {
+            match item {
+                ExtendedEngineInput::Key {
+                    key,
+                    key_name,
+                    modifiers,
+                    pressed,
+                    source,
+                } => {
+                    self.last_key_modifiers = *modifiers;
+                    if let Some(name) = key_name.as_deref() {
+                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
+                    }
+                    let resolved_key =
+                        (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
+                    if let Some(k) = resolved_key {
+                        let eng = EngineInput {
+                            event_type: if *pressed {
+                                EventType::KeyDown
+                            } else {
+                                EventType::KeyUp
+                            },
+                            source: *source,
+                            at: Point { x: 0.0, y: 0.0 },
+                            delta: 0.0,
+                            key: Some(k),
+                            shift: modifiers.contains(KeyModifiers::SHIFT),
+                        };
+                        self.dispatch_legacy_p0_input(root, &eng, drag_threshold)?;
+                    }
                 }
-            }
-            if input.event_type == EventType::Wheel
-                && let Some(hit) = hit_target
-            {
-                self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
-            }
-            if input.event_type == EventType::KeyDown {
-                match input.key {
-                    Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
-                        self.apply_key_action(root, input)?;
+                ExtendedEngineInput::Pointer {
+                    event_type,
+                    button,
+                    at,
+                    source,
+                } => {
+                    self.last_pointer_button = Some(*button);
+                    if *button == PointerButton::Primary {
+                        let eng = EngineInput {
+                            event_type: *event_type,
+                            source: *source,
+                            at: *at,
+                            delta: 0.0,
+                            key: None,
+                            shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
+                        };
+                        self.dispatch_legacy_p0_input(root, &eng, drag_threshold)?;
+                    } else {
+                        let hit = self.hit_test_scrolled(root, *at).ok().flatten();
+                        self.pending_pointer_buttons
+                            .push((hit, *button, *event_type, *at));
                     }
-                    Some(
-                        k @ (Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::Home
-                        | Key::End
-                        | Key::Backspace
-                        | Key::Delete),
-                    ) => {
-                        self.apply_text_key_to_focus(k, input.shift);
+                }
+                ExtendedEngineInput::PointerEvent {
+                    event_type,
+                    sample,
+                    modifiers,
+                    source,
+                } => {
+                    let clean = sample.sanitized();
+                    self.last_pointer_sample = Some(clean);
+                    if let Some(button) = clean.button {
+                        self.last_pointer_button = Some(button);
                     }
-                    _ => {}
+                    self.last_key_modifiers = (*modifiers).into();
+                    let at = Point {
+                        x: clean.x,
+                        y: clean.y,
+                    };
+                    let Some((hit_target, dispatch_target, suppress_click)) = self
+                        .route_p0_pointer(
+                            root,
+                            clean.pointer_id,
+                            *event_type,
+                            at,
+                            drag_threshold,
+                        )?
+                    else {
+                        continue;
+                    };
+                    let ui_event = UiEvent::new(*event_type, *source)
+                        .with_pointer_sample(clean)
+                        .with_modifiers(*modifiers);
+                    self.bus
+                        .dispatch_event(&self.scene.tree, ui_event, dispatch_target)?;
+                    if *event_type == EventType::PointerUp {
+                        let captured = self.input.take_captured(clean.pointer_id);
+                        if let Some(hit) = hit_target
+                            && captured == Some(hit)
+                            && !suppress_click
+                        {
+                            let click = UiEvent::new(EventType::Click, *source)
+                                .with_pointer_sample(clean)
+                                .with_modifiers(*modifiers);
+                            self.bus.dispatch_event(&self.scene.tree, click, hit)?;
+                        }
+                    }
+                }
+                ExtendedEngineInput::CancelPointer { pointer_id } => {
+                    let _ = self.cancel_pointer(*pointer_id);
+                }
+                ExtendedEngineInput::Scroll {
+                    at,
+                    delta,
+                    modifiers,
+                    source,
+                } => {
+                    self.last_scroll_delta = Some(*delta);
+                    self.last_key_modifiers = (*modifiers).into();
+                    let hit = self.hit_test_scrolled(root, *at)?;
+                    if self.blocked_by_modal_scrim(hit) {
+                        continue;
+                    }
+                    let dispatch_target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
+                    let wheel = UiEvent::new(EventType::Wheel, *source)
+                        .with_scroll_delta(*delta)
+                        .with_modifiers(*modifiers);
+                    self.bus
+                        .dispatch_event(&self.scene.tree, wheel, dispatch_target)?;
+                    if let Some(h) = hit
+                        && delta.dy != 0.0
+                    {
+                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?;
+                    }
+                }
+                ExtendedEngineInput::Touch(batch) => {
+                    self.apply_touch_batch(root, *batch, drag_threshold)?;
+                }
+                ExtendedEngineInput::ImePreedit {
+                    text,
+                    cursor_utf16: _,
+                } => {
+                    if text.is_empty() {
+                        let _ = self.cancel_composition_to_focus();
+                    } else {
+                        let _ = self.update_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::ImeCommit { text } => {
+                    if !self.commit_composition_to_focus(text) && self.begin_composition_to_focus()
+                    {
+                        let _ = self.commit_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::SemanticAction { node_id, action } => {
+                    let _ = self.apply_semantic_action(root, *node_id, action.clone())?;
                 }
             }
         }

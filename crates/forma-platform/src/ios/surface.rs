@@ -139,6 +139,67 @@ impl IosSurface {
             .push_native(NativeEvent::PointerReleased { id, x, y });
     }
 
+    /// 宿主投递无损多模态指针/触控/Apple Pencil 采样(`SPEC-V4-04-R1`)。
+    pub fn push_pointer_sample(
+        &mut self,
+        id: WindowId,
+        event_type: forma_kernel::EventType,
+        sample: forma_kernel::PointerSample,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !self.is_active_open(id) {
+            return;
+        }
+        self.core.push_native(NativeEvent::Pointer {
+            id,
+            event_type,
+            sample: sample.sanitized(),
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损双轴滚动/动量阶段事件(`SPEC-V4-04-R1`)。
+    pub fn push_scroll(
+        &mut self,
+        id: WindowId,
+        x: f32,
+        y: f32,
+        delta: forma_kernel::ScrollDelta,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !x.is_finite() || !y.is_finite() || !self.is_active_open(id) {
+            return;
+        }
+        self.core.push_native(NativeEvent::Scroll {
+            id,
+            x,
+            y,
+            delta,
+            modifiers,
+        });
+    }
+
+    /// 宿主投递无损 4 修饰键键盘事件(`SPEC-V4-04-R1`)。
+    pub fn push_key_multimodal(
+        &mut self,
+        id: WindowId,
+        usage: u32,
+        pressed: bool,
+        modifiers: forma_kernel::Modifiers,
+    ) {
+        if !self.is_active_open(id) {
+            return;
+        }
+        if let Some(key) = map_ios_key(usage) {
+            self.core.push_native(NativeEvent::Key {
+                id,
+                key,
+                pressed,
+                modifiers,
+            });
+        }
+    }
+
     /// `UITextInput` 文本提交(忽略空文本与未知/已关闭窗口)。
     pub fn push_text_input(&mut self, id: WindowId, text: &str) {
         if !text.is_empty() && self.is_active_open(id) {
@@ -1022,5 +1083,14 @@ mod tests {
                 height: 8.0,
             })
         );
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CURSOR)
+        );
+        assert!(matches!(
+            surface.set_cursor(second, forma_kernel::CursorIcon::Pointer),
+            Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
+        ));
     }
 }

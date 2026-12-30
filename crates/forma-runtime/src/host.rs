@@ -16,14 +16,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, CommandId, EventType, FormaError, InputSource, Key, NodeId, OsShellBridge,
-    ReactiveContext, ReactiveGraph, Rect, VirtualClock, WindowChromeSpec,
+    AccessKitTreeUpdate, CommandId, CursorIcon, EventType, FormaError, InputSource, Key,
+    MouseButton, NodeId, OsShellBridge, PointerSample, ReactiveContext, ReactiveGraph, Rect,
+    ScrollDelta, ScrollPhase, VirtualClock, WindowChromeSpec,
 };
 use forma_layout::{Point, Size};
 
 use crate::command::{CommandContext, CommandRegistry, PayloadValue};
 use crate::compute::ComputePool;
-use crate::engine::{EngineInput, FrameEngine};
+use crate::engine::{ExtendedEngineInput, FrameEngine};
 use crate::hitl::HitlLedger;
 use crate::platform::{ImeEvent, Modifiers, PlatformEvent, PointerKind, WindowEvent};
 use crate::present::{PresentFrame, PresentTarget};
@@ -82,6 +83,7 @@ struct HostedWindow {
     scale_factor: f32,
     dirty: bool,
     last_ime: Option<Rect>,
+    last_cursor: CursorIcon,
     last_pointer: Point<f32>,
 }
 
@@ -234,6 +236,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 scale_factor,
                 dirty: true,
                 last_ime: None,
+                last_cursor: CursorIcon::Default,
                 last_pointer: Point { x: 0.0, y: 0.0 },
             },
         );
@@ -326,7 +329,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
         dt_seconds: f32,
     ) -> Result<(usize, bool), FormaError> {
         let mut closing: Vec<WindowId> = Vec::new();
-        let mut pending_inputs: BTreeMap<WindowId, Vec<EngineInput>> = BTreeMap::new();
+        let mut pending_extended: BTreeMap<WindowId, Vec<ExtendedEngineInput>> = BTreeMap::new();
         for (wid, event) in self.reactor.last_events() {
             match event {
                 PlatformEvent::Window(WindowEvent::CloseRequested) => {
@@ -387,61 +390,108 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                             win.dirty = true;
                         }
                         if let Some(key) = key {
-                            pending_inputs.entry(*wid).or_default().push(EngineInput {
-                                event_type: if *pressed {
-                                    EventType::KeyDown
-                                } else {
-                                    EventType::KeyUp
+                            let mods = forma_kernel::Modifiers::from(*modifiers);
+                            pending_extended.entry(*wid).or_default().push(
+                                ExtendedEngineInput::Key {
+                                    key: Some(*key),
+                                    key_name: None,
+                                    modifiers: mods.into(),
+                                    pressed: *pressed,
+                                    source: InputSource::Human,
                                 },
-                                source: InputSource::Human,
-                                at: Point { x: 0.0, y: 0.0 },
-                                delta: 0.0,
-                                key: Some(*key),
-                                shift: modifiers.contains(Modifiers::SHIFT),
-                            });
+                            );
                             win.dirty = true;
                         }
                     }
                 }
-                PlatformEvent::Pointer { kind, x, y, .. } => {
+                PlatformEvent::Pointer {
+                    id: pointer_id,
+                    kind,
+                    button,
+                    x,
+                    y,
+                    ..
+                } => {
                     if let Some(win) = self.windows.get_mut(wid) {
                         let at = Point { x: *x, y: *y };
                         win.last_pointer = at;
+                        // Ignore out-of-range u64 IDs instead of colliding with pointer 0.
+                        let Ok(pid) = u32::try_from(*pointer_id) else {
+                            continue;
+                        };
                         let event_type = match kind {
                             PointerKind::Down => Some(EventType::PointerDown),
                             PointerKind::Up => Some(EventType::PointerUp),
                             PointerKind::Move => Some(EventType::PointerMove),
-                            // Clear capture without synthesizing PointerUp, which would emit a spurious Click.
+                            // Clear capture without synthesizing PointerUp so no spurious Click fires.
                             PointerKind::Cancel => {
-                                if win.engine.cancel_pointer(0) {
+                                if win.engine.cancel_pointer(pid) {
                                     win.dirty = true;
                                 }
                                 None
                             }
                         };
                         if let Some(event_type) = event_type {
-                            pending_inputs.entry(*wid).or_default().push(EngineInput {
-                                event_type,
-                                source: InputSource::Human,
-                                at,
-                                delta: 0.0,
-                                key: None,
-                                shift: false,
-                            });
+                            let mapped_btn = match button {
+                                1 => MouseButton::Middle,
+                                2 => MouseButton::Secondary,
+                                3 => MouseButton::Back,
+                                4 => MouseButton::Forward,
+                                _ => MouseButton::Primary,
+                            };
+                            let sample = PointerSample {
+                                pointer_id: pid,
+                                kind: forma_kernel::PointerKind::Mouse,
+                                button: if matches!(
+                                    event_type,
+                                    EventType::PointerDown | EventType::PointerUp
+                                ) {
+                                    Some(mapped_btn)
+                                } else {
+                                    None
+                                },
+                                buttons_mask: if event_type == EventType::PointerDown {
+                                    1u16 << u16::from((*button).min(15))
+                                } else {
+                                    0
+                                },
+                                x: *x,
+                                y: *y,
+                                pressure: if event_type == EventType::PointerDown {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                                twist: 0.0,
+                            };
+                            pending_extended.entry(*wid).or_default().push(
+                                ExtendedEngineInput::PointerEvent {
+                                    event_type,
+                                    sample,
+                                    modifiers: forma_kernel::Modifiers::NONE,
+                                    source: InputSource::Human,
+                                },
+                            );
                             win.dirty = true;
                         }
                     }
                 }
-                PlatformEvent::Wheel { dy, .. } => {
+                PlatformEvent::Wheel { dx, dy } => {
                     if let Some(win) = self.windows.get_mut(wid) {
-                        pending_inputs.entry(*wid).or_default().push(EngineInput {
-                            event_type: EventType::Wheel,
-                            source: InputSource::Human,
-                            at: win.last_pointer,
-                            delta: *dy,
-                            key: None,
-                            shift: false,
-                        });
+                        pending_extended.entry(*wid).or_default().push(
+                            ExtendedEngineInput::Scroll {
+                                at: win.last_pointer,
+                                delta: ScrollDelta {
+                                    dx: *dx,
+                                    dy: *dy,
+                                    phase: ScrollPhase::Update,
+                                },
+                                modifiers: forma_kernel::Modifiers::NONE,
+                                source: InputSource::Human,
+                            },
+                        );
                         win.dirty = true;
                     }
                 }
@@ -465,10 +515,19 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 win.dirty = true;
             }
             if !win.dirty {
+                sync_cursor(
+                    bridge.as_ref(),
+                    &mut self.surface,
+                    id,
+                    &mut win.last_cursor,
+                    &win.engine,
+                );
                 continue;
             }
-            let inputs = pending_inputs.remove(&id).unwrap_or_default();
-            let tick = win.engine.tick_with_inputs(&win.graph, win.root, &inputs)?;
+            let extended = pending_extended.remove(&id).unwrap_or_default();
+            let tick =
+                win.engine
+                    .tick_with_extended_inputs(&win.graph, win.root, &[], &extended)?;
             win.dirty = false;
             frames_ticked = frames_ticked.saturating_add(1);
 
@@ -498,6 +557,13 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 )?;
             }
 
+            sync_cursor(
+                bridge.as_ref(),
+                &mut self.surface,
+                id,
+                &mut win.last_cursor,
+                &win.engine,
+            );
             push_ime_caret_rect(bridge.as_ref(), &mut win.last_ime, &win.engine);
             push_accesskit_update(bridge.as_ref(), &mut win.engine);
         }
@@ -639,6 +705,27 @@ fn scaled_physical_dim(logical: f32, scale: f32) -> u32 {
         0
     } else {
         scaled.round().clamp(0.0, u32::MAX as f32) as u32
+    }
+}
+
+fn sync_cursor(
+    bridge: Option<&Arc<dyn OsShellBridge>>,
+    surface: &mut impl Surface,
+    id: WindowId,
+    last_cursor: &mut CursorIcon,
+    engine: &FrameEngine,
+) {
+    let next = engine.active_cursor();
+    if next == *last_cursor {
+        return;
+    }
+    let surf_res = surface.set_cursor(id, next);
+    if let Some(bridge) = bridge {
+        let _ = bridge.set_cursor(next);
+    }
+    // Advance on success or permanent CapabilityDenied; retry on transient errors.
+    if matches!(surf_res, Ok(()) | Err(FormaError::CapabilityDenied { .. })) {
+        *last_cursor = next;
     }
 }
 
@@ -1447,5 +1534,224 @@ mod tests {
         assert_eq!(report.frames_ticked, 1);
         assert_eq!(report.elapsed_in_frame_ns, 1_500_000);
         assert!(report.exited);
+    }
+
+    struct CursorRecordingSurface {
+        inner: HeadlessShell,
+        calls: Rc<std::cell::RefCell<Vec<forma_kernel::CursorIcon>>>,
+        fail_kind: Cell<u8>, // 0 = Ok, 1 = CapabilityDenied, 2 = InvalidOperation
+    }
+
+    impl Surface for CursorRecordingSurface {
+        fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+            self.inner.open(spec)
+        }
+        fn poll(&mut self) -> Vec<ShellEvent> {
+            self.inner.poll()
+        }
+        fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+            self.inner.close(id)
+        }
+        fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
+            self.inner.set_title(id, title)
+        }
+        fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+            self.inner.request_redraw(id)
+        }
+        fn size(&self, id: WindowId) -> Option<Size<f32>> {
+            self.inner.size(id)
+        }
+        fn scale_factor(&self, id: WindowId) -> Option<f32> {
+            self.inner.scale_factor(id)
+        }
+        fn is_open(&self, id: WindowId) -> bool {
+            self.inner.is_open(id)
+        }
+        fn set_cursor(
+            &mut self,
+            _id: WindowId,
+            cursor: forma_kernel::CursorIcon,
+        ) -> Result<(), FormaError> {
+            self.calls.borrow_mut().push(cursor);
+            match self.fail_kind.get() {
+                1 => Err(crate::platform::capability_denied("cursor", "unsupported")),
+                2 => Err(FormaError::InvalidOperation {
+                    reason: "transient".to_owned(),
+                }),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    struct CursorRecordingBridge(Arc<std::sync::Mutex<Vec<forma_kernel::CursorIcon>>>);
+
+    impl OsShellBridge for CursorRecordingBridge {
+        fn sync_window_chrome(&self, _spec: &WindowChromeSpec) {}
+        fn attach_compositor_backdrop(
+            &self,
+            _region: Rect,
+            _radius: f32,
+            _material: forma_kernel::NativeBackdrop,
+        ) -> bool {
+            false
+        }
+        fn sync_global_menu_bar(&self, _commands: &forma_kernel::CommandTree) {}
+        fn open_native_file_picker(
+            &self,
+            _req: forma_kernel::FilePickerRequest,
+        ) -> forma_kernel::PickerFuture {
+            forma_kernel::PickerFuture { request_id: 0 }
+        }
+        fn update_ime_caret_rect(&self, _rect: Rect) {}
+        fn push_accesskit_update(&self, _update: &AccessKitTreeUpdate) {}
+        fn subscribe_environment_signals(&self, _sink: forma_kernel::EnvSignalSink) {}
+        fn set_cursor(&self, cursor: forma_kernel::CursorIcon) -> Result<(), FormaError> {
+            self.0.lock().unwrap().push(cursor);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn host_loop_syncs_engine_cursor_to_surface_and_bridge_with_dedup() {
+        use forma_kernel::CursorIcon;
+        use forma_layout::Dimension;
+
+        let surf_calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let bridge_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let surface = CursorRecordingSurface {
+            inner: HeadlessShell::new(),
+            calls: Rc::clone(&surf_calls),
+            fail_kind: Cell::new(0),
+        };
+        let mut host = UnifiedHostLoop::headless(surface, 0, HostLoopConfig::default()).unwrap();
+        host.set_bridge(Arc::new(CursorRecordingBridge(Arc::clone(&bridge_calls))));
+
+        let win = host.open_window(&WindowSpec::new("cur", 200, 120)).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        let root = engine.create_node();
+        let link = engine.create_node();
+        engine.insert_child(root, link, InsertPos::Append).unwrap();
+        engine.register_ax(root, Role::Generic, "root").unwrap();
+        engine.register_ax(link, Role::Link, "link").unwrap();
+        engine
+            .set_style(
+                root,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(200.0),
+                        height: Dimension::length(120.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+        engine
+            .set_style(
+                link,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(80.0),
+                        height: Dimension::length(40.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+        engine.set_cursor(link, Some(CursorIcon::Pointer));
+        let graph = ReactiveGraph::new();
+        let presented = Rc::new(Cell::new(0usize));
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(SceneDirectTarget {
+                window: win,
+                size: Size {
+                    width: 200.0,
+                    height: 120.0,
+                },
+                presented,
+            }),
+        )
+        .unwrap();
+
+        host.step_once().unwrap();
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Move,
+                button: 0,
+                x: 10.0,
+                y: 10.0,
+                scale: 1.0,
+            },
+        );
+        host.step_once().unwrap();
+        host.step_once().unwrap();
+        assert_eq!(*surf_calls.borrow(), vec![CursorIcon::Pointer]);
+        assert_eq!(*bridge_calls.lock().unwrap(), vec![CursorIcon::Pointer]);
+
+        // Changing cursor directly on engine must sync even when !win.dirty.
+        host.windows
+            .get_mut(&win)
+            .unwrap()
+            .engine
+            .set_cursor(link, Some(CursorIcon::Text));
+        host.step_once().unwrap();
+        assert_eq!(
+            *surf_calls.borrow(),
+            vec![CursorIcon::Pointer, CursorIcon::Text]
+        );
+
+        // Transient error must NOT advance last_cursor, so the next step retries.
+        host.surface.fail_kind.set(2);
+        host.windows
+            .get_mut(&win)
+            .unwrap()
+            .engine
+            .set_cursor(link, Some(CursorIcon::Grab));
+        host.step_once().unwrap();
+        host.surface.fail_kind.set(0);
+        host.step_once().unwrap();
+        assert_eq!(
+            *surf_calls.borrow(),
+            vec![
+                CursorIcon::Pointer,
+                CursorIcon::Text,
+                CursorIcon::Grab,
+                CursorIcon::Grab
+            ]
+        );
+
+        // CapabilityDenied advances last_cursor and stops per-frame retries.
+        host.surface.fail_kind.set(1);
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Move,
+                button: 0,
+                x: 190.0,
+                y: 110.0,
+                scale: 1.0,
+            },
+        );
+        host.step_once().unwrap();
+        host.step_once().unwrap();
+        assert_eq!(
+            *surf_calls.borrow(),
+            vec![
+                CursorIcon::Pointer,
+                CursorIcon::Text,
+                CursorIcon::Grab,
+                CursorIcon::Grab,
+                CursorIcon::Default
+            ]
+        );
     }
 }

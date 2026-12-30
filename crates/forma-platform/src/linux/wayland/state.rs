@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use forma_kernel::{FormaError, KeyModifiers, PointerButton, Rect};
+use forma_kernel::{
+    EventType, FormaError, KeyModifiers, Modifiers, PointerButton, PointerKind, PointerSample,
+    Rect, ScrollDelta, ScrollPhase,
+};
 use forma_runtime::native::{NativeEvent, NativeKey};
 #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
 use forma_runtime::{ImeCursorRect, ImeEvent};
@@ -588,12 +591,14 @@ impl WaylandConfigureState {
     }
 }
 
-/// `wl_seat` 指针/键盘/修饰键/按键重复状态机（将 Wayland 输入翻译为 [`ShellEvent`] / [`NativeEvent`]）。
+/// `wl_seat` 指针/键盘/触控/修饰键/按键重复状态机（将 Wayland 输入翻译为 [`ShellEvent`] / [`NativeEvent`]）。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct WaylandSeatState {
     pointer_focus: Option<WindowId>,
+    last_pointer_enter_serial: Option<u32>,
     pointer_pos: (f32, f32),
     last_pointer_button: Option<PointerButton>,
+    active_touch_ids: BTreeMap<i32, (WindowId, f32, f32)>,
     keyboard_focus: Option<WindowId>,
     modifiers: KeyModifiers,
     repeat_rate: i32,
@@ -617,8 +622,10 @@ impl WaylandSeatState {
     pub(super) const fn new() -> Self {
         Self {
             pointer_focus: None,
+            last_pointer_enter_serial: None,
             pointer_pos: (0.0, 0.0),
             last_pointer_button: None,
+            active_touch_ids: BTreeMap::new(),
             keyboard_focus: None,
             modifiers: KeyModifiers::from_bits(KeyModifiers::NONE),
             repeat_rate: DEFAULT_REPEAT_RATE,
@@ -626,6 +633,24 @@ impl WaylandSeatState {
             pressed_keys: Vec::new(),
             active_repeat: None,
         }
+    }
+
+    pub(super) fn set_pointer_enter_serial(&mut self, serial: u32) {
+        self.last_pointer_enter_serial = Some(serial);
+    }
+
+    #[must_use]
+    pub(super) const fn pointer_enter_serial(&self) -> Option<u32> {
+        self.last_pointer_enter_serial
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    #[must_use]
+    pub(super) const fn pointer_focus(&self) -> Option<WindowId> {
+        self.pointer_focus
     }
 
     pub(super) fn on_pointer_enter(&mut self, window: WindowId, x: f64, y: f64) -> NativeEvent {
@@ -641,7 +666,16 @@ impl WaylandSeatState {
     pub(super) fn on_pointer_leave(&mut self, window: WindowId) {
         if self.pointer_focus == Some(window) {
             self.pointer_focus = None;
+            self.last_pointer_enter_serial = None;
         }
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn clear_pointer_serial(&mut self) {
+        self.last_pointer_enter_serial = None;
     }
 
     pub(super) fn on_pointer_motion(&mut self, x: f64, y: f64) -> Option<NativeEvent> {
@@ -653,6 +687,7 @@ impl WaylandSeatState {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn on_pointer_button(
         &mut self,
         button_code: u32,
@@ -668,6 +703,52 @@ impl WaylandSeatState {
         })
     }
 
+    /// Multimodal pointer button emission preserving button identity and 4-modifier state.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn on_pointer_button_sample(
+        &mut self,
+        button_code: u32,
+        pressed: bool,
+        pointer_id: u32,
+    ) -> Option<NativeEvent> {
+        let button = map_wayland_pointer_button(button_code);
+        self.last_pointer_button = Some(button);
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        let bit = match button {
+            PointerButton::Primary => 0x01,
+            PointerButton::Secondary => 0x02,
+            PointerButton::Middle => 0x04,
+            PointerButton::Back => 0x08,
+            PointerButton::Forward => 0x10,
+        };
+        Some(NativeEvent::Pointer {
+            id,
+            event_type: if pressed {
+                EventType::PointerDown
+            } else {
+                EventType::PointerUp
+            },
+            sample: PointerSample {
+                pointer_id,
+                kind: PointerKind::Mouse,
+                button: Some(button),
+                buttons_mask: if pressed { bit } else { 0 },
+                x,
+                y,
+                pressure: if pressed { 1.0 } else { 0.0 },
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::from_key_modifiers(self.modifiers),
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn on_pointer_axis(&mut self, is_vertical: bool, value: f64) -> Option<NativeEvent> {
         if !is_vertical {
             return None;
@@ -680,6 +761,128 @@ impl WaylandSeatState {
             y,
             delta_y: value as f32,
         })
+    }
+
+    /// Two-axis Wayland scroll emission (`+dx` = right, `+dy` = down).
+    pub(super) fn on_pointer_axis_2d(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        phase: ScrollPhase,
+    ) -> Option<NativeEvent> {
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(NativeEvent::Scroll {
+            id,
+            x,
+            y,
+            delta: ScrollDelta {
+                dx: dx as f32,
+                dy: dy as f32,
+                phase,
+            },
+            modifiers: Modifiers::from_key_modifiers(self.modifiers),
+        })
+    }
+
+    pub(super) fn on_touch_down(
+        &mut self,
+        window: WindowId,
+        touch_id: i32,
+        x: f64,
+        y: f64,
+    ) -> NativeEvent {
+        let (px, py) = (x as f32, y as f32);
+        self.active_touch_ids.insert(touch_id, (window, px, py));
+        NativeEvent::Pointer {
+            id: window,
+            event_type: EventType::PointerDown,
+            sample: PointerSample {
+                pointer_id: touch_id.max(0) as u32,
+                kind: PointerKind::Touch,
+                button: Some(PointerButton::Primary),
+                buttons_mask: 0x01,
+                x: px,
+                y: py,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::from_key_modifiers(self.modifiers),
+        }
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn on_touch_motion(&mut self, touch_id: i32, x: f64, y: f64) -> Option<NativeEvent> {
+        let entry = self.active_touch_ids.get_mut(&touch_id)?;
+        let (px, py) = (x as f32, y as f32);
+        entry.1 = px;
+        entry.2 = py;
+        Some(NativeEvent::Pointer {
+            id: entry.0,
+            event_type: EventType::PointerMove,
+            sample: PointerSample {
+                pointer_id: touch_id.max(0) as u32,
+                kind: PointerKind::Touch,
+                button: None,
+                buttons_mask: 0x01,
+                x: px,
+                y: py,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::from_key_modifiers(self.modifiers),
+        })
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn on_touch_up(&mut self, touch_id: i32) -> Option<NativeEvent> {
+        let (id, x, y) = self.active_touch_ids.remove(&touch_id)?;
+        Some(NativeEvent::Pointer {
+            id,
+            event_type: EventType::PointerUp,
+            sample: PointerSample {
+                pointer_id: touch_id.max(0) as u32,
+                kind: PointerKind::Touch,
+                button: Some(PointerButton::Primary),
+                buttons_mask: 0,
+                x,
+                y,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+            },
+            modifiers: Modifiers::from_key_modifiers(self.modifiers),
+        })
+    }
+
+    pub(super) fn on_touch_cancel(&mut self) -> Vec<NativeEvent> {
+        let drained = std::mem::take(&mut self.active_touch_ids);
+        drained
+            .into_iter()
+            .map(|(touch_id, (id, _, _))| NativeEvent::PointerCancel {
+                id,
+                pointer_id: touch_id.max(0) as u32,
+            })
+            .collect()
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "linux-wayland")),
+        allow(dead_code)
+    )]
+    pub(super) fn clear_touches(&mut self) {
+        self.active_touch_ids.clear();
     }
 
     pub(super) fn on_keyboard_enter(&mut self, window: WindowId) -> ShellEvent {

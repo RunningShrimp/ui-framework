@@ -50,6 +50,13 @@ pub(crate) const EV_CLIENT_MESSAGE: u8 = 33;
 const CW_BACK_PIXEL: u32 = 0x0002;
 const CW_BORDER_PIXEL: u32 = 0x0008;
 const CW_EVENT_MASK: u32 = 0x0800;
+const CW_CURSOR: u32 = 1 << 14;
+
+const OP_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
+const OP_OPEN_FONT: u8 = 45;
+const OP_CLOSE_FONT: u8 = 46;
+const OP_CREATE_GLYPH_CURSOR: u8 = 94;
+const OP_FREE_CURSOR: u8 = 95;
 
 const EM_KEY_PRESS: u32 = 1 << 0;
 const EM_KEY_RELEASE: u32 = 1 << 1;
@@ -714,7 +721,6 @@ impl X11Connection {
     }
 
     /// Queries and drains any error matching `seq` after a `sync_input_focus()` barrier.
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     pub(crate) fn take_error_for_seq(&mut self, seq: u16) -> Option<X11ErrorPacket> {
         if let Some(pos) = self.pending_errors.iter().position(|e| e.sequence == seq) {
             return self.pending_errors.remove(pos);
@@ -796,6 +802,77 @@ impl X11Connection {
         req[0] = 4;
         req[2..4].copy_from_slice(&2u16.to_le_bytes());
         req[4..8].copy_from_slice(&wid.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn open_font(&mut self, fid: u32, name: &str) -> Result<u16, FormaError> {
+        let bytes = name.as_bytes();
+        let pad = pad4(bytes.len());
+        let total = 12 + bytes.len() + pad;
+        let words = u16::try_from(total / 4)
+            .map_err(|_| invalid_op("X11 OpenFont request exceeds u16 length"))?;
+        let name_len = u16::try_from(bytes.len())
+            .map_err(|_| invalid_op("X11 OpenFont name exceeds u16 length"))?;
+        let mut req = Vec::with_capacity(total);
+        req.push(OP_OPEN_FONT);
+        req.push(0);
+        req.extend_from_slice(&words.to_le_bytes());
+        req.extend_from_slice(&fid.to_le_bytes());
+        req.extend_from_slice(&name_len.to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(bytes);
+        req.resize(total, 0);
+        self.send_request(&req)
+    }
+
+    pub(crate) fn close_font(&mut self, fid: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 8];
+        req[0] = OP_CLOSE_FONT;
+        req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        req[4..8].copy_from_slice(&fid.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn create_glyph_cursor(
+        &mut self,
+        cid: u32,
+        font_id: u32,
+        glyph: u16,
+    ) -> Result<(), FormaError> {
+        let mut req = [0u8; 32];
+        req[0] = OP_CREATE_GLYPH_CURSOR;
+        req[2..4].copy_from_slice(&8u16.to_le_bytes());
+        req[4..8].copy_from_slice(&cid.to_le_bytes());
+        req[8..12].copy_from_slice(&font_id.to_le_bytes());
+        req[12..16].copy_from_slice(&font_id.to_le_bytes());
+        req[16..18].copy_from_slice(&glyph.to_le_bytes());
+        req[18..20].copy_from_slice(&glyph.saturating_add(1).to_le_bytes());
+        // Foreground black (0,0,0), background white (0xFFFF,0xFFFF,0xFFFF).
+        req[26..28].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        req[28..30].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        req[30..32].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn free_cursor(&mut self, cid: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 8];
+        req[0] = OP_FREE_CURSOR;
+        req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        req[4..8].copy_from_slice(&cid.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_window_cursor_xid(&mut self, wid: u32, cid: u32) -> Result<(), FormaError> {
+        let mut req = [0u8; 16];
+        req[0] = OP_CHANGE_WINDOW_ATTRIBUTES;
+        req[2..4].copy_from_slice(&4u16.to_le_bytes());
+        req[4..8].copy_from_slice(&wid.to_le_bytes());
+        req[8..12].copy_from_slice(&CW_CURSOR.to_le_bytes());
+        req[12..16].copy_from_slice(&cid.to_le_bytes());
         let _ = self.send_request(&req)?;
         Ok(())
     }

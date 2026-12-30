@@ -1517,3 +1517,15 @@ fn x11_drain_shm_completions_drops_only_matching_segment() {
     }
     assert_eq!(remaining, vec![(12, 0x101), (65, 0x99), (2, 0x202)]);
 }
+
+#[test]
+fn x11_horizontal_wheel_buttons_6_and_7_preserve_scroll_dx() {
+    let left = decode_x11_button(6);
+    let right = decode_x11_button(7);
+    assert_eq!(left.scroll_delta_x, Some(-32.0));
+    assert_eq!(left.scroll_delta_y, None);
+    assert!(left.ignore_release);
+    assert_eq!(right.scroll_delta_x, Some(32.0));
+    assert_eq!(right.scroll_delta_y, None);
+    assert!(right.ignore_release);
+}

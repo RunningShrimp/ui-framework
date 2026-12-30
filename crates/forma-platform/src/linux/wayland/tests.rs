@@ -1365,6 +1365,65 @@ fn key_repeat_caps_stall_burst_and_fast_forwards_without_backlog() {
 }
 
 #[test]
+fn wayland_axis_2d_enter_serial_and_touch_cancel_preserve_multimodal_state() {
+    use forma_kernel::{PointerKind, ScrollDelta, ScrollPhase};
+
+    let win = WindowId(9);
+    let mut seat = WaylandSeatState::new();
+    assert_eq!(seat.pointer_enter_serial(), None);
+
+    seat.set_pointer_enter_serial(42);
+    let _ = seat.on_pointer_enter(win, 10.0, 20.0);
+    assert_eq!(seat.pointer_enter_serial(), Some(42));
+
+    let scroll = seat
+        .on_pointer_axis_2d(-12.5, 4.0, ScrollPhase::Momentum)
+        .expect("horizontal scroll event");
+    assert_eq!(
+        scroll,
+        NativeEvent::Scroll {
+            id: win,
+            x: 10.0,
+            y: 20.0,
+            delta: ScrollDelta {
+                dx: -12.5,
+                dy: 4.0,
+                phase: ScrollPhase::Momentum,
+            },
+            modifiers: forma_kernel::Modifiers::NONE,
+        }
+    );
+
+    let down1 = seat.on_touch_down(win, 1, 12.0, 24.0);
+    let down2 = seat.on_touch_down(win, 2, 30.0, 40.0);
+    assert!(matches!(
+        down1,
+        NativeEvent::Pointer { sample, .. } if sample.pointer_id == 1 && sample.kind == PointerKind::Touch
+    ));
+    assert!(matches!(
+        down2,
+        NativeEvent::Pointer { sample, .. } if sample.pointer_id == 2 && sample.kind == PointerKind::Touch
+    ));
+    let cancelled = seat.on_touch_cancel();
+    assert_eq!(
+        cancelled,
+        vec![
+            NativeEvent::PointerCancel {
+                id: win,
+                pointer_id: 1,
+            },
+            NativeEvent::PointerCancel {
+                id: win,
+                pointer_id: 2,
+            },
+        ]
+    );
+
+    seat.on_pointer_leave(win);
+    assert_eq!(seat.pointer_enter_serial(), None);
+}
+
+#[test]
 fn key_repeat_modifier_keys_never_arm_or_disturb_active_repeat() {
     let win = WindowId(5);
     let mut seat = WaylandSeatState::new();
