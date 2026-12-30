@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, FormaError};
-use forma_platform::web::{CanvasTarget, WebEnvironmentEvent, WebSurface};
+use forma_platform::web::{CanvasTarget, WebEnvironmentEvent, WebNavigationHost, WebSurface};
 use forma_runtime::{PresentFrame, PresentTarget, ShellEvent, WindowId};
 use forma_workbench::{ThemeMode, WorkbenchApp};
 use wasm_bindgen::{JsCast, JsValue};
@@ -34,7 +34,8 @@ struct Demo {
     stage_ctx: CanvasRenderingContext2d,
     backing_w: u32,
     backing_h: u32,
-    last_hash: String,
+    nav: WebNavigationHost,
+    last_route: String,
     prefers_dark: bool,
     search_query: String,
     preedit: String,
@@ -96,20 +97,23 @@ impl Demo {
         let _ = self.surface.take_key_modifier_events();
         let _ = self.surface.take_touch_batches();
 
-        let current_hash = read_window_hash();
-        if !current_hash.is_empty() && current_hash != "#" && current_hash != self.last_hash {
+        let current_route = self.nav.current_route();
+        if let Some(fragment) = route_fragment(&current_route)
+            && fragment != self.last_route
+        {
             if let Ok(mut restored) =
-                WorkbenchApp::from_router_hash(&current_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
+                WorkbenchApp::from_router_hash(fragment, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)
             {
                 let _ = restored.set_safe_area(SafeAreaInsets::zero());
                 self.app = restored;
-                self.last_hash = self.app.router_hash();
-                if self.last_hash != current_hash {
-                    replace_window_hash(&self.last_hash);
+                self.last_route = self.app.router_hash();
+                if self.last_route != fragment {
+                    // Sandboxed iframes or file:// origins may reject replaceState; keep rendering.
+                    let _ = self.nav.replace_route(&self.last_route);
                 }
                 state_changed = true;
             } else {
-                self.last_hash = current_hash;
+                self.last_route = fragment.to_owned();
             }
         }
 
@@ -186,10 +190,11 @@ impl Demo {
                 })?;
             self.surface
                 .sync_aria_tree(self.app.shell_ax(), self.app.shell_focus())?;
-            let hash = self.app.router_hash();
-            if hash != self.last_hash {
-                replace_window_hash(&hash);
-                self.last_hash = hash;
+            let route = self.app.router_hash();
+            if route != self.last_route {
+                // Sandboxed iframes or file:// origins may reject replaceState; keep rendering.
+                let _ = self.nav.replace_route(&route);
+                self.last_route = route;
             }
             self.rendered_frames = self.rendered_frames.saturating_add(1);
         } else {
@@ -238,11 +243,12 @@ fn start_impl() -> Result<(), JsValue> {
         .dyn_into()
         .map_err(|_| JsValue::from_str("stage context is not CanvasRenderingContext2d"))?;
 
-    let initial_hash = read_window_hash();
-    let has_explicit_hash = !initial_hash.is_empty() && initial_hash != "#";
+    let nav = WebNavigationHost::attach().map_err(err)?;
+    let initial_route = nav.current_route();
+    let initial_fragment = route_fragment(&initial_route);
     let mut prefers_dark = false;
-    let app = if has_explicit_hash {
-        match WorkbenchApp::from_router_hash(&initial_hash, VIEWPORT_WIDTH, VIEWPORT_HEIGHT) {
+    let app = if let Some(fragment) = initial_fragment {
+        match WorkbenchApp::from_router_hash(fragment, VIEWPORT_WIDTH, VIEWPORT_HEIGHT) {
             Ok(mut restored) => {
                 // Keep Web platform semantics when restoring a generic hash.
                 let _ = restored.set_safe_area(SafeAreaInsets::zero());
@@ -272,9 +278,10 @@ fn start_impl() -> Result<(), JsValue> {
         )
         .map_err(err)?
     };
-    let last_hash = app.router_hash();
-    if initial_hash != last_hash {
-        replace_window_hash(&last_hash);
+    let last_route = app.router_hash();
+    if initial_fragment != Some(last_route.as_str()) {
+        // Sandboxed iframes or file:// origins may reject replaceState; keep rendering.
+        let _ = nav.replace_route(&last_route);
     }
 
     let mut demo = Demo {
@@ -285,7 +292,8 @@ fn start_impl() -> Result<(), JsValue> {
         stage_ctx,
         backing_w: backing_w.max(1),
         backing_h: backing_h.max(1),
-        last_hash,
+        nav,
+        last_route,
         prefers_dark,
         search_query: String::new(),
         preedit: String::new(),
@@ -437,18 +445,11 @@ pub fn debug_stats() -> Result<String, JsValue> {
     })
 }
 
-fn read_window_hash() -> String {
-    web_sys::window()
-        .and_then(|w| w.location().hash().ok())
-        .unwrap_or_default()
-}
-
-fn replace_window_hash(hash: &str) {
-    if let Some(window) = web_sys::window()
-        && let Ok(history) = window.history()
-    {
-        let _ = history.replace_state_with_url(&JsValue::NULL, "", Some(hash));
-    }
+fn route_fragment(route: &str) -> Option<&str> {
+    route
+        .find('#')
+        .and_then(|i| route.get(i..))
+        .filter(|f| *f != "#")
 }
 
 fn now_ms() -> f64 {

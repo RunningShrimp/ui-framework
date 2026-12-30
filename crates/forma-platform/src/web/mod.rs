@@ -14,6 +14,7 @@
 pub mod aria_mirror;
 pub mod fuic_host;
 pub mod mapping;
+pub mod navigation;
 
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
@@ -38,6 +39,7 @@ pub use web_surface::WebSurface;
 
 pub use aria_mirror::{AriaMirrorNode, build_aria_mirror, role_to_aria};
 pub use fuic_host::FuicWebHost;
+pub use navigation::{WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 

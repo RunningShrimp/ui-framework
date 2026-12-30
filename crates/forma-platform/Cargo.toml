@@ -88,6 +88,8 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window",
     "Document",
+    "History",
+    "Location",
     "HtmlCanvasElement",
     "HtmlInputElement",
     "CanvasRenderingContext2d",
