@@ -29,3 +29,8 @@ core-engine §6.2 定义四级渲染阶梯:Level 0(wgpu + vello_gpu,合成器背
 
 - **unsafe 单点扩展**:wgpu 从原生句柄建 `Surface`(`Instance::create_surface_unsafe` + `SurfaceTargetUnsafe::CoreAnimationLayer`)本身是 unsafe。为不让壳层 crate 引入 wgpu 依赖,该 unsafe 收敛在 `forma-render/src/gpu_window.rs` 的 `attach` 单个调用点——输入是平台 ffi(macOS `forma-shell-native-macos/src/ffi.rs`,ADR-008 破例区)校验过的 CAMetalLayer 指针(经 `GpuSurfaceSource{calayer_ptr: u64}` 纯数据传入)。这是 ADR-008「unsafe 仅限平台 ffi」的受控扩展:范围=一个文件一个调用点,理由=避免渲染栈依赖反注壳层,语义不变(仍只在平台层产生原始句柄)。
 - **呈现路径**:vello 0.9 无 `render_to_surface`——窗口呈现 = offscreen `render_to_texture`(Rgba8Unorm)→ `queue.copy_texture_to_texture` 到 surface 当前帧 → `present()`。此往返是 vello 上游 API 面决定的,记录为已知成本。
+
+## Wave 41 补充(CLI 默认特性,2026-12-30, Ruling 10)
+
+- `forma-cli` 的 `default` 特性启用 `gpu = ["forma-render/gpu"]`,使 `forma capture --check --backends cpu,gpu,web` 可直接调用真实 `GpuBackend` 而无需额外 `--features gpu`。
+- `forma-render` 的 `default` 特性仍保持零 GPU(`["std", "vello-cpu", "png"]`),L1/wasm/嵌入式构建零感知;`forma bench` 默认仍为 CPU-only(`gpu: false`)。

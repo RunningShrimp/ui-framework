@@ -16,6 +16,8 @@ pub use cache::ByteBudgetLru;
 #[cfg(feature = "vello-cpu")]
 pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
+pub mod glyph_atlas;
+#[cfg(feature = "vello-cpu")]
 pub mod ladder;
 
 #[cfg(feature = "gpu")]
@@ -127,7 +129,7 @@ mod cpu_backend {
         }
     }
 
-    fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
+    pub(crate) fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
         let settings = RenderSettings {
             level: Level::try_detect().unwrap_or_else(Level::baseline),
             num_threads,
@@ -137,9 +139,9 @@ mod cpu_backend {
 
     /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿 `glifo` 图集缓存。
     #[derive(Debug)]
-    struct CachedFont {
-        bytes: Arc<[u8]>,
-        blob: Blob<u8>,
+    pub(crate) struct CachedFont {
+        pub(crate) bytes: Arc<[u8]>,
+        pub(crate) blob: Blob<u8>,
     }
 
     /// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
@@ -153,6 +155,8 @@ mod cpu_backend {
         image_cache: ImageSourceCache,
         fonts: ByteBudgetLru<u64, CachedFont>,
         missing_font_count: u64,
+        deterministic_atlas: bool,
+        active_atlas_map: std::collections::BTreeMap<crate::glyph_atlas::GlyphAtlasKey, [u8; 4]>,
     }
 
     /// Vello CPU 无头后端。
@@ -190,10 +194,56 @@ mod cpu_backend {
                     image_cache: ImageSourceCache::default(),
                     fonts: ByteBudgetLru::new(font_budget_bytes),
                     missing_font_count: 0,
+                    deterministic_atlas: false,
+                    active_atlas_map: std::collections::BTreeMap::new(),
                 }),
                 frames: 0,
                 texture_counters: forma_kernel::ExternalTextureCounters::new(),
             }
+        }
+
+        /// Enable or disable strictly history-independent glyph atlas packing (`SPEC-V4-06-R3`).
+        pub fn set_deterministic_atlas(&mut self, enabled: bool) {
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if enabled && !scratch.deterministic_atlas {
+                // Drop any prior non-deterministic atlas state immediately.
+                scratch.resources = Resources::new();
+                scratch.active_atlas_map.clear();
+            }
+            scratch.deterministic_atlas = enabled;
+        }
+
+        /// Whether strictly history-independent glyph atlas packing is enabled (`SPEC-V4-06-R3`).
+        #[must_use]
+        pub fn deterministic_atlas(&self) -> bool {
+            self.scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deterministic_atlas
+        }
+
+        /// Build an owned snapshot of the active glyph atlas packed in canonical sorted key order.
+        ///
+        /// # Errors
+        /// Returns [`FormaError::InvalidOperation`] if `width`/`height` is zero or the atlas overflows.
+        pub fn glyph_atlas_snapshot(
+            &mut self,
+            width: u16,
+            height: u16,
+        ) -> Result<crate::glyph_atlas::GlyphAtlasSnapshot, FormaError> {
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::glyph_atlas::build_snapshot(
+                &scratch.active_atlas_map,
+                &mut scratch.fonts,
+                width,
+                height,
+            )
         }
 
         /// Snapshot of CPU readback / external texture counters (`SPEC-V4-06-AC2`).
@@ -561,6 +611,32 @@ mod cpu_backend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
             scratch.ctx.reset();
+            let frame_map =
+                crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
+            if scratch.deterministic_atlas {
+                if !frame_map.keys().eq(scratch.active_atlas_map.keys()) {
+                    scratch.resources = Resources::new();
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &frame_map,
+                    );
+                    scratch.active_atlas_map = frame_map;
+                }
+            } else {
+                let unseen: std::collections::BTreeMap<_, _> = frame_map
+                    .into_iter()
+                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
+                    .collect();
+                if !unseen.is_empty() {
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &unseen,
+                    );
+                    scratch.active_atlas_map.extend(unseen);
+                }
+            }
             let mut transform_stack: Vec<Affine> = Vec::new();
             let mut draw_calls = 0u32;
             let mut rendered_any = false;
@@ -671,10 +747,39 @@ mod cpu_backend {
             if damage_touches_layer_or_blur(&frame.items, &regions) {
                 return self.draw(frame);
             }
+            let frame_map = {
+                let scratch = self
+                    .scratch
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let map = crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
+                if scratch.deterministic_atlas && !map.keys().eq(scratch.active_atlas_map.keys()) {
+                    None
+                } else {
+                    Some(map)
+                }
+            };
+            let Some(frame_map) = frame_map else {
+                return self.draw(frame);
+            };
             let scratch = self
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !scratch.deterministic_atlas {
+                let unseen: std::collections::BTreeMap<_, _> = frame_map
+                    .into_iter()
+                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
+                    .collect();
+                if !unseen.is_empty() {
+                    crate::glyph_atlas::preheat_resources(
+                        &mut scratch.resources,
+                        &mut scratch.fonts,
+                        &unseen,
+                    );
+                    scratch.active_atlas_map.extend(unseen);
+                }
+            }
             let mut draw_calls = 0u32;
             let mut d_ctx = scratch.damage_ctx.take();
             let mut d_pix = scratch.damage_pixmap.take();
@@ -1419,7 +1524,7 @@ mod cpu_backend {
         )
     }
 
-    #[cfg(all(test, feature = "gpu"))]
+    #[cfg(all(test, feature = "vello-cpu"))]
     pub(crate) use tests::build_test_colr_font;
 
     #[cfg(all(test, feature = "vello-cpu"))]
@@ -3227,3 +3332,8 @@ pub use common::composite_native_view_preview;
 pub use cpu_backend::{CpuBackend, gpu_env_requested, make_backend, make_backend_named};
 #[cfg(all(feature = "vello-cpu", feature = "png"))]
 pub use cpu_backend::{decode_png, encode_png};
+#[cfg(feature = "vello-cpu")]
+pub use glyph_atlas::{
+    GlyphAtlasKey, GlyphAtlasSnapshot, MAX_CACHED_FONT_SIZE, PackedGlyphSlot, SUBPIXEL_BITMAP,
+    SUBPIXEL_COLR,
+};

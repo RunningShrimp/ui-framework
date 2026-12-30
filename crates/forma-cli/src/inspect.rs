@@ -170,6 +170,24 @@ fn build_controls_story(engine: &mut FrameEngine) -> Result<NodeId, FormaError> 
     Ok(mounted.root)
 }
 
+/// Build and tick an explicit in-process story on a fresh `FrameEngine` with `backend` attached
+/// before the initial tick so fonts and scenes are registered onto the real backend.
+pub(crate) fn build_story_with_backend(
+    id: &str,
+    items: usize,
+    backend: Box<dyn forma_kernel::RenderBackend>,
+) -> Result<(FrameEngine, NodeId), FormaError> {
+    let mut engine = FrameEngine::new(Size {
+        width: VIEWPORT_W,
+        height: VIEWPORT_H,
+    });
+    engine.set_backend(backend);
+    let root = build_story_on(&mut engine, id, items)?;
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root)?;
+    Ok((engine, root))
+}
+
 /// Build and tick an explicit in-process story on a fresh `FrameEngine`.
 pub(crate) fn build_story(id: &str, items: usize) -> Result<(FrameEngine, NodeId), FormaError> {
     let mut engine = FrameEngine::new(Size {
