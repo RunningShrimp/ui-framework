@@ -3181,6 +3181,18 @@ pub(crate) struct MacHybridLayer {
     content_layer: Retained<AnyObject>,
 }
 
+impl Drop for MacHybridLayer {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
+            unsafe {
+                let _: () = msg_send![&*self.content_layer, removeFromSuperlayer];
+                let _: () = msg_send![&*self.container_layer, removeFromSuperlayer];
+            }
+        }
+    }
+}
+
 fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
     NSRect::new(
         NSPoint::new(f64::from(r.x), f64::from(r.y)),
@@ -3189,7 +3201,7 @@ fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
 }
 
 pub(crate) fn mac_hybrid_mount(
-    geom: &crate::macos::hybrid::MacHybridGeometry,
+    _geom: &crate::macos::hybrid::MacHybridGeometry,
 ) -> Result<MacHybridLayer, FormaError> {
     let _mtm = MainThreadMarker::new().ok_or_else(|| {
         forma_runtime::capability_denied(
@@ -3203,40 +3215,23 @@ pub(crate) fn mac_hybrid_mount(
             "WebKit.framework or IOSurface.framework unavailable",
         ));
     }
-    let Some(layer_cls) = objc2::runtime::AnyClass::get(c"CALayer") else {
+    if objc2::runtime::AnyClass::get(c"CALayer").is_none() {
         return Err(forma_runtime::capability_denied(
             "hybrid.macos",
             "CALayer class unavailable",
         ));
-    };
-    let Some(_wk_cls) = objc2::runtime::AnyClass::get(c"WKWebView") else {
+    }
+    if objc2::runtime::AnyClass::get(c"WKWebView").is_none() {
         return Err(forma_runtime::capability_denied(
             "hybrid.macos",
             "WKWebView class unavailable",
         ));
-    };
-    // SAFETY: Running on AppKit main thread; `CALayer` responds to `layer` returning a +1/autoreleased object retained immediately.
-    let container_layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, layer] };
-    // SAFETY: Running on AppKit main thread; `CALayer` responds to `layer`.
-    let content_layer: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, layer] };
-    let (Some(container_layer), Some(content_layer)) = (container_layer, content_layer) else {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.macos",
-            "failed to allocate CALayer backing",
-        ));
-    };
-    // SAFETY: Both objects are live `CALayer` instances on the main thread.
-    unsafe {
-        let _: () = msg_send![&*container_layer, setMasksToBounds: true];
-        let _: () = msg_send![&*content_layer, setMasksToBounds: geom.corner_radius > 0.0];
-        let _: () = msg_send![&*container_layer, addSublayer: &*content_layer];
     }
-    let mut layer = MacHybridLayer {
-        container_layer,
-        content_layer,
-    };
-    mac_hybrid_sync(&mut layer, geom)?;
-    Ok(layer)
+    // Fail closed honestly until a real parent NSView/CALayer attachment and WKWebView/IOSurface backing are wired.
+    Err(forma_runtime::capability_denied(
+        "hybrid.macos",
+        "PENDING-HARDWARE-MACOS-WEBKIT: attaching live WKWebView/IOSurface to parent NSView layer not yet wired",
+    ))
 }
 
 pub(crate) fn mac_hybrid_sync(
@@ -3265,13 +3260,7 @@ pub(crate) fn mac_hybrid_sync(
 }
 
 pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
-    if MainThreadMarker::new().is_some() {
-        // SAFETY: Both objects are live `CALayer` instances on the main thread.
-        unsafe {
-            let _: () = msg_send![&*layer.content_layer, removeFromSuperlayer];
-            let _: () = msg_send![&*layer.container_layer, removeFromSuperlayer];
-        }
-    }
+    // `MacHybridLayer::drop` detaches both layers on the main thread before releasing.
     drop(layer);
 }
 

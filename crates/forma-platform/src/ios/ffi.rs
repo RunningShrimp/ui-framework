@@ -329,6 +329,16 @@ unsafe extern "C" {
 
     /// 解锁基地址。
     pub fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVPixelBuffer, unlock_flags: u32) -> c_int;
+
+    fn CVMetalTextureCacheCreate(
+        allocator: *const CFAllocator,
+        cache_attributes: *const CFDictionary,
+        metal_device: *mut c_void,
+        texture_attributes: *const CFDictionary,
+        cache_out: *mut *mut c_void,
+    ) -> c_int;
+
+    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
 }
 
 // ---------------------------------------------------------------------------
@@ -343,15 +353,10 @@ const RTLD_LAZY: c_int = 1;
 unsafe extern "C" {
     fn dlopen(filename: *const core::ffi::c_char, flags: c_int) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
-    fn CFRelease(cf: *const c_void);
-    fn CVMetalTextureCacheCreate(
-        allocator: *const CFAllocator,
-        cache_attributes: *const CFDictionary,
-        metal_device: *mut c_void,
-        texture_attributes: *const CFDictionary,
-        cache_out: *mut *mut c_void,
-    ) -> c_int;
-    fn CVMetalTextureCacheFlush(texture_cache: *mut c_void, options: u64);
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
     fn objc_getClass(name: *const core::ffi::c_char) -> *mut c_void;
     fn sel_registerName(name: *const core::ffi::c_char) -> *mut c_void;
     fn objc_msgSend();
@@ -434,6 +439,10 @@ fn ensure_ios_webkit_loaded() -> bool {
 }
 
 /// Typed `objc_msgSend` helper for `-(void)setHidden:(BOOL)` using exact arm64 ABI signature.
+///
+/// # Safety
+/// `obj`, when non-null, must point to a valid Objective-C object responding to `setHidden:`
+/// and must be called on the main thread when mutating UIKit/CALayer instances.
 pub(crate) unsafe fn objc_set_hidden(obj: *mut c_void, hidden: bool) -> bool {
     if obj.is_null() {
         return false;

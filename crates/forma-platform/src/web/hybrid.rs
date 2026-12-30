@@ -98,6 +98,13 @@ struct MountedWebOverlay {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl Drop for MountedWebOverlay {
+    fn drop(&mut self) {
+        self.outer.remove();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 fn dom_err(message: &str) -> FormaError {
     FormaError::Platform {
         code: 0,
@@ -115,6 +122,15 @@ impl WebHybridSurfaceHost {
             host_root,
             mounted: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Return owned handles to the live occlusion shield `<div>` elements for `view_id`
+    /// so the host runtime can attach pointer/click listeners routing back to UI dispatch.
+    #[must_use]
+    pub fn shield_elements(&self, view_id: NativeViewId) -> Option<Vec<web_sys::Element>> {
+        self.mounted
+            .get(&view_id)
+            .map(|entry| entry.shields.clone())
     }
 
     fn apply_layout(
@@ -139,6 +155,9 @@ impl WebHybridSurfaceHost {
                 .document
                 .create_element("div")
                 .map_err(|_| dom_err("failed to create occlusion shield div"))?;
+            shield
+                .set_attribute("data-forma-occluder", "1")
+                .map_err(|_| dom_err("failed to mark occlusion shield div"))?;
             shield
                 .set_attribute("style", &shield_css.style)
                 .map_err(|_| dom_err("failed to style occlusion shield div"))?;
@@ -176,9 +195,8 @@ impl HybridSurfaceHost for WebHybridSurfaceHost {
         self.host_root
             .append_child(&entry.outer)
             .map_err(|_| dom_err("failed to mount outer hybrid div"))?;
-        if let Some(prev) = self.mounted.insert(slot.view_id, entry) {
-            prev.outer.remove();
-        }
+        // Dropping the replaced `MountedWebOverlay` removes its previous outer DOM element.
+        drop(self.mounted.insert(slot.view_id, entry));
         Ok(())
     }
 
@@ -199,7 +217,8 @@ impl HybridSurfaceHost for WebHybridSurfaceHost {
         let Some(entry) = self.mounted.remove(&view_id) else {
             return Err(FormaError::StaleNode);
         };
-        entry.outer.remove();
+        // `MountedWebOverlay::drop` removes the outer DOM element and nested shields.
+        drop(entry);
         Ok(())
     }
 }

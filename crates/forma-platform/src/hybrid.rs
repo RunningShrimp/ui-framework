@@ -184,6 +184,10 @@ impl NativeViewRegistry {
 
     /// Drain all handles dropped without explicit teardown and unmount them from `host`.
     ///
+    /// Only releases the slot and arena ID when `host.unmount(id)` returns `Ok(())` or
+    /// `Err(FormaError::StaleNode)`. Any other error (e.g. `CapabilityDenied` or `Platform`)
+    /// retains the slot, keeps the ID live, and re-queues it for a subsequent retry.
+    ///
     /// Returns the count of newly unmounted live IDs.
     pub fn drain_pending_unmounts(&mut self, host: &mut impl HybridSurfaceHost) -> usize {
         let drained: Vec<NativeViewId> = {
@@ -193,17 +197,27 @@ impl NativeViewRegistry {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.drain(..).collect()
         };
+        let mut retry = Vec::new();
         let mut unmounted = 0usize;
         for id in drained {
-            self.slots.retain(|slot| slot.view_id != id);
-            let released = self.arena.release(id);
-            if released.is_ok() {
-                unmounted += 1;
-            }
             match host.unmount(id) {
-                Ok(()) | Err(FormaError::StaleNode) => {}
-                Err(_) => {}
+                Ok(()) | Err(FormaError::StaleNode) => {
+                    self.slots.retain(|slot| slot.view_id != id);
+                    if self.arena.release(id).is_ok() {
+                        unmounted += 1;
+                    }
+                }
+                Err(_) => {
+                    retry.push(id);
+                }
             }
+        }
+        if !retry.is_empty() {
+            let mut guard = self
+                .pending_unmount
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.extend(retry);
         }
         unmounted
     }
@@ -343,5 +357,72 @@ mod tests {
         h2.mark_unmounted();
         drop(h2);
         assert_eq!(registry.drain_pending_unmounts(&mut host), 0);
+    }
+
+    struct FlakyUnmountHost {
+        fail: bool,
+        live: Vec<NativeViewId>,
+    }
+
+    impl HybridSurfaceHost for FlakyUnmountHost {
+        fn mount(&mut self, slot: &NativeViewSlot) -> Result<(), FormaError> {
+            self.live.push(slot.view_id);
+            Ok(())
+        }
+
+        fn sync_geometry(&mut self, _slot: &NativeViewSlot) -> Result<(), FormaError> {
+            Ok(())
+        }
+
+        fn unmount(&mut self, view_id: NativeViewId) -> Result<(), FormaError> {
+            if self.fail {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("hybrid.test"),
+                    reason: String::from("transient teardown failure"),
+                });
+            }
+            self.live.retain(|&id| id != view_id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drain_pending_unmounts_retains_slot_on_non_stale_error() {
+        let mut registry = NativeViewRegistry::new();
+        let mut host = FlakyUnmountHost {
+            fail: true,
+            live: Vec::new(),
+        };
+        let handle = registry.allocate_handle().unwrap();
+        let id = handle.id();
+        let slot = NativeViewSlot {
+            view_id: id,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            clip_radius: 0.0,
+            clip_rect: None,
+            z_order: 0,
+            occluding_rects: Vec::new(),
+        };
+        registry.upsert_slot(slot.clone()).unwrap();
+        host.mount(&slot).unwrap();
+        drop(handle);
+
+        // Non-StaleNode unmount failure keeps slot and ID live and re-queued.
+        assert_eq!(registry.drain_pending_unmounts(&mut host), 0);
+        assert!(registry.is_live(id));
+        assert_eq!(registry.sorted_slots().len(), 1);
+        assert_eq!(host.live, vec![id]);
+
+        // Once host recovers, next drain completes teardown and releases slot.
+        host.fail = false;
+        assert_eq!(registry.drain_pending_unmounts(&mut host), 1);
+        assert!(!registry.is_live(id));
+        assert!(registry.sorted_slots().is_empty());
+        assert!(host.live.is_empty());
     }
 }

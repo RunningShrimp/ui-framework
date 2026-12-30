@@ -148,10 +148,7 @@ impl FrameEngine {
         if let Some(overlay_hit) = self.hit_test_overlay_only(geom, min_hit, point) {
             return Ok(Some(PointerHitTarget::UiNode(overlay_hit)));
         }
-        if matches!(
-            hit_test_native_views(&self.native_view_slots, point.x, point.y),
-            NativeViewHitResult::NativeView(_)
-        ) && let NativeViewHitResult::NativeView(view_id) =
+        if let NativeViewHitResult::NativeView(view_id) =
             hit_test_native_views(&self.native_view_slots, point.x, point.y)
         {
             return Ok(Some(PointerHitTarget::NativeView(view_id)));

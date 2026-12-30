@@ -699,11 +699,15 @@ mod hybrid_ffi {
                 if handle.is_null() {
                     return None;
                 }
-                // SAFETY: `handle` is non-null from `dlopen` above.
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
                 let ahb_acquire = unsafe { load_sym(handle, c"AHardwareBuffer_acquire") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
                 let ahb_release = unsafe { load_sym(handle, c"AHardwareBuffer_release") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
                 let tx_create = unsafe { load_sym(handle, c"ASurfaceTransaction_create") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
                 let tx_delete = unsafe { load_sym(handle, c"ASurfaceTransaction_delete") };
+                // SAFETY: `handle` is non-null from `dlopen` above and symbol name is static NUL-terminated ASCII.
                 let tx_apply = unsafe { load_sym(handle, c"ASurfaceTransaction_apply") };
                 if let (
                     Some(ahb_acquire),

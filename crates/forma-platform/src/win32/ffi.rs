@@ -3189,7 +3189,11 @@ pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
 
 #[repr(C)]
 struct IUnknownVtbl {
+    // PENDING-SDK-VERIFY-WIN32: kept for exact `IUnknown` slot layout (`0..=2` per `unknwn.h`);
+    // live `QueryInterface`/`AddRef` dispatch is deferred until Windows SDK COM verification.
+    #[allow(dead_code)]
     query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    #[allow(dead_code)]
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
@@ -3258,13 +3262,14 @@ fn ensure_win32_hybrid_libs() -> Option<&'static Win32HybridLibs> {
                 }
                 return None;
             }
-            // SAFETY: `wv2` and `dcomp` are live module handles; check required entry points.
+            // SAFETY: `wv2` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
             let has_wv2 = unsafe {
                 GetProcAddress(
                     wv2,
                     c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
                 )
             };
+            // SAFETY: `dcomp` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
             let has_dcomp =
                 unsafe { GetProcAddress(dcomp, c"DCompositionCreateDevice".as_ptr().cast()) };
             if has_wv2.is_none() || has_dcomp.is_none() {

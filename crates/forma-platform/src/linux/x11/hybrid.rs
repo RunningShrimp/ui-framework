@@ -245,11 +245,12 @@ impl HybridSurfaceHost for X11HybridSurfaceHost {
         if view_id.generation == 0 {
             return Err(FormaError::StaleNode);
         }
-        let Some(child) = self.child_xids.remove(&view_id) else {
+        let Some(&child) = self.child_xids.get(&view_id) else {
             return Err(FormaError::StaleNode);
         };
-        let _ = self.write_packet(&encode_unmap_window(child));
-        let _ = self.write_packet(&encode_destroy_window(child));
+        self.write_packet(&encode_unmap_window(child))?;
+        self.write_packet(&encode_destroy_window(child))?;
+        self.child_xids.remove(&view_id);
         Ok(())
     }
 }
@@ -325,6 +326,25 @@ mod tests {
         assert!(matches!(
             host.mount(&slot),
             Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.x11.shape"
+        ));
+    }
+
+    #[test]
+    fn x11_unmount_propagates_transport_error() {
+        let mut host = X11HybridSurfaceHost::new(0x0020_0001, true);
+        let id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        host.register_child_xid(id, 0x0040_0009);
+        assert!(matches!(
+            host.unmount(id),
+            Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.x11"
+        ));
+        // Child XID stays registered after failed transport so callers can retry teardown.
+        assert!(matches!(
+            host.unmount(id),
+            Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.x11"
         ));
     }
 }

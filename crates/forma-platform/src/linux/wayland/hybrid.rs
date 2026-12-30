@@ -194,11 +194,10 @@ impl HybridSurfaceHost for WaylandHybridSurfaceHost {
                     "wl_subcompositor or parent wl_surface absent",
                 ));
             };
-            let plan = plan_wayland_subsurfaces(core::slice::from_ref(slot))
+            let _plan = plan_wayland_subsurfaces(core::slice::from_ref(slot))
                 .into_iter()
                 .next()
                 .ok_or_else(|| capability_denied(EXT, "empty subsurface plan"))?;
-            self.plans.insert(slot.view_id, plan);
             Err(capability_denied(
                 EXT,
                 "PENDING-HARDWARE-WAYLAND-COMPOSITOR: child wl_surface creation requires compositor QueueHandle",

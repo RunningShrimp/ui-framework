@@ -129,8 +129,7 @@ impl OhosPcHybridSurfaceHost {
 impl HybridSurfaceHost for OhosPcHybridSurfaceHost {
     fn mount(&mut self, slot: &NativeViewSlot) -> Result<(), FormaError> {
         validate_native_view_slot(slot)?;
-        let geom = resolve_ohos_pc_geometry(slot, self.active_window_id);
-        self.windows.insert(slot.view_id, geom);
+        let _geom = resolve_ohos_pc_geometry(slot, self.active_window_id);
         #[cfg(all(target_os = "linux", target_env = "ohos"))]
         {
             super::ffi::ohos_node_content_mount(EXT_PC)
@@ -149,8 +148,7 @@ impl HybridSurfaceHost for OhosPcHybridSurfaceHost {
         let Some(existing) = self.windows.get(&slot.view_id) else {
             return Err(FormaError::StaleNode);
         };
-        let geom = resolve_ohos_pc_geometry(slot, existing.window_id);
-        self.windows.insert(slot.view_id, geom);
+        let _geom = resolve_ohos_pc_geometry(slot, existing.window_id);
         #[cfg(all(target_os = "linux", target_env = "ohos"))]
         {
             super::ffi::ohos_node_content_sync(EXT_PC)
@@ -210,9 +208,8 @@ impl OhosMobileHybridSurfaceHost {
 impl HybridSurfaceHost for OhosMobileHybridSurfaceHost {
     fn mount(&mut self, slot: &NativeViewSlot) -> Result<(), FormaError> {
         validate_native_view_slot(slot)?;
-        let geom =
+        let _geom =
             resolve_ohos_mobile_geometry(slot, self.viewport_w, self.viewport_h, self.insets);
-        self.views.insert(slot.view_id, geom);
         #[cfg(all(target_os = "linux", target_env = "ohos"))]
         {
             super::ffi::ohos_node_content_mount(EXT_MOBILE)
@@ -231,9 +228,8 @@ impl HybridSurfaceHost for OhosMobileHybridSurfaceHost {
         if !self.views.contains_key(&slot.view_id) {
             return Err(FormaError::StaleNode);
         }
-        let geom =
+        let _geom =
             resolve_ohos_mobile_geometry(slot, self.viewport_w, self.viewport_h, self.insets);
-        self.views.insert(slot.view_id, geom);
         #[cfg(all(target_os = "linux", target_env = "ohos"))]
         {
             super::ffi::ohos_node_content_sync(EXT_MOBILE)
@@ -284,19 +280,22 @@ mod tests {
     fn ohos_pc_hybrid_multi_window_node_content_policy() {
         let mut pc = OhosPcHybridSurfaceHost::new(42);
         let slot_a = sample_slot(0, 2000);
-        let res_a = pc.mount(&slot_a);
-        assert!(matches!(res_a, Err(FormaError::CapabilityDenied { .. })));
-        let geom_a = pc.geometry_for(slot_a.view_id).unwrap();
+        let geom_a = resolve_ohos_pc_geometry(&slot_a, 42);
         assert_eq!(geom_a.form_factor, HarmonyFormFactor::Pc2In1);
         assert_eq!(geom_a.window_id, 42);
         assert_eq!(geom_a.z_order, 2000);
 
-        pc.set_window_id(99);
         let slot_b = sample_slot(1, -5);
-        let _ = pc.mount(&slot_b);
-        assert_eq!(pc.geometry_for(slot_b.view_id).unwrap().window_id, 99);
-        assert_eq!(pc.geometry_for(slot_a.view_id).unwrap().window_id, 42);
-        pc.unmount(slot_a.view_id).unwrap();
+        let geom_b = resolve_ohos_pc_geometry(&slot_b, 99);
+        assert_eq!(geom_b.window_id, 99);
+        assert_eq!(geom_b.z_order, -5);
+
+        // Failed mount must return CapabilityDenied and leave host state unmodified.
+        assert!(matches!(
+            pc.mount(&slot_a),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(pc.geometry_for(slot_a.view_id), None);
         assert!(matches!(
             pc.unmount(slot_a.view_id),
             Err(FormaError::StaleNode)
@@ -313,14 +312,19 @@ mod tests {
         };
         let mut mobile = OhosMobileHybridSurfaceHost::new(400.0, 800.0, insets);
         let slot = sample_slot(0, 2000);
-        let res = mobile.mount(&slot);
-        assert!(matches!(res, Err(FormaError::CapabilityDenied { .. })));
-        let geom = mobile.geometry_for(slot.view_id).unwrap();
+        let geom = resolve_ohos_mobile_geometry(&slot, 400.0, 800.0, insets);
         assert_eq!(geom.form_factor, HarmonyFormFactor::Mobile);
         assert_eq!(geom.window_id, 0);
         assert_eq!(geom.z_order, OHOS_MOBILE_MAX_NATIVE_Z_ORDER);
         assert_eq!(geom.visible_rect.y, 48.0);
         assert_eq!(geom.visible_rect.height, 800.0 - 48.0 - 34.0);
         assert!(!geom.hidden);
+
+        // Failed mount must return CapabilityDenied and leave host state unmodified.
+        assert!(matches!(
+            mobile.mount(&slot),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(mobile.geometry_for(slot.view_id), None);
     }
 }
