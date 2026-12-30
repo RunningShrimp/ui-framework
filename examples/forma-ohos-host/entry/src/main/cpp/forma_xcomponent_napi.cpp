@@ -503,8 +503,10 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         g_state.session_id = sid;
         g_state.render_w = rw;
         g_state.render_h = rh;
-        g_state.pending_avoid_area[0] = '\0';
-        g_state.pending_avoid_len = 0;
+        if (pending_buf_ok) {
+            g_state.pending_avoid_area[0] = '\0';
+            g_state.pending_avoid_len = 0;
+        }
     }
     *out_rw = rw;
     *out_rh = rh;

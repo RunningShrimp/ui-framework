@@ -393,10 +393,10 @@ mod console_gui {
                 }
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
+                if !surface.is_open(win) {
+                    break;
+                }
                 if loop_state.dirty {
-                    if !surface.is_open(win) {
-                        break;
-                    }
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
@@ -434,10 +434,10 @@ mod console_gui {
                 }
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
+                if !surface.is_open(win) {
+                    break;
+                }
                 if loop_state.dirty {
-                    if !surface.is_open(win) {
-                        break;
-                    }
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
                 }
@@ -483,10 +483,10 @@ mod console_gui {
                     break;
                 }
                 loop_state.process_native_inputs(&mut session, &native)?;
+                if !surface.is_open(win) {
+                    break;
+                }
                 if loop_state.dirty && surface.is_frame_pacing_ready() {
-                    if !surface.is_open(win) {
-                        break;
-                    }
                     if let Err(err) = loop_state.render_and_present(&mut surface, win, &mut session)
                     {
                         if !surface.is_compositor_connected() {

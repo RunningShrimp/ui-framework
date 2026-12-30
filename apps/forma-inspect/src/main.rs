@@ -424,6 +424,8 @@ mod inspect_gui {
             let (bw, bh) = backend_dims(width, height);
             engine.set_backend(Box::new(CpuBackend::new(bw, bh)));
             let mounted = mount_inspect_app(&mut engine, &state)?;
+            let graph = ReactiveGraph::new();
+            let _ = engine.tick(&graph, mounted.root)?;
             Ok(Self {
                 #[cfg(any(
                     target_os = "macos",
@@ -437,7 +439,7 @@ mod inspect_gui {
                 state,
                 engine,
                 mounted,
-                graph: ReactiveGraph::new(),
+                graph,
                 #[cfg(any(
                     target_os = "macos",
                     target_os = "windows",
@@ -464,6 +466,24 @@ mod inspect_gui {
         pub(super) fn render_frame(&mut self) -> Result<PixelBuffer, FormaError> {
             let _ = self.engine.tick(&self.graph, self.mounted.root)?;
             self.engine.readback_rgba(None)
+        }
+
+        #[cfg(test)]
+        pub(super) fn laid_out_ax_hit_rect_counts(&self) -> (usize, usize) {
+            let mut total = 0usize;
+            let mut laid_out = 0usize;
+            for (node, entry) in self.engine.ax().entries() {
+                total += 1;
+                if entry.rect.is_some()
+                    && self
+                        .engine
+                        .hit_rect(node)
+                        .is_some_and(|[_, _, w, h]| w > 0 && h > 0)
+                {
+                    laid_out += 1;
+                }
+            }
+            (total, laid_out)
         }
     }
 
@@ -747,15 +767,15 @@ mod inspect_gui {
                 }
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
-                if !loop_state.poll_self_mcp(&mut session)? {
-                    break;
-                }
                 if !surface.is_open(win) {
                     break;
                 }
                 if loop_state.dirty {
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
+                }
+                if !loop_state.poll_self_mcp(&mut session)? {
+                    break;
                 }
                 if loop_state.is_smoke_expired() {
                     break;
@@ -788,15 +808,15 @@ mod inspect_gui {
                 }
                 let native = surface.take_native();
                 loop_state.process_native_inputs(&mut session, &native)?;
-                if !loop_state.poll_self_mcp(&mut session)? {
-                    break;
-                }
                 if !surface.is_open(win) {
                     break;
                 }
                 if loop_state.dirty {
                     loop_state.render_and_present(&mut surface, win, &mut session)?;
                     loop_state.dirty = false;
+                }
+                if !loop_state.poll_self_mcp(&mut session)? {
+                    break;
                 }
                 if loop_state.is_smoke_expired() {
                     break;
@@ -837,9 +857,6 @@ mod inspect_gui {
                     break;
                 }
                 loop_state.process_native_inputs(&mut session, &native)?;
-                if !loop_state.poll_self_mcp(&mut session)? {
-                    break;
-                }
                 if !surface.is_open(win) {
                     break;
                 }
@@ -852,6 +869,9 @@ mod inspect_gui {
                         return Err(err);
                     }
                     loop_state.dirty = false;
+                }
+                if !loop_state.poll_self_mcp(&mut session)? {
+                    break;
                 }
                 if loop_state.is_smoke_expired() {
                     break;
@@ -1051,6 +1071,17 @@ mod tests {
         assert!(
             png.starts_with(b"\x89PNG\r\n\x1a\n"),
             "encoded PNG must start with PNG magic header"
+        );
+    }
+
+    #[test]
+    fn inspect_gui_mount_populates_ax_hit_rects_before_render() {
+        let session = inspect_gui::InspectGuiSession::mount(1280, 800).unwrap();
+        let (total, laid_out) = session.laid_out_ax_hit_rect_counts();
+        assert!(total > 0, "expected registered AX entries after mount");
+        assert!(
+            laid_out > 0,
+            "expected laid-out AX hit rects immediately after mount before render_frame (total={total}, laid_out={laid_out})"
         );
     }
 }
