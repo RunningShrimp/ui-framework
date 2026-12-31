@@ -1,690 +1,868 @@
 {
-  "schema_version": "2.0",
+  "domain": "F1_widgets_layout",
   "track": "functional",
-  "domain_id": "F1_widgets_layout",
-  "summary": "At HEAD 91798d6, FormaUI has solid headless Rust foundations for widgets (15 modules in forma-rust-dsl, Controllable<T>, CORE_WIDGET_META), layout (zero-copy Taffy 0.9 flex/block/grid + RTL mirroring + DPI rounding + hysteresis), virtual scrolling (O(log N) FenwickHeights + RecycledSlot + clamp_sticky_header_y), theming (ThemeProvider, ContrastMode::High/ForcedColors, W3C DTCG 2025.10), GPU fallback ladder, and byte-budgeted LRU caches. However, forensic inspection exposes major end-to-end gaps: (1) the CI 78/78 widget catalog gate checks symbol names only while 15+ Forma-TS widgets in packages/forma-ts/src/forma.js are hollow thin wrappers/stubs; (2) Display::Grid is NOT exposed in forma-rust-dsl, IR, or forma-ts; (3) FenwickHeights.record_height, reconcile_slots, and clamp_sticky_header_y have zero callers in widgets/mount/runtime (only unit tests and forma-cli bench); (4) live OS dark-mode/high-contrast following is broken or unwired on Linux (linux-portal default-off and uncalled), iOS (FormaHostCore.swift never forwards traits to Rust FormaSession::set_theme), and HarmonyOS-PC/Mobile (NEEDS-ABI-V3 blocks ContrastMode::High; inline EntryAbility.js drops setFormFactor/applyPcWindowChrome); and (5) HarmonyosSurface and WebGpuCanvasTarget reject PresentFrame::SceneDirect.",
-  "benchmark_gaps": {
-    "vs_qt": "Qt Widgets/Quick provide mature, behaviorally complete cross-platform controls, native CSS/GridLayout/Anchor layouts, live OS palette/high-contrast tracking on Windows/macOS/Linux (including XDG Portal), and QML live tree binding; FormaUI's Forma-TS catalog has 15+ stub wrappers, DSL lacks CSS Grid/subgrid exposure, CalendarView/DatePicker ignore real weekday offsets, and Linux/iOS/HarmonyOS theme-following loops are incomplete.",
-    "vs_flutter": "Flutter offers end-to-end variable-height SliverList/Grid recycling, reactive LayoutBuilder, Material 3/Cupertino parity across Android/iOS/Web/Desktop, and unified Skia/Impeller GPU scene rendering; FormaUI's FenwickHeights and RecycledSlot are unwired in DataTable/LogViewer, ContainerQueryBox is a static build-time width snapshot, Web blits CPU pixels through WebGPU/WebGL2 instead of native GPU scene execution, and HarmonyOS is CPU-only without CI SDK/device runners.",
-    "vs_tauri": "Tauri delegates UI widgets, CSS Grid, subgrid, container queries, prefers-color-scheme/prefers-contrast, and virtual scroll libraries to the system WebView with full browser standards compliance; FormaUI avoids WebView bloat via a <15k LOC Rust microkernel and deterministic CPU/GPU pipelines (Linux Wayland SceneDirect verified zero-SHM on weston+Lavapipe), but cannot match Web CSS layout/widget richness or browser theme fidelity on Forma-TS today."
-  },
-  "domain_platform_ratings": {
-    "Windows": "L2",
-    "Linux": "L2",
-    "macOS": "L2",
-    "HarmonyOS-PC": "L1",
-    "HarmonyOS-Mobile": "L1",
-    "Web": "L2",
-    "Android": "L2",
-    "iOS": "L2"
+  "baseline_commit": "c6825fcf4e435f291164cc17e4366d6d9b98b169",
+  "summary": "FormaUI delivers a broad ~65+ widget catalog across 15 Rust DSL modules (crates/forma-rust-dsl/src/widgets/) and matching Forma-TS builders (packages/forma-ts/src/forma.js), a zero-copy Taffy 0.9 layout solver supporting flex/grid/block/absolute/RTL/HiDPI rounding, 11 DLP design-token packs including separate harmonyos-pc and harmonyos-mobile profiles, a W3C DTCG 2025.10 loader, and a Fenwick-tree VirtualWindowState with O(log N) prefix sums. However, ALL 8 platforms land at L2 overall due to concrete functional gaps verified at HEAD: (1) hollow/snapshot-only widgets (RichEditor is a plain multiline Text box, MenuBar attaches LocalStateSpec::Menu with an empty mount.rs arm and no dropdown submenu, PullToRefresh/SwipeActionRow lack embedded gesture bindings, Popover is text-only, Tooltip lacks hover/focus triggers, Rust DatePicker/CalendarView ignore weekday-start offset); (2) ContainerQueryBox, ResponsiveGrid, and AdaptiveShell rely on caller-supplied static widths/metrics rather than live layout observation, and ResponsiveGrid emulates columns via nested flex rows instead of Display::Grid; (3) virtual sticky headers are computed into VIRTUAL_STICKY_HEADER_Y_KEY but never visually applied in Rust mount/layout/render, CollectionView is fixed-height only, CI's 100k --variable-height bench measures only headless VirtualWindowState (not mounted widgets/layout/render), and Forma-TS computeVirtualWindow rebuilds an O(N) prefix array while DataTable/LogViewer hardcode height: rowH; (4) OS appearance following varies sharply — Windows/macOS/Web/Android/Linux have real native hooks (with reduced-motion dropped in Workbench/web-demo/Android set_theme, DynamicAccent unused on Android, reduced-motion absent in Linux XDG Portal, and Workbench ignoring Linux appearance), HarmonyOS-PC and HarmonyOS-Mobile wire colorMode end-to-end but hardcode contrastMode=0/reducedMotion=false and are hardware-gated-exit2 in CI with OH_Vulkan SceneDirect returning CapabilityDenied, and iOS UIKit appearance observers never call FormaUniffi.setTheme (disconnected at L1).",
+  "platform_ratings": {
+    "Windows": {
+      "overall_level": "L2",
+      "rationale": "Strong Rust DSL catalog, Taffy 0.9 flex/grid/block/RTL solver, 11 DLP packs with APCA contrast, Fenwick VirtualWindowState, real Win32 AppsUseLightTheme/SPI_GETHIGHCONTRAST/SPI_GETCLIENTAREAANIMATION hooks, and DX12->CPU fallback verified on windows-latest CI. Held at L2 by hollow wrappers (RichEditor, MenuBar empty arm, static PullToRefresh/SwipeActionRow/Tooltip/Popover, unaligned Rust DatePicker), unapplied VIRTUAL_STICKY_HEADER_Y_KEY, static ContainerQueryBox, Workbench dropping ReducedMotionChanged, and headless-only 100k variable-height bench."
+    },
+    "Linux": {
+      "overall_level": "L2",
+      "rationale": "Shares core Rust DSL/Taffy/DLP/VirtualWindowState strengths with the strongest CI suite (Weston Wayland, Xvfb X11, Lavapipe GPU, 100k headless variable-height bench + VmHWM RSS gate) and real XDG Portal D-Bus color-scheme/contrast listeners on Wayland & X11. Held at L2 by shared widget/sticky-header/ContainerQueryBox gaps, no reduced-motion key in XDG Portal, Workbench ignoring _explicit_theme and always presenting CpuPixels on Linux Wayland/GTK, and zero appearance hooks on GTK/fbdev."
+    },
+    "macOS": {
+      "overall_level": "L2",
+      "rationale": "Shares core Rust DSL/Taffy/DLP/VirtualWindowState strengths plus real AppKit NSAppearance dark mode and NSWorkspace contrast/reduce-motion/reduce-transparency queries and Metal->CPU fallback verified on macos-latest CI. Held at L2 by shared widget/sticky-header/ContainerQueryBox gaps, unaligned Rust DatePicker, Workbench ignoring ReducedMotionChanged/GlassOpacityChanged, and headless-only 100k variable-height bench."
+    },
+    "HarmonyOS-PC": {
+      "overall_level": "L2",
+      "rationale": "Distinct Platform::HarmonyPc / harmonyos-pc DLP profile and ArkTS->C++->NAPI->Rust colorMode wiring verified by host tests in bindings/forma-ohos-napi. Held at L2 (with F1-06 at L1) because contrastMode=0 and reducedMotion=false are hardcoded in EntryAbility.ets, OH_Vulkan SceneDirect honestly returns CapabilityDenied (CPU NativeWindowCpu only), ControlSkinSpec merges PC/Mobile into HarmonyCapsule, and CI lacks an OHOS SDK (harmonyos-pc matrix job is hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+    },
+    "HarmonyOS-Mobile": {
+      "overall_level": "L2",
+      "rationale": "Distinct Platform::HarmonyMobile / harmonyos-mobile DLP profile and ArkTS->C++->NAPI->Rust colorMode wiring (isPcFormFactor=false) verified by host tests in bindings/forma-ohos-napi. Held at L2 (with F1-06 at L1) because contrastMode=0 and reducedMotion=false are hardcoded in EntryAbility.ets, OH_Vulkan SceneDirect returns CapabilityDenied (CPU NativeWindowCpu only), ControlSkinSpec merges PC/Mobile into HarmonyCapsule, and CI lacks an OHOS SDK (separate harmonyos-mobile matrix job is hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+    },
+    "Web": {
+      "overall_level": "L2",
+      "rationale": "Full Forma-TS widget catalog parity with FUIC v2 encoding, OP_GRID support, real event-driven matchMedia listeners for all 4 CSS preference queries, and WebGPU->WebGL2->Canvas2d negotiation verified by headless Chrome CDP E2E CI. Held at L2 by hollow RichEditor and thin JS overlay wrappers, O(N) prefix-array rebuild in computeVirtualWindow, TS DataTable/LogViewer hardcoding height: rowH instead of rowHeights, static ContainerQueryBox, and web demo dropping ReducedMotionChanged."
+    },
+    "Android": {
+      "overall_level": "L2",
+      "rationale": "Shares core Rust DSL/Taffy/DLP/VirtualWindowState via examples/android-e2e with API 35 emulator CI and real Configuration/Settings appearance queries (dark, high_text_contrast_enabled, ANIMATOR_DURATION_SCALE, API 31+ dynamic accent). Held at L2 by shared widget/sticky-header/ContainerQueryBox gaps, app.set_theme dropping reduced_motion, DynamicAccentChanged being cached/logged without recoloring the active Theme, and swiftshader-only emulator testing."
+    },
+    "iOS": {
+      "overall_level": "L2",
+      "rationale": "Shares core Rust DSL/Taffy/DLP/VirtualWindowState via bindings/forma-uniffi and FormaIosHost with macOS host slice and iOS Simulator CI tests. Held at L2 (with F1-05 at L1) because UIKit appearance observers (UITraitUserInterfaceStyle, UITraitAccessibilityContrast, reduceMotion) update only Swift-side FormaHostSession state and never call FormaUniffi.setTheme, FfiThemeMode collapses modes to Light/Dark/HighContrast without reduced_motion/ForcedColors, and shared widget/sticky-header/ContainerQueryBox gaps remain."
+    }
   },
   "items": [
     {
-      "item_id": "F1-01",
-      "title": "Core Rust DSL Widget Catalog, Controllable State & Self-Describing Metadata",
-      "cross_ref_tags": [
-        "widget_catalog_state"
-      ],
-      "description": "15 widget modules in crates/forma-rust-dsl/src/widgets/ implement genuine Element trees with semantic roles, actions, theme-reactive vector Icon paints, AutoForm, and Controllable<T> (Uncontrolled via NodeStateStore vs Controlled via Binding<T>). Gaps: CORE_WIDGET_META covers only 7 of 78 exported widgets, and both CalendarView and DatePicker hardcode week start headers (Su/M) ignoring actual day-of-week offsets for (year, month).",
-      "platform_matrix": {
+      "id": "F1-01",
+      "title": "Widget Catalog Completeness & Real Behavioral Parity (Rust DSL vs Forma-TS)",
+      "cross_ref_tags": ["widget_catalog_state"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:169",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:284",
-            ".github/workflows/ci.yml:65"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/widgets/auto_form.rs:28-295",
+            "crates/forma-rust-dsl/src/widgets/navigation.rs:29-225",
+            "crates/forma-rust-dsl/src/widgets/overlay.rs:54-473",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/widgets/menus.rs:94-129",
+            "crates/forma-rust-dsl/src/mount.rs:530-530",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "crates/forma-rust-dsl/src/widgets/pickers.rs:165-300",
+            "crates/forma-rust-dsl/tests/spec03_widgets.rs:91-238",
+            "crates/forma-rust-dsl/tests/wave11c_widgets.rs:81-1877",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Verified in ci.yml gates (windows-latest) and matrix-dlp, but CORE_WIDGET_META covers only 7/78 widgets and CalendarView/DatePicker ignore real month weekday offsets."
+          "gaps": [
+            "RichEditor (primitives.rs:145-162) is a hollow wrapper: clipped Role::TextInput containing a plain multiline Text with no rich formatting toolbar, RichSpan editing commands, or selection/caret binding.",
+            "MenuBar (menus.rs:94-129) attaches LocalStateSpec::Menu, but mount.rs:530 has an empty LocalStateSpec::Menu { .. } => {} arm and emits no dropdown submenu items.",
+            "PullToRefresh (mobile.rs:351-430) and SwipeActionRow (mobile.rs:282-348) render declarative snapshots with no internal drag/swipe gesture bindings.",
+            "Popover (overlay.rs:379-416) accepts only String content (no arbitrary child View or anchor positioning); Tooltip (overlay.rs:419-473) renders static open: bool without hover/focus trigger wiring.",
+            "Rust DatePicker (pickers.rs:274-300) and CalendarView (pickers.rs:165-177) start day 1 at column 0 regardless of the actual weekday of year-month-01 (unlike Forma-TS DatePicker).",
+            "AutoForm secret text (auto_form.rs:176-184) masks with repeated bullet characters instead of a native secure password input mode."
+          ],
+          "verdict_notes": "Real interactive widget catalog (15 modules, 13-variant AutoForm, NodeStateStore Tabs/Accordion, portal overlays with focus trap, gesture-bound SplitPane/Slider/RangeSlider/SeekBar) verified on windows-latest workspace tests; downgraded from L3 due to hollow/snapshot-only widgets."
         },
         "Linux": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:169",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:284",
-            ".github/workflows/ci.yml:65"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/widgets/auto_form.rs:28-295",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/widgets/menus.rs:94-129",
+            "crates/forma-rust-dsl/src/mount.rs:530-530",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "crates/forma-rust-dsl/src/widgets/pickers.rs:165-300",
+            "crates/forma-rust-dsl/tests/wave11c_widgets.rs:81-1877",
+            "tests/parity/tests/parity_high_level.rs:59-347",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Verified on ubuntu-latest with matrix-dlp, but CORE_WIDGET_META covers only 7/78 widgets and CalendarView/DatePicker hardcode weekday start columns."
+          "gaps": [
+            "Same Rust DSL hollow/incomplete widgets: RichEditor plain multiline Text wrapper, MenuBar empty mount.rs:530 arm with no submenus, snapshot-only PullToRefresh/SwipeActionRow, text-only Popover, triggerless Tooltip, unaligned DatePicker/CalendarView weekday offset, bullet-replaced AutoForm secret field."
+          ],
+          "verdict_notes": "Real catalog and Rust/TS parity tests pass on ubuntu-latest CI alongside forma-workbench linux-wayland check; L2 due to the hollow/snapshot-only widgets above."
         },
         "macOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:169",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:284",
-            ".github/workflows/ci.yml:65"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/widgets/auto_form.rs:28-295",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/widgets/menus.rs:94-129",
+            "crates/forma-rust-dsl/src/mount.rs:530-530",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "crates/forma-rust-dsl/src/widgets/pickers.rs:165-300",
+            "crates/forma-rust-dsl/tests/spec03_widgets.rs:91-238",
+            "crates/forma-rust-dsl/tests/wave11c_widgets.rs:81-1877",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Verified on macos-latest with matrix-dlp; same CORE_WIDGET_META (7/78) and CalendarView/DatePicker weekday-offset defects."
+          "gaps": [
+            "Same Rust DSL hollow/incomplete widgets: RichEditor, MenuBar empty arm/no submenus, snapshot-only PullToRefresh/SwipeActionRow, text-only Popover, triggerless Tooltip, unaligned DatePicker/CalendarView weekday offset, bullet-replaced AutoForm secret field."
+          ],
+          "verdict_notes": "Verified on macos-latest workspace CI and Workbench host; L2 due to hollow/snapshot-only widgets."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            ".github/workflows/platform-matrix.yml:711"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/mount.rs:530-530",
+            "bindings/forma-ohos-napi/src/lib.rs:418-485",
+            "bindings/forma-ohos-napi/src/capi.rs:1260-1395",
+            ".github/workflows/ci.yml:278-356",
+            ".github/workflows/platform-matrix.yml:899-998"
           ],
-          "gaps": "Pure-Rust DSL widgets exist and compile, but no OHOS PC runtime/HAP tests execute in CI (harmonyos-pc exits 2 runner-pending); same picker/metadata gaps."
+          "gaps": [
+            "Inherits all Rust DSL hollow/incomplete widgets (RichEditor, MenuBar empty arm, PullToRefresh, SwipeActionRow, Popover, Tooltip, unaligned DatePicker/CalendarView, AutoForm secret masking).",
+            "No OHOS SDK/sysroot on ubuntu-latest CI (host tests only); harmonyos-pc matrix job (MateBook Pro / 2in1, port 10003) is hardware-gated-exit2 (PENDING-HARDWARE-OHOS) so real on-device widget interaction parity is unverified in CI."
+          ],
+          "verdict_notes": "Reuses genuine Rust DSL widget catalog via forma-ohos-napi C-ABI v3, with host-level tests only; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            ".github/workflows/platform-matrix.yml:616"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/mount.rs:530-530",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "bindings/forma-ohos-napi/src/lib.rs:418-485",
+            ".github/workflows/ci.yml:278-356",
+            ".github/workflows/platform-matrix.yml:798-897"
           ],
-          "gaps": "Pure-Rust DSL widgets exist and compile, but no OHOS Mobile runtime/HAP tests execute in CI (harmonyos-mobile exits 2 runner-pending); same picker/metadata gaps."
+          "gaps": [
+            "Inherits all Rust DSL hollow/incomplete widgets; mobile-specific PullToRefresh and SwipeActionRow lack internal drag/swipe gesture bindings.",
+            "No OHOS SDK/sysroot on ubuntu-latest CI (host tests only); separate harmonyos-mobile matrix job (Mate 90 Pro, port 10002) is hardware-gated-exit2 (PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Reuses genuine Rust DSL widget catalog via forma-ohos-napi C-ABI v3; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:169",
-            "crates/forma-rust-dsl/src/widgets/pickers.rs:284"
+          "evidence_file_lines": [
+            "packages/forma-ts/src/forma.js:2486-2486",
+            "packages/forma-ts/src/forma.js:3023-3029",
+            "packages/forma-ts/src/forma.js:3666-3675",
+            "packages/forma-ts/src/forma.js:3795-3801",
+            "packages/forma-ts/src/forma.js:4055-4061",
+            "packages/forma-ts/src/forma.js:4203-4208",
+            "packages/forma-ts/src/forma.js:4442-4466",
+            "packages/forma-ts/src/forma.js:4819-4827",
+            "packages/forma-ts/src/forma.js:4945-4950",
+            "packages/forma-ts/tests/forma_ts.test.mjs:671-1449",
+            ".github/workflows/ci.yml:189-191",
+            ".github/workflows/ci.yml:395-470"
           ],
-          "gaps": "Rust DSL works in wasm demo, while JS/TS consumers face thin stub wrappers tracked separately in F1-02; same picker/metadata gaps."
+          "gaps": [
+            "RichEditor (forma.js:4442-4466) is a plain multiline TextInput wrapper with no rich formatting toolbar or span editing.",
+            "BottomSheet (forma.js:3023), Drawer (forma.js:3795), ModalDialog (forma.js:4055), Popover (forma.js:4203), Tooltip (forma.js:4945) are thin 6-8 line widgetOverlay wrappers; SwipeActionRow (forma.js:4819) is a 9-line conditional row without swipe gestures.",
+            "Note positive divergence: TS DatePicker (forma.js:3673-3675) properly aligns Monday-first weekday offset, whereas Rust DatePicker does not."
+          ],
+          "verdict_notes": "Broad Forma-TS catalog with FUIC v2 encoding verified by node --test (forma_ts.test.mjs) and headless Chrome CDP E2E (web-cdp-smoke); held at L2 due to hollow RichEditor and thin declarative overlay/gesture wrappers."
         },
         "Android": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            ".github/workflows/platform-matrix.yml:450"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "examples/android-e2e/src/lib.rs:1239-1300",
+            ".github/workflows/platform-matrix.yml:577-745"
           ],
-          "gaps": "Pure-Rust DSL widgets compile in NDK build-only smoke, but android-emulator CI job exits 2 runner-pending; same picker/metadata gaps."
+          "gaps": [
+            "Inherits all Rust DSL hollow/incomplete widgets, including snapshot-only PullToRefresh and SwipeActionRow without embedded touch gestures.",
+            "API 35 emulator CI exercises the E2E app shell rather than full interactive coverage across all ~65+ widgets; rquickjs JS widget runtime check (check-android.sh) is build-only."
+          ],
+          "verdict_notes": "Reuses real Rust DSL catalog inside examples/android-e2e APK with API 35 emulator CI; L2 due to hollow/snapshot-only widgets and limited per-widget touch E2E."
         },
         "iOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-rust-dsl/src/widgets/mod.rs:123",
-            "crates/forma-rust-dsl/src/widgets/mod.rs:326",
-            "bindings/forma-uniffi/src/session.rs:924"
+          "evidence_file_lines": [
+            "crates/forma-rust-dsl/src/widgets/mod.rs:283-325",
+            "crates/forma-rust-dsl/src/primitives.rs:145-162",
+            "crates/forma-rust-dsl/src/widgets/mobile.rs:282-430",
+            "bindings/forma-uniffi/src/session.rs:986-1010",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:1-45",
+            ".github/workflows/platform-matrix.yml:747-796"
           ],
-          "gaps": "Rust DSL core is tested on host, while iOS UIKit host consumes FormaSession via UniFFI rather than direct DSL widgets; same picker/metadata gaps."
+          "gaps": [
+            "Inherits all Rust DSL hollow/incomplete widgets, including snapshot-only PullToRefresh and SwipeActionRow.",
+            "check-ios-rquickjs.sh is compile/bindgen only (no in-simulator JS widget evaluation); ios-simulator CI validates host probes rather than full interactive coverage of all ~65+ widgets."
+          ],
+          "verdict_notes": "Reuses real Rust DSL catalog over UniFFI FUIC batches with iOS Simulator CI; L2 due to hollow widgets and lack of in-sim JS widget E2E."
         }
       }
     },
     {
-      "item_id": "F1-02",
-      "title": "Forma-TS 78/78 Widget Catalog Parity (Symbol-Only Gate vs Thin Stub Wrappers)",
-      "cross_ref_tags": [
-        "widget_catalog_state"
-      ],
-      "description": "ci.yml runs `codegen-ir --check-widget-catalog` (100 index.mjs exports minus 22 TS_RUNTIME_EXPORTS = 78 widgets), which validates ONLY symbol-name parity across index.mjs, forma.js, forma-ts.d.ts, and Rust DSL. In packages/forma-ts/src/forma.js, 15+ exported widgets are thin/hollow wrappers missing core functionality: DatePicker (single year-month caption), CalendarView (flat event list, no 7-col grid), LogViewer (unvirtualized full dump, no sticky tail/filters/jump-latest), DataTable (unvirtualized rows, no sort indicators/checkboxes/sticky header), TreeView (top-level roots only, ignores children/expand), CodeView (plain mono text, no line numbers/virtualization/spans), RangeSlider/Slider/SeekBar (bare Slider role, no track/thumb/dual-thumb), RichEditor/OtpInput (bare TextInput), NumberInput (no +/- steppers or clamping), ResponsiveGrid (bare row), ContainerQueryBox (bare column), ProgressBar (optional % text, no bar), and Skeleton/StatusDot (empty unfilled boxes).",
-      "platform_matrix": {
+      "id": "F1-02",
+      "title": "Layout Capabilities (Flex, Grid, Block, Stack, Absolute, RTL, Responsive & Container Queries)",
+      "cross_ref_tags": ["layout_solver_flex_grid"],
+      "per_platform": {
         "Windows": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "crates/forma-cli/src/codegen_ir.rs:801",
-            "packages/forma-ts/src/forma.js:2973",
-            "packages/forma-ts/src/forma.js:2751"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/lib.rs:25-37",
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-layout/src/world.rs:1795-1802",
+            "crates/forma-rust-dsl/src/view.rs:164-184",
+            "crates/forma-runtime/src/engine/mod.rs:24-24",
+            "crates/forma-runtime/src/engine/mod.rs:2228-2236",
+            "crates/forma-design/src/responsive.rs:144-275",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Shared packages/forma-ts/src/forma.js passes only symbol-name parity; 15+ complex widgets are hollow wrappers with missing props/behavior."
+          "gaps": [
+            "ContainerQueryBox (layout.rs:680-727) does not observe live Taffy laid-out container dimensions; it statically evaluates a caller-supplied container_width_dp at build time.",
+            "ResponsiveGrid (layout.rs:330-425) emulates columns with nested flex Row containers and filler empty nodes instead of native Taffy Display::Grid; ResponsiveGrid and AdaptiveShell consume caller-passed ViewportMetrics snapshots rather than auto-subscribing to resize.",
+            "No CSS subgrid, masonry, or Cassowary-style relative sibling constraint solver beyond Taffy flex/grid/block/absolute."
+          ],
+          "verdict_notes": "Solid zero-copy Taffy 0.9 solver (flex/grid/block/absolute/aspect-ratio/RTL/HiDPI rounding, MAX_LAYOUT_PASSES=4, LAYOUT_HYSTERESIS_DP=4.0) tested on windows-latest; held at L2 on functional UX completeness because container queries and responsive grid/shell aren't live layout-observed."
         },
         "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:3129",
-            "packages/forma-ts/src/forma.js:2930",
-            "packages/forma-ts/src/forma.js:3545"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-layout/src/world.rs:1795-1802",
+            "crates/forma-rust-dsl/src/view.rs:171-184",
+            "crates/forma-runtime/src/engine/mod.rs:2228-2236",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Same symbol-only check-widget-catalog gate in ci.yml; LogViewer, DataTable, TreeView, and 12+ other TS widgets lack core behavior."
+          "gaps": [
+            "ContainerQueryBox uses caller-supplied static width instead of live Taffy layout feedback; ResponsiveGrid uses flex rows + filler nodes instead of Display::Grid; no subgrid/masonry/constraint solver."
+          ],
+          "verdict_notes": "Verified on ubuntu-latest workspace tests + Miri on forma-kernel; L2 for the same functional container-query/responsive-grid UX gaps."
         },
         "macOS": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:2818",
-            "packages/forma-ts/src/forma.js:3249",
-            "packages/forma-ts/src/forma.js:3288"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-rust-dsl/src/view.rs:171-184",
+            "crates/forma-runtime/src/engine/mod.rs:2228-2236",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Same hollow TS wrappers for CodeView, RangeSlider, RichEditor, OtpInput, NumberInput, ResponsiveGrid, ContainerQueryBox, ProgressBar, Skeleton, StatusDot."
+          "gaps": [
+            "ContainerQueryBox uses caller-supplied static width instead of live Taffy layout feedback; ResponsiveGrid uses flex rows + filler nodes instead of Display::Grid; no subgrid/masonry/constraint solver."
+          ],
+          "verdict_notes": "Verified on macos-latest workspace CI; L2 for the same functional responsive/container-query gaps."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:2926",
-            "packages/forma-ts/src/forma.js:3283"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-design/src/platform.rs:138-159",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/platform-matrix.yml:899-998"
           ],
-          "gaps": "Same symbol-only Forma-TS catalog with thin stubs; no OHOS PC runtime verification."
+          "gaps": [
+            "ContainerQueryBox static width, flex-row ResponsiveGrid, and no subgrid/masonry/constraint solver.",
+            "Dynamic freeform multi-window resize layout parity is unverified on real HarmonyOS-PC hardware (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Shares Taffy 0.9 solver + Platform::HarmonyPc navigation_mode ladder; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:2926",
-            "packages/forma-ts/src/forma.js:3283"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-design/src/platform.rs:138-159",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/platform-matrix.yml:798-897"
           ],
-          "gaps": "Same symbol-only Forma-TS catalog with thin stubs; no OHOS Mobile runtime verification."
+          "gaps": [
+            "ContainerQueryBox static width, flex-row ResponsiveGrid, and no subgrid/masonry/constraint solver.",
+            "Foldable/compact-to-medium dynamic resize layout parity is unverified on real HarmonyOS-Mobile hardware (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Shares Taffy 0.9 solver + Platform::HarmonyMobile BottomTabs/Sidebar ladder; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "Web": {
-          "level": "L1",
-          "evidence": [
-            ".github/workflows/ci.yml:61",
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:2751",
-            "packages/forma-ts/src/forma.js:2930",
-            "packages/forma-ts/src/forma.js:2973",
-            "packages/forma-ts/src/forma.js:3129",
-            "packages/forma-ts/src/forma.js:3236",
-            "packages/forma-ts/src/forma.js:3390",
-            "packages/forma-ts/src/forma.js:3413",
-            "packages/forma-ts/src/forma.js:3545"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-runtime/src/ir.rs:3733-3756",
+            "packages/forma-ts/src/forma.js:3482-3509",
+            "packages/forma-ts/src/forma.js:4430-4440",
+            "packages/forma-ts/tests/forma_ts.test.mjs:1026-1026",
+            ".github/workflows/ci.yml:395-470"
           ],
-          "gaps": "Primary Forma-TS target advertises 78/78 alignment, but only CollectionView (forma.js:2824) and simple bars/overlays carry substantial logic while 15+ complex widgets are thin stubs."
+          "gaps": [
+            "TS ContainerQueryBox (forma.js:3482-3509) evaluates static caller-supplied containerWidth/width instead of CSS/Taffy ResizeObserver container width.",
+            "TS ResponsiveGrid (forma.js:4430-4440) emits nested flex rows with empty filler nodes instead of OP_GRID / Display::Grid."
+          ],
+          "verdict_notes": "OP_GRID (0x0F) and flex/stack/absolute decode into Taffy 0.9 over FUIC v2 and pass node + CDP checks; L2 due to static ContainerQueryBox and flex-row ResponsiveGrid."
         },
         "Android": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:3188",
-            "packages/forma-ts/src/forma.js:3196",
-            "packages/forma-ts/src/forma.js:3395"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-design/src/platform.rs:138-159",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/platform-matrix.yml:577-745"
           ],
-          "gaps": "Same symbol-only Forma-TS catalog with thin stubs; android-emulator runner-pending."
+          "gaps": [
+            "ContainerQueryBox static width, flex-row ResponsiveGrid, no subgrid/masonry/constraint solver; foldable posture live layout transitions have unit/emulator coverage without real foldable hardware."
+          ],
+          "verdict_notes": "Shares Taffy 0.9 solver + M3 Compact/Medium/Expanded navigation ladder via examples/android-e2e on API 35 emulator."
         },
         "iOS": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/codegen_ir.rs:1716",
-            "packages/forma-ts/src/forma.js:3249",
-            "packages/forma-ts/src/forma.js:3301",
-            "packages/forma-ts/src/forma.js:3395"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:143-215",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-design/src/platform.rs:138-159",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:330-425",
+            "crates/forma-rust-dsl/src/widgets/layout.rs:680-727",
+            ".github/workflows/platform-matrix.yml:747-796"
           ],
-          "gaps": "Same symbol-only Forma-TS catalog with thin stubs; rquickjs check is skipped in ios-simulator CI (--skip-rquickjs)."
+          "gaps": [
+            "ContainerQueryBox static width, flex-row ResponsiveGrid, no subgrid/masonry/constraint solver; live iPad/split-view multi-size resize parity untested on physical iOS devices."
+          ],
+          "verdict_notes": "Shares Taffy 0.9 solver + iOS BottomTabs/Sidebar ladder via UniFFI on iOS Simulator CI."
         }
       }
     },
     {
-      "item_id": "F1-03",
-      "title": "Flex/Block/Grid Layout Solver, RTL Mirroring, DPI Rounding & Multi-Pass Stability",
-      "cross_ref_tags": [
-        "layout_solver_flex_grid"
-      ],
-      "description": "crates/forma-layout wraps Taffy 0.9 (alloc, flexbox, grid, block_layout) directly over forma_kernel::NodeArena with zero intermediate tree copy, CacheTree memoization, RTL horizontal mirroring, DPI-scaled rounding, and bounded multi-pass hysteresis (MAX_LAYOUT_PASSES=4, LAYOUT_HYSTERESIS_DP=4.0). Gaps: Display::Grid / grid_template_* / grid_column / grid_row are NOT exposed in forma-rust-dsl, IR, or forma-ts (low-level StyleTable only); no CSS subgrid; ResponsiveGrid chunks items into nested Flex rows/columns (and is a flat row in forma-ts); ContainerQueryBox takes a static build-time width snapshot rather than reacting to post-layout Taffy bounds.",
-      "platform_matrix": {
+      "id": "F1-03",
+      "title": "Virtual Scrolling (Fixed & Variable Height, Sticky Headers, Recycling & 100k Scale)",
+      "cross_ref_tags": ["virtual_scroll_large_list", "perf_memory_zerocopy_footprint"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:146",
-            "crates/forma-layout/src/world.rs:188",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            "crates/forma-runtime/src/engine/mod.rs:1957",
-            "crates/forma-rust-dsl/src/widgets/layout.rs:406"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-design/src/state/collections.rs:289-310",
+            "crates/forma-design/src/state/collections.rs:730-845",
+            "crates/forma-rust-dsl/src/primitives.rs:202-321",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:358-630",
+            "crates/forma-rust-dsl/src/widgets/data.rs:845-905",
+            "crates/forma-rust-dsl/src/widgets/log_viewer.rs:199-247",
+            "crates/forma-rust-dsl/src/mount.rs:1036-1160",
+            "crates/forma-cli/src/bench.rs:204-230",
+            "crates/forma-cli/src/bench.rs:314-354"
           ],
-          "gaps": "Taffy 0.9 flex/block/grid verified on windows-latest, but Display::Grid is absent from DSL/IR/TS, no subgrid, and ContainerQueryBox is static."
+          "gaps": [
+            "Sticky header offset is computed and stored in VIRTUAL_STICKY_HEADER_Y_KEY (mount.rs:1075,1125,1153) but NEVER applied to pin/translate any rendered header node in mount/layout/render; DataTable::sticky_header (data.rs:582-627) only changes background to ColorRole::Elevated with a 2px StickyHeaderDivider and puts rows as direct siblings with no separate scroll container. Multi-section sticky headers are hardcoded to section_index=0, next_section=None.",
+            "CollectionView (primitives.rs:202-321) supports fixed row_height only (no FenwickHeights, no variable height, no sticky headers).",
+            "DataTable::to_element (data.rs:56-60,547-557) allocates a fresh VirtualWindowState and replays sync_heights O(N log N) over every row height per render.",
+            "bench.rs:314-354 (--variable-height 100k) benchmarks only the headless VirtualWindowState (backend=\"headless-state-machine\"), not mounted FrameEngine/DataTable/layout/render; peak RSS (VmHWM) is None outside Linux (bench.rs:204-230)."
+          ],
+          "verdict_notes": "Genuine O(log N) FenwickHeights + slot recycling + unmount eviction in DataTable/LogViewer and keyed recycling in CollectionView; held at L2 because sticky header Y offset isn't visually wired, CollectionView is fixed-height, and 100k variable-height bench is headless-only with no Windows RSS gate."
         },
         "Linux": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            "crates/forma-layout/src/cache.rs:19",
-            "crates/forma-runtime/src/engine/mod.rs:1957",
-            "crates/forma-rust-dsl/src/widgets/layout.rs:680"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-design/src/state/collections.rs:289-310",
+            "crates/forma-rust-dsl/src/primitives.rs:202-321",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            "crates/forma-cli/src/bench.rs:169-230",
+            "crates/forma-cli/src/bench.rs:314-354",
+            ".github/workflows/ci.yml:544-585"
           ],
-          "gaps": "Verified on ubuntu-latest (incl. Miri on kernel), but Display::Grid is unexposed in DSL/IR/TS, no subgrid, and ContainerQueryBox is static."
+          "gaps": [
+            "VIRTUAL_STICKY_HEADER_Y_KEY is never applied to layout/render geometry (visual sticky header is only Elevated color + 2px divider; section_index=0/next_section=None hardcoded).",
+            "CollectionView is fixed-height only; DataTable::to_element replays sync_heights over row_heights per rebuild.",
+            "CI bench-gate runs 100,000 items / 500 frames --variable-height (ci.yml:574) against headless VirtualWindowState only (backend=\"headless-state-machine\"), while full CollectionView bench tests 1,000 items / 24 frames (ci.yml:557)."
+          ],
+          "verdict_notes": "Strongest platform verification (real Linux VmHWM peak RSS gate + release bench-gate in CI), but held at L2 due to unapplied sticky-header transform, fixed-height CollectionView, and headless-only 100k variable-height bench."
         },
         "macOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:146",
-            "crates/forma-layout/src/world.rs:188",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-runtime/src/engine/mod.rs:1957"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-rust-dsl/src/primitives.rs:202-321",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            "crates/forma-cli/src/bench.rs:204-230",
+            "crates/forma-cli/src/bench.rs:314-354"
           ],
-          "gaps": "Verified on macos-latest; same DSL/IR/TS Grid exposure, subgrid, and static ContainerQueryBox gaps."
+          "gaps": [
+            "Same unapplied VIRTUAL_STICKY_HEADER_Y_KEY, fixed-height CollectionView, O(N log N) sync_heights replay on DataTable::to_element, and headless-only 100k variable-height bench; resident_bytes/peak_resident_bytes return None on macOS."
+          ],
+          "verdict_notes": "Shares genuine Rust FenwickHeights and slot recycling unit tests; L2 for the same visual sticky-header and bench-scope gaps."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            ".github/workflows/platform-matrix.yml:711"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            ".github/workflows/platform-matrix.yml:899-998"
           ],
-          "gaps": "Zero-copy Taffy solver is platform-neutral Rust; missing OHOS PC runtime CI (runner-pending) plus DSL/IR/TS Grid and subgrid gaps."
+          "gaps": [
+            "Same unapplied VIRTUAL_STICKY_HEADER_Y_KEY, fixed-height CollectionView, and sync_heights replay.",
+            "No 100k scroll benchmark or frame-time proof executed on real HarmonyOS-PC device/emulator (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Shares core Rust FenwickHeights/VirtualWindowState; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            ".github/workflows/platform-matrix.yml:616"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            ".github/workflows/platform-matrix.yml:798-897"
           ],
-          "gaps": "Zero-copy Taffy solver is platform-neutral Rust; missing OHOS Mobile runtime CI (runner-pending) plus DSL/IR/TS Grid and subgrid gaps."
+          "gaps": [
+            "Same unapplied VIRTUAL_STICKY_HEADER_Y_KEY, fixed-height CollectionView, and sync_heights replay.",
+            "No 100k touch-scroll inertia/memory benchmark executed on real HarmonyOS-Mobile device/emulator (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Shares core Rust FenwickHeights/VirtualWindowState; PENDING-HARDWARE-OHOS / hardware-gated-exit2."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-rust-dsl/src/widgets/layout.rs:406",
-            "packages/forma-ts/src/forma.js:3283",
-            "packages/forma-ts/src/forma.js:2926"
+          "evidence_file_lines": [
+            "packages/forma-ts/src/forma.js:2723-2735",
+            "packages/forma-ts/src/forma.js:3564-3645",
+            "packages/forma-ts/src/forma.js:3932-4005",
+            "packages/forma-ts/tests/forma_ts.test.mjs:828-864",
+            "packages/forma-ts/tests/forma_ts.test.mjs:1098-1184",
+            "packages/forma-ts/tests/forma_ts.test.mjs:1239-1305"
           ],
-          "gaps": "forma-layout compiles to wasm32, but forma-ts ResponsiveGrid is a flat row and ContainerQueryBox is a bare column; no CSS Grid/subgrid exposure."
+          "gaps": [
+            "computeVirtualWindow (forma.js:2723-2735) rebuilds a full O(N) prefix array on every call when rowHeights is passed (no persistent Fenwick tree in JS).",
+            "TS DataTable (forma.js:3617) and LogViewer (forma.js:3985) hardcode height: rowH per rendered row even when p.rowHeights is supplied, mismatching row geometry vs prefix spacers.",
+            "TS DataTable stickyHeader (forma.js:3564-3572) swaps surface/divider styling only (no multi-section sticky headers; header stays above clipped dt-rows container).",
+            "No 100k variable-height browser CDP scroll perf test."
+          ],
+          "verdict_notes": "Functional fixed-height virtual windowing with spacers in CollectionView/DataTable/LogViewer tested in Node; L2 due to O(N) prefix rebuild, hardcoded rowH on variable-height rows, and no 100k browser perf E2E."
         },
         "Android": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            ".github/workflows/platform-matrix.yml:450"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            ".github/workflows/platform-matrix.yml:577-745"
           ],
-          "gaps": "Zero-copy Taffy solver builds with NDK, but android-emulator is runner-pending; same DSL/IR/TS Grid and subgrid gaps."
+          "gaps": [
+            "Same unapplied VIRTUAL_STICKY_HEADER_Y_KEY, fixed-height CollectionView, and sync_heights replay.",
+            "No 100k touch-scroll / variable-height benchmark in Android emulator CI."
+          ],
+          "verdict_notes": "Shares core Rust FenwickHeights/VirtualWindowState; lacks real mobile 100k scroll perf verification."
         },
         "iOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-layout/Cargo.toml:15",
-            "crates/forma-layout/src/world.rs:345",
-            "crates/forma-layout/src/world.rs:374",
-            "bindings/forma-uniffi/src/session.rs:924"
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:30-262",
+            "crates/forma-rust-dsl/src/widgets/data.rs:56-94",
+            "crates/forma-rust-dsl/src/widgets/data.rs:582-630",
+            "crates/forma-rust-dsl/src/mount.rs:1075-1155",
+            ".github/workflows/platform-matrix.yml:747-796"
           ],
-          "gaps": "Taffy solver runs via UniFFI/ios-simulator CI; same DSL/IR/TS Grid, subgrid, and static ContainerQueryBox gaps."
+          "gaps": [
+            "Same unapplied VIRTUAL_STICKY_HEADER_Y_KEY, fixed-height CollectionView, and sync_heights replay.",
+            "No 100k touch-scroll / variable-height benchmark in iOS Simulator CI."
+          ],
+          "verdict_notes": "Shares core Rust FenwickHeights/VirtualWindowState; lacks real iOS 100k scroll perf verification."
         }
       }
     },
     {
-      "item_id": "F1-04",
-      "title": "Variable-Height Virtual Scrolling (FenwickHeights), Slot Recycling & Sticky Headers",
-      "cross_ref_tags": [
-        "virtual_scroll_large_list"
-      ],
-      "description": "crates/forma-design/src/state/collections.rs implements a genuine O(log N) delta-propagating FenwickHeights prefix-sum index with shrink-cancellation rebuild, lazy uniform-height mode, RecycledSlot reconciliation (reconcile_slots_with), and clamp_sticky_header_y. Gaps: ZERO widget/mount/runtime callers invoke record_height, reconcile_slots, or clamp_sticky_header_y (only collections.rs unit tests and forma-cli bench.rs). DataTable slices rows from the caller's external VirtualWindow snapshot rather than NodeStateStore and its sticky_header is only an Elevated fill + 2dp divider. LogViewer constructs a throwaway VirtualWindowState to slice rows, and mount.rs apply_virtual_spacers only resizes top-spacer/bottom-spacer without re-slicing row children. Forma-TS CollectionView is uniform-height only; TS DataTable and LogViewer are unvirtualized.",
-      "platform_matrix": {
+      "id": "F1-04",
+      "title": "Design Tokens, DTCG 2025.10, APCA Contrast & 8-Platform DLP Profiles",
+      "cross_ref_tags": ["theme_dark_mode_tokens"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:289",
-            "crates/forma-design/src/state/collections.rs:528",
-            "crates/forma-design/src/state/collections.rs:724",
-            "crates/forma-rust-dsl/src/widgets/data.rs:405",
-            "crates/forma-rust-dsl/src/widgets/log_viewer.rs:201",
-            "crates/forma-rust-dsl/src/mount.rs:606"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:38-135",
+            "crates/forma-design/src/theme.rs:255-445",
+            "crates/forma-design/src/theme.rs:595-635",
+            "crates/forma-design/src/dlp.rs:5-7",
+            "crates/forma-design/src/dlp.rs:1051-1225",
+            "crates/forma-design/src/dtcg.rs:723-723",
+            "crates/forma-design/src/platform.rs:15-160",
+            "crates/forma-design/tests/spec03_design.rs:1-1",
+            "examples/forma-workbench/src/addons.rs:223-380",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "FenwickHeights/RecycledSlot/clamp_sticky_header_y are real headless APIs but unwired in DataTable, LogViewer, and mount.rs."
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:528",
-            "crates/forma-cli/src/bench.rs:250",
-            "crates/forma-rust-dsl/src/widgets/data.rs:445",
-            "crates/forma-rust-dsl/src/widgets/log_viewer.rs:201",
-            "crates/forma-rust-dsl/src/mount.rs:606"
+          "gaps": [
+            "Workbench ThemeMode (addons.rs:223-270) collapses ColorScheme x ContrastMode into 3 variants (Light/Dark/HighContrast), omitting DarkHighContrast/ForcedColors.",
+            "Built-in IconRegistry contains 26 vector icons; reduced_motion is not read inside forma-rust-dsl or forma-workbench."
           ],
-          "gaps": "Benchmarked headlessly on ubuntu-latest (bench.rs), but variable-height measurement, slot pooling, and sticky-header clamping are unwired in live widgets."
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:289",
-            "crates/forma-rust-dsl/src/widgets/data.rs:405",
-            "crates/forma-rust-dsl/src/widgets/log_viewer.rs:201",
-            "crates/forma-rust-dsl/src/mount.rs:606"
-          ],
-          "gaps": "Same unwired FenwickHeights, slot recycling, sticky header clamping, and spacer-only remount gap."
-        },
-        "HarmonyOS-PC": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:429",
-            ".github/workflows/platform-matrix.yml:711"
-          ],
-          "gaps": "Headless state machine only; unwired in widgets and no OHOS PC runtime CI (runner-pending)."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:429",
-            ".github/workflows/platform-matrix.yml:616"
-          ],
-          "gaps": "Headless state machine only; unwired in widgets and no OHOS Mobile runtime CI (runner-pending)."
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "packages/forma-ts/src/forma.js:2824",
-            "packages/forma-ts/src/forma.js:2930",
-            "packages/forma-ts/src/forma.js:3129"
-          ],
-          "gaps": "Forma-TS CollectionView supports uniform-height windowing only; TS DataTable and LogViewer render all rows unvirtualized."
-        },
-        "Android": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:429",
-            ".github/workflows/platform-matrix.yml:450"
-          ],
-          "gaps": "Headless state machine compiles in NDK; unwired in widgets and android-emulator is runner-pending."
-        },
-        "iOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:29",
-            "crates/forma-design/src/state/collections.rs:429",
-            "crates/forma-rust-dsl/src/mount.rs:606"
-          ],
-          "gaps": "Headless state machine only; unwired in widgets and remount only updates spacer heights."
-        }
-      }
-    },
-    {
-      "item_id": "F1-05",
-      "title": "Design Tokens, W3C DTCG 2025.10, ThemeProvider & OS Dark-Mode / High-Contrast Following",
-      "cross_ref_tags": [
-        "theme_dark_mode_tokens"
-      ],
-      "description": "forma-design provides Theme::for_platform, Theme::for_environment (ContrastMode::High/ForcedColors with high_contrast_tokens and border_width >= 2, reduced_motion zeroing springs), idempotent ThemeProvider, and a zero-dep W3C DTCG 2025.10 JSON parser. Live OS theme/high-contrast forwarding differs sharply across all 8 platforms: Windows (WM_SETTINGCHANGE + AppsUseLightTheme + SPI_GETHIGHCONTRAST) and Web (event-driven matchMedia) are wired end-to-end; macOS is poll-only with ForcedColors mapping quirk; Android reads uiMode/high_text_contrast_enabled on config change without a ContentObserver and has runner-pending CI; Linux portal.rs is default-off and uncalled by production backends; iOS captures UITraitCollection in Swift but never forwards to Rust FormaSession::set_theme; HarmonyOS-PC and HarmonyOS-Mobile block ContrastMode::High behind NEEDS-ABI-V3 and lack OHOS CI runners, while inline EntryAbility.js diverges from EntryAbility.ets.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-design/src/theme.rs:257",
-            "crates/forma-design/src/theme.rs:390",
-            "crates/forma-design/src/theme.rs:474",
-            "crates/forma-platform/src/win32/ffi.rs:2647",
-            "crates/forma-platform/src/win32/ffi.rs:2974",
-            "crates/forma-platform/src/win32/ffi.rs:2999"
-          ],
-          "gaps": "Real WM_SETTINGCHANGE listener reads AppsUseLightTheme, SPI_GETHIGHCONTRAST, and SPI_GETCLIENTAREAANIMATION plus refreshes DWM dark titlebar; no live OS registry/high-contrast toggle E2E test in CI."
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/Cargo.toml:32",
-            "crates/forma-platform/src/linux/portal.rs:43",
-            "crates/forma-platform/src/linux/portal.rs:381",
-            "crates/forma-platform/src/linux/portal.rs:423"
-          ],
-          "gaps": "XDG Portal org.freedesktop.appearance codec exists, but linux-portal is default-off in Cargo.toml, omitted from ci.yml/platform-matrix.yml, and zero production callers in wayland/ or x11/ invoke read_appearance_settings or parse_setting_changed_signal."
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/macos/ffi.rs:2606",
-            "crates/forma-platform/src/macos/ffi.rs:2895",
-            "crates/forma-platform/src/macos/bridge.rs:96",
-            "crates/forma-platform/src/macos/bridge.rs:111"
-          ],
-          "gaps": "Reads NSApplication.effectiveAppearance and NSWorkspace.accessibilityDisplayShouldIncreaseContrast on query only (no push notification listener); maps increase-contrast to ContrastMode::ForcedColors instead of ContrastMode::High."
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:50",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:81",
-            "scripts/build-ohos-host.sh:314",
-            "scripts/build-ohos-host.sh:339",
-            "bindings/forma-ohos-napi/src/lib.rs:114",
-            "bindings/forma-ohos-napi/src/lib.rs:349",
-            ".github/workflows/platform-matrix.yml:711"
-          ],
-          "gaps": "Inline EntryAbility.js in build-ohos-host.sh omits setFormFactor/applyPcWindowChrome and hardcodes colorMode===0; forma-ohos-napi hardcodes Platform::HarmonyMobile + ContrastMode::Standard; live Pc2In1/ContrastMode::High forwarding blocked by NEEDS-ABI-V3 (ABI v2); harmonyos-pc runner-pending."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:81",
-            "scripts/build-ohos-host.sh:339",
-            "bindings/forma-ohos-napi/src/lib.rs:114",
-            "bindings/forma-ohos-napi/src/lib.rs:116",
-            "bindings/forma-ohos-napi/src/lib.rs:349",
-            ".github/workflows/platform-matrix.yml:616"
-          ],
-          "gaps": "Dark mode forwards via setDarkMode, but ContrastMode::Standard is hardcoded, live ContrastMode::High forwarding is deferred under NEEDS-ABI-V3 (ABI v2), and harmonyos-mobile is runner-pending."
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/web/mod.rs:155",
-            "crates/forma-platform/src/web/web_surface.rs:614",
-            "examples/forma-shell-web-demo/src/web.rs:152",
-            "crates/forma-design/src/dtcg.rs:1"
-          ],
-          "gaps": "Live event-driven matchMedia listeners (prefers-color-scheme, prefers-contrast, forced-colors, reduced-motion) route into ThemeMode; Chrome-only CDP CI (no Safari/Firefox or live OS-flip assertion)."
-        },
-        "Android": {
-          "level": "L2",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:41",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:78",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:180",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:197",
-            "examples/android-e2e/src/host.rs:1316",
-            ".github/workflows/platform-matrix.yml:450"
-          ],
-          "gaps": "Forwards UI_MODE_NIGHT_MASK, high_text_contrast_enabled, ANIMATOR_DURATION_SCALE, and API 31+ accent over JNI into ThemeProvider; lacks a ContentObserver for live contrast toggles outside onConfigurationChanged, and android-emulator exits 2 runner-pending."
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:230",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:317",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:705",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:887",
-            "bindings/forma-uniffi/src/session.rs:986"
-          ],
-          "gaps": "UIKit captures UITraitUserInterfaceStyle/UITraitAccessibilityContrast and reduceMotion into FormaEnvironmentState, but FormaHostRegistry.updateEnvironment only stores Swift state and never invokes Rust FormaSession::set_theme."
-        }
-      }
-    },
-    {
-      "item_id": "F1-06",
-      "title": "Multi-Backend GPU Pipeline, Software Fallback Ladder, Dirty-Rect Culling & Wide-Gamut/HDR",
-      "cross_ref_tags": [
-        "gpu_backend_fallback_rendergraph"
-      ],
-      "description": "forma-render implements a 4-level fallback ladder (FullGpu -> VelloGpuFallback -> CpuSparseStrips -> HighContrastSafe), GpuWindowBackend recovery state machine (MAX_RECOVERY_ATTEMPTS=2), honest GpuFrameCounters separating Forma passes from vello 0.9 internal submits, and damage_between dirty-rect culling (full-viewport fallback on PushLayer/BackdropBlur). SceneDirect support varies sharply: Linux has dual Wayland+X11 SceneDirect (PR-blocking weston+Lavapipe zero-SHM smoke in CI); Windows/macOS/Android/iOS implement feature-gated SceneDirect; Web rejects SceneDirect and blits CPU pixels over WebGPU/WebGL2/Canvas2D; HarmonyOS-PC/Mobile explicitly reject SceneDirect (CPU only).",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/win32/surface.rs:1024",
-            "crates/forma-render/src/ladder.rs:10",
-            "crates/forma-render/src/gpu_window.rs:24",
-            "crates/forma-render/src/gpu.rs:25",
-            "crates/forma-runtime/src/engine/paint.rs:464"
-          ],
-          "gaps": "DX12 SceneDirect + CpuPixels fallback verified on windows-latest VM using WARP software rasterizer only (no physical GPU CI)."
+          "verdict_notes": "windows-fluent2 DLP + FluentUnderline skin + DTCG loader + APCA |Lc|>=75 clamping + idempotent ThemeProvider verified by workspace tests on windows-latest."
         },
         "Linux": {
           "level": "L3",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:1516",
-            "crates/forma-platform/src/linux/wayland/mod.rs:475",
-            "crates/forma-platform/src/linux/x11/surface.rs:1329",
-            "crates/forma-render/src/ladder.rs:10",
-            "crates/forma-render/src/gpu.rs:25",
-            "crates/forma-runtime/src/engine/paint.rs:464",
-            ".github/workflows/ci.yml:115"
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:38-135",
+            "crates/forma-design/src/theme.rs:255-445",
+            "crates/forma-design/src/dlp.rs:1170-1171",
+            "crates/forma-design/src/dtcg.rs:723-723",
+            "crates/forma-design/src/platform.rs:84-90",
+            "crates/forma-design/src/platform.rs:195-280",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Dual Wayland + X11 Vulkan SceneDirect with wl_shm/CpuPixels fallback and PR-blocking weston+Lavapipe zero-SHM CI smoke; uses software Lavapipe ICD (no physical GPU CI)."
+          "gaps": [
+            "Workbench ThemeMode omits DarkHighContrast/ForcedColors; 26 built-in icons; KDE/non-GNOME desktop themes have no dedicated DLP pack beyond gnome-adwaita."
+          ],
+          "verdict_notes": "gnome-adwaita DLP + AdwaitaFlat skin + DTCG + APCA + idempotent ThemeProvider verified on ubuntu-latest CI."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:1613",
-            "crates/forma-platform/src/macos/ffi.rs:2119",
-            "crates/forma-render/src/ladder.rs:10",
-            "crates/forma-render/src/gpu_window.rs:24"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:38-135",
+            "crates/forma-design/src/theme.rs:255-445",
+            "crates/forma-design/src/dlp.rs:1116-1117",
+            "crates/forma-design/src/dtcg.rs:723-723",
+            "crates/forma-design/src/platform.rs:72-77",
+            ".github/workflows/ci.yml:20-245"
           ],
-          "gaps": "Metal CAMetalLayer SceneDirect with HDR/DisplayP3 negotiation and CpuPixels fallback; virtualized macos-latest runner only (no physical GPU HDR/EDR test CI)."
+          "gaps": [
+            "ControlSkinSpec merges macOS and iOS into AppleLiquid (theme.rs:73); Workbench ThemeMode omits DarkHighContrast/ForcedColors; 26 built-in icons."
+          ],
+          "verdict_notes": "apple-hig-macos DLP + DTCG + APCA + WideColor + idempotent ThemeProvider verified on macos-latest CI."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:694",
-            "bindings/forma-ohos-napi/src/lib.rs:112",
-            ".github/workflows/platform-matrix.yml:711"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:72-79",
+            "crates/forma-design/src/dlp.rs:1188-1189",
+            "crates/forma-design/src/platform.rs:91-96",
+            "bindings/forma-ohos-napi/src/lib.rs:418-440",
+            "bindings/forma-ohos-napi/src/capi.rs:1260-1395",
+            ".github/workflows/platform-matrix.yml:899-998"
           ],
-          "gaps": "HarmonyosSurface explicitly returns CapabilityDenied for PresentFrame::SceneDirect; CpuBackend only; harmonyos-pc CI job exits 2 runner-pending."
+          "gaps": [
+            "ControlSkinSpec merges HarmonyPc and HarmonyMobile into HarmonyCapsule (theme.rs:77), so control geometry does not differ between PC and Mobile.",
+            "Verified only by host-side tests; no on-device OHOS PC rendering/token check in CI (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Dedicated harmonyos-pc DLP pack exists separately from harmonyos-mobile with NativeTrailing window decor and Acrylic backdrop; PENDING-HARDWARE-OHOS."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:694",
-            "bindings/forma-ohos-napi/src/lib.rs:112",
-            ".github/workflows/platform-matrix.yml:616"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:72-79",
+            "crates/forma-design/src/dlp.rs:1206-1207",
+            "crates/forma-design/src/platform.rs:109-114",
+            "bindings/forma-ohos-napi/src/lib.rs:418-440",
+            ".github/workflows/platform-matrix.yml:798-897"
           ],
-          "gaps": "HarmonyosSurface explicitly returns CapabilityDenied for PresentFrame::SceneDirect; CpuBackend only; harmonyos-mobile CI job exits 2 runner-pending."
+          "gaps": [
+            "ControlSkinSpec merges HarmonyMobile and HarmonyPc into HarmonyCapsule (theme.rs:77).",
+            "Verified only by host-side tests; no on-device OHOS Mobile rendering/token check in CI (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Dedicated harmonyos-mobile DLP pack exists separately from harmonyos-pc with WindowDecoration::None and BottomTabs/Sidebar ladder; PENDING-HARDWARE-OHOS."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/web/canvas.rs:3",
-            "crates/forma-platform/src/web/canvas.rs:547",
-            "crates/forma-platform/src/web/canvas.rs:1406",
-            "crates/forma-render/src/ladder.rs:10"
+          "evidence_file_lines": [
+            "crates/forma-design/src/dlp.rs:1225-1225",
+            "crates/forma-design/src/platform.rs:116-121",
+            "crates/forma-design/src/theme.rs:78-79",
+            "examples/forma-shell-web-demo/src/web.rs:161-195",
+            ".github/workflows/ci.yml:395-470"
           ],
-          "gaps": "WebGpuCanvasTarget negotiates WebGPU -> WebGL2 -> Canvas2D with context-loss handling (verified on Chrome CDP SwiftShader), but rejects SceneDirect and blits CPU-rasterized pixels via a fullscreen quad."
+          "gaps": [
+            "Web demo ThemeMode collapses Dark+HighContrast/ForcedColors into a single HighContrast variant; no CSS custom-property token bridge to host DOM; 26 built-in icons."
+          ],
+          "verdict_notes": "web-adaptive DLP + WebAdaptive skin verified in WASM demo & CDP; L2 due to collapsed demo ThemeMode and lack of DOM token export."
         },
         "Android": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/android/surface.rs:480",
-            "crates/forma-platform/src/android/surface.rs:588",
-            "crates/forma-render/src/ladder.rs:10"
+          "evidence_file_lines": [
+            "crates/forma-design/src/dlp.rs:1087-1087",
+            "crates/forma-design/src/platform.rs:103-108",
+            "crates/forma-design/src/theme.rs:75-75",
+            "examples/android-e2e/src/host.rs:732-748",
+            "examples/android-e2e/src/host.rs:1117-1138"
           ],
-          "gaps": "Feature-gated Vulkan/GLES SceneDirect + CpuPixels fallback implemented, but CI runs NDK build-only smoke (android-emulator exits 2 runner-pending)."
+          "gaps": [
+            "Material You dynamic accent (DynamicAccentChanged) is logged/cached in host.rs:739-741,1122-1124 rather than applied to Theme::with_accent; ThemeMode collapses DarkHighContrast."
+          ],
+          "verdict_notes": "android-m3-expressive DLP + MaterialExpressive skin verified on emulator; L2 due to unapplied dynamic accent and collapsed ThemeMode."
         },
         "iOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:605",
-            "crates/forma-platform/src/ios/surface.rs:716",
-            "crates/forma-platform/src/ios/ffi.rs:190"
+          "evidence_file_lines": [
+            "crates/forma-design/src/dlp.rs:1134-1135",
+            "crates/forma-design/src/platform.rs:97-102",
+            "crates/forma-design/src/theme.rs:73-73",
+            "bindings/forma-uniffi/src/session.rs:295-315",
+            "bindings/forma-uniffi/src/types.rs:490-490"
           ],
-          "gaps": "Feature-gated Metal SceneDirect with HDR/DisplayP3 negotiation + CpuPixels fallback; tested only on Xcode iOS Simulator (no physical device GPU/EDR CI)."
+          "gaps": [
+            "ControlSkinSpec merges iOS and macOS into AppleLiquid (theme.rs:73).",
+            "FfiThemeMode (types.rs:490, session.rs:295-311) exposes only Light/Dark/HighContrast (no DarkHighContrast, ForcedColors, or reduced_motion field in apply_theme)."
+          ],
+          "verdict_notes": "Dedicated apple-hig-ios DLP pack exists and UniFFI exposes load_dtcg_theme_json and resolve_tokens, but FfiThemeMode restricts appearance fidelity."
         }
       }
     },
     {
-      "item_id": "F1-07",
-      "title": "Widget/Layout/Render Memory Budgets, Zero-Copy Paths & Footprint",
-      "cross_ref_tags": [
-        "perf_memory_zerocopy_footprint"
-      ],
-      "description": "forma-render enforces byte-budgeted O(1) LRU caches (32 MiB font, 32 MiB image, 64 MiB blur pool); forma-layout adapts NodeArena zero-copy with generation-keyed LayoutCacheTable eviction and fixed 16-slot sibling cursor cache; NodeStateStore evicts widget state on unmount; ci.yml runs a release bench-gate (max-p95-ms 50.0) and web-slim wasm-opt -Oz budget check (Binaryen 134). Gaps: VirtualWindowState::reconcile_slots is unwired in live widgets, Forma-TS DataTable/LogViewer allocate O(N) unvirtualized rows, bench-gate uses a generous 50ms headless CPU threshold, and HarmonyOS/Web copy CPU pixel buffers without CI stripped-.so size enforcement.",
-      "platform_matrix": {
+      "id": "F1-05",
+      "title": "OS Appearance Following (Dark Mode, High Contrast, Reduced Motion, Dynamic Accent)",
+      "cross_ref_tags": ["theme_dark_mode_tokens"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/cache.rs:11",
-            "crates/forma-render/src/cache.rs:17",
-            "crates/forma-layout/src/world.rs:54",
-            "crates/forma-layout/src/cache.rs:82"
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:5346-5405",
+            "crates/forma-platform/src/win32/bridge.rs:199-225",
+            "crates/forma-platform/src/win32/bridge.rs:320-375",
+            "crates/forma-platform/src/win32/decode.rs:397-475",
+            "examples/forma-workbench/src/main.rs:620-690"
           ],
-          "gaps": "Bounded LRU caches and zero-copy layout adapter apply, but widget slot recycling is unwired and Forma-TS tables/logs are unvirtualized."
+          "gaps": [
+            "examples/forma-workbench/src/main.rs:677 (`EnvironmentEvent::Signal(_) => {}`) ignores ReducedMotionChanged even though Win32Surface queries SPI_GETCLIENTAREAANIMATION.",
+            "No automated Windows CI test toggles live registry/SPI high-contrast/dark-mode notifications end-to-end."
+          ],
+          "verdict_notes": "Real Win32 RegGetValueW(AppsUseLightTheme), SPI_GETHIGHCONTRAST, SPI_GETCLIENTAREAANIMATION, and WM_SETTINGCHANGE event queue wired into Workbench for dark mode, high contrast, dark titlebar, and Mica."
         },
         "Linux": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/cache.rs:11",
-            "crates/forma-render/src/cache.rs:17",
-            "crates/forma-platform/src/linux/wayland/mod.rs:475",
-            ".github/workflows/ci.yml:494",
-            ".github/workflows/ci.yml:503"
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/portal.rs:46-50",
+            "crates/forma-platform/src/linux/portal.rs:325-430",
+            "crates/forma-platform/src/linux/portal.rs:810-860",
+            "crates/forma-platform/src/linux/portal.rs:2071-2256",
+            "crates/forma-platform/src/linux/wayland/mod.rs:364-370",
+            "crates/forma-platform/src/linux/wayland/mod.rs:562-642",
+            "crates/forma-platform/src/linux/x11/surface.rs:328-334",
+            "crates/forma-platform/src/linux/x11/surface.rs:523-598",
+            "examples/forma-workbench/src/main.rs:703-835"
           ],
-          "gaps": "Wayland zero-SHM SceneDirect and release bench-gate run in CI, but bench-gate only checks headless CPU with a 50ms p95 ceiling and live widget slot recycling is unwired."
+          "gaps": [
+            "org.freedesktop.portal.Settings reader (portal.rs:46-50,325-420) decodes color-scheme and contrast only — NO reduced-motion key exists.",
+            "examples/forma-workbench/src/main.rs:703-835 ignores `_explicit_theme` and never calls current_appearance()/take_appearance_events() on Linux Wayland or GTK.",
+            "GTK (linux/surface.rs) and fbdev (linux/fbdev.rs) have zero appearance hooks."
+          ],
+          "verdict_notes": "Real pure-Rust XDG Portal D-Bus client with mock-D-Bus tests wired into WaylandWindowSurface and X11, but missing reduced-motion, GTK/fbdev hooks, and Workbench host wiring."
         },
         "macOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/cache.rs:11",
-            "crates/forma-render/src/cache.rs:17",
-            "crates/forma-layout/src/cache.rs:82",
-            "crates/forma-rust-dsl/src/widgets/log_viewer.rs:394"
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/ffi.rs:3324-3338",
+            "crates/forma-platform/src/macos/ffi.rs:3742-3752",
+            "crates/forma-platform/src/macos/bridge.rs:70-130",
+            "examples/forma-workbench/src/main.rs:531-600"
           ],
-          "gaps": "Bounded caches and unmount eviction verified, but live widget slot recycling is unwired and no automated macOS peak-RSS/cold-start CI gate exists."
+          "gaps": [
+            "examples/forma-workbench/src/main.rs:581-587 handles only ContrastModeChanged and ignores ReducedMotionChanged and GlassOpacityChanged emitted by MacShellBridge.",
+            "No automated macOS CI test toggles live system appearance/contrast/motion preferences."
+          ],
+          "verdict_notes": "Real AppKit NSApplication.effectiveAppearance and NSWorkspace contrast/reduce-motion/reduce-transparency queries wired into MacShellBridge and Workbench (dark + high contrast live)."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:694",
-            "bindings/forma-ohos-napi/src/lib.rs:112",
-            ".github/workflows/platform-matrix.yml:711"
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:79-80",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:114-129",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1718-1753",
+            "bindings/forma-ohos-napi/src/capi.rs:561-600",
+            "bindings/forma-ohos-napi/src/lib.rs:418-440",
+            "bindings/forma-ohos-napi/src/capi.rs:1260-1395",
+            ".github/workflows/platform-matrix.yml:899-998"
           ],
-          "gaps": "CPU readback/copy only (no zero-copy SceneDirect), stripped .so <= 2.5 MB gate is unexecuted in CI (PENDING-CI-OHOS-SDK), and harmonyos-pc is runner-pending."
+          "gaps": [
+            "contrastMode=0 (Standard) and reducedMotion=false are hardcoded in EntryAbility.ets:114-118 because DevEco SDK @ohos.app.ability.Configuration exposes colorMode only.",
+            "Real on-device dark/light update is unverified in CI (hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Partial real implementation: colorMode IS wired ArkTS -> C++ -> NAPI C-ABI v3 -> ThemeProvider (Platform::HarmonyPc) with host tests, while contrast and reduced-motion are hardcoded."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:694",
-            "bindings/forma-ohos-napi/src/lib.rs:112",
-            ".github/workflows/platform-matrix.yml:616"
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:79-80",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:114-129",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1718-1753",
+            "bindings/forma-ohos-napi/src/capi.rs:561-600",
+            "bindings/forma-ohos-napi/src/lib.rs:418-440",
+            ".github/workflows/platform-matrix.yml:798-897"
           ],
-          "gaps": "CPU readback/copy only (no zero-copy SceneDirect), stripped .so <= 2.5 MB gate is unexecuted in CI (PENDING-CI-OHOS-SDK), and harmonyos-mobile is runner-pending."
+          "gaps": [
+            "contrastMode=0 (Standard) and reducedMotion=false are hardcoded in EntryAbility.ets:114-118.",
+            "Real on-device dark/light update is unverified in CI (separate harmonyos-mobile job is hardware-gated-exit2, PENDING-HARDWARE-OHOS)."
+          ],
+          "verdict_notes": "Partial real implementation: colorMode IS wired ArkTS -> C++ -> NAPI C-ABI v3 -> ThemeProvider (Platform::HarmonyMobile), while contrast and reduced-motion are hardcoded."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-platform/Cargo.toml:37",
-            "crates/forma-platform/src/web/mod.rs:50",
-            ".github/workflows/ci.yml:454",
-            "packages/forma-ts/src/forma.js:2930",
-            "packages/forma-ts/src/forma.js:3129"
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/mod.rs:280-412",
+            "crates/forma-platform/src/web/web_surface.rs:598-643",
+            "examples/forma-shell-web-demo/src/web.rs:161-195",
+            ".github/workflows/ci.yml:395-470"
           ],
-          "gaps": "Real Binaryen version_134 wasm-opt size discipline and web-slim feature exist, but CPU pixel upload replaces zero-copy SceneDirect and TS DataTable/LogViewer remain O(N) unvirtualized."
+          "gaps": [
+            "examples/forma-shell-web-demo/src/web.rs:193 (`WebEnvironmentEvent::Signal(_) => {}`) drops ReducedMotionChanged, and forced-colors collapses into single ThemeMode::HighContrast.",
+            "CDP smoke does not assert live runtime switching across all 4 emulated media features."
+          ],
+          "verdict_notes": "Real event-driven window.match_media listeners (zero polling, Drop cleanup) for prefers-color-scheme, prefers-reduced-motion, prefers-contrast, and forced-colors; web demo wires dark/contrast live."
         },
         "Android": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/cache.rs:11",
-            "crates/forma-layout/src/cache.rs:82",
-            ".github/workflows/platform-matrix.yml:450"
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:581-616",
+            "examples/android-e2e/src/host.rs:732-748",
+            "examples/android-e2e/src/host.rs:1117-1138",
+            "examples/android-e2e/src/host.rs:1422-1467",
+            "examples/android-e2e/src/lib.rs:1239-1300"
           ],
-          "gaps": "Core LRU caches and zero-copy layout apply, but no APK footprint/cold-start/RSS CI gate runs (android-emulator runner-pending)."
+          "gaps": [
+            "host.rs:744-746,1127-1138 routes only theme_mode_from_appearance (Light/Dark/HighContrast) into app.set_theme, dropping reduced_motion from reaching FrameEngine::set_adaptive_environment.",
+            "DynamicAccentChanged (API 31+) is only cached in host.last_dynamic_accent and logged (host.rs:739-741,1122-1124); it is never applied to the active Theme."
+          ],
+          "verdict_notes": "Real Java Configuration/Settings queries (UI_MODE_NIGHT_MASK, high_text_contrast_enabled, ANIMATOR_DURATION_SCALE, API 31+ accent) bridged over JNI with theme-precedence unit tests."
+        },
+        "iOS": {
+          "level": "L1",
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:406-425",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:568-574",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1018-1024",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:1009-1014",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:1168-1172",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:1-160",
+            "bindings/forma-uniffi/src/session.rs:295-315"
+          ],
+          "gaps": [
+            "DISCONNECTED BRIDGE: FormaUIKitHost.swift registers UITraitUserInterfaceStyle, UITraitAccessibilityContrast, and reduceMotion observers, but registry.updateEnvironment (FormaHostCore.swift:1168-1172) only stores FormaEnvironmentState inside Swift FormaHostSession and calls bumpDirty() (FormaHostCore.swift:1009-1014).",
+            "FormaUniffiBridge.swift never calls session.setTheme(...), so OS dark/contrast/motion changes never reach Rust FrameEngine or ThemeProvider."
+          ],
+          "verdict_notes": "Honest L1: UIKit observers exist, but end-to-end Rust appearance propagation is disconnected."
+        }
+      }
+    },
+    {
+      "id": "F1-06",
+      "title": "Widget Render Backend Fallback (SceneDirect GPU -> CPU Software Continuity)",
+      "cross_ref_tags": ["gpu_backend_fallback_rendergraph"],
+      "per_platform": {
+        "Windows": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/surface.rs:46-46",
+            "crates/forma-platform/src/win32/surface.rs:1060-1197",
+            "examples/forma-workbench/src/main.rs:451-510",
+            "examples/forma-workbench/src/main.rs:1143-1158",
+            ".github/workflows/platform-matrix.yml:42-142"
+          ],
+          "gaps": [
+            "FORMA_GPU is opt-in rather than default; CPU fallback latches gpu_fallback_cpu=true once with no live recovery test across complex widgets on physical DX12 driver loss."
+          ],
+          "verdict_notes": "Real Win32Surface SceneDirect->CpuPixels fallback tested on DX12 WARP CI."
+        },
+        "Linux": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/mod.rs:335-335",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1990-2180",
+            "crates/forma-platform/src/linux/x11/surface.rs:2313-2377",
+            "crates/forma-platform/src/linux/x11/surface.rs:2486-2486",
+            "examples/forma-workbench/src/main.rs:747-761",
+            ".github/workflows/platform-matrix.yml:144-363"
+          ],
+          "gaps": [
+            "Workbench Linux Wayland loop (main.rs:747-761) always submits PresentFrame::CpuPixels even when FORMA_GPU is set (check_gpu_opt_in only logs).",
+            "GTK (linux/surface.rs) and fbdev (linux/fbdev.rs) are CPU-only with no SceneDirect GPU path."
+          ],
+          "verdict_notes": "Real Wayland & X11 Vulkan->CpuPixels fallback tested on Lavapipe/Weston/Xvfb CI; Workbench Linux path remains CPU-only."
+        },
+        "macOS": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/surface.rs:131-131",
+            "crates/forma-platform/src/macos/surface.rs:1812-1952",
+            "examples/forma-workbench/src/main.rs:451-510",
+            ".github/workflows/platform-matrix.yml:365-439"
+          ],
+          "gaps": [
+            "FORMA_GPU is opt-in; gpu_fallback_cpu latches permanently without dynamic recovery; no automated GPU-loss visual parity test across widgets."
+          ],
+          "verdict_notes": "Real MacSurface Metal SceneDirect->CpuPixels fallback verified on macos-latest CI."
+        },
+        "HarmonyOS-PC": {
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:466-490",
+            "crates/forma-platform/src/harmonyos/surface.rs:825-950",
+            ".github/workflows/platform-matrix.yml:899-998"
+          ],
+          "gaps": [
+            "OH_Vulkan SceneDirect swapchain is NOT implemented: harmonyos/ffi.rs:466-490 honestly returns CapabilityDenied (\"forma-render lacks OhosNativeWindow wgpu swapchain; falling back to NativeWindowCpu (PENDING-HARDWARE-OHOS)\").",
+            "CPU-only rendering path; hardware-gated-exit2 in CI."
+          ],
+          "verdict_notes": "Honest L1: explicit CapabilityDenied stub for OH_Vulkan SceneDirect; widgets depend solely on NativeWindowCpu."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:466-490",
+            "crates/forma-platform/src/harmonyos/surface.rs:825-950",
+            ".github/workflows/platform-matrix.yml:798-897"
+          ],
+          "gaps": [
+            "OH_Vulkan SceneDirect swapchain is NOT implemented (harmonyos/ffi.rs:466-490 returns CapabilityDenied, PENDING-HARDWARE-OHOS).",
+            "CPU-only rendering path; separate harmonyos-mobile job is hardware-gated-exit2 in CI."
+          ],
+          "verdict_notes": "Honest L1: explicit CapabilityDenied stub for OH_Vulkan SceneDirect; widgets depend solely on NativeWindowCpu."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/canvas.rs:4-4",
+            "crates/forma-platform/src/web/canvas.rs:143-143",
+            "crates/forma-platform/src/web/canvas.rs:475-475",
+            "crates/forma-platform/src/web/canvas.rs:831-857",
+            "crates/forma-platform/src/web/canvas.rs:1041-1042",
+            "crates/forma-platform/src/web/canvas.rs:2319-2493",
+            ".github/workflows/ci.yml:395-470"
+          ],
+          "gaps": [
+            "Canvas2d fallback target does not support SceneDirect (canvas.rs:475) and relies on CPU putImageData uploads."
+          ],
+          "verdict_notes": "Real WebGPU -> WebGL2 -> Canvas2d negotiation + webglcontextlost handler verified in headless Chrome CDP E2E (pass 1 GPU + pass 2 Canvas2D)."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/android/surface.rs:47-47",
+            "crates/forma-platform/src/android/surface.rs:452-593",
+            ".github/workflows/platform-matrix.yml:577-745"
+          ],
+          "gaps": [
+            "Emulator CI runs under swiftshader_indirect only; real mobile Vulkan driver loss fallback parity across widgets is unverified."
+          ],
+          "verdict_notes": "Real AndroidSurface SceneDirect->CpuPixels fallback guard present; emulator-only verification."
         },
         "iOS": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/cache.rs:11",
-            "crates/forma-layout/src/cache.rs:82",
-            "crates/forma-platform/src/ios/hybrid.rs:92"
+          "evidence_file_lines": [
+            "crates/forma-platform/src/ios/surface.rs:43-43",
+            "crates/forma-platform/src/ios/surface.rs:601-746",
+            ".github/workflows/platform-matrix.yml:747-796"
           ],
-          "gaps": "Core LRU caches and zero-copy layout apply, but widget slot recycling is unwired and no physical-device RSS/cold-start CI gate exists."
+          "gaps": [
+            "ios-simulator CI runs cargo check forma-platform --features gpu plus CPU tests; no physical Metal device GPU-loss fallback test across widgets."
+          ],
+          "verdict_notes": "Real IosSurface SceneDirect->CpuPixels fallback guard present; simulator/compile-check level GPU verification."
         }
       }
-    }
-  ],
-  "l3_l4_claims": [
-    {
-      "item_id": "F1-06",
-      "platform": "Linux",
-      "level": "L3",
-      "evidence": [
-        "crates/forma-platform/src/linux/wayland/mod.rs:1516",
-        "crates/forma-platform/src/linux/wayland/mod.rs:475",
-        "crates/forma-platform/src/linux/x11/surface.rs:1329",
-        "crates/forma-render/src/ladder.rs:10",
-        "crates/forma-render/src/gpu.rs:25",
-        "crates/forma-runtime/src/engine/paint.rs:464",
-        ".github/workflows/ci.yml:115"
-      ],
-      "claim": "Linux implements dual Wayland and X11 Vulkan SceneDirect paths with wl_shm/CpuPixels fallback, GPU failure latching, 4-level degradation ladder, honest GpuFrameCounters, dirty-rect culling, and PR-blocking headless weston+Lavapipe zero-SHM CI smoke verification."
     }
   ]
 }
