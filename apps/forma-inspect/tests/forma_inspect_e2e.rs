@@ -20,7 +20,9 @@ use forma_inspect::domain::{
 #[cfg(feature = "mcp")]
 use forma_inspect::domain::{GENESIS_HASH, verify_journal_jsonl};
 use forma_inspect::ui::hitl_pane::{build_hitl_card, default_safe_focus_action};
-use forma_inspect::ui::log_pane::{DIAG_EI07_HITL_GATED, validate_a2ui_jsonl};
+#[cfg(feature = "mcp")]
+use forma_inspect::ui::log_pane::DIAG_EI07_HITL_GATED;
+use forma_inspect::ui::log_pane::validate_a2ui_jsonl;
 use forma_inspect::ui::{InspectAppState, ResponsiveMode, mount_inspect_app};
 use forma_kernel::{EventType, FormaError, InputSource, Key, ReactiveGraph};
 use forma_layout::Size;
@@ -398,18 +400,32 @@ fn responsive_modes_a2ui_sandbox_and_sse_coalescer_work() {
     );
     assert_eq!(report.accepted_nodes, 0);
     assert!(report.preview_labels.is_empty());
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.contains("TrustCatalog"))
-    );
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.contains(DIAG_EI07_HITL_GATED))
-    );
+    #[cfg(feature = "mcp")]
+    {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("TrustCatalog"))
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains(DIAG_EI07_HITL_GATED))
+        );
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("requires mcp feature")),
+            "expected fail-closed diagnostic without mcp feature, got {:?}",
+            report.diagnostics
+        );
+    }
 
     let mut sse = SseCoalescer::new();
     assert_eq!(sse.feed_chunk("data: a\n\n", 0).len(), 1);
