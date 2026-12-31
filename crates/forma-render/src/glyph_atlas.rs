@@ -117,13 +117,10 @@ fn is_positive_uniform_scale_without_vertical_skew(coeffs: [f64; 6]) -> bool {
         && (a - d).abs() <= SCALAR_NEARLY_ZERO_F64
 }
 
-/// Collect canonical sorted glyph cache keys paired with straight paint RGBA for `preheat_resources`.
-///
-/// Mirrors `CpuBackend::draw`'s transform stack and `glifo`'s uniform-scale absorption without
-/// incrementing `missing_font_count` (counted once during `paint_item`).
-pub(crate) fn collect_sorted_glyph_keys(
+/// Collect canonical sorted glyph cache keys using a font-validity closure shared by CPU/GPU.
+pub(crate) fn collect_sorted_glyph_keys_with(
     frame: &RecordedSceneFrame,
-    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+    mut is_valid_font: impl FnMut(u64, u32) -> bool,
 ) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
     let mut keys: BTreeMap<GlyphAtlasKey, [u8; 4]> = BTreeMap::new();
     let mut transform_stack: Vec<Affine> = Vec::new();
@@ -150,10 +147,7 @@ pub(crate) fn collect_sorted_glyph_keys(
                 {
                     continue;
                 }
-                let Some(cached_font) = fonts.get(&run.font_id) else {
-                    continue;
-                };
-                if !common::is_valid_font_bytes(&cached_font.bytes, run.font_index) {
+                if !is_valid_font(run.font_id, run.font_index) {
                     continue;
                 }
                 let coeffs = current_transform.as_coeffs();
@@ -202,6 +196,59 @@ pub(crate) fn collect_sorted_glyph_keys(
     }
 
     keys
+}
+
+/// Collect canonical sorted glyph cache keys paired with straight paint RGBA for `preheat_resources`.
+pub(crate) fn collect_sorted_glyph_keys(
+    frame: &RecordedSceneFrame,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
+    collect_sorted_glyph_keys_with(frame, |font_id, font_index| {
+        fonts
+            .get(&font_id)
+            .is_some_and(|cached| common::is_valid_font_bytes(&cached.bytes, font_index))
+    })
+}
+
+fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+/// Deterministic FNV-1a 64-bit signature over canonically sorted `(GlyphAtlasKey, rgba)` entries.
+pub(crate) fn deterministic_atlas_signature(
+    keys: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
+) -> (usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_feed(&mut hash, &(keys.len() as u64).to_le_bytes());
+    for (k, rgba) in keys {
+        fnv_feed(&mut hash, &k.font_id.to_le_bytes());
+        fnv_feed(&mut hash, &k.glyph_id.to_le_bytes());
+        fnv_feed(&mut hash, &k.size_bits.to_le_bytes());
+        fnv_feed(&mut hash, &k.font_index.to_le_bytes());
+        fnv_feed(&mut hash, &[k.subpixel_x]);
+        fnv_feed(&mut hash, &k.context_color_packed.to_le_bytes());
+        fnv_feed(&mut hash, &(k.variations.len() as u32).to_le_bytes());
+        for &coord in &k.variations {
+            fnv_feed(&mut hash, &coord.to_le_bytes());
+        }
+        fnv_feed(&mut hash, rgba);
+    }
+    (keys.len(), hash)
+}
+
+/// Materialize a bounded `ByteBudgetLru<GlyphAtlasKey, [u8; 4]>` in canonical sorted order.
+pub(crate) fn active_atlas_map_to_btree(
+    map: &ByteBudgetLru<GlyphAtlasKey, [u8; 4]>,
+) -> BTreeMap<GlyphAtlasKey, [u8; 4]> {
+    let mut out = BTreeMap::new();
+    map.for_each_entry(|k, v| {
+        out.insert(k.clone(), *v);
+    });
+    out
 }
 
 /// Preheat `glifo`'s internal shelf atlas strictly in sorted `GlyphAtlasKey` order.
@@ -261,10 +308,11 @@ pub(crate) fn preheat_resources(
     );
 }
 
-/// Pack and rasterize `active_map` into a deterministic straight-RGBA8 atlas snapshot.
-pub(crate) fn build_snapshot(
+/// Pack and rasterize `active_map` into a deterministic straight-RGBA8 atlas snapshot using a
+/// font-lookup closure shared by CPU and GPU backends.
+pub(crate) fn build_snapshot_with(
     active_map: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
-    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+    mut font_data: impl FnMut(u64, u32) -> Option<FontData>,
     width: u16,
     height: u16,
 ) -> Result<GlyphAtlasSnapshot, FormaError> {
@@ -291,12 +339,9 @@ pub(crate) fn build_snapshot(
     let mut shelf_h = 0u16;
 
     for (key, &straight_rgba) in active_map {
-        let Some(cached_font) = fonts.get(&key.font_id) else {
+        let Some(font) = font_data(key.font_id, key.font_index) else {
             continue;
         };
-        if !common::is_valid_font_bytes(&cached_font.bytes, key.font_index) {
-            continue;
-        }
         let font_size = f32::from_bits(key.size_bits);
         let side = if font_size.is_finite() {
             font_size.ceil().clamp(4.0, 256.0) as u16
@@ -342,7 +387,6 @@ pub(crate) fn build_snapshot(
             size: Some((cell_w, cell_h)),
             shrink: false,
         });
-        let font = FontData::new(cached_font.blob.clone(), key.font_index);
         let subpixel_offset = if key.subpixel_x < SUBPIXEL_COLR {
             f32::from(key.subpixel_x) * 0.25
         } else {
@@ -410,6 +454,27 @@ pub(crate) fn build_snapshot(
         rgba,
         slots,
     })
+}
+
+/// Pack and rasterize `active_map` into a deterministic straight-RGBA8 atlas snapshot.
+pub(crate) fn build_snapshot(
+    active_map: &BTreeMap<GlyphAtlasKey, [u8; 4]>,
+    fonts: &mut ByteBudgetLru<u64, CachedFont>,
+    width: u16,
+    height: u16,
+) -> Result<GlyphAtlasSnapshot, FormaError> {
+    build_snapshot_with(
+        active_map,
+        |font_id, font_index| {
+            let cached = fonts.get(&font_id)?;
+            if !common::is_valid_font_bytes(&cached.bytes, font_index) {
+                return None;
+            }
+            Some(FontData::new(cached.blob.clone(), font_index))
+        },
+        width,
+        height,
+    )
 }
 
 /// Tightly trimmed straight-RGBA8 rasterization of one glyph (`SPEC-V5-06-R1`).
@@ -940,5 +1005,46 @@ mod tests {
             rast.rasterize(1, 0, 36, 0.0, 0, &[], false, [0, 0, 0, 255]),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn active_atlas_map_lru_bounded_under_10000_glyphs() {
+        let noto: Arc<[u8]> = Arc::from(NOTO_SANS_TTF);
+        let mut cpu = CpuBackend::new(64, 64);
+        cpu.register_font_bytes(1, noto).unwrap();
+
+        let mut items = Vec::new();
+        for batch in 0..50u32 {
+            let glyphs = (0..200u32)
+                .map(|j| PositionedGlyph {
+                    glyph_id: (j % 50) + 3,
+                    x: (j as f32) * 0.25,
+                    y: 20.0,
+                })
+                .collect();
+            items.push(glyph_run_item(
+                1,
+                8.0 + (batch as f32) * 0.25,
+                [0, 0, 0, 255],
+                false,
+                glyphs,
+            ));
+        }
+        let frame = RecordedSceneFrame {
+            frame_index: 1,
+            items,
+        };
+        cpu.submit_frame(&frame).unwrap();
+        assert!(cpu.active_atlas_map_len() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES);
+        assert!(
+            cpu.active_atlas_map_bytes() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES
+        );
+
+        cpu.set_deterministic_atlas(true);
+        cpu.submit_frame(&frame).unwrap();
+        assert!(cpu.active_atlas_map_len() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES);
+        assert!(
+            cpu.active_atlas_map_bytes() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES
+        );
     }
 }

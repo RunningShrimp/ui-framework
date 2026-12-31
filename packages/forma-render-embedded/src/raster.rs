@@ -592,6 +592,30 @@ impl StripRenderer {
                 &state,
                 &self.layer_stack,
             ),
+            SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            } => {
+                let Ok(rgba) = color.to_srgb_rgba8() else {
+                    return false;
+                };
+                if rgba[3] == 0 {
+                    return false;
+                }
+                self.raster_single_item(
+                    &SceneItem::RoundedRect {
+                        rect: *rect,
+                        radii: *radii,
+                        fill: forma_kernel::Paint::Solid(rgba),
+                        border: None,
+                        clip: *clip,
+                    },
+                    strip_y0,
+                    clip_box,
+                )
+            }
             // Contract: embedded StripRenderer requires path/bitmap lowering; GlyphRun and NativeViewSlot are skipped without panicking.
             SceneItem::GlyphRun { .. }
             | SceneItem::NativeViewSlot(_)

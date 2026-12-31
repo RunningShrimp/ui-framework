@@ -1043,6 +1043,27 @@ fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaEr
             encode_rect(w, *bounds)?;
             w.opt(*clip, encode_rect)?;
         }
+        SceneItem::WideRect {
+            rect,
+            radii,
+            color,
+            clip,
+        } => {
+            w.u8(10);
+            encode_rect(w, *rect)?;
+            encode_radii(w, *radii)?;
+            w.u8(match color.space {
+                forma_kernel::ColorSpace::Srgb => 0,
+                forma_kernel::ColorSpace::SrgbLinear => 1,
+                forma_kernel::ColorSpace::DisplayP3 => 2,
+                forma_kernel::ColorSpace::ExtendedLinear => 3,
+            });
+            w.finite_f32(color.r, "wide_color.r")?;
+            w.finite_f32(color.g, "wide_color.g")?;
+            w.finite_f32(color.b, "wide_color.b")?;
+            w.finite_f32(color.alpha, "wide_color.alpha")?;
+            w.opt(*clip, encode_rect)?;
+        }
         SceneItem::NativeViewSlot(slot) => {
             validate_native_view_slot(slot).map_err(|e| invalid_ir(format!("native_view: {e}")))?;
             w.u8(9);
@@ -1300,6 +1321,31 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
             validate_native_view_slot(&slot)
                 .map_err(|e| invalid_ir(format!("native_view: {e}")))?;
             Ok(SceneItem::NativeViewSlot(slot))
+        }
+        10 => {
+            let rect = decode_rect(r)?;
+            let radii = decode_radii(r)?;
+            let space = match r.u8()? {
+                0 => forma_kernel::ColorSpace::Srgb,
+                1 => forma_kernel::ColorSpace::SrgbLinear,
+                2 => forma_kernel::ColorSpace::DisplayP3,
+                3 => forma_kernel::ColorSpace::ExtendedLinear,
+                b => return Err(invalid_ir(format!("invalid ColorSpace tag {b}"))),
+            };
+            let color = forma_kernel::WideColor {
+                space,
+                r: r.finite_f32("wide_color.r")?,
+                g: r.finite_f32("wide_color.g")?,
+                b: r.finite_f32("wide_color.b")?,
+                alpha: r.finite_f32("wide_color.alpha")?,
+            };
+            let clip = r.opt(decode_rect)?;
+            Ok(SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            })
         }
         b => Err(invalid_ir(format!("invalid SceneItem tag {b}"))),
     }
@@ -6328,6 +6374,78 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wide_rect_ir_roundtrip_and_validation() {
+        use forma_kernel::{ColorSpace, WideColor};
+
+        for space in [
+            ColorSpace::Srgb,
+            ColorSpace::SrgbLinear,
+            ColorSpace::DisplayP3,
+            ColorSpace::ExtendedLinear,
+        ] {
+            let item = SceneItem::WideRect {
+                rect: Rect {
+                    x: 4.0,
+                    y: 8.0,
+                    width: 32.0,
+                    height: 16.0,
+                },
+                radii: [2.0, 3.0, 4.0, 5.0],
+                color: WideColor {
+                    space,
+                    r: 2.25,
+                    g: -0.1,
+                    b: 0.5,
+                    alpha: 0.75,
+                },
+                clip: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                }),
+            };
+            let mut w = WireWriter { buf: Vec::new() };
+            encode_scene_item(&mut w, &item).expect("encode wide rect");
+            assert_eq!(w.buf[0], 10);
+            let mut r = WireReader {
+                bytes: &w.buf,
+                pos: 0,
+            };
+            assert_eq!(decode_scene_item(&mut r).expect("decode wide rect"), item);
+
+            // Corrupt color_space byte -> reject cleanly.
+            let mut bad_bytes = w.buf.clone();
+            bad_bytes[1 + 16 + 16] = 99;
+            let mut r_bad = WireReader {
+                bytes: &bad_bytes,
+                pos: 0,
+            };
+            assert!(decode_scene_item(&mut r_bad).is_err());
+        }
+
+        // Non-finite component rejected on both encode and decode.
+        let nan_item = SceneItem::WideRect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            radii: [0.0; 4],
+            color: WideColor {
+                space: ColorSpace::ExtendedLinear,
+                r: f32::NAN,
+                g: 0.0,
+                b: 0.0,
+                alpha: 1.0,
+            },
+            clip: None,
+        };
+        assert!(encode_scene_item(&mut WireWriter { buf: Vec::new() }, &nan_item).is_err());
     }
 
     #[test]

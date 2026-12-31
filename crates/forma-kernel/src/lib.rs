@@ -17,6 +17,7 @@
 extern crate alloc;
 
 pub mod accesskit;
+pub mod color;
 pub mod command;
 pub mod determinism;
 pub mod dirty;
@@ -32,6 +33,7 @@ pub mod schedule;
 pub mod table;
 pub mod tree;
 
+pub use color::{ColorSpace, WideColor};
 pub use command::{CommandId, KeyChord};
 pub use dirty::DirtyFlags;
 pub use env::{Density, ENV_DENSITY, EnvKey, EnvKeyId, EnvironmentScope};

@@ -16,6 +16,19 @@ pub const DEFAULT_IMAGE_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Default byte budget for Dual-Kawase intermediate mip texture pool (`64 MiB`).
 pub const DEFAULT_BLUR_POOL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// Nominal byte budget for `active_atlas_map` tracking (`128 B` × `2,048` = `256 KiB`).
+pub const DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES: usize = 256 * 1024;
+
+/// Maximum standard entries retained in `active_atlas_map` under the byte budget.
+pub const DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES: usize = 2_048;
+
+/// Conservative resident byte cost for one `GlyphAtlasKey` tracking entry.
+#[inline]
+#[cfg(any(feature = "vello-cpu", feature = "gpu"))]
+pub(crate) fn glyph_atlas_entry_bytes(variations_len: usize) -> usize {
+    128usize.saturating_add(variations_len.saturating_mul(2))
+}
+
 /// Compute conservative byte footprint for an RGBA8 2D texture without overflow panic.
 #[inline]
 #[must_use]
@@ -203,11 +216,11 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
         self.map.is_empty()
     }
 
-    /// Visit every cached value without returning a borrowed iterator.
-    #[cfg(feature = "gpu")]
-    pub(crate) fn for_each_value(&self, mut f: impl FnMut(&V)) {
+    /// Visit every cached key/value pair without returning a borrowed iterator.
+    #[cfg(any(feature = "vello-cpu", feature = "gpu"))]
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&K, &V)) {
         for node in self.nodes.iter().flatten() {
-            f(&node.value);
+            f(&node.key, &node.value);
         }
     }
 

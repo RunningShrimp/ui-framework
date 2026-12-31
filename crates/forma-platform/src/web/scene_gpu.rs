@@ -823,6 +823,45 @@ fn intersect_clip(layer_rect: [f32; 4], item_clip: Option<Rect>) -> ([f32; 4], b
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_solid_rrect(
+    scene: &mut CompiledScene,
+    counters: &mut WebPresentCounters,
+    layer: LayerState,
+    rect: Rect,
+    radii: [f32; 4],
+    rgba: [u8; 4],
+    clip: Option<Rect>,
+) -> Result<(), FormaError> {
+    if !is_valid_rect(rect) || rgba[3] == 0 {
+        return Ok(());
+    }
+    let (clip_rect, culled) = intersect_clip(layer.clip_rect, clip);
+    if culled {
+        return Ok(());
+    }
+    push_quad(
+        scene,
+        counters,
+        BatchTexture::None,
+        InstanceQuad {
+            bounds: [rect.x, rect.y, rect.width, rect.height],
+            radii: clamp_radii(rect, radii),
+            color: normalize_rgba(rgba, layer.opacity),
+            border_color: [0.0; 4],
+            uv_rect: [0.0; 4],
+            clip_rect,
+            clip_radii: layer.clip_radii,
+            params: [
+                QuadKind::RoundedRect as u32 as f32,
+                0.0,
+                0.0,
+                layer.transform_idx as f32,
+            ],
+        },
+    )
+}
+
 fn push_quad(
     scene: &mut CompiledScene,
     counters: &mut WebPresentCounters,
@@ -1182,32 +1221,14 @@ pub fn compile_scene_frame(
                 ..
             } => {
                 // Full Dual-Kawase BackdropBlur belongs to SPEC-V5-06-R2; encode as tinted translucent glass card.
-                if !is_valid_rect(*rect) || tint[3] == 0 {
-                    continue;
-                }
-                let (clip_rect, culled) = intersect_clip(current_layer.clip_rect, *clip);
-                if culled {
-                    continue;
-                }
-                push_quad(
+                push_solid_rrect(
                     &mut scene,
                     counters,
-                    BatchTexture::None,
-                    InstanceQuad {
-                        bounds: [rect.x, rect.y, rect.width, rect.height],
-                        radii: clamp_radii(*rect, *radii),
-                        color: normalize_rgba(*tint, current_layer.opacity),
-                        border_color: [0.0; 4],
-                        uv_rect: [0.0; 4],
-                        clip_rect,
-                        clip_radii: current_layer.clip_radii,
-                        params: [
-                            QuadKind::RoundedRect as u32 as f32,
-                            0.0,
-                            0.0,
-                            current_layer.transform_idx as f32,
-                        ],
-                    },
+                    current_layer,
+                    *rect,
+                    *radii,
+                    *tint,
+                    *clip,
                 )?;
             }
             SceneItem::Image {
@@ -1400,6 +1421,24 @@ pub fn compile_scene_frame(
                 });
                 scene.needs_stencil = true;
                 counters.draw_calls = counters.draw_calls.saturating_add(2);
+            }
+            SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            } => {
+                if let Ok(rgba) = color.to_srgb_rgba8() {
+                    push_solid_rrect(
+                        &mut scene,
+                        counters,
+                        current_layer,
+                        *rect,
+                        *radii,
+                        rgba,
+                        *clip,
+                    )?;
+                }
             }
             SceneItem::NativeViewSlot(slot) => {
                 // Native OS / external texture slots are tracked explicitly without emitting an opaque quad.

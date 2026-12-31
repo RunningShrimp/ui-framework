@@ -92,3 +92,8 @@ FormaUI freezes four `v1.0` stability boundaries under SemVer. Any breaking chan
   - `(0x0F, "Grid")` (`MODIFIER_OP_TAGS` 42 → 43, `FUIC_VERSION = 2` unchanged).
 - Under the SemVer policy above, append-only opcodes are Minor (`1.x.0`) additions; decoders predating `3b47684` reject `0x0F` cleanly as an unknown op.
 - `tests/parity/tests/v1_contract_freeze.rs` (`v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes`) was updated from 42 to 43 entries to lock the extended contract.
+
+## Amendment — 2026-12-31 (Wave 47 Task 2, `SPEC-V5-06-R2`)
+
+- **SemVer-major note (`SceneItem` exhaustive enum)**: Wave 47 Task 2 (`SPEC-V5-06-R2`) added `SceneItem::WideRect { rect, radii, color: WideColor, clip }` to `forma_kernel::SceneItem` alongside promoting `ColorSpace` / `WideColor` from L2 `forma-design` to L0 `forma-kernel` (re-exported from `forma-design`). Because `SceneItem` is exhaustive (not `#[non_exhaustive]`), adding a variant is a SemVer-major (`2.0.0`) breaking change for downstream exhaustive `match` arms when cut (mirroring Wave 37 `FormaError::Platform`).
+- **SemVer-minor additive wire tag (`ir.rs` `SceneItem` tag `10`)**: `forma-runtime`'s scene IR encodes `SceneItem::WideRect` under append-only tag `10` without altering tags `0..=9` or `FUIC_VERSION = 2`. Older decoders cleanly reject tag `10` as unknown.

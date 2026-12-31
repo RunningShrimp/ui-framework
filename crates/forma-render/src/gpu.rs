@@ -10,10 +10,806 @@
 use std::sync::Arc;
 
 use crate::cache::{
-    ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES, DEFAULT_IMAGE_CACHE_BUDGET_BYTES, ImageCacheKey,
+    ByteBudgetLru, DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES, DEFAULT_FONT_CACHE_BUDGET_BYTES,
+    DEFAULT_IMAGE_CACHE_BUDGET_BYTES, ImageCacheKey,
 };
-use crate::dual_kawase::{BlurOp, DualKawasePipelines, FrameCompositeOp, dual_kawase_halo_px};
+use crate::dual_kawase::{
+    BlurOp, DualKawasePipelines, ExternalTextureOp, FrameCompositeOp, WideRectOp,
+    dual_kawase_halo_px,
+};
 use forma_kernel::FormaError;
+
+/// Hard cap on simultaneously registered live external textures (DoS/VRAM bound).
+pub(crate) const MAX_EXTERNAL_TEXTURES: usize = 256;
+/// Hard cap on total tracked slot entries including retired generation tombstones.
+pub(crate) const MAX_EXTERNAL_TEXTURE_SLOTS: usize = 1024;
+/// Matches `forma_kernel::MAX_OCCLUDING_RECTS` (`128 * 16 B + 64 B header = 2,112 B`).
+const MAX_SHADER_OCCLUDERS: usize = forma_kernel::MAX_OCCLUDING_RECTS;
+/// Per-frame hard cap for external-texture composite UBO slots (`2,112 B` each).
+const MAX_EXT_DRAW_UNIFORMS: usize = 64;
+/// Per-frame hard cap for `WideRect` UBO slots (`80 B` each).
+const MAX_WIDE_COLOR_UNIFORMS: usize = 256;
+const EXT_TEX_UBO_BYTES: u64 = 64 + (MAX_SHADER_OCCLUDERS as u64) * 16;
+const WIDE_COLOR_UBO_BYTES: u64 = 80;
+
+/// Configuration passed to [`GpuBackend::new_with_config`] (`SPEC-V5-06-R2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuBackendConfig {
+    /// Desired offscreen working color space (`SdrSrgb` -> `Rgba8Unorm`;
+    /// `HdrExtendedLinear` / `DisplayP3` -> `Rgba16Float` when filterable/renderable, else `Rgba8Unorm`).
+    pub color_space: crate::gpu_window::ColorSpacePreference,
+}
+
+/// Source format encoding category matching `ExtTexParams.flags.z` in `EXT_TEX_WGSL`:
+///
+/// | `flags.y` (target) | `flags.z` (source) | Transform |
+/// |---|---|---|
+/// | `0` (`Rgba8Unorm`, sRGB) | `0` (`Rgba8Unorm`/`Bgra8Unorm`/`Rgb10a2Unorm`) | passthrough |
+/// | `0` (`Rgba8Unorm`, sRGB) | `1` (`Rgba8UnormSrgb`/`Bgra8UnormSrgb`, HW linearized) | `linear_to_srgb3(rgb)` |
+/// | `0` (`Rgba8Unorm`, sRGB) | `2` (`Rgba16Float`, linear Display P3) | `linear_to_srgb3(clamp(linear_p3_to_linear_srgb(rgb), 0, 1))` |
+/// | `1` (`Rgba16Float`, linear P3) | `0` (`Rgba8Unorm`/`Bgra8Unorm`/`Rgb10a2Unorm`) | `linear_srgb_to_linear_p3(srgb_to_linear3(rgb))` |
+/// | `1` (`Rgba16Float`, linear P3) | `1` (`Rgba8UnormSrgb`/`Bgra8UnormSrgb`, HW linearized) | `linear_srgb_to_linear_p3(rgb)` |
+/// | `1` (`Rgba16Float`, linear P3) | `2` (`Rgba16Float`, linear Display P3) | passthrough |
+fn external_source_kind(format: wgpu::TextureFormat) -> Option<u32> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm
+        | wgpu::TextureFormat::Bgra8Unorm
+        | wgpu::TextureFormat::Rgb10a2Unorm => Some(0),
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb => Some(1),
+        wgpu::TextureFormat::Rgba16Float => Some(2),
+        _ => None,
+    }
+}
+
+struct ExternalTextureEntry {
+    generation: u32,
+    _texture: wgpu::Texture,
+    _view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    src_kind: u32,
+}
+
+struct ExternalTextureSlot {
+    /// Highest generation ever registered or unregistered for this `index`.
+    generation: u32,
+    /// `None` = tombstone for a dropped generation (prevents stale resurrection).
+    entry: Option<ExternalTextureEntry>,
+}
+
+/// Generation-guarded external texture registry (`SPEC-V5-06-R2`).
+///
+/// Index-recycling & tombstone policy:
+/// - Slots are keyed by `NativeViewId.index` inside a bounded `HashMap` (`<= MAX_EXTERNAL_TEXTURE_SLOTS = 1024`).
+/// - Unregistering sets `entry = None` while keeping `generation` as a tombstone so stale/dropped IDs
+///   at `<= generation` deterministically fail with [`FormaError::StaleNode`].
+/// - Tombstones are never auto-evicted within a backend lifetime (eviction would allow resurrecting
+///   stale IDs); callers recycle an index by registering a strictly greater `generation`, which
+///   replaces the tombstone slot in place without consuming additional slot capacity.
+#[derive(Default)]
+pub(crate) struct ExternalTextureTable {
+    slots: std::collections::HashMap<u32, ExternalTextureSlot>,
+    live_count: usize,
+}
+
+impl ExternalTextureTable {
+    fn precheck_register(&self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        if let Some(slot) = self.slots.get(&view_id.index) {
+            if view_id.generation < slot.generation
+                || (view_id.generation == slot.generation && slot.entry.is_none())
+            {
+                return Err(FormaError::StaleNode);
+            }
+            let replacing_live = slot.entry.is_some();
+            if !replacing_live && self.live_count >= MAX_EXTERNAL_TEXTURES {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("external texture limit exceeded ({MAX_EXTERNAL_TEXTURES})"),
+                });
+            }
+            return Ok(());
+        }
+        if self.slots.len() >= MAX_EXTERNAL_TEXTURE_SLOTS {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "external texture slot limit exceeded ({MAX_EXTERNAL_TEXTURE_SLOTS})"
+                ),
+            });
+        }
+        if self.live_count >= MAX_EXTERNAL_TEXTURES {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("external texture limit exceeded ({MAX_EXTERNAL_TEXTURES})"),
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_register(
+        &mut self,
+        view_id: forma_kernel::NativeViewId,
+        entry: ExternalTextureEntry,
+    ) -> Result<(), FormaError> {
+        self.precheck_register(view_id)?;
+        if let Some(slot) = self.slots.get_mut(&view_id.index) {
+            let was_live = slot.entry.is_some();
+            slot.generation = view_id.generation;
+            slot.entry = Some(entry);
+            if !was_live {
+                self.live_count = self.live_count.saturating_add(1);
+            }
+        } else {
+            self.slots.insert(
+                view_id.index,
+                ExternalTextureSlot {
+                    generation: view_id.generation,
+                    entry: Some(entry),
+                },
+            );
+            self.live_count = self.live_count.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn unregister(&mut self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        let Some(slot) = self.slots.get_mut(&view_id.index) else {
+            return Err(FormaError::StaleNode);
+        };
+        if slot.generation != view_id.generation || slot.entry.is_none() {
+            return Err(FormaError::StaleNode);
+        }
+        slot.entry = None;
+        self.live_count = self.live_count.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Validate a `NativeViewId` against the registry.
+    ///
+    /// Returns `Ok(true)` if live and registered, `Ok(false)` if never registered (OS-owned
+    /// `HybridSurfaceHost` overlay slot), or `Err(StaleNode)` if `gen == 0`, stale, or dropped.
+    fn lookup_status(&self, view_id: forma_kernel::NativeViewId) -> Result<bool, FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        let Some(slot) = self.slots.get(&view_id.index) else {
+            return Ok(false);
+        };
+        if view_id.generation < slot.generation {
+            return Err(FormaError::StaleNode);
+        }
+        if view_id.generation == slot.generation {
+            return match slot.entry.as_ref() {
+                Some(entry) if entry.generation == view_id.generation => Ok(true),
+                _ => Err(FormaError::StaleNode),
+            };
+        }
+        Ok(false)
+    }
+
+    fn get_live(&self, view_id: forma_kernel::NativeViewId) -> Option<&ExternalTextureEntry> {
+        let slot = self.slots.get(&view_id.index)?;
+        let entry = slot.entry.as_ref()?;
+        (slot.generation == view_id.generation && entry.generation == view_id.generation)
+            .then_some(entry)
+    }
+}
+
+const EXT_TEX_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(idx & 2u) * 2.0 - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+struct ExtTexParams {
+    rect: vec4<f32>,
+    clip: vec4<f32>,
+    radii: vec4<f32>,
+    // x = occluder_count, y = target_is_hdr_p3 (0/1), z = src_kind (0=srgb_raw, 1=hw_linear_srgb, 2=linear_p3), w = 0
+    flags: vec4<u32>,
+    occluders: array<vec4<f32>, 128>,
+};
+
+@group(0) @binding(0) var ext_tex: texture_2d<f32>;
+@group(0) @binding(1) var ext_samp: sampler;
+@group(1) @binding(0) var<uniform> params: ExtTexParams;
+
+fn rrect_coverage(px: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    let half_size = rect.zw * 0.5;
+    let q = px - (rect.xy + half_size);
+    let max_r = max(min(half_size.x, half_size.y), 0.0);
+    var r = radii.x;
+    if q.x >= 0.0 && q.y < 0.0 {
+        r = radii.y;
+    } else if q.x >= 0.0 && q.y >= 0.0 {
+        r = radii.z;
+    } else if q.x < 0.0 && q.y >= 0.0 {
+        r = radii.w;
+    }
+    r = clamp(r, 0.0, max_r);
+    let d = abs(q) - (half_size - vec2<f32>(r, r));
+    let outside = length(max(d, vec2<f32>(0.0, 0.0)));
+    let inside = min(max(d.x, d.y), 0.0);
+    let sd = outside + inside - r;
+    return clamp(0.5 - sd, 0.0, 1.0);
+}
+
+@fragment
+fn fs_external_tex(in: VsOut) -> @location(0) vec4<f32> {
+    let p = in.pos.xy;
+    if p.x < params.clip.x || p.y < params.clip.y || p.x > params.clip.z || p.y > params.clip.w {
+        discard;
+    }
+    let count = min(params.flags.x, 128u);
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let occ = params.occluders[i];
+        if p.x >= occ.x && p.x < occ.x + occ.z && p.y >= occ.y && p.y < occ.y + occ.w {
+            discard;
+        }
+    }
+    let cov = rrect_coverage(p, params.rect, params.radii);
+    if cov <= 0.0 {
+        discard;
+    }
+    let uv = clamp((p - params.rect.xy) / max(params.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    let sampled = textureSampleLevel(ext_tex, ext_samp, uv, 0.0);
+    var rgb = sampled.rgb;
+    if params.flags.y == 0u {
+        if params.flags.z == 1u {
+            rgb = linear_to_srgb3(rgb);
+        } else if params.flags.z == 2u {
+            rgb = linear_to_srgb3(clamp(linear_p3_to_linear_srgb(rgb), vec3<f32>(0.0), vec3<f32>(1.0)));
+        }
+    } else {
+        if params.flags.z == 0u {
+            rgb = linear_srgb_to_linear_p3(srgb_to_linear3(rgb));
+        } else if params.flags.z == 1u {
+            rgb = linear_srgb_to_linear_p3(rgb);
+        }
+    }
+    return vec4<f32>(rgb, sampled.a * cov);
+}
+"#;
+
+/// Lazily initialized WGSL composite pipeline for retained external GPU textures (`SPEC-V5-06-R2`).
+pub(crate) struct ExternalTexturePipeline {
+    ext_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params_bgl: wgpu::BindGroupLayout,
+    pipeline_sdr: Option<wgpu::RenderPipeline>,
+    pipeline_hdr: Option<wgpu::RenderPipeline>,
+    uniforms: Vec<wgpu::Buffer>,
+}
+
+impl ExternalTexturePipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let ext_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("forma-ext-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("forma-ext-tex-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let params_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("forma-ext-tex-params-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: core::num::NonZeroU64::new(EXT_TEX_UBO_BYTES),
+                },
+                count: None,
+            }],
+        });
+        Self {
+            ext_bgl,
+            sampler,
+            params_bgl,
+            pipeline_sdr: None,
+            pipeline_hdr: None,
+            uniforms: Vec::new(),
+        }
+    }
+
+    fn create_entry_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("forma-ext-tex-bg"),
+            layout: &self.ext_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        let is_hdr = target_format == wgpu::TextureFormat::Rgba16Float;
+        let slot = if is_hdr {
+            &mut self.pipeline_hdr
+        } else {
+            &mut self.pipeline_sdr
+        };
+        if slot.is_some() {
+            return;
+        }
+        let source = format!("{}\n{}", crate::common::COLOR_MATH_WGSL, EXT_TEX_WGSL);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("forma-ext-tex-shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("forma-ext-tex-pl"),
+            bind_group_layouts: &[Some(&self.ext_bgl), Some(&self.params_bgl)],
+            immediate_size: 0,
+        });
+        *slot = Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("forma-ext-tex-pipe"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_external_tex"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }),
+        );
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.uniforms
+            .iter()
+            .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_op(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        target_format: wgpu::TextureFormat,
+        table: &ExternalTextureTable,
+        op: &ExternalTextureOp,
+        dirty_rect: Option<forma_kernel::Rect>,
+        slot_cursor: &mut usize,
+    ) {
+        if *slot_cursor >= MAX_EXT_DRAW_UNIFORMS {
+            return;
+        }
+        let Some(entry) = table.get_live(op.view_id) else {
+            return;
+        };
+        let eff_clip = match dirty_rect {
+            Some(d) => match op.clip_rect.intersect(d) {
+                Some(c) => c,
+                None => return,
+            },
+            None => op.clip_rect,
+        };
+        let (w, h) = (target.width(), target.height());
+        if w == 0 || h == 0 {
+            return;
+        }
+        let x0 = (eff_clip.x.floor().max(0.0) as u32).min(w);
+        let y0 = (eff_clip.y.floor().max(0.0) as u32).min(h);
+        let x1 = ((eff_clip.x + eff_clip.width).ceil().max(0.0) as u32).min(w);
+        let y1 = ((eff_clip.y + eff_clip.height).ceil().max(0.0) as u32).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let slot = *slot_cursor;
+        *slot_cursor += 1;
+        while self.uniforms.len() <= slot {
+            self.uniforms
+                .push(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("forma-ext-tex-ubo"),
+                    size: EXT_TEX_UBO_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        let mut bytes = vec![0u8; EXT_TEX_UBO_BYTES as usize];
+        let write_vec4 = |buf: &mut [u8], off: usize, v: [f32; 4]| {
+            for (i, f) in v.iter().enumerate() {
+                buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+        };
+        write_vec4(
+            &mut bytes,
+            0,
+            [op.rect.x, op.rect.y, op.rect.width, op.rect.height],
+        );
+        write_vec4(
+            &mut bytes,
+            16,
+            [
+                eff_clip.x,
+                eff_clip.y,
+                eff_clip.x + eff_clip.width,
+                eff_clip.y + eff_clip.height,
+            ],
+        );
+        write_vec4(&mut bytes, 32, [op.clip_radius; 4]);
+        let occ_count = op.occluding_rects.len().min(MAX_SHADER_OCCLUDERS);
+        let target_is_hdr = u32::from(target_format == wgpu::TextureFormat::Rgba16Float);
+        let meta = [occ_count as u32, target_is_hdr, entry.src_kind, 0u32];
+        for (i, m) in meta.iter().enumerate() {
+            bytes[48 + i * 4..48 + (i + 1) * 4].copy_from_slice(&m.to_le_bytes());
+        }
+        for (i, occ) in op.occluding_rects.iter().take(occ_count).enumerate() {
+            write_vec4(
+                &mut bytes,
+                64 + i * 16,
+                [occ.x, occ.y, occ.width, occ.height],
+            );
+        }
+        queue.write_buffer(&self.uniforms[slot], 0, &bytes);
+        let params_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("forma-ext-tex-params-bg"),
+            layout: &self.params_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.uniforms[slot].as_entire_binding(),
+            }],
+        });
+        self.ensure_pipeline(device, target_format);
+        let Some(pipe) = (if target_is_hdr == 1 {
+            self.pipeline_hdr.as_ref()
+        } else {
+            self.pipeline_sdr.as_ref()
+        }) else {
+            return;
+        };
+        let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("forma-ext-tex-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(pipe);
+        rpass.set_bind_group(0, &entry.bind_group, &[]);
+        rpass.set_bind_group(1, &params_bg, &[]);
+        rpass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        rpass.draw(0..3, 0..1);
+    }
+}
+
+const WIDE_COLOR_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(idx & 2u) * 2.0 - 1.0;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+struct WideRectParams {
+    rect: vec4<f32>,
+    radii: vec4<f32>,
+    clip: vec4<f32>,
+    color: vec4<f32>,
+    // x = ColorSpace (0=Srgb, 1=SrgbLinear, 2=DisplayP3, 3=ExtendedLinear)
+    flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> params: WideRectParams;
+
+fn rrect_coverage(px: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    let half_size = rect.zw * 0.5;
+    let q = px - (rect.xy + half_size);
+    let max_r = max(min(half_size.x, half_size.y), 0.0);
+    var r = radii.x;
+    if q.x >= 0.0 && q.y < 0.0 {
+        r = radii.y;
+    } else if q.x >= 0.0 && q.y >= 0.0 {
+        r = radii.z;
+    } else if q.x < 0.0 && q.y >= 0.0 {
+        r = radii.w;
+    }
+    r = clamp(r, 0.0, max_r);
+    let d = abs(q) - (half_size - vec2<f32>(r, r));
+    let outside = length(max(d, vec2<f32>(0.0, 0.0)));
+    let inside = min(max(d.x, d.y), 0.0);
+    let sd = outside + inside - r;
+    return clamp(0.5 - sd, 0.0, 1.0);
+}
+
+@fragment
+fn fs_wide_rect(in: VsOut) -> @location(0) vec4<f32> {
+    let p = in.pos.xy;
+    if p.x < params.clip.x || p.y < params.clip.y || p.x > params.clip.z || p.y > params.clip.w {
+        discard;
+    }
+    let cov = rrect_coverage(p, params.rect, params.radii);
+    if cov <= 0.0 {
+        discard;
+    }
+    var rgb = params.color.rgb;
+    if params.flags.x == 0u {
+        rgb = linear_srgb_to_linear_p3(srgb_to_linear3(rgb));
+    } else if params.flags.x == 1u {
+        rgb = linear_srgb_to_linear_p3(rgb);
+    } else if params.flags.x == 2u {
+        rgb = srgb_to_linear3(rgb);
+    }
+    return vec4<f32>(rgb, clamp(params.color.a, 0.0, 1.0) * cov);
+}
+"#;
+
+/// Lazily initialized HDR/wide-gamut rounded-rect pipeline targeting `Rgba16Float` (`SPEC-V5-06-R2`).
+#[derive(Default)]
+pub(crate) struct WideColorPipeline {
+    bgl: Option<wgpu::BindGroupLayout>,
+    pipeline: Option<wgpu::RenderPipeline>,
+    uniforms: Vec<wgpu::Buffer>,
+}
+
+impl WideColorPipeline {
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        if self.pipeline.is_some() {
+            return;
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("forma-wide-color-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: core::num::NonZeroU64::new(WIDE_COLOR_UBO_BYTES),
+                },
+                count: None,
+            }],
+        });
+        let source = format!("{}\n{}", crate::common::COLOR_MATH_WGSL, WIDE_COLOR_WGSL);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("forma-wide-color-shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("forma-wide-color-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("forma-wide-color-pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wide_rect"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.bgl = Some(bgl);
+        self.pipeline = Some(pipe);
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.uniforms
+            .iter()
+            .fold(0u64, |acc, buf| acc.saturating_add(buf.size()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        target_format: wgpu::TextureFormat,
+        ops: &[WideRectOp],
+        dirty_rect: Option<forma_kernel::Rect>,
+        slot_cursor: &mut usize,
+    ) {
+        let (w, h) = (target.width(), target.height());
+        if ops.is_empty() || w == 0 || h == 0 {
+            return;
+        }
+        self.ensure_pipeline(device, target_format);
+        let (Some(bgl), Some(pipe)) = (self.bgl.as_ref(), self.pipeline.as_ref()) else {
+            return;
+        };
+        let mut prepared: Vec<(wgpu::BindGroup, (u32, u32, u32, u32))> =
+            Vec::with_capacity(ops.len());
+        for op in ops {
+            if *slot_cursor >= MAX_WIDE_COLOR_UNIFORMS {
+                break;
+            }
+            let eff_clip = match dirty_rect {
+                Some(d) => match op.clip.intersect(d) {
+                    Some(c) => c,
+                    None => continue,
+                },
+                None => op.clip,
+            };
+            let x0 = (eff_clip.x.floor().max(0.0) as u32).min(w);
+            let y0 = (eff_clip.y.floor().max(0.0) as u32).min(h);
+            let x1 = ((eff_clip.x + eff_clip.width).ceil().max(0.0) as u32).min(w);
+            let y1 = ((eff_clip.y + eff_clip.height).ceil().max(0.0) as u32).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let slot = *slot_cursor;
+            *slot_cursor += 1;
+            while self.uniforms.len() <= slot {
+                self.uniforms
+                    .push(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("forma-wide-color-ubo"),
+                        size: WIDE_COLOR_UBO_BYTES,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }));
+            }
+            let space_id = match op.color.space {
+                forma_kernel::ColorSpace::Srgb => 0u32,
+                forma_kernel::ColorSpace::SrgbLinear => 1u32,
+                forma_kernel::ColorSpace::DisplayP3 => 2u32,
+                forma_kernel::ColorSpace::ExtendedLinear => 3u32,
+            };
+            let mut bytes = [0u8; WIDE_COLOR_UBO_BYTES as usize];
+            let write_vec4 = |buf: &mut [u8], off: usize, v: [f32; 4]| {
+                for (i, f) in v.iter().enumerate() {
+                    buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+                }
+            };
+            write_vec4(
+                &mut bytes,
+                0,
+                [op.rect.x, op.rect.y, op.rect.width, op.rect.height],
+            );
+            write_vec4(&mut bytes, 16, op.radii);
+            write_vec4(
+                &mut bytes,
+                32,
+                [
+                    eff_clip.x,
+                    eff_clip.y,
+                    eff_clip.x + eff_clip.width,
+                    eff_clip.y + eff_clip.height,
+                ],
+            );
+            write_vec4(
+                &mut bytes,
+                48,
+                [op.color.r, op.color.g, op.color.b, op.color.alpha],
+            );
+            bytes[64..68].copy_from_slice(&space_id.to_le_bytes());
+            queue.write_buffer(&self.uniforms[slot], 0, &bytes);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("forma-wide-color-bg"),
+                layout: bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms[slot].as_entire_binding(),
+                }],
+            });
+            prepared.push((bg, (x0, y0, x1 - x0, y1 - y0)));
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("forma-wide-color-batch-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(pipe);
+        for (bg, (sx, sy, sw, sh)) in &prepared {
+            rpass.set_bind_group(0, bg, &[]);
+            rpass.set_scissor_rect(*sx, *sy, *sw, *sh);
+            rpass.draw(0..3, 0..1);
+        }
+    }
+}
 
 /// Honest per-frame GPU pass counters separating Forma-owned passes from `vello 0.9.0` internals (`SPEC-V4-06-R2`, Ruling 9).
 ///
@@ -66,7 +862,25 @@ pub fn gpu_available() -> bool {
 /// 惰性 GPU→CPU 回读缓存(`submit_frame` 仅置 `dirty`,避免同步 stall)。
 struct ReadbackCache {
     dirty: bool,
+    dirty_f32: bool,
     latest: Option<forma_kernel::PixelBuffer>,
+    latest_f32: Option<Vec<f32>>,
+}
+
+impl ReadbackCache {
+    fn invalidate(&mut self) {
+        self.dirty = true;
+        self.dirty_f32 = true;
+        self.latest = None;
+        self.latest_f32 = None;
+    }
+
+    fn reset_clean(&mut self) {
+        self.dirty = false;
+        self.dirty_f32 = false;
+        self.latest = None;
+        self.latest_f32 = None;
+    }
 }
 
 /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿图集缓存。
@@ -116,8 +930,6 @@ pub(crate) fn insert_cached_font(
 
 #[derive(Debug)]
 struct CachedImageBlob {
-    width: u32,
-    height: u32,
     blob: vello::peniko::Blob<u8>,
 }
 
@@ -126,12 +938,20 @@ struct CachedImageBlob {
 #[derive(Debug)]
 pub(crate) struct ImageBlobCache {
     cache: ByteBudgetLru<ImageCacheKey, CachedImageBlob>,
+    atlas_active: bool,
+    keepalive_patches_emitted: u64,
+    #[cfg(test)]
+    dirty_marks_emitted: u64,
 }
 
 impl Default for ImageBlobCache {
     fn default() -> Self {
         Self {
             cache: ByteBudgetLru::new(DEFAULT_IMAGE_CACHE_BUDGET_BYTES),
+            atlas_active: false,
+            keepalive_patches_emitted: 0,
+            #[cfg(test)]
+            dirty_marks_emitted: 0,
         }
     }
 }
@@ -141,6 +961,7 @@ impl ImageBlobCache {
         &mut self,
         image: &forma_kernel::ImageBuffer,
     ) -> vello::peniko::Blob<u8> {
+        self.atlas_active = true;
         let hash = if image.content_id == 0 {
             crate::common::hash_rgba_bytes(image.width, image.height, &image.rgba)
         } else {
@@ -158,38 +979,53 @@ impl ImageBlobCache {
         let blob = crate::common::shared_blob(&image.rgba);
         let _ = self.cache.insert_with_bytes(
             key,
-            CachedImageBlob {
-                width: image.width,
-                height: image.height,
-                blob: blob.clone(),
-            },
+            CachedImageBlob { blob: blob.clone() },
             image.rgba.len(),
         );
         blob
     }
 
-    /// Work around `vello` 0.9 freeing its persistent 1024x1024 image atlas whenever a
-    /// `render_to_texture` pass has empty `resources.patches`, leaving resident cache entries
-    /// marked clean (`dirty = false`) so later frames sample an uninitialized recreated atlas.
-    pub(crate) fn mark_all_dirty_if_patchless(
-        &self,
-        scene: &vello::Scene,
-        renderer: &mut vello::Renderer,
-    ) {
-        if !scene.encoding().resources.patches.is_empty() {
+    /// Emit one offscreen transparent 2-stop ramp (`Patch::Ramp`, `vello_encoding::encoding:531`)
+    /// when `resources.patches` is empty and cached images are resident, keeping `vello 0.9`'s
+    /// persistent 1024x1024 image atlas alive without per-frame O(N) dirty storms.
+    pub(crate) fn preserve_atlas_if_patchless(&mut self, scene: &mut vello::Scene) {
+        if !self.atlas_active
+            || self.cache.is_empty()
+            || !scene.encoding().resources.patches.is_empty()
+        {
             return;
         }
-        use vello::peniko::{ImageAlphaType, ImageData, ImageFormat};
-        self.cache.for_each_value(|entry| {
-            let img = ImageData {
-                data: entry.blob.clone(),
-                format: ImageFormat::Rgba8,
-                alpha_type: ImageAlphaType::Alpha,
-                width: entry.width,
-                height: entry.height,
-            };
-            renderer.mark_override_image_dirty(&img);
-        });
+        use vello::peniko::kurbo::{Affine, Rect as KRect};
+        use vello::peniko::{Brush, Color, ColorStop, Fill, Gradient};
+        let grad = Gradient::new_linear((-10.0, -10.0), (-9.0, -9.0)).with_stops([
+            ColorStop {
+                offset: 0.0,
+                color: Color::TRANSPARENT.into(),
+            },
+            ColorStop {
+                offset: 1.0,
+                color: Color::TRANSPARENT.into(),
+            },
+        ]);
+        let brush: Brush = grad.into();
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &brush,
+            None,
+            &KRect::new(-10.0, -10.0, -9.0, -9.0),
+        );
+        self.keepalive_patches_emitted = self.keepalive_patches_emitted.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keepalive_patches_emitted(&self) -> u64 {
+        self.keepalive_patches_emitted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_marks_emitted(&self) -> u64 {
+        self.dirty_marks_emitted
     }
 }
 
@@ -203,6 +1039,8 @@ pub struct GpuBackend {
     scene: vello::Scene,
     width: u16,
     height: u16,
+    offscreen_format: wgpu::TextureFormat,
+    rgba16f_filterable: bool,
     offscreen: Option<wgpu::Texture>,
     damage_offscreen: Option<wgpu::Texture>,
     staging: Option<wgpu::Buffer>,
@@ -212,7 +1050,13 @@ pub struct GpuBackend {
     fonts: ByteBudgetLru<u64, CachedFont>,
     image_cache: ImageBlobCache,
     missing_font_count: u64,
+    deterministic_atlas: bool,
+    deterministic_frame_sig: Option<(usize, u64)>,
+    active_atlas_map: ByteBudgetLru<crate::glyph_atlas::GlyphAtlasKey, [u8; 4]>,
     blur: DualKawasePipelines,
+    external_textures: std::sync::Mutex<ExternalTextureTable>,
+    external_pipeline: ExternalTexturePipeline,
+    wide_pipeline: WideColorPipeline,
     texture_counters: forma_kernel::ExternalTextureCounters,
 }
 
@@ -606,6 +1450,41 @@ pub(crate) fn encode_items_with_bounds_inner(
                     );
                 }
                 layer_depth += 1;
+            }
+            SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            } => {
+                if !crate::common::is_valid_rect(*rect) {
+                    continue;
+                }
+                let Ok(rgba) = color.to_srgb_rgba8() else {
+                    continue;
+                };
+                if rgba[3] == 0 {
+                    continue;
+                }
+                let rrect = crate::common::to_rounded_rect(*rect, *radii);
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    crate::common::to_color(rgba),
+                    None,
+                    &rrect,
+                );
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
             }
             SceneItem::NativeViewSlot(_) => continue,
             SceneItem::PopLayer => {
@@ -1015,14 +1894,148 @@ pub(crate) fn render_to_texture_counted(
         })
 }
 
+fn classify_external_texture_op(
+    stack: &[LayerFrame],
+    slot: &forma_kernel::NativeViewSlot,
+) -> Result<Option<ExternalTextureOp>, FormaError> {
+    if !crate::common::is_valid_rect(slot.rect) {
+        return Ok(None);
+    }
+    let mut dx = 0.0f64;
+    let mut dy = 0.0f64;
+    for frame in stack {
+        if frame.non_axis_aligned || frame.opacity < 0.999 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from(
+                    "external texture inside non-axis-aligned or translucent PushLayer is unsupported",
+                ),
+            });
+        }
+        dx = frame.world_dx;
+        dy = frame.world_dy;
+    }
+    let world_rect = translate_rect(slot.rect, dx, dy);
+    let mut eff = match slot.clip_rect {
+        Some(c) => match world_rect.intersect(translate_rect(c, dx, dy)) {
+            Some(r) => r,
+            None => return Ok(None),
+        },
+        None => world_rect,
+    };
+    for frame in stack {
+        if let Some(wc) = frame.world_clip {
+            if crate::common::has_nonzero_radius(wc.radii)
+                && !rect_inside_rounded_rect(eff, wc.rect, wc.radii)
+            {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "external texture inside cutting rounded PushLayer clip is unsupported",
+                    ),
+                });
+            }
+            eff = match eff.intersect(wc.rect) {
+                Some(r) => r,
+                None => return Ok(None),
+            };
+        }
+    }
+    if !crate::common::is_valid_rect(eff) {
+        return Ok(None);
+    }
+    let occluding_rects = slot
+        .occluding_rects
+        .iter()
+        .take(MAX_SHADER_OCCLUDERS)
+        .copied()
+        .map(|r| translate_rect(r, dx, dy))
+        .collect();
+    Ok(Some(ExternalTextureOp {
+        view_id: slot.view_id,
+        rect: world_rect,
+        clip_rect: eff,
+        clip_radius: slot.clip_radius,
+        occluding_rects,
+    }))
+}
+
+fn classify_wide_rect_op(
+    stack: &[LayerFrame],
+    rect: forma_kernel::Rect,
+    radii: [f32; 4],
+    color: forma_kernel::WideColor,
+    clip: Option<forma_kernel::Rect>,
+) -> Result<Option<WideRectOp>, FormaError> {
+    if !crate::common::is_valid_rect(rect)
+        || !color.r.is_finite()
+        || !color.g.is_finite()
+        || !color.b.is_finite()
+        || !color.alpha.is_finite()
+    {
+        return Ok(None);
+    }
+    let mut dx = 0.0f64;
+    let mut dy = 0.0f64;
+    let mut alpha = color.alpha.clamp(0.0, 1.0);
+    for frame in stack {
+        if frame.non_axis_aligned {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from(
+                    "WideRect on Rgba16Float inside non-axis-aligned PushLayer is unsupported",
+                ),
+            });
+        }
+        dx = frame.world_dx;
+        dy = frame.world_dy;
+        alpha *= frame.opacity;
+    }
+    if alpha <= 0.0 {
+        return Ok(None);
+    }
+    let world_rect = translate_rect(rect, dx, dy);
+    let mut eff = match clip {
+        Some(c) => match world_rect.intersect(translate_rect(c, dx, dy)) {
+            Some(r) => r,
+            None => return Ok(None),
+        },
+        None => world_rect,
+    };
+    for frame in stack {
+        if let Some(wc) = frame.world_clip {
+            if crate::common::has_nonzero_radius(wc.radii)
+                && !rect_inside_rounded_rect(eff, wc.rect, wc.radii)
+            {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "WideRect on Rgba16Float inside cutting rounded PushLayer clip is unsupported",
+                    ),
+                });
+            }
+            eff = match eff.intersect(wc.rect) {
+                Some(r) => r,
+                None => return Ok(None),
+            };
+        }
+    }
+    if !crate::common::is_valid_rect(eff) {
+        return Ok(None);
+    }
+    Ok(Some(WideRectOp {
+        rect: world_rect,
+        radii,
+        color: forma_kernel::WideColor { alpha, ..color },
+        clip: eff,
+    }))
+}
+
 pub(crate) struct PreparedCompositePlan {
     pub(crate) ops: Vec<FrameCompositeOp>,
+    pub(crate) wide_ops: Vec<WideRectOp>,
     pub(crate) draw_calls: u32,
 }
 
-/// Phase 1: split vector segments at promoted top-level/nested `BackdropBlur`s, rasterize each
-/// non-empty segment into `blur.overlay_pool` via `vello`, and emit ordered [`FrameCompositeOp`]s
-/// for Phase 2's single Forma `CommandEncoder`.
+/// Phase 1: split vector segments at promoted `BackdropBlur`, live `ExternalTexture`, and (on
+/// `Rgba16Float`) `WideRect` items, rasterize each non-empty vector segment into `blur.overlay_pool`
+/// via `vello`, and emit ordered [`FrameCompositeOp`]s for Phase 2's single Forma `CommandEncoder`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_composite_plan(
     scene: &mut vello::Scene,
@@ -1032,6 +2045,8 @@ pub(crate) fn prepare_composite_plan(
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
+    target_format: wgpu::TextureFormat,
+    ext_table: Option<&ExternalTextureTable>,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
@@ -1048,12 +2063,14 @@ pub(crate) fn prepare_composite_plan(
     let viewport = (f64::from(width), f64::from(height));
     let viewport_rect = KRect::new(0.0, 0.0, viewport.0.max(1.0), viewport.1.max(1.0));
     let max_segments = DualKawasePipelines::max_overlay_segments(width, height);
+    let is_hdr = target_format == wgpu::TextureFormat::Rgba16Float;
 
     let mut stack: Vec<LayerFrame> = Vec::new();
     let mut seg_open_layers: Vec<LayerFrame> = Vec::new();
     let mut seg_start = 0usize;
     let mut seg_count = 0usize;
     let mut ops: Vec<FrameCompositeOp> = Vec::new();
+    let mut wide_ops: Vec<WideRectOp> = Vec::new();
     let mut draw_calls = 0u32;
 
     let mut flush_segment = |scene: &mut vello::Scene,
@@ -1069,6 +2086,11 @@ pub(crate) fn prepare_composite_plan(
         let is_base = *seg_count == 0;
         if !is_base && !slice_has_drawable(seg_items) {
             return Ok(0);
+        }
+        if *seg_count >= max_segments {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("overlay segment budget exceeded ({max_segments})"),
+            });
         }
         let seg_idx = *seg_count;
         let dst_tex = blur.ensure_overlay_texture(device, width, height, seg_idx);
@@ -1086,6 +2108,7 @@ pub(crate) fn prepare_composite_plan(
             open_layers.len(),
             false,
         );
+        image_cache.preserve_atlas_if_patchless(scene);
         let base_color = if is_base {
             Color::from_rgb8(0, 0, 0)
         } else {
@@ -1099,7 +2122,6 @@ pub(crate) fn prepare_composite_plan(
                     extension: String::from(extension),
                     reason: "renderer mutex poisoned".to_string(),
                 })?;
-            image_cache.mark_all_dirty_if_patchless(scene, &mut renderer);
             render_to_texture_counted(
                 &mut renderer,
                 device,
@@ -1132,14 +2154,113 @@ pub(crate) fn prepare_composite_plan(
     };
 
     for (idx, item) in items.iter().enumerate() {
-        match *item {
+        match item {
             SceneItem::PushLayer {
                 clip,
                 opacity,
                 transform,
-            } => push_layer_to_stack(&mut stack, clip, opacity, transform),
+            } => push_layer_to_stack(&mut stack, *clip, *opacity, *transform),
             SceneItem::PopLayer => {
                 let _ = stack.pop();
+            }
+            SceneItem::NativeViewSlot(slot) => {
+                let is_live = match ext_table {
+                    Some(table) => table.lookup_status(slot.view_id)?,
+                    None => {
+                        if slot.view_id.generation == 0 {
+                            return Err(FormaError::StaleNode);
+                        }
+                        false
+                    }
+                };
+                if !is_live {
+                    continue;
+                }
+                let Some(ext_op) = classify_external_texture_op(&stack, slot)? else {
+                    continue;
+                };
+                let need_new_seg = seg_count == 0 || slice_has_drawable(&items[seg_start..idx]);
+                let projected_segs = seg_count + usize::from(need_new_seg);
+                let has_more_drawable = slice_has_drawable(&items[idx + 1..]);
+                let total_needed = projected_segs + usize::from(has_more_drawable);
+                if total_needed > max_segments {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "overlay segment budget exceeded for external texture ({total_needed} > {max_segments})"
+                        ),
+                    });
+                }
+                if need_new_seg {
+                    draw_calls = draw_calls.saturating_add(flush_segment(
+                        scene,
+                        blur,
+                        image_cache,
+                        missing_font_count,
+                        &items[seg_start..idx],
+                        &seg_open_layers,
+                        &mut seg_count,
+                        &mut ops,
+                        counters,
+                    )?);
+                }
+                ops.push(FrameCompositeOp::ExternalTexture(ext_op));
+                seg_start = idx + 1;
+                seg_open_layers.clone_from(&stack);
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            } if is_hdr => {
+                let Some(wop) = classify_wide_rect_op(&stack, *rect, *radii, *color, *clip)? else {
+                    seg_start = if seg_start == idx { idx + 1 } else { seg_start };
+                    continue;
+                };
+                // Do not split adjacent WideRects on Rgba16Float — coalesce into one render pass batch.
+                let seg_has_drawable = slice_has_drawable(&items[seg_start..idx]);
+                if seg_count > 0
+                    && !seg_has_drawable
+                    && let Some(FrameCompositeOp::WideRectBatch { len, .. }) = ops.last_mut()
+                {
+                    wide_ops.push(wop);
+                    *len += 1;
+                    seg_start = idx + 1;
+                    seg_open_layers.clone_from(&stack);
+                    draw_calls = draw_calls.saturating_add(1);
+                    continue;
+                }
+                let need_new_seg = seg_count == 0 || seg_has_drawable;
+                let projected_segs = seg_count + usize::from(need_new_seg);
+                let has_more_drawable = slice_has_drawable(&items[idx + 1..]);
+                let total_needed = projected_segs + usize::from(has_more_drawable);
+                if total_needed > max_segments {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "overlay segment budget exceeded for WideRect on Rgba16Float ({total_needed} > {max_segments})"
+                        ),
+                    });
+                }
+                if need_new_seg {
+                    draw_calls = draw_calls.saturating_add(flush_segment(
+                        scene,
+                        blur,
+                        image_cache,
+                        missing_font_count,
+                        &items[seg_start..idx],
+                        &seg_open_layers,
+                        &mut seg_count,
+                        &mut ops,
+                        counters,
+                    )?);
+                }
+                let start = wide_ops.len();
+                wide_ops.push(wop);
+                ops.push(FrameCompositeOp::WideRectBatch { start, len: 1 });
+                seg_start = idx + 1;
+                seg_open_layers.clone_from(&stack);
+                draw_calls = draw_calls.saturating_add(1);
             }
             SceneItem::BackdropBlur {
                 rect,
@@ -1148,7 +2269,8 @@ pub(crate) fn prepare_composite_plan(
                 tint,
                 clip,
             } => {
-                let Some(blur_op) = classify_blur_op(&stack, rect, radii, sigma, tint, clip) else {
+                let Some(blur_op) = classify_blur_op(&stack, *rect, *radii, *sigma, *tint, *clip)
+                else {
                     continue;
                 };
                 // Reserve segment capacity cleanly: if emitting this split plus a future trailing
@@ -1182,7 +2304,7 @@ pub(crate) fn prepare_composite_plan(
         }
     }
 
-    if seg_start < items.len() || seg_count == 0 {
+    if (seg_start < items.len() && slice_has_drawable(&items[seg_start..])) || seg_count == 0 {
         draw_calls = draw_calls.saturating_add(flush_segment(
             scene,
             blur,
@@ -1196,11 +2318,15 @@ pub(crate) fn prepare_composite_plan(
         )?);
     }
 
-    Ok(PreparedCompositePlan { ops, draw_calls })
+    Ok(PreparedCompositePlan {
+        ops,
+        wide_ops,
+        draw_calls,
+    })
 }
 
-/// Phase 1 + Phase 2 batched renderer: executes all Forma-owned blits and Dual-Kawase blurs
-/// inside 1 `CommandEncoder` and 1 `queue.submit` (`SPEC-V4-06-R2`, Ruling 9).
+/// Phase 1 + Phase 2 batched renderer: executes all Forma-owned blits, Dual-Kawase blurs,
+/// external textures, and HDR `WideRect` batches inside 1 `CommandEncoder` and 1 `queue.submit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_items_with_blur_batched(
     scene: &mut vello::Scene,
@@ -1211,6 +2337,10 @@ pub(crate) fn render_items_with_blur_batched(
     target: &wgpu::Texture,
     width: u32,
     height: u32,
+    target_format: wgpu::TextureFormat,
+    ext_table: Option<&ExternalTextureTable>,
+    ext_pipeline: Option<&mut ExternalTexturePipeline>,
+    wide_pipeline: Option<&mut WideColorPipeline>,
     fonts: &mut ByteBudgetLru<u64, CachedFont>,
     image_cache: &mut ImageBlobCache,
     missing_font_count: &mut u64,
@@ -1234,6 +2364,8 @@ pub(crate) fn render_items_with_blur_batched(
         queue,
         width,
         height,
+        target_format,
+        ext_table,
         fonts,
         image_cache,
         missing_font_count,
@@ -1243,30 +2375,48 @@ pub(crate) fn render_items_with_blur_batched(
         extension,
     )?;
     let mut encoder = create_counted_encoder(device, "forma-gpu-frame-enc", &mut counters);
-    let overlay_snapshot = blur.overlay_pool.clone();
     let mut blur_slot = 0usize;
     let mut comp_slot = 0usize;
+    let ext_arg = ext_pipeline.zip(ext_table);
+    let wide_arg = wide_pipeline.map(|p| (p, plan.wide_ops.as_slice()));
     counters.encoded_blurs_per_frame = blur.encode_all(
         device,
         queue,
         &mut encoder,
         target,
-        &overlay_snapshot,
         &plan.ops,
         dirty_rect,
         &mut blur_slot,
         &mut comp_slot,
+        ext_arg,
+        wide_arg,
     );
     submit_counted_encoder(queue, encoder, &mut counters);
     Ok((plan.draw_calls, counters))
 }
 
 impl GpuBackend {
-    /// 构造 Level 0/1 执行体(构造期一次 `block_on`:adapter+device+Renderer)。
+    /// 构造 Level 0/1 执行体（默认 SDR `Rgba8Unorm` 离屏目标）。
     ///
     /// # Errors
     /// 无 GPU 适配器 / 设备或渲染器创建失败时返回 `FormaError`。
     pub fn new(width: u16, height: u16) -> Result<Self, FormaError> {
+        Self::new_with_config(width, height, GpuBackendConfig::default())
+    }
+
+    /// Construct with explicit color-space configuration (`SPEC-V5-06-R2`).
+    ///
+    /// Checks `adapter.get_texture_format_features(Rgba16Float)` for render/sample/copy usages
+    /// (never `STORAGE_BINDING`) and `FILTERABLE` before promoting to `Rgba16Float`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for zero dimensions or [`FormaError::CapabilityDenied`]
+    /// if no adapter/device/renderer can be created.
+    pub fn new_with_config(
+        width: u16,
+        height: u16,
+        config: GpuBackendConfig,
+    ) -> Result<Self, FormaError> {
         if width == 0 || height == 0 {
             return Err(FormaError::InvalidOperation {
                 reason: format!("GPU backend size must be non-zero, got {width}x{height}"),
@@ -1279,6 +2429,27 @@ impl GpuBackend {
                 reason: format!("adapter request failed: {e}"),
             }
         })?;
+        let f16_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        let rgba16f_filterable = f16_features
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        let required_hdr_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST;
+        let wants_hdr = matches!(
+            config.color_space,
+            crate::gpu_window::ColorSpacePreference::HdrExtendedLinear
+                | crate::gpu_window::ColorSpacePreference::DisplayP3
+        );
+        let offscreen_format = if wants_hdr
+            && rgba16f_filterable
+            && f16_features.allowed_usages.contains(required_hdr_usages)
+        {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forma-gpu-backend"),
             required_features: wgpu::Features::empty(),
@@ -1294,7 +2465,8 @@ impl GpuBackend {
         })?;
         let renderer =
             std::sync::Mutex::new(crate::common::init_vello_renderer(&device, "render-gpu")?);
-        let blur = DualKawasePipelines::new(&device);
+        let blur = DualKawasePipelines::new_for_format(&device, offscreen_format);
+        let external_pipeline = ExternalTexturePipeline::new(&device);
         Ok(Self {
             device,
             queue,
@@ -1302,31 +2474,143 @@ impl GpuBackend {
             scene: vello::Scene::new(),
             width,
             height,
+            offscreen_format,
+            rgba16f_filterable,
             offscreen: None,
             damage_offscreen: None,
             staging: None,
             readback: std::sync::Mutex::new(ReadbackCache {
                 dirty: false,
+                dirty_f32: false,
                 latest: None,
+                latest_f32: None,
             }),
             last_draw_calls: 0,
             last_frame_counters: GpuFrameCounters::default(),
             fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
             image_cache: ImageBlobCache::default(),
             missing_font_count: 0,
+            deterministic_atlas: false,
+            deterministic_frame_sig: None,
+            active_atlas_map: ByteBudgetLru::new(DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES),
             blur,
+            external_textures: std::sync::Mutex::new(ExternalTextureTable::default()),
+            external_pipeline,
+            wide_pipeline: WideColorPipeline::default(),
             texture_counters: forma_kernel::ExternalTextureCounters::new(),
         })
     }
 
-    /// Register a zero-copy external GPU texture import for compositor overlay tracking (`SPEC-V4-06-AC2`).
+    /// Actual offscreen texture format (`Rgba8Unorm` or `Rgba16Float`).
+    #[must_use]
+    pub fn offscreen_format(&self) -> wgpu::TextureFormat {
+        self.offscreen_format
+    }
+
+    /// Returns `Some(Rgba16Float)` when the offscreen target is HDR floating-point, else `None`.
+    #[must_use]
+    pub fn hdr_target_format(&self) -> Option<wgpu::TextureFormat> {
+        (self.offscreen_format == wgpu::TextureFormat::Rgba16Float)
+            .then_some(wgpu::TextureFormat::Rgba16Float)
+    }
+
+    /// Enable or disable strictly history-independent glyph atlas key ordering (`SPEC-V4-06-R3`, `SPEC-V5-06-R2`).
     ///
-    /// Performs zero CPU `readPixels`, `write_texture`, `copy_texture_to_buffer`, or `memcpy`;
-    /// final layer compositing is owned by the platform `HybridSurfaceHost` overlay.
+    /// Note: `vello 0.9` caches vector glyph outlines rather than a pixel shelf atlas; on GPU,
+    /// deterministic packing is materialized via bounded `active_atlas_map` + [`Self::glyph_atlas_snapshot`].
+    pub fn set_deterministic_atlas(&mut self, enabled: bool) {
+        if enabled && !self.deterministic_atlas {
+            self.active_atlas_map.clear();
+            self.deterministic_frame_sig = None;
+        }
+        self.deterministic_atlas = enabled;
+    }
+
+    /// Whether deterministic glyph atlas tracking is enabled.
+    #[must_use]
+    pub fn deterministic_atlas(&self) -> bool {
+        self.deterministic_atlas
+    }
+
+    /// Number of resident entries tracked in the bounded `active_atlas_map` LRU.
+    #[must_use]
+    pub fn active_atlas_map_len(&self) -> usize {
+        self.active_atlas_map.len()
+    }
+
+    /// Resident byte footprint tracked in the bounded `active_atlas_map` LRU.
+    #[must_use]
+    pub fn active_atlas_map_bytes(&self) -> usize {
+        self.active_atlas_map.bytes_used()
+    }
+
+    /// Build an owned deterministic glyph atlas snapshot from the retained `active_atlas_map`.
     ///
     /// # Errors
-    /// Returns [`FormaError::StaleNode`] if `view_id.generation == 0`, or
-    /// [`FormaError::InvalidOperation`] if `texture` lacks `TEXTURE_BINDING`.
+    /// Returns [`FormaError::InvalidOperation`] if `width`/`height` is zero or the atlas overflows.
+    pub fn glyph_atlas_snapshot(
+        &mut self,
+        width: u16,
+        height: u16,
+    ) -> Result<crate::glyph_atlas::GlyphAtlasSnapshot, FormaError> {
+        let ordered = crate::glyph_atlas::active_atlas_map_to_btree(&self.active_atlas_map);
+        let fonts = &mut self.fonts;
+        crate::glyph_atlas::build_snapshot_with(
+            &ordered,
+            |font_id, font_index| resolve_cached_font(fonts, font_id, font_index),
+            width,
+            height,
+        )
+    }
+
+    fn update_active_atlas_map(&mut self, frame: &forma_kernel::RecordedSceneFrame) {
+        let fonts = &mut self.fonts;
+        let frame_map = crate::glyph_atlas::collect_sorted_glyph_keys_with(frame, |id, idx| {
+            fonts
+                .get(&id)
+                .is_some_and(|cached| crate::common::is_valid_font_bytes(&cached.bytes, idx))
+        });
+        if self.deterministic_atlas {
+            let sig = crate::glyph_atlas::deterministic_atlas_signature(&frame_map);
+            let unchanged = if frame_map.len() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES
+                && self.active_atlas_map.len() == frame_map.len()
+            {
+                self.deterministic_frame_sig == Some(sig)
+                    && frame_map
+                        .keys()
+                        .all(|k| self.active_atlas_map.peek(k).is_some())
+            } else {
+                self.deterministic_frame_sig == Some(sig)
+            };
+            if !unchanged {
+                self.active_atlas_map.clear();
+                for (k, v) in frame_map {
+                    let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
+                    let _ = self.active_atlas_map.insert_with_bytes(k, v, cost);
+                }
+                self.deterministic_frame_sig = Some(sig);
+            }
+        } else {
+            for (k, v) in frame_map {
+                if self.active_atlas_map.get(&k).is_none() {
+                    let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
+                    let _ = self.active_atlas_map.insert_with_bytes(k, v, cost);
+                }
+            }
+        }
+    }
+
+    /// Retain a zero-copy external GPU texture + view + bind group for direct compositing (`SPEC-V5-06-R2`).
+    ///
+    /// Callers must call [`Self::unregister_external_texture`] before invoking `wgpu::Texture::destroy()`
+    /// on an imported texture. Performs zero CPU `readPixels`, `write_texture`, `copy_texture_to_buffer`,
+    /// or `memcpy`.
+    ///
+    /// # Errors
+    /// - [`FormaError::StaleNode`] if `view_id.generation == 0`, `< slot.generation`, or tombstoned.
+    /// - [`FormaError::InvalidOperation`] if dimensions are zero, dimension != D2, `TEXTURE_BINDING`
+    ///   is missing, format is unsupported/non-filterable, table cap is exceeded, or `wgpu` reports
+    ///   a validation error (e.g., cross-device or already-destroyed texture).
     pub fn register_external_texture_import(
         &self,
         view_id: forma_kernel::NativeViewId,
@@ -1334,6 +2618,16 @@ impl GpuBackend {
     ) -> Result<(), FormaError> {
         if view_id.generation == 0 {
             return Err(FormaError::StaleNode);
+        }
+        if texture.width() == 0 || texture.height() == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("external texture dimensions must be non-zero"),
+            });
+        }
+        if texture.dimension() != wgpu::TextureDimension::D2 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("external texture must be 2D"),
+            });
         }
         if !texture
             .usage()
@@ -1343,8 +2637,162 @@ impl GpuBackend {
                 reason: String::from("external texture must include TEXTURE_BINDING usage"),
             });
         }
+        let format = texture.format();
+        let Some(src_kind) = external_source_kind(format) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unsupported external texture format: {format:?}"),
+            });
+        };
+        if format == wgpu::TextureFormat::Rgba16Float && !self.rgba16f_filterable {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("Rgba16Float external texture is not filterable on adapter"),
+            });
+        }
+        {
+            let guard =
+                self.external_textures
+                    .lock()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: String::from("external texture registry mutex poisoned"),
+                    })?;
+            guard.precheck_register(view_id)?;
+        }
+        // Create view + bind group outside the mutex so `pollster::block_on(scope.pop())` never holds a lock.
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("forma-ext-tex-view"),
+            format: Some(format),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            usage: None,
+        });
+        let bind_group = self
+            .external_pipeline
+            .create_entry_bind_group(&self.device, &view);
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("external texture validation failed: {err}"),
+            });
+        }
+        {
+            let mut guard =
+                self.external_textures
+                    .lock()
+                    .map_err(|_| FormaError::InvalidOperation {
+                        reason: String::from("external texture registry mutex poisoned"),
+                    })?;
+            guard.commit_register(
+                view_id,
+                ExternalTextureEntry {
+                    generation: view_id.generation,
+                    _texture: texture.clone(),
+                    _view: view,
+                    bind_group,
+                    src_kind,
+                },
+            )?;
+        }
         self.texture_counters.record_gpu_import();
         Ok(())
+    }
+
+    /// Detach and drop the retained texture for `view_id`, leaving a generation tombstone (`SPEC-V5-06-R2`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::StaleNode`] if `view_id.generation == 0`, slot is absent,
+    /// generation mismatches, or slot is already tombstoned.
+    pub fn unregister_external_texture(
+        &self,
+        view_id: forma_kernel::NativeViewId,
+    ) -> Result<(), FormaError> {
+        let mut guard =
+            self.external_textures
+                .lock()
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: String::from("external texture registry mutex poisoned"),
+                })?;
+        guard.unregister(view_id)
+    }
+
+    /// Raw extended-linear Display P3 RGBA floats read back from the offscreen target
+    /// (`width * height * 4` floats, zero 8-bit clamping on `Rgba16Float`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if no frame was submitted or readback fails.
+    pub fn readback_rgba_f32(&self) -> Result<Vec<f32>, FormaError> {
+        self.with_readback_f32(<[f32]>::to_vec)
+    }
+
+    fn with_readback_f32<R>(&self, f: impl FnOnce(&[f32]) -> R) -> Result<R, FormaError> {
+        let texture = self
+            .offscreen
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "no frame submitted".to_string(),
+            })?;
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "readback staging buffer missing".to_string(),
+            })?;
+        let mut cache = self
+            .readback
+            .lock()
+            .map_err(|_| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "readback mutex poisoned".to_string(),
+            })?;
+        if cache.dirty_f32 {
+            let width = u32::from(self.width);
+            let height = u32::from(self.height);
+            let bpp = crate::common::texture_format_bpp(self.offscreen_format);
+            let raw = crate::common::readback_texture_raw(
+                &self.device,
+                &self.queue,
+                texture,
+                width,
+                height,
+                bpp,
+                staging,
+                "render-gpu",
+            )?;
+            self.texture_counters.record_readback(raw.len() as u64);
+            let floats = if self.offscreen_format == wgpu::TextureFormat::Rgba16Float {
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| crate::common::f16_to_f32(u16::from_le_bytes(*pair)))
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity((width * height * 4) as usize);
+                for px in raw.as_chunks::<4>().0 {
+                    let lin = forma_kernel::color::linear_srgb_to_linear_p3(
+                        forma_kernel::color::srgb_to_linear(f32::from(px[0]) / 255.0),
+                        forma_kernel::color::srgb_to_linear(f32::from(px[1]) / 255.0),
+                        forma_kernel::color::srgb_to_linear(f32::from(px[2]) / 255.0),
+                    );
+                    out.extend_from_slice(&[lin[0], lin[1], lin[2], f32::from(px[3]) / 255.0]);
+                }
+                out
+            };
+            cache.latest_f32 = Some(floats);
+            cache.dirty_f32 = false;
+        }
+        let buf = cache
+            .latest_f32
+            .as_deref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "no frame submitted".to_string(),
+            })?;
+        Ok(f(buf))
     }
 
     /// Snapshot of external video/texture zero-copy GPU counters (`SPEC-V4-06-AC2`).
@@ -1377,25 +2825,38 @@ impl GpuBackend {
         self.missing_font_count
     }
 
-    /// 渲染一帧到持久离屏纹理(顶层 `BackdropBlur` 经 Dual-Kawase WGSL Pass 合成)。
+    /// 渲染一帧到持久离屏纹理(顶层 `BackdropBlur`、外部纹理与 HDR `WideRect` 经单编码器合成)。
     fn render_offscreen(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<(), FormaError> {
         let width = u32::from(self.width);
         let height = u32::from(self.height);
-        let bytes_per_row = (width * 4).next_multiple_of(256);
+        if width == 0 || height == 0 {
+            self.last_draw_calls = 0;
+            self.last_frame_counters = GpuFrameCounters::default();
+            return Ok(());
+        }
+        let bpp = crate::common::texture_format_bpp(self.offscreen_format);
+        let bytes_per_row = (width * bpp).next_multiple_of(256);
         let staging_size = u64::from(bytes_per_row) * u64::from(height);
 
         let mut reallocated = false;
         let texture = match self.offscreen.as_ref() {
-            Some(t) if t.width() == width && t.height() == height => t.clone(),
+            Some(t)
+                if t.width() == width
+                    && t.height() == height
+                    && t.format() == self.offscreen_format =>
+            {
+                t.clone()
+            }
             _ => {
                 reallocated = true;
-                let t = crate::common::create_offscreen_texture(
+                let t = crate::common::create_offscreen_texture_with_format(
                     &self.device,
                     width,
                     height,
+                    self.offscreen_format,
                     "forma-gpu-frame-target",
                 );
                 self.offscreen = Some(t.clone());
@@ -1404,22 +2865,26 @@ impl GpuBackend {
         };
         if !matches!(self.staging.as_ref(), Some(b) if b.size() == staging_size) {
             reallocated = true;
-            self.staging = Some(crate::common::create_readback_buffer(
+            self.staging = Some(crate::common::create_readback_buffer_with_bpp(
                 &self.device,
                 width,
                 height,
+                bpp,
                 "forma-gpu-frame-readback",
             ));
         }
         if reallocated {
-            let cache = self
-                .readback
+            self.readback
                 .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.dirty = true;
-            cache.latest = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidate();
         }
+        self.update_active_atlas_map(frame);
 
+        let ext_table = self
+            .external_textures
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (draw_calls, counters) = render_items_with_blur_batched(
             &mut self.scene,
             &self.renderer,
@@ -1429,6 +2894,11 @@ impl GpuBackend {
             &texture,
             width,
             height,
+            self.offscreen_format,
+            Some(&*ext_table),
+            Some(&mut self.external_pipeline),
+            (self.offscreen_format == wgpu::TextureFormat::Rgba16Float)
+                .then_some(&mut self.wide_pipeline),
             &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
@@ -1439,12 +2909,10 @@ impl GpuBackend {
 
         self.last_draw_calls = draw_calls;
         self.last_frame_counters = counters;
-        let cache = self
-            .readback
+        self.readback
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.dirty = true;
-        cache.latest = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
         Ok(())
     }
 
@@ -1455,9 +2923,17 @@ impl GpuBackend {
     ) -> Result<(), FormaError> {
         let width = u32::from(self.width);
         let height = u32::from(self.height);
+        if width == 0 || height == 0 {
+            self.last_draw_calls = 0;
+            self.last_frame_counters = GpuFrameCounters::default();
+            return Ok(());
+        }
         let offscreen_ready = matches!(
             self.offscreen.as_ref(),
-            Some(t) if t.width() == width && t.height() == height
+            Some(t)
+                if t.width() == width
+                    && t.height() == height
+                    && t.format() == self.offscreen_format
         );
         if !offscreen_ready {
             return self.render_offscreen(frame);
@@ -1474,6 +2950,43 @@ impl GpuBackend {
             width: bw as f32,
             height: bh as f32,
         };
+        let is_hdr = self.offscreen_format == wgpu::TextureFormat::Rgba16Float;
+        let mut touches_special = is_hdr;
+        {
+            let ext_table = self
+                .external_textures
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for item in &frame.items {
+                match item {
+                    forma_kernel::SceneItem::NativeViewSlot(slot) => {
+                        let is_live = ext_table.lookup_status(slot.view_id)?;
+                        if is_live {
+                            let clip = slot.clip_rect.unwrap_or(slot.rect);
+                            if slot
+                                .rect
+                                .intersect(clip)
+                                .and_then(|r| r.intersect(initial_bbox))
+                                .is_some()
+                            {
+                                touches_special = true;
+                            }
+                        }
+                    }
+                    forma_kernel::SceneItem::WideRect { rect, clip, .. } if is_hdr => {
+                        let eff = clip.unwrap_or(*rect);
+                        if rect
+                            .intersect(eff)
+                            .and_then(|r| r.intersect(initial_bbox))
+                            .is_some()
+                        {
+                            touches_special = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let blurs = collect_blur_ops(&frame.items);
         let (expanded_bbox, any_hit) = expand_dirty_for_blurs(initial_bbox, &blurs);
         let offscreen =
@@ -1484,7 +2997,12 @@ impl GpuBackend {
                     extension: String::from("render-gpu"),
                     reason: "offscreen texture missing".to_string(),
                 })?;
-        if any_hit {
+        self.update_active_atlas_map(frame);
+        if any_hit || touches_special {
+            let ext_table = self
+                .external_textures
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (draw_calls, counters) = render_items_with_blur_batched(
                 &mut self.scene,
                 &self.renderer,
@@ -1494,6 +3012,10 @@ impl GpuBackend {
                 &offscreen,
                 width,
                 height,
+                self.offscreen_format,
+                Some(&*ext_table),
+                Some(&mut self.external_pipeline),
+                is_hdr.then_some(&mut self.wide_pipeline),
                 &mut self.fonts,
                 &mut self.image_cache,
                 &mut self.missing_font_count,
@@ -1551,6 +3073,8 @@ impl GpuBackend {
                 );
                 self.scene.pop_layer();
             }
+            self.image_cache
+                .preserve_atlas_if_patchless(&mut self.scene);
             let mut counters = GpuFrameCounters::default();
             {
                 use vello::peniko::Color;
@@ -1561,8 +3085,6 @@ impl GpuBackend {
                             extension: String::from("render-gpu"),
                             reason: "renderer mutex poisoned".to_string(),
                         })?;
-                self.image_cache
-                    .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
                 render_to_texture_counted(
                     &mut renderer,
                     &self.device,
@@ -1593,12 +3115,10 @@ impl GpuBackend {
             self.last_draw_calls = draw_calls;
             self.last_frame_counters = counters;
         }
-        let cache = self
-            .readback
+        self.readback
             .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.dirty = true;
-        cache.latest = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
         Ok(())
     }
 
@@ -1631,16 +3151,59 @@ impl GpuBackend {
         if cache.dirty {
             let width = u32::from(self.width);
             let height = u32::from(self.height);
-            let rgba = crate::common::readback_texture(
-                &self.device,
-                &self.queue,
-                texture,
-                width,
-                height,
-                staging,
-                "render-gpu",
-            )?;
-            self.texture_counters.record_readback(rgba.len() as u64);
+            let rgba = if self.offscreen_format == wgpu::TextureFormat::Rgba16Float {
+                let floats = if !cache.dirty_f32 {
+                    cache.latest_f32.clone()
+                } else {
+                    let raw = crate::common::readback_texture_raw(
+                        &self.device,
+                        &self.queue,
+                        texture,
+                        width,
+                        height,
+                        8,
+                        staging,
+                        "render-gpu",
+                    )?;
+                    self.texture_counters.record_readback(raw.len() as u64);
+                    let decoded: Vec<f32> = raw
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| crate::common::f16_to_f32(u16::from_le_bytes(*pair)))
+                        .collect();
+                    cache.latest_f32 = Some(decoded.clone());
+                    cache.dirty_f32 = false;
+                    Some(decoded)
+                };
+                let mut sdr = Vec::with_capacity((width * height * 4) as usize);
+                if let Some(f32_buf) = floats {
+                    for px in f32_buf.as_chunks::<4>().0 {
+                        let wc = forma_kernel::WideColor {
+                            space: forma_kernel::ColorSpace::ExtendedLinear,
+                            r: px[0],
+                            g: px[1],
+                            b: px[2],
+                            alpha: px[3],
+                        };
+                        let mapped = wc.to_srgb_rgba8().unwrap_or([0, 0, 0, 255]);
+                        sdr.extend_from_slice(&mapped);
+                    }
+                }
+                sdr
+            } else {
+                let bytes = crate::common::readback_texture(
+                    &self.device,
+                    &self.queue,
+                    texture,
+                    width,
+                    height,
+                    staging,
+                    "render-gpu",
+                )?;
+                self.texture_counters.record_readback(bytes.len() as u64);
+                bytes
+            };
             cache.latest = Some(forma_kernel::PixelBuffer {
                 width,
                 height,
@@ -1660,20 +3223,22 @@ impl GpuBackend {
 }
 
 impl GpuBackend {
-    /// Live `wgpu` GPU bytes allocated by offscreen, damage, staging, and Dual-Kawase blur resources.
+    /// Live `wgpu` GPU bytes allocated by offscreen, damage, staging, blur, external, and wide-color resources.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
         let offscreen = self.offscreen.as_ref().map_or(0u64, |t| {
-            crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
+            crate::common::texture_bytes(t.width(), t.height(), t.format()) as u64
         });
         let damage = self.damage_offscreen.as_ref().map_or(0u64, |t| {
-            crate::cache::rgba8_texture_bytes(t.width(), t.height()) as u64
+            crate::common::texture_bytes(t.width(), t.height(), t.format()) as u64
         });
         let staging = self.staging.as_ref().map_or(0u64, wgpu::Buffer::size);
         offscreen
             .saturating_add(damage)
             .saturating_add(staging)
             .saturating_add(self.blur.allocated_bytes())
+            .saturating_add(self.external_pipeline.allocated_bytes())
+            .saturating_add(self.wide_pipeline.allocated_bytes())
     }
 
     /// Actual GPU pass/submit counters from the most recently submitted frame (`SPEC-V4-06-R2`, Ruling 9).
@@ -1758,20 +3323,25 @@ impl forma_kernel::RenderBackend for GpuBackend {
 
     fn on_resize(&mut self, width: u16, height: u16) {
         if width == 0 || height == 0 {
+            self.damage_offscreen = None;
+            self.blur.clear_pool();
+            self.readback
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidate();
             return;
         }
         if self.width != width || self.height != height {
             self.width = width;
             self.height = height;
             self.offscreen = None;
+            self.damage_offscreen = None;
             self.staging = None;
             self.blur.clear_pool();
-            let cache = self
-                .readback
+            self.readback
                 .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.dirty = false;
-            cache.latest = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reset_clean();
         }
     }
 
@@ -1783,11 +3353,24 @@ impl forma_kernel::RenderBackend for GpuBackend {
         &self,
         region: forma_kernel::Rect,
     ) -> Option<forma_kernel::LuminanceStats> {
-        self.with_readback(|buf| {
-            crate::common::sample_luminance_stats_rgba(&buf.rgba, buf.width, buf.height, region)
-        })
-        .ok()
-        .flatten()
+        if self.offscreen_format == wgpu::TextureFormat::Rgba16Float {
+            self.with_readback_f32(|buf| {
+                crate::common::sample_luminance_stats_rgba_f32(
+                    buf,
+                    u32::from(self.width),
+                    u32::from(self.height),
+                    region,
+                )
+            })
+            .ok()
+            .flatten()
+        } else {
+            self.with_readback(|buf| {
+                crate::common::sample_luminance_stats_rgba(&buf.rgba, buf.width, buf.height, region)
+            })
+            .ok()
+            .flatten()
+        }
     }
 }
 
@@ -2536,7 +4119,6 @@ mod tests {
             &gpu.queue,
             &mut encoder,
             &target,
-            &[],
             &[crate::dual_kawase::FrameCompositeOp::Blur(
                 crate::dual_kawase::BlurOp {
                     rect: Rect {
@@ -2555,6 +4137,8 @@ mod tests {
             None,
             &mut blur_slot,
             &mut comp_slot,
+            None,
+            None,
         );
         assert_eq!(encoded, 1);
         gpu.queue.submit([encoder.finish()]);
@@ -3160,6 +4744,1190 @@ mod tests {
             &damaged_px.rgba[idx..idx + 4],
             &full_px.rgba[idx..idx + 4],
             "damaged fallback BackdropBlur pixel must match full-frame fallback render"
+        );
+    }
+
+    fn run_compute_mismatch_count(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex_a: &wgpu::Texture,
+        tex_b: &wgpu::Texture,
+        region: [u32; 4], // x0, y0, x1, y1
+        tolerance: f32,
+    ) -> u32 {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ext-tex-cmp-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+struct CmpParams {
+    region: vec4<u32>,
+    tol: vec4<f32>,
+};
+@group(0) @binding(0) var tex_a: texture_2d<f32>;
+@group(0) @binding(1) var tex_b: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> params: CmpParams;
+@group(0) @binding(3) var<storage, read_write> mismatches: atomic<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = params.region.x + gid.x;
+    let y = params.region.y + gid.y;
+    if x >= params.region.z || y >= params.region.w {
+        return;
+    }
+    let a = textureLoad(tex_a, vec2<i32>(i32(x), i32(y)), 0);
+    let b = textureLoad(tex_b, vec2<i32>(i32(x), i32(y)), 0);
+    let diff = max(max(abs(a.r - b.r), abs(a.g - b.g)), max(abs(a.b - b.b), abs(a.a - b.a)));
+    if diff > params.tol.x {
+        atomicAdd(&mismatches, 1u);
+    }
+}
+"#
+                .into(),
+            ),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ext-tex-cmp-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: core::num::NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: core::num::NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ext-tex-cmp-pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ext-tex-cmp-pipe"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let mut param_bytes = [0u8; 32];
+        for (i, v) in region.iter().enumerate() {
+            param_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        param_bytes[16..20].copy_from_slice(&tolerance.to_le_bytes());
+        let param_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ext-tex-cmp-params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&param_buf, 0, &param_bytes);
+        let counter_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ext-tex-cmp-counter"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&counter_buf, 0, &0u32.to_le_bytes());
+        let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ext-tex-cmp-read"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view_a = tex_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_b = tex_b.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ext-tex-cmp-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: param_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: counter_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ext-tex-cmp-enc"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ext-tex-cmp-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            let rw = region[2].saturating_sub(region[0]);
+            let rh = region[3].saturating_sub(region[1]);
+            pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1);
+        }
+        enc.copy_buffer_to_buffer(&counter_buf, 0, &read_buf, 0, 4);
+        queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().unwrap().unwrap();
+        let data = read_buf.slice(..).get_mapped_range();
+        let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        drop(data);
+        read_buf.unmap();
+        count
+    }
+
+    fn make_quadrant_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        invert: bool,
+    ) -> wgpu::Texture {
+        // Ruling 1: TEXTURE_BINDING | COPY_DST only — zero COPY_SRC, zero CPU readback.
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ext-quadrant-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let base = match (x >= w / 2, y >= h / 2) {
+                    (false, false) => [220u8, 40, 40, 255],
+                    (true, false) => [40, 210, 60, 255],
+                    (false, true) => [50, 90, 230, 255],
+                    (true, true) => [240, 210, 30, 255],
+                };
+                let c = if invert {
+                    [255 - base[0], 255 - base[1], 255 - base[2], 255]
+                } else {
+                    base
+                };
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&c);
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    }
+
+    #[test]
+    fn external_texture_composite_pixel_equality_zero_cpu_readback() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend};
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_composite_pixel_equality_zero_cpu_readback",
+        );
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let ext_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 64, 64, false);
+        let inv_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 64, 64, true);
+        let nv_id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        gpu.register_external_texture_import(nv_id, &ext_tex)
+            .expect("import");
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                view_id: nv_id,
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                clip_radius: 0.0,
+                clip_rect: None,
+                z_order: 0,
+                occluding_rects: Vec::new(),
+            })],
+        })
+        .expect("submit");
+        let probe = gpu.external_texture_probe();
+        assert_eq!(probe.gpu_imports, 1);
+        assert_eq!(probe.read_pixels_calls, 0);
+        assert_eq!(probe.cpu_memcpy_bytes, 0);
+
+        let offscreen = gpu.offscreen.as_ref().expect("offscreen");
+        let mismatches = run_compute_mismatch_count(
+            &gpu.device,
+            &gpu.queue,
+            offscreen,
+            &ext_tex,
+            [0, 0, 64, 64],
+            1.5 / 255.0,
+        );
+        assert_eq!(
+            mismatches, 0,
+            "composited external texture must match source pixels with zero CPU readback"
+        );
+        let neg_mismatches = run_compute_mismatch_count(
+            &gpu.device,
+            &gpu.queue,
+            offscreen,
+            &inv_tex,
+            [0, 0, 64, 64],
+            1.5 / 255.0,
+        );
+        assert!(
+            neg_mismatches > 0,
+            "negative control vs inverted texture must report mismatches"
+        );
+        let probe_after = gpu.external_texture_probe();
+        assert_eq!(probe_after.read_pixels_calls, 0);
+        assert_eq!(probe_after.cpu_memcpy_bytes, 0);
+    }
+
+    #[test]
+    fn external_texture_stale_and_dropped_generation_returns_err() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend};
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_stale_and_dropped_generation_returns_err",
+        );
+        let mut gpu = super::GpuBackend::new(32, 32).expect("device");
+        let ext_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 16, 16, false);
+
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 0,
+                    generation: 0
+                },
+                &ext_tex
+            ),
+            Err(FormaError::StaleNode)
+        ));
+        gpu.register_external_texture_import(
+            NativeViewId {
+                index: 0,
+                generation: 2,
+            },
+            &ext_tex,
+        )
+        .expect("register gen 2");
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 0,
+                    generation: 1
+                },
+                &ext_tex
+            ),
+            Err(FormaError::StaleNode)
+        ));
+        gpu.unregister_external_texture(NativeViewId {
+            index: 0,
+            generation: 2,
+        })
+        .expect("unregister gen 2");
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 0,
+                    generation: 2
+                },
+                &ext_tex
+            ),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            gpu.submit_frame(&RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: NativeViewId {
+                        index: 0,
+                        generation: 2,
+                    },
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 32.0,
+                        height: 32.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                })],
+            }),
+            Err(FormaError::StaleNode)
+        ));
+        gpu.register_external_texture_import(
+            NativeViewId {
+                index: 0,
+                generation: 3,
+            },
+            &ext_tex,
+        )
+        .expect("re-register gen 3");
+
+        let uint_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("uint-invalid"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: 1,
+                    generation: 1
+                },
+                &uint_tex
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        for i in 0..super::MAX_EXTERNAL_TEXTURE_SLOTS as u32 {
+            let _ = gpu.register_external_texture_import(
+                NativeViewId {
+                    index: i + 10,
+                    generation: 1,
+                },
+                &ext_tex,
+            );
+        }
+        assert!(matches!(
+            gpu.register_external_texture_import(
+                NativeViewId {
+                    index: u32::MAX,
+                    generation: 1
+                },
+                &ext_tex
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn external_texture_rounded_clip_and_occluder_respect_bounds() {
+        use forma_kernel::{
+            NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
+        };
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_rounded_clip_and_occluder_respect_bounds",
+        );
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let ext_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 64, 64, false);
+        let bg_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bg-solid-tex"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let bg_bytes: Vec<u8> = [10u8, 20, 30, 255].repeat(64 * 64);
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &bg_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bg_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64 * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        let nv_id = NativeViewId {
+            index: 5,
+            generation: 1,
+        };
+        gpu.register_external_texture_import(nv_id, &ext_tex)
+            .expect("import");
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 64.0,
+                    },
+                    rgba: [10, 20, 30, 255],
+                    clip: None,
+                },
+                SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: nv_id,
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 64.0,
+                    },
+                    clip_radius: 20.0,
+                    clip_rect: Some(Rect {
+                        x: 4.0,
+                        y: 4.0,
+                        width: 56.0,
+                        height: 56.0,
+                    }),
+                    z_order: 0,
+                    occluding_rects: vec![Rect {
+                        x: 24.0,
+                        y: 24.0,
+                        width: 16.0,
+                        height: 16.0,
+                    }],
+                }),
+            ],
+        })
+        .expect("submit");
+        let offscreen = gpu.offscreen.as_ref().expect("offscreen");
+        // Region outside `clip_rect` preserves bg.
+        assert_eq!(
+            run_compute_mismatch_count(
+                &gpu.device,
+                &gpu.queue,
+                offscreen,
+                &bg_tex,
+                [0, 0, 4, 4],
+                1.5 / 255.0
+            ),
+            0
+        );
+        // Corner inside `clip_rect` but outside rounded `clip_radius = 20` preserves bg.
+        assert_eq!(
+            run_compute_mismatch_count(
+                &gpu.device,
+                &gpu.queue,
+                offscreen,
+                &bg_tex,
+                [4, 4, 6, 6],
+                1.5 / 255.0
+            ),
+            0
+        );
+        // Occluder rect preserves bg.
+        assert_eq!(
+            run_compute_mismatch_count(
+                &gpu.device,
+                &gpu.queue,
+                offscreen,
+                &bg_tex,
+                [26, 26, 38, 38],
+                1.5 / 255.0
+            ),
+            0
+        );
+        // Interior unoccluded quadrant matches ext_tex.
+        assert_eq!(
+            run_compute_mismatch_count(
+                &gpu.device,
+                &gpu.queue,
+                offscreen,
+                &ext_tex,
+                [12, 12, 22, 22],
+                1.5 / 255.0
+            ),
+            0
+        );
+        assert_eq!(gpu.external_texture_probe().read_pixels_calls, 0);
+    }
+
+    #[test]
+    fn wide_color_hdr_and_display_p3_preserve_unclamped_rgba16float() {
+        use forma_kernel::{
+            ColorSpace, RecordedSceneFrame, Rect, RenderBackend, SceneItem, WideColor,
+        };
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "wide_color_hdr_and_display_p3_preserve_unclamped_rgba16float",
+        );
+        let mut gpu = super::GpuBackend::new_with_config(
+            64,
+            64,
+            super::GpuBackendConfig {
+                color_space: crate::gpu_window::ColorSpacePreference::HdrExtendedLinear,
+            },
+        )
+        .expect("hdr backend");
+        if gpu.hdr_target_format().is_none() {
+            return;
+        }
+        assert_eq!(gpu.offscreen_format(), wgpu::TextureFormat::Rgba16Float);
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                SceneItem::WideRect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 32.0,
+                        height: 64.0,
+                    },
+                    radii: [0.0; 4],
+                    color: WideColor {
+                        space: ColorSpace::ExtendedLinear,
+                        r: 2.5,
+                        g: 0.25,
+                        b: -0.1,
+                        alpha: 1.0,
+                    },
+                    clip: None,
+                },
+                SceneItem::WideRect {
+                    rect: Rect {
+                        x: 32.0,
+                        y: 0.0,
+                        width: 32.0,
+                        height: 64.0,
+                    },
+                    radii: [0.0; 4],
+                    color: WideColor {
+                        space: ColorSpace::DisplayP3,
+                        r: 1.0,
+                        g: 0.0,
+                        b: 0.0,
+                        alpha: 1.0,
+                    },
+                    clip: None,
+                },
+            ],
+        })
+        .expect("submit hdr");
+        let f32_px = gpu.readback_rgba_f32().expect("readback f32");
+        let left_i = (32 * 64 + 16) * 4;
+        assert!(
+            f32_px[left_i] > 2.0,
+            "expected HDR r > 2.0, got {}",
+            f32_px[left_i]
+        );
+        assert!(
+            f32_px[left_i + 2] < 0.0,
+            "expected out-of-gamut b < 0.0, got {}",
+            f32_px[left_i + 2]
+        );
+        let right_i = (32 * 64 + 48) * 4;
+        assert!(
+            (f32_px[right_i] - 1.0).abs() < 0.02 && f32_px[right_i + 1].abs() < 0.02,
+            "expected Display P3 pure red ~(1,0,0), got {:?}",
+            &f32_px[right_i..right_i + 4]
+        );
+        let stats = gpu
+            .sample_luminance_stats(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 64.0,
+            })
+            .expect("hdr luminance stats");
+        assert!(stats.mean > 0.5);
+        let sdr = gpu.readback_rgba(None).expect("hdr -> sdr readback");
+        assert_eq!(sdr.rgba.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn gpu_deterministic_atlas_matches_cpu_snapshot_order() {
+        use forma_kernel::{
+            GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
+        };
+        use std::sync::Arc;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_deterministic_atlas_matches_cpu_snapshot_order",
+        );
+        let noto: Arc<[u8]> =
+            Arc::from(&include_bytes!("../../forma-text/assets/NotoSans-Regular.ttf")[..]);
+        let g_a = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 1,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [10, 20, 30, 255],
+                is_color: false,
+                variations: Vec::new(),
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: 68,
+                    x: 8.0,
+                    y: 32.0,
+                }],
+            },
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 128.0,
+                height: 64.0,
+            },
+            clip: None,
+        };
+        let g_b = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 1,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [10, 20, 30, 255],
+                is_color: false,
+                variations: Vec::new(),
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: 69,
+                    x: 24.0,
+                    y: 32.0,
+                }],
+            },
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 128.0,
+                height: 64.0,
+            },
+            clip: None,
+        };
+        let mut cpu = crate::CpuBackend::new(128, 64);
+        cpu.set_deterministic_atlas(true);
+        cpu.register_font_bytes(1, Arc::clone(&noto)).unwrap();
+        cpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![g_a.clone(), g_b.clone()],
+        })
+        .unwrap();
+
+        let mut gpu = super::GpuBackend::new(128, 64).expect("device");
+        gpu.set_deterministic_atlas(true);
+        assert!(gpu.deterministic_atlas());
+        gpu.register_font_bytes(1, noto).unwrap();
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![g_b, g_a],
+        })
+        .unwrap();
+
+        let cpu_snap = cpu.glyph_atlas_snapshot(256, 256).expect("cpu snap");
+        let gpu_snap = gpu.glyph_atlas_snapshot(256, 256).expect("gpu snap");
+        assert_eq!(gpu_snap, cpu_snap);
+    }
+
+    #[test]
+    fn gpu_resize_zero_and_nonzero_clears_damage_offscreen() {
+        use forma_kernel::{RecordedSceneFrame, Rect, RenderBackend, SceneItem};
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_resize_zero_and_nonzero_clears_damage_offscreen",
+        );
+        let mut gpu = super::GpuBackend::new(32, 32).expect("device");
+        let frame = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 32.0,
+                    height: 32.0,
+                },
+                rgba: [100, 120, 140, 255],
+                clip: None,
+            }],
+        };
+        gpu.submit_frame(&frame).expect("full");
+        gpu.submit_frame_damaged(
+            &frame,
+            &[Rect {
+                x: 4.0,
+                y: 4.0,
+                width: 8.0,
+                height: 8.0,
+            }],
+        )
+        .expect("damaged");
+        assert!(gpu.damage_offscreen.is_some());
+
+        gpu.on_resize(0, 0);
+        assert!(gpu.damage_offscreen.is_none());
+        assert_eq!(gpu.width, 32);
+        assert_eq!(gpu.height, 32);
+
+        gpu.submit_frame(&frame).expect("recover after 0x0");
+        gpu.submit_frame_damaged(
+            &frame,
+            &[Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            }],
+        )
+        .expect("damaged after recover");
+        assert!(gpu.damage_offscreen.is_some());
+
+        gpu.on_resize(64, 48);
+        assert!(gpu.damage_offscreen.is_none());
+        assert!(gpu.offscreen.is_none());
+    }
+
+    #[test]
+    fn image_blob_cache_patchless_frames_avoid_dirty_storm() {
+        use forma_kernel::{
+            ImageBuffer, ImageFit, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
+        };
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "image_blob_cache_patchless_frames_avoid_dirty_storm",
+        );
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let img_items: Vec<SceneItem> = (0..16u32)
+            .map(|i| SceneItem::Image {
+                rect: Rect {
+                    x: ((i % 4) * 16) as f32,
+                    y: ((i / 4) * 16) as f32,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                image: ImageBuffer::with_id(
+                    2,
+                    2,
+                    [(i * 15) as u8, 128, 200, 255].repeat(4),
+                    u64::from(i) + 1,
+                ),
+                fit: ImageFit::Fill,
+                radii: [0.0; 4],
+                clip: None,
+            })
+            .collect();
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 0,
+            items: img_items.clone(),
+        })
+        .expect("seed images");
+        let before = gpu.readback_rgba(None).expect("before rb");
+
+        let patchless = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                rgba: [10, 10, 10, 255],
+                clip: None,
+            }],
+        };
+        for _ in 0..100 {
+            gpu.submit_frame(&patchless).expect("patchless");
+        }
+        assert_eq!(gpu.image_cache.dirty_marks_emitted(), 0);
+        assert_eq!(gpu.image_cache.keepalive_patches_emitted(), 100);
+
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 102,
+            items: img_items,
+        })
+        .expect("resume images");
+        let after = gpu.readback_rgba(None).expect("after rb");
+        assert_eq!(
+            after.rgba, before.rgba,
+            "images must survive 100 patchless frames"
+        );
+    }
+
+    #[test]
+    fn active_atlas_map_lru_bounded_under_10000_glyphs_gpu() {
+        use forma_kernel::{
+            GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
+        };
+        use std::sync::Arc;
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "active_atlas_map_lru_bounded_under_10000_glyphs_gpu",
+        );
+        let noto: Arc<[u8]> =
+            Arc::from(&include_bytes!("../../forma-text/assets/NotoSans-Regular.ttf")[..]);
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.register_font_bytes(1, noto).unwrap();
+        let glyphs: Vec<PositionedGlyph> = (0..10_000u32)
+            .map(|i| PositionedGlyph {
+                glyph_id: (i % 64) + 3,
+                x: (i as f32) * 0.25,
+                y: 20.0 + ((i / 64) as f32),
+            })
+            .collect();
+        let mut items = Vec::new();
+        for chunk in 0..40u32 {
+            items.push(SceneItem::GlyphRun {
+                run: GlyphRunData {
+                    font_id: 1,
+                    font_index: 0,
+                    font_size: 10.0 + (chunk as f32) * 0.25,
+                    rgba: [0, 0, 0, 255],
+                    is_color: false,
+                    variations: Vec::new(),
+                    glyphs: glyphs[chunk as usize * 250..(chunk as usize + 1) * 250].to_vec(),
+                },
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                clip: None,
+            });
+        }
+        gpu.set_deterministic_atlas(true);
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items,
+        })
+        .expect("10k glyphs gpu");
+        assert!(gpu.active_atlas_map_len() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES);
+        assert!(
+            gpu.active_atlas_map_bytes() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES
+        );
+    }
+
+    fn write_solid_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        bytes: &[u8],
+    ) -> wgpu::Texture {
+        let bpp = crate::common::texture_format_bpp(format);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ext-matrix-src"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let data = bytes.repeat(16);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * bpp),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    }
+
+    #[test]
+    fn external_texture_color_space_matrix_sdr_and_hdr_targets() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend};
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "external_texture_color_space_matrix_sdr_and_hdr_targets",
+        );
+        // 0.502 in sRGB ≈ 0.214 in linear sRGB.
+        // In linear P3, linear sRGB (0.214, 0, 0) ≈ (0.176, 0.007, 0.004).
+        let srgb_mid_red = [128u8, 0, 0, 255];
+        // f16(1.0) = 0x3c00, f16(0.0) = 0x0000
+        let mut p3_red_f16 = [0u8; 8];
+        p3_red_f16[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        p3_red_f16[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+
+        // SDR target matrix: *Srgb (linearized by HW -> re-encoded to sRGB) & Rgba16Float (P3 -> linear sRGB -> sRGB).
+        let mut sdr = super::GpuBackend::new(16, 16).expect("sdr");
+        let tex_srgb = write_solid_texture(
+            &sdr.device,
+            &sdr.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &srgb_mid_red,
+        );
+        let tex_p3 = write_solid_texture(
+            &sdr.device,
+            &sdr.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            &p3_red_f16,
+        );
+        let id_srgb = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        let id_p3 = NativeViewId {
+            index: 1,
+            generation: 1,
+        };
+        sdr.register_external_texture_import(id_srgb, &tex_srgb)
+            .unwrap();
+        sdr.register_external_texture_import(id_p3, &tex_p3)
+            .unwrap();
+        sdr.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: id_srgb,
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 16.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                }),
+                forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: id_p3,
+                    rect: Rect {
+                        x: 8.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 16.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                }),
+            ],
+        })
+        .unwrap();
+        let px = sdr.readback_rgba(None).unwrap();
+        let left = &px.rgba[(8 * 16 + 4) * 4..(8 * 16 + 4) * 4 + 4];
+        assert!(
+            left[0].abs_diff(128) <= 3 && left[1] <= 2,
+            "SDR target + *Srgb source must re-encode to ~128, got {left:?}"
+        );
+        let right = &px.rgba[(8 * 16 + 12) * 4..(8 * 16 + 12) * 4 + 4];
+        assert!(
+            right[0] >= 250 && right[1] <= 2,
+            "SDR target + P3 red f16 must map to red ~255, got {right:?}"
+        );
+
+        // HDR target matrix: Rgba8Unorm, *Srgb, Rgba16Float -> linear P3 + DualKawase tint linearization.
+        let mut hdr = super::GpuBackend::new_with_config(
+            16,
+            16,
+            super::GpuBackendConfig {
+                color_space: crate::gpu_window::ColorSpacePreference::HdrExtendedLinear,
+            },
+        )
+        .unwrap();
+        if hdr.hdr_target_format().is_none() {
+            return;
+        }
+        let h_unorm = write_solid_texture(
+            &hdr.device,
+            &hdr.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &srgb_mid_red,
+        );
+        let h_srgb = write_solid_texture(
+            &hdr.device,
+            &hdr.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &srgb_mid_red,
+        );
+        hdr.register_external_texture_import(
+            NativeViewId {
+                index: 0,
+                generation: 1,
+            },
+            &h_unorm,
+        )
+        .unwrap();
+        hdr.register_external_texture_import(
+            NativeViewId {
+                index: 1,
+                generation: 1,
+            },
+            &h_srgb,
+        )
+        .unwrap();
+        hdr.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: NativeViewId {
+                        index: 0,
+                        generation: 1,
+                    },
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 16.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                }),
+                forma_kernel::SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: NativeViewId {
+                        index: 1,
+                        generation: 1,
+                    },
+                    rect: Rect {
+                        x: 8.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 16.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                }),
+            ],
+        })
+        .unwrap();
+        let f32_px = hdr.readback_rgba_f32().unwrap();
+        let probe = hdr.external_texture_probe();
+        assert_eq!(
+            probe.read_pixels_calls, 1,
+            "readback_rgba_f32 must record readback counter"
+        );
+        let l_i = (8 * 16 + 4) * 4;
+        let r_i = (8 * 16 + 12) * 4;
+        assert!(
+            (f32_px[l_i] - 0.178).abs() < 0.02,
+            "HDR+Unorm expected ~0.178 linear P3 red, got {:?}",
+            &f32_px[l_i..l_i + 4]
+        );
+        assert!(
+            (f32_px[r_i] - f32_px[l_i]).abs() < 0.02,
+            "HDR+*Srgb must match HDR+Unorm: {:?} vs {:?}",
+            &f32_px[r_i..r_i + 4],
+            &f32_px[l_i..l_i + 4]
+        );
+
+        // DualKawase tint linearization on Rgba16Float: opaque sRGB 128 gray -> ~0.214 linear P3.
+        hdr.submit_frame(&RecordedSceneFrame {
+            frame_index: 2,
+            items: vec![forma_kernel::SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                radii: [0.0; 4],
+                sigma: 4.0,
+                tint: [128, 128, 128, 255],
+                clip: None,
+            }],
+        })
+        .unwrap();
+        let blur_px = hdr.readback_rgba_f32().unwrap();
+        let bi = (8 * 16 + 8) * 4;
+        assert!(
+            (blur_px[bi] - 0.214).abs() < 0.03,
+            "DualKawase tint on Rgba16Float must be linearized, got {:?}",
+            &blur_px[bi..bi + 4]
         );
     }
 }

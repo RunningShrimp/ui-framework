@@ -141,6 +141,17 @@ fn translate_scene_item(item: &SceneItem, dx: f32, dy: f32, clip: Option<Rect>) 
                 clip: merge_clip(*inner),
             }
         }
+        SceneItem::WideRect {
+            rect,
+            radii,
+            color,
+            clip: inner,
+        } => SceneItem::WideRect {
+            rect: shift_rect(*rect),
+            radii: *radii,
+            color: *color,
+            clip: merge_clip(*inner),
+        },
         SceneItem::NativeViewSlot(slot) => {
             // Preserve empty clip when ancestor clip is disjoint so hidden views never become unclipped.
             let merged_clip = match (slot.clip_rect.map(shift_rect), clip) {
@@ -376,6 +387,7 @@ fn scene_item_bounds(item: &SceneItem) -> Rect {
                 *clip,
             )
         }
+        SceneItem::WideRect { rect, clip, .. } => (*rect, *clip),
         SceneItem::NativeViewSlot(slot) => (slot.rect, slot.clip_rect),
         SceneItem::PushLayer { clip, .. } => (clip.map_or(empty, |c| c.rect), None),
         SceneItem::PopLayer => (empty, None),
@@ -1017,7 +1029,8 @@ fn count_render_batches(items: &[SceneItem]) -> u32 {
             | SceneItem::BoxShadow { clip, .. }
             | SceneItem::BackdropBlur { clip, .. }
             | SceneItem::Image { clip, .. }
-            | SceneItem::GlyphRun { clip, .. } => *clip,
+            | SceneItem::GlyphRun { clip, .. }
+            | SceneItem::WideRect { clip, .. } => *clip,
             SceneItem::NativeViewSlot(slot) => slot.clip_rect,
         };
         let key = (core::mem::discriminant(item), clip_bits(clip));
