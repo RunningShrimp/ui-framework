@@ -34,6 +34,7 @@ use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, Vie
 use forma_rust_dsl::widgets::{
     Badge, BadgeTone, Card, Chip, CodeView, Divider, SearchInput, Tabs, TreeNode, TreeView,
 };
+#[cfg(feature = "json-export")]
 use serde_json::{Value, json};
 
 use crate::addons::{
@@ -1032,7 +1033,7 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] if the endpoint is non-loopback or
     /// [`FormaError::InvalidOperation`] if the local endpoint is unreachable or returns invalid data.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
     pub fn attach_snapshot(&mut self) -> Result<String, FormaError> {
         use std::io::{BufReader, Write};
         use std::net::{TcpStream, ToSocketAddrs};
@@ -1289,6 +1290,7 @@ impl WorkbenchApp {
     }
 
     /// Export combined AX JSON containing both the self-hosted shell and the live preview.
+    #[cfg(feature = "json-export")]
     #[must_use]
     pub fn export_ax_json(&self) -> Value {
         let mut shell_nodes = Vec::new();
@@ -1325,6 +1327,7 @@ impl WorkbenchApp {
     }
 
     /// Export the recorded interactive action log as structured JSON.
+    #[cfg(feature = "json-export")]
     #[must_use]
     pub fn export_interaction_log(&self) -> Value {
         json!({
@@ -1459,7 +1462,7 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
             "wb:attach:snapshot" => {
                 let _ = self.attach_snapshot();
                 return Ok(true);
@@ -1746,12 +1749,12 @@ struct ShellRenderCtx<'a> {
     height: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 const ATTACH_JSONRPC_VERSION: &str = "2.0";
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 const MAX_ATTACH_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<String, FormaError> {
     use std::io::{BufRead as _, Read as _};
 
@@ -1778,7 +1781,7 @@ fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<Strin
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 fn decode_attach_reply(line: &str, expected_id: u64) -> Result<String, FormaError> {
     let trimmed = line.trim();
     let reply: Value = serde_json::from_str(trimmed).map_err(|e| FormaError::InvalidOperation {

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Wave 38 WP5 (SPEC-V4-03-R4): Reproducible Web <= 1.2 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
+# Wave 38 WP5 / Wave 47 Task 1 (SPEC-V5-06-R1, ADR-026):
+# Reproducible Web WASM size JSON report & dual budget gates (web-slim <= 1,192,755 B,
+# full demo <= 1,258,291 B under wasm-opt -O1 + gzip-9), mandatory COOP/COEP + Worker CDP E2E,
+# SceneDirect zero-CpuPixels-upload assertions, and forma-ts test gate.
 #
 # Preconditions: wasm32-unknown-unknown Rust target, wasm-bindgen, wasm-opt (PATH or Homebrew),
 # python3, node >= 22, npm, and Chrome/Chromium (CHROME_BIN or standard path).
@@ -9,10 +12,13 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-MAX_GZ_BYTES=1258291 # 1.2 MiB (SPEC-V4-03-R4: wasm-opt -O1 wasm + JS glue gzip-9)
+MAX_GZ_BYTES=1258291 # 1.2 MiB full Workbench demo ceiling (ADR-026: NEVER loosened)
+TARGET_HEADROOM_GZ_BYTES=1192755 # >= 64 KiB headroom below 1.2 MiB for web-slim core runtime
+SIZE_REPORT_PATH="${WASM_SIZE_REPORT_PATH:-$TARGET_DIR/wasm-size-report.json}"
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-e2e.XXXXXX")
 SERVER_PID=""
+COOP_SERVER_PID=""
 CHROME_PID=""
 
 step() { echo "[web-e2e] $*"; }
@@ -26,14 +32,23 @@ stop_chrome() {
   fi
 }
 
-cleanup() {
-  local status=$?
-  stop_chrome
+stop_servers() {
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
   fi
+  if [[ -n "$COOP_SERVER_PID" ]]; then
+    kill "$COOP_SERVER_PID" >/dev/null 2>&1 || true
+    wait "$COOP_SERVER_PID" 2>/dev/null || true
+    COOP_SERVER_PID=""
+  fi
+}
+
+cleanup() {
+  local status=$?
+  stop_chrome
+  stop_servers
   if [[ "$status" -ne 0 && -f "$WORK/chrome.log" ]]; then
     echo "--- chrome.log ---" >&2
     tail -n 60 "$WORK/chrome.log" >&2 || true
@@ -82,6 +97,25 @@ launch_chrome() {
   CHROME_PID=$!
   wait_for_url "http://127.0.0.1:${cdp_port}/json/version" "Chrome CDP (${cdp_port})"
 }
+
+run_wasm_opt_o1() {
+  local in_wasm="$1"
+  local out_wasm="$2"
+  "$WASM_OPT" -O1 \
+    --converge \
+    --low-memory-unused \
+    --strip-debug \
+    --strip-producers \
+    --enable-bulk-memory-opt \
+    --enable-nontrapping-float-to-int \
+    --enable-sign-ext \
+    --enable-mutable-globals \
+    --enable-reference-types \
+    --enable-multivalue \
+    -o "$out_wasm" \
+    "$in_wasm"
+}
+
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -121,73 +155,172 @@ command -v npm >/dev/null 2>&1 || die "npm not found"
 
 cd "$REPO_ROOT"
 
-# ── 1. Verify reachable wasm32 graph excludes png & forma-syntax, then build release-small ──
-step "1/5 check wasm32 reachable graph excludes png & forma-syntax, build forma-shell-web-demo (release-small)"
-# Use `cargo tree -p` (per-package feature resolution matching `cargo build -p`); workspace
-# `cargo metadata` unifies `forma-workbench`'s desktop default features (`png`, `full-showcase`).
-REACHABLE_TREE=$(cargo tree --locked -p forma-shell-web-demo --target wasm32-unknown-unknown -e normal,build --prefix none --format '{p}' | sort -u)
+# ── 1. Verify reachable wasm32 feature graphs exclude forbidden crates & embedded font features ──
+step "1/6 check wasm32 feature graphs exclude png, forma-syntax, embedded-latin-font, embedded-cjk-font"
+FULL_FEAT_TREE=$(cargo tree --locked -p forma-shell-web-demo --target wasm32-unknown-unknown -e normal,build,features --prefix none --format '{p} {f}' | sort -u)
 for forbidden in png forma-syntax; do
-  if printf '%s\n' "$REACHABLE_TREE" | grep -q "^${forbidden} v"; then
-    die "forbidden crate reachable in wasm32 graph: $forbidden"
+  if printf '%s\n' "$FULL_FEAT_TREE" | grep -q "^${forbidden} v"; then
+    die "forbidden crate reachable in full_demo wasm32 graph: $forbidden"
   fi
 done
-REACHABLE_CRATES=$(printf '%s\n' "$REACHABLE_TREE" | wc -l | tr -d ' ')
-step "graph check PASS: png and forma-syntax excluded (${REACHABLE_CRATES} reachable wasm32 crates)"
+for forbidden_feat in embedded-latin-font embedded-cjk-font; do
+  if printf '%s\n' "$FULL_FEAT_TREE" | grep -qE "(^|[, ])${forbidden_feat}([, ]|$)"; then
+    die "forbidden embedded font feature enabled in full_demo wasm32 graph: $forbidden_feat"
+  fi
+done
+FULL_CRATES=$(printf '%s\n' "$FULL_FEAT_TREE" | wc -l | tr -d ' ')
+
+SLIM_FEAT_TREE=$(cargo tree --locked -p forma-shell-web-demo --no-default-features --features web-slim-probe --target wasm32-unknown-unknown -e normal,build,features --prefix none --format '{p} {f}' | sort -u)
+for forbidden in png forma-syntax forma-workbench serde_json; do
+  if printf '%s\n' "$SLIM_FEAT_TREE" | grep -q "^${forbidden} v"; then
+    die "forbidden crate reachable in web-slim wasm32 graph: $forbidden"
+  fi
+done
+for forbidden_feat in embedded-latin-font embedded-cjk-font; do
+  if printf '%s\n' "$SLIM_FEAT_TREE" | grep -qE "(^|[, ])${forbidden_feat}([, ]|$)"; then
+    die "forbidden embedded font feature enabled in web-slim wasm32 graph: $forbidden_feat"
+  fi
+done
+SLIM_CRATES=$(printf '%s\n' "$SLIM_FEAT_TREE" | wc -l | tr -d ' ')
+step "graph checks PASS: full_demo=${FULL_CRATES} entries, web_slim=${SLIM_CRATES} entries (zero embedded fonts)"
+
+cargo build -p forma-shell-web-demo --example web_slim_probe --no-default-features --features web-slim-probe --profile release-small --target wasm32-unknown-unknown
 cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
 
-RAW_WASM_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
-[[ -f "$RAW_WASM_IN" ]] || die "built wasm missing: $RAW_WASM_IN"
+SLIM_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/examples/web_slim_probe.wasm"
+FULL_RAW_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
+[[ -f "$SLIM_RAW_IN" ]] || die "built web-slim wasm missing: $SLIM_RAW_IN"
+[[ -f "$FULL_RAW_IN" ]] || die "built full_demo wasm missing: $FULL_RAW_IN"
 
-step "2/5 wasm-bindgen + wasm-opt -O1 + gzip -9 budget (<= $MAX_GZ_BYTES bytes / 1.2 MiB)"
-mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
-"$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
+# ── 2. wasm-bindgen + wasm-opt -O1 + gzip-9 dual budget & JSON report (ADR-026) ──
+step "2/6 wasm-bindgen + wasm-opt -O1 + gzip-9 dual budgets (web-slim <= $TARGET_HEADROOM_GZ_BYTES, full_demo <= $MAX_GZ_BYTES)"
+mkdir -p "$WORK/slim-pkg" "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
+"$WASM_BINDGEN" --target web --out-dir "$WORK/slim-pkg" "$SLIM_RAW_IN"
+"$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$FULL_RAW_IN"
+
+SLIM_BG_WASM="$WORK/slim-pkg/web_slim_probe_bg.wasm"
+SLIM_BG_JS="$WORK/slim-pkg/web_slim_probe.js"
+SLIM_OPT_WASM="$WORK/web_slim_probe_opt.wasm"
+run_wasm_opt_o1 "$SLIM_BG_WASM" "$SLIM_OPT_WASM"
 
 BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
 BG_JS="$WORK/pkg/forma_shell_web_demo.js"
 OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
-[[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
-[[ -f "$BG_JS" ]] || die "wasm-bindgen JS glue missing: $BG_JS"
+run_wasm_opt_o1 "$BG_WASM" "$OPT_WASM"
 
-"$WASM_OPT" -O1 \
-  --low-memory-unused \
-  --strip-debug \
-  --strip-producers \
-  --enable-bulk-memory-opt \
-  --enable-nontrapping-float-to-int \
-  --enable-sign-ext \
-  --enable-mutable-globals \
-  --enable-reference-types \
-  --enable-multivalue \
-  -o "$OPT_WASM" \
-  "$BG_WASM"
+GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+mkdir -p "$(dirname "$SIZE_REPORT_PATH")"
+python3 - "$GIT_COMMIT" "$SLIM_RAW_IN" "$SLIM_BG_WASM" "$SLIM_OPT_WASM" "$SLIM_BG_JS" "$SLIM_CRATES" "$FULL_RAW_IN" "$BG_WASM" "$OPT_WASM" "$BG_JS" "$FULL_CRATES" "$MAX_GZ_BYTES" "$TARGET_HEADROOM_GZ_BYTES" "$SIZE_REPORT_PATH" <<'PY'
+import gzip, json, sys
+from pathlib import Path
 
-RAW_IN_BYTES=$(wc -c < "$RAW_WASM_IN" | tr -d ' ')
-RAW_IN_GZ9=$(gzip -9 -c "$RAW_WASM_IN" | wc -c | tr -d ' ')
-BG_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
-BG_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
-OPT_BYTES=$(wc -c < "$OPT_WASM" | tr -d ' ')
-OPT_GZ9=$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d ' ')
-JS_BYTES=$(wc -c < "$BG_JS" | tr -d ' ')
-JS_GZ9=$(gzip -9 -c "$BG_JS" | wc -c | tr -d ' ')
-TOTAL_GZ9=$((OPT_GZ9 + JS_GZ9))
-CONCAT_GZ9=$(gzip -9 -c "$OPT_WASM" "$BG_JS" | wc -c | tr -d ' ')
-OPT_HEADROOM=$((MAX_GZ_BYTES - TOTAL_GZ9))
+(
+    commit,
+    slim_raw, slim_bg, slim_opt, slim_js, slim_crates,
+    full_raw, full_bg, full_opt, full_js, full_crates,
+    max_gz, target_headroom, out_path,
+) = sys.argv[1:]
+max_gz = int(max_gz)
+target_headroom = int(target_headroom)
 
-step "wasm sizes: raw_in=${RAW_IN_BYTES} B (gz9=${RAW_IN_GZ9} B); bindgen=${BG_BYTES} B (gz9=${BG_GZ9} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B); js=${JS_BYTES} B (gz9=${JS_GZ9} B); total_gz9=${TOTAL_GZ9} B; concat_gz9=${CONCAT_GZ9} B; headroom=${OPT_HEADROOM} B (limit=${MAX_GZ_BYTES} B)"
-if (( TOTAL_GZ9 > MAX_GZ_BYTES )); then
-  die "total_gz9 (opt_wasm + js = $TOTAL_GZ9) > $MAX_GZ_BYTES (1.2 MiB)"
-fi
+def gz9(path: str) -> int:
+    return len(gzip.compress(Path(path).read_bytes(), compresslevel=9))
 
-# Serve the optimized artifact to Chrome.
+def raw(path: str) -> int:
+    return Path(path).stat().st_size
+
+def wasm_sections(path: str) -> dict:
+    data = Path(path).read_bytes()
+    code_raw = 0
+    data_raw = 0
+    if data[:4] == b"\x00asm":
+        pos = 8
+        n = len(data)
+        while pos < n:
+            sec_id = data[pos]; pos += 1
+            size = 0; shift = 0
+            while pos < n:
+                b = data[pos]; pos += 1
+                size |= (b & 0x7F) << shift
+                if (b & 0x80) == 0:
+                    break
+                shift += 7
+            if sec_id == 10:
+                code_raw += size
+            elif sec_id == 11:
+                data_raw += size
+            pos += size
+    return {"code_raw": code_raw, "data_raw": data_raw}
+
+def measure(raw_p, bg_p, opt_p, js_p, crates, ceiling):
+    opt_gz = gz9(opt_p)
+    js_gz = gz9(js_p)
+    total = opt_gz + js_gz
+    concat = len(gzip.compress(Path(opt_p).read_bytes() + Path(js_p).read_bytes(), compresslevel=9))
+    return {
+        "reachable_entries": int(crates),
+        "raw_in_bytes": raw(raw_p),
+        "raw_in_gz9": gz9(raw_p),
+        "bindgen_wasm_bytes": raw(bg_p),
+        "bindgen_wasm_gz9": gz9(bg_p),
+        "opt_wasm_bytes": raw(opt_p),
+        "opt_wasm_gz9": opt_gz,
+        "js_glue_bytes": raw(js_p),
+        "js_glue_gz9": js_gz,
+        "total_gz9": total,
+        "concat_gz9": concat,
+        "ceiling_gz9": ceiling,
+        "headroom_bytes": ceiling - total,
+        "pass": total <= ceiling,
+        "sections": wasm_sections(raw_p),
+    }
+
+slim_m = measure(slim_raw, slim_bg, slim_opt, slim_js, slim_crates, target_headroom)
+full_m = measure(full_raw, full_bg, full_opt, full_js, full_crates, max_gz)
+report = {
+    "commit": commit,
+    "target": "wasm32-unknown-unknown",
+    "profile": "release-small",
+    "wasm_opt_level": "-O1",
+    "budget_ceiling_gz9": max_gz,
+    "target_headroom_gz9": target_headroom,
+    "embedded_fonts_in_wasm": False,
+    "web_slim": slim_m,
+    "full_demo": full_m,
+    # Flat top-level aliases matching historical single-binary consumers.
+    "reachable_crates": full_m["reachable_entries"],
+    "raw_in_bytes": full_m["raw_in_bytes"],
+    "raw_in_gz9": full_m["raw_in_gz9"],
+    "bindgen_wasm_bytes": full_m["bindgen_wasm_bytes"],
+    "bindgen_wasm_gz9": full_m["bindgen_wasm_gz9"],
+    "opt_wasm_bytes": full_m["opt_wasm_bytes"],
+    "opt_wasm_gz9": full_m["opt_wasm_gz9"],
+    "js_glue_bytes": full_m["js_glue_bytes"],
+    "js_glue_gz9": full_m["js_glue_gz9"],
+    "total_gz9": full_m["total_gz9"],
+    "concat_gz9": full_m["concat_gz9"],
+    "headroom_bytes": full_m["headroom_bytes"],
+    "sections": full_m["sections"],
+}
+text = json.dumps(report, indent=2) + "\n"
+Path(out_path).write_text(text, encoding="utf-8")
+print(f"[web-e2e] wasm-size-report ({out_path}):\n{text}", end="")
+if not slim_m["pass"]:
+    sys.stderr.write(f"[web-e2e] FAIL: web_slim total_gz9={slim_m['total_gz9']} > {target_headroom}\n")
+    sys.exit(1)
+if not full_m["pass"]:
+    sys.stderr.write(f"[web-e2e] FAIL: full_demo total_gz9={full_m['total_gz9']} > {max_gz}\n")
+    sys.exit(1)
+PY
+
 cp "$OPT_WASM" "$BG_WASM"
 cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
 cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
 
-# ── 2. Start local static server + headless Chrome Pass 1 (WebGPU/WebGL2, DPR=1) ──
-step "3/5 launch static server & headless Chrome pass 1 (webgpu,webgl2 @ DPR=1)"
+# ── 3. Pass 1: plain static server (no COOP/COEP) + headless Chrome (webgpu,webgl2 @ DPR=1) ──
+step "3/6 launch plain static server & Chrome pass 1 (webgpu,webgl2 @ DPR=1, no COOP/COEP)"
 HTTP_PORT=$(alloc_port)
 CDP_PORT=$(alloc_port)
-
 python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
 SERVER_PID=$!
 wait_for_url "http://127.0.0.1:${HTTP_PORT}/index.html" "static server"
@@ -198,8 +331,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 fi
 launch_chrome "$WORK/chrome-profile" "$CDP_PORT" ${GPU_CHROME_FLAGS[@]+"${GPU_CHROME_FLAGS[@]}"}
 
-# ── 3. Run existing CDP E2E (Pass 1) + extra font/hash/console assertions ──
-step "4/5 run tests/e2e/e2e.mjs pass 1 (EXPECT_BACKEND=webgpu,webgl2, E2E_DPR=1) + CDP hardening/hash/console checks"
+step "4/6 run tests/e2e/e2e.mjs pass 1 + hardening/hash/console/worker smoke checks"
 E2E_OUT=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
   CDP_PORT="$CDP_PORT" \
   E2E_DPR=1 \
@@ -208,11 +340,31 @@ E2E_OUT=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.
 echo "$E2E_OUT"
 echo "$E2E_OUT" | grep -q "E2E PASS" || die "pass 1 tests/e2e/e2e.mjs did not print E2E PASS"
 
-HTTP_PORT="$HTTP_PORT" CDP_PORT="$CDP_PORT" node --input-type=module <<'JS'
+# ── Mandatory COOP/COEP server for Pass 1b ──
+COOP_PORT=$(alloc_port)
+python3 - "$COOP_PORT" "$WORK" <<'PY' >/dev/null 2>&1 &
+import functools, http.server, sys
+port, directory = int(sys.argv[1]), sys.argv[2]
+class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        super().end_headers()
+    def log_message(self, fmt, *args):
+        pass
+handler = functools.partial(CoopCoepHandler, directory=directory)
+http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
+PY
+COOP_SERVER_PID=$!
+wait_for_url "http://127.0.0.1:${COOP_PORT}/index.html" "COOP/COEP server"
+
+HTTP_PORT="$HTTP_PORT" COOP_PORT="$COOP_PORT" CDP_PORT="$CDP_PORT" node --input-type=module <<'JS'
 const httpPort = Number(process.env.HTTP_PORT);
+const coopPort = Number(process.env.COOP_PORT);
 const cdpPort = Number(process.env.CDP_PORT);
 const timeoutMs = 20000;
 const baseUrl = `http://127.0.0.1:${httpPort}`;
+const coopUrl = `http://127.0.0.1:${coopPort}`;
 
 let ws;
 let nextId = 1;
@@ -329,14 +481,64 @@ try {
     }
   };
 
-  // A) Bare `/` without `?font=` must not fetch ./fonts/NotoSans-Regular.ttf or log 404/errors.
+  // A) Bare `/` without COOP/COEP: zero errors + worker smoke tests.
   const bare = await openTrackedTab(`${baseUrl}/`);
-  await sleep(400);
+  await sleep(300);
+  const wStatus = await evaluate(bare.sessionId, "JSON.parse(window.__forma.debug_worker_status())");
+  assert(wStatus.cross_origin_isolated === false, `expected cross_origin_isolated=false, got ${JSON.stringify(wStatus)}`);
+  assert(wStatus.shared_array_buffer === false, `expected shared_array_buffer=false, got ${JSON.stringify(wStatus)}`);
+  assert(
+    wStatus.capability === "message-workers-only",
+    `expected message-workers-only on plain server, got ${JSON.stringify(wStatus)}`,
+  );
+  const shmReject = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      const t0 = performance.now();
+      try { await window.__forma.debug_worker_smoke("shared_memory"); return { ok: true, ms: performance.now() - t0 }; }
+      catch (e) { return { ok: false, ms: performance.now() - t0, err: String(e) }; }
+    })()`,
+  );
+  assert(
+    shmReject.ok === false && shmReject.ms < 200 && shmReject.err.includes("missing-coop-coep"),
+    `expected immediate missing-coop-coep rejection, got ${JSON.stringify(shmReject)}`,
+  );
+  const echoRes = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      const bytes = await window.__forma.debug_worker_smoke("echo");
+      return new TextDecoder().decode(bytes);
+    })()`,
+  );
+  assert(echoRes === "forma-ok", `expected worker echo 'forma-ok', got ${JSON.stringify(echoRes)}`);
+  const panicRes = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      try { await window.__forma.debug_worker_smoke("panic"); return { ok: true }; }
+      catch (e) { return { ok: false, err: String(e) }; }
+    })()`,
+  );
+  assert(
+    panicRes.ok === false && panicRes.err.includes("panic_test"),
+    `expected worker panic_test error propagation, got ${JSON.stringify(panicRes)}`,
+  );
+  const cancelRes = await evaluate(
+    bare.sessionId,
+    `(async () => {
+      const t0 = performance.now();
+      const val = await window.__forma.debug_worker_smoke("cancel");
+      return { val, ms: performance.now() - t0 };
+    })()`,
+  );
+  assert(
+    cancelRes.val === "cancelled" && cancelRes.ms < 2000,
+    `expected cancelled within 2s, got ${JSON.stringify(cancelRes)}`,
+  );
   assertClean("bare /", bare.bucket);
   await send("Target.closeTarget", { targetId: bare.targetId });
-  console.log("PASS bare / (0 console errors, 0 pageerrors, 0 HTTP>=400)");
+  console.log(`PASS worker (no COOP/COEP): status=${wStatus.capability} shm_reject_ms=${shmReject.ms.toFixed(1)} echo=${echoRes} panic=propagated cancel=${cancelRes.val}`);
 
-  // B) Font loader hardening on `/?font=./fonts/NotoSans-Regular.ttf`.
+  // B) Font loader hardening.
   const fontTab = await openTrackedTab(`${baseUrl}/?font=./fonts/NotoSans-Regular.ttf`);
   const sameOriginOk = await evaluate(fontTab.sessionId, "window.formaLoadFont('./fonts/NotoSans-Regular.ttf')");
   assert(sameOriginOk === true, `same-origin formaLoadFont expected true, got ${sameOriginOk}`);
@@ -349,7 +551,7 @@ try {
   await send("Target.closeTarget", { targetId: fontTab.targetId });
   console.log("PASS formaLoadFont hardening (same-origin=true, https-cross-origin=false, data=false)");
 
-  // C) `#case=selection-controls` canonicalizes and produces 0 rebuilds over 700ms.
+  // C) `#case=selection-controls` canonicalization & 0 rebuilds.
   const hashTab = await openTrackedTab(`${baseUrl}/#case=selection-controls`);
   await waitFor(
     hashTab.sessionId,
@@ -373,6 +575,29 @@ try {
   assertClean("#case=selection-controls", hashTab.bucket);
   await send("Target.closeTarget", { targetId: hashTab.targetId });
   console.log(`PASS #case=selection-controls canonical=${afterStats.hash} rebuilds_700ms=${rebuildDelta} console_errors=0 pageerrors=0`);
+
+  // D) Mandatory Pass 1b: COOP/COEP server proves cross_origin_isolated=true && shared_array_buffer=true.
+  const coopTab = await openTrackedTab(`${coopUrl}/`);
+  const coopStatus = await evaluate(coopTab.sessionId, "JSON.parse(window.__forma.debug_worker_status())");
+  assert(
+    coopStatus.cross_origin_isolated === true && coopStatus.shared_array_buffer === true,
+    `Pass 1b COOP/COEP expected cross_origin_isolated=true & shared_array_buffer=true, got ${JSON.stringify(coopStatus)}`,
+  );
+  assert(
+    coopStatus.capability === "shared-memory-workers",
+    `Pass 1b expected shared-memory-workers, got ${JSON.stringify(coopStatus)}`,
+  );
+  const shmOk = await evaluate(
+    coopTab.sessionId,
+    `(async () => {
+      const bytes = await window.__forma.debug_worker_smoke("shared_memory");
+      return new TextDecoder().decode(bytes);
+    })()`,
+  );
+  assert(shmOk === "shm-ok", `Pass 1b shared_memory smoke expected 'shm-ok', got ${JSON.stringify(shmOk)}`);
+  assertClean("pass 1b COOP/COEP", coopTab.bucket);
+  await send("Target.closeTarget", { targetId: coopTab.targetId });
+  console.log(`PASS Pass 1b COOP/COEP cross_origin_isolated=${coopStatus.cross_origin_isolated} shared_array_buffer=${coopStatus.shared_array_buffer} capability=${coopStatus.capability}`);
 } finally {
   ws?.close();
 }
@@ -380,8 +605,8 @@ JS
 
 stop_chrome
 
-# ── 3b. Pass 2: forced Canvas2d fallback at E2E_DPR=2 (fresh profile & CDP port) ──
-step "4b/5 run tests/e2e/e2e.mjs pass 2 (EXPECT_BACKEND=canvas2d, E2E_DPR=2)"
+# ── 5. Pass 2: forced Canvas2d fallback at E2E_DPR=2 ──
+step "5/6 run tests/e2e/e2e.mjs pass 2 (EXPECT_BACKEND=canvas2d, E2E_DPR=2)"
 CDP_PORT_2=$(alloc_port)
 launch_chrome "$WORK/chrome-profile-2" "$CDP_PORT_2" --disable-gpu --disable-webgl --disable-webgl2
 E2E_OUT_2=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
@@ -393,8 +618,8 @@ echo "$E2E_OUT_2"
 echo "$E2E_OUT_2" | grep -q "E2E PASS" || die "pass 2 tests/e2e/e2e.mjs did not print E2E PASS"
 stop_chrome
 
-# ── 4. Run packages/forma-ts tests ──
-step "5/5 npm --prefix packages/forma-ts test"
+# ── 6. Run packages/forma-ts tests ──
+step "6/6 npm --prefix packages/forma-ts test"
 npm --prefix "$REPO_ROOT/packages/forma-ts" test
 
 step "PASS"

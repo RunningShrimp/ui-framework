@@ -1,14 +1,15 @@
 //! Deterministic glyph atlas key ordering, preheating, and snapshots (`SPEC-V4-06-R3`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use forma_kernel::{FormaError, RecordedSceneFrame, SceneItem};
 use vello_cpu::{
-    Glyph, PixelFormat, Pixmap, RasterizerSettings, RenderMode, ResetOptions, Resources,
-    TargetInit, color::AlphaColor, kurbo::Affine, peniko::FontData,
+    Glyph, PixelFormat, Pixmap, RasterizerSettings, RenderContext, RenderMode, ResetOptions,
+    Resources, TargetInit, color::AlphaColor, kurbo::Affine, peniko::FontData,
 };
 
-use crate::cache::ByteBudgetLru;
+use crate::cache::{ByteBudgetLru, DEFAULT_FONT_CACHE_BUDGET_BYTES};
 use crate::common;
 use crate::cpu_backend::{CachedFont, make_render_context};
 
@@ -411,6 +412,230 @@ pub(crate) fn build_snapshot(
     })
 }
 
+/// Tightly trimmed straight-RGBA8 rasterization of one glyph (`SPEC-V5-06-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterizedGlyphCell {
+    /// Trimmed pixel width (`0` for whitespace/empty glyphs).
+    pub width: u16,
+    /// Trimmed pixel height (`0` for whitespace/empty glyphs).
+    pub height: u16,
+    /// Horizontal offset from `(glyph_x.floor(), glyph_y.floor())` to cell top-left (px).
+    pub offset_x: i16,
+    /// Vertical offset from `(glyph_x.floor(), glyph_y.floor())` to cell top-left (px).
+    pub offset_y: i16,
+    /// Straight RGBA8 bytes (`width * height * 4`); empty when `width == 0 || height == 0`.
+    pub rgba: Vec<u8>,
+}
+
+/// Reusable single-glyph cell rasterizer for GPU glyph atlases (`SPEC-V5-06-R1`).
+pub struct GlyphCellRasterizer {
+    fonts: ByteBudgetLru<u64, CachedFont>,
+    resources: Resources,
+    ctx: RenderContext,
+    pixmap: Pixmap,
+}
+
+impl Default for GlyphCellRasterizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlyphCellRasterizer {
+    /// Construct a rasterizer with bounded font cache budget (`DEFAULT_FONT_CACHE_BUDGET_BYTES`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
+            resources: Resources::new(),
+            ctx: make_render_context(16, 16, 0),
+            pixmap: Pixmap::new(16, 16),
+        }
+    }
+
+    /// Register or replace SFNT/TTC bytes for `font_id`.
+    ///
+    /// Matches [`crate::CpuBackend::register_font_bytes`]: rejects `font_id == 0` and invalid
+    /// font headers, short-circuits via `Arc::ptr_eq` when identical bytes are re-submitted,
+    /// and returns `Ok(true)` iff an existing `font_id` was replaced with different bytes
+    /// (signalling callers to invalidate cached atlas entries).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `font_id == 0` or `bytes` fails font validation.
+    pub fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: Arc<[u8]>,
+    ) -> Result<bool, FormaError> {
+        if font_id == 0 || !common::is_valid_font_bytes(&bytes, 0) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("invalid font bytes for font_id={font_id}"),
+            });
+        }
+        let replaced = match self.fonts.get(&font_id) {
+            Some(existing) if Arc::ptr_eq(&existing.bytes, &bytes) => return Ok(false),
+            Some(_) => true,
+            None => false,
+        };
+        let blob = common::shared_blob(&bytes);
+        let len = bytes.len();
+        let _ = self
+            .fonts
+            .insert_with_bytes(font_id, CachedFont { bytes, blob }, len);
+        Ok(replaced)
+    }
+
+    /// Returns `true` iff `font_id` is currently registered.
+    #[must_use]
+    pub fn has_font(&self, font_id: u64) -> bool {
+        self.fonts.peek(&font_id).is_some()
+    }
+
+    /// Rasterize one glyph into a trimmed straight-RGBA8 cell.
+    ///
+    /// Outline glyphs (`is_color == false`) render in opaque white `[255, 255, 255, 255]`
+    /// so all colors share one atlas slot and tinting happens in the GPU fragment shader.
+    /// Color glyphs (`is_color == true`) use `tint_rgba` RGB with opaque alpha so callers
+    /// apply opacity once in the fragment shader without double-multiplying alpha.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for missing font, invalid index, or non-finite/non-positive `font_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize(
+        &mut self,
+        font_id: u64,
+        font_index: u32,
+        glyph_id: u32,
+        font_size: f32,
+        subpixel_x: u8,
+        variations: &[(u32, f32)],
+        is_color: bool,
+        tint_rgba: [u8; 4],
+    ) -> Result<RasterizedGlyphCell, FormaError> {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("invalid glyph font_size={font_size}"),
+            });
+        }
+        let cached_font = self
+            .fonts
+            .get(&font_id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("font_id={font_id} not registered"),
+            })?;
+        if !common::is_valid_font_bytes(&cached_font.bytes, font_index) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("invalid font_index={font_index} for font_id={font_id}"),
+            });
+        }
+        let effective_size = font_size.min(MAX_CACHED_FONT_SIZE);
+        let side = effective_size.ceil().clamp(4.0, 256.0) as u16;
+        let pad = 2u16;
+        let origin_x_i = (side / 4).max(pad) as i16;
+        let origin_y_i = (f32::from(side) * 1.25).ceil().clamp(4.0, 320.0) as i16;
+        let cell_w = side.saturating_mul(2).saturating_add(origin_x_i as u16);
+        let cell_h = (side.saturating_mul(7) / 4).saturating_add(pad * 2);
+
+        if self.pixmap.width() != cell_w || self.pixmap.height() != cell_h {
+            self.pixmap.resize(cell_w, cell_h);
+        }
+        self.ctx.reset_with(ResetOptions {
+            size: Some((cell_w, cell_h)),
+            shrink: false,
+        });
+        let font = FontData::new(cached_font.blob.clone(), font_index);
+        let subpixel_offset = if is_color {
+            0.0
+        } else {
+            f32::from(subpixel_x.min(3)) * 0.25
+        };
+        let paint_rgba = if is_color {
+            [tint_rgba[0], tint_rgba[1], tint_rgba[2], 255]
+        } else {
+            [255, 255, 255, 255]
+        };
+        let coords = common::to_normalized_coords(variations);
+        self.ctx.set_paint(common::to_color(paint_rgba));
+        let _ = self
+            .ctx
+            .glyph_run(&mut self.resources, &font)
+            .font_size(effective_size)
+            .atlas_cache(false)
+            .normalized_coords(&coords)
+            .fill_glyphs(std::iter::once(Glyph {
+                id: glyph_id,
+                x: f32::from(origin_x_i) + subpixel_offset,
+                y: f32::from(origin_y_i),
+            }));
+        self.ctx.flush();
+        self.ctx.render_with(
+            &mut self.pixmap,
+            &mut self.resources,
+            RasterizerSettings {
+                render_mode: RenderMode::OptimizeSpeed,
+                target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
+                pixel_format: PixelFormat::Rgba8,
+                offset: (0, 0),
+            },
+        );
+
+        let src = self.pixmap.data_as_u8_slice();
+        let stride_px = usize::from(cell_w);
+        let height_px = usize::from(cell_h);
+        let mut min_x = stride_px;
+        let mut min_y = height_px;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut found = false;
+
+        for y in 0..height_px {
+            for x in 0..stride_px {
+                let a = src[(y * stride_px + x) * 4 + 3];
+                if a > 0 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if !found {
+            return Ok(RasterizedGlyphCell {
+                width: 0,
+                height: 0,
+                offset_x: 0,
+                offset_y: 0,
+                rgba: Vec::new(),
+            });
+        }
+        let out_w = (max_x - min_x + 1) as u16;
+        let out_h = (max_y - min_y + 1) as u16;
+        let mut rgba = Vec::with_capacity(usize::from(out_w) * usize::from(out_h) * 4);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let si = (y * stride_px + x) * 4;
+                let a = src[si + 3];
+                if a == 255 {
+                    rgba.extend_from_slice(&src[si..si + 4]);
+                } else if a > 0 {
+                    let (r, g, b) = common::unpremultiply(src[si], src[si + 1], src[si + 2], a);
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        Ok(RasterizedGlyphCell {
+            width: out_w,
+            height: out_h,
+            offset_x: min_x as i16 - origin_x_i,
+            offset_y: min_y as i16 - origin_y_i,
+            rgba,
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -627,6 +852,92 @@ mod tests {
         // Zero-dimension snapshot must return FormaError::InvalidOperation.
         assert!(matches!(
             backend_1.glyph_atlas_snapshot(0, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn glyph_cell_rasterizer_trims_ink_skips_whitespace_handles_colr_and_replaces_font() {
+        let noto: Arc<[u8]> = Arc::from(NOTO_SANS_TTF);
+        let colr: Arc<[u8]> = Arc::from(crate::cpu_backend::build_test_colr_font());
+        let mut rast = GlyphCellRasterizer::new();
+
+        // font_id == 0 and invalid bytes must fail like CpuBackend::register_font_bytes.
+        assert!(matches!(
+            rast.register_font_bytes(0, Arc::clone(&noto)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            rast.register_font_bytes(1, Arc::from(&b"not-a-font"[..])),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // Initial registration returns Ok(false); identical Arc short-circuits Ok(false).
+        assert!(!rast.register_font_bytes(1, Arc::clone(&noto)).unwrap());
+        assert!(rast.has_font(1));
+        assert!(!rast.register_font_bytes(1, Arc::clone(&noto)).unwrap());
+
+        // Replacing existing font_id with different valid bytes returns Ok(true).
+        assert!(rast.register_font_bytes(1, Arc::clone(&colr)).unwrap());
+        // Restore Noto under id=1 and COLR under id=2 for rasterization checks.
+        assert!(rast.register_font_bytes(1, Arc::clone(&noto)).unwrap());
+        assert!(!rast.register_font_bytes(2, Arc::clone(&colr)).unwrap());
+
+        // Outline glyph 'A' (glyph_id 36 in NotoSans-Regular) trims to non-empty white RGB cell.
+        let a_cell = rast
+            .rasterize(1, 0, 36, 20.0, 1, &[], false, [20, 40, 200, 255])
+            .unwrap();
+        assert!(a_cell.width > 0 && a_cell.height > 0);
+        assert_eq!(
+            a_cell.rgba.len(),
+            usize::from(a_cell.width) * usize::from(a_cell.height) * 4
+        );
+        let mut saw_white_ink = false;
+        for &px in a_cell.rgba.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!([px[0], px[1], px[2]], [255, 255, 255]);
+                saw_white_ink = true;
+            }
+        }
+        assert!(
+            saw_white_ink,
+            "expected opaque white outline pixels for 'A'"
+        );
+
+        // Whitespace glyph ' ' (glyph_id 3 in NotoSans-Regular) returns empty 0x0 cell.
+        let space_cell = rast
+            .rasterize(1, 0, 3, 20.0, 0, &[], false, [0, 0, 0, 255])
+            .unwrap();
+        assert_eq!(space_cell.width, 0);
+        assert_eq!(space_cell.height, 0);
+        assert!(space_cell.rgba.is_empty());
+
+        // COLR emoji preserves non-white color.
+        let colr_cell = rast
+            .rasterize(2, 0, 1, 28.0, 0, &[], true, [200, 60, 40, 180])
+            .unwrap();
+        assert!(colr_cell.width > 0 && colr_cell.height > 0);
+        assert!(
+            colr_cell
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0 && [px[0], px[1], px[2]] != [255, 255, 255]),
+            "expected non-white COLR pixels"
+        );
+
+        // Missing font_id and non-finite / non-positive sizes return InvalidOperation.
+        assert!(matches!(
+            rast.rasterize(999, 0, 36, 16.0, 0, &[], false, [0, 0, 0, 255]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            rast.rasterize(1, 0, 36, f32::NAN, 0, &[], false, [0, 0, 0, 255]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            rast.rasterize(1, 0, 36, 0.0, 0, &[], false, [0, 0, 0, 255]),
             Err(FormaError::InvalidOperation { .. })
         ));
     }

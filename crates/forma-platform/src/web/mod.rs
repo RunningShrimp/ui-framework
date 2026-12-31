@@ -17,9 +17,13 @@ pub mod fuic_host;
 pub mod hybrid;
 pub mod mapping;
 pub mod navigation;
+pub mod scene_gpu;
 
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
+
+#[cfg(target_arch = "wasm32")]
+pub mod worker;
 
 #[cfg(target_arch = "wasm32")]
 pub mod web_surface;
@@ -27,10 +31,12 @@ pub mod web_surface;
 #[cfg(target_arch = "wasm32")]
 pub use canvas::{CanvasTarget, WebGpuCanvasTarget};
 
-#[cfg(target_arch = "wasm32")]
-pub use fuic_host::{drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host};
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
+pub use fuic_host::{
+    check_write_guard, drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host,
+};
 
-#[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+#[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
 pub use fuic_host::{
     attach_fuic_canvas, dispatch_fuic_key, dispatch_fuic_pointer, register_fuic_font,
     render_fuic_frame,
@@ -166,7 +172,7 @@ pub fn filter_frame_inputs(
     (legacy, extended)
 }
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；分包与 `gzip-9` 预算见 `ADR-026`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
 /// Returns the desktop shell capabilities exposed by the Web backend (none of the native OS

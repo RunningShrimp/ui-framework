@@ -14,9 +14,12 @@ keywords = ["formaui", "platform", "wayland", "accessibility", "wasm"]
 crate-type = ["rlib"]
 
 [features]
-default = ["cpu", "clipboard-png", "system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["cpu", "clipboard-png", "system-fonts", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font", "fuic-wasm-exports"]
 # CPU 位图呈现(默认);gpu 开启 ADR-011 M5d 窗口 GPU 呈现代理。
 cpu = ["dep:forma-render"]
+# Optional `#[wasm_bindgen]` exports for `FUIC` v2 / `FUEV` v2 JS hosts (`forma-ts` `attachWebHost`).
+# Disabled on Rust-only Web hosts (`default-features = false`) so LTO strips unused `FuicWebHost` glue.
+fuic-wasm-exports = []
 # 桌面剪贴板 PNG 编解码(默认开启;wasm/ohos 宿主 `default-features = false` 保持零 png 依赖)。
 clipboard-png = ["dep:forma-render", "forma-render?/png"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
@@ -35,8 +38,8 @@ fbdev = []
 # 仅限 OHOS AppSpawn 自检(scripts/test-ohos-hap.sh)导出 forma_ohos_run_ffi_selftest(零新增外依)。
 ohos-selftest = []
 # Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
-# `wasm-opt -Oz`（Binaryen `version_134.a`）实测: `web-slim` 核心运行时探针 `opt_gzip9 = 824,262 B`（`~0.79 MiB < 1.5 MiB PASS`）；
-# 完整 `examples/forma-shell-web-demo`（含 workbench/内嵌字体/示例）实测 `opt_wasm + js` gzip-9 = `1,250,620 B`（`~1.19 MiB`）。
+# 预算与分包契约见 `docs/adr/ADR-026-WEB-WASM-SLIM-RUNTIME-AND-FONT-PACK-BUDGET.md`
+# (`web-slim` 核心探针 `<= 1,192,755 B`；完整 `forma-shell-web-demo` `<= 1,258,291 B`, `wasm-opt -O1` gzip-9)。
 web-slim = []
 # 透传 forma-runtime/forma-text 的系统字体发现;wasm/ohos 宿主可 `default-features = false` 关闭。
 system-fonts = ["forma-runtime/system-fonts"]
@@ -134,6 +137,7 @@ web-sys = { version = "0.3", features = [
     "Performance",
     "WebGlContextEvent",
     "WebGl2RenderingContext",
+    "WebGlBuffer",
     "WebGlProgram",
     "WebGlShader",
     "WebGlTexture",

@@ -39,7 +39,10 @@ use forma_rust_dsl::widgets::{
     AlertBanner, AutoForm, Badge, BadgeTone, Chip, DataTable, Divider, ModalDialog, ProgressBar,
     SegmentedControl,
 };
-use serde_json::{Value, json};
+#[cfg(feature = "json-export")]
+use serde_json::Value;
+#[cfg(any(feature = "json-export", feature = "ts"))]
+use serde_json::json;
 
 use crate::addons::{AddonState, BrandMode, ThemeMode, platform_slug};
 #[cfg(feature = "full-showcase")]
@@ -649,6 +652,7 @@ impl PreviewViewport {
     }
 
     /// Export a deterministic JSON snapshot of the active preview AX tree.
+    #[cfg(feature = "json-export")]
     #[must_use]
     pub fn ax_snapshot_json(&self) -> Value {
         let mut nodes: Vec<Value> = Vec::new();

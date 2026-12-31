@@ -19,9 +19,9 @@ pub struct FuicWebHost {
     engine: FrameEngine,
     executor: UiCommandExecutor,
     graph: ReactiveGraph,
-    #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+    #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
     width: u16,
-    #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+    #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
     height: u16,
     #[cfg(feature = "cpu")]
     needs_tick: bool,
@@ -46,9 +46,9 @@ impl FuicWebHost {
             engine,
             executor: UiCommandExecutor::new(),
             graph: ReactiveGraph::new(),
-            #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+            #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
             width: w,
-            #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+            #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
             height: h,
             #[cfg(feature = "cpu")]
             needs_tick: true,
@@ -226,7 +226,7 @@ fn map_dom_key(key: &str) -> Option<Key> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
 mod wasm_exports {
     use core::cell::RefCell;
 
@@ -400,12 +400,12 @@ mod wasm_exports {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+#[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
 pub use wasm_exports::{
     attach_fuic_canvas, dispatch_fuic_key, dispatch_fuic_pointer, register_fuic_font,
     render_fuic_frame,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
 pub use wasm_exports::{
     check_write_guard, drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host,
 };

@@ -7,17 +7,18 @@ description = "Self-hosted FormaUI multi-platform Widgetbook workbench (SPEC-04-
 publish = false
 
 [features]
-default = ["ts", "cpu", "png", "system-fonts", "full-showcase", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+default = ["ts", "cpu", "png", "system-fonts", "full-showcase", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font", "json-export"]
 cpu = ["forma-platform/cpu"]
 gpu = ["forma-platform/gpu", "forma-render/gpu"]
 png = ["forma-render/png"]
+json-export = ["dep:serde_json"]
 system-fonts = [
     "forma-platform/system-fonts",
     "forma-runtime/system-fonts",
     "forma-text/system-fonts",
 ]
 full-showcase = ["dep:forma-syntax"]
-ts = ["dep:forma-runtime-ts"]
+ts = ["dep:forma-runtime-ts", "dep:serde_json"]
 gtk = ["forma-platform/gtk"]
 linux-wayland = ["forma-platform/linux-wayland"]
 cjk-segmentation = [
@@ -63,7 +64,7 @@ forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = fals
 forma-runtime-ts = { path = "../../crates/forma-runtime-ts", optional = true }
 forma-syntax = { path = "../../packages/forma-syntax", optional = true }
 forma-text = { path = "../../crates/forma-text", default-features = false }
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 forma-ax = { path = "../../crates/forma-ax" }

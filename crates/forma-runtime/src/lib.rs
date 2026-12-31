@@ -41,8 +41,10 @@ pub use command::{
     CommandContext, CommandHandler, CommandOutcome, CommandRegistry, CommandSpec, PayloadValue,
 };
 pub use compute::{
-    CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
-    JobStatus, TaskPriority,
+    CancellationToken, CommitReport, ComputeBridge, ComputeCapabilityStatus, ComputeEvent,
+    ComputePool, JobHandle, JobId, JobStatus, TaskPriority, WebComputeCapabilities,
+    WorkerComputePool, WorkerTaskRequest, WorkerTaskResponse, WorkerTransport,
+    check_shared_memory_ready,
 };
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
