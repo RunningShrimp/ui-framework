@@ -48,7 +48,7 @@ pub(crate) fn clamp_win32_coord(value: f32) -> i32 {
 }
 
 /// Clamp and round `origin + extent` in `f64` to avoid `f32` cancellation on region right/bottom edges.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn clamp_win32_edge(origin: f32, extent: f32) -> i32 {
     const LIMIT: f64 = 16_777_216.0;
@@ -446,6 +446,16 @@ mod tests {
         assert_eq!(clamp_win32_coord(-1.0e12), -16_777_216);
         assert_eq!(clamp_win32_coord(12.6), 13);
         assert_eq!(clamp_win32_coord(-12.6), -13);
+
+        assert_eq!(clamp_win32_edge(f32::NAN, 10.0), 0);
+        assert_eq!(clamp_win32_edge(10.0, f32::NAN), 0);
+        assert_eq!(clamp_win32_edge(f32::INFINITY, 1.0), 0);
+        assert_eq!(clamp_win32_edge(1.0, f32::NEG_INFINITY), 0);
+        assert_eq!(clamp_win32_edge(55.4, 40.0), 95);
+        assert_eq!(clamp_win32_edge(65.6, 40.0), 106);
+        assert_eq!(clamp_win32_edge(16_000_000.0, 2.0), 16_000_002);
+        assert_eq!(clamp_win32_edge(1.0e12, 10.0), 16_777_216);
+        assert_eq!(clamp_win32_edge(-1.0e12, -10.0), -16_777_216);
     }
 
     #[cfg(not(windows))]

@@ -3957,7 +3957,6 @@ pub(crate) fn win32_hybrid_sync(
             return Err(win32_last_error("SetWindowPos(hybrid hide)"));
         }
         view.last_geom.hidden = true;
-        view.last_geom.z_order = geom.z_order;
         return Ok(());
     }
 
@@ -4058,7 +4057,32 @@ pub(crate) fn win32_hybrid_reparent(
         )
     };
     if ok == 0 {
-        return Err(win32_last_error("SetWindowPos(hybrid reparent)"));
+        let err = win32_last_error("SetWindowPos(hybrid reparent)");
+        // Best-effort rollback so this view does not stay stranded on `parent_hwnd`.
+        let restore_note = if is_live_window(prev as isize) {
+            // SAFETY: clears thread-local error so rollback failure reports its exact Win32 code.
+            unsafe {
+                SetLastError(0);
+            }
+            // SAFETY: both `container_hwnd.0` and `prev` are verified live HWNDs.
+            let restored = unsafe { SetParent(view.container_hwnd.0, prev) };
+            if restored.is_null() {
+                // SAFETY: reads thread-local error immediately after rollback `SetParent` returned null.
+                let rb_code = unsafe { GetLastError() };
+                Some(format!("rollback SetParent failed (win32 error {rb_code})"))
+            } else {
+                None
+            }
+        } else {
+            Some("rollback SetParent skipped (previous parent no longer live)".to_owned())
+        };
+        return Err(match (err, restore_note) {
+            (FormaError::Platform { code, message }, Some(note)) => FormaError::Platform {
+                code,
+                message: format!("{message}; {note}"),
+            },
+            (orig, _) => orig,
+        });
     }
     Ok(())
 }
