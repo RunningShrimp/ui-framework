@@ -2339,11 +2339,23 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
     }
 }
 
+enum DeferredCommitOp {
+    RemoveSubtree(NodeId),
+    RemoveListener(ListenerId),
+    CancelPointer(u32),
+    DragFeed {
+        pointer_id: u32,
+        event_type: EventType,
+        node: NodeId,
+        at: Point<f32>,
+        now_ns: u64,
+    },
+}
+
 #[derive(Default)]
 struct RollbackLog {
-    deferred_listener_removals: Vec<ListenerId>,
+    deferred_ops: Vec<DeferredCommitOp>,
     added_listeners: Vec<ListenerId>,
-    deferred_cancel_drags: Vec<u32>,
 }
 
 /// Result summary returned by [`UiCommandExecutor::apply_bytes_rollback_safe`].
@@ -2708,22 +2720,22 @@ impl UiCommandExecutor {
         let prev_gesture_dispatch = snapshot_node_table(&self.gesture_dispatch);
         let prev_listeners = snapshot_node_table(&self.listeners);
 
-        enum DeferredDrag {
-            Feed {
-                pointer_id: u32,
-                event_type: EventType,
-                node: NodeId,
-                at: Point<f32>,
-                now_ns: u64,
-            },
-            Cancel(u32),
-        }
-
         let mut created_nodes: Vec<NodeId> = Vec::new();
         let mut node_snapshots: BTreeMap<NodeId, crate::engine::NodeUndoSnapshot> = BTreeMap::new();
-        let mut deferred_removals: Vec<(NodeId, Option<(NodeId, usize)>)> = Vec::new();
-        let mut deferred_drags: Vec<DeferredDrag> = Vec::new();
+        let mut original_children: NodeTable<Vec<NodeId>> = NodeTable::new();
         let mut rollback_log = RollbackLog::default();
+        let record_parent_children =
+            |engine: &FrameEngine,
+             parent: NodeId,
+             created: &[NodeId],
+             table: &mut NodeTable<Vec<NodeId>>| {
+                if !created.contains(&parent)
+                    && table.get(parent).is_none()
+                    && let Ok(children) = engine.tree().children(parent)
+                {
+                    table.insert(parent, children);
+                }
+            };
         let capture =
             |engine: &FrameEngine,
              id: CommandNodeId,
@@ -2800,6 +2812,22 @@ impl UiCommandExecutor {
                         engine.set_leaf_multiline(node, multiline);
                     }
                     ValidatedCommand::InsertChild { parent, child, pos } => {
+                        let parent_node = self.require_node(parent)?;
+                        let child_node = self.require_node(child)?;
+                        if let Ok(Some(old_parent)) = engine.tree().parent(child_node) {
+                            record_parent_children(
+                                engine,
+                                old_parent,
+                                &created_nodes,
+                                &mut original_children,
+                            );
+                        }
+                        record_parent_children(
+                            engine,
+                            parent_node,
+                            &created_nodes,
+                            &mut original_children,
+                        );
                         capture(
                             engine,
                             child,
@@ -2807,17 +2835,24 @@ impl UiCommandExecutor {
                             &created_nodes,
                             &mut node_snapshots,
                         );
-                        let parent_node = self.require_node(parent)?;
-                        let child_node = self.require_node(child)?;
                         engine.insert_child(parent_node, child_node, pos)?;
                     }
                     ValidatedCommand::RemoveSubtree { id } => {
                         let node = self.require_node(id)?;
-                        let parent_pos = engine.node_parent_pos(node);
+                        if let Ok(Some(old_parent)) = engine.tree().parent(node) {
+                            record_parent_children(
+                                engine,
+                                old_parent,
+                                &created_nodes,
+                                &mut original_children,
+                            );
+                        }
                         // Detach now and unmount only on commit so rollback restores live subtrees intact.
                         engine.detach_node(node)?;
-                        deferred_removals.push((node, parent_pos));
                         self.remove_subtree_state(engine, node, Some(&mut rollback_log))?;
+                        rollback_log
+                            .deferred_ops
+                            .push(DeferredCommitOp::RemoveSubtree(node));
                     }
                     ValidatedCommand::OverlayOp { id, op } => {
                         let node = self.require_node(id)?;
@@ -2860,7 +2895,7 @@ impl UiCommandExecutor {
                             } => {
                                 self.active_drags
                                     .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
-                                deferred_drags.push(DeferredDrag::Feed {
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
                                     pointer_id: id.0,
                                     event_type: EventType::PointerDown,
                                     node,
@@ -2884,7 +2919,7 @@ impl UiCommandExecutor {
                                 entry.2 = dx;
                                 entry.3 = dy;
                                 let (start_x, start_y) = (entry.0, entry.1);
-                                deferred_drags.push(DeferredDrag::Feed {
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
                                     pointer_id: id.0,
                                     event_type: EventType::PointerMove,
                                     node,
@@ -2906,7 +2941,7 @@ impl UiCommandExecutor {
                                     self.active_drags.remove(&id).ok_or_else(|| {
                                         invalid_ir("DragOp::End without active Begin")
                                     })?;
-                                deferred_drags.push(DeferredDrag::Feed {
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
                                     pointer_id: id.0,
                                     event_type: EventType::PointerUp,
                                     node,
@@ -2925,7 +2960,9 @@ impl UiCommandExecutor {
                             }
                             DragCommand::Cancel => {
                                 self.active_drags.remove(&id);
-                                deferred_drags.push(DeferredDrag::Cancel(id.0));
+                                rollback_log
+                                    .deferred_ops
+                                    .push(DeferredCommitOp::CancelPointer(id.0));
                                 self.pending_events.borrow_mut().push(UiEvent::Drag {
                                     node: id,
                                     phase: 3,
@@ -2965,19 +3002,19 @@ impl UiCommandExecutor {
 
         match commit_res {
             Ok(root) => {
-                // Commit deferred removals, listener removals, and drag pointer feeds.
-                for (node, _) in deferred_removals {
-                    let _ = engine.unmount_subtree(node);
-                }
-                for cid in rollback_log.deferred_cancel_drags {
-                    engine.cancel_pointer_event(cid);
-                }
-                for lid in rollback_log.deferred_listener_removals {
-                    engine.remove_listener(lid);
-                }
-                for drag in deferred_drags {
-                    match drag {
-                        DeferredDrag::Feed {
+                // Execute all deferred commit side effects in exact chronological command order.
+                for op in rollback_log.deferred_ops {
+                    match op {
+                        DeferredCommitOp::RemoveSubtree(node) => {
+                            let _ = engine.unmount_subtree(node);
+                        }
+                        DeferredCommitOp::RemoveListener(lid) => {
+                            engine.remove_listener(lid);
+                        }
+                        DeferredCommitOp::CancelPointer(pointer_id) => {
+                            engine.cancel_pointer_event(pointer_id);
+                        }
+                        DeferredCommitOp::DragFeed {
                             pointer_id,
                             event_type,
                             node,
@@ -2991,9 +3028,6 @@ impl UiCommandExecutor {
                                 at,
                                 now_ns,
                             );
-                        }
-                        DeferredDrag::Cancel(pointer_id) => {
-                            engine.cancel_pointer_event(pointer_id);
                         }
                     }
                 }
@@ -3010,18 +3044,19 @@ impl UiCommandExecutor {
                 for node in created_nodes.into_iter().rev() {
                     let _ = engine.unmount_subtree(node);
                 }
-                // Re-insert removed subtrees in reverse order to restore exact sibling indices.
-                for (node, parent_pos) in deferred_removals.into_iter().rev() {
-                    engine.reinsert_node(node, parent_pos);
-                }
-                // Restore per-node fields and parent positions (sorted by index ascending so
-                // multiple reparented siblings regain their exact original order).
-                let mut sorted_snaps: Vec<(NodeId, crate::engine::NodeUndoSnapshot)> =
-                    node_snapshots.into_iter().collect();
-                sorted_snaps
-                    .sort_by_key(|(_, snap)| snap.parent_pos.map_or(usize::MAX, |(_, i)| i));
-                for (node, snap) in sorted_snaps {
+                // Restore per-node fields (and detach previously unparented nodes).
+                for (node, snap) in node_snapshots {
                     engine.restore_node_from_rollback(node, snap);
+                }
+                // Restore exact pre-batch child ordering for every mutated pre-existing parent.
+                let mut orig_parents: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+                original_children.for_each(|parent, kids| {
+                    orig_parents.push((parent, kids.clone()));
+                });
+                for (parent, orig_kids) in orig_parents {
+                    for (idx, child) in orig_kids.into_iter().enumerate() {
+                        engine.reinsert_node(child, Some((parent, idx)));
+                    }
                 }
                 engine.restore_rollback_checkpoint(engine_checkpoint);
                 for lid in rollback_log.added_listeners {
@@ -4082,7 +4117,8 @@ impl UiCommandExecutor {
     ) {
         if let Some(ids) = self.listeners.remove(node) {
             if let Some(log) = rollback {
-                log.deferred_listener_removals.extend(ids);
+                log.deferred_ops
+                    .extend(ids.into_iter().map(DeferredCommitOp::RemoveListener));
             } else {
                 for listener in ids {
                     engine.remove_listener(listener);
@@ -4189,7 +4225,8 @@ impl UiCommandExecutor {
                 }
                 if self.active_drags.remove(&cmd_id).is_some() {
                     if let Some(log) = rollback.as_deref_mut() {
-                        log.deferred_cancel_drags.push(cmd_id.0);
+                        log.deferred_ops
+                            .push(DeferredCommitOp::CancelPointer(cmd_id.0));
                     } else {
                         engine.cancel_pointer_event(cmd_id.0);
                     }
@@ -7343,5 +7380,161 @@ mod tests {
         let report_v2 = exec.apply_bytes_rollback_safe(&mut engine, &v2).unwrap();
         assert_eq!(report_v2.commands_applied, 2);
         assert_eq!(engine.leaf_text(text_node).unwrap().content, "v2-updated");
+    }
+
+    #[test]
+    fn apply_bytes_rollback_safe_preserves_sibling_order_and_chronological_drag_remove() {
+        let mut engine = FrameEngine::new(Size {
+            width: 800.0,
+            height: 600.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+        let init = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "first".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(3),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("second".to_owned()),
+                ],
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(3),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &init).unwrap();
+        let root_node = exec.node_id(CommandNodeId(1)).unwrap();
+        let node_2 = exec.node_id(CommandNodeId(2)).unwrap();
+        let node_3 = exec.node_id(CommandNodeId(3)).unwrap();
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+
+        // 1. [RemoveSubtree(2), SetModifiers(3, ...), <fail>] must restore exact [node_2, node_3].
+        let remove_then_modify = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("mutated-second".to_owned()),
+                ],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &remove_then_modify, Some(2))
+                .is_err()
+        );
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+        assert_eq!(engine.ax().name(node_3).unwrap(), "second");
+        assert_eq!(engine.leaf_text(node_2).unwrap().content, "first");
+
+        // 2. [CreateNode(99), InsertChild(99, 2), SetModifiers(3, ...), <fail>] must restore [node_2, node_3].
+        let reparent_then_modify = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("mutated-second".to_owned()),
+                ],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &reparent_then_modify, Some(3))
+                .is_err()
+        );
+        assert!(exec.node_id(CommandNodeId(99)).is_none());
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+        assert_eq!(engine.ax().name(node_3).unwrap(), "second");
+        assert_eq!(engine.leaf_text(node_2).unwrap().content, "first");
+
+        // 3. [DragOp::Begin(2), RemoveSubtree(2), Commit(1)] executes chronologically so pointer 2
+        //    is canceled and node 2 is unmounted without leaving a stale active pointer.
+        let drag_then_remove = encode_batch(&[
+            UiCommand::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::Begin {
+                    pointer_x: 10.0,
+                    pointer_y: 20.0,
+                },
+            },
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &drag_then_remove)
+            .unwrap();
+        assert!(exec.node_id(CommandNodeId(2)).is_none());
+        assert!(engine.tree().flags(node_2).is_err());
+        assert!(
+            !engine.cancel_pointer(2),
+            "pointer 2 must not remain active after DragOp::Begin followed by RemoveSubtree"
+        );
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![node_3]);
     }
 }

@@ -1512,6 +1512,9 @@ impl FrameEngine {
         if self.node_parent_pos(node) == parent_pos {
             return;
         }
+        if self.scene.tree.parent(node).ok().flatten().is_some() {
+            let _ = self.scene.tree.detach(node);
+        }
         match parent_pos {
             Some((parent, idx)) => {
                 let _ = self.scene.tree.insert_child(
@@ -1631,7 +1634,11 @@ impl FrameEngine {
         restore_opt!(self.when_states, snap.when_state);
         restore_opt!(self.motion.scroll, snap.scroll_offset);
         self.input.arena.restore_bindings(node, snap.gestures);
-        self.reinsert_node(node, snap.parent_pos);
+        // Only detach previously unparented nodes here; parented sibling ordering is restored
+        // authoritatively from `original_children` captured prior to any topology mutation.
+        if snap.parent_pos.is_none() {
+            self.reinsert_node(node, None);
+        }
         self.scene.mark_structure_dirty();
     }
 
