@@ -16,7 +16,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use forma_ax::{
-    AgentActionDispatcher, AgentActionSpec, AxContext, LiveAxBridge, LiveAxConfig, SessionProfile,
+    AgentActionDispatcher, AgentActionSpec, AuditJournal, AxContext, DevReloadPolicy, LiveAxBridge,
+    LiveAxConfig, SessionProfile,
 };
 use forma_cli::attach::{AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, ProtocolSession};
 use forma_cli::dev::{ChangeKind, DevConfig, DevReloadEvent, run_dev_with_events};
@@ -26,8 +27,17 @@ use forma_runtime_ts::{TsRuntime, dispatch_dev_reload_rpc};
 use serde_json::{Value, json};
 
 const HOST_ENV: &str = "FORMA_DEV_TEST_HOST";
+const JOURNAL_DIR_ENV: &str = "FORMA_DEV_TEST_JOURNAL_DIR";
 const TOKEN: &str = "dev-reload-e2e-secret";
 const HOST_TEST_NAME: &str = "dev_reload_test_host_entry";
+
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct NullActions;
 
@@ -84,6 +94,9 @@ fn dev_reload_test_host_entry() {
     }
     let token = std::env::var(DEFAULT_ATTACH_TOKEN_ENV).expect("token env set by parent");
     let unix_sock = std::env::var_os("FORMA_DEV_TEST_UNIX_SOCK").map(PathBuf::from);
+    let journal_dir =
+        PathBuf::from(std::env::var_os(JOURNAL_DIR_ENV).expect("journal dir env set by parent"));
+    let journal = AuditJournal::open(&journal_dir).expect("open AuditJournal");
     let mut runtime = TsRuntime::new(320, 240);
     runtime.eval(&app_js("Before: ")).expect("initial eval");
     let _ = runtime.tick_with_inputs(&[]).expect("initial tick");
@@ -96,7 +109,8 @@ fn dev_reload_test_host_entry() {
         profile: SessionProfile::Sandbox,
     })
     .expect("bind LiveAxBridge")
-    .with_dev_reload();
+    .with_journal(journal)
+    .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev);
 
     let ready = json!({
         "pid": std::process::id(),
@@ -194,14 +208,17 @@ struct HostProcessGuard {
     tcp_addr: String,
     unix_socket: Option<PathBuf>,
     sock_dir: Option<PathBuf>,
+    _journal_dir: DirGuard,
 }
 
 impl HostProcessGuard {
     fn spawn(with_unix: bool) -> Self {
         let exe = std::env::current_exe().expect("test exe path");
+        let journal_dir = DirGuard(temp_watch_dir("journal"));
         let mut cmd = Command::new(exe);
         cmd.args(["--exact", HOST_TEST_NAME, "--ignored", "--nocapture"])
             .env(HOST_ENV, "1")
+            .env(JOURNAL_DIR_ENV, &journal_dir.0)
             .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -256,6 +273,7 @@ impl HostProcessGuard {
             tcp_addr,
             unix_socket,
             sock_dir,
+            _journal_dir: journal_dir,
         }
     }
 
@@ -746,6 +764,9 @@ fn dev_reload_fuic_test_host_entry() {
     }
     let token = std::env::var(DEFAULT_ATTACH_TOKEN_ENV).expect("token env set by parent");
     let unix_sock = std::env::var_os("FORMA_DEV_TEST_UNIX_SOCK").map(PathBuf::from);
+    let journal_dir =
+        PathBuf::from(std::env::var_os(JOURNAL_DIR_ENV).expect("journal dir env set by parent"));
+    let journal = AuditJournal::open(&journal_dir).expect("open AuditJournal");
     let mut engine = FrameEngine::new(Size {
         width: 320.0,
         height: 240.0,
@@ -803,7 +824,8 @@ fn dev_reload_fuic_test_host_entry() {
         profile: SessionProfile::Sandbox,
     })
     .expect("bind LiveAxBridge")
-    .with_dev_reload();
+    .with_journal(journal)
+    .with_dev_reload_policy(DevReloadPolicy::AllowExplicitDev);
 
     let ready = json!({
         "pid": std::process::id(),
@@ -903,6 +925,7 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
         fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let sock_path = sock_dir.join("ax.sock");
+    let journal_dir = DirGuard(temp_watch_dir("fuic-journal"));
     let exe = std::env::current_exe().expect("test exe");
     let mut child = Command::new(exe)
         .args([
@@ -913,6 +936,7 @@ fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
         ])
         .env("FORMA_DEV_FUIC_HOST", "1")
         .env("FORMA_DEV_TEST_UNIX_SOCK", &sock_path)
+        .env(JOURNAL_DIR_ENV, &journal_dir.0)
         .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
