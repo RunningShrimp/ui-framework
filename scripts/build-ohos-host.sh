@@ -266,6 +266,7 @@ echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue)
 echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
 cat > "$WORK_DIR/EntryAbility.js" <<EOF
 import UIAbility from '@ohos:app.ability.UIAbility';
+import deviceInfo from '@ohos:deviceInfo';
 import display from '@ohos:display';
 import hilog from '@ohos:hilog';
 import window from '@ohos:window';
@@ -302,6 +303,12 @@ function avoidAreaTypeName(areaType) {
   return 'system';
 }
 
+function isPcDeviceType(raw) {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '2in1' || normalized === 'pc';
+}
+
 function foldStateCode(status) {
   if (display && display.FoldStatus) {
     if (status === display.FoldStatus.FOLD_STATUS_EXPANDED) return 1;
@@ -314,7 +321,28 @@ function foldStateCode(status) {
 export default class EntryAbility extends UIAbility {
   onCreate(want, launchParam) {
     this.formaHost = loadFormaHost();
-    hilog.warn(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate reason=%{public}d', launchParam ? launchParam.launchReason : -1);
+    let rawDeviceType = '';
+    try {
+      rawDeviceType = (deviceInfo && typeof deviceInfo.deviceType === 'string')
+        ? deviceInfo.deviceType
+        : '';
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'deviceInfo.deviceType failed: %{public}s', String(err));
+    }
+    this.isPcFormFactor = isPcDeviceType(rawDeviceType);
+    this.contentLoaded = false;
+    this.pcDecorConfigured = false;
+    if (this.formaHost && typeof this.formaHost.setFormFactor === 'function') {
+      this.formaHost.setFormFactor(this.isPcFormFactor);
+    }
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'EntryAbility onCreate reason=%{public}d deviceType=%{public}s pc=%{public}s',
+      launchParam ? launchParam.launchReason : -1,
+      rawDeviceType,
+      String(this.isPcFormFactor)
+    );
     if (this.formaHost && want && want.parameters && want.parameters.fhmc instanceof ArrayBuffer) {
       const ok = this.formaHost.restoreContinuity(want.parameters.fhmc);
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FHMC restore ok=%{public}s', String(ok));
@@ -411,6 +439,7 @@ export default class EntryAbility extends UIAbility {
         } catch (err2) {
           hilog.error(LOG_DOMAIN, LOG_TAG, 'window listener setup failed: %{public}s', String(err2));
         }
+        this.applyPcWindowChrome();
       });
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'getMainWindow threw: %{public}s', String(err));
@@ -421,11 +450,15 @@ export default class EntryAbility extends UIAbility {
         hilog.error(LOG_DOMAIN, LOG_TAG, 'loadContent failed code=%{public}d', err.code);
         return;
       }
+      this.contentLoaded = true;
+      this.applyPcWindowChrome();
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
     });
   }
 
   onWindowStageDestroy() {
+    this.contentLoaded = false;
+    this.pcDecorConfigured = false;
     if (this.foldListenerRegistered) {
       try {
         display.off('foldStatusChange');
@@ -438,6 +471,32 @@ export default class EntryAbility extends UIAbility {
         this.mainWindow.off('windowSizeChange');
       } catch (_) {}
       this.mainWindow = undefined;
+    }
+  }
+
+  applyPcWindowChrome() {
+    if (!this.isPcFormFactor || !this.mainWindow || !this.contentLoaded || this.pcDecorConfigured) {
+      return;
+    }
+    this.pcDecorConfigured = true;
+    try {
+      if (typeof this.mainWindow.setWindowDecorVisible === 'function') {
+        this.mainWindow.setWindowDecorVisible(false);
+      }
+      if (typeof this.mainWindow.setWindowTitleButtonVisible === 'function') {
+        this.mainWindow.setWindowTitleButtonVisible(true, true, true);
+      }
+      // Note: WindowLimits defaults to px (@ohos.window.d.ts; pixelUnit is API 22+).
+      if (typeof this.mainWindow.setWindowLimits === 'function') {
+        this.mainWindow.setWindowLimits({
+          minWidth: 640,
+          minHeight: 480
+        }).catch((err) => {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'setWindowLimits failed: %{public}s', String(err));
+        });
+      }
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'PC window chrome setup failed: %{public}s', String(err));
     }
   }
 }

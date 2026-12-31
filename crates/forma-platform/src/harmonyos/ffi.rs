@@ -1779,8 +1779,13 @@ static PASTEBOARD_LIB_AVAILABLE: OnceLock<bool> = OnceLock::new();
 fn pasteboard_lib_available() -> bool {
     *PASTEBOARD_LIB_AVAILABLE.get_or_init(|| {
         // SAFETY: static NUL-terminated library name with valid `RTLD_LAZY` flag (`PENDING-HARDWARE-OHOS`).
-        let handle = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
-        !handle.is_null()
+        let raw = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
+        if raw.is_null() {
+            return false;
+        }
+        // Probe-only handle: no symbols are loaded; `DlHandleGuard` calls `dlclose` on drop.
+        let _guard = DlHandleGuard(raw);
+        true
     })
 }
 
