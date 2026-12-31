@@ -43,9 +43,9 @@ pub use framebuffer::{
 };
 pub use ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
-    OhosImeBridge, OhosImeEvent, OhosSemanticAction, element_id_to_i32, map_ohos_a11y_action,
-    map_ohos_ime_event, packed_element_id_to_i32, project_accesskit_to_ohos_elements,
-    scale_a11y_rect_to_px,
+    OhosImeBridge, OhosImeCommitV3, OhosImeEvent, OhosSemanticAction, element_id_to_i32,
+    map_ohos_a11y_action, map_ohos_ime_event, packed_element_id_to_i32,
+    project_accesskit_to_ohos_elements, scale_a11y_rect_to_px, validate_ime_commit_v3,
 };
 pub use stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,

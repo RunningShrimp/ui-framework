@@ -1880,7 +1880,7 @@ pub(crate) fn ohos_node_content_mount(ext: &'static str) -> Result<(), FormaErro
     let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
     Err(forma_runtime::capability_denied(
         ext,
-        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+        "ArkUI_NodeContentHandle host hook not yet registered via C-ABI v3 (Wave 44)",
     ))
 }
 
@@ -1889,6 +1889,6 @@ pub(crate) fn ohos_node_content_sync(ext: &'static str) -> Result<(), FormaError
     let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
     Err(forma_runtime::capability_denied(
         ext,
-        "NEEDS-ABI-V3: live ArkUI_NodeContentHandle pointer crossing C-ABI v2 deferred",
+        "ArkUI_NodeContentHandle host hook not yet registered via C-ABI v3 (Wave 44)",
     ))
 }

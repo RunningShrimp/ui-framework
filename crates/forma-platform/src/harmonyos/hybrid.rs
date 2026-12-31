@@ -5,8 +5,8 @@
 //! - [`OhosMobileHybridSurfaceHost`] (`HarmonyFormFactor::Mobile`, single-window, applies `HarmonySafeInsets`
 //!   clipping, and clamps `z_order` to [`OHOS_MOBILE_MAX_NATIVE_Z_ORDER`] so ArkUI system bars stay above).
 //!
-//! `FORMA_OHOS_ABI_VERSION` remains frozen at `2`; passing live ArkTS `ArkUI_NodeContentHandle*`
-//! pointers across the C-ABI boundary is explicitly deferred (`NEEDS-ABI-V3`).
+//! C-ABI v3 defines the `forma_ohos_node_content_{register,mount,sync,unmount}` hook table;
+//! live ArkTS `ArkUI_NodeContentHandle*` host wiring lands in Wave 44.
 
 use std::collections::BTreeMap;
 

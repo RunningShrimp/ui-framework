@@ -1,8 +1,11 @@
 export const onAvoidArea: (rectJson: string) => boolean;
 export const onFoldPosture: (isFoldable: boolean, state: number, x: number, y: number, width: number, height: number) => boolean;
 export const onWindowResize: (width: number, height: number) => boolean;
+export const setAppearance: (isPc: boolean, dark: boolean, contrastMode: number, reducedMotion: boolean) => boolean;
 export const setDarkMode: (dark: boolean) => boolean;
 export const setFormFactor: (isPc: boolean) => boolean;
+export const onImeCommitV3: (text: string, cursor: number, composingStart: number, composingEnd: number) => number;
+export const getAxSnapshotV3: () => string | undefined;
 export const exportContinuity: () => ArrayBuffer | undefined;
 export const restoreContinuity: (bytes: ArrayBuffer) => boolean;
 export const getStatus: () => string;
