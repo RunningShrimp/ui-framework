@@ -73,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p forma-platform --test win32_clipboard -- --nocapture
-          cargo test -p forma-cli --test live_ax_attach_e2e -- --nocapture
+          cargo test -p forma-cli --test live_ax_attach_e2e
 
       - name: governance e2e smoke
         run: bash scripts/e2e-governance-smoke.sh
@@ -137,7 +137,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libvulkan1 mesa-vulkan-drivers weston libgtk-4-dev dbus
+            libvulkan1 mesa-vulkan-drivers weston libgtk-4-dev dbus at-spi2-core
           if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
             echo "ERROR: Lavapipe Vulkan ICD not found" >&2
             exit 1
@@ -174,6 +174,31 @@ jobs:
           cargo test -p forma-platform --features linux-portal
           cargo test -p forma-platform --features "linux-wayland,linux-portal"
           cargo test -p forma-render --features gpu -- --nocapture
+
+      - name: live ax attach e2e (dbus-run-session + at-spi2-bus)
+        run: |
+          set -euo pipefail
+          for tool in dbus-run-session dbus-send; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "ERROR: required tool '$tool' not found in PATH" >&2
+              exit 1
+            fi
+          done
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          cleanup() {
+            rm -rf "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          FORMA_REQUIRE_LIVE_ATSPI=1 dbus-run-session -- \
+            cargo test -p forma-cli --test live_ax_attach_e2e
+          sleep 0.2
+          if pgrep -a -f "at-spi-bus-launcher|dbus-daemon.*${XDG_RUNTIME_DIR}" >/dev/null 2>&1; then
+            echo "ERROR: orphan D-Bus / AT-SPI2 daemon detected after dbus-run-session exit" >&2
+            pgrep -a -f "at-spi-bus-launcher|dbus-daemon.*${XDG_RUNTIME_DIR}" >&2 || true
+            exit 1
+          fi
 
       - name: cross-backend golden check (cpu,gpu)
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
@@ -306,6 +331,9 @@ jobs:
 
       - name: matrix-dlp sweep
         run: cargo run -q -p forma-cli -- test --matrix-dlp
+
+      - name: live ax attach e2e (NSAccessibility main-thread)
+        run: cargo test -p forma-cli --test live_ax_attach_e2e
 
       - name: cross-backend golden check (cpu,gpu)
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.

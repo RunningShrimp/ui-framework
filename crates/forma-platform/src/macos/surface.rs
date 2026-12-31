@@ -667,6 +667,49 @@ impl MacSurface {
         self.ax_focus
     }
 
+    /// Queries the live AppKit `NSAccessibility` tree attached to `id`'s container view.
+    ///
+    /// Intentionally looks up `self.windows.get(&id.0)` without filtering on `win.open` so
+    /// post-close queries verify cleanup returns an empty `Vec` (`SPEC-V5-05-R4`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is unknown or a child cannot be decoded.
+    #[doc(hidden)]
+    pub fn query_ns_accessibility_tree(
+        &self,
+        id: WindowId,
+    ) -> Result<Vec<ffi::MacAxNodeSnapshot>, FormaError> {
+        let win = self
+            .windows
+            .get(&id.0)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口不存在".to_owned(),
+            })?;
+        ffi::snapshot_ax_children(&win.container)
+    }
+
+    /// Fires `accessibilityPerformPress` on the live `FormaAxElement` matching `identifier`.
+    ///
+    /// Raw actions remain queued until `resolve_a11y_reverse_action` validates them inside
+    /// [`Self::take_semantic_actions`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if the window is closed/unknown, no matching
+    /// `FormaAxElement` exists, or `accessibilityPerformPress` returns `false`.
+    #[doc(hidden)]
+    pub fn perform_ns_accessibility_press(
+        &mut self,
+        id: WindowId,
+        identifier: &str,
+    ) -> Result<(), FormaError> {
+        let win = self.windows.get(&id.0).filter(|w| w.open).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            }
+        })?;
+        ffi::perform_ax_press_by_identifier(&win.container, identifier)
+    }
+
     /// 把 `ax_elements` 挂到活动窗口容器，并按变化类型发布 VoiceOver 通知。
     fn attach_ax_children(&mut self, layout_changed: bool, focus_changed: bool) {
         let Some(id) = self.active else {

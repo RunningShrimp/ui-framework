@@ -708,6 +708,7 @@ dependencies = [
  "forma-ax",
  "forma-design",
  "forma-kernel",
+ "forma-platform",
  "forma-render",
  "forma-runtime",
  "forma-runtime-ts",

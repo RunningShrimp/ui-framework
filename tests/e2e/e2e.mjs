@@ -408,6 +408,86 @@ async function main() {
     `PASS PNG 合成校验 backend=${initialStats.backend} png=${postShot.png.width}x${postShot.png.height} distinct=${preShot.distinctCount}->${postShot.distinctCount} theme_rgb_delta_px=${changedPixels}/${preShot.samples.length}`,
   );
 
+  // 8) 真实 DOM ARIA 镜像快照校验(SPEC-V5-05-R4):在帧刷完后断言节点数与 debug_ax_count() 精确一致。
+  await waitFor(
+    sessionId,
+    `(() => {
+      const m = document.querySelector('[data-forma-aria-mirror="true"]');
+      const n = window.__forma.debug_ax_count();
+      return m !== null && n > 0 && m.children.length === n;
+    })()`,
+    "ARIA 镜像容器子节点数与 debug_ax_count() 精确一致",
+  );
+  const ariaSnap = await evaluate(
+    sessionId,
+    `(() => {
+      const m = document.querySelector('[data-forma-aria-mirror="true"]');
+      const axCount = window.__forma.debug_ax_count();
+      if (!m) return { exists: false, axCount };
+      const validRoles = new Set([
+        "button", "textbox", "switch", "checkbox", "radio", "link", "slider",
+        "tab", "tabpanel", "dialog", "img", "paragraph", "heading", "listbox",
+        "option", "navigation", "group", "progressbar", "alert", "menu",
+        "menuitem", "tree", "grid", "combobox", "tooltip", "tablist", "status",
+      ]);
+      const interactiveRoles = new Set(["button", "textbox", "tab", "checkbox"]);
+      const checkableRoles = new Set(["checkbox", "switch", "radio"]);
+      const children = Array.from(m.children);
+      let missingId = 0;
+      let missingLabel = 0;
+      let invalidRoles = [];
+      let interactiveLabeled = 0;
+      let badChecked = 0;
+      let focusedCount = 0;
+      for (const el of children) {
+        const fid = el.getAttribute("data-forma-id");
+        if (!fid || !fid.includes(":")) missingId++;
+        const role = el.getAttribute("role");
+        if (!role || role === "text" || !validRoles.has(role)) invalidRoles.push(role);
+        const label = el.getAttribute("aria-label");
+        if (label === null) missingLabel++;
+        if (interactiveRoles.has(role) && label && label.trim().length > 0) interactiveLabeled++;
+        if (checkableRoles.has(role)) {
+          const checked = el.getAttribute("aria-checked");
+          if (checked !== "true" && checked !== "false") badChecked++;
+        }
+        if (el.getAttribute("tabindex") === "0" || el.getAttribute("data-forma-focused") === "true") {
+          focusedCount++;
+        }
+      }
+      return {
+        exists: true,
+        axCount,
+        childCount: children.length,
+        missingId,
+        missingLabel,
+        invalidRoles,
+        interactiveLabeled,
+        badChecked,
+        focusedCount,
+      };
+    })()`,
+  );
+  assert(ariaSnap.exists === true, "缺少 [data-forma-aria-mirror=\"true\"] 容器");
+  assert(
+    ariaSnap.axCount > 0 && ariaSnap.childCount === ariaSnap.axCount,
+    `ARIA 镜像节点数不匹配: children=${ariaSnap.childCount} axCount=${ariaSnap.axCount}`,
+  );
+  assert(ariaSnap.missingId === 0, `存在缺少有效 data-forma-id 的 ARIA 节点: ${ariaSnap.missingId}`);
+  assert(ariaSnap.missingLabel === 0, `存在缺少 aria-label 的 ARIA 节点: ${ariaSnap.missingLabel}`);
+  assert(
+    ariaSnap.invalidRoles.length === 0,
+    `存在非法 ARIA role(含禁止的 "text"): ${JSON.stringify(ariaSnap.invalidRoles)}`,
+  );
+  assert(
+    ariaSnap.interactiveLabeled >= 1,
+    `至少应有 1 个带非空 aria-label 的交互节点: ${JSON.stringify(ariaSnap)}`,
+  );
+  assert(ariaSnap.badChecked === 0, `可勾选节点 aria-checked 非法: ${ariaSnap.badChecked}`);
+  console.log(
+    `PASS ARIA 镜像 DOM 校验 nodes=${ariaSnap.childCount}/${ariaSnap.axCount} interactive_labeled=${ariaSnap.interactiveLabeled} focused=${ariaSnap.focusedCount}`,
+  );
+
   if (SCREENSHOT) {
     const { writeFile } = await import("node:fs/promises");
     await writeFile(SCREENSHOT, postShot.pngBuf);

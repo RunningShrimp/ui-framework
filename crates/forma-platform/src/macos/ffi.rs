@@ -3336,6 +3336,133 @@ pub(crate) fn set_accessibility_children(
     unsafe { container.setAccessibilityChildren(Some(array.deref())) };
 }
 
+/// Owned snapshot of one live AppKit `NSAccessibilityElement` child on an owned `NSView`
+/// (`SPEC-V5-05-R4`). Flat API with zero borrowed lifetimes and zero raw pointers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacAxNodeSnapshot {
+    /// AppKit `accessibilityIdentifier` (e.g. `"forma-ax-<packed_id>"`).
+    pub identifier: String,
+    /// AppKit `accessibilityRole` string (e.g. `"AXButton"`, `"AXCheckBox"`).
+    pub role: String,
+    /// AppKit `accessibilityLabel` readable name.
+    pub label: String,
+    /// Whether `isAccessibilityEnabled` reports `true`.
+    pub enabled: bool,
+    /// Whether `isAccessibilityFocused` reports `true`.
+    pub focused: bool,
+    /// Whether `isAccessibilitySelected` reports `true`.
+    pub selected: bool,
+    /// Whether `accessibilityParent` points to the owning container `NSView`.
+    pub parent_matches_container: bool,
+    /// Optional string representation of `accessibilityValue`.
+    pub value: Option<String>,
+}
+
+/// Queries live `container.accessibilityChildren()` via AppKit `NSAccessibility` getters.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if any child is not an `NSAccessibilityElement`.
+pub(crate) fn snapshot_ax_children(
+    container: &NSView,
+) -> Result<Vec<MacAxNodeSnapshot>, FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(children.len());
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let el =
+            obj.downcast::<NSAccessibilityElement>()
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: format!("accessibility child {idx} is not an NSAccessibilityElement"),
+                })?;
+        let identifier = el
+            .accessibilityIdentifier()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let role = el
+            .accessibilityRole()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let label = el
+            .accessibilityLabel()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let parent_matches_container = el.accessibilityParent().is_some_and(|parent| {
+            core::ptr::eq(
+                Retained::as_ptr(&parent).cast::<NSView>(),
+                core::ptr::from_ref(container),
+            )
+        });
+        let value = el
+            .accessibilityValue()
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        out.push(MacAxNodeSnapshot {
+            identifier,
+            role,
+            label,
+            enabled: el.isAccessibilityEnabled(),
+            focused: el.isAccessibilityFocused(),
+            selected: el.isAccessibilitySelected(),
+            parent_matches_container,
+            value,
+        });
+    }
+    Ok(out)
+}
+
+/// Invokes `accessibilityPerformPress` selector on the live [`FormaAxElement`] matching
+/// `identifier` attached to `container`.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if no matching element exists, the matched child is
+/// not a `FormaAxElement`, or `accessibilityPerformPress` returns `false`.
+pub(crate) fn perform_ax_press_by_identifier(
+    container: &NSView,
+    identifier: &str,
+) -> Result<(), FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("no NSAccessibility children attached for '{identifier}'"),
+        });
+    };
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let Some(el_ref) = obj.downcast_ref::<NSAccessibilityElement>() else {
+            continue;
+        };
+        let matches = el_ref
+            .accessibilityIdentifier()
+            .is_some_and(|id| id.to_string() == identifier);
+        if !matches {
+            continue;
+        }
+        let forma_el =
+            obj.downcast::<FormaAxElement>()
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: format!("AX child '{identifier}' is not a FormaAxElement"),
+                })?;
+        // SAFETY: `forma_el` has been checked via Objective-C class downcast to be a
+        // `FormaAxElement`, matching its registered `#[unsafe(method(accessibilityPerformPress))]`
+        // returning `bool` on the main thread.
+        let pressed: bool = unsafe { msg_send![&forma_el, accessibilityPerformPress] };
+        if !pressed {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("accessibilityPerformPress returned false for '{identifier}'"),
+            });
+        }
+        return Ok(());
+    }
+    Err(FormaError::InvalidOperation {
+        reason: format!("AX child '{identifier}' not found on container"),
+    })
+}
+
 pub(crate) fn window_close(window: &NSWindow) {
     window.close();
 }
