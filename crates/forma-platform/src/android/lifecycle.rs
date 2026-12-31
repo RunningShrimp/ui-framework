@@ -129,6 +129,315 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, item: T) {
     queue.push_back(item);
 }
 
+/// Maximum UTF-16 code units buffered inside [`AndroidEditorBuffer`].
+pub const MAX_ANDROID_EDITOR_UTF16_UNITS: usize = 65_536;
+
+/// Host/JNI bridge for Android `ClipboardManager` and `View.startDragAndDrop` (`SPEC-V5-05-R3`).
+pub trait AndroidClipboardBridge: Send + Sync {
+    /// Read current clipboard payload from Android `ClipboardManager`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if bridge/focus/permission unavailable, or
+    /// [`FormaError::InvalidOperation`] on malformed payloads.
+    fn read_clipboard(&self) -> Result<forma_kernel::ClipboardPayload, FormaError>;
+
+    /// Write validated clipboard payload to Android `ClipboardManager`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the JNI host rejects or fails to enqueue the write.
+    fn write_clipboard(&self, payload: &forma_kernel::ClipboardPayload) -> Result<(), FormaError>;
+
+    /// Initiate OS drag-and-drop (`View.startDragAndDrop`, API 24+).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if unsupported, payload invalid, or enqueue fails.
+    fn start_drag_drop(&self, payload: &forma_kernel::ClipboardPayload) -> Result<(), FormaError>;
+}
+
+/// Empty-buffer-safe UTF-16 editor state mirroring `FormaInputConnection.java`.
+///
+/// Uses `i128` intermediate math for Android's relative `newCursorPosition` rule
+/// (`> 0`: `end + pos - 1`; `<= 0`: `start + pos`) and snaps split UTF-16 surrogate pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AndroidEditorBuffer {
+    text: String,
+    sel_start: usize,
+    sel_end: usize,
+    composing: Option<(usize, usize)>,
+}
+
+impl AndroidEditorBuffer {
+    /// Construct an empty editor buffer with caret at offset `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            text: String::new(),
+            sel_start: 0,
+            sel_end: 0,
+            composing: None,
+        }
+    }
+
+    /// Current UTF-8 text snapshot.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Current `(sel_start, sel_end)` UTF-16 range.
+    #[must_use]
+    pub const fn selection_utf16(&self) -> (usize, usize) {
+        (self.sel_start, self.sel_end)
+    }
+
+    /// Replace full text (e.g., on snapshot restore) and collapse caret to the end.
+    pub fn replace_all(&mut self, value: &str) {
+        let truncated = truncate_utf16(&self.text_filter(value), MAX_ANDROID_EDITOR_UTF16_UNITS);
+        let len = utf16_len(&truncated);
+        self.text = truncated;
+        self.sel_start = len;
+        self.sel_end = len;
+        self.composing = None;
+    }
+
+    fn text_filter(&self, value: &str) -> String {
+        let _ = self;
+        value.chars().filter(|c| !c.is_control()).collect()
+    }
+
+    /// Clamp and order `(start, end)` into valid UTF-16 scalar boundaries without underflow.
+    #[must_use]
+    pub fn clamp_utf16_range(text: &str, start: i32, end: i32) -> (usize, usize) {
+        let len = utf16_len(text) as i64;
+        let a = i64::from(start).clamp(0, len) as usize;
+        let b = i64::from(end).clamp(0, len) as usize;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        (snap_utf16_backward(text, lo), snap_utf16_forward(text, hi))
+    }
+
+    /// Set the active UTF-16 selection range (clamped and surrogate-safe).
+    pub fn set_selection(&mut self, start: i32, end: i32) {
+        let (lo, hi) = Self::clamp_utf16_range(&self.text, start, end);
+        self.sel_start = lo;
+        self.sel_end = hi;
+    }
+
+    /// Mark an active UTF-16 composing region; empty or invalid ranges clear composing state.
+    pub fn set_composing_region(&mut self, start: i32, end: i32) {
+        let (lo, hi) = Self::clamp_utf16_range(&self.text, start, end);
+        self.composing = (lo < hi).then_some((lo, hi));
+    }
+
+    /// Replace the active composing region (or selection) and apply Android's `newCursorPosition`.
+    pub fn commit_text(&mut self, incoming: &str, new_cursor_pos: i32) {
+        let (rep_lo, rep_hi) = self.composing.unwrap_or((self.sel_start, self.sel_end));
+        let filtered = self.text_filter(incoming);
+        let (ins_start, ins_end) = self.replace_utf16_range_inner(rep_lo, rep_hi, &filtered);
+        self.composing = None;
+        let target = android_new_cursor_pos(ins_start, ins_end, new_cursor_pos, &self.text);
+        self.sel_start = target;
+        self.sel_end = target;
+    }
+
+    /// Update the active composing text (or selection) and apply Android's `newCursorPosition`.
+    pub fn set_composing_text(&mut self, incoming: &str, new_cursor_pos: i32) {
+        let (rep_lo, rep_hi) = self.composing.unwrap_or((self.sel_start, self.sel_end));
+        let filtered = self.text_filter(incoming);
+        let (ins_start, ins_end) = self.replace_utf16_range_inner(rep_lo, rep_hi, &filtered);
+        self.composing = (ins_start < ins_end).then_some((ins_start, ins_end));
+        let target = android_new_cursor_pos(ins_start, ins_end, new_cursor_pos, &self.text);
+        self.sel_start = target;
+        self.sel_end = target;
+    }
+
+    /// Finish composing once, returning the committed composing substring (if non-empty).
+    pub fn finish_composing_text(&mut self) -> Option<String> {
+        let (lo, hi) = self.composing.take()?;
+        if lo >= hi {
+            return None;
+        }
+        let s = utf16_slice(&self.text, lo, hi);
+        if s.is_empty() {
+            None
+        } else {
+            self.sel_start = hi;
+            self.sel_end = hi;
+            Some(s)
+        }
+    }
+
+    /// Cancel active composing text, removing the uncommitted preedit range.
+    pub fn cancel_composing_text(&mut self) {
+        if let Some((lo, hi)) = self.composing.take() {
+            let _ = self.replace_utf16_range_inner(lo, hi, "");
+            self.sel_start = lo.min(utf16_len(&self.text));
+            self.sel_end = self.sel_start;
+        }
+    }
+
+    /// Delete up to `before`/`after` UTF-16 code units around the selection, surrogate-safely.
+    /// Returns the actual `(deleted_before, deleted_after)` UTF-16 unit counts.
+    pub fn delete_surrounding_utf16(&mut self, before: i32, after: i32) -> (usize, usize) {
+        let len = utf16_len(&self.text);
+        if len == 0 {
+            return (0, 0);
+        }
+        let before_req = i64::from(before).max(0) as usize;
+        let after_req = i64::from(after).max(0) as usize;
+
+        let raw_del_start = self.sel_start.saturating_sub(before_req);
+        let del_start = snap_utf16_backward(&self.text, raw_del_start);
+        let deleted_before = self.sel_start.saturating_sub(del_start);
+
+        let raw_del_end = self.sel_end.saturating_add(after_req).min(len);
+        let del_end = snap_utf16_forward(&self.text, raw_del_end);
+        let deleted_after = del_end.saturating_sub(self.sel_end);
+
+        if deleted_before == 0 && deleted_after == 0 {
+            return (0, 0);
+        }
+        let sel_mid = utf16_slice(&self.text, self.sel_start, self.sel_end);
+        let prefix = utf16_slice(&self.text, 0, del_start);
+        let suffix = utf16_slice(&self.text, del_end, len);
+        let sel_mid_len = utf16_len(&sel_mid);
+        self.text = format!("{prefix}{sel_mid}{suffix}");
+        self.sel_start = del_start;
+        self.sel_end = del_start.saturating_add(sel_mid_len);
+        self.composing = None;
+        (deleted_before, deleted_after)
+    }
+
+    /// Return up to `n` UTF-16 units before the selection start (empty for `n <= 0`).
+    #[must_use]
+    pub fn text_before_cursor(&self, n: i32) -> String {
+        if n <= 0 || self.text.is_empty() || self.sel_start == 0 {
+            return String::new();
+        }
+        let req = i64::from(n) as usize;
+        let lo = snap_utf16_backward(&self.text, self.sel_start.saturating_sub(req));
+        utf16_slice(&self.text, lo, self.sel_start)
+    }
+
+    /// Return up to `n` UTF-16 units after the selection end (empty for `n <= 0`).
+    #[must_use]
+    pub fn text_after_cursor(&self, n: i32) -> String {
+        let len = utf16_len(&self.text);
+        if n <= 0 || len == 0 || self.sel_end >= len {
+            return String::new();
+        }
+        let req = i64::from(n) as usize;
+        let hi = snap_utf16_forward(&self.text, self.sel_end.saturating_add(req).min(len));
+        utf16_slice(&self.text, self.sel_end, hi)
+    }
+
+    /// Delete active selection or one grapheme/codepoint before the caret (for `KEYCODE_DEL`).
+    pub fn delete_backward(&mut self) -> bool {
+        if self.sel_start < self.sel_end {
+            let (lo, _) = self.replace_utf16_range_inner(self.sel_start, self.sel_end, "");
+            self.sel_start = lo;
+            self.sel_end = lo;
+            self.composing = None;
+            return true;
+        }
+        if self.sel_start == 0 || self.text.is_empty() {
+            return false;
+        }
+        let before = utf16_slice(&self.text, 0, self.sel_start);
+        let Some(last) = before.chars().next_back() else {
+            return false;
+        };
+        let step = last.len_utf16();
+        let (lo, _) =
+            self.replace_utf16_range_inner(self.sel_start.saturating_sub(step), self.sel_start, "");
+        self.sel_start = lo;
+        self.sel_end = lo;
+        self.composing = None;
+        true
+    }
+
+    fn replace_utf16_range_inner(&mut self, lo: usize, hi: usize, insert: &str) -> (usize, usize) {
+        let total = utf16_len(&self.text);
+        let start = snap_utf16_backward(&self.text, lo.min(total));
+        let end = snap_utf16_forward(&self.text, hi.max(start).min(total));
+        let existing_kept = total.saturating_sub(end.saturating_sub(start));
+        let room = MAX_ANDROID_EDITOR_UTF16_UNITS.saturating_sub(existing_kept);
+        let bounded = truncate_utf16(insert, room);
+        let ins_len = utf16_len(&bounded);
+        let prefix = utf16_slice(&self.text, 0, start);
+        let suffix = utf16_slice(&self.text, end, total);
+        self.text = format!("{prefix}{bounded}{suffix}");
+        (start, start.saturating_add(ins_len))
+    }
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn utf16_to_byte(s: &str, target_utf16: usize, snap_forward: bool) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos == target_utf16 {
+            return byte_idx;
+        }
+        let next = u16_pos.saturating_add(ch.len_utf16());
+        if target_utf16 < next {
+            return if snap_forward {
+                byte_idx.saturating_add(ch.len_utf8())
+            } else {
+                byte_idx
+            };
+        }
+        u16_pos = next;
+    }
+    s.len()
+}
+
+fn snap_utf16_backward(s: &str, offset: usize) -> usize {
+    let byte = utf16_to_byte(s, offset, false);
+    utf16_len(&s[..byte])
+}
+
+fn snap_utf16_forward(s: &str, offset: usize) -> usize {
+    let byte = utf16_to_byte(s, offset, true);
+    utf16_len(&s[..byte])
+}
+
+fn utf16_slice(s: &str, lo: usize, hi: usize) -> String {
+    let start = utf16_to_byte(s, lo, false);
+    let end = utf16_to_byte(s, hi.max(lo), true);
+    s[start..end].to_owned()
+}
+
+fn truncate_utf16(s: &str, max_units: usize) -> String {
+    let mut used = 0usize;
+    let mut end_byte = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        let len = ch.len_utf16();
+        if used.saturating_add(len) > max_units {
+            break;
+        }
+        used = used.saturating_add(len);
+        end_byte = byte_idx.saturating_add(ch.len_utf8());
+    }
+    s[..end_byte].to_owned()
+}
+
+fn android_new_cursor_pos(
+    ins_start: usize,
+    ins_end: usize,
+    new_cursor_pos: i32,
+    text: &str,
+) -> usize {
+    let raw: i128 = if new_cursor_pos > 0 {
+        (ins_end as i128) + i128::from(new_cursor_pos) - 1
+    } else {
+        (ins_start as i128) + i128::from(new_cursor_pos)
+    };
+    let clamped = raw.clamp(0, utf16_len(text) as i128) as usize;
+    snap_utf16_backward(text, clamped)
+}
+
 /// Android JNI-ready 零 `unsafe` 状态桥(由 `AndroidSurface` 内嵌并供宿主单测直接覆盖)。
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[derive(Debug, Default)]
@@ -141,6 +450,7 @@ pub(crate) struct AndroidBridgeState {
     ax_elements: Vec<AndroidAxElement>,
     ax_focus: Option<u64>,
     semantic_actions: VecDeque<(u64, AxAction)>,
+    clipboard_bridge: crate::common::stub::BridgeSlot<dyn AndroidClipboardBridge>,
 }
 
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -281,6 +591,55 @@ impl AndroidBridgeState {
                 crate::resolve_a11y_reverse_action(node_id, &live, action)
             })
             .collect()
+    }
+
+    pub(crate) fn set_clipboard_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn AndroidClipboardBridge>>,
+    ) {
+        self.clipboard_bridge.set(bridge);
+    }
+
+    pub(crate) fn read_clipboard_payload(
+        &self,
+    ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Android ClipboardManager bridge not attached",
+            ));
+        };
+        let payload = bridge.read_clipboard()?;
+        crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+        Ok(payload)
+    }
+
+    pub(crate) fn write_clipboard_payload(
+        &self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Android ClipboardManager bridge not attached",
+            ));
+        };
+        bridge.write_clipboard(payload)
+    }
+
+    pub(crate) fn start_drag_drop(
+        &self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "Android startDragAndDrop bridge not attached",
+            ));
+        };
+        bridge.start_drag_drop(payload)
     }
 }
 
@@ -758,5 +1117,141 @@ mod tests {
             )],
         ));
         assert_eq!(provider.recompute_count(), 2);
+    }
+
+    #[test]
+    fn android_clipboard_bridge_roundtrips_and_validates_payload() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, MAX_CLIPBOARD_BYTES};
+
+        struct MockAndroidClipboard {
+            stored: Mutex<ClipboardPayload>,
+            dragged: Mutex<Option<ClipboardPayload>>,
+        }
+        impl AndroidClipboardBridge for MockAndroidClipboard {
+            fn read_clipboard(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .stored
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .stored
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+            fn start_drag_drop(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .dragged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload.clone());
+                Ok(())
+            }
+        }
+
+        let mut state = AndroidBridgeState::new();
+        let payload = ClipboardPayload {
+            plain_text: Some("hello".to_owned()),
+            html: Some("<b>hello</b>".to_owned()),
+            image_rgba: None,
+            file_uris: vec!["content://com.example/doc/1".to_owned()],
+        };
+        assert!(matches!(
+            state.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            state.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            state.start_drag_drop(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let mock = Arc::new(MockAndroidClipboard {
+            stored: Mutex::new(ClipboardPayload::default()),
+            dragged: Mutex::new(None),
+        });
+        state.set_clipboard_bridge(Some(Arc::clone(&mock) as Arc<dyn AndroidClipboardBridge>));
+
+        let nul_payload = ClipboardPayload::from_plain_text("bad\0text");
+        assert!(matches!(
+            state.write_clipboard_payload(&nul_payload),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let oversized = ClipboardPayload::from_plain_text("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+        assert!(matches!(
+            state.start_drag_drop(&oversized),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        state.write_clipboard_payload(&payload).unwrap();
+        assert_eq!(state.read_clipboard_payload().unwrap(), payload);
+        state.start_drag_drop(&payload).unwrap();
+        assert_eq!(
+            *mock
+                .dragged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(payload)
+        );
+    }
+
+    #[test]
+    fn android_editor_buffer_empty_and_extreme_ranges_never_underflow() {
+        let mut buf = AndroidEditorBuffer::new();
+        assert_eq!(buf.text_before_cursor(100), "");
+        assert_eq!(buf.text_after_cursor(100), "");
+        assert_eq!(buf.delete_surrounding_utf16(10, 10), (0, 0));
+        assert_eq!(buf.delete_surrounding_utf16(i32::MAX, i32::MIN), (0, 0));
+        buf.set_selection(-5, 5);
+        assert_eq!(buf.selection_utf16(), (0, 0));
+        buf.set_composing_region(0, 10);
+        assert_eq!(buf.finish_composing_text(), None);
+        buf.set_composing_text("", -10);
+        assert_eq!(buf.text(), "");
+        buf.commit_text("a", i32::MIN);
+        assert_eq!(buf.text(), "a");
+        assert_eq!(buf.selection_utf16(), (0, 0));
+        buf.commit_text("b", i32::MAX);
+        assert_eq!(buf.text(), "ba");
+        assert_eq!(buf.selection_utf16(), (2, 2));
+        assert_eq!(buf.text_before_cursor(i32::MAX), "ba");
+        assert_eq!(buf.text_after_cursor(i32::MAX), "");
+        assert_eq!(buf.text_before_cursor(i32::MIN), "");
+    }
+
+    #[test]
+    fn android_editor_buffer_relative_new_cursor_position_and_surrogates() {
+        let mut buf = AndroidEditorBuffer::new();
+        buf.commit_text("xy", 1);
+        buf.set_selection(1, 1);
+        // newCursorPosition > 0: end + pos - 1 => 3 + 2 - 1 = 4
+        buf.commit_text("ab", 2);
+        assert_eq!(buf.text(), "xaby");
+        assert_eq!(buf.selection_utf16(), (4, 4));
+        // newCursorPosition <= 0: start + pos => 4 + (-1) = 3
+        buf.commit_text("!", -1);
+        assert_eq!(buf.text(), "xaby!");
+        assert_eq!(buf.selection_utf16(), (3, 3));
+
+        // Surrogate pair safety: "a😀b" (UTF-16 offsets: a=0..1, 😀=1..3, b=3..4)
+        let mut s = AndroidEditorBuffer::new();
+        s.commit_text("a😀b", 1);
+        s.set_selection(3, 3);
+        assert_eq!(s.delete_surrounding_utf16(1, 0), (2, 0));
+        assert_eq!(s.text(), "ab");
+        assert_eq!(s.selection_utf16(), (1, 1));
+
+        // Composing text commits active substring once and clears composing range.
+        s.set_composing_text("ni", 1);
+        assert_eq!(s.finish_composing_text().as_deref(), Some("ni"));
+        assert_eq!(s.finish_composing_text(), None);
+        assert_eq!(s.text(), "anib");
     }
 }

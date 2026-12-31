@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Errors produced when validating or mutating iOS host scene state.
@@ -5,6 +6,7 @@ public enum FormaHostError: Error, Equatable, Sendable {
     case invalidScaleFactor(Double)
     case invalidSafeInsets(FormaSafeInsets)
     case invalidViewportSize(width: Double, height: Double)
+    case invalidClipboardPayload(String)
     case sceneAlreadyExists(String)
     case sceneNotFound(String)
 }
@@ -488,41 +490,134 @@ public enum FormaTouchPhase: Equatable, Sendable {
     case cancelled
 }
 
-/// Single pointer event in view-local logical points.
+/// Pointer device class forwarded from `UITouch.type`.
+public enum FormaPointerKind: String, Equatable, Sendable {
+    case touch
+    case pencil
+    case indirect
+}
+
+/// Single pointer event in view-local logical points, including optional Apple Pencil telemetry.
 public struct FormaTouchEvent: Equatable, Sendable {
     public var pointerId: UInt64
     public var phase: FormaTouchPhase
     public var x: Double
     public var y: Double
     public var timestamp: Double
+    public var kind: FormaPointerKind
+    public var pressure: Double
+    public var altitudeAngle: Double
+    public var azimuthAngle: Double
+    public var tiltX: Double
+    public var tiltY: Double
+    public var isCoalesced: Bool
 
-    public init(pointerId: UInt64, phase: FormaTouchPhase, x: Double, y: Double, timestamp: Double) {
+    public init(
+        pointerId: UInt64,
+        phase: FormaTouchPhase,
+        x: Double,
+        y: Double,
+        timestamp: Double,
+        kind: FormaPointerKind = .touch,
+        pressure: Double = 0.0,
+        altitudeAngle: Double = .pi / 2.0,
+        azimuthAngle: Double = 0.0,
+        tiltX: Double = 0.0,
+        tiltY: Double = 0.0,
+        isCoalesced: Bool = false
+    ) {
         self.pointerId = pointerId
         self.phase = phase
         self.x = x
         self.y = y
         self.timestamp = timestamp
+        self.kind = kind
+        self.pressure = pressure
+        self.altitudeAngle = altitudeAngle
+        self.azimuthAngle = azimuthAngle
+        self.tiltX = tiltX
+        self.tiltY = tiltY
+        self.isCoalesced = isCoalesced
+    }
+
+    /// Converts spherical UIKit altitude/azimuth angles (radians) into singularity-free tilt degrees.
+    public static func tiltDegrees(altitudeAngle: Double, azimuthAngle: Double) -> (tiltX: Double, tiltY: Double) {
+        guard altitudeAngle.isFinite, azimuthAngle.isFinite else {
+            return (0.0, 0.0)
+        }
+        let alt = min(max(altitudeAngle, 0.0), .pi / 2.0)
+        let horiz = cos(alt)
+        let vert = sin(alt)
+        let eps = 1e-12
+        let rawDx = horiz * cos(azimuthAngle)
+        let rawDy = horiz * sin(azimuthAngle)
+        let dx = abs(rawDx) < eps ? 0.0 : rawDx
+        let dy = abs(rawDy) < eps ? 0.0 : rawDy
+        let dz = abs(vert) < eps ? 0.0 : vert
+        let rawX = atan2(dx, dz) * 180.0 / .pi
+        let rawY = atan2(dy, dz) * 180.0 / .pi
+        return (
+            tiltX: min(max(rawX, -90.0), 90.0),
+            tiltY: min(max(rawY, -90.0), 90.0)
+        )
+    }
+
+    /// Clamps and sanitizes non-finite scalars to match `forma_kernel::PointerSample::sanitized()`.
+    public func sanitized() -> FormaTouchEvent {
+        let safeX = x.isFinite ? x : 0.0
+        let safeY = y.isFinite ? y : 0.0
+        let safeTs = timestamp.isFinite ? timestamp : 0.0
+        let safePressure = pressure.isFinite ? min(max(pressure, 0.0), 1.0) : 0.0
+        let safeAlt = altitudeAngle.isFinite ? min(max(altitudeAngle, 0.0), .pi / 2.0) : (.pi / 2.0)
+        let twoPi = 2.0 * Double.pi
+        let safeAz: Double
+        if azimuthAngle.isFinite {
+            let rem = azimuthAngle.truncatingRemainder(dividingBy: twoPi)
+            safeAz = rem < 0.0 ? rem + twoPi : rem
+        } else {
+            safeAz = 0.0
+        }
+        let safeTiltX = tiltX.isFinite ? min(max(tiltX, -90.0), 90.0) : 0.0
+        let safeTiltY = tiltY.isFinite ? min(max(tiltY, -90.0), 90.0) : 0.0
+        return FormaTouchEvent(
+            pointerId: pointerId,
+            phase: phase,
+            x: safeX,
+            y: safeY,
+            timestamp: safeTs,
+            kind: kind,
+            pressure: safePressure,
+            altitudeAngle: safeAlt,
+            azimuthAngle: safeAz,
+            tiltX: safeTiltX,
+            tiltY: safeTiltY,
+            isCoalesced: isCoalesced
+        )
     }
 }
 
-/// `UITextInput` marked-text / commit / cancel state machine.
+/// `UITextInput` marked-text, selection, replacement, and commit state machine.
 ///
-/// Maintains committed text before and after the cursor alongside optional
-/// in-flight composition text so index math stays total without force-unwraps.
+/// Tracks absolute UTF-16 `selectionRange` and optional `markedStartUtf16` / `markedSelectionOffset`
+/// so non-empty selections and intra-composition carets stay total and force-unwrap-free.
 public struct FormaImeState: Equatable, Sendable {
-    private var beforeCursor: String
+    private var text: String
+    private var selectionRange: NSRange
     public private(set) var markedText: String?
-    private var afterCursor: String
+    private var markedStartUtf16: Int?
+    private var markedSelectionOffset: Int
 
     public init(text: String = "") {
-        self.beforeCursor = text
+        self.text = text
+        self.selectionRange = NSRange(location: text.utf16.count, length: 0)
         self.markedText = nil
-        self.afterCursor = ""
+        self.markedStartUtf16 = nil
+        self.markedSelectionOffset = 0
     }
 
     /// Full visible text including any active marked composition string.
     public var currentText: String {
-        beforeCursor + (markedText ?? "") + afterCursor
+        text
     }
 
     /// Whether an IME composition session is currently active.
@@ -532,91 +627,212 @@ public struct FormaImeState: Equatable, Sendable {
 
     /// UTF-16 range of the marked composition substring, if any.
     public var markedUtf16Range: NSRange? {
-        guard let markedText else { return nil }
-        return NSRange(location: beforeCursor.utf16.count, length: markedText.utf16.count)
+        guard let markedText, let start = markedStartUtf16 else { return nil }
+        return NSRange(location: start, length: markedText.utf16.count)
     }
 
-    /// UTF-16 caret range positioned at the end of the active marked text (or cursor).
+    /// Current UTF-16 selection (or collapsed caret) range.
     public var selectedUtf16Range: NSRange {
-        let markedLen = markedText?.utf16.count ?? 0
-        return NSRange(location: beforeCursor.utf16.count + markedLen, length: 0)
+        selectionRange
     }
 
-    /// Begins a composition session with the supplied marked text.
-    public mutating func beginComposition(_ text: String) {
-        markedText = text
+    /// Selected substring when `selectedUtf16Range` is non-empty.
+    public var selectedText: String? {
+        guard selectionRange.length > 0 else { return nil }
+        return substring(inUtf16Range: selectionRange)
     }
 
-    /// Updates the marked composition text (starting a session if needed).
-    public mutating func updateComposition(_ text: String) {
-        markedText = text
+    /// Begins a composition session replacing the active marked text or selection.
+    public mutating func beginComposition(_ marked: String) {
+        updateComposition(marked, selectedUtf16Range: nil)
     }
 
-    /// Commits final text at the cursor and clears any active marked composition.
-    public mutating func commitText(_ text: String) {
-        beforeCursor.append(contentsOf: text)
+    /// Updates marked composition text while preserving optional intra-marked `selectedUtf16Range`.
+    public mutating func updateComposition(_ marked: String, selectedUtf16Range: NSRange? = nil) {
+        if marked.isEmpty {
+            cancelComposition()
+            return
+        }
+        let targetRange = markedUtf16Range ?? selectionRange
+        guard let bounds = resolveScalarBounds(in: text, range: targetRange, clampLength: true) else {
+            return
+        }
+        let startUtf16 = targetRange.location
+        text.replaceSubrange(bounds.start..<bounds.end, with: marked)
+        markedText = marked
+        markedStartUtf16 = startUtf16
+
+        let markedLen = marked.utf16.count
+        var relLoc = markedLen
+        var relLen = 0
+        if let sel = selectedUtf16Range, sel.location != NSNotFound, sel.location >= 0 {
+            let clampedLoc = min(sel.location, markedLen)
+            relLoc = snapBackwardUtf16(in: marked, offset: clampedLoc)
+            let safeLen = min(max(sel.length, 0), markedLen - relLoc)
+            let rawEnd = relLoc + safeLen
+            let snappedEnd = snapBackwardUtf16(in: marked, offset: rawEnd)
+            relLen = max(0, snappedEnd - relLoc)
+        }
+        markedSelectionOffset = relLoc
+        selectionRange = NSRange(location: startUtf16 + relLoc, length: relLen)
+    }
+
+    /// Commits final text replacing active marked text or selection, clearing marked state.
+    public mutating func commitText(_ incoming: String) {
+        let targetRange = markedUtf16Range ?? selectionRange
+        guard let bounds = resolveScalarBounds(in: text, range: targetRange, clampLength: true) else {
+            return
+        }
+        let startUtf16 = targetRange.location
+        text.replaceSubrange(bounds.start..<bounds.end, with: incoming)
         markedText = nil
+        markedStartUtf16 = nil
+        markedSelectionOffset = 0
+        selectionRange = NSRange(location: startUtf16 + incoming.utf16.count, length: 0)
     }
 
-    /// Cancels the active marked composition while preserving committed text.
+    /// Cancels active marked composition, restoring committed text and clearing marked offsets.
     public mutating func cancelComposition() {
+        if let range = markedUtf16Range,
+           let bounds = resolveScalarBounds(in: text, range: range, clampLength: true) {
+            text.removeSubrange(bounds.start..<bounds.end)
+            selectionRange = NSRange(location: range.location, length: 0)
+        }
         markedText = nil
+        markedStartUtf16 = nil
+        markedSelectionOffset = 0
     }
 
-    /// Deletes one grapheme cluster from marked text first, otherwise before the cursor.
-    /// Returns `true` if state changed.
+    /// Deletes one grapheme from marked text first, otherwise deletes active selection or char before caret.
     @discardableResult
     public mutating func deleteBackward() -> Bool {
-        if var marked = markedText {
+        if var marked = markedText, let start = markedStartUtf16 {
+            guard let bounds = resolveScalarBounds(
+                in: text,
+                range: NSRange(location: start, length: marked.utf16.count),
+                clampLength: true
+            ) else {
+                markedText = nil
+                markedStartUtf16 = nil
+                markedSelectionOffset = 0
+                return false
+            }
             if marked.isEmpty {
                 markedText = nil
+                markedStartUtf16 = nil
+                markedSelectionOffset = 0
+                return true
+            }
+            marked.removeLast()
+            text.replaceSubrange(bounds.start..<bounds.end, with: marked)
+            if marked.isEmpty {
+                markedText = nil
+                markedStartUtf16 = nil
+                markedSelectionOffset = 0
+                selectionRange = NSRange(location: start, length: 0)
             } else {
-                marked.removeLast()
-                markedText = marked.isEmpty ? nil : marked
+                markedText = marked
+                markedSelectionOffset = marked.utf16.count
+                selectionRange = NSRange(location: start + marked.utf16.count, length: 0)
             }
             return true
         }
-        guard !beforeCursor.isEmpty else { return false }
-        beforeCursor.removeLast()
+        if selectionRange.length > 0,
+           let bounds = resolveScalarBounds(in: text, range: selectionRange, clampLength: true) {
+            text.removeSubrange(bounds.start..<bounds.end)
+            selectionRange = NSRange(location: selectionRange.location, length: 0)
+            return true
+        }
+        guard selectionRange.location > 0,
+              let caret = scalarIndex(in: text, utf16Offset: selectionRange.location),
+              caret > text.startIndex else {
+            return false
+        }
+        let prev = text.index(before: caret)
+        let deletedUtf16 = text[prev..<caret].utf16.count
+        text.removeSubrange(prev..<caret)
+        selectionRange = NSRange(location: max(0, selectionRange.location - deletedUtf16), length: 0)
         return true
     }
 
     /// Replaces a UTF-16 range safely, ignoring out-of-bounds or mid-surrogate ranges.
     public mutating func replaceUtf16Range(_ range: NSRange, with replacement: String) {
-        let full = currentText
-        let utf16 = full.utf16
-        let total = utf16.count
-        guard range.location >= 0, range.location <= total else { return }
-        let startOffset = range.location
-        let maxLen = total - startOffset
-        let safeLen = min(max(range.length, 0), maxLen)
-        let endOffset = startOffset + safeLen
-
-        let rawStart = utf16.index(utf16.startIndex, offsetBy: startOffset)
-        let rawEnd = utf16.index(utf16.startIndex, offsetBy: endOffset)
-        guard let start = String.Index(rawStart, within: full),
-              let end = String.Index(rawEnd, within: full),
-              start <= end else {
+        guard let bounds = resolveScalarBounds(in: text, range: range, clampLength: true) else {
             return
         }
-
-        beforeCursor = String(full[..<start]) + replacement
-        afterCursor = String(full[end...])
+        text.replaceSubrange(bounds.start..<bounds.end, with: replacement)
         markedText = nil
+        markedStartUtf16 = nil
+        markedSelectionOffset = 0
+        selectionRange = NSRange(location: range.location + replacement.utf16.count, length: 0)
+    }
+
+    /// Sets a non-empty or collapsed UTF-16 selection range, ignoring out-of-bounds, overflow,
+    /// or mid-surrogate endpoints without disturbing active state.
+    public mutating func setSelectedUtf16Range(_ range: NSRange) {
+        guard let _ = resolveScalarBounds(in: text, range: range, clampLength: false) else {
+            return
+        }
+        selectionRange = range
+        markedText = nil
+        markedStartUtf16 = nil
+        markedSelectionOffset = 0
     }
 
     /// Moves the caret to a UTF-16 offset clamped to the current text length,
-    /// ignoring mid-surrogate offsets.
+    /// ignoring mid-surrogate offsets without altering cursor or marked text.
     public mutating func setCursorUtf16Offset(_ offset: Int) {
-        let full = currentText
-        let utf16 = full.utf16
-        let clamped = min(max(offset, 0), utf16.count)
-        let rawIndex = utf16.index(utf16.startIndex, offsetBy: clamped)
-        guard let split = String.Index(rawIndex, within: full) else { return }
-
-        beforeCursor = String(full[..<split])
-        afterCursor = String(full[split...])
+        let clamped = min(max(offset, 0), text.utf16.count)
+        guard scalarIndex(in: text, utf16Offset: clamped) != nil else { return }
+        selectionRange = NSRange(location: clamped, length: 0)
         markedText = nil
+        markedStartUtf16 = nil
+        markedSelectionOffset = 0
+    }
+
+    private func scalarIndex(in value: String, utf16Offset: Int) -> String.Index? {
+        let utf16 = value.utf16
+        guard utf16Offset >= 0, utf16Offset <= utf16.count else { return nil }
+        let raw = utf16.index(utf16.startIndex, offsetBy: utf16Offset)
+        return String.Index(raw, within: value)
+    }
+
+    private func snapBackwardUtf16(in value: String, offset: Int) -> Int {
+        var cur = min(max(offset, 0), value.utf16.count)
+        while cur > 0 && scalarIndex(in: value, utf16Offset: cur) == nil {
+            cur -= 1
+        }
+        return cur
+    }
+
+    private func resolveScalarBounds(
+        in value: String,
+        range: NSRange,
+        clampLength: Bool
+    ) -> (start: String.Index, end: String.Index)? {
+        guard range.location != NSNotFound, range.location >= 0, range.length >= 0 else {
+            return nil
+        }
+        let utf16 = value.utf16
+        let total = utf16.count
+        guard range.location <= total else { return nil }
+        let endOffset: Int
+        if clampLength {
+            let safeLen = min(range.length, total - range.location)
+            endOffset = range.location + safeLen
+        } else {
+            let (rawEnd, overflow) = range.location.addingReportingOverflow(range.length)
+            guard !overflow, rawEnd <= total else { return nil }
+            endOffset = rawEnd
+        }
+        let rawStart = utf16.index(utf16.startIndex, offsetBy: range.location)
+        let rawEnd = utf16.index(utf16.startIndex, offsetBy: endOffset)
+        guard let start = String.Index(rawStart, within: value),
+              let end = String.Index(rawEnd, within: value),
+              start <= end else {
+            return nil
+        }
+        return (start, end)
     }
 
     /// Returns the substring covering a UTF-16 range, or `nil` if empty/invalid.
@@ -704,6 +920,7 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     public private(set) var viewportSize: FormaViewportSize
     public private(set) var scaleFactor: Double
     public private(set) var safeInsets: FormaSafeInsets
+    public private(set) var keyboardInsetBottom: Double = 0.0
     public private(set) var environment: FormaEnvironmentState
     public private(set) var axNodes: [FormaAxNode] = []
     public private(set) var textGeometry: FormaTextGeometrySnapshot?
@@ -712,6 +929,17 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     public private(set) var recentTouches: [FormaTouchEvent] = []
     public private(set) var activatedAxIds: [UInt64] = []
     public private(set) var revision: UInt64 = 0
+
+    /// Base safe-area insets merged with the active docked keyboard bottom inset.
+    /// Hiding the keyboard (`keyboardInsetBottom == 0`) restores `safeInsets.bottom`.
+    public var effectiveSafeInsets: FormaSafeInsets {
+        FormaSafeInsets(
+            top: safeInsets.top,
+            leading: safeInsets.leading,
+            bottom: max(safeInsets.bottom, keyboardInsetBottom),
+            trailing: safeInsets.trailing
+        )
+    }
 
     public init(
         id: String,
@@ -766,6 +994,18 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
         }
     }
 
+    fileprivate mutating func setKeyboardInsetBottom(_ bottom: Double) throws {
+        guard bottom.isFinite, bottom >= 0.0 else {
+            throw FormaHostError.invalidSafeInsets(
+                FormaSafeInsets(top: 0, leading: 0, bottom: bottom, trailing: 0)
+            )
+        }
+        if keyboardInsetBottom != bottom {
+            keyboardInsetBottom = bottom
+            bumpDirty()
+        }
+    }
+
     fileprivate mutating func setEnvironment(_ next: FormaEnvironmentState) {
         if environment != next {
             environment = next
@@ -788,7 +1028,7 @@ public struct FormaHostSession: Equatable, Identifiable, Sendable {
     }
 
     fileprivate mutating func appendTouch(_ event: FormaTouchEvent) {
-        recentTouches.append(event)
+        recentTouches.append(event.sanitized())
         if recentTouches.count > Self.maxBufferedTouches {
             recentTouches.removeFirst(recentTouches.count - Self.maxBufferedTouches)
         }
@@ -881,6 +1121,47 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         try mutate(sceneId: sceneId) { session in
             try session.setSafeInsets(insets)
         }
+    }
+
+    /// Updates the docked software-keyboard bottom overlap inset (points); rejects negative/non-finite.
+    public func setKeyboardInset(sceneId: String, bottom: Double) throws {
+        try mutate(sceneId: sceneId) { session in
+            try session.setKeyboardInsetBottom(bottom)
+        }
+    }
+
+    /// Computes bottom overlap between `viewFrame` and `keyboardEndFrame` expressed in the **same**
+    /// coordinate space (e.g., both in `self.bounds` or both in `window.coordinateSpace`).
+    ///
+    /// Returns `0` for empty/null/non-finite rects, non-overlapping rects, or floating iPad
+    /// keyboards that do not dock near the bottom edge of `viewFrame`.
+    public static func computeKeyboardOverlapBottom(
+        viewFrame: CGRect,
+        keyboardEndFrame: CGRect
+    ) -> Double {
+        guard !viewFrame.isNull, !viewFrame.isInfinite,
+              !keyboardEndFrame.isNull, !keyboardEndFrame.isInfinite,
+              viewFrame.origin.x.isFinite, viewFrame.origin.y.isFinite,
+              viewFrame.size.width.isFinite, viewFrame.size.height.isFinite,
+              keyboardEndFrame.origin.x.isFinite, keyboardEndFrame.origin.y.isFinite,
+              keyboardEndFrame.size.width.isFinite, keyboardEndFrame.size.height.isFinite,
+              viewFrame.width > 0, viewFrame.height > 0,
+              keyboardEndFrame.width > 0, keyboardEndFrame.height > 0 else {
+            return 0.0
+        }
+        // Floating/undocked iPad keyboards do not reserve a contiguous bottom edge inset.
+        let dockTolerance: CGFloat = 1.0
+        guard keyboardEndFrame.maxY >= viewFrame.maxY - dockTolerance else {
+            return 0.0
+        }
+        let overlapRect = viewFrame.intersection(keyboardEndFrame)
+        guard !overlapRect.isNull, !overlapRect.isEmpty,
+              overlapRect.minY.isFinite, overlapRect.maxY.isFinite,
+              overlapRect.maxY >= viewFrame.maxY - dockTolerance else {
+            return 0.0
+        }
+        let overlap = viewFrame.maxY - overlapRect.minY
+        return overlap.isFinite && overlap > 0 ? Double(overlap) : 0.0
     }
 
     /// Propagates dark mode, high contrast, and reduce-motion environment flags.
@@ -1222,5 +1503,116 @@ public final class FormaHybridSurfaceHost {
             }
         }
         return entries.count
+    }
+}
+
+/// Rich clipboard payload aligned with `forma-kernel` SSOT bounds (4 MiB text/HTML, 512 URLs).
+public struct FormaClipboardPayload: Equatable, Sendable {
+    public static let maxBytes = 4 * 1024 * 1024
+    public static let maxFileUrls = 512
+    public static let maxUriBytes = 4096
+
+    public var plainText: String?
+    public var html: String?
+    public var fileUrls: [URL]
+
+    public init(plainText: String? = nil, html: String? = nil, fileUrls: [URL] = []) {
+        self.plainText = plainText
+        self.html = html
+        self.fileUrls = fileUrls
+    }
+
+    public var isEmpty: Bool {
+        plainText == nil && html == nil && fileUrls.isEmpty
+    }
+
+    /// Validates byte/count limits, rejects interior NUL bytes in text/HTML, and rejects control
+    /// characters in file URLs.
+    public func validated() -> Result<FormaClipboardPayload, FormaHostError> {
+        if let plainText {
+            if plainText.utf8.count > Self.maxBytes {
+                return .failure(.invalidClipboardPayload("plainText exceeds 4 MiB SSOT limit"))
+            }
+            if plainText.unicodeScalars.contains(where: { $0.value == 0 }) {
+                return .failure(.invalidClipboardPayload("plainText contains NUL byte"))
+            }
+        }
+        if let html {
+            if html.utf8.count > Self.maxBytes {
+                return .failure(.invalidClipboardPayload("html exceeds 4 MiB SSOT limit"))
+            }
+            if html.unicodeScalars.contains(where: { $0.value == 0 }) {
+                return .failure(.invalidClipboardPayload("html contains NUL byte"))
+            }
+        }
+        if fileUrls.count > Self.maxFileUrls {
+            return .failure(.invalidClipboardPayload("fileUrls exceeds 512 SSOT limit"))
+        }
+        for url in fileUrls {
+            let s = url.absoluteString
+            if s.isEmpty || s.utf8.count > Self.maxUriBytes {
+                return .failure(.invalidClipboardPayload("invalid fileUrl length"))
+            }
+            if s.unicodeScalars.contains(where: { $0.value <= 0x1F || (0x7F...0x9F).contains($0.value) }) {
+                return .failure(.invalidClipboardPayload("fileUrl contains control character"))
+            }
+        }
+        return .success(self)
+    }
+}
+
+/// Main-actor backend abstraction over `UIPasteboard.general`.
+@MainActor
+public protocol FormaPasteboardBackend: AnyObject {
+    func readPayload() -> FormaClipboardPayload
+    func writePayload(_ payload: FormaClipboardPayload)
+}
+
+/// Validating clipboard coordinator bridging `FormaImeState` copy/cut/paste to a backend.
+@MainActor
+public final class FormaPasteboardBridge {
+    private let backend: any FormaPasteboardBackend
+
+    public init(backend: any FormaPasteboardBackend) {
+        self.backend = backend
+    }
+
+    public func read() -> FormaClipboardPayload {
+        backend.readPayload()
+    }
+
+    public func write(_ payload: FormaClipboardPayload) throws {
+        switch payload.validated() {
+        case .success(let valid):
+            backend.writePayload(valid)
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func copy(from ime: FormaImeState) -> Bool {
+        guard let selected = ime.selectedText, !selected.isEmpty else { return false }
+        let payload = FormaClipboardPayload(plainText: selected)
+        guard case .success(let valid) = payload.validated() else { return false }
+        backend.writePayload(valid)
+        return true
+    }
+
+    @discardableResult
+    public func cut(from ime: inout FormaImeState) -> Bool {
+        guard copy(from: ime) else { return false }
+        return ime.deleteBackward()
+    }
+
+    @discardableResult
+    public func paste(into ime: inout FormaImeState) -> Bool {
+        let payload = backend.readPayload()
+        guard case .success(let valid) = payload.validated(),
+              let text = valid.plainText, !text.isEmpty else {
+            return false
+        }
+        ime.commitText(text)
+        return true
     }
 }

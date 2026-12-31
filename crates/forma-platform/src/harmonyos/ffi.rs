@@ -1429,8 +1429,28 @@ struct OHUdsPlainText {
 }
 
 #[repr(C)]
+struct OHUdsHtml {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 struct OHUdsFileUri {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+struct OHPasteboard {
+    _private: [u8; 0],
+}
+
+#[derive(Clone, Copy)]
+struct UdmfHtmlApi {
+    record_add_html: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsHtml) -> c_int,
+    record_get_html: unsafe extern "C" fn(*mut OHUdmfRecord, *mut OHUdsHtml) -> c_int,
+    uds_create: unsafe extern "C" fn() -> *mut OHUdsHtml,
+    uds_destroy: unsafe extern "C" fn(*mut OHUdsHtml),
+    uds_set_content: unsafe extern "C" fn(*mut OHUdsHtml, *const c_char) -> c_int,
+    uds_get_content: unsafe extern "C" fn(*mut OHUdsHtml) -> *const c_char,
 }
 
 #[derive(Clone, Copy)]
@@ -1457,6 +1477,7 @@ struct UdmfApi {
     plain_text_destroy: unsafe extern "C" fn(*mut OHUdsPlainText),
     plain_text_set_content: unsafe extern "C" fn(*mut OHUdsPlainText, *const c_char) -> c_int,
     plain_text_get_content: unsafe extern "C" fn(*mut OHUdsPlainText) -> *const c_char,
+    html: Option<UdmfHtmlApi>,
     file_uri: Option<UdmfFileUriApi>,
 }
 
@@ -1508,7 +1529,37 @@ fn udmf_api() -> Result<&'static UdmfApi, FormaError> {
             return None;
         };
 
-        // API 13+ FileUri 符号原子加载：全齐为 Some，否则退化为仅支持纯文本。
+        // API 12+ HTML symbols loaded atomically; missing symbols degrade gracefully.
+        // SAFETY: `handle` is non-null from `dlopen`; signatures match udmf.h:458,605 / uds.h:368-434.
+        let html = unsafe {
+            match (
+                load_sym(handle, c"OH_UdmfRecord_AddHtml"),
+                load_sym(handle, c"OH_UdmfRecord_GetHtml"),
+                load_sym(handle, c"OH_UdsHtml_Create"),
+                load_sym(handle, c"OH_UdsHtml_Destroy"),
+                load_sym(handle, c"OH_UdsHtml_SetContent"),
+                load_sym(handle, c"OH_UdsHtml_GetContent"),
+            ) {
+                (
+                    Some(record_add_html),
+                    Some(record_get_html),
+                    Some(uds_create),
+                    Some(uds_destroy),
+                    Some(uds_set_content),
+                    Some(uds_get_content),
+                ) => Some(UdmfHtmlApi {
+                    record_add_html,
+                    record_get_html,
+                    uds_create,
+                    uds_destroy,
+                    uds_set_content,
+                    uds_get_content,
+                }),
+                _ => None,
+            }
+        };
+
+        // API 13+ FileUri 符号原子加载：全齐为 Some，否则退化为仅支持纯文本/HTML。
         // SAFETY: `handle` 非空且来自 `dlopen`；符号签名对齐 uds.h / udmf.h。
         let file_uri = unsafe {
             match (
@@ -1552,6 +1603,7 @@ fn udmf_api() -> Result<&'static UdmfApi, FormaError> {
             plain_text_destroy,
             plain_text_set_content,
             plain_text_get_content,
+            html,
             file_uri,
         })
     });
@@ -1578,6 +1630,324 @@ impl<T> Drop for UdmfGuard<T> {
     }
 }
 
+/// Owned UDMF payload bundle whose field declaration order enforces LIFO drop:
+/// UDS items -> records -> `OH_UdmfData`.
+///
+/// `PENDING-HARDWARE-OHOS`: verify under HWASan on real device that retaining handles across
+/// `Add*` / `SetData` produces no double-free.
+struct PackedUdmfData {
+    _plain_texts: Vec<UdmfGuard<OHUdsPlainText>>,
+    _htmls: Vec<UdmfGuard<OHUdsHtml>>,
+    _file_uris: Vec<UdmfGuard<OHUdsFileUri>>,
+    _records: Vec<UdmfGuard<OHUdmfRecord>>,
+    data: UdmfGuard<OHUdmfData>,
+}
+
+fn encode_udmf_data(
+    api: &UdmfApi,
+    plain_text: Option<&str>,
+    html: Option<&str>,
+    uri_list: &[String],
+) -> Result<PackedUdmfData, FormaError> {
+    if html.is_some() && api.html.is_none() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+            "OH_UdsHtml unavailable",
+        ));
+    }
+    if !uri_list.is_empty() && api.file_uri.is_none() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_UDMF_EXT,
+            "OH_UdsFileUri unavailable (requires API 13+)",
+        ));
+    }
+
+    // SAFETY: calling resolved `OH_UdmfData_Create`; null is rejected immediately.
+    let data_ptr = unsafe { (api.data_create)() };
+    if data_ptr.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_Create returned null".to_owned(),
+        });
+    }
+    let data = UdmfGuard {
+        ptr: data_ptr,
+        destroy: api.data_destroy,
+    };
+    let mut records_in: Vec<UdmfGuard<OHUdmfRecord>> = Vec::new();
+    let mut plain_texts_in: Vec<UdmfGuard<OHUdsPlainText>> = Vec::new();
+    let mut htmls_in: Vec<UdmfGuard<OHUdsHtml>> = Vec::new();
+    let mut file_uris_in: Vec<UdmfGuard<OHUdsFileUri>> = Vec::new();
+
+    if let Some(text) = plain_text {
+        let c_text = CString::new(text).map_err(|_| FormaError::InvalidOperation {
+            reason: "UDMF plain text contains interior NUL byte".to_owned(),
+        })?;
+        // SAFETY: `OH_UdsPlainText_Create` is paired with `plain_text_destroy`.
+        let pt_ptr = unsafe { (api.plain_text_create)() };
+        if pt_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdsPlainText_Create returned null".to_owned(),
+            });
+        }
+        let pt = UdmfGuard {
+            ptr: pt_ptr,
+            destroy: api.plain_text_destroy,
+        };
+        // SAFETY: `pt.ptr` and NUL-terminated `c_text.as_ptr()` are valid.
+        let set_rc = unsafe { (api.plain_text_set_content)(pt.ptr, c_text.as_ptr()) };
+        if set_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdsPlainText_SetContent failed rc={set_rc}"),
+            });
+        }
+        // SAFETY: `OH_UdmfRecord_Create` is paired with `record_destroy`.
+        let rec_ptr = unsafe { (api.record_create)() };
+        if rec_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfRecord_Create returned null".to_owned(),
+            });
+        }
+        let rec = UdmfGuard {
+            ptr: rec_ptr,
+            destroy: api.record_destroy,
+        };
+        // SAFETY: `rec.ptr` and `pt.ptr` are valid; `PENDING-HARDWARE-OHOS` verify ownership on device.
+        let add_pt_rc = unsafe { (api.record_add_plain_text)(rec.ptr, pt.ptr) };
+        if add_pt_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfRecord_AddPlainText failed rc={add_pt_rc}"),
+            });
+        }
+        // SAFETY: `data.ptr` and `rec.ptr` are valid.
+        let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+        if add_rec_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfData_AddRecord failed rc={add_rec_rc}"),
+            });
+        }
+        records_in.push(rec);
+        plain_texts_in.push(pt);
+    }
+
+    if let (Some(html_text), Some(html_api)) = (html, api.html) {
+        let c_html = CString::new(html_text).map_err(|_| FormaError::InvalidOperation {
+            reason: "UDMF HTML contains interior NUL byte".to_owned(),
+        })?;
+        // SAFETY: `OH_UdsHtml_Create` is paired with `uds_destroy`.
+        let html_ptr = unsafe { (html_api.uds_create)() };
+        if html_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdsHtml_Create returned null".to_owned(),
+            });
+        }
+        let html_guard = UdmfGuard {
+            ptr: html_ptr,
+            destroy: html_api.uds_destroy,
+        };
+        // SAFETY: `html_guard.ptr` and NUL-terminated `c_html.as_ptr()` are valid.
+        let set_rc = unsafe { (html_api.uds_set_content)(html_guard.ptr, c_html.as_ptr()) };
+        if set_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdsHtml_SetContent failed rc={set_rc}"),
+            });
+        }
+        // SAFETY: `OH_UdmfRecord_Create` is paired with `record_destroy`.
+        let rec_ptr = unsafe { (api.record_create)() };
+        if rec_ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_UdmfRecord_Create returned null".to_owned(),
+            });
+        }
+        let rec = UdmfGuard {
+            ptr: rec_ptr,
+            destroy: api.record_destroy,
+        };
+        // SAFETY: `rec.ptr` and `html_guard.ptr` are valid; `PENDING-HARDWARE-OHOS` verify ownership on device.
+        let add_html_rc = unsafe { (html_api.record_add_html)(rec.ptr, html_guard.ptr) };
+        if add_html_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfRecord_AddHtml failed rc={add_html_rc}"),
+            });
+        }
+        // SAFETY: `data.ptr` and `rec.ptr` are valid.
+        let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+        if add_rec_rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("OH_UdmfData_AddRecord failed rc={add_rec_rc}"),
+            });
+        }
+        records_in.push(rec);
+        htmls_in.push(html_guard);
+    }
+
+    if let Some(fu_api) = api.file_uri {
+        for uri in uri_list {
+            let c_uri = CString::new(uri.as_str()).map_err(|_| FormaError::InvalidOperation {
+                reason: "UDMF URI contains interior NUL byte".to_owned(),
+            })?;
+            // SAFETY: `OH_UdsFileUri_Create` is paired with `uds_destroy`.
+            let fu_ptr = unsafe { (fu_api.uds_create)() };
+            if fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create returned null".to_owned(),
+                });
+            }
+            let fu = UdmfGuard {
+                ptr: fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `fu.ptr` and NUL-terminated `c_uri.as_ptr()` are valid.
+            let set_rc = unsafe { (fu_api.uds_set_file_uri)(fu.ptr, c_uri.as_ptr()) };
+            if set_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdsFileUri_SetFileUri failed rc={set_rc}"),
+                });
+            }
+            // SAFETY: `OH_UdmfRecord_Create` is paired with `record_destroy`.
+            let rec_ptr = unsafe { (api.record_create)() };
+            if rec_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdmfRecord_Create returned null".to_owned(),
+                });
+            }
+            let rec = UdmfGuard {
+                ptr: rec_ptr,
+                destroy: api.record_destroy,
+            };
+            // SAFETY: `rec.ptr` and `fu.ptr` are valid; `PENDING-HARDWARE-OHOS` verify ownership on device.
+            let add_fu_rc = unsafe { (fu_api.record_add_file_uri)(rec.ptr, fu.ptr) };
+            if add_fu_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfRecord_AddFileUri failed rc={add_fu_rc}"),
+                });
+            }
+            // SAFETY: `data.ptr` and `rec.ptr` are valid.
+            let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
+            if add_rec_rc != 0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("OH_UdmfData_AddRecord failed rc={add_rec_rc}"),
+                });
+            }
+            records_in.push(rec);
+            file_uris_in.push(fu);
+        }
+    }
+
+    Ok(PackedUdmfData {
+        _plain_texts: plain_texts_in,
+        _htmls: htmls_in,
+        _file_uris: file_uris_in,
+        _records: records_in,
+        data,
+    })
+}
+
+fn copy_uds_cstr(ptr: *const c_char, label: &str) -> Result<String, FormaError> {
+    if ptr.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("{label} returned null pointer"),
+        });
+    }
+    // SAFETY: `ptr` is non-null and borrowed from an active `UdmfGuard` for this copy.
+    let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| FormaError::InvalidOperation {
+            reason: format!("{label} returned invalid UTF-8"),
+        })?;
+    Ok(s.to_owned())
+}
+
+fn decode_udmf_data(
+    api: &UdmfApi,
+    data_ptr: *mut OHUdmfData,
+    uri_cap: usize,
+) -> Result<crate::harmonyos::pc_ffi::DecodedUdmfFields, FormaError> {
+    let mut count: u32 = 0;
+    // SAFETY: returned array and element pointers are borrowed from `data_ptr`; never freed here.
+    let records = unsafe { (api.data_get_records)(data_ptr, &mut count) };
+    if records.is_null() || count == 0 {
+        return Ok((None, None, Vec::new()));
+    }
+    let n = (count as usize).min(uri_cap.saturating_add(2));
+    // SAFETY: `records` is non-null and holds at least `count >= n` borrowed record pointers.
+    let rec_slice = unsafe { std::slice::from_raw_parts(records, n) };
+    if rec_slice.iter().any(|r| r.is_null()) {
+        return Err(FormaError::InvalidOperation {
+            reason: "OH_UdmfData_GetRecords contained null record pointer".to_owned(),
+        });
+    }
+    crate::harmonyos::pc_ffi::collect_udmf_records(
+        rec_slice,
+        uri_cap,
+        |rec| {
+            // SAFETY: allocates a fresh out-param destroyed at end of this closure.
+            let out_pt_ptr = unsafe { (api.plain_text_create)() };
+            if out_pt_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsPlainText_Create(out) returned null".to_owned(),
+                });
+            }
+            let out_pt = UdmfGuard {
+                ptr: out_pt_ptr,
+                destroy: api.plain_text_destroy,
+            };
+            // SAFETY: `rec` and `out_pt.ptr` are non-null and valid.
+            if unsafe { (api.record_get_plain_text)(rec, out_pt.ptr) } != 0 {
+                return Ok(None);
+            }
+            // SAFETY: `out_pt.ptr` stays live through `copy_uds_cstr`.
+            let content_ptr = unsafe { (api.plain_text_get_content)(out_pt.ptr) };
+            copy_uds_cstr(content_ptr, "OH_UdsPlainText_GetContent").map(Some)
+        },
+        |rec| {
+            let Some(html_api) = api.html else {
+                return Ok(None);
+            };
+            // SAFETY: allocates a fresh out-param destroyed at end of this closure.
+            let out_html_ptr = unsafe { (html_api.uds_create)() };
+            if out_html_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsHtml_Create(out) returned null".to_owned(),
+                });
+            }
+            let out_html = UdmfGuard {
+                ptr: out_html_ptr,
+                destroy: html_api.uds_destroy,
+            };
+            // SAFETY: `rec` and `out_html.ptr` are non-null and valid.
+            if unsafe { (html_api.record_get_html)(rec, out_html.ptr) } != 0 {
+                return Ok(None);
+            }
+            // SAFETY: `out_html.ptr` stays live through `copy_uds_cstr`.
+            let content_ptr = unsafe { (html_api.uds_get_content)(out_html.ptr) };
+            copy_uds_cstr(content_ptr, "OH_UdsHtml_GetContent").map(Some)
+        },
+        |rec| {
+            let Some(fu_api) = api.file_uri else {
+                return Ok(None);
+            };
+            // SAFETY: allocates a fresh out-param destroyed at end of this closure.
+            let out_fu_ptr = unsafe { (fu_api.uds_create)() };
+            if out_fu_ptr.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "OH_UdsFileUri_Create(out) returned null".to_owned(),
+                });
+            }
+            let out_fu = UdmfGuard {
+                ptr: out_fu_ptr,
+                destroy: fu_api.uds_destroy,
+            };
+            // SAFETY: `rec` and `out_fu.ptr` are non-null and valid.
+            if unsafe { (fu_api.record_get_file_uri)(rec, out_fu.ptr) } != 0 {
+                return Ok(None);
+            }
+            // SAFETY: `out_fu.ptr` stays live through `copy_uds_cstr`.
+            let uri_ptr = unsafe { (fu_api.uds_get_file_uri)(out_fu.ptr) };
+            copy_uds_cstr(uri_ptr, "OH_UdsFileUri_GetFileUri").map(Some)
+        },
+    )
+}
+
 pub(crate) fn pc_udmf_roundtrip_probe(
     payload: &crate::harmonyos::desktop_2in1::UdmfDropPayload,
 ) -> Result<crate::harmonyos::desktop_2in1::UdmfDropPayload, FormaError> {
@@ -1589,130 +1959,6 @@ pub(crate) fn pc_udmf_roundtrip_probe(
             "OH_UdsFileUri unavailable (requires API 13+)",
         ));
     }
-
-    // 声明顺序决定析构逆序：uds_out -> file_uris_in -> plain_texts_in -> records_in -> data。
-    // SAFETY: 调用已解析的 `OH_UdmfData_Create`，空指针立即报错。
-    let data_ptr = unsafe { (api.data_create)() };
-    if data_ptr.is_null() {
-        return Err(FormaError::InvalidOperation {
-            reason: "OH_UdmfData_Create 返回空指针".to_owned(),
-        });
-    }
-    let data = UdmfGuard {
-        ptr: data_ptr,
-        destroy: api.data_destroy,
-    };
-    let mut records_in: Vec<UdmfGuard<OHUdmfRecord>> = Vec::new();
-    let mut plain_texts_in: Vec<UdmfGuard<OHUdsPlainText>> = Vec::new();
-    let mut file_uris_in: Vec<UdmfGuard<OHUdsFileUri>> = Vec::new();
-
-    if let Some(text) = &payload.text {
-        let c_text = CString::new(text.as_str()).map_err(|_| FormaError::InvalidOperation {
-            reason: "UDMF 纯文本包含内部 NUL 字节".to_owned(),
-        })?;
-        // SAFETY: `OH_UdsPlainText_Create` 配对 `plain_text_destroy`。
-        let pt_ptr = unsafe { (api.plain_text_create)() };
-        if pt_ptr.is_null() {
-            return Err(FormaError::InvalidOperation {
-                reason: "OH_UdsPlainText_Create 返回空指针".to_owned(),
-            });
-        }
-        let pt = UdmfGuard {
-            ptr: pt_ptr,
-            destroy: api.plain_text_destroy,
-        };
-        // SAFETY: `pt.ptr` 与 `c_text.as_ptr()` 均有效且 NUL 结尾。
-        let set_rc = unsafe { (api.plain_text_set_content)(pt.ptr, c_text.as_ptr()) };
-        if set_rc != 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("OH_UdsPlainText_SetContent 失败 rc={set_rc}"),
-            });
-        }
-        // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
-        let rec_ptr = unsafe { (api.record_create)() };
-        if rec_ptr.is_null() {
-            return Err(FormaError::InvalidOperation {
-                reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
-            });
-        }
-        let rec = UdmfGuard {
-            ptr: rec_ptr,
-            destroy: api.record_destroy,
-        };
-        // PENDING-HARDWARE-OHOS: DevEco API 26 udmf.h 未注明 AddPlainText/AddRecord 是否接管所有权；
-        // 按 OpenHarmony shared_ptr C 封装语义保留输入句柄至读取完成并逆序销毁，须真机/HWASan 验证无双释。
-        // SAFETY: `rec.ptr` 与 `pt.ptr` 均有效。
-        let add_pt_rc = unsafe { (api.record_add_plain_text)(rec.ptr, pt.ptr) };
-        if add_pt_rc != 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("OH_UdmfRecord_AddPlainText 失败 rc={add_pt_rc}"),
-            });
-        }
-        // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
-        let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
-        if add_rec_rc != 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
-            });
-        }
-        records_in.push(rec);
-        plain_texts_in.push(pt);
-    }
-
-    if let Some(fu_api) = api.file_uri {
-        for uri in &payload.uri_list {
-            let c_uri = CString::new(uri.as_str()).map_err(|_| FormaError::InvalidOperation {
-                reason: "UDMF URI 包含内部 NUL 字节".to_owned(),
-            })?;
-            // SAFETY: `OH_UdsFileUri_Create` 配对 `uds_destroy`。
-            let fu_ptr = unsafe { (fu_api.uds_create)() };
-            if fu_ptr.is_null() {
-                return Err(FormaError::InvalidOperation {
-                    reason: "OH_UdsFileUri_Create 返回空指针".to_owned(),
-                });
-            }
-            let fu = UdmfGuard {
-                ptr: fu_ptr,
-                destroy: fu_api.uds_destroy,
-            };
-            // SAFETY: `fu.ptr` 与 `c_uri.as_ptr()` 均有效且 NUL 结尾。
-            let set_rc = unsafe { (fu_api.uds_set_file_uri)(fu.ptr, c_uri.as_ptr()) };
-            if set_rc != 0 {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("OH_UdsFileUri_SetFileUri 失败 rc={set_rc}"),
-                });
-            }
-            // SAFETY: `OH_UdmfRecord_Create` 配对 `record_destroy`。
-            let rec_ptr = unsafe { (api.record_create)() };
-            if rec_ptr.is_null() {
-                return Err(FormaError::InvalidOperation {
-                    reason: "OH_UdmfRecord_Create 返回空指针".to_owned(),
-                });
-            }
-            let rec = UdmfGuard {
-                ptr: rec_ptr,
-                destroy: api.record_destroy,
-            };
-            // PENDING-HARDWARE-OHOS: 同上，须真机确认 AddFileUri/AddRecord 析构无双释。
-            // SAFETY: `rec.ptr` 与 `fu.ptr` 均有效。
-            let add_fu_rc = unsafe { (fu_api.record_add_file_uri)(rec.ptr, fu.ptr) };
-            if add_fu_rc != 0 {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("OH_UdmfRecord_AddFileUri 失败 rc={add_fu_rc}"),
-                });
-            }
-            // SAFETY: `data.ptr` 与 `rec.ptr` 均有效。
-            let add_rec_rc = unsafe { (api.data_add_record)(data.ptr, rec.ptr) };
-            if add_rec_rc != 0 {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("OH_UdmfData_AddRecord 失败 rc={add_rec_rc}"),
-                });
-            }
-            records_in.push(rec);
-            file_uris_in.push(fu);
-        }
-    }
-
     if payload.text.is_none() && payload.uri_list.is_empty() {
         return Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
             mime_types: payload.mime_types.clone(),
@@ -1721,91 +1967,17 @@ pub(crate) fn pc_udmf_roundtrip_probe(
             point: payload.point,
         });
     }
-
-    let mut count: u32 = 0;
-    // SAFETY: 返回的数组与元素指针均从 `data` 借用，绝不调用 Destroy/free。
-    let records = unsafe { (api.data_get_records)(data.ptr, &mut count) };
-    if records.is_null() || count == 0 {
+    let packed = encode_udmf_data(api, payload.text.as_deref(), None, &payload.uri_list)?;
+    let (out_text, _out_html, out_uris) = decode_udmf_data(
+        api,
+        packed.data.ptr,
+        crate::harmonyos::desktop_2in1::MAX_UDMF_URIS,
+    )?;
+    if out_text.is_none() && out_uris.is_empty() {
         return Err(FormaError::InvalidOperation {
-            reason: "OH_UdmfData_GetRecords 返回空结果".to_owned(),
+            reason: "OH_UdmfData_GetRecords returned empty result".to_owned(),
         });
     }
-
-    let n = (count as usize).min(crate::harmonyos::desktop_2in1::MAX_UDMF_URIS.saturating_add(1));
-    let mut out_text: Option<String> = None;
-    let mut out_uris: Vec<String> = Vec::new();
-    for i in 0..n {
-        // SAFETY: `i < n <= count`，`records` 指向 `data` 持有的有效记录指针数组。
-        let rec = unsafe { *records.add(i) };
-        if rec.is_null() {
-            return Err(FormaError::InvalidOperation {
-                reason: "OH_UdmfData_GetRecords 包含空记录指针".to_owned(),
-            });
-        }
-        if out_text.is_none() {
-            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
-            let out_pt_ptr = unsafe { (api.plain_text_create)() };
-            if out_pt_ptr.is_null() {
-                return Err(FormaError::InvalidOperation {
-                    reason: "OH_UdsPlainText_Create(out) 返回空指针".to_owned(),
-                });
-            }
-            let out_pt = UdmfGuard {
-                ptr: out_pt_ptr,
-                destroy: api.plain_text_destroy,
-            };
-            // SAFETY: `rec` 与 `out_pt.ptr` 均有效。
-            if unsafe { (api.record_get_plain_text)(rec, out_pt.ptr) } == 0 {
-                // SAFETY: `out_pt.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_pt`。
-                let content_ptr = unsafe { (api.plain_text_get_content)(out_pt.ptr) };
-                if content_ptr.is_null() {
-                    return Err(FormaError::InvalidOperation {
-                        reason: "OH_UdsPlainText_GetContent 返回空指针".to_owned(),
-                    });
-                }
-                // SAFETY: `content_ptr` 非空且由 `out_pt` 借用，生命周期覆盖本次拷贝。
-                let text = unsafe { std::ffi::CStr::from_ptr(content_ptr) }
-                    .to_str()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: "OH_UdsPlainText_GetContent 返回非法 UTF-8".to_owned(),
-                    })?;
-                out_text = Some(text.to_owned());
-                continue;
-            }
-        }
-        if let Some(fu_api) = api.file_uri {
-            // SAFETY: 每次读取均新建独立 out 参数并在本轮迭代结束销毁。
-            let out_fu_ptr = unsafe { (fu_api.uds_create)() };
-            if out_fu_ptr.is_null() {
-                return Err(FormaError::InvalidOperation {
-                    reason: "OH_UdsFileUri_Create(out) 返回空指针".to_owned(),
-                });
-            }
-            let out_fu = UdmfGuard {
-                ptr: out_fu_ptr,
-                destroy: fu_api.uds_destroy,
-            };
-            // SAFETY: `rec` 与 `out_fu.ptr` 均有效。
-            if unsafe { (fu_api.record_get_file_uri)(rec, out_fu.ptr) } == 0 {
-                // SAFETY: `out_fu.ptr` 仍有效，拷贝为 Rust String 后再销毁 `out_fu`。
-                let uri_ptr = unsafe { (fu_api.uds_get_file_uri)(out_fu.ptr) };
-                if uri_ptr.is_null() {
-                    return Err(FormaError::InvalidOperation {
-                        reason: "OH_UdsFileUri_GetFileUri 返回空指针".to_owned(),
-                    });
-                }
-                // SAFETY: `uri_ptr` 非空且由 `out_fu` 借用，生命周期覆盖本次拷贝。
-                let uri = unsafe { std::ffi::CStr::from_ptr(uri_ptr) }
-                    .to_str()
-                    .map_err(|_| FormaError::InvalidOperation {
-                        reason: "OH_UdsFileUri_GetFileUri 返回非法 UTF-8".to_owned(),
-                    })?;
-                out_uris.push(uri.to_owned());
-            }
-        }
-    }
-
-    let _ = (&records_in, &plain_texts_in, &file_uris_in, &data);
     Ok(crate::harmonyos::desktop_2in1::UdmfDropPayload {
         mime_types: payload.mime_types.clone(),
         text: out_text,
@@ -1814,47 +1986,177 @@ pub(crate) fn pc_udmf_roundtrip_probe(
     })
 }
 
-static PASTEBOARD_LIB_AVAILABLE: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct PasteboardApi {
+    create: unsafe extern "C" fn() -> *mut OHPasteboard,
+    destroy: unsafe extern "C" fn(*mut OHPasteboard),
+    has_data: unsafe extern "C" fn(*mut OHPasteboard) -> bool,
+    get_data: unsafe extern "C" fn(*mut OHPasteboard, *mut c_int) -> *mut OHUdmfData,
+    set_data: unsafe extern "C" fn(*mut OHPasteboard, *mut OHUdmfData) -> c_int,
+    clear_data: unsafe extern "C" fn(*mut OHPasteboard) -> c_int,
+}
 
-fn pasteboard_lib_available() -> bool {
-    *PASTEBOARD_LIB_AVAILABLE.get_or_init(|| {
-        // SAFETY: static NUL-terminated library name with valid `RTLD_LAZY` flag (`PENDING-HARDWARE-OHOS`).
-        let raw = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
-        if raw.is_null() {
-            return false;
+static PASTEBOARD_API: OnceLock<Option<PasteboardApi>> = OnceLock::new();
+
+fn pasteboard_api() -> Result<&'static PasteboardApi, FormaError> {
+    let cached = PASTEBOARD_API.get_or_init(|| {
+        // SAFETY: static NUL-terminated library name with valid `RTLD_LAZY` flag (`COMPAT_API=12`).
+        let handle = unsafe { dlopen(c"libpasteboard.so".as_ptr(), RTLD_LAZY) };
+        if handle.is_null() {
+            return None;
         }
-        // Probe-only handle: no symbols are loaded; `DlHandleGuard` calls `dlclose` on drop.
-        let _guard = DlHandleGuard(raw);
-        true
+        // SAFETY: `handle` is non-null from `dlopen`; signatures match oh_pasteboard.h (API 13).
+        let syms = unsafe {
+            (
+                load_sym(handle, c"OH_Pasteboard_Create"),
+                load_sym(handle, c"OH_Pasteboard_Destroy"),
+                load_sym(handle, c"OH_Pasteboard_HasData"),
+                load_sym(handle, c"OH_Pasteboard_GetData"),
+                load_sym(handle, c"OH_Pasteboard_SetData"),
+                load_sym(handle, c"OH_Pasteboard_ClearData"),
+            )
+        };
+        if let (
+            Some(create),
+            Some(destroy),
+            Some(has_data),
+            Some(get_data),
+            Some(set_data),
+            Some(clear_data),
+        ) = syms
+        {
+            // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+            Some(PasteboardApi {
+                create,
+                destroy,
+                has_data,
+                get_data,
+                set_data,
+                clear_data,
+            })
+        } else {
+            // SAFETY: incomplete symbol table; close handle immediately.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            None
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+            "libpasteboard.so unavailable (requires API 13+)",
+        )
     })
 }
 
-/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
-pub(crate) fn ohos_read_pasteboard_payload() -> Result<forma_kernel::ClipboardPayload, FormaError> {
-    let reason = if pasteboard_lib_available() {
-        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
-    } else {
-        "libpasteboard.so unavailable"
-    };
-    Err(forma_runtime::capability_denied(
-        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
-        reason,
-    ))
+struct PasteboardGuard(*mut OHPasteboard, unsafe extern "C" fn(*mut OHPasteboard));
+
+impl Drop for PasteboardGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `OH_Pasteboard_Create` and not destroyed yet.
+            unsafe { (self.1)(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
 }
 
-/// Lazily probes `libpasteboard.so`; returns honest `CapabilityDenied` until API 13+ symbols are verified.
-pub(crate) fn ohos_write_pasteboard_payload(
-    _payload: &forma_kernel::ClipboardPayload,
-) -> Result<(), FormaError> {
-    let reason = if pasteboard_lib_available() {
-        "OH_Pasteboard C symbol bindings pending DevEco API 13+ verification"
-    } else {
-        "libpasteboard.so unavailable"
+/// Read rich clipboard payload via lazily-loaded `OH_Pasteboard` + `libudmf.so` (`SPEC-V5-05-R3`).
+pub(crate) fn ohos_read_pasteboard_payload() -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    let pb_api = pasteboard_api()?;
+    let udmf = udmf_api()?;
+    // SAFETY: calling resolved `OH_Pasteboard_Create`; paired with `PasteboardGuard`.
+    let pb_ptr = unsafe { (pb_api.create)() };
+    if pb_ptr.is_null() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+            "OH_Pasteboard_Create returned null",
+        ));
+    }
+    let pb = PasteboardGuard(pb_ptr, pb_api.destroy);
+    // SAFETY: `pb.0` is non-null and live.
+    if !unsafe { (pb_api.has_data)(pb.0) } {
+        return Ok(forma_kernel::ClipboardPayload::default());
+    }
+    let mut status: c_int = 0;
+    // SAFETY: `pb.0` and `&mut status` are valid; returned `OH_UdmfData*` is owned by caller.
+    let raw_data = unsafe { (pb_api.get_data)(pb.0, &mut status) };
+    if status != 0 {
+        return Err(crate::harmonyos::pc_ffi::map_pasteboard_err_code(
+            status,
+            "OH_Pasteboard_GetData",
+        ));
+    }
+    if raw_data.is_null() {
+        return Ok(forma_kernel::ClipboardPayload::default());
+    }
+    let data = UdmfGuard {
+        ptr: raw_data,
+        destroy: udmf.data_destroy,
     };
-    Err(forma_runtime::capability_denied(
-        crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
-        reason,
-    ))
+    let (plain_text, html, file_uris) =
+        decode_udmf_data(udmf, data.ptr, forma_kernel::MAX_CLIPBOARD_FILE_URIS)?;
+    let payload = forma_kernel::ClipboardPayload {
+        plain_text,
+        html,
+        image_rgba: None,
+        file_uris,
+    };
+    crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+    Ok(payload)
+}
+
+/// Write rich clipboard payload via lazily-loaded `OH_Pasteboard` + `libudmf.so` (`SPEC-V5-05-R3`).
+pub(crate) fn ohos_write_pasteboard_payload(
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+    if payload.image_rgba.is_some() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+            "OH_UdsPixelMap requires OH_PixelmapNative bridge",
+        ));
+    }
+    let pb_api = pasteboard_api()?;
+    let udmf = udmf_api()?;
+    // SAFETY: calling resolved `OH_Pasteboard_Create`; paired with `PasteboardGuard`.
+    let pb_ptr = unsafe { (pb_api.create)() };
+    if pb_ptr.is_null() {
+        return Err(forma_runtime::capability_denied(
+            crate::harmonyos::pc_ffi::OHOS_PASTEBOARD_EXT,
+            "OH_Pasteboard_Create returned null",
+        ));
+    }
+    let pb = PasteboardGuard(pb_ptr, pb_api.destroy);
+    if payload.is_empty() {
+        // SAFETY: `pb.0` is non-null and live.
+        let rc = unsafe { (pb_api.clear_data)(pb.0) };
+        return if rc == 0 {
+            Ok(())
+        } else {
+            Err(crate::harmonyos::pc_ffi::map_pasteboard_err_code(
+                rc,
+                "OH_Pasteboard_ClearData",
+            ))
+        };
+    }
+    let packed = encode_udmf_data(
+        udmf,
+        payload.plain_text.as_deref(),
+        payload.html.as_deref(),
+        &payload.file_uris,
+    )?;
+    // SAFETY: `pb.0` and `packed.data.ptr` are non-null and live throughout `SetData`.
+    let rc = unsafe { (pb_api.set_data)(pb.0, packed.data.ptr) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(crate::harmonyos::pc_ffi::map_pasteboard_err_code(
+            rc,
+            "OH_Pasteboard_SetData",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

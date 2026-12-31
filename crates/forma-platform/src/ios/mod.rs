@@ -38,6 +38,28 @@ pub use stub::{IosSurface, POLL_INTERVAL};
 /// 本平台后端是否在当前目标可用(非 iOS 目标编译为空壳)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "ios");
 
+/// Host/Swift bridge for iOS `UIPasteboard` and `UIDragInteraction` (`SPEC-V5-05-R3`).
+pub trait IosClipboardBridge: Send + Sync {
+    /// Read current clipboard payload from `UIPasteboard.general`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if unavailable or denied, or
+    /// [`FormaError::InvalidOperation`] on malformed payloads.
+    fn read_clipboard(&self) -> Result<forma_kernel::ClipboardPayload, FormaError>;
+
+    /// Write validated clipboard payload to `UIPasteboard.general`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if unsupported or failed.
+    fn write_clipboard(&self, payload: &forma_kernel::ClipboardPayload) -> Result<(), FormaError>;
+
+    /// Start an iOS drag session (`UIDragInteraction`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if unsupported or failed.
+    fn start_drag_drop(&self, payload: &forma_kernel::ClipboardPayload) -> Result<(), FormaError>;
+}
+
 /// 查询 iOS 首选系统区域（`CFLocaleCopyPreferredLanguages` → `"en-US"`）。
 #[must_use]
 pub fn query_system_locale() -> String {
@@ -362,14 +384,24 @@ mod stub {
 
     crate::common::stub::unsupported_surface! {
         /// 非 iOS 目标的空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
-        pub struct IosSurface;
+        pub struct IosSurface {
+            clipboard_bridge: crate::common::stub::BridgeSlot<dyn crate::ios::IosClipboardBridge>,
+        }
         ext: EXT,
         reason: REASON,
         impl_body: {
             /// 空壳构造。
             #[must_use]
             pub fn new() -> Self {
-                Self
+                Self::default()
+            }
+
+            /// Install or clear an optional Swift host `UIPasteboard` / `UIDragInteraction` bridge.
+            pub fn set_clipboard_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::ios::IosClipboardBridge>>,
+            ) {
+                self.clipboard_bridge.set(bridge);
             }
 
             /// 空壳挂接层:返回 `CapabilityDenied`。
@@ -386,36 +418,49 @@ mod stub {
                 None
             }
 
-            /// 读取 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            /// 读取 iOS 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn read_clipboard_payload(
                 &self,
             ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-                Err(capability_denied("clipboard", REASON))
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("clipboard", REASON));
+                };
+                let payload = bridge.read_clipboard()?;
+                crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+                Ok(payload)
             }
 
-            /// 写入 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            /// 写入 iOS 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn write_clipboard_payload(
                 &mut self,
-                _payload: &forma_kernel::ClipboardPayload,
+                payload: &forma_kernel::ClipboardPayload,
             ) -> Result<(), FormaError> {
-                Err(capability_denied("clipboard", REASON))
+                crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("clipboard", REASON));
+                };
+                bridge.write_clipboard(payload)
             }
 
-            /// 发起 iOS 拖放（缺乏 `UIDragInteraction` / `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+            /// 发起 iOS 拖放（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn start_drag_drop(
                 &mut self,
-                _payload: &forma_kernel::ClipboardPayload,
+                payload: &forma_kernel::ClipboardPayload,
             ) -> Result<(), FormaError> {
-                Err(capability_denied("drag_drop", REASON))
+                crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("drag_drop", REASON));
+                };
+                bridge.start_drag_drop(payload)
             }
 
             /// 空壳接收拖放事件（非 iOS 目标恒返回 `CapabilityDenied`）。
@@ -725,5 +770,65 @@ mod tests {
             ],
         ));
         assert_eq!(provider.recompute_count(), 2);
+    }
+
+    #[test]
+    fn ios_surface_clipboard_bridge_delegates_and_validates() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, FormaError};
+
+        struct Bridge(Mutex<ClipboardPayload>);
+        impl crate::ios::IosClipboardBridge for Bridge {
+            fn read_clipboard(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+            fn start_drag_drop(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+        }
+
+        let mut s = crate::ios::IosSurface::new();
+        let payload = ClipboardPayload {
+            plain_text: Some("ios".to_owned()),
+            html: Some("<em>ios</em>".to_owned()),
+            image_rgba: None,
+            file_uris: vec!["file:///tmp/a.txt".to_owned()],
+        };
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        s.set_clipboard_bridge(Some(Arc::new(Bridge(Mutex::new(
+            ClipboardPayload::default(),
+        )))));
+        let bad_nul = ClipboardPayload::from_plain_text("ios\0bad");
+        assert!(matches!(
+            s.write_clipboard_payload(&bad_nul),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        s.write_clipboard_payload(&payload).unwrap();
+        assert_eq!(s.read_clipboard_payload().unwrap(), payload);
+        s.start_drag_drop(&payload).unwrap();
+        s.set_clipboard_bridge(None);
+        assert!(matches!(
+            s.write_clipboard_payload(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

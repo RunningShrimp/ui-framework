@@ -132,6 +132,8 @@ pub struct HarmonyosSurface {
     pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
     ax_bridge: OhosAccessibilityBridge,
     pending_a11y_actions: VecDeque<(u64, AxAction)>,
+    clipboard_bridge:
+        crate::common::stub::BridgeSlot<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>,
     #[cfg(test)]
     vulkan_probe_override: Option<VulkanProbeFn>,
     #[cfg(test)]
@@ -175,6 +177,7 @@ impl HarmonyosSurface {
             pending_wheel_2d: Vec::new(),
             ax_bridge: OhosAccessibilityBridge::new(),
             pending_a11y_actions: VecDeque::new(),
+            clipboard_bridge: crate::common::stub::BridgeSlot::default(),
             #[cfg(test)]
             vulkan_probe_override: None,
             #[cfg(test)]
@@ -284,23 +287,38 @@ impl HarmonyosSurface {
         Ok(())
     }
 
-    /// 读取 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::read_pasteboard_payload`，未就绪诚实拒绝）。
-    ///
-    /// # Errors
-    /// 目标或符号不可用时返回 [`FormaError::CapabilityDenied`]。
-    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-        crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+    /// Install or clear an optional host/test `OH_Pasteboard` bridge.
+    pub fn set_clipboard_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>>,
+    ) {
+        self.clipboard_bridge.set(bridge);
     }
 
-    /// 写入 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::write_pasteboard_payload`，未就绪诚实拒绝）。
+    /// 读取 HarmonyOS 剪贴板富载荷（优先委托已挂接桥，否则经 `dlopen("libpasteboard.so")`）。
     ///
     /// # Errors
-    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪返回 [`FormaError::CapabilityDenied`]。
+    /// 目标、权限或符号不可用时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        crate::harmonyos::pc_ffi::read_pasteboard_payload_with(
+            self.form_factor,
+            self.clipboard_bridge.as_deref(),
+        )
+    }
+
+    /// 写入 HarmonyOS 剪贴板富载荷（优先委托已挂接桥，否则经 `dlopen("libpasteboard.so")`）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪或 `image_rgba` 返回 [`FormaError::CapabilityDenied`]。
     pub fn write_clipboard_payload(
         &mut self,
         payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+        crate::harmonyos::pc_ffi::write_pasteboard_payload_with(
+            self.form_factor,
+            payload,
+            self.clipboard_bridge.as_deref(),
+        )
     }
 
     /// 排空待消费跨窗口拖放事件（非 `Pc2In1` 形态恒空；`PENDING-HARDWARE-OHOS`）。

@@ -1,17 +1,19 @@
 package com.formaui.e2e;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.DragEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
-import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
@@ -25,9 +27,6 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static final int AX_FLAG_DISABLED = 1 << 1;
     private static final int AX_FLAG_CHECKED = 1 << 2;
     private static final int AX_FLAG_SELECTED = 1 << 4;
-
-    private static final int IME_PHASE_UPDATED = 1;
-    private static final int IME_PHASE_ENDED = 2;
 
     static {
         System.loadLibrary("forma_android_e2e");
@@ -47,6 +46,40 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         setFocusable(true);
         setFocusableInTouchMode(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        setOnDragListener(new OnDragListener() {
+            @Override
+            public boolean onDrag(View v, DragEvent event) {
+                if (event == null) {
+                    return false;
+                }
+                int action = event.getAction();
+                switch (action) {
+                    case DragEvent.ACTION_DRAG_STARTED:
+                    case DragEvent.ACTION_DRAG_ENTERED:
+                        nativeOnDragDrop(0, event.getX(), event.getY(), null, null, null);
+                        return true;
+                    case DragEvent.ACTION_DRAG_LOCATION:
+                        nativeOnDragDrop(1, event.getX(), event.getY(), null, null, null);
+                        return true;
+                    case DragEvent.ACTION_DROP: {
+                        ClipData clip = event.getClipData();
+                        if (clip == null) {
+                            return false;
+                        }
+                        FormaActivity.ExtractedClip data = FormaActivity.extractClipData(clip);
+                        nativeOnDragDrop(
+                                2, event.getX(), event.getY(), data.plainText, data.html, data.uris);
+                        return true;
+                    }
+                    case DragEvent.ACTION_DRAG_EXITED:
+                    case DragEvent.ACTION_DRAG_ENDED:
+                        nativeOnDragDrop(3, event.getX(), event.getY(), null, null, null);
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
     }
 
     void attachHybridContainer(FrameLayout container) {
@@ -69,6 +102,9 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     boolean onVsync(long frameTimeNanos) {
         boolean keepRunning = nativeTick(frameTimeNanos);
         applyPendingHybridOps();
+        if (hostActivity instanceof FormaActivity) {
+            ((FormaActivity) hostActivity).applyClipboardOps();
+        }
         return keepRunning;
     }
 
@@ -216,25 +252,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
-        return new BaseInputConnection(this, false) {
-            @Override
-            public boolean commitText(CharSequence text, int newCursorPosition) {
-                nativeOnTextInput(text == null ? "" : text.toString());
-                return true;
-            }
-
-            @Override
-            public boolean setComposingText(CharSequence text, int newCursorPosition) {
-                nativeOnComposition(IME_PHASE_UPDATED, text == null ? "" : text.toString());
-                return true;
-            }
-
-            @Override
-            public boolean finishComposingText() {
-                nativeOnComposition(IME_PHASE_ENDED, "");
-                return true;
-            }
-        };
+        return new FormaInputConnection(this, outAttrs);
     }
 
     @Override
@@ -419,8 +437,15 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native boolean nativeTick(long frameTimeNanos);
     private static native void nativeOnTouch(int kind, float x, float y);
     private static native boolean nativeOnKey(int keycode, boolean shift, boolean pressed);
-    private static native void nativeOnTextInput(String text);
-    private static native void nativeOnComposition(int phase, String text);
+    static native void nativeOnTextInput(String text);
+    static native void nativeOnComposition(int phase, String text);
+    static native void nativeOnDeleteSurrounding(int beforeUtf16, int afterUtf16);
+    static native void nativeOnSetSelection(int startUtf16, int endUtf16);
+    static native void nativeOnEditorAction(int actionId);
+    static native void nativeOnClipboardSnapshot(String plainText, String html, String[] uris);
+    static native String[] nativeDrainClipboardOps();
+    private static native void nativeOnDragDrop(
+            int kind, float rawX, float rawY, String plainText, String html, String[] uris);
     static native void nativeOnSafeArea(float top, float right, float bottom, float left);
     static native void nativeOnFoldPosture(
             boolean isFoldable,

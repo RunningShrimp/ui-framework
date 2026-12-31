@@ -738,6 +738,223 @@ struct FormaIosHostTests {
             "remove:\(idB)",
         ])
     }
+
+    @Test("Keyboard inset merges with base safe area, guards floating keyboards, and restores on hide")
+    func keyboardInsetMergesWithBaseSafeAreaAndRestoresOnHide() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(
+            id: "kb-scene",
+            size: FormaViewportSize(width: 390, height: 844),
+            scaleFactor: 3.0,
+            safeInsets: FormaSafeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+
+        // Docked keyboard overlapping view bottom (same coordinate space).
+        let overlap = FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        )
+        #expect(overlap == 336)
+
+        try registry.setKeyboardInset(sceneId: "kb-scene", bottom: overlap)
+        let active = try #require(registry.scene(id: "kb-scene"))
+        #expect(active.keyboardInsetBottom == 336)
+        #expect(active.effectiveSafeInsets.bottom == 336)
+        #expect(active.effectiveSafeInsets.top == 59)
+
+        // Hiding keyboard restores base Home Indicator safe area (34pt), never 0.
+        try registry.setKeyboardInset(sceneId: "kb-scene", bottom: 0)
+        let hidden = try #require(registry.scene(id: "kb-scene"))
+        #expect(hidden.keyboardInsetBottom == 0)
+        #expect(hidden.effectiveSafeInsets.bottom == 34)
+
+        // Floating iPad keyboard does not touch bottom edge -> overlap is 0.
+        let floating = FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 1024, height: 768),
+            keyboardEndFrame: CGRect(x: 300, y: 300, width: 320, height: 250)
+        )
+        #expect(floating == 0)
+
+        // Non-overlapping, empty, and non-finite rects return 0.
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 400),
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        ) == 0)
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: .zero,
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        ) == 0)
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            keyboardEndFrame: CGRect(x: 0, y: CGFloat.nan, width: 390, height: 336)
+        ) == 0)
+
+        // Invalid keyboard insets rejected cleanly.
+        for bad in [-1.0, .infinity, -.infinity] {
+            #expect(throws: FormaHostError.invalidSafeInsets(FormaSafeInsets(top: 0, leading: 0, bottom: bad, trailing: 0))) {
+                try registry.setKeyboardInset(sceneId: "kb-scene", bottom: bad)
+            }
+        }
+        do {
+            try registry.setKeyboardInset(sceneId: "kb-scene", bottom: .nan)
+            Issue.record("Expected invalidSafeInsets for NaN keyboard inset")
+        } catch let FormaHostError.invalidSafeInsets(rejected) {
+            #expect(rejected.bottom.isNaN)
+        }
+    }
+
+    @Test("IME preserves non-empty selection, replaces on commit/backspace, and tracks marked selectedRange")
+    func imeSelectionReplacementAndMarkedSelectedRange() {
+        var ime = FormaImeState(text: "hello")
+        ime.setSelectedUtf16Range(NSRange(location: 1, length: 3))
+        #expect(ime.selectedUtf16Range == NSRange(location: 1, length: 3))
+        #expect(ime.selectedText == "ell")
+
+        ime.commitText("i")
+        #expect(ime.currentText == "hio")
+        #expect(ime.selectedUtf16Range == NSRange(location: 2, length: 0))
+        #expect(ime.selectedText == nil)
+
+        ime.setSelectedUtf16Range(NSRange(location: 0, length: 2))
+        let deletedSelection = ime.deleteBackward()
+        #expect(deletedSelection)
+        #expect(ime.currentText == "o")
+        #expect(ime.selectedUtf16Range == NSRange(location: 0, length: 0))
+
+        // Marked text preserves intra-composition selectedRange and cleans up on cancel/replace.
+        ime.updateComposition("nihao", selectedUtf16Range: NSRange(location: 2, length: 0))
+        #expect(ime.markedText == "nihao")
+        #expect(ime.markedUtf16Range == NSRange(location: 0, length: 5))
+        #expect(ime.selectedUtf16Range == NSRange(location: 2, length: 0))
+        ime.cancelComposition()
+        #expect(ime.markedText == nil)
+        #expect(ime.markedUtf16Range == nil)
+        #expect(ime.currentText == "o")
+        #expect(ime.selectedUtf16Range == NSRange(location: 0, length: 0))
+
+        // Mid-surrogate & overflow ranges ignored.
+        var sur = FormaImeState(text: "a😀b")
+        sur.setSelectedUtf16Range(NSRange(location: 1, length: 1))
+        #expect(sur.selectedUtf16Range == NSRange(location: 4, length: 0))
+        sur.setSelectedUtf16Range(NSRange(location: Int.max, length: 1))
+        #expect(sur.selectedUtf16Range == NSRange(location: 4, length: 0))
+    }
+
+    @Test("Apple Pencil touch samples sanitize pressure, tilt, azimuth, and preserve coalesced order")
+    func pencilTouchSanitizesPressureTiltAzimuthAndCoalescing() throws {
+        let vertical = FormaTouchEvent.tiltDegrees(altitudeAngle: .pi / 2, azimuthAngle: 0)
+        #expect(abs(vertical.tiltX) < 1e-6)
+        #expect(abs(vertical.tiltY) < 1e-6)
+
+        let flatX = FormaTouchEvent.tiltDegrees(altitudeAngle: 0, azimuthAngle: 0)
+        #expect(abs(flatX.tiltX - 90) < 1e-6)
+        #expect(abs(flatX.tiltY) < 1e-6)
+
+        let flatY = FormaTouchEvent.tiltDegrees(altitudeAngle: 0, azimuthAngle: .pi / 2)
+        #expect(abs(flatY.tiltX) < 1e-6)
+        #expect(abs(flatY.tiltY - 90) < 1e-6)
+
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "pencil")
+        let s1 = FormaTouchEvent(
+            pointerId: 7,
+            phase: .moved,
+            x: 10,
+            y: 20,
+            timestamp: 1.0,
+            kind: .pencil,
+            pressure: 1.5,
+            altitudeAngle: .pi / 2,
+            azimuthAngle: .nan,
+            tiltX: 120,
+            tiltY: -120,
+            isCoalesced: true
+        )
+        let s2 = FormaTouchEvent(
+            pointerId: 7,
+            phase: .moved,
+            x: 12,
+            y: 22,
+            timestamp: 1.004,
+            kind: .pencil,
+            pressure: .nan,
+            altitudeAngle: .infinity,
+            azimuthAngle: -.infinity,
+            tiltX: .nan,
+            tiltY: .infinity,
+            isCoalesced: false
+        )
+        try registry.recordTouch(sceneId: "pencil", event: s1)
+        try registry.recordTouch(sceneId: "pencil", event: s2)
+        let touches = try #require(registry.scene(id: "pencil")?.recentTouches)
+        #expect(touches.count == 2)
+        #expect(touches[0].kind == .pencil)
+        #expect(touches[0].pressure == 1.0)
+        #expect(touches[0].azimuthAngle == 0.0)
+        #expect(touches[0].tiltX == 90.0)
+        #expect(touches[0].tiltY == -90.0)
+        #expect(touches[0].isCoalesced == true)
+        #expect(touches[1].pressure == 0.0)
+        #expect(touches[1].altitudeAngle == .pi / 2)
+        #expect(touches[1].azimuthAngle == 0.0)
+        #expect(touches[1].tiltX == 0.0)
+        #expect(touches[1].tiltY == 0.0)
+        #expect(touches[1].isCoalesced == false)
+    }
+
+    @Test("Pasteboard bridge enforces SSOT 4 MiB / 512 URL limits, rejects NUL, and drives copy/cut/paste")
+    @MainActor
+    func pasteboardBridgeRoundTripsRichPayloadAndRejectsInvalid() throws {
+        #expect(FormaClipboardPayload.maxBytes == 4 * 1024 * 1024)
+        #expect(FormaClipboardPayload.maxFileUrls == 512)
+
+        let backend = MockPasteboardBackend()
+        let bridge = FormaPasteboardBridge(backend: backend)
+        let rich = FormaClipboardPayload(
+            plainText: "hi",
+            html: "<b>hi</b>",
+            fileUrls: [URL(fileURLWithPath: "/tmp/a.txt")]
+        )
+        try bridge.write(rich)
+        #expect(bridge.read() == rich)
+
+        let oversized = FormaClipboardPayload(plainText: String(repeating: "x", count: FormaClipboardPayload.maxBytes + 1))
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(oversized)
+        }
+        let nulPayload = FormaClipboardPayload(plainText: "bad\0text")
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(nulPayload)
+        }
+        let tooManyUrls = FormaClipboardPayload(
+            fileUrls: (0..<(FormaClipboardPayload.maxFileUrls + 1)).map { URL(fileURLWithPath: "/tmp/\($0)") }
+        )
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(tooManyUrls)
+        }
+
+        var ime = FormaImeState(text: "abcdef")
+        ime.setSelectedUtf16Range(NSRange(location: 1, length: 3))
+        #expect(bridge.copy(from: ime))
+        #expect(bridge.read().plainText == "bcd")
+        #expect(bridge.cut(from: &ime))
+        #expect(ime.currentText == "aef")
+        #expect(bridge.paste(into: &ime))
+        #expect(ime.currentText == "abcdef")
+    }
+}
+
+@MainActor
+private final class MockPasteboardBackend: FormaPasteboardBackend {
+    var payload = FormaClipboardPayload()
+
+    func readPayload() -> FormaClipboardPayload {
+        payload
+    }
+
+    func writePayload(_ payload: FormaClipboardPayload) {
+        self.payload = payload
+    }
 }
 
 @MainActor

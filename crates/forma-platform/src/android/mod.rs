@@ -28,7 +28,8 @@ mod surface;
 #[cfg(target_os = "android")]
 pub use ffi::{AInputQueue, ANativeWindow, input_queue_handle_from_raw, window_handle_from_raw};
 pub use lifecycle::{
-    AndroidAxElement, AndroidEnvironmentEvent, AndroidSafeInsets, LifecycleAction, MAX_ANDROID_DPR,
+    AndroidAxElement, AndroidClipboardBridge, AndroidEditorBuffer, AndroidEnvironmentEvent,
+    AndroidSafeInsets, LifecycleAction, MAX_ANDROID_DPR, MAX_ANDROID_EDITOR_UTF16_UNITS,
     MAX_ANDROID_EVENT_QUEUE, MIN_ANDROID_DPR, WindowLifecycleState,
     apply_android_environment_events, sanitize_display_density,
 };
@@ -74,14 +75,25 @@ mod stub {
 
     crate::common::stub::unsupported_surface! {
         /// 非 Android 目标的空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
-        pub struct AndroidSurface;
+        pub struct AndroidSurface {
+            clipboard_bridge:
+                crate::common::stub::BridgeSlot<dyn crate::android::AndroidClipboardBridge>,
+        }
         ext: EXT,
         reason: REASON,
         impl_body: {
             /// 空壳构造。
             #[must_use]
             pub fn new() -> Self {
-                Self
+                Self::default()
+            }
+
+            /// Install or clear an optional JNI/host `ClipboardManager` + `startDragAndDrop` bridge.
+            pub fn set_clipboard_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::android::AndroidClipboardBridge>>,
+            ) {
+                self.clipboard_bridge.set(bridge);
             }
 
             /// 空壳挂接窗口:返回 `CapabilityDenied`。
@@ -103,36 +115,49 @@ mod stub {
                 Err(capability_denied(EXT, REASON))
             }
 
-            /// 读取 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+            /// 读取 Android 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn read_clipboard_payload(
                 &self,
             ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-                Err(capability_denied("clipboard", REASON))
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("clipboard", REASON));
+                };
+                let payload = bridge.read_clipboard()?;
+                crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+                Ok(payload)
             }
 
-            /// 写入 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+            /// 写入 Android 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn write_clipboard_payload(
                 &mut self,
-                _payload: &forma_kernel::ClipboardPayload,
+                payload: &forma_kernel::ClipboardPayload,
             ) -> Result<(), FormaError> {
-                Err(capability_denied("clipboard", REASON))
+                crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("clipboard", REASON));
+                };
+                bridge.write_clipboard(payload)
             }
 
-            /// 发起 Android 拖放（NDK 无 `startDragAndDrop`，恒返回 `CapabilityDenied`）。
+            /// 发起 Android 拖放（未挂接桥时诚实返回 `CapabilityDenied`）。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
             pub fn start_drag_drop(
                 &mut self,
-                _payload: &forma_kernel::ClipboardPayload,
+                payload: &forma_kernel::ClipboardPayload,
             ) -> Result<(), FormaError> {
-                Err(capability_denied("drag_drop", REASON))
+                crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+                let Some(bridge) = self.clipboard_bridge.as_deref() else {
+                    return Err(capability_denied("drag_drop", REASON));
+                };
+                bridge.start_drag_drop(payload)
             }
 
             /// 空壳接收拖放事件（非 Android 目标恒返回 `CapabilityDenied`）。
@@ -229,5 +254,55 @@ mod tests {
         ));
         crate::shell::assert_all_os_shell_denied(&mut s);
         assert!(s.drain_drag_drop_events().is_empty());
+    }
+
+    #[test]
+    fn android_surface_clipboard_bridge_delegates_and_stays_honest_when_detached() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, FormaError};
+
+        struct Bridge(Mutex<ClipboardPayload>);
+        impl crate::android::AndroidClipboardBridge for Bridge {
+            fn read_clipboard(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+            fn start_drag_drop(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+        }
+
+        let mut s = crate::android::AndroidSurface::new();
+        let payload = ClipboardPayload::from_plain_text("android");
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        s.set_clipboard_bridge(Some(Arc::new(Bridge(Mutex::new(
+            ClipboardPayload::default(),
+        )))));
+        s.write_clipboard_payload(&payload).unwrap();
+        assert_eq!(s.read_clipboard_payload().unwrap(), payload);
+        s.start_drag_drop(&payload).unwrap();
+        s.set_clipboard_bridge(None);
+        assert!(matches!(
+            s.start_drag_drop(&payload),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

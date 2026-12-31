@@ -55,6 +55,7 @@ pub struct IosSurface {
     registered_fonts: BTreeMap<u64, Arc<[u8]>>,
     host: IosHostState,
     drag_tracker: crate::common::drag_drop::DragDropTracker,
+    clipboard_bridge: crate::common::stub::BridgeSlot<dyn crate::ios::IosClipboardBridge>,
 }
 
 impl std::fmt::Debug for IosSurface {
@@ -102,46 +103,68 @@ impl IosSurface {
             registered_fonts: BTreeMap::new(),
             host: IosHostState::new(),
             drag_tracker: crate::common::drag_drop::DragDropTracker::new(),
+            clipboard_bridge: crate::common::stub::BridgeSlot::default(),
         }
     }
 
-    /// 读取 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
-    ///
-    /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
-    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-        Err(forma_runtime::capability_denied(
-            "clipboard",
-            "iOS UIPasteboard requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
-        ))
+    /// Install or clear an optional Swift host `UIPasteboard` / `UIDragInteraction` bridge.
+    pub fn set_clipboard_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::ios::IosClipboardBridge>>,
+    ) {
+        self.clipboard_bridge.set(bridge);
     }
 
-    /// 写入 iOS 剪贴板富载荷（缺乏 `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+    /// 读取 iOS 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
     ///
     /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    /// 未挂接桥或系统拒绝时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "iOS UIPasteboard bridge not attached",
+            ));
+        };
+        let payload = bridge.read_clipboard()?;
+        crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+        Ok(payload)
+    }
+
+    /// 写入 iOS 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
     pub fn write_clipboard_payload(
         &mut self,
-        _payload: &forma_kernel::ClipboardPayload,
+        payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        Err(forma_runtime::capability_denied(
-            "clipboard",
-            "iOS UIPasteboard requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
-        ))
+        crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "iOS UIPasteboard bridge not attached",
+            ));
+        };
+        bridge.write_clipboard(payload)
     }
 
-    /// 发起 iOS 拖放（缺乏 `UIDragInteraction` / `objc2-ui-kit`，恒返回 `CapabilityDenied`）。
+    /// 发起 iOS 拖放（未挂接桥时诚实返回 `CapabilityDenied`）。
     ///
     /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
     pub fn start_drag_drop(
         &mut self,
-        _payload: &forma_kernel::ClipboardPayload,
+        payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        Err(forma_runtime::capability_denied(
-            "drag_drop",
-            "iOS UIDragInteraction requires Swift host bridge or objc2-ui-kit (`PENDING-HARDWARE-IOS`)",
-        ))
+        crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+        let Some(bridge) = self.clipboard_bridge.as_deref() else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "iOS UIDragInteraction bridge not attached",
+            ));
+        };
+        bridge.start_drag_drop(payload)
     }
 
     /// 供未来 Swift 宿主桥投递校验后的跨应用拖放事件。

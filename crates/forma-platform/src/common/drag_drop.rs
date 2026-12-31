@@ -2,7 +2,30 @@
 
 use std::collections::VecDeque;
 
-use forma_kernel::{DragDropEvent, FormaError};
+use forma_kernel::{ClipboardPayload, DragDropEvent, FormaError};
+
+/// Validate a clipboard/drag payload against `forma-kernel` SSOT bounds and reject
+/// interior NUL bytes in `plain_text`/`html` before crossing C/JNI/Swift boundaries.
+pub(crate) fn validate_platform_clipboard_payload(
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    payload.validate()?;
+    if payload
+        .plain_text
+        .as_deref()
+        .is_some_and(|s| s.contains('\0'))
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: "clipboard plain_text must not contain NUL bytes".to_owned(),
+        });
+    }
+    if payload.html.as_deref().is_some_and(|s| s.contains('\0')) {
+        return Err(FormaError::InvalidOperation {
+            reason: "clipboard html must not contain NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// 单窗口跨应用拖放事件队列上限（防宿主未及时排空时无界增长）。
 pub(crate) const MAX_DRAG_DROP_QUEUE: usize = 256;

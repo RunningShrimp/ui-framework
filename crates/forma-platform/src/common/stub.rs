@@ -3,6 +3,36 @@
 //! 统一取代 `win32`/`linux`/`android`/`ios`/`harmonyos` 五处重复的 `mod stub`,
 //! 保持各后端公开类型名、构造方法与 `CapabilityDenied` 错误语义完全一致。
 
+/// `Debug + Default` wrapper for optional `Arc<dyn Bridge>` fields so user bridge
+/// traits do not need a `: Debug` bound inside `unsupported_surface!`.
+pub(crate) struct BridgeSlot<T: ?Sized>(Option<std::sync::Arc<T>>);
+
+impl<T: ?Sized> Default for BridgeSlot<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: ?Sized> std::fmt::Debug for BridgeSlot<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "BridgeSlot(Some)"
+        } else {
+            "BridgeSlot(None)"
+        })
+    }
+}
+
+impl<T: ?Sized> BridgeSlot<T> {
+    pub(crate) fn set(&mut self, bridge: Option<std::sync::Arc<T>>) {
+        self.0 = bridge;
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&T> {
+        self.0.as_deref()
+    }
+}
+
 macro_rules! unsupported_surface {
     (
         $(#[$meta:meta])*

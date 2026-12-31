@@ -125,6 +125,9 @@ mod stub {
         /// 非 ohos 目标的空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
         pub struct HarmonyosSurface {
             form_factor: HarmonyFormFactor,
+            clipboard_bridge: crate::common::stub::BridgeSlot<
+                dyn crate::harmonyos::pc_ffi::OhosClipboardBridge,
+            >,
         }
         ext: EXT,
         reason: REASON,
@@ -138,13 +141,24 @@ mod stub {
             /// 空壳按形态构造(`Mobile` 或 `Pc2In1`)。
             #[must_use]
             pub fn with_form_factor(form_factor: HarmonyFormFactor) -> Self {
-                Self { form_factor }
+                Self {
+                    form_factor,
+                    clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+                }
             }
 
             /// 当前形态。
             #[must_use]
             pub const fn form_factor(&self) -> HarmonyFormFactor {
                 self.form_factor
+            }
+
+            /// Install or clear an optional host/test `OH_Pasteboard` bridge.
+            pub fn set_clipboard_bridge(
+                &mut self,
+                bridge: Option<std::sync::Arc<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>>,
+            ) {
+                self.clipboard_bridge.set(bridge);
             }
 
             /// 空壳挂接窗口:返回 `CapabilityDenied`。
@@ -155,17 +169,20 @@ mod stub {
                 Err(capability_denied(EXT, REASON))
             }
 
-            /// 读取 HarmonyOS 剪贴板富载荷(非 ohos 目标恒返回 `CapabilityDenied`)。
+            /// 读取 HarmonyOS 剪贴板富载荷(未挂接桥时诚实返回 `CapabilityDenied`)。
             ///
             /// # Errors
-            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            /// 未挂接桥或目标不可用返回 [`FormaError::CapabilityDenied`]。
             pub fn read_clipboard_payload(
                 &self,
             ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-                crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+                crate::harmonyos::pc_ffi::read_pasteboard_payload_with(
+                    self.form_factor,
+                    self.clipboard_bridge.as_deref(),
+                )
             }
 
-            /// 写入 HarmonyOS 剪贴板富载荷(非 ohos 目标恒返回 `CapabilityDenied`)。
+            /// 写入 HarmonyOS 剪贴板富载荷(未挂接桥时诚实返回 `CapabilityDenied`)。
             ///
             /// # Errors
             /// 载荷非法返回 [`FormaError::InvalidOperation`]；否则返回 [`FormaError::CapabilityDenied`]。
@@ -173,7 +190,11 @@ mod stub {
                 &mut self,
                 payload: &forma_kernel::ClipboardPayload,
             ) -> Result<(), FormaError> {
-                crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+                crate::harmonyos::pc_ffi::write_pasteboard_payload_with(
+                    self.form_factor,
+                    payload,
+                    self.clipboard_bridge.as_deref(),
+                )
             }
 
             /// 排空跨窗口拖放事件(非 ohos 目标恒空)。
@@ -349,5 +370,54 @@ mod tests {
             s.push_semantic_action(1, forma_runtime::AxAction::Press);
             assert!(s.take_semantic_actions().is_empty());
         }
+    }
+
+    #[test]
+    fn harmonyos_surface_clipboard_bridge_delegates_without_faking_default() {
+        use std::sync::{Arc, Mutex};
+
+        use forma_kernel::{ClipboardPayload, FormaError};
+
+        use crate::harmonyos::pc_ffi::OhosClipboardBridge;
+
+        struct Bridge(Mutex<ClipboardPayload>);
+        impl OhosClipboardBridge for Bridge {
+            fn read_payload(&self) -> Result<ClipboardPayload, FormaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }
+            fn write_payload(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+                Ok(())
+            }
+        }
+
+        let mut s = super::HarmonyosSurface::new();
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        s.set_clipboard_bridge(Some(Arc::new(Bridge(Mutex::new(
+            ClipboardPayload::default(),
+        )))));
+        let rich = ClipboardPayload {
+            plain_text: Some("hi".to_owned()),
+            html: Some("<p>hi</p>".to_owned()),
+            image_rgba: None,
+            file_uris: vec!["file://media/x".to_owned()],
+        };
+        s.write_clipboard_payload(&rich).unwrap();
+        assert_eq!(s.read_clipboard_payload().unwrap(), rich);
+        s.set_clipboard_bridge(None);
+        assert!(matches!(
+            s.read_clipboard_payload(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }
