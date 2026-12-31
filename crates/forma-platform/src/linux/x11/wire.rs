@@ -728,6 +728,23 @@ impl X11Connection {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_clone_stream(&self) -> Result<UnixStream, FormaError> {
+        self.stream
+            .try_clone()
+            .map_err(|e| invalid_op(format!("failed to clone X11 stream for test: {e}")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_seq(&mut self, count: u16) {
+        self.next_seq = self.next_seq.wrapping_add(count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_pending_errors(&mut self) -> Vec<X11ErrorPacket> {
+        self.pending_errors.drain(..).collect()
+    }
+
     pub(crate) fn create_window(
         &mut self,
         wid: u32,

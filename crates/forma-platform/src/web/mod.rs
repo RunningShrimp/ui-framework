@@ -14,7 +14,6 @@
 pub mod aria_mirror;
 pub mod clipboard_dnd;
 pub mod fuic_host;
-#[cfg(any(target_arch = "wasm32", test))]
 pub mod hybrid;
 pub mod mapping;
 pub mod navigation;

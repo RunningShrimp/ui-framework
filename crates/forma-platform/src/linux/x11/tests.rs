@@ -1935,3 +1935,78 @@ fn x11_surface_atspi_roundtrip_and_feature_gate() {
         let _ = (packed1, packed2);
     }
 }
+
+#[cfg(not(target_env = "ohos"))]
+#[test]
+#[ignore = "requires live Xvfb DISPLAY (run via xvfb-run -a ... -- --ignored x11_hybrid_shape_live_xvfb)"]
+fn x11_hybrid_shape_live_xvfb() {
+    use forma_kernel::{HybridSurfaceHost, NativeViewId, NativeViewSlot};
+
+    use super::hybrid::X11HybridSurfaceHost;
+    use super::wire::{X11Connection, parse_display_target};
+
+    let display = std::env::var("DISPLAY").expect("DISPLAY required for Xvfb SHAPE test");
+    let target = parse_display_target(&display).unwrap();
+    let xauth = std::env::var("XAUTHORITY").ok();
+    let mut conn = X11Connection::connect(&target, xauth.as_deref()).unwrap();
+    let shape = conn
+        .query_extension("SHAPE")
+        .unwrap()
+        .expect("Xvfb must advertise SHAPE extension");
+    let parent = conn.alloc_xid().unwrap();
+    conn.create_window(parent, 320, 240).unwrap();
+    let child = conn.alloc_xid().unwrap();
+    conn.create_window(child, 120, 80).unwrap();
+    let stream_clone = conn.try_clone_stream().unwrap();
+
+    let mut host = X11HybridSurfaceHost::new(parent, true);
+    host.set_shape_major_opcode(shape.major_opcode);
+    let view_id = NativeViewId {
+        index: 0,
+        generation: 1,
+    };
+    host.register_child_xid(view_id, child);
+    host.attach_stream(stream_clone);
+
+    let slot = NativeViewSlot {
+        view_id,
+        rect: Rect {
+            x: 16.0,
+            y: 16.0,
+            width: 120.0,
+            height: 80.0,
+        },
+        clip_radius: 12.0,
+        clip_rect: Some(Rect {
+            x: 16.0,
+            y: 36.0,
+            width: 120.0,
+            height: 60.0,
+        }),
+        z_order: 1,
+        occluding_rects: vec![Rect {
+            x: 40.0,
+            y: 44.0,
+            width: 32.0,
+            height: 24.0,
+        }],
+    };
+    host.mount(&slot).unwrap();
+    assert!(
+        host.shape_packets_sent() >= 4,
+        "expected >= 4 SHAPE packets, got {}",
+        host.shape_packets_sent()
+    );
+    let shape_sent = u16::try_from(host.shape_packets_sent()).unwrap();
+    host.unmount(view_id).unwrap();
+    // Keep X11Connection as the single reader so `next_seq` stays exact:
+    // Reparent(1) + Configure(1) + SHAPE(shape_sent) + Map(1) + Unmap(1) + Destroy(1).
+    conn.advance_seq(5 + shape_sent);
+    conn.sync_input_focus().unwrap();
+    conn.destroy_window(parent).unwrap();
+    conn.sync_input_focus().unwrap();
+    assert!(
+        conn.drain_pending_errors().is_empty(),
+        "unexpected X11 errors during live SHAPE mount/unmount"
+    );
+}
