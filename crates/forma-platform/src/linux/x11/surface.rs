@@ -1,7 +1,7 @@
 //! Pure-Rust Linux X11 11.0 window surface implementing [`Surface`] and [`PresentTarget`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::time::Instant;
@@ -330,6 +330,29 @@ pub struct X11Surface {
         feature = "linux-portal"
     ))]
     appearance_listener: Option<crate::linux::portal::PortalAppearanceListener>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    tray_items: BTreeMap<u64, crate::linux::tray::StatusNotifierClient>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pending_tray_events: VecDeque<crate::linux::tray::LinuxTrayEvent>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    sni_watcher_available: bool,
+    pending_tray_removals: Arc<Mutex<Vec<u64>>>,
+    hotkey_items: BTreeMap<u64, (u8, u16)>,
+    pending_hotkey_removals: Arc<Mutex<Vec<u64>>>,
+    pending_hotkey_triggers: VecDeque<u64>,
+    next_shell_id: u64,
 }
 
 impl X11Surface {
@@ -429,6 +452,29 @@ impl X11Surface {
                 feature = "linux-portal"
             ))]
             appearance_listener: None,
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            tray_items: BTreeMap::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            pending_tray_events: VecDeque::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            sni_watcher_available: false,
+            pending_tray_removals: Arc::new(Mutex::new(Vec::new())),
+            hotkey_items: BTreeMap::new(),
+            pending_hotkey_removals: Arc::new(Mutex::new(Vec::new())),
+            pending_hotkey_triggers: VecDeque::new(),
+            next_shell_id: 1,
         };
         #[cfg(all(
             target_os = "linux",
@@ -443,6 +489,8 @@ impl X11Surface {
         ))]
         if init_portal {
             surface.init_appearance_portal();
+            surface.sni_watcher_available =
+                crate::linux::tray::StatusNotifierClient::probe_watcher_available();
         }
         #[cfg(not(all(
             target_os = "linux",
@@ -1120,6 +1168,23 @@ impl X11Surface {
                 let keycode = pkt[1];
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 let state = u16::from_le_bytes([pkt[28], pkt[29]]);
+                if code == EV_KEY_PRESS && wid == self.conn.setup.root_window {
+                    let clean_state =
+                        state & !(super::wire::X11_LOCK_MASK | super::wire::X11_MOD2_MASK);
+                    if let Some((&hk_id, _)) = self
+                        .hotkey_items
+                        .iter()
+                        .find(|(_, (kc, mods))| *kc == keycode && *mods == clean_state)
+                    {
+                        if self.pending_hotkey_triggers.len()
+                            >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE
+                        {
+                            let _ = self.pending_hotkey_triggers.pop_front();
+                        }
+                        self.pending_hotkey_triggers.push_back(hk_id);
+                        return;
+                    }
+                }
                 let Some(id) = self.find_window_by_xid(wid) else {
                     return;
                 };
@@ -1685,6 +1750,13 @@ impl Surface for X11Surface {
             feature = "linux-portal"
         ))]
         self.pump_appearance_events();
+        self.drain_shell_removals();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        self.pump_tray_events();
         self.core.drain_events()
     }
 
@@ -1749,7 +1821,18 @@ impl Surface for X11Surface {
             .union(PlatformCapabilities::MULTI_WINDOW)
             .union(PlatformCapabilities::CLIPBOARD)
             .union(PlatformCapabilities::WINDOW_CHROME)
+            .union(PlatformCapabilities::GLOBAL_HOTKEY)
             .union(crate::linux::portal_shell_caps());
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        let base = if self.sni_watcher_available {
+            base.union(PlatformCapabilities::SYSTEM_TRAY)
+        } else {
+            base
+        };
         if self.cursor_font.is_some() {
             base.union(PlatformCapabilities::CURSOR)
         } else {
@@ -1856,6 +1939,269 @@ impl crate::shell::OsShell for X11Surface {
             "notifications",
             "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
         ))
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let client = crate::linux::tray::StatusNotifierClient::connect_env(spec, Vec::new())?;
+            let id = self.next_shell_id;
+            self.next_shell_id = self.next_shell_id.saturating_add(1);
+            self.tray_items.insert(id, client);
+            self.sni_watcher_available = true;
+            return Ok(crate::shell::TrayHandle::new(
+                id,
+                Some(Arc::clone(&self.pending_tray_removals)),
+            ));
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = spec;
+            Err(capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let removed = self.tray_items.remove(&id).is_some();
+            if !removed && !self.sni_watcher_available {
+                return Err(capability_denied(
+                    "system_tray",
+                    "StatusNotifierWatcher unavailable",
+                ));
+            }
+            handle.mark_removed();
+            return Ok(());
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (&mut handle, id);
+            Err(capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        let Some((mods, target_ks)) = super::input::parse_x11_hotkey(&spec.shortcut) else {
+            return Err(invalid_op(format!(
+                "unsupported X11 global hotkey `{}`",
+                spec.shortcut
+            )));
+        };
+        let Some(&keycode) = self
+            .keyboard_map
+            .iter()
+            .find(|(_, ks)| ks.to_ascii_lowercase_keysym() == target_ks)
+            .map(|(kc, _)| kc)
+        else {
+            return Err(invalid_op(format!(
+                "no X11 keycode mapped for hotkey `{}`",
+                spec.shortcut
+            )));
+        };
+        self.conn
+            .grab_key(self.conn.setup.root_window, keycode, mods)?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        self.hotkey_items.insert(id, (keycode, mods));
+        Ok(crate::shell::GlobalHotkeyHandle::new(
+            id,
+            spec.shortcut.clone(),
+            Some(Arc::clone(&self.pending_hotkey_removals)),
+        ))
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((keycode, mods)) = self.hotkey_items.remove(&id) {
+            self.conn
+                .ungrab_key(self.conn.setup.root_window, keycode, mods)?;
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+}
+
+trait KeysymAsciiExt {
+    fn to_ascii_lowercase_keysym(self) -> u32;
+}
+
+impl KeysymAsciiExt for u32 {
+    fn to_ascii_lowercase_keysym(self) -> u32 {
+        if (u32::from(b'A')..=u32::from(b'Z')).contains(&self) {
+            self + 32
+        } else {
+            self
+        }
+    }
+}
+
+impl X11Surface {
+    fn drain_shell_removals(&mut self) {
+        let tray_ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        for id in tray_ids {
+            self.tray_items.remove(&id);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        let _ = tray_ids;
+
+        let hk_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in hk_ids {
+            if let Some((kc, mods)) = self.hotkey_items.remove(&id) {
+                let _ = self.conn.ungrab_key(self.conn.setup.root_window, kc, mods);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    fn pump_tray_events(&mut self) {
+        for client in self.tray_items.values() {
+            for ev in client.take_events() {
+                if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
+                    let _ = self.pending_tray_events.pop_front();
+                }
+                self.pending_tray_events.push_back(ev);
+            }
+        }
+    }
+
+    /// Update exported `com.canonical.dbusmenu` items for an active tray item.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `linux-portal` is disabled, or
+    /// [`FormaError::InvalidOperation`] if `handle_id` is unknown.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub fn set_tray_menu(
+        &mut self,
+        handle_id: u64,
+        items: Vec<crate::linux::tray::LinuxTrayMenuItem>,
+    ) -> Result<(), FormaError> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let client = self
+                .tray_items
+                .get(&handle_id)
+                .ok_or_else(|| invalid_op(format!("unknown X11 tray handle {handle_id}")))?;
+            return client.set_menu(items);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (handle_id, items);
+            Err(capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    /// Take queued `StatusNotifierItem` / `dbusmenu` events drained since the last call.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub fn take_tray_events(&mut self) -> Vec<crate::linux::tray::LinuxTrayEvent> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            return self.pending_tray_events.drain(..).collect();
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        Vec::new()
+    }
+
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keyboard_map_for_test(&self) -> &BTreeMap<u8, u32> {
+        &self.keyboard_map
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_window_for_test(&self) -> u32 {
+        self.conn.setup.root_window
     }
 }
 
@@ -2125,6 +2471,11 @@ impl PresentTarget for X11Surface {
 
 impl Drop for X11Surface {
     fn drop(&mut self) {
+        self.drain_shell_removals();
+        let root = self.conn.setup.root_window;
+        for (_, (keycode, mods)) in std::mem::take(&mut self.hotkey_items) {
+            let _ = self.conn.ungrab_key(root, keycode, mods);
+        }
         let entries: Vec<X11WindowEntry> =
             std::mem::take(&mut self.windows).into_values().collect();
         self.drag_trackers.clear();

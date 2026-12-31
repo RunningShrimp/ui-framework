@@ -4,7 +4,7 @@
 //! 事件在窗口过程里翻译成 [`RawEvent`] 放入线程本地队列,由安全层消费。
 
 #![allow(unsafe_code)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::num::NonZeroIsize;
@@ -14,19 +14,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use forma_kernel::{
-    AxStates, ClipboardPayload, CommandItem, CommandTree, DragDropEvent, FileDialogRequest,
-    FormaError, KeyModifiers, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILE_URIS,
+    AxRelation, AxStates, ClipboardPayload, CommandItem, CommandTree, DragDropEvent,
+    FileDialogRequest, FormaError, KeyModifiers, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILE_URIS,
     MAX_CLIPBOARD_HTML_WIRE_BYTES, MAX_CLIPBOARD_IMAGE_WIRE_BYTES, MAX_CLIPBOARD_URI_BYTES,
     MAX_MENU_DEPTH, NativeBackdrop, PointerButton, Role,
 };
 use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, E_FAIL, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, ERROR_BROKEN_PIPE,
-    ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, FreeLibrary, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-    LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetLastError,
-    SysAllocString, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+    BOOL, CloseHandle, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
+    ERROR_BROKEN_PIPE, ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS,
+    FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK, SetLastError, SysAllocString, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -50,7 +50,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     WriteFile,
 };
 use windows_sys::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
+    STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -62,7 +63,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT_COPY, OleInitialize, OleUninitialize, RegisterDragDrop,
-    ReleaseStgMedium, RevokeDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
@@ -70,7 +71,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4};
+use windows_sys::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4, VT_UNKNOWN,
+};
 use windows_sys::Win32::UI::Accessibility::{
     Assertive as LIVE_SETTING_ASSERTIVE, HCF_HIGHCONTRASTON, HIGHCONTRASTW,
     Off as LIVE_SETTING_OFF, Polite as LIVE_SETTING_POLITE, ProviderOptions,
@@ -94,8 +97,8 @@ use windows_sys::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CDERR_DIALOGFAILURE, CommDlgExtendedError, FNERR_BUFFERTOOSMALL, FNERR_INVALIDFILENAME,
-    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER,
-    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW,
+    FNERR_SUBCLASSFAILURE, GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_NOCHANGEDIR, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -109,28 +112,32 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::{
-    DROPFILES, DragQueryFileW, HDROP, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    DROPFILES, DragQueryFileW, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, HDROP,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
-    GetClientRect, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IsWindow, IsZoomed, LoadCursorW, MF_DISABLED, MF_GRAYED,
-    MF_POPUP, MF_STRING, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    RegisterClassW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETHIGHCONTRAST, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetMenu, SetParent,
-    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetClientRect, GetCursorPos, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_NO, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IDI_APPLICATION, IsWindow, IsZoomed, LoadCursorW,
+    LoadIconW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME, SM_CXPADDEDBORDER,
+    SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_SETANIMATION,
+    SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetMenu, SetParent, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -139,15 +146,18 @@ use crate::win32::decode::{
     FNERR_BUFFERTOOSMALL_CODE, FNERR_INVALIDFILENAME_CODE, FNERR_SUBCLASSFAILURE_CODE,
     MAX_AX_ACTION_QUEUE, MAX_ENV_EVENT_QUEUE, MAX_UIA_VALUE_UNITS, SPI_SETANIMATION_CODE,
     SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, TOGGLE_STATE_INDETERMINATE,
-    TOGGLE_STATE_OFF, TOGGLE_STATE_ON, UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID,
-    UIA_TOGGLE_PATTERN_ID, UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind,
-    Utf16CharDecoder, Win32HostAxState, classify_imm_buffer_bytes, classify_setting_change,
+    TOGGLE_STATE_OFF, TOGGLE_STATE_ON, TsfCompositionTracker, TsfImeTransition,
+    UIA_INVOKE_PATTERN_ID, UIA_SELECTION_ITEM_PATTERN_ID, UIA_TOGGLE_PATTERN_ID,
+    UIA_VALUE_PATTERN_ID, UIA_WINDOW_CONTROL_TYPE_ID, UiaPatternKind, Utf16CharDecoder,
+    Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32UiaRelationKind,
+    build_win32_toast_xml, classify_imm_buffer_bytes, classify_setting_change,
     classify_uia_pattern_id, decode_apps_use_light_theme, decode_bounded_utf16_z,
-    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
-    dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
-    map_open_file_dialog_result, push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events,
-    signed_hiword, signed_loword, take_ime_end_should_cancel, uia_control_type_id,
-    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states,
+    decode_tray_v4_lparam, decode_win32_modifiers, decode_win32_pointer_button,
+    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, ime_caret_point,
+    logical_to_physical, map_open_file_dialog_result, map_save_dialog_show_hresult,
+    push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events, signed_hiword,
+    signed_loword, take_ime_end_should_cancel, uia_control_type_id,
+    uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states, uia_relation_targets,
     uia_toggle_state_from_ax_states,
 };
 
@@ -256,6 +266,8 @@ struct Win32UiaSnapshot {
     has_keyboard_focus: bool,
     live_setting: i32,
     full_description: String,
+    elements: Arc<BTreeMap<u64, Win32AxElement>>,
+    relations: Vec<(AxRelation, u64)>,
     on_action: Option<UiaActionHook>,
 }
 
@@ -298,6 +310,34 @@ impl Win32UiaSnapshot {
             has_keyboard_focus: false,
             live_setting: 0,
             full_description: String::new(),
+            elements: Arc::new(BTreeMap::new()),
+            relations: Vec::new(),
+            on_action: None,
+        }
+    }
+
+    /// Node-scoped UIA snapshot for relation targets: sets `hwnd = 0` and keeps `elements` empty
+    /// so relation providers never alias the top-level HWND root or recurse.
+    fn for_node(window_id: u64, el: &Win32AxElement) -> Self {
+        let has_name = !el.name.is_empty();
+        Self {
+            hwnd: 0,
+            window_id,
+            window_title: String::new(),
+            has_focused_name: has_name,
+            focused_node_id: Some(el.id),
+            states: el.states,
+            value: String::new(),
+            name: el.name.clone(),
+            control_type_id: el.control_type_id,
+            automation_id: format!("forma-ax-{}", el.id),
+            is_enabled: el.enabled,
+            is_keyboard_focusable: el.enabled,
+            has_keyboard_focus: false,
+            live_setting: super::decode::uia_live_setting(el.live_region),
+            full_description: super::decode::format_uia_full_description(&el.agent_actions),
+            elements: Arc::new(BTreeMap::new()),
+            relations: Vec::new(),
             on_action: None,
         }
     }
@@ -310,6 +350,12 @@ impl Win32UiaSnapshot {
     }
 
     fn apply_ax_state(&mut self, ax_state: &Win32HostAxState, window_focused: bool) {
+        let live_map: BTreeMap<u64, Win32AxElement> = ax_state
+            .elements()
+            .into_iter()
+            .map(|el| (el.id, el))
+            .collect();
+        self.elements = Arc::new(live_map);
         if let Some(el) = ax_state.focused_element() {
             let has_name = !el.name.is_empty();
             if self.focused_node_id != Some(el.id) {
@@ -331,6 +377,7 @@ impl Win32UiaSnapshot {
             self.has_keyboard_focus = window_focused && el.enabled;
             self.live_setting = super::decode::uia_live_setting(el.live_region);
             self.full_description = super::decode::format_uia_full_description(&el.agent_actions);
+            self.relations = el.relations;
         } else {
             self.has_focused_name = false;
             self.focused_node_id = None;
@@ -344,6 +391,7 @@ impl Win32UiaSnapshot {
             self.has_keyboard_focus = false;
             self.live_setting = 0;
             self.full_description.clear();
+            self.relations.clear();
         }
     }
 }
@@ -1325,8 +1373,60 @@ unsafe extern "system" fn uia_get_property_value(
             || property_id == UIA_DescribedByPropertyId
             || property_id == UIA_ControllerForPropertyId
         {
-            // UIA requires VT_UNKNOWN / SAFEARRAY(VT_UNKNOWN) element providers for relation
-            // properties; leave VT_EMPTY until fragment-tree element providers are wired.
+            let kind = if property_id == UIA_LabeledByPropertyId {
+                Win32UiaRelationKind::LabeledBy
+            } else if property_id == UIA_DescribedByPropertyId {
+                Win32UiaRelationKind::DescribedBy
+            } else {
+                Win32UiaRelationKind::ControllerFor
+            };
+            let targets = uia_relation_targets(&snap.relations, &snap.elements, kind);
+            if targets.is_empty() {
+                return S_OK;
+            }
+            if kind == Win32UiaRelationKind::LabeledBy {
+                let Some(el) = snap.elements.get(&targets[0]) else {
+                    return S_OK;
+                };
+                let target_snap =
+                    Arc::new(Mutex::new(Win32UiaSnapshot::for_node(snap.window_id, el)));
+                let ptr = new_uia_provider_with_snapshot(target_snap);
+                out.Anonymous.Anonymous.vt = VT_UNKNOWN;
+                out.Anonymous.Anonymous.Anonymous.punkVal = ptr.cast();
+                return S_OK;
+            }
+            let Ok(count) = u32::try_from(targets.len()) else {
+                return E_FAIL;
+            };
+            // SAFETY: allocates a 1D SAFEARRAY of `VT_UNKNOWN` COM interface pointers.
+            let psa = unsafe { SafeArrayCreateVector(VT_UNKNOWN, 0, count) };
+            if psa.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            for (idx, target_id) in targets.iter().enumerate() {
+                let Some(el) = snap.elements.get(target_id) else {
+                    // SAFETY: destroys partially populated SAFEARRAY on unexpected missing element.
+                    unsafe {
+                        let _ = SafeArrayDestroy(psa);
+                    }
+                    return E_FAIL;
+                };
+                let target_snap =
+                    Arc::new(Mutex::new(Win32UiaSnapshot::for_node(snap.window_id, el)));
+                let elem = UiaProviderGuard(new_uia_provider_with_snapshot(target_snap));
+                let i = idx as i32;
+                // SAFETY: `SafeArrayPutElement` AddRefs the `VT_UNKNOWN` pointer; `UiaProviderGuard` releases our temp ref.
+                let hr = unsafe { SafeArrayPutElement(psa, &i, elem.as_ptr()) };
+                if hr < 0 {
+                    // SAFETY: frees SAFEARRAY and releases already-stored elements on failure.
+                    unsafe {
+                        let _ = SafeArrayDestroy(psa);
+                    }
+                    return hr;
+                }
+            }
+            out.Anonymous.Anonymous.vt = VT_ARRAY | VT_UNKNOWN;
+            out.Anonymous.Anonymous.Anonymous.parray = psa;
             S_OK
         } else {
             S_OK
@@ -2170,6 +2270,2047 @@ thread_local! {
     // Isolated from `UI` RefCell so SetWindowPos(SWP_FRAMECHANGED) re-entering WM_NCCALCSIZE never panics.
     static CHROME_STATE: RefCell<BTreeMap<isize, WindowChromeCache>> = const { RefCell::new(BTreeMap::new()) };
     static HOTKEY_EVENTS: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
+    // Isolated from `UI` RefCell so TrackPopupMenuEx's modal loop never causes RefCell re-entrancy panic.
+    static TRAY_MENUS: RefCell<BTreeMap<(isize, u32), Vec<(u32, String)>>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_EVENTS: RefCell<VecDeque<Win32TrayEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+const WM_FORMA_TRAY: u32 = WM_APP + 0x41;
+
+// ---------------------------------------------------------------------------
+// Minimal RAII COM helpers (`IUnknown::Release` reuses Wave 44 `IUnknownVtbl` + `ComPtr`)
+// ---------------------------------------------------------------------------
+
+unsafe fn release_com_raw(ptr: *mut core::ffi::c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: caller transfers one owned COM interface reference whose first vtable slot is `IUnknownVtbl`.
+    unsafe {
+        let vtbl = *(ptr.cast::<*const IUnknownVtbl>());
+        let _ = ((*vtbl).release)(ptr);
+    }
+}
+
+/// Mirrors `COMDLG_FILTERSPEC` (`shtypes.h`) so `Cargo.toml` stays untouched (`Win32_UI_Shell_Common`).
+#[repr(C)]
+struct ComdlgFilterSpec {
+    psz_name: PCWSTR,
+    psz_spec: PCWSTR,
+}
+
+struct CoTaskMemGuard(*mut u16);
+
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: pointer was returned by a COM method requiring `CoTaskMemFree`.
+            unsafe {
+                CoTaskMemFree(self.0.cast());
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IFileSaveDialog COM bridge (replaces `GetSaveFileNameW`)
+// ---------------------------------------------------------------------------
+
+const CLSID_FILE_SAVE_DIALOG: GUID = GUID::from_u128(0xc0b4_e2f3_ba21_4773_8dba_335e_c946_eb8b);
+const IID_IFILE_SAVE_DIALOG: GUID = GUID::from_u128(0x84bc_cd23_5fde_4cdb_aea4_af64_b83d_78ab);
+const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x4382_6d1e_e718_42ee_bc55_a1e2_61c3_7bfe);
+
+#[repr(C)]
+struct IFileSaveDialogVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    show: unsafe extern "system" fn(*mut core::ffi::c_void, HWND) -> HRESULT,
+    set_file_types:
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const ComdlgFilterSpec) -> HRESULT,
+    set_file_type_index: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    get_file_type_index: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    advise: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT,
+    unadvise: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    set_options: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    get_options: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    set_default_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    set_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    get_folder:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_current_selection:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    set_file_name: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    get_file_name: unsafe extern "system" fn(*mut core::ffi::c_void, *mut PWSTR) -> HRESULT,
+    set_title: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    set_ok_button_label: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    set_file_name_label: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    get_result:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    add_place:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, i32) -> HRESULT,
+    set_default_extension: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR) -> HRESULT,
+    close: unsafe extern "system" fn(*mut core::ffi::c_void, HRESULT) -> HRESULT,
+    set_client_guid: unsafe extern "system" fn(*mut core::ffi::c_void, *const GUID) -> HRESULT,
+    clear_client_data: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+    set_filter:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    set_save_as_item:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    set_properties:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    set_collected_properties:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, BOOL) -> HRESULT,
+    get_properties:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    apply_properties: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        HWND,
+        *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IShellItemVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    bind_to_handler: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *const GUID,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_parent:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_display_name: unsafe extern "system" fn(*mut core::ffi::c_void, i32, *mut PWSTR) -> HRESULT,
+    get_attributes: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut u32) -> HRESULT,
+    compare: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        u32,
+        *mut i32,
+    ) -> HRESULT,
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic `combase.dll` loader for WinRT Toast notifications (zero `libcombase.a` link)
+// ---------------------------------------------------------------------------
+
+const IID_ITOAST_NOTIFICATION_MANAGER_STATICS: GUID =
+    GUID::from_u128(0x50ac_103f_d235_4598_bbef_98fe_4d1a_3ad4);
+const IID_ITOAST_NOTIFICATION_FACTORY: GUID =
+    GUID::from_u128(0x0412_4b20_82c6_4229_b109_fd9e_d466_2b53);
+const IID_IXML_DOCUMENT_IO: GUID = GUID::from_u128(0x6cd0_e74e_ee65_4489_9ebf_ca43_e87b_a637);
+
+type HString = *mut core::ffi::c_void;
+type RoInitializeFn = unsafe extern "system" fn(i32) -> HRESULT;
+type RoGetActivationFactoryFn =
+    unsafe extern "system" fn(HString, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+type RoActivateInstanceFn =
+    unsafe extern "system" fn(HString, *mut *mut core::ffi::c_void) -> HRESULT;
+type WindowsCreateStringFn = unsafe extern "system" fn(PCWSTR, u32, *mut HString) -> HRESULT;
+type WindowsDeleteStringFn = unsafe extern "system" fn(HString) -> HRESULT;
+
+struct CombaseFns {
+    ro_initialize: RoInitializeFn,
+    ro_get_activation_factory: RoGetActivationFactoryFn,
+    ro_activate_instance: RoActivateInstanceFn,
+    windows_create_string: WindowsCreateStringFn,
+    windows_delete_string: WindowsDeleteStringFn,
+}
+
+static COMBASE_FNS: OnceLock<Option<CombaseFns>> = OnceLock::new();
+
+fn ensure_combase() -> Option<&'static CombaseFns> {
+    COMBASE_FNS
+        .get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            let name = wide_nul("combase.dll");
+            // SAFETY: `name` is a NUL-terminated UTF-16 DLL name.
+            let module = unsafe { LoadLibraryW(name.as_ptr()) };
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: `module` is live and all symbol names are static NUL-terminated ASCII strings.
+            unsafe {
+                let Some(ro_init) = GetProcAddress(module, c"RoInitialize".as_ptr().cast()) else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(ro_factory) =
+                    GetProcAddress(module, c"RoGetActivationFactory".as_ptr().cast())
+                else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(ro_activate) =
+                    GetProcAddress(module, c"RoActivateInstance".as_ptr().cast())
+                else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(win_create) =
+                    GetProcAddress(module, c"WindowsCreateString".as_ptr().cast())
+                else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                let Some(win_delete) =
+                    GetProcAddress(module, c"WindowsDeleteString".as_ptr().cast())
+                else {
+                    let _ = FreeLibrary(module);
+                    return None;
+                };
+                // Keep `combase.dll` loaded for process lifetime so function pointers stay valid.
+                Some(CombaseFns {
+                    ro_initialize: core::mem::transmute::<_, RoInitializeFn>(ro_init),
+                    ro_get_activation_factory: core::mem::transmute::<_, RoGetActivationFactoryFn>(
+                        ro_factory,
+                    ),
+                    ro_activate_instance: core::mem::transmute::<_, RoActivateInstanceFn>(
+                        ro_activate,
+                    ),
+                    windows_create_string: core::mem::transmute::<_, WindowsCreateStringFn>(
+                        win_create,
+                    ),
+                    windows_delete_string: core::mem::transmute::<_, WindowsDeleteStringFn>(
+                        win_delete,
+                    ),
+                })
+            }
+        })
+        .as_ref()
+}
+
+struct HStringGuard {
+    handle: HString,
+    delete_fn: WindowsDeleteStringFn,
+}
+
+impl HStringGuard {
+    fn new(fns: &CombaseFns, text: &str) -> Result<Self, FormaError> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let Ok(len) = u32::try_from(units.len()) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "HSTRING length overflow".to_owned(),
+            });
+        };
+        let mut handle: HString = null_mut();
+        // SAFETY: `units` buffer is alive for `len` UTF-16 code units; `handle` receives ownership.
+        let hr = unsafe { (fns.windows_create_string)(units.as_ptr(), len, &mut handle) };
+        if hr < 0 || handle.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("WindowsCreateString failed (hr=0x{:08x})", hr as u32),
+            });
+        }
+        Ok(Self {
+            handle,
+            delete_fn: fns.windows_delete_string,
+        })
+    }
+}
+
+impl Drop for HStringGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `handle` was allocated by `WindowsCreateString` and is owned solely by this guard.
+            unsafe {
+                let _ = (self.delete_fn)(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
+#[repr(C)]
+struct IToastNotificationManagerStaticsVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_iids:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+    get_runtime_class_name:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    create_toast_notifier:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    create_toast_notifier_with_id: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        HString,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_template_content: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IToastNotificationFactoryVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_iids:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+    get_runtime_class_name:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    create_toast_notification: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IToastNotifierVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_iids:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+    get_runtime_class_name:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    show: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    hide: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    get_setting: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    add_to_schedule:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    remove_from_schedule:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    get_scheduled_toast_notifications:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct IXmlDocumentIOVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    get_iids:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+    get_runtime_class_name:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    load_xml: unsafe extern "system" fn(*mut core::ffi::c_void, HString) -> HRESULT,
+    load_xml_with_settings: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        HString,
+        *mut core::ffi::c_void,
+    ) -> HRESULT,
+    save_to_file_async: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+pub(crate) fn win32_toast_available() -> bool {
+    ensure_combase().is_some()
+}
+
+pub(crate) fn send_toast_notification(
+    spec: &crate::shell::NotificationSpec,
+) -> Result<(), FormaError> {
+    let Some(fns) = ensure_combase() else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "combase.dll unavailable for WinRT Toast notifications",
+        ));
+    };
+    // SAFETY: initializes WinRT single-threaded apartment; S_OK/S_FALSE/RPC_E_CHANGED_MODE all usable.
+    let init_hr = unsafe { (fns.ro_initialize)(0) };
+    if init_hr < 0 && init_hr != RPC_E_CHANGED_MODE {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("RoInitialize failed (hr=0x{:08x})", init_hr as u32),
+        });
+    }
+
+    let xml_cls = HStringGuard::new(fns, "Windows.Data.Xml.Dom.XmlDocument")?;
+    let mut xml_doc_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: activates `XmlDocument` WinRT class and transfers refcount=1 to `xml_doc`.
+    let hr = unsafe { (fns.ro_activate_instance)(xml_cls.handle, &mut xml_doc_raw) };
+    if hr < 0 || xml_doc_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "RoActivateInstance(XmlDocument) failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
+    }
+    let Some(xml_doc) = ComPtr::from_raw(xml_doc_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "RoActivateInstance(XmlDocument) returned null".to_owned(),
+        });
+    };
+
+    let mut xml_io_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `xml_doc` is a valid `IInspectable` COM object; queries `IXmlDocumentIO`.
+    let hr = unsafe {
+        let vtbl = *(xml_doc.raw.cast::<*const IUnknownVtbl>());
+        ((*vtbl).query_interface)(
+            xml_doc.raw,
+            (&IID_IXML_DOCUMENT_IO as *const GUID).cast(),
+            &mut xml_io_raw,
+        )
+    };
+    if hr < 0 || xml_io_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "QueryInterface(IXmlDocumentIO) failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
+    }
+    let Some(xml_io) = ComPtr::from_raw(xml_io_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "QueryInterface(IXmlDocumentIO) returned null".to_owned(),
+        });
+    };
+
+    let toast_xml = build_win32_toast_xml(spec);
+    let xml_hstr = HStringGuard::new(fns, &toast_xml)?;
+    // SAFETY: `xml_io` implements `IXmlDocumentIOVtbl`; `xml_hstr` is valid for call duration.
+    let hr = unsafe {
+        let vtbl = *(xml_io.raw.cast::<*const IXmlDocumentIOVtbl>());
+        ((*vtbl).load_xml)(xml_io.raw, xml_hstr.handle)
+    };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("IXmlDocumentIO::LoadXml failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+
+    let factory_cls = HStringGuard::new(fns, "Windows.UI.Notifications.ToastNotification")?;
+    let mut factory_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: retrieves `IToastNotificationFactory` activation factory.
+    let hr = unsafe {
+        (fns.ro_get_activation_factory)(
+            factory_cls.handle,
+            &IID_ITOAST_NOTIFICATION_FACTORY,
+            &mut factory_raw,
+        )
+    };
+    if hr < 0 || factory_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("ToastNotificationFactory failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+    let Some(factory) = ComPtr::from_raw(factory_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "ToastNotificationFactory returned null".to_owned(),
+        });
+    };
+
+    let mut toast_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `factory` implements `IToastNotificationFactoryVtbl`; `xml_doc` is a valid `IXmlDocument`.
+    let hr = unsafe {
+        let vtbl = *(factory.raw.cast::<*const IToastNotificationFactoryVtbl>());
+        ((*vtbl).create_toast_notification)(factory.raw, xml_doc.raw, &mut toast_raw)
+    };
+    if hr < 0 || toast_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("CreateToastNotification failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+    let Some(toast) = ComPtr::from_raw(toast_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "CreateToastNotification returned null".to_owned(),
+        });
+    };
+
+    let mgr_cls = HStringGuard::new(fns, "Windows.UI.Notifications.ToastNotificationManager")?;
+    let mut mgr_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: retrieves `IToastNotificationManagerStatics` activation factory.
+    let hr = unsafe {
+        (fns.ro_get_activation_factory)(
+            mgr_cls.handle,
+            &IID_ITOAST_NOTIFICATION_MANAGER_STATICS,
+            &mut mgr_raw,
+        )
+    };
+    if hr < 0 || mgr_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("ToastNotificationManager failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+    let Some(mgr) = ComPtr::from_raw(mgr_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "ToastNotificationManager returned null".to_owned(),
+        });
+    };
+
+    let aumid = HStringGuard::new(fns, "FormaUI.App")?;
+    let mut notifier_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `mgr` implements `IToastNotificationManagerStaticsVtbl`.
+    let hr = unsafe {
+        let vtbl = *(mgr
+            .raw
+            .cast::<*const IToastNotificationManagerStaticsVtbl>());
+        ((*vtbl).create_toast_notifier_with_id)(mgr.raw, aumid.handle, &mut notifier_raw)
+    };
+    if hr < 0 || notifier_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("CreateToastNotifierWithId failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+    let Some(notifier) = ComPtr::from_raw(notifier_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "CreateToastNotifierWithId returned null".to_owned(),
+        });
+    };
+
+    // SAFETY: `notifier` implements `IToastNotifierVtbl`; `toast` is a live `IToastNotification`.
+    let hr = unsafe {
+        let vtbl = *(notifier.raw.cast::<*const IToastNotifierVtbl>());
+        ((*vtbl).show)(notifier.raw, toast.raw)
+    };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("IToastNotifier::Show failed (hr=0x{:08x})", hr as u32),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TSF IME (`ITfThreadMgr` + `ITextStoreACP` + `ITfContextOwnerCompositionSink`)
+// ---------------------------------------------------------------------------
+
+const CLSID_TF_THREAD_MGR: GUID = GUID::from_u128(0x529a_9e6b_6587_4f23_ab9e_9c7d_683e_3c50);
+const IID_ITF_THREAD_MGR: GUID = GUID::from_u128(0xaa80_e801_2021_11d2_93e0_0060_b067_b86e);
+const IID_ITF_SOURCE: GUID = GUID::from_u128(0x4ea4_8a35_60ae_446f_8fd6_e6a8_d824_59f7);
+const IID_ITF_CONTEXT_OWNER_COMPOSITION_SINK: GUID =
+    GUID::from_u128(0x5f20_aa40_b57a_4f34_96ab_3576_f377_cc79);
+const IID_ITEXT_STORE_ACP: GUID = GUID::from_u128(0x2888_8fe3_c2a0_483a_a3ea_8cb1_ce51_ff3d);
+
+const TF_POPF_ALL: u32 = 1;
+const TF_INVALID_COOKIE: u32 = 0xFFFF_FFFF;
+const TS_E_NOLOCK: HRESULT = 0x8004_0201u32 as i32;
+const TS_E_SYNCHRONOUS: HRESULT = 0x8004_0208u32 as i32;
+const TS_LF_SYNC: u32 = 0x1;
+const TS_LF_READ: u32 = 0x2;
+const TS_LF_READWRITE: u32 = 0x6;
+const TS_DEFAULT_SELECTION: u32 = !0u32;
+const TS_AE_END: i32 = 2;
+const TS_RT_PLAIN: i32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TS_STATUS {
+    dw_dynamic_flags: u32,
+    dw_static_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TS_TEXTCHANGE {
+    acp_start: i32,
+    acp_old_end: i32,
+    acp_new_end: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TS_SELECTIONSTYLE {
+    ase: i32,
+    f_interim_char: BOOL,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TS_SELECTION_ACP {
+    acp_start: i32,
+    acp_end: i32,
+    style: TS_SELECTIONSTYLE,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TS_RUNINFO {
+    u_count: u32,
+    run_type: i32,
+}
+
+#[repr(C)]
+struct TS_ATTRVAL {
+    id_attr: GUID,
+    dw_overlap_id: u32,
+    var_value: VARIANT,
+}
+
+#[repr(C)]
+struct ITfThreadMgrVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    activate: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    deactivate: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+    create_document_mgr:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    enum_document_mgrs:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_focus:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    set_focus: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    associate_focus: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        HWND,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    is_thread_focus: unsafe extern "system" fn(*mut core::ffi::c_void, *mut BOOL) -> HRESULT,
+    get_function_provider: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    enum_function_providers:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_global_compartment:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct ITfDocumentMgrVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    create_context: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        u32,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT,
+    push: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    pop: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    get_top:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    get_base:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+    enum_contexts:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct ITfSourceVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    advise_sink: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut core::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT,
+    unadvise_sink: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct ITextStoreACPSinkVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    on_text_change:
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const TS_TEXTCHANGE) -> HRESULT,
+    on_selection_change: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+    on_layout_change: unsafe extern "system" fn(*mut core::ffi::c_void, i32, u32) -> HRESULT,
+    on_status_change: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    on_attrs_change:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32, i32, u32, *const GUID) -> HRESULT,
+    on_lock_granted: unsafe extern "system" fn(*mut core::ffi::c_void, u32) -> HRESULT,
+    on_start_edit_transaction: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+    on_end_edit_transaction: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct ITextStoreACPVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    advise_sink: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut core::ffi::c_void,
+        u32,
+    ) -> HRESULT,
+    unadvise_sink:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+    request_lock: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut HRESULT) -> HRESULT,
+    get_status: unsafe extern "system" fn(*mut core::ffi::c_void, *mut TS_STATUS) -> HRESULT,
+    query_insert: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        u32,
+        *mut i32,
+        *mut i32,
+    ) -> HRESULT,
+    get_selection: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        u32,
+        *mut TS_SELECTION_ACP,
+        *mut u32,
+    ) -> HRESULT,
+    set_selection:
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, *const TS_SELECTION_ACP) -> HRESULT,
+    get_text: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        *mut u16,
+        u32,
+        *mut u32,
+        *mut TS_RUNINFO,
+        u32,
+        *mut u32,
+        *mut i32,
+    ) -> HRESULT,
+    set_text: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        i32,
+        i32,
+        PCWSTR,
+        u32,
+        *mut TS_TEXTCHANGE,
+    ) -> HRESULT,
+    get_formatted_text: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_embedded: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        *const GUID,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    query_insert_embedded: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *const FORMATETC,
+        *mut BOOL,
+    ) -> HRESULT,
+    insert_embedded: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        i32,
+        i32,
+        *mut core::ffi::c_void,
+        *mut TS_TEXTCHANGE,
+    ) -> HRESULT,
+    insert_text_at_selection: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        PCWSTR,
+        u32,
+        *mut i32,
+        *mut i32,
+        *mut TS_TEXTCHANGE,
+    ) -> HRESULT,
+    insert_embedded_at_selection: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *mut core::ffi::c_void,
+        *mut i32,
+        *mut i32,
+        *mut TS_TEXTCHANGE,
+    ) -> HRESULT,
+    request_supported_attrs:
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, u32, *const GUID) -> HRESULT,
+    request_attrs_at_position:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32, u32, *const GUID, u32) -> HRESULT,
+    request_attrs_transitioning_at_position:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32, u32, *const GUID, u32) -> HRESULT,
+    find_next_attr_transition: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        i32,
+        u32,
+        *const GUID,
+        u32,
+        *mut i32,
+        *mut BOOL,
+        *mut i32,
+    ) -> HRESULT,
+    retrieve_requested_attrs: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *mut TS_ATTRVAL,
+        *mut u32,
+    ) -> HRESULT,
+    get_end_acp: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> HRESULT,
+    get_active_view: unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> HRESULT,
+    get_acp_from_point: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        *const POINT,
+        u32,
+        *mut i32,
+    ) -> HRESULT,
+    get_text_ext: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        u32,
+        i32,
+        i32,
+        *mut RECT,
+        *mut BOOL,
+    ) -> HRESULT,
+    get_screen_ext: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut RECT) -> HRESULT,
+    get_wnd: unsafe extern "system" fn(*mut core::ffi::c_void, u32, *mut HWND) -> HRESULT,
+}
+
+#[repr(C)]
+struct ITfContextOwnerCompositionSinkVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
+    on_start_composition: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut BOOL,
+    ) -> HRESULT,
+    on_update_composition: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+    ) -> HRESULT,
+    on_end_composition:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct FormaTextStore {
+    lp_text_store_vtbl: *const ITextStoreACPVtbl,
+    lp_comp_sink_vtbl: *const ITfContextOwnerCompositionSinkVtbl,
+    ref_count: AtomicU32,
+    hwnd: isize,
+    window_id: u64,
+    tracker: RefCell<TsfCompositionTracker>,
+    sink: RefCell<Option<*mut core::ffi::c_void>>,
+    lock_held: Cell<bool>,
+}
+
+static TEXT_STORE_VTBL: ITextStoreACPVtbl = ITextStoreACPVtbl {
+    query_interface: ts_query_interface,
+    add_ref: ts_add_ref,
+    release: ts_release,
+    advise_sink: ts_advise_sink,
+    unadvise_sink: ts_unadvise_sink,
+    request_lock: ts_request_lock,
+    get_status: ts_get_status,
+    query_insert: ts_query_insert,
+    get_selection: ts_get_selection,
+    set_selection: ts_set_selection,
+    get_text: ts_get_text,
+    set_text: ts_set_text,
+    get_formatted_text: ts_stub_not_impl_3,
+    get_embedded: ts_stub_not_impl_4,
+    query_insert_embedded: ts_query_insert_embedded,
+    insert_embedded: ts_insert_embedded,
+    insert_text_at_selection: ts_insert_text_at_selection,
+    insert_embedded_at_selection: ts_insert_embedded_at_selection,
+    request_supported_attrs: ts_request_supported_attrs,
+    request_attrs_at_position: ts_request_attrs_at_pos,
+    request_attrs_transitioning_at_position: ts_request_attrs_at_pos,
+    find_next_attr_transition: ts_find_next_attr_transition,
+    retrieve_requested_attrs: ts_retrieve_requested_attrs,
+    get_end_acp: ts_get_end_acp,
+    get_active_view: ts_get_active_view,
+    get_acp_from_point: ts_get_acp_from_point,
+    get_text_ext: ts_get_text_ext,
+    get_screen_ext: ts_get_screen_ext,
+    get_wnd: ts_get_wnd,
+};
+
+static COMP_SINK_VTBL: ITfContextOwnerCompositionSinkVtbl = ITfContextOwnerCompositionSinkVtbl {
+    query_interface: comp_sink_query_interface,
+    add_ref: comp_sink_add_ref,
+    release: comp_sink_release,
+    on_start_composition: comp_sink_on_start,
+    on_update_composition: comp_sink_on_update,
+    on_end_composition: comp_sink_on_end,
+};
+
+/// Adjust a secondary `ITfContextOwnerCompositionSink*` back to the primary `FormaTextStore*`.
+unsafe fn text_store_from_comp_sink(this: *mut core::ffi::c_void) -> *mut FormaTextStore {
+    let offset = core::mem::offset_of!(FormaTextStore, lp_comp_sink_vtbl);
+    // SAFETY: caller guarantees `this` points to the `lp_comp_sink_vtbl` field of a live `FormaTextStore`.
+    unsafe { this.cast::<u8>().sub(offset).cast::<FormaTextStore>() }
+}
+
+fn emit_tsf_transition(window_id: u64, transition: Option<TsfImeTransition>) {
+    match transition {
+        Some(TsfImeTransition::Start) => push(window_id, RawKind::ImeStart),
+        Some(TsfImeTransition::Preedit(text)) => push(window_id, RawKind::ImePreedit { text }),
+        Some(TsfImeTransition::Commit(text)) => push(window_id, RawKind::ImeCommit { text }),
+        Some(TsfImeTransition::Cancel) => push(window_id, RawKind::ImeEnd),
+        None => {}
+    }
+}
+
+fn release_retained_sink(store: &FormaTextStore) {
+    if let Ok(mut slot) = store.sink.try_borrow_mut()
+        && let Some(raw) = slot.take()
+    {
+        // SAFETY: `raw` is an owned `ITextStoreACPSink` reference retained by `ts_advise_sink`.
+        unsafe {
+            release_com_raw(raw);
+        }
+    }
+}
+
+unsafe extern "system" fn ts_query_interface(
+    this: *mut core::ffi::c_void,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` checked non-null.
+    unsafe {
+        *ppv = null_mut();
+    }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live primary `FormaTextStore*` and `riid` is valid.
+        let store = this.cast::<FormaTextStore>();
+        // SAFETY: `riid` checked non-null.
+        let target = unsafe { &*riid };
+        // COM identity rule: `IID_IUNKNOWN` always returns the primary `FormaTextStore*`.
+        if guid_eq(target, &IID_IUNKNOWN) || guid_eq(target, &IID_ITEXT_STORE_ACP) {
+            // SAFETY: `store` is live and `ppv` is valid.
+            unsafe {
+                (*store).ref_count.fetch_add(1, Ordering::Relaxed);
+                *ppv = store.cast();
+            }
+            S_OK
+        } else if guid_eq(target, &IID_ITF_CONTEXT_OWNER_COMPOSITION_SINK) {
+            // SAFETY: returns pointer to embedded `lp_comp_sink_vtbl` adjusted by secondary thunks.
+            unsafe {
+                (*store).ref_count.fetch_add(1, Ordering::Relaxed);
+                *ppv = (&raw mut (*store).lp_comp_sink_vtbl).cast();
+            }
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    })
+}
+
+unsafe extern "system" fn ts_add_ref(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a live primary `FormaTextStore*`.
+    let store = unsafe { &*this.cast::<FormaTextStore>() };
+    store.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ts_release(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a live primary `FormaTextStore*`.
+    let prev = unsafe { &*this.cast::<FormaTextStore>() }
+        .ref_count
+        .fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: `this` is the primary pointer allocated by `Box::into_raw` and refcount hit 0.
+        let boxed = unsafe { Box::from_raw(this.cast::<FormaTextStore>()) };
+        release_retained_sink(&boxed);
+        drop(boxed);
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn comp_sink_query_interface(
+    this: *mut core::ffi::c_void,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: adjust secondary `ITfContextOwnerCompositionSink*` back to primary `FormaTextStore*`.
+    unsafe { ts_query_interface(text_store_from_comp_sink(this).cast(), riid, ppv) }
+}
+
+unsafe extern "system" fn comp_sink_add_ref(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: adjust secondary `ITfContextOwnerCompositionSink*` back to primary `FormaTextStore*`.
+    unsafe { ts_add_ref(text_store_from_comp_sink(this).cast()) }
+}
+
+unsafe extern "system" fn comp_sink_release(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: adjust secondary `ITfContextOwnerCompositionSink*` back to primary `FormaTextStore*`.
+    unsafe { ts_release(text_store_from_comp_sink(this).cast()) }
+}
+
+unsafe extern "system" fn comp_sink_on_start(
+    this: *mut core::ffi::c_void,
+    _p_composition: *mut core::ffi::c_void,
+    pf_ok: *mut BOOL,
+) -> HRESULT {
+    if this.is_null() || pf_ok.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: adjust secondary pointer back to primary `FormaTextStore*`.
+        let store = unsafe { &*text_store_from_comp_sink(this) };
+        let transition = store
+            .tracker
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut t| t.start_composition());
+        emit_tsf_transition(store.window_id, transition);
+        // SAFETY: `pf_ok` checked non-null.
+        unsafe {
+            *pf_ok = 1;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn comp_sink_on_update(
+    this: *mut core::ffi::c_void,
+    _p_composition: *mut core::ffi::c_void,
+    _p_range_new: *mut core::ffi::c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: adjust secondary pointer back to primary `FormaTextStore*`.
+        let _store = unsafe { &*text_store_from_comp_sink(this) };
+        S_OK
+    })
+}
+
+unsafe extern "system" fn comp_sink_on_end(
+    this: *mut core::ffi::c_void,
+    _p_composition: *mut core::ffi::c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: adjust secondary pointer back to primary `FormaTextStore*`.
+        let store = unsafe { &*text_store_from_comp_sink(this) };
+        let transition = store
+            .tracker
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut t| t.end_composition(true));
+        emit_tsf_transition(store.window_id, transition);
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_advise_sink(
+    this: *mut core::ffi::c_void,
+    _riid: *const GUID,
+    punk: *mut core::ffi::c_void,
+    _dw_mask: u32,
+) -> HRESULT {
+    if this.is_null() || punk.is_null() {
+        return E_INVALIDARG;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        release_retained_sink(store);
+        // SAFETY: retain caller-provided `ITextStoreACPSink` via COM `AddRef`.
+        unsafe {
+            let vtbl = *(punk.cast::<*const IUnknownVtbl>());
+            let _ = ((*vtbl).add_ref)(punk);
+        }
+        if let Ok(mut slot) = store.sink.try_borrow_mut() {
+            *slot = Some(punk);
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_unadvise_sink(
+    this: *mut core::ffi::c_void,
+    _punk: *mut core::ffi::c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        release_retained_sink(store);
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_request_lock(
+    this: *mut core::ffi::c_void,
+    dw_lock_flags: u32,
+    phr_session: *mut HRESULT,
+) -> HRESULT {
+    if this.is_null() || phr_session.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if store.lock_held.get() {
+            if (dw_lock_flags & TS_LF_SYNC) != 0 {
+                // SAFETY: `phr_session` checked non-null.
+                unsafe {
+                    *phr_session = TS_E_SYNCHRONOUS;
+                }
+                return TS_E_SYNCHRONOUS;
+            }
+            // SAFETY: `phr_session` checked non-null.
+            unsafe {
+                *phr_session = E_FAIL;
+            }
+            return S_OK;
+        }
+        let sink_ptr = store.sink.try_borrow().ok().and_then(|s| *s);
+        let Some(sink) = sink_ptr else {
+            // SAFETY: `phr_session` checked non-null.
+            unsafe {
+                *phr_session = E_FAIL;
+            }
+            return S_OK;
+        };
+        store.lock_held.set(true);
+        let grant = if (dw_lock_flags & TS_LF_READWRITE) == TS_LF_READWRITE {
+            TS_LF_READWRITE
+        } else {
+            TS_LF_READ
+        };
+        // SAFETY: `sink` is a retained `ITextStoreACPSink*` with `OnLockGranted` at slot 8.
+        let session_hr = unsafe {
+            let vtbl = *(sink.cast::<*const ITextStoreACPSinkVtbl>());
+            ((*vtbl).on_lock_granted)(sink, grant)
+        };
+        store.lock_held.set(false);
+        // SAFETY: `phr_session` checked non-null.
+        unsafe {
+            *phr_session = session_hr;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_get_status(
+    _this: *mut core::ffi::c_void,
+    pdcs: *mut TS_STATUS,
+) -> HRESULT {
+    if pdcs.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `pdcs` checked non-null.
+    unsafe {
+        *pdcs = TS_STATUS {
+            dw_dynamic_flags: 0,
+            dw_static_flags: 0,
+        };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_query_insert(
+    this: *mut core::ffi::c_void,
+    acp_test_start: i32,
+    acp_test_end: i32,
+    _cch: u32,
+    pacp_result_start: *mut i32,
+    pacp_result_end: *mut i32,
+) -> HRESULT {
+    if this.is_null() || pacp_result_start.is_null() || pacp_result_end.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let max_len = store
+            .tracker
+            .try_borrow()
+            .map_or(0, |t| t.len_units() as i32);
+        let s = acp_test_start.clamp(0, max_len);
+        let e = acp_test_end.clamp(s, max_len);
+        // SAFETY: output pointers checked non-null.
+        unsafe {
+            *pacp_result_start = s;
+            *pacp_result_end = e;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_get_selection(
+    this: *mut core::ffi::c_void,
+    ul_index: u32,
+    ul_count: u32,
+    p_selection: *mut TS_SELECTION_ACP,
+    pc_fetched: *mut u32,
+) -> HRESULT {
+    if this.is_null() || p_selection.is_null() || pc_fetched.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        if ul_count == 0 || (ul_index != 0 && ul_index != TS_DEFAULT_SELECTION) {
+            // SAFETY: `pc_fetched` checked non-null.
+            unsafe {
+                *pc_fetched = 0;
+            }
+            return S_OK;
+        }
+        let (s, e) = store.tracker.try_borrow().map_or((0, 0), |t| t.selection());
+        // SAFETY: output pointers checked non-null.
+        unsafe {
+            *p_selection = TS_SELECTION_ACP {
+                acp_start: s as i32,
+                acp_end: e as i32,
+                style: TS_SELECTIONSTYLE {
+                    ase: TS_AE_END,
+                    f_interim_char: 0,
+                },
+            };
+            *pc_fetched = 1;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_set_selection(
+    this: *mut core::ffi::c_void,
+    ul_count: u32,
+    p_selection: *const TS_SELECTION_ACP,
+) -> HRESULT {
+    if this.is_null() || (ul_count > 0 && p_selection.is_null()) {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        if ul_count > 0 {
+            // SAFETY: `p_selection` checked non-null when `ul_count > 0`.
+            let sel = unsafe { &*p_selection };
+            if let Ok(mut t) = store.tracker.try_borrow_mut() {
+                t.set_selection(sel.acp_start.max(0) as usize, sel.acp_end.max(0) as usize);
+            }
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_get_text(
+    this: *mut core::ffi::c_void,
+    acp_start: i32,
+    acp_end: i32,
+    pch_plain: *mut u16,
+    cch_plain_req: u32,
+    pcch_plain_ret: *mut u32,
+    prg_run_info: *mut TS_RUNINFO,
+    c_run_info_req: u32,
+    pc_run_info_ret: *mut u32,
+    pacp_next: *mut i32,
+) -> HRESULT {
+    if this.is_null() || pcch_plain_ret.is_null() || pacp_next.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let Ok(t) = store.tracker.try_borrow() else {
+            return E_FAIL;
+        };
+        let end_req = if acp_end < 0 {
+            t.len_units()
+        } else {
+            acp_end as usize
+        };
+        let slice = t.slice_units(acp_start.max(0) as usize, end_req);
+        let copy_len = slice.len().min(cch_plain_req as usize);
+        if !pch_plain.is_null() && copy_len > 0 {
+            // SAFETY: caller provides `cch_plain_req` UTF-16 slots at `pch_plain`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(slice.as_ptr(), pch_plain, copy_len);
+            }
+        }
+        // SAFETY: output pointers checked non-null.
+        unsafe {
+            *pcch_plain_ret = copy_len as u32;
+            *pacp_next = acp_start.max(0).saturating_add(copy_len as i32);
+        }
+        if !pc_run_info_ret.is_null() {
+            if !prg_run_info.is_null() && c_run_info_req > 0 && copy_len > 0 {
+                // SAFETY: caller provides at least 1 `TS_RUNINFO` slot.
+                unsafe {
+                    *prg_run_info = TS_RUNINFO {
+                        u_count: copy_len as u32,
+                        run_type: TS_RT_PLAIN,
+                    };
+                    *pc_run_info_ret = 1;
+                }
+            } else {
+                // SAFETY: `pc_run_info_ret` checked non-null.
+                unsafe {
+                    *pc_run_info_ret = 0;
+                }
+            }
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_set_text(
+    this: *mut core::ffi::c_void,
+    _dw_flags: u32,
+    acp_start: i32,
+    acp_end: i32,
+    pch_text: PCWSTR,
+    cch: u32,
+    p_change: *mut TS_TEXTCHANGE,
+) -> HRESULT {
+    if this.is_null() || p_change.is_null() || (cch > 0 && pch_text.is_null()) {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let units = if cch == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `pch_text` is non-null with `cch` UTF-16 code units.
+            unsafe { core::slice::from_raw_parts(pch_text, cch as usize) }
+        };
+        let Ok(mut t) = store.tracker.try_borrow_mut() else {
+            return E_FAIL;
+        };
+        let s = acp_start.max(0) as usize;
+        let e = acp_end.max(s as i32) as usize;
+        let Ok(transition) = t.replace_range_utf16(s, e, units) else {
+            return E_OUTOFMEMORY;
+        };
+        emit_tsf_transition(store.window_id, transition);
+        // SAFETY: `p_change` checked non-null.
+        unsafe {
+            *p_change = TS_TEXTCHANGE {
+                acp_start: s as i32,
+                acp_old_end: e as i32,
+                acp_new_end: s.saturating_add(units.len()) as i32,
+            };
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_insert_text_at_selection(
+    this: *mut core::ffi::c_void,
+    _dw_flags: u32,
+    pch_text: PCWSTR,
+    cch: u32,
+    pacp_start: *mut i32,
+    pacp_end: *mut i32,
+    p_change: *mut TS_TEXTCHANGE,
+) -> HRESULT {
+    if this.is_null() || (cch > 0 && pch_text.is_null()) {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let units = if cch == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `pch_text` is non-null with `cch` UTF-16 code units.
+            unsafe { core::slice::from_raw_parts(pch_text, cch as usize) }
+        };
+        let Ok(mut t) = store.tracker.try_borrow_mut() else {
+            return E_FAIL;
+        };
+        let (s, e) = t.selection();
+        let Ok(transition) = t.replace_range_utf16(s, e, units) else {
+            return E_OUTOFMEMORY;
+        };
+        let new_end = s.saturating_add(units.len()) as i32;
+        emit_tsf_transition(store.window_id, transition);
+        if !pacp_start.is_null() {
+            // SAFETY: checked non-null.
+            unsafe {
+                *pacp_start = s as i32;
+            }
+        }
+        if !pacp_end.is_null() {
+            // SAFETY: checked non-null.
+            unsafe {
+                *pacp_end = new_end;
+            }
+        }
+        if !p_change.is_null() {
+            // SAFETY: checked non-null.
+            unsafe {
+                *p_change = TS_TEXTCHANGE {
+                    acp_start: s as i32,
+                    acp_old_end: e as i32,
+                    acp_new_end: new_end,
+                };
+            }
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_stub_not_impl_3(
+    _this: *mut core::ffi::c_void,
+    _a: i32,
+    _b: i32,
+    _out: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn ts_stub_not_impl_4(
+    _this: *mut core::ffi::c_void,
+    _a: i32,
+    _b: *const GUID,
+    _c: *const GUID,
+    _out: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn ts_query_insert_embedded(
+    _this: *mut core::ffi::c_void,
+    _a: *const GUID,
+    _b: *const FORMATETC,
+    pf_insertable: *mut BOOL,
+) -> HRESULT {
+    if !pf_insertable.is_null() {
+        // SAFETY: checked non-null.
+        unsafe {
+            *pf_insertable = 0;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_insert_embedded(
+    _this: *mut core::ffi::c_void,
+    _a: u32,
+    _b: i32,
+    _c: i32,
+    _d: *mut core::ffi::c_void,
+    _e: *mut TS_TEXTCHANGE,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn ts_insert_embedded_at_selection(
+    _this: *mut core::ffi::c_void,
+    _a: u32,
+    _b: *mut core::ffi::c_void,
+    _c: *mut i32,
+    _d: *mut i32,
+    _e: *mut TS_TEXTCHANGE,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn ts_request_supported_attrs(
+    _this: *mut core::ffi::c_void,
+    _a: u32,
+    _b: u32,
+    _c: *const GUID,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ts_request_attrs_at_pos(
+    _this: *mut core::ffi::c_void,
+    _a: i32,
+    _b: u32,
+    _c: *const GUID,
+    _d: u32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn ts_find_next_attr_transition(
+    _this: *mut core::ffi::c_void,
+    _acp_start: i32,
+    acp_halt: i32,
+    _c: u32,
+    _d: *const GUID,
+    _e: u32,
+    pacp_next: *mut i32,
+    pf_found: *mut BOOL,
+    pl_found_offset: *mut i32,
+) -> HRESULT {
+    if !pacp_next.is_null() {
+        // SAFETY: checked non-null.
+        unsafe {
+            *pacp_next = acp_halt;
+        }
+    }
+    if !pf_found.is_null() {
+        // SAFETY: checked non-null.
+        unsafe {
+            *pf_found = 0;
+        }
+    }
+    if !pl_found_offset.is_null() {
+        // SAFETY: checked non-null.
+        unsafe {
+            *pl_found_offset = 0;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_retrieve_requested_attrs(
+    _this: *mut core::ffi::c_void,
+    _ul_count: u32,
+    _pa_attr_vals: *mut TS_ATTRVAL,
+    pc_fetched: *mut u32,
+) -> HRESULT {
+    if !pc_fetched.is_null() {
+        // SAFETY: checked non-null.
+        unsafe {
+            *pc_fetched = 0;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_get_end_acp(this: *mut core::ffi::c_void, pacp: *mut i32) -> HRESULT {
+    if this.is_null() || pacp.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a live `FormaTextStore*`.
+    let store = unsafe { &*this.cast::<FormaTextStore>() };
+    let len = store
+        .tracker
+        .try_borrow()
+        .map_or(0, |t| t.len_units() as i32);
+    // SAFETY: `pacp` checked non-null.
+    unsafe {
+        *pacp = len;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_get_active_view(
+    _this: *mut core::ffi::c_void,
+    pvc_view: *mut u32,
+) -> HRESULT {
+    if pvc_view.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `pvc_view` checked non-null.
+    unsafe {
+        *pvc_view = 1;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_get_acp_from_point(
+    _this: *mut core::ffi::c_void,
+    _vc_view: u32,
+    _pt: *const POINT,
+    _flags: u32,
+    pacp: *mut i32,
+) -> HRESULT {
+    if pacp.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `pacp` checked non-null.
+    unsafe {
+        *pacp = 0;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_get_text_ext(
+    this: *mut core::ffi::c_void,
+    _vc_view: u32,
+    _acp_start: i32,
+    _acp_end: i32,
+    prc: *mut RECT,
+    pf_clipped: *mut BOOL,
+) -> HRESULT {
+    if this.is_null() || prc.is_null() || pf_clipped.is_null() {
+        return E_POINTER;
+    }
+    com_catch_hresult(|| {
+        // SAFETY: `this` is a live `FormaTextStore*`.
+        let store = unsafe { &*this.cast::<FormaTextStore>() };
+        if !store.lock_held.get() {
+            return TS_E_NOLOCK;
+        }
+        let hwnd = store.hwnd as HWND;
+        // SAFETY: queries DPI for the live owner HWND.
+        let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+        let (x, y, h) = if let Some(rect) = ime_cursor_rect_for_window(store.hwnd) {
+            (
+                logical_to_physical(rect.x.max(0.0) as u32, dpi) as i32,
+                logical_to_physical(rect.y.max(0.0) as u32, dpi) as i32,
+                logical_to_physical(rect.height.max(1.0) as u32, dpi) as i32,
+            )
+        } else {
+            (0, 0, 20)
+        };
+        let mut pt_tl = POINT { x, y };
+        let mut pt_br = POINT {
+            x: x.saturating_add(1),
+            y: y.saturating_add(h),
+        };
+        // SAFETY: valid stack points converted to screen coordinates for candidate window placement.
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut pt_tl);
+            let _ = ClientToScreen(hwnd, &mut pt_br);
+            *prc = RECT {
+                left: pt_tl.x,
+                top: pt_tl.y,
+                right: pt_br.x,
+                bottom: pt_br.y,
+            };
+            *pf_clipped = 0;
+        }
+        S_OK
+    })
+}
+
+unsafe extern "system" fn ts_get_screen_ext(
+    this: *mut core::ffi::c_void,
+    _vc_view: u32,
+    prc: *mut RECT,
+) -> HRESULT {
+    if this.is_null() || prc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a live `FormaTextStore*`.
+    let store = unsafe { &*this.cast::<FormaTextStore>() };
+    let hwnd = store.hwnd as HWND;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut tl = POINT { x: 0, y: 0 };
+    let mut br = POINT { x: 0, y: 0 };
+    // SAFETY: valid stack `RECT`/`POINT` buffers for `GetClientRect` + `ClientToScreen`.
+    unsafe {
+        if GetClientRect(hwnd, &mut rect) != 0 {
+            tl = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            br = POINT {
+                x: rect.right,
+                y: rect.bottom,
+            };
+            let _ = ClientToScreen(hwnd, &mut tl);
+            let _ = ClientToScreen(hwnd, &mut br);
+        }
+        *prc = RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn ts_get_wnd(
+    this: *mut core::ffi::c_void,
+    _vc_view: u32,
+    phwnd: *mut HWND,
+) -> HRESULT {
+    if this.is_null() || phwnd.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a live `FormaTextStore*`; `phwnd` checked non-null.
+    unsafe {
+        let store = &*this.cast::<FormaTextStore>();
+        *phwnd = store.hwnd as HWND;
+    }
+    S_OK
+}
+
+struct TsfWindowEntry {
+    doc_mgr: *mut core::ffi::c_void,
+    context: *mut core::ffi::c_void,
+    source: *mut core::ffi::c_void,
+    comp_sink_cookie: u32,
+    text_store: *mut FormaTextStore,
+}
+
+struct TsfThreadState {
+    thread_mgr: *mut core::ffi::c_void,
+    client_id: u32,
+    windows: BTreeMap<isize, TsfWindowEntry>,
+}
+
+thread_local! {
+    static TSF_STATE: RefCell<TsfThreadState> = const {
+        RefCell::new(TsfThreadState {
+            thread_mgr: null_mut(),
+            client_id: 0,
+            windows: BTreeMap::new(),
+        })
+    };
+}
+
+fn is_tsf_active_for_window(hwnd: isize) -> bool {
+    TSF_STATE.with(|cell| {
+        cell.try_borrow()
+            .is_ok_and(|st| st.windows.contains_key(&hwnd))
+    })
+}
+
+fn init_tsf_for_window(hwnd: isize, window_id: u64) {
+    let _ = OleInitGuard::ensure_on_thread();
+    TSF_STATE.with(|cell| {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
+        if st.windows.contains_key(&hwnd) {
+            return;
+        }
+        if st.thread_mgr.is_null() {
+            let mut tm_raw: *mut core::ffi::c_void = null_mut();
+            // SAFETY: creates thread-local `ITfThreadMgr` COM object.
+            let hr = unsafe {
+                CoCreateInstance(
+                    &CLSID_TF_THREAD_MGR,
+                    null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_ITF_THREAD_MGR,
+                    &mut tm_raw,
+                )
+            };
+            if hr < 0 || tm_raw.is_null() {
+                return;
+            }
+            let mut client_id = 0u32;
+            // SAFETY: `tm_raw` implements `ITfThreadMgrVtbl`; activates TSF on this UI thread.
+            let act_hr = unsafe {
+                let vtbl = *(tm_raw.cast::<*const ITfThreadMgrVtbl>());
+                ((*vtbl).activate)(tm_raw, &mut client_id)
+            };
+            if act_hr < 0 {
+                // SAFETY: release `tm_raw` on failed activation.
+                unsafe {
+                    release_com_raw(tm_raw);
+                }
+                return;
+            }
+            st.thread_mgr = tm_raw;
+            st.client_id = client_id;
+        }
+
+        let tm = st.thread_mgr;
+        let mut doc_raw: *mut core::ffi::c_void = null_mut();
+        // SAFETY: `tm` is a live activated `ITfThreadMgr*`.
+        let doc_hr = unsafe {
+            let vtbl = *(tm.cast::<*const ITfThreadMgrVtbl>());
+            ((*vtbl).create_document_mgr)(tm, &mut doc_raw)
+        };
+        if doc_hr < 0 || doc_raw.is_null() {
+            return;
+        }
+
+        let text_store = Box::into_raw(Box::new(FormaTextStore {
+            lp_text_store_vtbl: &raw const TEXT_STORE_VTBL,
+            lp_comp_sink_vtbl: &raw const COMP_SINK_VTBL,
+            ref_count: AtomicU32::new(1),
+            hwnd,
+            window_id,
+            tracker: RefCell::new(TsfCompositionTracker::new()),
+            sink: RefCell::new(None),
+            lock_held: Cell::new(false),
+        }));
+
+        let mut ctx_raw: *mut core::ffi::c_void = null_mut();
+        let mut edit_cookie = 0u32;
+        // SAFETY: `doc_raw` implements `ITfDocumentMgrVtbl`; passes live `ITextStoreACP*`.
+        let ctx_hr = unsafe {
+            let vtbl = *(doc_raw.cast::<*const ITfDocumentMgrVtbl>());
+            ((*vtbl).create_context)(
+                doc_raw,
+                st.client_id,
+                0,
+                text_store.cast(),
+                &mut ctx_raw,
+                &mut edit_cookie,
+            )
+        };
+        if ctx_hr < 0 || ctx_raw.is_null() {
+            // SAFETY: release allocated `text_store` and `doc_raw` on failure.
+            unsafe {
+                let _ = ts_release(text_store.cast());
+                release_com_raw(doc_raw);
+            }
+            return;
+        }
+
+        // SAFETY: pushes context onto document manager stack.
+        let push_hr = unsafe {
+            let vtbl = *(doc_raw.cast::<*const ITfDocumentMgrVtbl>());
+            ((*vtbl).push)(doc_raw, ctx_raw)
+        };
+        if push_hr < 0 {
+            // SAFETY: release allocated context, text store, and document manager.
+            unsafe {
+                release_com_raw(ctx_raw);
+                let _ = ts_release(text_store.cast());
+                release_com_raw(doc_raw);
+            }
+            return;
+        }
+
+        let mut source_raw: *mut core::ffi::c_void = null_mut();
+        let mut comp_sink_cookie = TF_INVALID_COOKIE;
+        // SAFETY: queries `ITfSource` from `ctx_raw` and advises secondary composition sink vtable.
+        let qi_hr = unsafe {
+            let vtbl = *(ctx_raw.cast::<*const IUnknownVtbl>());
+            ((*vtbl).query_interface)(
+                ctx_raw,
+                (&IID_ITF_SOURCE as *const GUID).cast(),
+                &mut source_raw,
+            )
+        };
+        if qi_hr >= 0 && !source_raw.is_null() {
+            // SAFETY: passes secondary `lp_comp_sink_vtbl` pointer adjusted in every secondary thunk.
+            let adv_hr = unsafe {
+                let comp_ptr = (&raw mut (*text_store).lp_comp_sink_vtbl).cast();
+                let vtbl = *(source_raw.cast::<*const ITfSourceVtbl>());
+                ((*vtbl).advise_sink)(
+                    source_raw,
+                    &IID_ITF_CONTEXT_OWNER_COMPOSITION_SINK,
+                    comp_ptr,
+                    &mut comp_sink_cookie,
+                )
+            };
+            if adv_hr < 0 {
+                comp_sink_cookie = TF_INVALID_COOKIE;
+                // SAFETY: release `source_raw` when `AdviseSink` fails.
+                unsafe {
+                    release_com_raw(source_raw);
+                }
+                source_raw = null_mut();
+            }
+        }
+
+        let mut prev_dim: *mut core::ffi::c_void = null_mut();
+        // SAFETY: associates `doc_raw` with `hwnd`; releases owning `[out] ppdimPrev` if returned.
+        let _assoc_hr = unsafe {
+            let vtbl = *(tm.cast::<*const ITfThreadMgrVtbl>());
+            ((*vtbl).associate_focus)(tm, hwnd as HWND, doc_raw, &mut prev_dim)
+        };
+        if !prev_dim.is_null() {
+            // SAFETY: `AssociateFocus` returns an owned `ITfDocumentMgr*` in `ppdimPrev`.
+            unsafe {
+                release_com_raw(prev_dim);
+            }
+        }
+
+        st.windows.insert(
+            hwnd,
+            TsfWindowEntry {
+                doc_mgr: doc_raw,
+                context: ctx_raw,
+                source: source_raw,
+                comp_sink_cookie,
+                text_store,
+            },
+        );
+    });
+}
+
+fn teardown_tsf_for_window(hwnd: isize) {
+    TSF_STATE.with(|cell| {
+        let Ok(mut st) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(entry) = st.windows.remove(&hwnd) else {
+            return;
+        };
+        // 1. Unadvise composition sink & release ITfSource.
+        if !entry.source.is_null() {
+            if entry.comp_sink_cookie != TF_INVALID_COOKIE {
+                // SAFETY: `entry.source` is live and owns `comp_sink_cookie`.
+                unsafe {
+                    let vtbl = *(entry.source.cast::<*const ITfSourceVtbl>());
+                    let _ = ((*vtbl).unadvise_sink)(entry.source, entry.comp_sink_cookie);
+                }
+            }
+            // SAFETY: releases owned `ITfSource*`.
+            unsafe {
+                release_com_raw(entry.source);
+            }
+        }
+        // 2. Detach focus association & release owning `[out] ppdimPrev`.
+        if !st.thread_mgr.is_null() {
+            let mut prev_dim: *mut core::ffi::c_void = null_mut();
+            // SAFETY: clears focus association for `hwnd`; releases returned `[out] ppdimPrev`.
+            unsafe {
+                let vtbl = *(st.thread_mgr.cast::<*const ITfThreadMgrVtbl>());
+                let _ = ((*vtbl).associate_focus)(
+                    st.thread_mgr,
+                    hwnd as HWND,
+                    null_mut(),
+                    &mut prev_dim,
+                );
+            }
+            if !prev_dim.is_null() {
+                // SAFETY: `AssociateFocus` transfers ownership of `ppdimPrev`.
+                unsafe {
+                    release_com_raw(prev_dim);
+                }
+            }
+        }
+        // 3. Pop all contexts from doc_mgr.
+        if !entry.doc_mgr.is_null() {
+            // SAFETY: `entry.doc_mgr` is a live `ITfDocumentMgr*`.
+            unsafe {
+                let vtbl = *(entry.doc_mgr.cast::<*const ITfDocumentMgrVtbl>());
+                let _ = ((*vtbl).pop)(entry.doc_mgr, TF_POPF_ALL);
+            }
+        }
+        // 4. Release context, doc_mgr, any retained ITextStoreACPSink, and text_store.
+        if !entry.context.is_null() {
+            // SAFETY: releases owned `ITfContext*`.
+            unsafe {
+                release_com_raw(entry.context);
+            }
+        }
+        if !entry.doc_mgr.is_null() {
+            // SAFETY: releases owned `ITfDocumentMgr*`.
+            unsafe {
+                release_com_raw(entry.doc_mgr);
+            }
+        }
+        if !entry.text_store.is_null() {
+            // SAFETY: `entry.text_store` is still live for our refcount; release any retained sink first.
+            unsafe {
+                release_retained_sink(&*entry.text_store);
+                let _ = ts_release(entry.text_store.cast());
+            }
+        }
+        // 5. Deactivate & release ITfThreadMgr when last TSF window closes.
+        if st.windows.is_empty() && !st.thread_mgr.is_null() {
+            let tm = st.thread_mgr;
+            st.thread_mgr = null_mut();
+            st.client_id = 0;
+            // SAFETY: last window torn down; deactivate and release `ITfThreadMgr*`.
+            unsafe {
+                let vtbl = *(tm.cast::<*const ITfThreadMgrVtbl>());
+                let _ = ((*vtbl).deactivate)(tm);
+                release_com_raw(tm);
+            }
+        }
+    });
 }
 
 fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
@@ -2286,67 +4427,145 @@ pub(crate) fn save_file_dialog(
     hwnd: isize,
     spec: &crate::shell::SaveFileDialogSpec,
 ) -> Result<Option<String>, FormaError> {
-    let mut buf = vec![0u16; 32_768];
-    if let Some(name) = spec.default_name.as_deref() {
-        let mut idx = 0usize;
-        for u in name.encode_utf16() {
-            if idx + 1 >= buf.len() {
-                break;
-            }
-            buf[idx] = u;
-            idx += 1;
-        }
+    let _ = OleInitGuard::ensure_on_thread();
+    let mut dialog_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: instantiates COM `FileSaveDialog` implementing `IFileSaveDialogVtbl`.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_FILE_SAVE_DIALOG,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_SAVE_DIALOG,
+            &mut dialog_raw,
+        )
+    };
+    if hr < 0 || dialog_raw.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "CoCreateInstance(CLSID_FileSaveDialog) failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
     }
-    let title = wide(&spec.title);
-    let initial_dir = spec.default_dir.as_deref().map(wide);
+    let Some(dialog) = ComPtr::from_raw(dialog_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "CoCreateInstance(CLSID_FileSaveDialog) returned null".to_owned(),
+        });
+    };
+    // SAFETY: `dialog` implements `IFileSaveDialogVtbl` (32 slots verified against `shobjidl.h`).
+    let vtbl = unsafe { &**(dialog.raw.cast::<*const IFileSaveDialogVtbl>()) };
+
+    let mut opts = FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+    if spec.overwrite_prompt {
+        opts |= FOS_OVERWRITEPROMPT;
+    }
+    // SAFETY: `dialog` is live; `opts` contains standard `FILEOPENDIALOGOPTIONS` flags.
+    let hr = unsafe { (vtbl.set_options)(dialog.raw, opts) };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IFileSaveDialog::SetOptions failed (hr=0x{:08x})",
+                hr as u32
+            ),
+        });
+    }
+
+    let title_w = wide(&spec.title);
+    // SAFETY: `title_w` is NUL-terminated UTF-16 alive throughout the synchronous COM call.
+    let _ = unsafe { (vtbl.set_title)(dialog.raw, title_w.as_ptr()) };
+
+    if let Some(name) = spec.default_name.as_deref() {
+        let name_w = wide(name);
+        // SAFETY: `name_w` is NUL-terminated UTF-16 alive throughout the synchronous COM call.
+        let _ = unsafe { (vtbl.set_file_name)(dialog.raw, name_w.as_ptr()) };
+    }
+
     let cleaned_exts: Vec<String> = spec
         .extensions
         .iter()
         .map(|ext| ext.trim_start_matches('.').to_owned())
         .filter(|ext| !ext.is_empty())
         .collect();
-    let filter_units = if cleaned_exts.is_empty() {
-        None
-    } else {
+    if !cleaned_exts.is_empty() {
+        let filter_name = wide("Allowed Files");
         let patterns: Vec<String> = cleaned_exts.iter().map(|ext| format!("*.{ext}")).collect();
-        let mut units: Vec<u16> = "Allowed Files".encode_utf16().collect();
-        units.push(0);
-        units.extend(patterns.join(";").encode_utf16());
-        units.push(0);
-        units.push(0);
-        Some(units)
-    };
-    let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR;
-    if spec.overwrite_prompt {
-        flags |= OFN_OVERWRITEPROMPT;
-    }
-    // SAFETY: OPENFILENAMEW is plain C data; zeroed sets unused pointers/flags to null/0.
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = hwnd as HWND;
-    ofn.lpstrFilter = filter_units.as_ref().map_or(null(), |u| u.as_ptr());
-    ofn.lpstrFile = buf.as_mut_ptr();
-    ofn.nMaxFile = buf.len() as u32;
-    ofn.lpstrInitialDir = initial_dir.as_ref().map_or(null(), |u| u.as_ptr());
-    ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = flags;
-    // SAFETY: all pointers reference local buffers alive throughout GetSaveFileNameW.
-    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
-    if ok == 0 {
-        // SAFETY: CommDlgExtendedError reads thread-local dialog status.
-        let code = unsafe { CommDlgExtendedError() };
-        if code == 0 {
-            return Ok(None);
+        let pattern_w = wide(&patterns.join(";"));
+        let filters = [ComdlgFilterSpec {
+            psz_name: filter_name.as_ptr(),
+            psz_spec: pattern_w.as_ptr(),
+        }];
+        // SAFETY: `filters` and both UTF-16 buffers stay alive for the synchronous call.
+        let _ = unsafe { (vtbl.set_file_types)(dialog.raw, 1, filters.as_ptr()) };
+        if cleaned_exts.len() == 1 {
+            let def_ext = wide(&cleaned_exts[0]);
+            // SAFETY: `def_ext` is NUL-terminated UTF-16 alive for the synchronous call.
+            let _ = unsafe { (vtbl.set_default_extension)(dialog.raw, def_ext.as_ptr()) };
         }
+    }
+
+    if let Some(dir) = spec.default_dir.as_deref() {
+        let dir_w = wide(dir);
+        let mut item_raw: *mut core::ffi::c_void = null_mut();
+        // SAFETY: `dir_w` is NUL-terminated UTF-16; returns optional `IShellItem*` owned by `ComPtr`.
+        let dir_hr = unsafe {
+            SHCreateItemFromParsingName(dir_w.as_ptr(), null_mut(), &IID_ISHELL_ITEM, &mut item_raw)
+        };
+        if dir_hr >= 0
+            && let Some(item) = ComPtr::from_raw(item_raw)
+        {
+            // SAFETY: `item` is a live `IShellItem*` for the synchronous `SetDefaultFolder` call.
+            let _ = unsafe { (vtbl.set_default_folder)(dialog.raw, item.raw) };
+        }
+    }
+
+    // SAFETY: displays modal Save dialog owned by `hwnd` (or 0 for unowned).
+    let show_hr = unsafe { (vtbl.show)(dialog.raw, hwnd as HWND) };
+    if !map_save_dialog_show_hresult(show_hr)? {
+        return Ok(None);
+    }
+
+    let mut result_raw: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `Show` succeeded; fetches owning `IShellItem*` result.
+    let res_hr = unsafe { (vtbl.get_result)(dialog.raw, &mut result_raw) };
+    if res_hr < 0 || result_raw.is_null() {
         return Err(FormaError::InvalidOperation {
-            reason: format!("GetSaveFileNameW failed (code={code})"),
+            reason: format!(
+                "IFileSaveDialog::GetResult failed (hr=0x{:08x})",
+                res_hr as u32
+            ),
         });
     }
-    let path = buf
-        .split(|&u| u == 0)
-        .next()
-        .map(String::from_utf16_lossy)
-        .unwrap_or_default();
+    let Some(result_item) = ComPtr::from_raw(result_raw) else {
+        return Err(FormaError::InvalidOperation {
+            reason: "IFileSaveDialog::GetResult returned null".to_owned(),
+        });
+    };
+    let mut psz_path: PWSTR = null_mut();
+    // SAFETY: `result_item` implements `IShellItemVtbl`; `psz_path` freed by `CoTaskMemGuard`.
+    let name_hr = unsafe {
+        let item_vtbl = &**(result_item.raw.cast::<*const IShellItemVtbl>());
+        (item_vtbl.get_display_name)(result_item.raw, SIGDN_FILESYSPATH, &mut psz_path)
+    };
+    if name_hr < 0 || psz_path.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "IShellItem::GetDisplayName failed (hr=0x{:08x})",
+                name_hr as u32
+            ),
+        });
+    }
+    let _path_guard = CoTaskMemGuard(psz_path);
+    let mut len = 0usize;
+    while len < 32_768 {
+        // SAFETY: `psz_path` is a NUL-terminated UTF-16 buffer returned by `GetDisplayName`.
+        if unsafe { *psz_path.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    // SAFETY: `len` stops before the terminating NUL and is bounded by 32_768.
+    let units = unsafe { core::slice::from_raw_parts(psz_path, len) };
+    let path = decode_bounded_utf16_z(units, 32_768);
     Ok((!path.is_empty()).then_some(path))
 }
 
@@ -2355,8 +4574,11 @@ pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as HWND;
-    nid.uID = uid;
-    nid.uFlags = NIF_TIP;
+    nid.uID = uid & 0xFFFF;
+    nid.uFlags = NIF_TIP | NIF_MESSAGE | NIF_ICON | NIF_SHOWTIP;
+    nid.uCallbackMessage = WM_FORMA_TRAY;
+    // SAFETY: loads shared stock application icon handle (does not require DestroyIcon).
+    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
     copy_utf16_fixed(&mut nid.szTip, tooltip);
     // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
     if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
@@ -2364,15 +4586,48 @@ pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(
             reason: "Shell_NotifyIconW(NIM_ADD) failed".to_owned(),
         });
     }
+    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    // SAFETY: best-effort opt-in to `NOTIFYICON_VERSION_4` callbacks on the just-added icon.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
     Ok(())
 }
 
+pub(crate) fn set_tray_menu(hwnd: isize, uid: u32, items: Vec<(u32, String)>) {
+    TRAY_MENUS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.insert((hwnd, uid & 0xFFFF), items);
+        }
+    });
+}
+
+pub(crate) fn clear_tray_menu(hwnd: isize, uid: u32) {
+    TRAY_MENUS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, uid & 0xFFFF));
+        }
+    });
+}
+
+pub(crate) fn drain_tray_events() -> Vec<Win32TrayEvent> {
+    TRAY_EVENTS.with(|cell| {
+        if let Ok(mut q) = cell.try_borrow_mut() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    })
+}
+
 pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> {
+    let masked = uid & 0xFFFF;
+    clear_tray_menu(hwnd, masked);
     // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd as HWND;
-    nid.uID = uid;
+    nid.uID = masked;
     // SAFETY: `nid` lives for the synchronous Shell_NotifyIconW call.
     if unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) } == 0 {
         return Err(FormaError::InvalidOperation {
@@ -2552,6 +4807,79 @@ unsafe extern "system" fn wnd_proc(
                             push_bounded_fifo(&mut q, wparam as i32, MAX_ENV_EVENT_QUEUE);
                         }
                     });
+                    0
+                }
+                WM_FORMA_TRAY => {
+                    let (uid, kind) = decode_tray_v4_lparam(lparam);
+                    match kind {
+                        Some(Win32TrayCallbackKind::Activate) => {
+                            TRAY_EVENTS.with(|cell| {
+                                if let Ok(mut q) = cell.try_borrow_mut() {
+                                    push_bounded_fifo(
+                                        &mut q,
+                                        Win32TrayEvent::Activated { uid },
+                                        MAX_ENV_EVENT_QUEUE,
+                                    );
+                                }
+                            });
+                        }
+                        Some(Win32TrayCallbackKind::ContextMenu) => {
+                            let items = TRAY_MENUS.with(|cell| {
+                                cell.try_borrow()
+                                    .ok()
+                                    .and_then(|m| m.get(&(hwnd as isize, uid)).cloned())
+                                    .unwrap_or_default()
+                            });
+                            if !items.is_empty()
+                                && let Some(menu) = MenuHandle::new_popup()
+                            {
+                                for (cmd_id, label) in &items {
+                                    let label_w = wide(label);
+                                    // SAFETY: `menu` is live and `label_w` is NUL-terminated UTF-16.
+                                    let _ = AppendMenuW(
+                                        menu.as_hmenu(),
+                                        MF_STRING,
+                                        *cmd_id as usize,
+                                        label_w.as_ptr(),
+                                    );
+                                }
+                                let mut pt = POINT {
+                                    x: i32::from(signed_loword(wparam as isize)),
+                                    y: i32::from(signed_hiword(wparam as isize)),
+                                };
+                                // SAFETY: `pt` is a valid stack POINT; fallback keeps v4 anchor.
+                                let _ = GetCursorPos(&mut pt);
+                                // SAFETY: MSDN Q135788 dismiss protocol for tray popup menus.
+                                let _ = SetForegroundWindow(hwnd);
+                                // SAFETY: `menu` is live for modal `TrackPopupMenuEx`.
+                                let cmd = TrackPopupMenuEx(
+                                    menu.as_hmenu(),
+                                    TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                    pt.x,
+                                    pt.y,
+                                    hwnd,
+                                    null(),
+                                );
+                                // SAFETY: MSDN Q135788 forces clean menu dismissal.
+                                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+                                if cmd != 0 {
+                                    TRAY_EVENTS.with(|cell| {
+                                        if let Ok(mut q) = cell.try_borrow_mut() {
+                                            push_bounded_fifo(
+                                                &mut q,
+                                                Win32TrayEvent::MenuCommand {
+                                                    uid,
+                                                    command_id: cmd as u32,
+                                                },
+                                                MAX_ENV_EVENT_QUEUE,
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        None => {}
+                    }
                     0
                 }
                 WM_SIZE => {
@@ -2788,14 +5116,19 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 WM_IME_STARTCOMPOSITION => {
-                    UI.with(|ui| {
-                        ui.borrow_mut().ime_committed.insert(hwnd as isize, false);
-                    });
-                    apply_ime_window_position(hwnd);
-                    push(id, RawKind::ImeStart);
+                    if !is_tsf_active_for_window(hwnd as isize) {
+                        UI.with(|ui| {
+                            ui.borrow_mut().ime_committed.insert(hwnd as isize, false);
+                        });
+                        apply_ime_window_position(hwnd);
+                        push(id, RawKind::ImeStart);
+                    }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_IME_COMPOSITION => {
+                    if is_tsf_active_for_window(hwnd as isize) {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
                     apply_ime_window_position(hwnd);
                     let flags = lparam as u32;
                     let result_text = if (flags & GCS_RESULTSTR) != 0 {
@@ -2828,13 +5161,15 @@ unsafe extern "system" fn wnd_proc(
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_IME_ENDCOMPOSITION => {
-                    let should_cancel = UI.with(|ui| {
-                        let mut state = ui.borrow_mut();
-                        let flag = state.ime_committed.entry(hwnd as isize).or_insert(false);
-                        take_ime_end_should_cancel(flag)
-                    });
-                    if should_cancel {
-                        push(id, RawKind::ImeEnd);
+                    if !is_tsf_active_for_window(hwnd as isize) {
+                        let should_cancel = UI.with(|ui| {
+                            let mut state = ui.borrow_mut();
+                            let flag = state.ime_committed.entry(hwnd as isize).or_insert(false);
+                            take_ime_end_should_cancel(flag)
+                        });
+                        if should_cancel {
+                            push(id, RawKind::ImeEnd);
+                        }
                     }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
@@ -3220,7 +5555,6 @@ fn clear_ime_state_for_owned_window(state: &mut UiState, id: u64, hwnd: isize) {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
     UI.with(|ui| ui.borrow().ime_cursor_rects.get(&hwnd).copied())
 }
@@ -4813,6 +7147,7 @@ pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<is
     });
     register_uia_snapshot(hwnd as isize, id, title);
     register_drop_target(hwnd as isize, id);
+    init_tsf_for_window(hwnd as isize, id);
     Ok(hwnd as isize)
 }
 
@@ -4889,6 +7224,7 @@ pub fn destroy(id: u64, hwnd: isize) {
         }
     }
     revoke_drop_target_idempotent(hwnd);
+    teardown_tsf_for_window(hwnd);
     // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
     clear_uia_snapshot(hwnd);
@@ -6384,5 +8720,139 @@ mod tests {
         UI.with(|ui| {
             ui.borrow_mut().windows.remove(&0x7777);
         });
+    }
+
+    #[test]
+    fn uia_get_property_value_returns_non_empty_relation_providers() {
+        use forma_kernel::{AccessibilityTree, AxRelation, NodeId, Role};
+        use windows_sys::Win32::System::Ole::SafeArrayGetElement;
+        use windows_sys::Win32::System::Variant::{VT_ARRAY, VT_UNKNOWN};
+
+        let mut tree = AccessibilityTree::default();
+        let n_input = NodeId {
+            index: 1,
+            generation: 1,
+        };
+        let n_label = NodeId {
+            index: 2,
+            generation: 1,
+        };
+        let n_desc = NodeId {
+            index: 3,
+            generation: 1,
+        };
+        let n_ctrl = NodeId {
+            index: 4,
+            generation: 1,
+        };
+        tree.register(n_input, Role::TextInput, "Email").unwrap();
+        tree.register(n_label, Role::Text, "Email Address").unwrap();
+        tree.register(n_desc, Role::Text, "Work email required")
+            .unwrap();
+        tree.register(n_ctrl, Role::Generic, "Validation Banner")
+            .unwrap();
+        tree.set_relation(n_input, AxRelation::LabelledBy, Some(n_label))
+            .unwrap();
+        tree.set_relation(n_input, AxRelation::DescribedBy, Some(n_desc))
+            .unwrap();
+        tree.set_relation(n_input, AxRelation::Controls, Some(n_ctrl))
+            .unwrap();
+        tree.set_focus(Some(n_input)).unwrap();
+        let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let mut ax = Win32HostAxState::new();
+        ax.apply_accesskit(&bytes).unwrap();
+
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(
+            0x4444, 1, "Dialog",
+        )));
+        snapshot.lock().unwrap().apply_ax_state(&ax, true);
+        let provider = UiaProviderGuard(new_uia_provider_with_snapshot(snapshot));
+        let raw = provider.as_ptr();
+
+        // LabeledBy -> VT_UNKNOWN target provider exposing "Email Address" and hwnd == 0.
+        let mut var: VARIANT = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_LabeledByPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_UNKNOWN);
+            let target = var.Anonymous.Anonymous.Anonymous.punkVal;
+            assert!(!target.is_null());
+            let target_struct = &*target.cast::<UiaElementProvider>();
+            assert_eq!(target_struct.snapshot.lock().unwrap().hwnd, 0);
+            assert!(target_struct.snapshot.lock().unwrap().elements.is_empty());
+            let mut name_var: VARIANT = std::mem::zeroed();
+            assert_eq!(
+                uia_get_property_value(target, UIA_NamePropertyId, &mut name_var),
+                S_OK
+            );
+            assert_eq!(
+                read_bstr(name_var.Anonymous.Anonymous.Anonymous.bstrVal),
+                "Email Address"
+            );
+            assert_eq!(VariantClear(&mut name_var), S_OK);
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+
+        // DescribedBy / ControllerFor -> SAFEARRAY(VT_UNKNOWN) of exact live count 1.
+        for (prop_id, expected_name) in [
+            (UIA_DescribedByPropertyId, "Work email required"),
+            (UIA_ControllerForPropertyId, "Validation Banner"),
+        ] {
+            let mut arr_var: VARIANT = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { uia_get_property_value(raw, prop_id, &mut arr_var) },
+                S_OK
+            );
+            unsafe {
+                assert_eq!(arr_var.Anonymous.Anonymous.vt, VT_ARRAY | VT_UNKNOWN);
+                let psa = arr_var.Anonymous.Anonymous.Anonymous.parray;
+                assert!(!psa.is_null());
+                let idx = 0i32;
+                let mut elem: *mut core::ffi::c_void = null_mut();
+                assert_eq!(
+                    SafeArrayGetElement(
+                        psa,
+                        &idx,
+                        (&mut elem as *mut *mut core::ffi::c_void).cast(),
+                    ),
+                    S_OK
+                );
+                assert!(!elem.is_null());
+                let mut name_var: VARIANT = std::mem::zeroed();
+                assert_eq!(
+                    uia_get_property_value(elem, UIA_NamePropertyId, &mut name_var),
+                    S_OK
+                );
+                assert_eq!(
+                    read_bstr(name_var.Anonymous.Anonymous.Anonymous.bstrVal),
+                    expected_name
+                );
+                assert_eq!(VariantClear(&mut name_var), S_OK);
+                release_uia_provider(elem.cast());
+                assert_eq!(VariantClear(&mut arr_var), S_OK);
+            }
+        }
+
+        // Element with no relations keeps VT_EMPTY.
+        tree.set_focus(Some(n_label)).unwrap();
+        let bytes2 = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        ax.apply_accesskit(&bytes2).unwrap();
+        let snap2 = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(
+            0x4445, 2, "Dialog",
+        )));
+        snap2.lock().unwrap().apply_ax_state(&ax, true);
+        let provider2 = UiaProviderGuard(new_uia_provider_with_snapshot(snap2));
+        let mut empty_var: VARIANT = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                uia_get_property_value(provider2.as_ptr(), UIA_LabeledByPropertyId, &mut empty_var)
+            },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(empty_var.Anonymous.Anonymous.vt, VT_EMPTY);
+        }
     }
 }

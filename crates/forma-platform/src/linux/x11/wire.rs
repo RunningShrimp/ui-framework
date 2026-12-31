@@ -60,6 +60,17 @@ const CW_BORDER_PIXEL: u32 = 0x0008;
 const CW_EVENT_MASK: u32 = 0x0800;
 const CW_CURSOR: u32 = 1 << 14;
 
+pub(crate) const OP_GRAB_KEY: u8 = 33;
+pub(crate) const OP_UNGRAB_KEY: u8 = 34;
+pub(crate) const X11_LOCK_MASK: u16 = 1 << 1;
+pub(crate) const X11_MOD2_MASK: u16 = 1 << 4;
+pub(crate) const X11_LOCK_PERMUTATIONS: [u16; 4] = [
+    0,
+    X11_LOCK_MASK,
+    X11_MOD2_MASK,
+    X11_LOCK_MASK | X11_MOD2_MASK,
+];
+
 const OP_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
 const OP_OPEN_FONT: u8 = 45;
 const OP_CLOSE_FONT: u8 = 46;
@@ -856,6 +867,96 @@ impl X11Connection {
             return self.pending_errors.remove(pos);
         }
         None
+    }
+
+    /// Grabs `(keycode, modifiers)` across all 4 CapsLock/NumLock permutations on `window`,
+    /// syncing each grab and rolling back earlier masks if a later permutation returns an error
+    /// (e.g. `BadAccess`).
+    #[cfg_attr(not(any(feature = "linux-x11", test)), allow(dead_code))]
+    pub(crate) fn grab_key(
+        &mut self,
+        window: u32,
+        keycode: u8,
+        modifiers: u16,
+    ) -> Result<(), FormaError> {
+        let mut grabbed: Vec<u16> = Vec::with_capacity(X11_LOCK_PERMUTATIONS.len());
+        for lock_mask in X11_LOCK_PERMUTATIONS {
+            let effective_mods = modifiers | lock_mask;
+            let mut req = [0u8; 16];
+            req[0] = OP_GRAB_KEY;
+            req[1] = 0; // owner-events = False
+            req[2..4].copy_from_slice(&4u16.to_le_bytes());
+            req[4..8].copy_from_slice(&window.to_le_bytes());
+            req[8..10].copy_from_slice(&effective_mods.to_le_bytes());
+            req[10] = keycode;
+            req[11] = 1; // pointer-mode = Async
+            req[12] = 1; // keyboard-mode = Async
+            let seq = match self.send_request(&req) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    self.rollback_grabbed_keys(window, keycode, &grabbed);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.sync_input_focus() {
+                grabbed.push(effective_mods);
+                self.rollback_grabbed_keys(window, keycode, &grabbed);
+                return Err(err);
+            }
+            if let Some(xerr) = self.take_error_for_seq(seq) {
+                self.rollback_grabbed_keys(window, keycode, &grabbed);
+                return Err(invalid_op(format!(
+                    "X11 GrabKey failed (error_code={}, keycode={keycode}, mods={effective_mods:#x})",
+                    xerr.error_code
+                )));
+            }
+            grabbed.push(effective_mods);
+        }
+        Ok(())
+    }
+
+    fn rollback_grabbed_keys(&mut self, window: u32, keycode: u8, masks: &[u16]) {
+        for &mods in masks {
+            let _ = self.ungrab_single_key(window, keycode, mods);
+        }
+    }
+
+    fn ungrab_single_key(
+        &mut self,
+        window: u32,
+        keycode: u8,
+        modifiers: u16,
+    ) -> Result<(), FormaError> {
+        let mut req = [0u8; 12];
+        req[0] = OP_UNGRAB_KEY;
+        req[1] = keycode;
+        req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..10].copy_from_slice(&modifiers.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    /// Releases all 4 CapsLock/NumLock permutations grabbed by [`Self::grab_key`].
+    #[cfg_attr(not(any(feature = "linux-x11", test)), allow(dead_code))]
+    pub(crate) fn ungrab_key(
+        &mut self,
+        window: u32,
+        keycode: u8,
+        modifiers: u16,
+    ) -> Result<(), FormaError> {
+        let mut first_err = None;
+        for lock_mask in X11_LOCK_PERMUTATIONS {
+            if let Err(err) = self.ungrab_single_key(window, keycode, modifiers | lock_mask)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     #[cfg(test)]

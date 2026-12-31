@@ -567,3 +567,51 @@ impl Xi2Tracker {
         self.last_scroll_time == Some(event_time)
     }
 }
+
+/// Parses a shortcut string (e.g. `"Ctrl+Alt+K"`) into `(x11_mod_mask, keysym)`.
+#[must_use]
+pub(crate) fn parse_x11_hotkey(shortcut: &str) -> Option<(u16, u32)> {
+    let parts: Vec<&str> = shortcut
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = 0u16;
+    for m in &parts[..parts.len() - 1] {
+        match m.to_ascii_lowercase().as_str() {
+            "shift" => mods |= X11_SHIFT_MASK,
+            "ctrl" | "control" => mods |= X11_CONTROL_MASK,
+            "alt" | "option" | "opt" => mods |= X11_MOD1_MASK,
+            "super" | "meta" | "cmd" | "command" | "win" => mods |= X11_MOD4_MASK,
+            _ => return None,
+        }
+    }
+    let raw_key = parts[parts.len() - 1];
+    let keysym = if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_alphanumeric() {
+        u32::from(raw_key.as_bytes()[0].to_ascii_lowercase())
+    } else {
+        match raw_key.to_ascii_lowercase().as_str() {
+            "f1" => 0xFFBE,
+            "f2" => 0xFFBF,
+            "f3" => 0xFFC0,
+            "f4" => 0xFFC1,
+            "f5" => 0xFFC2,
+            "f6" => 0xFFC3,
+            "f7" => 0xFFC4,
+            "f8" => 0xFFC5,
+            "f9" => 0xFFC6,
+            "f10" => 0xFFC7,
+            "f11" => 0xFFC8,
+            "f12" => 0xFFC9,
+            "space" => 0x0020,
+            "enter" | "return" => 0xFF0D,
+            "escape" | "esc" => 0xFF1B,
+            "tab" => 0xFF09,
+            _ => return None,
+        }
+    };
+    Some((mods, keysym))
+}

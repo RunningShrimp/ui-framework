@@ -23,7 +23,7 @@ use objc2::ClassType;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
@@ -1834,6 +1834,492 @@ pub(crate) fn remove_status_item(_mtm: MainThreadMarker, item: &NSStatusItem) {
     bar.removeStatusItem(item);
 }
 
+// ---------------------------------------------------------------------------
+// Global Hotkeys (Carbon HIToolbox) — `SPEC-V5-05-R2`, `PC-05`
+// ---------------------------------------------------------------------------
+
+const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"FRMA");
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+const CMD_KEY: u32 = 1 << 8;
+const SHIFT_KEY: u32 = 1 << 9;
+const OPTION_KEY: u32 = 1 << 11;
+const CONTROL_KEY: u32 = 1 << 12;
+const MAX_MAC_HOTKEY_EVENTS: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(
+        in_target: *mut c_void,
+        in_handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+        in_num_types: usize,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut c_void,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn GetEventParameter(
+        in_event: *mut c_void,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: usize,
+        out_actual_size: *mut usize,
+        out_data: *mut c_void,
+    ) -> i32;
+    fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: *mut c_void,
+        in_options: u32,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn UnregisterEventHotKey(in_hot_key: *mut c_void) -> i32;
+}
+
+static MAC_HOTKEY_EVENTS: OnceLock<Mutex<VecDeque<u32>>> = OnceLock::new();
+static MAC_HOTKEY_HANDLER_ONCE: std::sync::Once = std::sync::Once::new();
+static MAC_HOTKEY_HANDLER_STATUS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+fn mac_hotkey_queue() -> &'static Mutex<VecDeque<u32>> {
+    MAC_HOTKEY_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+unsafe extern "C" fn hotkey_event_handler(
+    _next_handler: *mut c_void,
+    in_event: *mut c_void,
+    _user_data: *mut c_void,
+) -> i32 {
+    let res = std::panic::catch_unwind(|| {
+        if in_event.is_null() {
+            return -50; // paramErr
+        }
+        let mut hk_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let mut actual_size = 0usize;
+        // SAFETY: `in_event` is checked non-null; `hk_id` is initialized stack storage sized to `EventHotKeyID`.
+        let status = unsafe {
+            GetEventParameter(
+                in_event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                std::ptr::null_mut(),
+                core::mem::size_of::<EventHotKeyID>(),
+                &mut actual_size,
+                (&mut hk_id as *mut EventHotKeyID).cast::<c_void>(),
+            )
+        };
+        if status == 0 && hk_id.signature == HOTKEY_SIGNATURE {
+            let mut q = mac_hotkey_queue()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.len() >= MAX_MAC_HOTKEY_EVENTS {
+                let _ = q.pop_front();
+            }
+            q.push_back(hk_id.id);
+        }
+        status
+    });
+    res.unwrap_or(-1)
+}
+
+fn ensure_hotkey_handler_installed() -> Result<(), FormaError> {
+    MAC_HOTKEY_HANDLER_ONCE.call_once(|| {
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut out_ref: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Called on main thread via `MainThreadMarker`; `spec` is valid for the synchronous call.
+        let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            MAC_HOTKEY_HANDLER_STATUS.store(-1, Ordering::Release);
+            return;
+        }
+        // SAFETY: `target` is non-null, `hotkey_event_handler` has exact Carbon C ABI and catches panics.
+        let status = unsafe {
+            InstallEventHandler(
+                target,
+                hotkey_event_handler,
+                1,
+                &spec,
+                std::ptr::null_mut(),
+                &mut out_ref,
+            )
+        };
+        MAC_HOTKEY_HANDLER_STATUS.store(status, Ordering::Release);
+    });
+    let status = MAC_HOTKEY_HANDLER_STATUS.load(Ordering::Acquire);
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: format!("InstallEventHandler failed (OSStatus={status})"),
+        })
+    }
+}
+
+/// Parses a shortcut descriptor into `(carbon_modifiers, kVK_keycode)`.
+#[must_use]
+pub(crate) fn parse_mac_hotkey(shortcut: &str) -> Option<(u32, u32)> {
+    let parts: Vec<&str> = shortcut
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = 0u32;
+    for m in &parts[..parts.len() - 1] {
+        match m.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => mods |= CMD_KEY,
+            "shift" => mods |= SHIFT_KEY,
+            "alt" | "option" | "opt" => mods |= OPTION_KEY,
+            "ctrl" | "control" => mods |= CONTROL_KEY,
+            _ => return None,
+        }
+    }
+    let raw_key = parts[parts.len() - 1];
+    let keycode = match raw_key.to_ascii_uppercase().as_str() {
+        "A" => 0x00,
+        "S" => 0x01,
+        "D" => 0x02,
+        "F" => 0x03,
+        "H" => 0x04,
+        "G" => 0x05,
+        "Z" => 0x06,
+        "X" => 0x07,
+        "C" => 0x08,
+        "V" => 0x09,
+        "B" => 0x0B,
+        "Q" => 0x0C,
+        "W" => 0x0D,
+        "E" => 0x0E,
+        "R" => 0x0F,
+        "Y" => 0x10,
+        "T" => 0x11,
+        "1" => 0x12,
+        "2" => 0x13,
+        "3" => 0x14,
+        "4" => 0x15,
+        "6" => 0x16,
+        "5" => 0x17,
+        "9" => 0x19,
+        "7" => 0x1A,
+        "8" => 0x1C,
+        "0" => 0x1D,
+        "O" => 0x1F,
+        "U" => 0x20,
+        "I" => 0x22,
+        "P" => 0x23,
+        "RETURN" | "ENTER" => 0x24,
+        "L" => 0x25,
+        "J" => 0x26,
+        "K" => 0x28,
+        "N" => 0x2D,
+        "M" => 0x2E,
+        "TAB" => 0x30,
+        "SPACE" => 0x31,
+        "ESCAPE" | "ESC" => 0x35,
+        "F5" => 0x60,
+        "F6" => 0x61,
+        "F7" => 0x62,
+        "F3" => 0x63,
+        "F8" => 0x64,
+        "F9" => 0x65,
+        "F11" => 0x67,
+        "F10" => 0x6D,
+        "F12" => 0x6F,
+        "F4" => 0x76,
+        "F2" => 0x78,
+        "F1" => 0x7A,
+        _ => return None,
+    };
+    Some((mods, keycode))
+}
+
+/// Registers a global hotkey on the main thread via Carbon `RegisterEventHotKey`.
+/// Returns an opaque `usize` wrapping `EventHotKeyRef` (zero raw pointers escape `ffi.rs`).
+pub(crate) fn register_global_hotkey(
+    _mtm: MainThreadMarker,
+    carbon_id: u32,
+    shortcut: &str,
+) -> Result<usize, FormaError> {
+    let Some((mods, keycode)) = parse_mac_hotkey(shortcut) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported macOS global hotkey `{shortcut}`"),
+        });
+    };
+    ensure_hotkey_handler_installed()?;
+    // SAFETY: Main thread guaranteed by `_mtm`; returns the application event target.
+    let target = unsafe { GetApplicationEventTarget() };
+    if target.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "GetApplicationEventTarget returned null (OSStatus=-1)".to_owned(),
+        });
+    }
+    let hk_id = EventHotKeyID {
+        signature: HOTKEY_SIGNATURE,
+        id: carbon_id,
+    };
+    let mut hk_ref: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `target` is non-null, `hk_id` is copy POD, `out_ref` is a valid stack slot.
+    let status = unsafe { RegisterEventHotKey(keycode, mods, hk_id, target, 0, &mut hk_ref) };
+    if status != 0 || hk_ref.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("RegisterEventHotKey failed (OSStatus={status})"),
+        });
+    }
+    Ok(hk_ref as usize)
+}
+
+/// Unregisters a previously registered Carbon hotkey (caller MUST hold `MainThreadMarker`).
+pub(crate) fn unregister_global_hotkey(_mtm: MainThreadMarker, handle: usize) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: `handle` came from a successful `RegisterEventHotKey` and caller holds `MainThreadMarker`.
+    unsafe {
+        let _ = UnregisterEventHotKey(handle as *mut c_void);
+    }
+}
+
+/// Drains Carbon `EventHotKeyID.id` values queued by `hotkey_event_handler`.
+pub(crate) fn drain_hotkey_events() -> Vec<u32> {
+    mac_hotkey_queue()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(..)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// UNUserNotificationCenter with strict unbundled .app crash guard (`SPEC-V5-05-R2`)
+// ---------------------------------------------------------------------------
+
+static MAC_NOTIF_FRAMEWORK_LOADED: OnceLock<bool> = OnceLock::new();
+static MAC_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_valid_notification_bundle(bundle_id: Option<&str>, path_ext: Option<&str>) -> bool {
+    let has_id = bundle_id.is_some_and(|s| !s.trim().is_empty());
+    let is_app = path_ext.is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    has_id && is_app
+}
+
+fn has_app_bundle_for_notifications() -> bool {
+    let Some(ns_bundle_cls) = AnyClass::get(c"NSBundle") else {
+        return false;
+    };
+    // SAFETY: `+[NSBundle mainBundle]` is a standard Foundation class method returning nullable `NSBundle*`.
+    let main_bundle: *mut AnyObject = unsafe { msg_send![ns_bundle_cls, mainBundle] };
+    if main_bundle.is_null() {
+        return false;
+    }
+    // SAFETY: `main_bundle` is verified non-null; `bundleIdentifier` returns nullable `NSString*`.
+    let bundle_id_obj: *mut NSString = unsafe { msg_send![main_bundle, bundleIdentifier] };
+    let bundle_id = if bundle_id_obj.is_null() {
+        None
+    } else {
+        // SAFETY: `bundle_id_obj` is a valid non-null `NSString*`.
+        Some(unsafe { (*bundle_id_obj).to_string() })
+    };
+    // SAFETY: `main_bundle` is verified non-null; `bundleURL` returns nullable `NSURL*`.
+    let bundle_url: *mut NSURL = unsafe { msg_send![main_bundle, bundleURL] };
+    let path_ext = if bundle_url.is_null() {
+        None
+    } else {
+        // SAFETY: `bundle_url` is a valid non-null `NSURL*`; `pathExtension` returns nullable `NSString*`.
+        let ext_obj: *mut NSString = unsafe { msg_send![bundle_url, pathExtension] };
+        if ext_obj.is_null() {
+            None
+        } else {
+            // SAFETY: `ext_obj` is a valid non-null `NSString*`.
+            Some(unsafe { (*ext_obj).to_string() })
+        }
+    };
+    is_valid_notification_bundle(bundle_id.as_deref(), path_ext.as_deref())
+}
+
+/// Returns `true` only when running inside a real `.app` bundle with non-empty `CFBundleIdentifier`
+/// AND `UserNotifications.framework` classes are loaded.
+pub(crate) fn notifications_available() -> bool {
+    if !has_app_bundle_for_notifications() {
+        return false;
+    }
+    *MAC_NOTIF_FRAMEWORK_LOADED.get_or_init(|| {
+        // SAFETY: Static NUL-terminated system framework path with valid `RTLD_LAZY` flag.
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/UserNotifications.framework/UserNotifications"
+                    .as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        AnyClass::get(c"UNUserNotificationCenter").is_some()
+            && AnyClass::get(c"UNMutableNotificationContent").is_some()
+            && AnyClass::get(c"UNNotificationRequest").is_some()
+    })
+}
+
+fn current_notification_center() -> Result<*mut AnyObject, FormaError> {
+    if !notifications_available() {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNUserNotificationCenter requires a bundled .app with CFBundleIdentifier",
+        ));
+    }
+    let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNUserNotificationCenter class unavailable",
+        ));
+    };
+    // SAFETY: Strict `.app` + `CFBundleIdentifier` guard passed above so ObjC will not throw.
+    let center: *mut AnyObject = unsafe { msg_send![center_cls, currentNotificationCenter] };
+    if center.is_null() {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "currentNotificationCenter returned null",
+        ));
+    }
+    Ok(center)
+}
+
+/// Requests macOS notification authorization asynchronously (`completionHandler: nil`).
+/// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
+pub(crate) fn request_notification_permission(
+    _mtm: MainThreadMarker,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    let center = current_notification_center()?;
+    // UNAuthorizationOptionBadge (1<<0) | Sound (1<<1) | Alert (1<<2) = 0x7.
+    let options: usize = 0x7;
+    let completion: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `center` is verified non-null; SDK marks completionHandler nullable.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            requestAuthorizationWithOptions: options,
+            completionHandler: completion
+        ]
+    };
+    // `PermissionStatus` has no `NotDetermined` variant in `shell.rs`; `PromptRequired`
+    // honestly represents an unresolved async prompt (never fake `Granted`).
+    Ok(crate::shell::PermissionStatus::PromptRequired)
+}
+
+/// Enqueues a notification via `UNUserNotificationCenter` (strictly guarded against unbundled abort).
+pub(crate) fn send_notification(
+    _mtm: MainThreadMarker,
+    spec: &crate::shell::NotificationSpec,
+) -> Result<(), FormaError> {
+    spec.validate()?;
+    let center = current_notification_center()?;
+    let Some(content_cls) = AnyClass::get(c"UNMutableNotificationContent") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNMutableNotificationContent unavailable",
+        ));
+    };
+    let Some(req_cls) = AnyClass::get(c"UNNotificationRequest") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNNotificationRequest unavailable",
+        ));
+    };
+    // SAFETY: Alloc/init returns a retained `UNMutableNotificationContent` wrapped immediately in `Retained`.
+    let content: Option<Retained<AnyObject>> = unsafe {
+        let raw: *mut AnyObject = msg_send![content_cls, new];
+        Retained::from_raw(raw)
+    };
+    let Some(content) = content else {
+        return Err(FormaError::InvalidOperation {
+            reason: "failed to allocate UNMutableNotificationContent".to_owned(),
+        });
+    };
+    let ns_title = NSString::from_str(&spec.title);
+    let ns_body = NSString::from_str(&spec.body);
+    // SAFETY: Standard `UNMutableNotificationContent` setters with live `NSString` references.
+    unsafe {
+        let _: () = msg_send![&*content, setTitle: &*ns_title];
+        let _: () = msg_send![&*content, setBody: &*ns_body];
+    }
+    if let Some(sub) = spec.subtitle.as_deref() {
+        let ns_sub = NSString::from_str(sub);
+        // SAFETY: Standard `setSubtitle:` setter with live `NSString` reference.
+        unsafe {
+            let _: () = msg_send![&*content, setSubtitle: &*ns_sub];
+        }
+    }
+    if !spec.silent
+        && let Some(sound_cls) = AnyClass::get(c"UNNotificationSound")
+    {
+        // SAFETY: `+[UNNotificationSound defaultSound]` returns a nullable autoreleased sound object.
+        let sound: *mut AnyObject = unsafe { msg_send![sound_cls, defaultSound] };
+        if !sound.is_null() {
+            // SAFETY: `sound` is checked non-null and matches `setSound:` contract.
+            unsafe {
+                let _: () = msg_send![&*content, setSound: sound];
+            }
+        }
+    }
+    let req_id = if spec.id.trim().is_empty() {
+        let seq = MAC_NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("formaui-notif-{seq}")
+    } else {
+        spec.id.clone()
+    };
+    let ns_id = NSString::from_str(&req_id);
+    let nil_trigger: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: `requestWithIdentifier:content:trigger:` accepts nullable trigger for immediate delivery.
+    let request: *mut AnyObject = unsafe {
+        msg_send![
+            req_cls,
+            requestWithIdentifier: &*ns_id,
+            content: &*content,
+            trigger: nil_trigger
+        ]
+    };
+    if request.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "UNNotificationRequest creation returned null".to_owned(),
+        });
+    }
+    let nil_handler: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `center` and `request` are verified non-null; completion handler is nullable per SDK.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            addNotificationRequest: request,
+            withCompletionHandler: nil_handler
+        ]
+    };
+    Ok(())
+}
+
 /// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为
 /// `(键等价字符, NSEventModifierFlags)`。
 ///
@@ -3561,11 +4047,12 @@ pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers, MAC_IME_DEFAULT_RECT,
-        MacImeDispatch, NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor,
-        clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
-        handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
-        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
+        CMD_KEY, CONTROL_KEY, CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers,
+        MAC_IME_DEFAULT_RECT, MacImeDispatch, NSEventModifierFlags, OPTION_KEY, SHIFT_KEY,
+        alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window, cv_time_period_ns,
+        handle_insert_text, handle_set_marked_text, handle_unmark_text, image_size_points,
+        ime_caret_to_appkit_local, ime_cursor_rect_for_window, ime_has_marked_text,
+        ime_marked_range, ime_selected_range, is_valid_notification_bundle, parse_mac_hotkey,
         parse_shortcut, resolve_scale_factor, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
         should_route_keydown_to_ime, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
@@ -3944,5 +4431,43 @@ mod tests {
         ] {
             assert_eq!(cv_time_period_ns(bad), None);
         }
+    }
+
+    #[test]
+    fn parse_mac_hotkey_maps_modifiers_and_verified_keycodes() {
+        assert_eq!(
+            parse_mac_hotkey("Cmd+Shift+K"),
+            Some((CMD_KEY | SHIFT_KEY, 0x28))
+        );
+        assert_eq!(parse_mac_hotkey("Ctrl+F5"), Some((CONTROL_KEY, 0x60)));
+        assert_eq!(parse_mac_hotkey("Alt+0"), Some((OPTION_KEY, 0x1D)));
+        assert_eq!(parse_mac_hotkey("Alt+1"), Some((OPTION_KEY, 0x12)));
+        assert_eq!(parse_mac_hotkey("Alt+5"), Some((OPTION_KEY, 0x17)));
+        assert_eq!(parse_mac_hotkey("Alt+6"), Some((OPTION_KEY, 0x16)));
+        assert_eq!(parse_mac_hotkey("Alt+9"), Some((OPTION_KEY, 0x19)));
+        assert_eq!(parse_mac_hotkey("Cmd+Escape"), Some((CMD_KEY, 0x35)));
+        assert_eq!(parse_mac_hotkey(""), None);
+        assert_eq!(parse_mac_hotkey("K"), None);
+        assert_eq!(parse_mac_hotkey("Cmd+Unknown"), None);
+    }
+
+    #[test]
+    fn unbundled_notification_guard_rejects_without_app_bundle() {
+        assert!(!is_valid_notification_bundle(None, None));
+        assert!(!is_valid_notification_bundle(Some(""), Some("app")));
+        assert!(!is_valid_notification_bundle(Some("   "), Some("app")));
+        assert!(!is_valid_notification_bundle(
+            Some("com.forma.test"),
+            Some("xctest")
+        ));
+        assert!(!is_valid_notification_bundle(Some("com.forma.test"), None));
+        assert!(is_valid_notification_bundle(
+            Some("com.forma.app"),
+            Some("app")
+        ));
+        assert!(is_valid_notification_bundle(
+            Some("com.forma.app"),
+            Some("APP")
+        ));
     }
 }

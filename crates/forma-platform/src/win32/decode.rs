@@ -616,11 +616,13 @@ pub fn classify_win32_nchittest(
     }
 }
 
-/// Compute Win32 capabilities based on active tray presence so `NOTIFICATIONS` is never faked.
+/// Compute Win32 capabilities based on active tray presence and Toast availability so
+/// `NOTIFICATIONS` is never faked.
 #[cfg_attr(not(windows), allow(dead_code))]
 #[must_use]
 pub fn win32_shell_capabilities(
     has_tray_item: bool,
+    toast_available: bool,
     gpu_enabled: bool,
 ) -> forma_runtime::PlatformCapabilities {
     use forma_runtime::PlatformCapabilities;
@@ -637,13 +639,306 @@ pub fn win32_shell_capabilities(
         | PlatformCapabilities::FILE_DIALOG
         | PlatformCapabilities::GLOBAL_HOTKEY
         | PlatformCapabilities::SYSTEM_TRAY;
-    if has_tray_item {
+    if has_tray_item || toast_available {
         caps |= PlatformCapabilities::NOTIFICATIONS;
     }
     if gpu_enabled {
         caps |= PlatformCapabilities::GPU_SURFACE;
     }
     caps
+}
+
+/// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` (`0x8007_04C7`).
+pub const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+/// Distinguish user cancel (`Ok(false)`) from COM failure (`Err`) and selection (`Ok(true)`).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] for any negative `HRESULT` other than
+/// [`HRESULT_ERROR_CANCELLED`].
+pub fn map_save_dialog_show_hresult(hr: i32) -> Result<bool, FormaError> {
+    if hr >= 0 {
+        Ok(true)
+    } else if hr == HRESULT_ERROR_CANCELLED {
+        Ok(false)
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: format!("IFileSaveDialog::Show failed (hr=0x{:08x})", hr as u32),
+        })
+    }
+}
+
+/// Decoded Win32 `NOTIFYICON_VERSION_4` tray callback event kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Win32TrayCallbackKind {
+    /// Context menu requested (`WM_CONTEXTMENU` / `WM_RBUTTONUP`).
+    ContextMenu,
+    /// Primary tray activation (`NIN_SELECT` / `NIN_KEYSELECT` / `WM_LBUTTONUP`).
+    Activate,
+}
+
+/// Owned event emitted by a Win32 system-tray icon or popup context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Win32TrayEvent {
+    /// Primary click/keyboard activation on tray icon `uid`.
+    Activated {
+        /// Tray icon `uID` (masked to 16 bits under `NOTIFYICON_VERSION_4`).
+        uid: u32,
+    },
+    /// User chose `command_id` from tray icon `uid`'s popup menu.
+    MenuCommand {
+        /// Tray icon `uID` (masked to 16 bits under `NOTIFYICON_VERSION_4`).
+        uid: u32,
+        /// Selected menu command identifier.
+        command_id: u32,
+    },
+}
+
+/// Map `LOWORD(lparam)` from `WM_FORMA_TRAY` into a [`Win32TrayCallbackKind`].
+#[must_use]
+pub const fn decode_tray_callback_event(lparam: isize) -> Option<Win32TrayCallbackKind> {
+    let msg = (lparam & 0xFFFF) as u32;
+    match msg {
+        0x007B | 0x0205 => Some(Win32TrayCallbackKind::ContextMenu),
+        0x0400 | 0x0401 | 0x0202 => Some(Win32TrayCallbackKind::Activate),
+        _ => None,
+    }
+}
+
+/// Extract `(uid, event_kind)` from a `NOTIFYICON_VERSION_4` callback `lparam`.
+#[must_use]
+pub const fn decode_tray_v4_lparam(lparam: isize) -> (u32, Option<Win32TrayCallbackKind>) {
+    let uid = ((lparam >> 16) & 0xFFFF) as u32;
+    (uid, decode_tray_callback_event(lparam))
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build an XML-escaped `ToastGeneric` payload for WinRT `ToastNotificationManager`.
+#[must_use]
+pub fn build_win32_toast_xml(spec: &crate::shell::NotificationSpec) -> String {
+    let mut xml = String::from("<toast><visual><binding template=\"ToastGeneric\"><text>");
+    xml.push_str(&escape_xml_text(&spec.title));
+    xml.push_str("</text>");
+    if let Some(sub) = spec
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        xml.push_str("<text>");
+        xml.push_str(&escape_xml_text(sub));
+        xml.push_str("</text>");
+    }
+    xml.push_str("<text>");
+    xml.push_str(&escape_xml_text(&spec.body));
+    xml.push_str("</text></binding></visual>");
+    if spec.silent {
+        xml.push_str("<audio silent=\"true\"/>");
+    }
+    xml.push_str("</toast>");
+    xml
+}
+
+/// Maximum UTF-16 code units buffered inside [`TsfCompositionTracker`].
+pub const MAX_TSF_BUFFER_UNITS: usize = 16_384;
+
+/// State transition produced by [`TsfCompositionTracker`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TsfImeTransition {
+    /// Composition session opened.
+    Start,
+    /// Active preedit text changed.
+    Preedit(String),
+    /// Composition committed with final text.
+    Commit(String),
+    /// Composition cancelled without commit.
+    Cancel,
+}
+
+/// Pure-safe UTF-16 composition buffer and span tracker for Win32 TSF `ITextStoreACP`.
+#[derive(Clone, Debug, Default)]
+pub struct TsfCompositionTracker {
+    buf: Vec<u16>,
+    comp_span: Option<(usize, usize)>,
+    sel: (usize, usize),
+}
+
+impl TsfCompositionTracker {
+    /// Construct an empty composition tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            comp_span: None,
+            sel: (0, 0),
+        }
+    }
+
+    /// Current UTF-16 buffer length in code units.
+    #[must_use]
+    pub fn len_units(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Read slice `[start, end)` clamped to buffer bounds.
+    #[must_use]
+    pub fn slice_units(&self, start: usize, end: usize) -> &[u16] {
+        let s = start.min(self.buf.len());
+        let e = end.min(self.buf.len()).max(s);
+        &self.buf[s..e]
+    }
+
+    /// Current selection `(start, end)` in UTF-16 code units.
+    #[must_use]
+    pub const fn selection(&self) -> (usize, usize) {
+        self.sel
+    }
+
+    /// Update selection clamped to buffer bounds.
+    pub fn set_selection(&mut self, start: usize, end: usize) {
+        let len = self.buf.len();
+        let s = start.min(len);
+        let e = end.min(len).max(s);
+        self.sel = (s, e);
+    }
+
+    /// Begin a composition session if none is active.
+    pub fn start_composition(&mut self) -> Option<TsfImeTransition> {
+        if self.comp_span.is_some() {
+            return None;
+        }
+        let pos = self.sel.0.min(self.buf.len());
+        self.comp_span = Some((pos, pos));
+        Some(TsfImeTransition::Start)
+    }
+
+    /// Replace UTF-16 range `[start, end)` with `text` (UTF-8), enforcing [`MAX_TSF_BUFFER_UNITS`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if resulting buffer exceeds [`MAX_TSF_BUFFER_UNITS`].
+    pub fn replace_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> Result<Option<TsfImeTransition>, FormaError> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        self.replace_range_utf16(start, end, &units)
+    }
+
+    /// Replace UTF-16 range `[start, end)` with raw UTF-16 code units.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if resulting buffer exceeds [`MAX_TSF_BUFFER_UNITS`].
+    pub fn replace_range_utf16(
+        &mut self,
+        start: usize,
+        end: usize,
+        units: &[u16],
+    ) -> Result<Option<TsfImeTransition>, FormaError> {
+        let s = start.min(self.buf.len());
+        let e = end.min(self.buf.len()).max(s);
+        let new_len = self
+            .buf
+            .len()
+            .saturating_sub(e - s)
+            .saturating_add(units.len());
+        if new_len > MAX_TSF_BUFFER_UNITS {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "TSF composition buffer {new_len} exceeds cap {MAX_TSF_BUFFER_UNITS}"
+                ),
+            });
+        }
+        self.buf.splice(s..e, units.iter().copied());
+        let new_end = s + units.len();
+        self.sel = (new_end, new_end);
+        if let Some((cs, ce)) = self.comp_span {
+            let ns = cs.min(s);
+            let ne = ce.max(e).saturating_sub(e - s).saturating_add(units.len());
+            self.comp_span = Some((ns, ne.min(self.buf.len())));
+            let text = String::from_utf16_lossy(&self.buf[ns..ne.min(self.buf.len())]);
+            return Ok(Some(TsfImeTransition::Preedit(text)));
+        }
+        if !units.is_empty() {
+            return Ok(Some(TsfImeTransition::Commit(String::from_utf16_lossy(
+                units,
+            ))));
+        }
+        Ok(None)
+    }
+
+    /// Finish the active composition session (`commit == true` emits [`TsfImeTransition::Commit`]).
+    pub fn end_composition(&mut self, commit: bool) -> Option<TsfImeTransition> {
+        let (cs, ce) = self.comp_span.take()?;
+        let s = cs.min(self.buf.len());
+        let e = ce.min(self.buf.len()).max(s);
+        let text = String::from_utf16_lossy(&self.buf[s..e]);
+        self.buf.clear();
+        self.sel = (0, 0);
+        if commit && !text.is_empty() {
+            Some(TsfImeTransition::Commit(text))
+        } else {
+            Some(TsfImeTransition::Cancel)
+        }
+    }
+}
+
+/// Hard cap on live relation targets returned per UIA relation property.
+#[cfg(any(windows, test))]
+pub const MAX_UIA_RELATION_TARGETS: usize = 64;
+
+/// UIA element-relation property kind (`SPEC-V5-05-R2`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Win32UiaRelationKind {
+    /// `UIA_LabeledByPropertyId` (`30018`) mapped from [`AxRelation::LabelledBy`].
+    LabeledBy,
+    /// `UIA_DescribedByPropertyId` (`30105`) mapped from `DescribedBy | ErrorMessage`.
+    DescribedBy,
+    /// `UIA_ControllerForPropertyId` (`30104`) mapped from [`AxRelation::Controls`].
+    ControllerFor,
+}
+
+/// Resolve live, deduplicated, bounded target node IDs for a UIA relation property.
+#[cfg(any(windows, test))]
+#[must_use]
+pub fn uia_relation_targets(
+    relations: &[(AxRelation, u64)],
+    live_elements: &BTreeMap<u64, Win32AxElement>,
+    kind: Win32UiaRelationKind,
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    for &(rel, target_id) in relations {
+        let matches = match kind {
+            Win32UiaRelationKind::LabeledBy => rel == AxRelation::LabelledBy,
+            Win32UiaRelationKind::DescribedBy => {
+                matches!(rel, AxRelation::DescribedBy | AxRelation::ErrorMessage)
+            }
+            Win32UiaRelationKind::ControllerFor => rel == AxRelation::Controls,
+        };
+        if matches && live_elements.contains_key(&target_id) && !out.contains(&target_id) {
+            out.push(target_id);
+            if kind == Win32UiaRelationKind::LabeledBy || out.len() >= MAX_UIA_RELATION_TARGETS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Format Win32 balloon notification body text (includes optional non-empty subtitle).
@@ -1837,18 +2132,139 @@ mod tests {
             classify_win32_nchittest(&frameless, size, (2.0, 2.0), &interactive),
             Win32NcHitResult::Resize(ResizeEdge::TopLeft)
         );
-        // Honest NOTIFICATIONS capability bit matches active tray state.
+        // Honest NOTIFICATIONS capability bit matches active tray state and Toast availability.
         assert!(
-            !win32_shell_capabilities(false, false).contains(PlatformCapabilities::NOTIFICATIONS)
+            !win32_shell_capabilities(false, false, false)
+                .contains(PlatformCapabilities::NOTIFICATIONS)
         );
         assert!(
-            win32_shell_capabilities(true, false).contains(PlatformCapabilities::NOTIFICATIONS)
+            win32_shell_capabilities(true, false, false)
+                .contains(PlatformCapabilities::NOTIFICATIONS)
+        );
+        assert!(
+            win32_shell_capabilities(false, true, false)
+                .contains(PlatformCapabilities::NOTIFICATIONS)
         );
         assert_eq!(format_win32_balloon_body(Some("Sub"), "Body"), "Sub\nBody");
         assert_eq!(format_win32_balloon_body(None, "Body"), "Body");
         assert_eq!(
             scale_win32_popup_geometry(100.0, 40.0, 200, 120, 144),
             (150, 60, 300, 180)
+        );
+    }
+
+    #[test]
+    fn save_dialog_show_hresult_distinguishes_cancel_from_com_error() {
+        assert!(map_save_dialog_show_hresult(0).unwrap());
+        assert!(!map_save_dialog_show_hresult(HRESULT_ERROR_CANCELLED).unwrap());
+        assert!(matches!(
+            map_save_dialog_show_hresult(0x8000_4005u32 as i32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            map_save_dialog_show_hresult(0x8004_01F0u32 as i32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn win32_tray_callback_and_toast_xml_escape_special_chars() {
+        let ctx_lparam = ((0x0042usize << 16) | 0x007Busize) as isize;
+        assert_eq!(
+            decode_tray_v4_lparam(ctx_lparam),
+            (0x0042, Some(Win32TrayCallbackKind::ContextMenu))
+        );
+        let sel_lparam = ((0x0007usize << 16) | 0x0400usize) as isize;
+        assert_eq!(
+            decode_tray_v4_lparam(sel_lparam),
+            (0x0007, Some(Win32TrayCallbackKind::Activate))
+        );
+        let spec = crate::shell::NotificationSpec {
+            id: "toast-1".to_owned(),
+            title: "A & <B> \"C\"".to_owned(),
+            subtitle: Some("Sub '1'".to_owned()),
+            body: "Body & <tag>".to_owned(),
+            silent: true,
+        };
+        let xml = build_win32_toast_xml(&spec);
+        assert!(xml.contains("A &amp; &lt;B&gt; &quot;C&quot;"));
+        assert!(xml.contains("Sub &apos;1&apos;"));
+        assert!(xml.contains("Body &amp; &lt;tag&gt;"));
+        assert!(xml.contains("<audio silent=\"true\"/>"));
+    }
+
+    #[test]
+    fn tsf_composition_tracker_transitions_preedit_commit_and_cancel() {
+        let mut tracker = TsfCompositionTracker::new();
+        assert_eq!(tracker.start_composition(), Some(TsfImeTransition::Start));
+        assert_eq!(
+            tracker.replace_range(0, 0, "ni"),
+            Ok(Some(TsfImeTransition::Preedit("ni".to_owned())))
+        );
+        assert_eq!(
+            tracker.replace_range(0, 2, "你"),
+            Ok(Some(TsfImeTransition::Preedit("你".to_owned())))
+        );
+        assert_eq!(
+            tracker.end_composition(true),
+            Some(TsfImeTransition::Commit("你".to_owned()))
+        );
+        assert_eq!(tracker.start_composition(), Some(TsfImeTransition::Start));
+        assert_eq!(
+            tracker.replace_range(0, 0, "hao"),
+            Ok(Some(TsfImeTransition::Preedit("hao".to_owned())))
+        );
+        assert_eq!(
+            tracker.end_composition(false),
+            Some(TsfImeTransition::Cancel)
+        );
+        let huge = "a".repeat(MAX_TSF_BUFFER_UNITS + 1);
+        assert!(tracker.replace_range(0, 0, &huge).is_err());
+    }
+
+    #[test]
+    fn uia_relation_targets_filter_dangling_and_map_kinds() {
+        let make_el = |id: u64, name: &str| Win32AxElement {
+            id,
+            role: Role::Text as u8,
+            control_type_id: 50020,
+            name: name.to_owned(),
+            states: 0,
+            focused: false,
+            enabled: true,
+            checked: false,
+            intent: 0,
+            rect: None,
+            live_region: LiveRegion::Off,
+            relations: Vec::new(),
+            agent_actions: Vec::new(),
+        };
+        let mut live = BTreeMap::new();
+        live.insert(10, make_el(10, "Lbl"));
+        live.insert(20, make_el(20, "Desc"));
+        live.insert(30, make_el(30, "Err"));
+        live.insert(40, make_el(40, "Panel"));
+        let rels = vec![
+            (AxRelation::LabelledBy, 999),
+            (AxRelation::LabelledBy, 10),
+            (AxRelation::LabelledBy, 10),
+            (AxRelation::DescribedBy, 20),
+            (AxRelation::ErrorMessage, 30),
+            (AxRelation::DescribedBy, 20),
+            (AxRelation::Controls, 40),
+            (AxRelation::Controls, 888),
+        ];
+        assert_eq!(
+            uia_relation_targets(&rels, &live, Win32UiaRelationKind::LabeledBy),
+            vec![10]
+        );
+        assert_eq!(
+            uia_relation_targets(&rels, &live, Win32UiaRelationKind::DescribedBy),
+            vec![20, 30]
+        );
+        assert_eq!(
+            uia_relation_targets(&rels, &live, Win32UiaRelationKind::ControllerFor),
+            vec![40]
         );
     }
 }

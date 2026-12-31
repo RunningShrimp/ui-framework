@@ -556,7 +556,7 @@ mod imp {
     }
 
     fn macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm: MainThreadMarker) {
-        use forma_platform::shell::{GlobalHotkeySpec, NotificationSpec, OsShell, PermissionKind};
+        use forma_platform::shell::{NotificationSpec, OsShell, PermissionKind};
         use forma_runtime::PlatformCapabilities;
         use objc2_app_kit::NSWindowStyleMask;
 
@@ -566,15 +566,9 @@ mod imp {
         assert!(caps.contains(PlatformCapabilities::NATIVE_POPUP));
         assert!(caps.contains(PlatformCapabilities::FILE_DIALOG));
         assert!(caps.contains(PlatformCapabilities::SYSTEM_TRAY));
-        assert!(!caps.contains(PlatformCapabilities::GLOBAL_HOTKEY));
+        assert!(caps.contains(PlatformCapabilities::GLOBAL_HOTKEY));
         assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
         assert!(!caps.contains(PlatformCapabilities::PERMISSIONS));
-        assert!(matches!(
-            surface.register_global_hotkey(&GlobalHotkeySpec {
-                shortcut: "Cmd+K".to_owned(),
-            }),
-            Err(FormaError::CapabilityDenied { .. })
-        ));
         assert!(matches!(
             surface.send_notification(&NotificationSpec {
                 title: "Hi".to_owned(),
@@ -878,6 +872,73 @@ mod imp {
         surface.close(id).expect("close window");
     }
 
+    fn mac_surface_send_notification_returns_capability_denied_when_unbundled(
+        mtm: MainThreadMarker,
+    ) {
+        use forma_platform::{NotificationSpec, OsShell, PermissionKind};
+        use forma_runtime::PlatformCapabilities;
+
+        let mut surface = MacSurface::new(mtm);
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::NOTIFICATIONS),
+            "unbundled test binary must not advertise NOTIFICATIONS"
+        );
+        let spec = NotificationSpec {
+            id: "test-1".to_owned(),
+            title: "Hello".to_owned(),
+            body: "Body".to_owned(),
+            subtitle: None,
+            silent: false,
+        };
+        let err = surface
+            .send_notification(&spec)
+            .expect_err("unbundled send_notification must return CapabilityDenied, not abort");
+        assert!(matches!(err, FormaError::CapabilityDenied { .. }));
+        let perm_err = surface
+            .request_permission(PermissionKind::Notifications)
+            .expect_err("unbundled request_permission must return CapabilityDenied");
+        assert!(matches!(perm_err, FormaError::CapabilityDenied { .. }));
+        let non_notif_err = surface
+            .request_permission(PermissionKind::Camera)
+            .expect_err("non-Notifications permission must return CapabilityDenied");
+        assert!(matches!(non_notif_err, FormaError::CapabilityDenied { .. }));
+    }
+
+    fn mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(
+        mtm: MainThreadMarker,
+    ) {
+        use forma_platform::{GlobalHotkeySpec, OsShell};
+        use forma_runtime::PlatformCapabilities;
+
+        let mut surface = MacSurface::new(mtm);
+        assert!(
+            surface
+                .capabilities()
+                .contains(PlatformCapabilities::GLOBAL_HOTKEY),
+            "macOS must advertise GLOBAL_HOTKEY"
+        );
+        let spec = GlobalHotkeySpec {
+            shortcut: "Ctrl+Alt+F12".to_owned(),
+        };
+        match surface.register_global_hotkey(&spec) {
+            Ok(handle) => {
+                assert!(surface.take_hotkey_triggers().is_empty());
+                surface
+                    .unregister_global_hotkey(handle)
+                    .expect("unregister hotkey cleanly");
+            }
+            Err(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("OSStatus"),
+                    "unexpected hotkey error: {reason}"
+                );
+            }
+            Err(other) => panic!("unexpected hotkey error variant: {other:?}"),
+        }
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -925,6 +986,12 @@ mod imp {
         passed += 1;
 
         surface_poll_drives_vsync_driver_mut_and_gpu_config(mtm);
+        passed += 1;
+
+        mac_surface_send_notification_returns_capability_denied_when_unbundled(mtm);
+        passed += 1;
+
+        mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

@@ -25,6 +25,15 @@ pub mod keymap;
     test
 ))]
 pub mod portal;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ),
+    test
+))]
+pub mod tray;
 pub mod wayland;
 pub mod x11;
 

@@ -109,6 +109,16 @@ pub struct MacSurface {
     next_shell_id: u64,
     /// 跨线程 `TrayHandle::drop` 入队的待销毁 ID，主线程消费。
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    /// 活跃 Carbon 全局热键：surface handle ID → `(EventHotKeyRef usize, Carbon u32 id)`。
+    hotkey_items: BTreeMap<u64, (usize, u32)>,
+    /// Carbon `u32` `EventHotKeyID.id` → surface `u64` ID 显式反向映射。
+    hotkey_carbon_to_surface: BTreeMap<u32, u64>,
+    /// 下一个 Carbon `u32` 热键 ID。
+    next_carbon_hotkey_id: u32,
+    /// 跨线程 `GlobalHotkeyHandle::drop` 入队的待注销 ID，主线程消费。
+    pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    /// 主线程已排空的全局热键触发队列（有界 FIFO）。
+    pending_hotkey_triggers: VecDeque<u64>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
@@ -354,6 +364,11 @@ impl MacSurface {
             popup_children: BTreeMap::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            hotkey_items: BTreeMap::new(),
+            hotkey_carbon_to_surface: BTreeMap::new(),
+            next_carbon_hotkey_id: 1,
+            pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_hotkey_triggers: VecDeque::new(),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
             last_vsync_ns: None,
@@ -1214,6 +1229,17 @@ impl MacSurface {
                 ffi::remove_status_item(mtm, &item);
             }
         }
+        let hk_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in hk_ids {
+            if let Some((hk_ref, carbon_id)) = self.hotkey_items.remove(&id) {
+                self.hotkey_carbon_to_surface.remove(&carbon_id);
+                ffi::unregister_global_hotkey(mtm, hk_ref);
+            }
+        }
     }
 }
 
@@ -1224,6 +1250,10 @@ impl Drop for MacSurface {
             for (_id, item) in core::mem::take(&mut self.tray_items) {
                 ffi::remove_status_item(mtm, &item);
             }
+            for (_id, (hk_ref, _carbon_id)) in core::mem::take(&mut self.hotkey_items) {
+                ffi::unregister_global_hotkey(mtm, hk_ref);
+            }
+            self.hotkey_carbon_to_surface.clear();
         }
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
@@ -1307,6 +1337,14 @@ impl Surface for MacSurface {
         // Non-blocking atomic store in `cv_display_link_request_frame`.
         self.vsync_driver_mut().request_next_tick();
         self.pump_os();
+        for carbon_id in ffi::drain_hotkey_events() {
+            if let Some(&surface_id) = self.hotkey_carbon_to_surface.get(&carbon_id) {
+                if self.pending_hotkey_triggers.len() >= 256 {
+                    let _ = self.pending_hotkey_triggers.pop_front();
+                }
+                self.pending_hotkey_triggers.push_back(surface_id);
+            }
+        }
         self.pending_shell.drain(..).collect()
     }
 
@@ -1414,7 +1452,7 @@ impl Surface for MacSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        let base = PlatformCapabilities::PRESENT_PIXELS
+        let mut base = PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
@@ -1424,7 +1462,11 @@ impl Surface for MacSurface {
             | PlatformCapabilities::WINDOW_CHROME
             | PlatformCapabilities::NATIVE_POPUP
             | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::GLOBAL_HOTKEY
             | PlatformCapabilities::SYSTEM_TRAY;
+        if ffi::notifications_available() {
+            base |= PlatformCapabilities::NOTIFICATIONS;
+        }
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -1585,9 +1627,68 @@ impl crate::shell::OsShell for MacSurface {
         spec.validate()?;
         Ok(ffi::run_save_panel_dialog(self.mtm, spec))
     }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        let carbon_id = self.next_carbon_hotkey_id;
+        let hk_ref = ffi::register_global_hotkey(self.mtm, carbon_id, &spec.shortcut)?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        self.next_carbon_hotkey_id = self.next_carbon_hotkey_id.wrapping_add(1).max(1);
+        self.hotkey_items.insert(id, (hk_ref, carbon_id));
+        self.hotkey_carbon_to_surface.insert(carbon_id, id);
+        Ok(crate::shell::GlobalHotkeyHandle::new(
+            id,
+            spec.shortcut.clone(),
+            Some(std::sync::Arc::clone(&self.pending_hotkey_removals)),
+        ))
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hk_ref, carbon_id)) = self.hotkey_items.remove(&id) {
+            self.hotkey_carbon_to_surface.remove(&carbon_id);
+            ffi::unregister_global_hotkey(self.mtm, hk_ref);
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        ffi::send_notification(self.mtm, spec)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        match kind {
+            crate::shell::PermissionKind::Notifications => {
+                ffi::request_notification_permission(self.mtm)
+            }
+            other => Err(forma_runtime::capability_denied(
+                "permission",
+                format!("macOS permission request unsupported for {other:?}"),
+            )),
+        }
+    }
 }
 
 impl MacSurface {
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
+    }
+
     /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
     pub(crate) fn apply_cursor(&self, cursor: CursorIcon) {
         ffi::set_cursor(self.mtm, cursor);

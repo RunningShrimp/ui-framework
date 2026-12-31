@@ -61,6 +61,8 @@ struct MockState {
     freed_gcs: Vec<u32>,
     randr_selected_masks: Vec<(u32, u16)>,
     xi_selected_masks: Vec<(u32, u16, u16, u32)>,
+    recorded_opcodes: Vec<u8>,
+    grab_key_calls: usize,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,7 @@ struct MockConfig {
     keyboard_map: BTreeMap<u8, u32>,
     forward_selection_request: bool,
     drop_incr_target: Option<String>,
+    fail_grab_key_on_nth: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -602,6 +605,25 @@ impl MockX11Server {
                             }
                         }
                     }
+                    33 => {
+                        let nth = {
+                            let mut guard = st.lock().unwrap();
+                            guard.recorded_opcodes.push(33);
+                            guard.grab_key_calls += 1;
+                            guard.grab_key_calls
+                        };
+                        if cfg.fail_grab_key_on_nth == Some(nth) {
+                            let mut err = [0u8; 32];
+                            err[0] = 0; // Error reply
+                            err[1] = 10; // BadAccess
+                            err[2..4].copy_from_slice(&seq.to_le_bytes());
+                            err[10] = 33; // major_opcode = GrabKey
+                            let _ = stream.write_all(&err);
+                        }
+                    }
+                    34 => {
+                        st.lock().unwrap().recorded_opcodes.push(34);
+                    }
                     43 => {
                         // GetInputFocus (sync barrier)
                         flush_queued_events(&mut stream, &cfg.queued_events);
@@ -882,6 +904,29 @@ impl MockX11Server {
         }
     }
 
+    fn send_event(&self, ev: [u8; 32]) {
+        self.push_event_and_sync(ev);
+    }
+
+    fn wait_for_requests_with_opcode(&self, opcode: u8, expected: usize) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            let matches: Vec<u8> = self
+                .state
+                .lock()
+                .unwrap()
+                .recorded_opcodes
+                .iter()
+                .copied()
+                .filter(|&op| op == opcode)
+                .collect();
+            if matches.len() >= expected || std::time::Instant::now() >= deadline {
+                return matches;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn push_event_and_sync(&self, ev: [u8; 32]) {
         self.queued_events.lock().unwrap().push(ev);
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -946,6 +991,7 @@ fn default_mock_config() -> MockConfig {
         keyboard_map,
         forward_selection_request: false,
         drop_incr_target: None,
+        fail_grab_key_on_nth: None,
     }
 }
 
@@ -3037,4 +3083,75 @@ fn x11_appearance_listener_syncs_signals_and_falls_back_when_absent() {
         drop(peer);
         let _ = x11.poll();
     }
+}
+
+#[test]
+fn x11_grab_key_handles_lock_masks_and_fires_hotkey_trigger() {
+    use crate::shell::{GlobalHotkeySpec, OsShell};
+
+    let server = MockX11Server::start(default_mock_config());
+    let mut x11 = server.connect();
+    let handle = x11
+        .register_global_hotkey(&GlobalHotkeySpec {
+            shortcut: "Ctrl+Alt+K".to_owned(),
+        })
+        .expect("register X11 global hotkey");
+    let expected_id = handle.id();
+
+    let grabbed = server.wait_for_requests_with_opcode(33, 4);
+    assert_eq!(grabbed.len(), 4, "must grab all 4 lock-mask permutations");
+
+    // Inject EV_KEY_PRESS on root_window with Mod2Mask (NumLock) set alongside Ctrl+Alt.
+    let keycode = x11
+        .keyboard_map_for_test()
+        .iter()
+        .find_map(|(&kc, &ks)| (ks == u32::from(b'k')).then_some(kc))
+        .expect("keycode for 'k'");
+    let mut pkt = [0u8; 32];
+    pkt[0] = super::wire::EV_KEY_PRESS;
+    pkt[1] = keycode;
+    pkt[12..16].copy_from_slice(&x11.root_window_for_test().to_le_bytes());
+    let state =
+        super::input::X11_CONTROL_MASK | super::input::X11_MOD1_MASK | super::wire::X11_MOD2_MASK;
+    pkt[28..30].copy_from_slice(&state.to_le_bytes());
+    server.send_event(pkt);
+    let _ = x11.poll();
+    assert_eq!(x11.take_hotkey_triggers(), vec![expected_id]);
+
+    // Non-root window key press must NOT fire the global hotkey.
+    let mut non_root = pkt;
+    non_root[12..16].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    server.send_event(non_root);
+    let _ = x11.poll();
+    assert!(x11.take_hotkey_triggers().is_empty());
+
+    x11.unregister_global_hotkey(handle).unwrap();
+    let ungrabbed = server.wait_for_requests_with_opcode(34, 4);
+    assert_eq!(
+        ungrabbed.len(),
+        4,
+        "must ungrab all 4 lock-mask permutations"
+    );
+}
+
+#[test]
+fn x11_grab_key_rolls_back_earlier_masks_on_bad_access() {
+    use crate::shell::{GlobalHotkeySpec, OsShell};
+
+    let mut cfg = default_mock_config();
+    cfg.fail_grab_key_on_nth = Some(3);
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let err = x11
+        .register_global_hotkey(&GlobalHotkeySpec {
+            shortcut: "Ctrl+Alt+K".to_owned(),
+        })
+        .expect_err("BadAccess must surface as Err");
+    assert!(matches!(err, FormaError::InvalidOperation { .. }));
+    let ungrabbed = server.wait_for_requests_with_opcode(34, 2);
+    assert_eq!(
+        ungrabbed.len(),
+        2,
+        "earlier grabbed lock masks must be rolled back"
+    );
 }

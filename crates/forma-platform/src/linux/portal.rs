@@ -37,6 +37,10 @@ pub const IFACE_REQUEST: &str = "org.freedesktop.portal.Request";
 pub const IFACE_NOTIFICATION: &str = "org.freedesktop.portal.Notification";
 /// Settings interface name.
 pub const IFACE_SETTINGS: &str = "org.freedesktop.portal.Settings";
+/// GlobalShortcuts portal interface name (`SPEC-V5-05-R2`).
+pub const IFACE_GLOBAL_SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+/// Portal Session interface name (`SPEC-V5-05-R2`).
+pub const IFACE_SESSION: &str = "org.freedesktop.portal.Session";
 /// XDG appearance settings namespace (`SPEC-V4-05-R1`).
 pub const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 /// XDG color-scheme key (`0` = no preference, `1` = dark, `2` = light).
@@ -562,12 +566,16 @@ mod runtime {
     use crate::shell::{NotificationSpec, SaveFileDialogSpec};
 
     use super::{
-        APPEARANCE_NAMESPACE, IFACE_REQUEST, KEY_COLOR_SCHEME, KEY_CONTRAST, PORTAL_EXT,
-        PORTAL_RESPONSE_TIMEOUT_SECS, build_add_match_request_response,
-        build_add_match_settings_changed, build_add_notification_call, build_open_file_call,
+        APPEARANCE_NAMESPACE, IFACE_GLOBAL_SHORTCUTS, IFACE_REQUEST, KEY_COLOR_SCHEME,
+        KEY_CONTRAST, PORTAL_BUS_NAME, PORTAL_EXT, PORTAL_OBJECT_PATH,
+        PORTAL_RESPONSE_TIMEOUT_SECS, build_add_match_gs_activated,
+        build_add_match_request_response, build_add_match_settings_changed,
+        build_add_notification_call, build_gs_bind_shortcuts_call, build_gs_create_session_call,
+        build_gs_session_close_call, build_open_file_call, build_remove_match_gs_activated,
         build_remove_match_request_response, build_save_file_call, build_settings_read_call,
         decode_color_scheme_setting, decode_contrast_setting, expected_request_path,
-        is_session_bus_reachable, next_handle_token, parse_request_response_uris,
+        is_session_bus_reachable, next_handle_token, parse_gs_activated_signal,
+        parse_gs_create_session_response, parse_request_response_uris, shortcut_to_xdg_trigger,
     };
 
     const APPEARANCE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -917,6 +925,594 @@ mod runtime {
             }
             msgs
         }
+    }
+
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    const GS_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// Probes whether `org.freedesktop.portal.Desktop` exposes `GlobalShortcuts`.
+    #[cfg_attr(not(feature = "linux-wayland"), allow(dead_code))]
+    pub(crate) fn probe_global_shortcuts_available() -> bool {
+        let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
+            return false;
+        };
+        let deadline = Instant::now() + GS_PROBE_TIMEOUT;
+        let Ok((mut stream, mut reader, _unique_name)) = connect_session_bus_at(&addr, deadline)
+        else {
+            return false;
+        };
+        let introspect = DbusMessage::method_call(
+            2,
+            Some(PORTAL_BUS_NAME.to_owned()),
+            PORTAL_OBJECT_PATH,
+            Some("org.freedesktop.DBus.Introspectable".to_owned()),
+            "Introspect",
+            "",
+            Vec::new(),
+        );
+        let Ok(bytes) = introspect.encode() else {
+            return false;
+        };
+        if write_all_until(&mut stream, &bytes, deadline, PORTAL_EXT).is_err() {
+            return false;
+        }
+        let Ok(reply) = read_reply_for_serial(&mut reader, &mut stream, 2, deadline, PORTAL_EXT)
+        else {
+            return false;
+        };
+        matches!(
+            reply.body.as_slice(),
+            [DbusValue::String(xml)] if xml.contains(IFACE_GLOBAL_SHORTCUTS)
+        )
+    }
+
+    /// Pollable non-blocking XDG `GlobalShortcuts` session handle (zero extra thread per hotkey).
+    pub struct PortalGlobalShortcutHandle {
+        stream: Option<UnixStream>,
+        reader: FrameReader,
+        session_handle: String,
+        shortcut_id: String,
+        next_serial: u32,
+    }
+
+    impl PortalGlobalShortcutHandle {
+        /// Register a global shortcut via `DBUS_SESSION_BUS_ADDRESS`.
+        ///
+        /// # Errors
+        /// Returns [`FormaError::CapabilityDenied`] if the portal or session bus is unavailable,
+        /// or [`FormaError::InvalidOperation`] if `shortcut` is invalid or rejected.
+        pub fn register_env(shortcut_id: String, shortcut: &str) -> Result<Self, FormaError> {
+            let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| {
+                capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set")
+            })?;
+            Self::register_address(&addr, shortcut_id, shortcut)
+        }
+
+        /// Register a global shortcut against an explicit D-Bus address.
+        ///
+        /// # Errors
+        /// Returns [`FormaError::CapabilityDenied`] if the portal or bus fails, or
+        /// [`FormaError::InvalidOperation`] if `shortcut` is invalid or denied.
+        pub fn register_address(
+            addr: &str,
+            shortcut_id: String,
+            shortcut: &str,
+        ) -> Result<Self, FormaError> {
+            let trigger = shortcut_to_xdg_trigger(shortcut)?;
+            let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            let (mut stream, mut reader, unique_name) =
+                connect_session_bus_at(addr, handshake_deadline)?;
+
+            let create_token = next_handle_token();
+            let session_token = format!("{create_token}_sess");
+            let create_req_path = expected_request_path(&unique_name, &create_token)?;
+
+            // Race-free order: AddMatch(Request::Response) BEFORE CreateSession.
+            let add_create = build_add_match_request_response(2, &create_req_path);
+            write_all_until(
+                &mut stream,
+                &add_create.encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            )?;
+            let add_reply =
+                read_reply_for_serial(&mut reader, &mut stream, 2, handshake_deadline, PORTAL_EXT)?;
+            if add_reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    format!(
+                        "GlobalShortcuts AddMatch failed: {}",
+                        add_reply.error_name.as_deref().unwrap_or("unknown")
+                    ),
+                ));
+            }
+
+            let create_call = build_gs_create_session_call(3, &create_token, &session_token);
+            write_all_until(
+                &mut stream,
+                &create_call.encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            )?;
+            let create_reply =
+                read_reply_for_serial(&mut reader, &mut stream, 3, handshake_deadline, PORTAL_EXT)?;
+            if create_reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    format!(
+                        "GlobalShortcuts CreateSession failed: {}",
+                        create_reply.error_name.as_deref().unwrap_or("unknown")
+                    ),
+                ));
+            }
+            let session_deadline =
+                Instant::now() + Duration::from_secs(PORTAL_RESPONSE_TIMEOUT_SECS);
+            let Some(session_handle) = wait_gs_create_session_response(
+                &mut reader,
+                &mut stream,
+                &create_req_path,
+                session_deadline,
+            )?
+            else {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    "GlobalShortcuts CreateSession cancelled by user",
+                ));
+            };
+
+            let _ = write_all_until(
+                &mut stream,
+                &build_remove_match_request_response(4, &create_req_path).encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            );
+
+            let add_act = build_add_match_gs_activated(5, &session_handle);
+            write_all_until(
+                &mut stream,
+                &add_act.encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            )?;
+            let act_reply =
+                read_reply_for_serial(&mut reader, &mut stream, 5, handshake_deadline, PORTAL_EXT)?;
+            if act_reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    format!(
+                        "GlobalShortcuts Activated AddMatch failed: {}",
+                        act_reply.error_name.as_deref().unwrap_or("unknown")
+                    ),
+                ));
+            }
+
+            let bind_token = next_handle_token();
+            let bind_req_path = expected_request_path(&unique_name, &bind_token)?;
+            let add_bind = build_add_match_request_response(6, &bind_req_path);
+            write_all_until(
+                &mut stream,
+                &add_bind.encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            )?;
+            let add_bind_reply =
+                read_reply_for_serial(&mut reader, &mut stream, 6, handshake_deadline, PORTAL_EXT)?;
+            if add_bind_reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    "GlobalShortcuts BindShortcuts AddMatch failed",
+                ));
+            }
+
+            let bind_call = build_gs_bind_shortcuts_call(
+                7,
+                &session_handle,
+                &shortcut_id,
+                &trigger,
+                &bind_token,
+            );
+            write_all_until(
+                &mut stream,
+                &bind_call.encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            )?;
+            let bind_reply =
+                read_reply_for_serial(&mut reader, &mut stream, 7, handshake_deadline, PORTAL_EXT)?;
+            if bind_reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    format!(
+                        "GlobalShortcuts BindShortcuts failed: {}",
+                        bind_reply.error_name.as_deref().unwrap_or("unknown")
+                    ),
+                ));
+            }
+            let bind_deadline = Instant::now() + Duration::from_secs(PORTAL_RESPONSE_TIMEOUT_SECS);
+            let _ = wait_request_response(&mut reader, &mut stream, &bind_req_path, bind_deadline)?;
+            let _ = write_all_until(
+                &mut stream,
+                &build_remove_match_request_response(8, &bind_req_path).encode()?,
+                handshake_deadline,
+                PORTAL_EXT,
+            );
+
+            stream.set_nonblocking(true).map_err(|e| {
+                capability_denied(PORTAL_EXT, format!("set_nonblocking failed: {e}"))
+            })?;
+            Ok(Self {
+                stream: Some(stream),
+                reader,
+                session_handle,
+                shortcut_id,
+                next_serial: 9,
+            })
+        }
+
+        /// Poll non-blockingly for `Activated` signals matching this shortcut binding.
+        pub fn poll_activated(&mut self) -> usize {
+            let Some(stream) = self.stream.as_mut() else {
+                return 0;
+            };
+            let mut hits = 0usize;
+            for _ in 0..MAX_PORTAL_POLL_FRAMES {
+                match self.reader.poll_frame(stream) {
+                    Ok(None) => break,
+                    Ok(Some(msg)) => {
+                        if let Some((sess, id)) = parse_gs_activated_signal(&msg)
+                            && sess == self.session_handle
+                            && id == self.shortcut_id
+                        {
+                            hits = hits.saturating_add(1);
+                        }
+                    }
+                    Err(ReadOutcome::Disconnected | ReadOutcome::ProtocolError) => {
+                        self.stream = None;
+                        break;
+                    }
+                }
+            }
+            hits
+        }
+    }
+
+    impl Drop for PortalGlobalShortcutHandle {
+        fn drop(&mut self) {
+            if let Some(mut stream) = self.stream.take() {
+                let _ = stream.set_nonblocking(false);
+                let deadline = Instant::now() + Duration::from_millis(100);
+                let close_msg = build_gs_session_close_call(self.next_serial, &self.session_handle);
+                if let Ok(bytes) = close_msg.encode() {
+                    let _ = write_all_until(&mut stream, &bytes, deadline, PORTAL_EXT);
+                }
+                let rem_msg =
+                    build_remove_match_gs_activated(self.next_serial + 1, &self.session_handle);
+                if let Ok(bytes) = rem_msg.encode() {
+                    let _ = write_all_until(&mut stream, &bytes, deadline, PORTAL_EXT);
+                }
+            }
+        }
+    }
+
+    fn wait_gs_create_session_response(
+        reader: &mut FrameReader,
+        stream: &mut UnixStream,
+        expected_path: &str,
+        deadline: Instant,
+    ) -> Result<Option<String>, FormaError> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(FormaError::InvalidOperation {
+                    reason: "timed out waiting for GlobalShortcuts CreateSession Response"
+                        .to_owned(),
+                });
+            }
+            match reader.poll_frame(stream) {
+                Ok(None) => continue,
+                Ok(Some(msg)) => {
+                    if msg.msg_type == DbusMessageType::Signal
+                        && msg.interface.as_deref() == Some(IFACE_REQUEST)
+                        && msg.member.as_deref() == Some("Response")
+                        && msg.path.as_deref() == Some(expected_path)
+                    {
+                        return parse_gs_create_session_response(&msg);
+                    }
+                }
+                Err(ReadOutcome::Disconnected) => {
+                    return Err(capability_denied(
+                        PORTAL_EXT,
+                        "session bus disconnected waiting for GlobalShortcuts Response",
+                    ));
+                }
+                Err(ReadOutcome::ProtocolError) => {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "D-Bus protocol error waiting for GlobalShortcuts Response"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+pub use runtime::PortalGlobalShortcutHandle;
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal",
+    feature = "linux-wayland"
+))]
+pub(crate) use runtime::probe_global_shortcuts_available;
+
+/// Convert a human shortcut string (e.g. `"Ctrl+Alt+K"`) to an XDG GlobalShortcuts trigger.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if empty, missing modifier+key, or containing an
+/// unknown modifier/key token.
+pub fn shortcut_to_xdg_trigger(shortcut: &str) -> Result<String, FormaError> {
+    let parts: Vec<&str> = shortcut
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return Err(invalid_op(format!(
+            "hotkey `{shortcut}` requires at least one modifier and one key"
+        )));
+    }
+    let mut mods = Vec::with_capacity(parts.len() - 1);
+    for m in &parts[..parts.len() - 1] {
+        let norm = match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "CTRL",
+            "alt" | "option" | "opt" => "ALT",
+            "shift" => "SHIFT",
+            "super" | "meta" | "cmd" | "command" | "win" => "LOGO",
+            other => {
+                return Err(invalid_op(format!(
+                    "unsupported hotkey modifier `{other}` in `{shortcut}`"
+                )));
+            }
+        };
+        if !mods.contains(&norm) {
+            mods.push(norm);
+        }
+    }
+    let raw_key = parts[parts.len() - 1];
+    let key = if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_alphanumeric() {
+        raw_key.to_ascii_lowercase()
+    } else {
+        match raw_key.to_ascii_lowercase().as_str() {
+            "f1" => "F1".to_owned(),
+            "f2" => "F2".to_owned(),
+            "f3" => "F3".to_owned(),
+            "f4" => "F4".to_owned(),
+            "f5" => "F5".to_owned(),
+            "f6" => "F6".to_owned(),
+            "f7" => "F7".to_owned(),
+            "f8" => "F8".to_owned(),
+            "f9" => "F9".to_owned(),
+            "f10" => "F10".to_owned(),
+            "f11" => "F11".to_owned(),
+            "f12" => "F12".to_owned(),
+            "space" => "space".to_owned(),
+            "enter" | "return" => "Return".to_owned(),
+            "escape" | "esc" => "Escape".to_owned(),
+            "tab" => "Tab".to_owned(),
+            other => {
+                return Err(invalid_op(format!(
+                    "unsupported hotkey key `{other}` in `{shortcut}`"
+                )));
+            }
+        }
+    };
+    let mut out = mods.join("+");
+    out.push('+');
+    out.push_str(&key);
+    Ok(out)
+}
+
+/// Build `org.freedesktop.portal.GlobalShortcuts.CreateSession(options)`.
+#[must_use]
+pub fn build_gs_create_session_call(
+    serial: u32,
+    handle_token: &str,
+    session_token: &str,
+) -> DbusMessage {
+    let options = DbusValue::Array {
+        elem_sig: "{sv}".to_owned(),
+        items: vec![
+            DbusValue::DictEntry(
+                Box::new(DbusValue::String("handle_token".to_owned())),
+                Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                    handle_token.to_owned(),
+                )))),
+            ),
+            DbusValue::DictEntry(
+                Box::new(DbusValue::String("session_handle_token".to_owned())),
+                Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                    session_token.to_owned(),
+                )))),
+            ),
+        ],
+    };
+    DbusMessage::method_call(
+        serial,
+        Some(PORTAL_BUS_NAME.to_owned()),
+        PORTAL_OBJECT_PATH,
+        Some(IFACE_GLOBAL_SHORTCUTS.to_owned()),
+        "CreateSession",
+        "a{sv}",
+        vec![options],
+    )
+}
+
+/// Build `org.freedesktop.portal.GlobalShortcuts.BindShortcuts`.
+#[must_use]
+pub fn build_gs_bind_shortcuts_call(
+    serial: u32,
+    session_handle: &str,
+    shortcut_id: &str,
+    trigger: &str,
+    handle_token: &str,
+) -> DbusMessage {
+    let entry_props = DbusValue::Array {
+        elem_sig: "{sv}".to_owned(),
+        items: vec![
+            DbusValue::DictEntry(
+                Box::new(DbusValue::String("description".to_owned())),
+                Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                    trigger.to_owned(),
+                )))),
+            ),
+            DbusValue::DictEntry(
+                Box::new(DbusValue::String("preferred_trigger".to_owned())),
+                Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                    trigger.to_owned(),
+                )))),
+            ),
+        ],
+    };
+    let shortcuts = DbusValue::Array {
+        elem_sig: "(sa{sv})".to_owned(),
+        items: vec![DbusValue::Struct(vec![
+            DbusValue::String(shortcut_id.to_owned()),
+            entry_props,
+        ])],
+    };
+    let options = DbusValue::Array {
+        elem_sig: "{sv}".to_owned(),
+        items: vec![DbusValue::DictEntry(
+            Box::new(DbusValue::String("handle_token".to_owned())),
+            Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                handle_token.to_owned(),
+            )))),
+        )],
+    };
+    DbusMessage::method_call(
+        serial,
+        Some(PORTAL_BUS_NAME.to_owned()),
+        PORTAL_OBJECT_PATH,
+        Some(IFACE_GLOBAL_SHORTCUTS.to_owned()),
+        "BindShortcuts",
+        "oa(sa{sv})sa{sv}",
+        vec![
+            DbusValue::ObjectPath(session_handle.to_owned()),
+            shortcuts,
+            DbusValue::String(String::new()),
+            options,
+        ],
+    )
+}
+
+/// Build `org.freedesktop.portal.Session.Close()` for a portal session object path.
+#[must_use]
+pub fn build_gs_session_close_call(serial: u32, session_handle: &str) -> DbusMessage {
+    DbusMessage::method_call(
+        serial,
+        Some(PORTAL_BUS_NAME.to_owned()),
+        session_handle,
+        Some(IFACE_SESSION.to_owned()),
+        "Close",
+        "",
+        Vec::new(),
+    )
+}
+
+/// Build `AddMatch` subscribing to `GlobalShortcuts::Activated` for `session_handle`.
+#[must_use]
+pub fn build_add_match_gs_activated(serial: u32, session_handle: &str) -> DbusMessage {
+    let rule = format!(
+        "type='signal',interface='{IFACE_GLOBAL_SHORTCUTS}',path='{PORTAL_OBJECT_PATH}',member='Activated',arg0path='{session_handle}'"
+    );
+    DbusMessage::method_call(
+        serial,
+        Some(DBUS_BUS_NAME.to_owned()),
+        DBUS_OBJECT_PATH,
+        Some(DBUS_BUS_NAME.to_owned()),
+        "AddMatch",
+        "s",
+        vec![DbusValue::String(rule)],
+    )
+}
+
+/// Build `RemoveMatch` matching [`build_add_match_gs_activated`].
+#[must_use]
+pub fn build_remove_match_gs_activated(serial: u32, session_handle: &str) -> DbusMessage {
+    let rule = format!(
+        "type='signal',interface='{IFACE_GLOBAL_SHORTCUTS}',path='{PORTAL_OBJECT_PATH}',member='Activated',arg0path='{session_handle}'"
+    );
+    DbusMessage::method_call(
+        serial,
+        Some(DBUS_BUS_NAME.to_owned()),
+        DBUS_OBJECT_PATH,
+        Some(DBUS_BUS_NAME.to_owned()),
+        "RemoveMatch",
+        "s",
+        vec![DbusValue::String(rule)],
+    )
+}
+
+/// Decode a `GlobalShortcuts::CreateSession` `Request::Response` signal.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if response code `>= 2` or payload is malformed.
+pub fn parse_gs_create_session_response(msg: &DbusMessage) -> Result<Option<String>, FormaError> {
+    if msg.msg_type != DbusMessageType::Signal {
+        return Err(invalid_op("expected Signal for portal Request::Response"));
+    }
+    let [DbusValue::Uint32(code), DbusValue::Array { items, .. }] = msg.body.as_slice() else {
+        return Err(invalid_op("malformed GlobalShortcuts Response body"));
+    };
+    match *code {
+        0 => {
+            for entry in items {
+                if let DbusValue::DictEntry(k, v) = entry
+                    && let DbusValue::String(key) = k.as_ref()
+                    && key == "session_handle"
+                {
+                    let inner = match v.as_ref() {
+                        DbusValue::Variant(b) => b.as_ref(),
+                        other => other,
+                    };
+                    if let DbusValue::String(path) | DbusValue::ObjectPath(path) = inner
+                        && is_valid_object_path(path)
+                    {
+                        return Ok(Some(path.clone()));
+                    }
+                }
+            }
+            Err(invalid_op(
+                "GlobalShortcuts CreateSession response missing valid session_handle",
+            ))
+        }
+        1 => Ok(None),
+        other => Err(invalid_op(format!(
+            "GlobalShortcuts CreateSession failed with response code {other}"
+        ))),
+    }
+}
+
+/// Parse an `org.freedesktop.portal.GlobalShortcuts.Activated` signal (`osua{sv}`).
+#[must_use]
+pub fn parse_gs_activated_signal(msg: &DbusMessage) -> Option<(String, String)> {
+    if msg.msg_type != DbusMessageType::Signal
+        || msg.interface.as_deref() != Some(IFACE_GLOBAL_SHORTCUTS)
+        || msg.member.as_deref() != Some("Activated")
+    {
+        return None;
+    }
+    match msg.body.as_slice() {
+        [
+            DbusValue::ObjectPath(session),
+            DbusValue::String(shortcut_id),
+            ..,
+        ] => Some((session.clone(), shortcut_id.clone())),
+        _ => None,
     }
 }
 
@@ -1655,5 +2251,113 @@ mod tests {
         bad_peer.write_all(&[0xFF; 16]).unwrap();
         assert!(bad_listener.poll_messages().is_empty());
         assert!(!bad_listener.is_connected());
+    }
+
+    #[test]
+    fn portal_global_shortcuts_trigger_conversion_and_activation_decode() {
+        assert_eq!(shortcut_to_xdg_trigger("Ctrl+Alt+K").unwrap(), "CTRL+ALT+k");
+        assert_eq!(
+            shortcut_to_xdg_trigger("Super+Shift+F12").unwrap(),
+            "LOGO+SHIFT+F12"
+        );
+        assert_eq!(
+            shortcut_to_xdg_trigger("Cmd+Escape").unwrap(),
+            "LOGO+Escape"
+        );
+        assert!(shortcut_to_xdg_trigger("").is_err());
+        assert!(shortcut_to_xdg_trigger("K").is_err());
+        assert!(shortcut_to_xdg_trigger("Ctrl+InvalidKey").is_err());
+
+        let create_msg = build_gs_create_session_call(2, "tok_1", "sess_1");
+        assert_eq!(
+            create_msg.interface.as_deref(),
+            Some(IFACE_GLOBAL_SHORTCUTS)
+        );
+        assert_eq!(create_msg.member.as_deref(), Some("CreateSession"));
+
+        let ok_resp = DbusMessage::signal(
+            3,
+            "/org/freedesktop/portal/desktop/request/1_1/tok_1",
+            IFACE_REQUEST,
+            "Response",
+            "ua{sv}",
+            vec![
+                DbusValue::Uint32(0),
+                DbusValue::Array {
+                    elem_sig: "{sv}".to_owned(),
+                    items: vec![DbusValue::DictEntry(
+                        Box::new(DbusValue::String("session_handle".to_owned())),
+                        Box::new(DbusValue::Variant(Box::new(DbusValue::String(
+                            "/org/freedesktop/portal/desktop/session/1_1/sess_1".to_owned(),
+                        )))),
+                    )],
+                },
+            ],
+        );
+        assert_eq!(
+            parse_gs_create_session_response(&ok_resp).unwrap(),
+            Some("/org/freedesktop/portal/desktop/session/1_1/sess_1".to_owned())
+        );
+
+        let cancel_resp = DbusMessage::signal(
+            4,
+            "/org/freedesktop/portal/desktop/request/1_1/tok_1",
+            IFACE_REQUEST,
+            "Response",
+            "ua{sv}",
+            vec![
+                DbusValue::Uint32(1),
+                DbusValue::Array {
+                    elem_sig: "{sv}".to_owned(),
+                    items: Vec::new(),
+                },
+            ],
+        );
+        assert_eq!(
+            parse_gs_create_session_response(&cancel_resp).unwrap(),
+            None
+        );
+
+        let err_resp = DbusMessage::signal(
+            5,
+            "/org/freedesktop/portal/desktop/request/1_1/tok_1",
+            IFACE_REQUEST,
+            "Response",
+            "ua{sv}",
+            vec![
+                DbusValue::Uint32(2),
+                DbusValue::Array {
+                    elem_sig: "{sv}".to_owned(),
+                    items: Vec::new(),
+                },
+            ],
+        );
+        assert!(parse_gs_create_session_response(&err_resp).is_err());
+
+        let activated = DbusMessage::signal(
+            6,
+            PORTAL_OBJECT_PATH,
+            IFACE_GLOBAL_SHORTCUTS,
+            "Activated",
+            "osua{sv}",
+            vec![
+                DbusValue::ObjectPath(
+                    "/org/freedesktop/portal/desktop/session/1_1/sess_1".to_owned(),
+                ),
+                DbusValue::String("hk_1".to_owned()),
+                DbusValue::Uint32(0),
+                DbusValue::Array {
+                    elem_sig: "{sv}".to_owned(),
+                    items: Vec::new(),
+                },
+            ],
+        );
+        assert_eq!(
+            parse_gs_activated_signal(&activated),
+            Some((
+                "/org/freedesktop/portal/desktop/session/1_1/sess_1".to_owned(),
+                "hk_1".to_owned(),
+            ))
+        );
     }
 }

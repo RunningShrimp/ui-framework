@@ -23,9 +23,8 @@ mod wire;
 
 pub use state::{WaylandPopupAnchor, WaylandPopupGravity, WaylandPopupSpec, WaylandResizeEdge};
 
-use std::collections::BTreeMap;
-#[cfg(all(target_os = "linux", feature = "linux-wayland", feature = "gpu"))]
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use forma_kernel::{
@@ -369,6 +368,48 @@ pub struct WaylandWindowSurface {
         feature = "linux-portal"
     ))]
     appearance_listener: Option<crate::linux::portal::PortalAppearanceListener>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    tray_items: BTreeMap<u64, crate::linux::tray::StatusNotifierClient>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pending_tray_events: VecDeque<crate::linux::tray::LinuxTrayEvent>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    hotkey_items: BTreeMap<u64, crate::linux::portal::PortalGlobalShortcutHandle>,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    sni_watcher_available: bool,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    global_shortcuts_available: bool,
+    pending_tray_removals: Arc<Mutex<Vec<u64>>>,
+    pending_hotkey_removals: Arc<Mutex<Vec<u64>>>,
+    pending_hotkey_triggers: VecDeque<u64>,
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )),
+        allow(dead_code)
+    )]
+    next_shell_id: u64,
 }
 
 impl Default for WaylandWindowSurface {
@@ -422,6 +463,40 @@ impl WaylandWindowSurface {
                 feature = "linux-portal"
             ))]
             appearance_listener: None,
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            tray_items: BTreeMap::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            pending_tray_events: VecDeque::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            hotkey_items: BTreeMap::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            sni_watcher_available: false,
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            global_shortcuts_available: false,
+            pending_tray_removals: Arc::new(Mutex::new(Vec::new())),
+            pending_hotkey_removals: Arc::new(Mutex::new(Vec::new())),
+            pending_hotkey_triggers: VecDeque::new(),
+            next_shell_id: 1,
         }
     }
 
@@ -488,6 +563,10 @@ impl WaylandWindowSurface {
             {
                 self.appearance_listener = Some(listener);
             }
+            self.sni_watcher_available =
+                crate::linux::tray::StatusNotifierClient::probe_watcher_available();
+            self.global_shortcuts_available =
+                crate::linux::portal::probe_global_shortcuts_available();
         }
     }
 
@@ -1280,6 +1359,13 @@ impl Surface for WaylandWindowSurface {
             feature = "linux-portal"
         ))]
         self.pump_appearance_events();
+        self.drain_shell_removals();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        self.pump_tray_and_hotkey_events();
         self.core.drain_events()
     }
 
@@ -1361,6 +1447,19 @@ impl Surface for WaylandWindowSurface {
             }
             if self.protocol.cursor_shape {
                 caps |= PlatformCapabilities::CURSOR;
+            }
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            {
+                if self.sni_watcher_available {
+                    caps |= PlatformCapabilities::SYSTEM_TRAY;
+                }
+                if self.global_shortcuts_available {
+                    caps |= PlatformCapabilities::GLOBAL_HOTKEY;
+                }
             }
             caps
         } else {
@@ -1567,6 +1666,296 @@ impl crate::shell::OsShell for WaylandWindowSurface {
             "notifications",
             "XDG desktop portal unavailable (requires linux-portal feature and session bus)",
         ))
+    }
+
+    fn create_tray(
+        &mut self,
+        spec: &crate::shell::TraySpec,
+    ) -> Result<crate::shell::TrayHandle, FormaError> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if !self.is_compositor_connected() {
+                return Err(forma_runtime::capability_denied(
+                    "system_tray",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            }
+            let client = crate::linux::tray::StatusNotifierClient::connect_env(spec, Vec::new())?;
+            let id = self.next_shell_id;
+            self.next_shell_id = self.next_shell_id.saturating_add(1);
+            self.tray_items.insert(id, client);
+            self.sni_watcher_available = true;
+            return Ok(crate::shell::TrayHandle::new(
+                id,
+                Some(Arc::clone(&self.pending_tray_removals)),
+            ));
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = spec;
+            Err(forma_runtime::capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    fn remove_tray(&mut self, mut handle: crate::shell::TrayHandle) -> Result<(), FormaError> {
+        let id = handle.id();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let removed = self.tray_items.remove(&id).is_some();
+            if !removed && !self.sni_watcher_available {
+                return Err(forma_runtime::capability_denied(
+                    "system_tray",
+                    "StatusNotifierWatcher unavailable",
+                ));
+            }
+            handle.mark_removed();
+            return Ok(());
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (&mut handle, id);
+            Err(forma_runtime::capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if !self.is_compositor_connected() {
+                return Err(forma_runtime::capability_denied(
+                    "global_hotkey",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            }
+            let id = self.next_shell_id;
+            let shortcut_id = format!("forma-hk-{id}");
+            let handle = crate::linux::portal::PortalGlobalShortcutHandle::register_env(
+                shortcut_id,
+                &spec.shortcut,
+            )?;
+            self.next_shell_id = self.next_shell_id.saturating_add(1);
+            self.hotkey_items.insert(id, handle);
+            self.global_shortcuts_available = true;
+            return Ok(crate::shell::GlobalHotkeyHandle::new(
+                id,
+                spec.shortcut.clone(),
+                Some(Arc::clone(&self.pending_hotkey_removals)),
+            ));
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            Err(forma_runtime::capability_denied(
+                "global_hotkey",
+                "Wayland GlobalShortcuts requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let removed = self.hotkey_items.remove(&id).is_some();
+            if !removed && !self.global_shortcuts_available {
+                return Err(forma_runtime::capability_denied(
+                    "global_hotkey",
+                    "GlobalShortcuts portal unavailable",
+                ));
+            }
+            handle.mark_removed();
+            return Ok(());
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (&mut handle, id);
+            Err(forma_runtime::capability_denied(
+                "global_hotkey",
+                "Wayland GlobalShortcuts requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+}
+
+impl WaylandWindowSurface {
+    fn drain_shell_removals(&mut self) {
+        let tray_ids: Vec<u64> = self
+            .pending_tray_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let hk_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            for id in tray_ids {
+                self.tray_items.remove(&id);
+            }
+            for id in hk_ids {
+                self.hotkey_items.remove(&id);
+            }
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (tray_ids, hk_ids);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    fn pump_tray_and_hotkey_events(&mut self) {
+        for client in self.tray_items.values() {
+            for ev in client.take_events() {
+                if self.pending_tray_events.len() >= crate::linux::tray::MAX_TRAY_EVENTS {
+                    let _ = self.pending_tray_events.pop_front();
+                }
+                self.pending_tray_events.push_back(ev);
+            }
+        }
+        for (&id, hk) in &mut self.hotkey_items {
+            let hits = hk.poll_activated();
+            for _ in 0..hits {
+                if self.pending_hotkey_triggers.len() >= crate::linux::MAX_APPEARANCE_EVENT_QUEUE {
+                    let _ = self.pending_hotkey_triggers.pop_front();
+                }
+                self.pending_hotkey_triggers.push_back(id);
+            }
+        }
+    }
+
+    /// Update exported `com.canonical.dbusmenu` items for an active tray item.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `linux-portal` is disabled, or
+    /// [`FormaError::InvalidOperation`] if `handle_id` is unknown.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub fn set_tray_menu(
+        &mut self,
+        handle_id: u64,
+        items: Vec<crate::linux::tray::LinuxTrayMenuItem>,
+    ) -> Result<(), FormaError> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            let client =
+                self.tray_items
+                    .get(&handle_id)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: format!("unknown Wayland tray handle {handle_id}"),
+                    })?;
+            return client.set_menu(items);
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        {
+            let _ = (handle_id, items);
+            Err(forma_runtime::capability_denied(
+                "system_tray",
+                "Linux StatusNotifierItem requires target_os=linux (non-OHOS) and feature linux-portal",
+            ))
+        }
+    }
+
+    /// Take queued `StatusNotifierItem` / `dbusmenu` events drained since the last call.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub fn take_tray_events(&mut self) -> Vec<crate::linux::tray::LinuxTrayEvent> {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            return self.pending_tray_events.drain(..).collect();
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        Vec::new()
+    }
+
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
     }
 }
 

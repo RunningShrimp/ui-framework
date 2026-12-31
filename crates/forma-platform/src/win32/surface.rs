@@ -836,6 +836,7 @@ impl Surface for Win32Surface {
     fn capabilities(&self) -> PlatformCapabilities {
         crate::win32::decode::win32_shell_capabilities(
             !self.tray_items.is_empty(),
+            ffi::win32_toast_available(),
             cfg!(feature = "gpu"),
         )
     }
@@ -909,7 +910,8 @@ impl crate::shell::OsShell for Win32Surface {
         let hwnd = self.core.open_handle(first_id, "Win32")?;
         let id = self.next_shell_id;
         self.next_shell_id = self.next_shell_id.saturating_add(1);
-        let uid = (id & 0xFFFF_FFFF) as u32;
+        // `NOTIFYICON_VERSION_4` delivers `uID` in `HIWORD(lparam)` (16-bit max 65,535 active IDs).
+        let uid = (id & 0xFFFF) as u32;
         ffi::create_tray_icon(hwnd, uid, &spec.tooltip)?;
         self.tray_items.insert(id, (hwnd, uid));
         Ok(crate::shell::TrayHandle::new(
@@ -932,6 +934,9 @@ impl crate::shell::OsShell for Win32Surface {
         spec: &crate::shell::GlobalHotkeySpec,
     ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
         spec.validate()?;
+        // Note: when no window is open (`hwnd == 0`), Windows delivers `WM_HOTKEY` as a thread
+        // message (`msg.hwnd == null`); `ffi::pump()` dispatches via `DispatchMessageW`, so
+        // `hwnd = 0` hotkeys are only delivered through `wnd_proc` once an owner window exists.
         let hwnd = self
             .first_open_window()
             .and_then(|w| self.handle(w))
@@ -984,10 +989,13 @@ impl crate::shell::OsShell for Win32Surface {
         spec: &crate::shell::NotificationSpec,
     ) -> Result<(), FormaError> {
         spec.validate()?;
-        let Some((&(hwnd, uid))) = self.tray_items.values().next() else {
+        if ffi::send_toast_notification(spec).is_ok() {
+            return Ok(());
+        }
+        let Some(&(hwnd, uid)) = self.tray_items.values().next() else {
             return Err(forma_runtime::capability_denied(
                 "notifications",
-                "Win32 balloon notification requires an active tray item",
+                "WinRT Toast failed and no active tray item exists for balloon fallback",
             ));
         };
         ffi::send_balloon_notification(
@@ -998,6 +1006,31 @@ impl crate::shell::OsShell for Win32Surface {
             &spec.body,
             spec.silent,
         )
+    }
+}
+
+impl Win32Surface {
+    /// Register popup context menu items (`(command_id, label)`) for an active tray item.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `handle_id` is unknown.
+    pub fn set_tray_menu(
+        &mut self,
+        handle_id: u64,
+        items: Vec<(u32, String)>,
+    ) -> Result<(), FormaError> {
+        let Some(&(hwnd, uid)) = self.tray_items.get(&handle_id) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unknown Win32 tray handle {handle_id}"),
+            });
+        };
+        ffi::set_tray_menu(hwnd, uid, items);
+        Ok(())
+    }
+
+    /// Take queued tray activation and context-menu command events.
+    pub fn take_tray_events(&mut self) -> Vec<crate::win32::decode::Win32TrayEvent> {
+        ffi::drain_tray_events()
     }
 }
 
