@@ -880,6 +880,18 @@ pub enum SceneItem {
         /// 层仿射变换。
         transform: Affine2D,
     },
+    /// Wide-gamut / HDR solid or rounded rectangle preserving unclamped floating-point color
+    /// (`SPEC-V5-06-R2`; exhaustive addition noted in `ADR-025` amendment).
+    WideRect {
+        /// Target rectangle in device pixels.
+        rect: Rect,
+        /// Four corner radii (clockwise: TL, TR, BR, BL).
+        radii: [f32; 4],
+        /// Unclamped wide-gamut / HDR color.
+        color: crate::color::WideColor,
+        /// Optional clip rectangle in device pixels.
+        clip: Option<Rect>,
+    },
     /// Embedded native OS surface / external video texture slot (`SPEC-V4-06-R1`).
     NativeViewSlot(NativeViewSlot),
     /// 弹出合成层(与 [`Self::PushLayer`] 成对使用)。

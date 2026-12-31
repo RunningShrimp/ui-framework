@@ -1380,3 +1380,133 @@ fn tablet_shell_respects_live_safe_area_and_fold_hinge() {
     }
     assert!(checked_sidebar_or_stage >= 1);
 }
+
+#[test]
+fn workbench_router_tracks_history_back_and_rejects_control_chars() {
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    let initial_hash = app.router_hash();
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router().current_route(), initial_hash);
+
+    app.select_case("selection-controls")
+        .expect("select selection-controls");
+    assert_eq!(app.router().depth(), 2);
+    assert!(app.router_hash().contains("case=selection-controls"));
+
+    app.set_theme(ThemeMode::Dark).expect("set dark theme");
+    assert_eq!(app.router().depth(), 2, "theme update must replace top");
+    assert!(app.router_hash().contains("theme=dark"));
+    assert_eq!(app.router().current_route(), app.router_hash());
+
+    let before_invalid = app.router_hash();
+    let err = app.navigate_hash("#case=x\0y");
+    assert!(err.is_err(), "control char hash must be rejected");
+    assert_eq!(app.router_hash(), before_invalid);
+    assert_eq!(app.router().depth(), 2);
+
+    assert!(app.navigate_back().expect("navigate back"));
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router_hash(), initial_hash);
+    assert_eq!(app.router().current_route(), initial_hash);
+
+    assert!(!app.navigate_back().expect("second back at root"));
+    assert_eq!(app.router().depth(), 1);
+
+    // Reject unknown story without mutating the router stack or active hash.
+    let unknown_err = app.navigate_hash("#case=does-not-exist-story");
+    assert!(unknown_err.is_err());
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router_hash(), initial_hash);
+}
+
+#[test]
+fn workbench_dispatch_shell_frame_inputs_scrolls_once_without_double_dispatch() {
+    use forma_kernel::{EventType, InputSource, Modifiers, ScrollDelta, ScrollPhase};
+    use forma_runtime::{ExtendedEngineInput, Point};
+
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    app.select_case("collection-view-10k")
+        .expect("select collection-view-10k");
+    let _ = app.render_frame().expect("render baseline");
+
+    let ax = app.export_ax_json();
+    let stage = ax["shell"]["nodes"]
+        .as_array()
+        .expect("shell nodes")
+        .iter()
+        .find(|n| {
+            n["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("Preview Frame "))
+        })
+        .expect("Preview Frame");
+    let rect = stage["rect"].as_array().expect("stage rect");
+    let stage_center = Point {
+        x: (rect[0].as_f64().expect("x") + rect[2].as_f64().expect("w") * 0.5) as f32,
+        y: (rect[1].as_f64().expect("y") + rect[3].as_f64().expect("h") * 0.5) as f32,
+    };
+
+    // 1. Unconsumed ExtendedEngineInput::Scroll inside Preview Stage forwards exactly 1x dy.
+    assert_eq!(app.preview().knobs().number_or("scroll_px", 0.0), 0.0);
+    app.dispatch_shell_frame_inputs(
+        &[],
+        &[ExtendedEngineInput::Scroll {
+            at: stage_center,
+            delta: ScrollDelta {
+                dx: 12.0,
+                dy: 80.0,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: Modifiers::default(),
+            source: InputSource::Human,
+        }],
+    )
+    .expect("dispatch unified preview scroll");
+    assert!(
+        (app.preview().knobs().number_or("scroll_px", 0.0) - 80.0).abs() <= f64::EPSILON,
+        "expected preview scroll_px == 80.0 (1x delta, neither 0x nor 2x), got {}",
+        app.preview().knobs().number_or("scroll_px", 0.0)
+    );
+
+    // 2. Legacy EventType::Wheel via dispatch_shell_inputs also scrolls exactly 1x (no double-scroll).
+    app.dispatch_shell_inputs(&[forma_runtime::EngineInput {
+        event_type: EventType::Wheel,
+        source: InputSource::Human,
+        at: stage_center,
+        delta: 40.0,
+        key: None,
+        shift: false,
+    }])
+    .expect("dispatch legacy preview wheel");
+    assert!(
+        (app.preview().knobs().number_or("scroll_px", 0.0) - 120.0).abs() <= f64::EPSILON,
+        "expected preview scroll_px == 120.0 (80 + 40), got {}",
+        app.preview().knobs().number_or("scroll_px", 0.0)
+    );
+
+    // 3. Dispatching ExtendedEngineInput::Scroll outside preview (no sync_shell) runs exactly 1 tick.
+    let before_frame = app.shell_last_frame().expect("shell frame before");
+    let before_hash = app.router_hash();
+    let before_depth = app.router().depth();
+    app.dispatch_shell_frame_inputs(
+        &[],
+        &[ExtendedEngineInput::Scroll {
+            at: Point { x: 100.0, y: 240.0 },
+            delta: ScrollDelta {
+                dx: 12.0,
+                dy: 60.0,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: Modifiers::default(),
+            source: InputSource::Human,
+        }],
+    )
+    .expect("dispatch shell scroll");
+    assert_eq!(
+        app.shell_last_frame(),
+        Some(before_frame + 1),
+        "unified drain dispatch must run exactly one P0-P7 shell tick"
+    );
+    assert_eq!(app.router_hash(), before_hash);
+    assert_eq!(app.router().depth(), before_depth);
+}

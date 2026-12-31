@@ -62,6 +62,66 @@ impl CancellationToken {
     }
 }
 
+/// 计算任务执行状态(供 [`JobHandle`] 查询与阻塞等待)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobStatus {
+    /// 排队中或正在执行。
+    Pending,
+    /// 正常完成。
+    Completed,
+    /// 在排队期或执行中取消。
+    Cancelled,
+    /// 工作线程捕获到任务 panic 或失败。
+    Failed(FormaError),
+}
+
+#[derive(Debug)]
+struct JobOutcome {
+    status: Mutex<JobStatus>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    cond: Condvar,
+}
+
+impl JobOutcome {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(JobStatus::Pending),
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            cond: Condvar::new(),
+        }
+    }
+
+    fn status(&self) -> JobStatus {
+        lock_unpoison(&self.status).clone()
+    }
+
+    fn finish(&self, status: JobStatus) {
+        let mut guard = lock_unpoison(&self.status);
+        *guard = status;
+        drop(guard);
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        self.cond.notify_all();
+    }
+
+    fn wait(&self) -> JobStatus {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.status()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            let mut guard = lock_unpoison(&self.status);
+            while matches!(*guard, JobStatus::Pending) {
+                guard = self
+                    .cond
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            guard.clone()
+        }
+    }
+}
+
 /// 已提交任务的句柄(含代际号与取消令牌)。
 #[derive(Clone, Debug)]
 pub struct JobHandle {
@@ -71,12 +131,31 @@ pub struct JobHandle {
     pub epoch: u64,
     /// 协作式取消令牌。
     pub token: CancellationToken,
+    outcome: Arc<JobOutcome>,
 }
 
 impl JobHandle {
     /// 请求取消该任务。
     pub fn cancel(&self) {
         self.token.cancel();
+    }
+    /// 查询当前任务状态(非阻塞,返回拥有副本)。
+    #[must_use]
+    pub fn status(&self) -> JobStatus {
+        self.outcome.status()
+    }
+    /// 若任务失败(例如工作线程捕获到 panic),返回对应 [`FormaError`]。
+    #[must_use]
+    pub fn error(&self) -> Option<FormaError> {
+        match self.status() {
+            JobStatus::Failed(err) => Some(err),
+            JobStatus::Pending | JobStatus::Completed | JobStatus::Cancelled => None,
+        }
+    }
+    /// 阻塞等待任务到达终态并唤醒等待者;无 `atomics` 的 `wasm32` 退化为瞬时查询。
+    #[must_use]
+    pub fn wait(&self) -> JobStatus {
+        self.outcome.wait()
     }
 }
 
@@ -110,6 +189,15 @@ pub enum ComputeEvent<T> {
         /// 任务代际。
         epoch: u64,
     },
+    /// 任务执行失败(例如工作线程捕获到 panic)。
+    Failed {
+        /// 任务 ID。
+        id: JobId,
+        /// 任务代际。
+        epoch: u64,
+        /// 结构化失败原因。
+        error: FormaError,
+    },
 }
 
 impl<T> ComputeEvent<T> {
@@ -117,9 +205,10 @@ impl<T> ComputeEvent<T> {
     #[must_use]
     pub const fn id(&self) -> JobId {
         match self {
-            Self::Progress { id, .. } | Self::Completed { id, .. } | Self::Cancelled { id, .. } => {
-                *id
-            }
+            Self::Progress { id, .. }
+            | Self::Completed { id, .. }
+            | Self::Cancelled { id, .. }
+            | Self::Failed { id, .. } => *id,
         }
     }
     /// 返回事件所属代际号。
@@ -128,7 +217,8 @@ impl<T> ComputeEvent<T> {
         match self {
             Self::Progress { epoch, .. }
             | Self::Completed { epoch, .. }
-            | Self::Cancelled { epoch, .. } => *epoch,
+            | Self::Cancelled { epoch, .. }
+            | Self::Failed { epoch, .. } => *epoch,
         }
     }
 }
@@ -148,9 +238,544 @@ pub struct CommitReport {
 
 const COMPUTE_POOL_EXTENSION: &str = "compute-pool";
 const WORKER_SPAWN_UNAVAILABLE: &str = "worker-spawn-unavailable";
+const WORKER_API_UNAVAILABLE: &str = "worker-api-unavailable";
+const MISSING_COOP_COEP: &str = "missing-coop-coep: crossOriginIsolated=false";
+const MISSING_SHARED_ARRAY_BUFFER: &str = "missing-shared-array-buffer";
+
+/// Host/browser concurrency capabilities probed before creating a compute pool (`SPEC-V5-06-R1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebComputeCapabilities {
+    /// Whether `globalThis.Worker` is available.
+    pub worker_supported: bool,
+    /// Whether `globalThis.SharedArrayBuffer` is defined.
+    pub shared_array_buffer: bool,
+    /// Whether `globalThis.crossOriginIsolated === true` (COOP + COEP active).
+    pub cross_origin_isolated: bool,
+}
+
+/// High-level concurrency mode available on the current platform (`SPEC-V5-06-R1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeCapabilityStatus {
+    /// OS threads (or `wasm32 + atomics`) are available for closure-based [`ComputePool`].
+    NativeThreads,
+    /// Dedicated Web Workers with `COOP`/`COEP` + `SharedArrayBuffer` are ready.
+    SharedMemoryWorkers,
+    /// Dedicated Web Workers work via message passing only (no `COOP`/`COEP` or `SharedArrayBuffer`).
+    MessageWorkersOnly,
+    /// No background worker execution is available.
+    Unavailable {
+        /// Stable diagnostic reason string.
+        reason: &'static str,
+    },
+}
+
+impl WebComputeCapabilities {
+    /// Classify probed Web compute capabilities into a concrete runtime mode.
+    #[must_use]
+    pub const fn classify(self) -> ComputeCapabilityStatus {
+        if !self.worker_supported {
+            ComputeCapabilityStatus::Unavailable {
+                reason: WORKER_API_UNAVAILABLE,
+            }
+        } else if self.cross_origin_isolated && self.shared_array_buffer {
+            ComputeCapabilityStatus::SharedMemoryWorkers
+        } else {
+            ComputeCapabilityStatus::MessageWorkersOnly
+        }
+    }
+
+    /// Explain why shared-memory workers cannot start, or `None` when ready.
+    #[must_use]
+    pub const fn shared_memory_unavailable_reason(self) -> Option<&'static str> {
+        if !self.worker_supported {
+            Some(WORKER_API_UNAVAILABLE)
+        } else if !self.cross_origin_isolated {
+            Some(MISSING_COOP_COEP)
+        } else if !self.shared_array_buffer {
+            Some(MISSING_SHARED_ARRAY_BUFFER)
+        } else {
+            None
+        }
+    }
+}
+
+/// Fail immediately if `caps` cannot back shared-memory Web Workers (never hangs promises).
+///
+/// # Errors
+/// Returns [`FormaError::CapabilityDenied`] with extension `"compute-pool"` and an explicit reason.
+pub fn check_shared_memory_ready(caps: WebComputeCapabilities) -> Result<(), FormaError> {
+    match caps.shared_memory_unavailable_reason() {
+        Some(reason) => Err(capability_denied(COMPUTE_POOL_EXTENSION, reason)),
+        None => Ok(()),
+    }
+}
+
+/// Pure-data request dispatched over a [`WorkerTransport`] (`SPEC-V5-06-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerTaskRequest {
+    /// Unique job identifier.
+    pub id: JobId,
+    /// Caller-supplied generation epoch for stale-result filtering.
+    pub epoch: u64,
+    /// Monotonic worker-slot generation guarding cancel-vs-late-reply races.
+    pub generation: u64,
+    /// Scheduling priority.
+    pub priority: TaskPriority,
+    /// Operation name understood by the worker script (`"echo"`, `"sum_u32"`, etc.).
+    pub op: String,
+    /// Binary payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Pure-data response polled back from a [`WorkerTransport`] (`SPEC-V5-06-R1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerTaskResponse {
+    /// Intermediate progress update.
+    Progress {
+        /// Job identifier.
+        id: JobId,
+        /// Caller epoch.
+        epoch: u64,
+        /// Worker-slot generation echoed from [`WorkerTaskRequest::generation`].
+        generation: u64,
+        /// Progress percentage (`0..=100`).
+        percent: u8,
+        /// Human-readable status text.
+        message: String,
+    },
+    /// Job completed successfully.
+    Completed {
+        /// Job identifier.
+        id: JobId,
+        /// Caller epoch.
+        epoch: u64,
+        /// Worker-slot generation echoed from [`WorkerTaskRequest::generation`].
+        generation: u64,
+        /// Result bytes.
+        payload: Vec<u8>,
+    },
+    /// Job cancelled.
+    Cancelled {
+        /// Job identifier.
+        id: JobId,
+        /// Caller epoch.
+        epoch: u64,
+        /// Worker-slot generation echoed from [`WorkerTaskRequest::generation`].
+        generation: u64,
+    },
+    /// Job failed (JS exception, `messageerror`, or timeout).
+    Failed {
+        /// Job identifier.
+        id: JobId,
+        /// Caller epoch.
+        epoch: u64,
+        /// Worker-slot generation echoed from [`WorkerTaskRequest::generation`].
+        generation: u64,
+        /// Structured failure reason.
+        error: FormaError,
+    },
+}
+
+impl WorkerTaskResponse {
+    /// Job identifier carried by this response.
+    #[must_use]
+    pub const fn id(&self) -> JobId {
+        match self {
+            Self::Progress { id, .. }
+            | Self::Completed { id, .. }
+            | Self::Cancelled { id, .. }
+            | Self::Failed { id, .. } => *id,
+        }
+    }
+
+    /// Epoch carried by this response.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        match self {
+            Self::Progress { epoch, .. }
+            | Self::Completed { epoch, .. }
+            | Self::Cancelled { epoch, .. }
+            | Self::Failed { epoch, .. } => *epoch,
+        }
+    }
+
+    /// Worker-slot generation carried by this response.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        match self {
+            Self::Progress { generation, .. }
+            | Self::Completed { generation, .. }
+            | Self::Cancelled { generation, .. }
+            | Self::Failed { generation, .. } => *generation,
+        }
+    }
+}
+
+/// Platform-neutral message-passing Worker backend (`ADR-018` clean; browser impl lives in `forma-platform`).
+pub trait WorkerTransport {
+    /// Return probed concurrency capabilities.
+    fn capabilities(&self) -> WebComputeCapabilities;
+    /// Maximum number of concurrent worker slots supported by this transport.
+    fn worker_count(&self) -> usize;
+    /// Dispatch a task request to `worker_idx`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the worker cannot be spawned or `postMessage` fails.
+    fn dispatch(&mut self, worker_idx: usize, req: WorkerTaskRequest) -> Result<(), FormaError>;
+    /// Cancel (and on browsers terminate) `worker_idx` running job `id`.
+    fn cancel(&mut self, worker_idx: usize, id: JobId);
+    /// Drain completed, progress, cancelled, or error responses since the previous poll.
+    fn poll_responses(&mut self) -> Vec<WorkerTaskResponse>;
+    /// Terminate all workers and release backing resources.
+    fn shutdown(&mut self);
+}
+
+struct QueuedWorkerJob {
+    id: JobId,
+    epoch: u64,
+    priority: TaskPriority,
+    op: String,
+    payload: Vec<u8>,
+    timeout_ns: Option<u64>,
+    token: CancellationToken,
+    outcome: Arc<JobOutcome>,
+}
+
+struct ActiveWorkerSlot {
+    id: JobId,
+    epoch: u64,
+    generation: u64,
+    deadline_ns: Option<u64>,
+    token: CancellationToken,
+    outcome: Arc<JobOutcome>,
+}
+
+/// Single-threaded priority scheduler over a [`WorkerTransport`] (`SPEC-V5-06-R1`).
+///
+/// Works on non-atomic `wasm32` without requiring `Send` on browser `Worker` objects,
+/// while staying 100% testable on macOS/Linux via mock transports.
+pub struct WorkerComputePool<T: WorkerTransport> {
+    transport: T,
+    queue_capacity: usize,
+    next_id: u64,
+    worker_generations: Vec<u64>,
+    slots: Vec<Option<ActiveWorkerSlot>>,
+    interactive: VecDeque<QueuedWorkerJob>,
+    normal: VecDeque<QueuedWorkerJob>,
+    background: VecDeque<QueuedWorkerJob>,
+}
+
+impl<T: WorkerTransport> WorkerComputePool<T> {
+    /// Create a message-passing worker pool.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] immediately if `worker_count == 0`,
+    /// `transport.worker_count() == 0`, or `!transport.capabilities().worker_supported`.
+    pub fn new(
+        transport: T,
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, FormaError> {
+        let caps = transport.capabilities();
+        if !caps.worker_supported {
+            return Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                WORKER_API_UNAVAILABLE,
+            ));
+        }
+        let slot_count = worker_count.min(transport.worker_count()).min(16);
+        if slot_count == 0 {
+            return Err(capability_denied(
+                COMPUTE_POOL_EXTENSION,
+                WORKER_SPAWN_UNAVAILABLE,
+            ));
+        }
+        Ok(Self {
+            transport,
+            queue_capacity: queue_capacity.max(1),
+            next_id: 1,
+            worker_generations: vec![1; slot_count],
+            slots: (0..slot_count).map(|_| None).collect(),
+            interactive: VecDeque::new(),
+            normal: VecDeque::new(),
+            background: VecDeque::new(),
+        })
+    }
+
+    /// Create a worker pool requiring `COOP`/`COEP` + `SharedArrayBuffer`.
+    ///
+    /// # Errors
+    /// Fails immediately with [`FormaError::CapabilityDenied`] if shared-memory prerequisites
+    /// are missing (never stalls waiting for unavailable globals).
+    pub fn new_shared_memory(
+        transport: T,
+        worker_count: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, FormaError> {
+        check_shared_memory_ready(transport.capabilities())?;
+        Self::new(transport, worker_count, queue_capacity)
+    }
+
+    /// Current concurrency classification for this pool's transport.
+    #[must_use]
+    pub fn capability_status(&self) -> ComputeCapabilityStatus {
+        self.transport.capabilities().classify()
+    }
+
+    /// Probed Web compute capabilities reported by the transport.
+    #[must_use]
+    pub fn capabilities(&self) -> WebComputeCapabilities {
+        self.transport.capabilities()
+    }
+
+    /// Number of queued (not yet dispatched) jobs.
+    #[must_use]
+    pub fn queued_count(&self) -> usize {
+        self.interactive.len() + self.normal.len() + self.background.len()
+    }
+
+    /// Number of active in-flight worker slots.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Enqueue a pure-data task and dispatch immediately if a worker slot is free.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if the queue is full.
+    pub fn try_submit(
+        &mut self,
+        priority: TaskPriority,
+        epoch: u64,
+        op: String,
+        payload: Vec<u8>,
+        timeout_ns: Option<u64>,
+    ) -> Result<JobHandle, FormaError> {
+        if self.queued_count() >= self.queue_capacity {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("compute queue full (capacity={})", self.queue_capacity),
+            });
+        }
+        let id = JobId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let token = CancellationToken::new();
+        let outcome = Arc::new(JobOutcome::new());
+        let job = QueuedWorkerJob {
+            id,
+            epoch,
+            priority,
+            op,
+            payload,
+            timeout_ns,
+            token: token.clone(),
+            outcome: Arc::clone(&outcome),
+        };
+        match priority {
+            TaskPriority::Interactive => self.interactive.push_back(job),
+            TaskPriority::Normal => self.normal.push_back(job),
+            TaskPriority::Background => self.background.push_back(job),
+        }
+        self.dispatch_ready();
+        Ok(JobHandle {
+            id,
+            epoch,
+            token,
+            outcome,
+        })
+    }
+
+    /// Cancel a queued or in-flight job, bumping worker generation so late replies are ignored.
+    pub fn cancel(&mut self, id: JobId) {
+        for queue in [
+            &mut self.interactive,
+            &mut self.normal,
+            &mut self.background,
+        ] {
+            if let Some(pos) = queue.iter().position(|j| j.id == id)
+                && let Some(job) = queue.remove(pos)
+            {
+                job.token.cancel();
+                job.outcome.finish(JobStatus::Cancelled);
+                return;
+            }
+        }
+        for idx in 0..self.slots.len() {
+            let matched = self.slots[idx].as_ref().is_some_and(|s| s.id == id);
+            if matched && let Some(slot) = self.slots[idx].take() {
+                slot.token.cancel();
+                slot.outcome.finish(JobStatus::Cancelled);
+                self.bump_generation(idx);
+                self.transport.cancel(idx, id);
+                return;
+            }
+        }
+    }
+
+    /// Drain transport responses, enforce cooperative cancels and deadlines, and fill idle slots.
+    pub fn poll(&mut self) -> Vec<WorkerTaskResponse> {
+        let mut accepted = Vec::new();
+        let responses = self.transport.poll_responses();
+        for resp in responses {
+            let resp_id = resp.id();
+            let resp_epoch = resp.epoch();
+            let resp_gen = resp.generation();
+            let Some(slot_idx) = self.slots.iter().position(|opt| {
+                opt.as_ref().is_some_and(|s| {
+                    s.id == resp_id && s.epoch == resp_epoch && s.generation == resp_gen
+                })
+            }) else {
+                // Late/stale reply from a cancelled, timed-out, or superseded worker generation.
+                continue;
+            };
+            match &resp {
+                WorkerTaskResponse::Progress { .. } => {
+                    accepted.push(resp);
+                }
+                WorkerTaskResponse::Completed { .. } => {
+                    if let Some(slot) = self.slots[slot_idx].take() {
+                        let status = if slot.token.is_cancelled() {
+                            JobStatus::Cancelled
+                        } else {
+                            JobStatus::Completed
+                        };
+                        slot.outcome.finish(status);
+                        self.bump_generation(slot_idx);
+                    }
+                    accepted.push(resp);
+                }
+                WorkerTaskResponse::Cancelled { .. } => {
+                    if let Some(slot) = self.slots[slot_idx].take() {
+                        slot.outcome.finish(JobStatus::Cancelled);
+                        self.bump_generation(slot_idx);
+                    }
+                    accepted.push(resp);
+                }
+                WorkerTaskResponse::Failed { error, .. } => {
+                    if let Some(slot) = self.slots[slot_idx].take() {
+                        slot.outcome.finish(JobStatus::Failed(error.clone()));
+                        self.bump_generation(slot_idx);
+                    }
+                    accepted.push(resp);
+                }
+            }
+        }
+
+        let now = monotonic_now_ns();
+        for idx in 0..self.slots.len() {
+            let cancelled = self.slots[idx]
+                .as_ref()
+                .is_some_and(|s| s.token.is_cancelled());
+            if cancelled && let Some(slot) = self.slots[idx].take() {
+                slot.outcome.finish(JobStatus::Cancelled);
+                self.bump_generation(idx);
+                self.transport.cancel(idx, slot.id);
+                accepted.push(WorkerTaskResponse::Cancelled {
+                    id: slot.id,
+                    epoch: slot.epoch,
+                    generation: slot.generation,
+                });
+                continue;
+            }
+            let timed_out = self.slots[idx]
+                .as_ref()
+                .and_then(|s| s.deadline_ns)
+                .is_some_and(|deadline| now >= deadline);
+            if timed_out && let Some(slot) = self.slots[idx].take() {
+                let err = FormaError::InvalidOperation {
+                    reason: format!("worker job {:?} timed out", slot.id),
+                };
+                slot.outcome.finish(JobStatus::Failed(err.clone()));
+                self.bump_generation(idx);
+                self.transport.cancel(idx, slot.id);
+                accepted.push(WorkerTaskResponse::Failed {
+                    id: slot.id,
+                    epoch: slot.epoch,
+                    generation: slot.generation,
+                    error: err,
+                });
+            }
+        }
+
+        self.dispatch_ready();
+        accepted
+    }
+
+    fn bump_generation(&mut self, idx: usize) {
+        if let Some(gen_slot) = self.worker_generations.get_mut(idx) {
+            *gen_slot = gen_slot.wrapping_add(1).max(1);
+        }
+    }
+
+    fn pop_highest(&mut self) -> Option<QueuedWorkerJob> {
+        self.interactive
+            .pop_front()
+            .or_else(|| self.normal.pop_front())
+            .or_else(|| self.background.pop_front())
+    }
+
+    fn dispatch_ready(&mut self) {
+        let now = monotonic_now_ns();
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].is_some() {
+                continue;
+            }
+            let Some(job) = self.pop_highest() else {
+                break;
+            };
+            if job.token.is_cancelled() {
+                job.outcome.finish(JobStatus::Cancelled);
+                continue;
+            }
+            let generation = self.worker_generations.get(idx).copied().unwrap_or(1);
+            let req = WorkerTaskRequest {
+                id: job.id,
+                epoch: job.epoch,
+                generation,
+                priority: job.priority,
+                op: job.op,
+                payload: job.payload,
+            };
+            match self.transport.dispatch(idx, req) {
+                Ok(()) => {
+                    let deadline_ns = job.timeout_ns.map(|d| now.saturating_add(d));
+                    self.slots[idx] = Some(ActiveWorkerSlot {
+                        id: job.id,
+                        epoch: job.epoch,
+                        generation,
+                        deadline_ns,
+                        token: job.token,
+                        outcome: job.outcome,
+                    });
+                }
+                Err(err) => {
+                    self.bump_generation(idx);
+                    job.outcome.finish(JobStatus::Failed(err));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn force_deadline_for_test(&mut self, id: JobId, deadline_ns: u64) {
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.id == id {
+                slot.deadline_ns = Some(deadline_ns);
+            }
+        }
+    }
+}
+
+impl<T: WorkerTransport> Drop for WorkerComputePool<T> {
+    fn drop(&mut self) {
+        self.transport.shutdown();
+    }
+}
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type CancelHook = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+type PanicHook = Box<dyn FnOnce(FormaError) + Send + 'static>;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type JobTask = Box<dyn FnOnce(&CancellationToken) + Send + 'static>;
 
@@ -159,6 +784,19 @@ struct QueuedJob {
     token: CancellationToken,
     run: JobTask,
     on_cancel: Option<CancelHook>,
+    on_panic: Option<PanicHook>,
+    outcome: Arc<JobOutcome>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::from("non-string panic payload")
+    }
 }
 
 #[derive(Default)]
@@ -282,6 +920,21 @@ impl ComputePool {
         self.workers.len()
     }
 
+    /// 当前线程池对应的平台并发能力类别。
+    #[must_use]
+    pub const fn capability_status(&self) -> ComputeCapabilityStatus {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            ComputeCapabilityStatus::Unavailable {
+                reason: "wasm-threads-unavailable",
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            ComputeCapabilityStatus::NativeThreads
+        }
+    }
+
     /// 队列容量上限。
     #[must_use]
     pub const fn queue_capacity(&self) -> usize {
@@ -306,7 +959,7 @@ impl ComputePool {
         epoch: u64,
         task: impl FnOnce(&CancellationToken) + Send + 'static,
     ) -> Result<JobHandle, FormaError> {
-        self.try_submit_internal(priority, epoch, move |_, tok| task(tok), None)
+        self.try_submit_internal(priority, epoch, move |_, tok| task(tok), None, None)
     }
 
     fn try_submit_internal(
@@ -315,6 +968,7 @@ impl ComputePool {
         epoch: u64,
         task: impl FnOnce(JobId, &CancellationToken) + Send + 'static,
         on_cancel: Option<Box<dyn FnOnce(JobId) + Send + 'static>>,
+        on_panic: Option<Box<dyn FnOnce(JobId, FormaError) + Send + 'static>>,
     ) -> Result<JobHandle, FormaError> {
         if self.workers.is_empty() {
             return Err(capability_denied(
@@ -324,7 +978,7 @@ impl ComputePool {
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            let _ = (priority, epoch, task, on_cancel);
+            let _ = (priority, epoch, task, on_cancel, on_panic);
             Err(capability_denied(
                 COMPUTE_POOL_EXTENSION,
                 "worker-spawn-unavailable: wasm-threads-unavailable",
@@ -334,10 +988,13 @@ impl ComputePool {
         {
             let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
             let token = CancellationToken::new();
+            let outcome = Arc::new(JobOutcome::new());
             let job = QueuedJob {
                 token: token.clone(),
                 run: Box::new(move |tok| task(id, tok)),
                 on_cancel: on_cancel.map(|f| -> CancelHook { Box::new(move || f(id)) }),
+                on_panic: on_panic.map(|f| -> PanicHook { Box::new(move |err| f(id, err)) }),
+                outcome: Arc::clone(&outcome),
             };
             let mut queues = lock_unpoison(&self.shared.queues);
             if queues.shutdown {
@@ -357,7 +1014,12 @@ impl ComputePool {
             }
             drop(queues);
             self.shared.cond.notify_one();
-            Ok(JobHandle { id, epoch, token })
+            Ok(JobHandle {
+                id,
+                epoch,
+                token,
+                outcome,
+            })
         }
     }
 }
@@ -392,16 +1054,41 @@ fn worker_loop(shared: Arc<PoolShared>) {
             queues.pop_highest()
         };
         let Some(job) = job else { continue };
-        if job.token.is_cancelled() {
-            if let Some(on_cancel) = job.on_cancel {
-                on_cancel();
+        let QueuedJob {
+            token,
+            run,
+            on_cancel,
+            on_panic,
+            outcome,
+        } = job;
+        if token.is_cancelled() {
+            if let Some(cancel) = on_cancel {
+                cancel();
             }
+            outcome.finish(JobStatus::Cancelled);
             continue;
         }
-        // 隔离任务 panic,避免单个异常计算任务杀死工作线程导致池永久缩容。
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (job.run)(&job.token);
-        }));
+        // 隔离任务 panic,先通知事件桥/AsyncSignal 再唤醒句柄等待者,确保 worker 存活并继续服务后续任务。
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&token))) {
+            Ok(()) => {
+                let terminal = if token.is_cancelled() {
+                    JobStatus::Cancelled
+                } else {
+                    JobStatus::Completed
+                };
+                outcome.finish(terminal);
+            }
+            Err(payload) => {
+                let summary = panic_payload_message(&*payload);
+                let err = FormaError::InvalidOperation {
+                    reason: format!("compute worker panicked: {summary}"),
+                };
+                if let Some(notify_panic) = on_panic {
+                    notify_panic(err.clone());
+                }
+                outcome.finish(JobStatus::Failed(err));
+            }
+        }
     }
 }
 
@@ -461,11 +1148,19 @@ impl<T: Send + 'static> ComputeBridge<T> {
     ) -> Result<JobHandle, FormaError> {
         let (ev_run, sig_run) = (Arc::clone(&self.events), self.signal.clone());
         let (ev_can, sig_can) = (Arc::clone(&self.events), self.signal.clone());
+        let (ev_pan, sig_pan) = (Arc::clone(&self.events), self.signal.clone());
         let on_cancel = Box::new(move |id| {
             push_and_notify(
                 &ev_can,
                 sig_can.as_ref(),
                 ComputeEvent::Cancelled { id, epoch },
+            );
+        });
+        let on_panic = Box::new(move |id, error| {
+            push_and_notify(
+                &ev_pan,
+                sig_pan.as_ref(),
+                ComputeEvent::Failed { id, epoch, error },
             );
         });
         pool.try_submit_internal(
@@ -491,6 +1186,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 push_and_notify(&ev_run, sig_run.as_ref(), ev);
             },
             Some(on_cancel),
+            Some(on_panic),
         )
     }
 
@@ -546,14 +1242,16 @@ impl<T: Send + 'static> ComputeBridge<T> {
 
         while let Some(ev) = pending.pop_front() {
             let finished_id = match &ev {
-                ComputeEvent::Completed { id, .. } | ComputeEvent::Cancelled { id, .. } => {
-                    Some(*id)
-                }
+                ComputeEvent::Completed { id, .. }
+                | ComputeEvent::Cancelled { id, .. }
+                | ComputeEvent::Failed { id, .. } => Some(*id),
                 ComputeEvent::Progress { .. } => None,
             };
             let completed_id = match &ev {
                 ComputeEvent::Completed { id, .. } => Some(*id),
-                ComputeEvent::Progress { .. } | ComputeEvent::Cancelled { .. } => None,
+                ComputeEvent::Progress { .. }
+                | ComputeEvent::Cancelled { .. }
+                | ComputeEvent::Failed { .. } => None,
             };
             let stale_epoch = ev.epoch() != self.current_epoch;
             let stale_same_epoch = self
@@ -909,13 +1607,19 @@ mod tests {
         drop(pool);
 
         let mut values = Vec::new();
-        let report = bridge.drain_budgeted(10_000_000, |ev| {
-            if let ComputeEvent::Completed { value, .. } = ev {
-                values.push(value);
-            }
+        let mut failures = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| match ev {
+            ComputeEvent::Completed { value, .. } => values.push(value),
+            ComputeEvent::Failed { error, .. } => failures.push(error),
+            _ => {}
         });
-        assert_eq!(report.committed, 1);
+        assert_eq!(report.committed, 2);
         assert_eq!(values, vec![42]);
+        assert!(matches!(
+            failures.as_slice(),
+            [FormaError::InvalidOperation { reason }] if reason.contains("boom from worker task")
+        ));
+        assert!(bridge.active.is_empty());
     }
 
     #[test]
@@ -1042,6 +1746,311 @@ mod tests {
                 ref extension,
                 ref reason
             } if extension == "compute-pool" && reason.contains("worker-spawn-unavailable")
+        ));
+    }
+
+    #[test]
+    fn compute_pool_propagates_worker_panic_and_keeps_serving() {
+        // 1) Direct ComputePool: String panic payload & subsequent healthy job.
+        let pool = ComputePool::new(1, 4).unwrap();
+        let panicked = pool
+            .try_submit(TaskPriority::Interactive, 0, |_| {
+                panic!("worker-boom-{}", 7);
+            })
+            .unwrap();
+        let ok = pool.try_submit(TaskPriority::Normal, 0, |_| {}).unwrap();
+        match panicked.wait() {
+            JobStatus::Failed(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("worker-boom-7"),
+                    "expected panic summary to contain worker-boom-7, got {reason}"
+                );
+            }
+            other => panic!("expected JobStatus::Failed(InvalidOperation), got {other:?}"),
+        }
+        assert!(matches!(
+            panicked.error(),
+            Some(FormaError::InvalidOperation { reason }) if reason.contains("worker-boom-7")
+        ));
+        assert_eq!(ok.wait(), JobStatus::Completed);
+        assert_eq!(ok.error(), None);
+
+        // 2) Direct ComputePool: non-string panic payload.
+        let non_str = pool
+            .try_submit(TaskPriority::Interactive, 0, |_| {
+                std::panic::panic_any(123u32);
+            })
+            .unwrap();
+        match non_str.wait() {
+            JobStatus::Failed(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("non-string panic payload"),
+                    "expected non-string panic summary, got {reason}"
+                );
+            }
+            other => panic!("expected JobStatus::Failed(InvalidOperation), got {other:?}"),
+        }
+        drop(pool);
+
+        // 3) ComputeBridge + AsyncSignal + Reactor: panic wakes reactor, emits Progress -> Failed -> Completed, clears active.
+        let mut reactor = Reactor::new(CondvarWaiter::new(), ReactorConfig::default());
+        let wake_hits = Arc::new(AtomicU64::new(0));
+        let hits = Arc::clone(&wake_hits);
+        let signal = reactor.create_async_signal(move || {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        let pool = ComputePool::new(1, 4).unwrap();
+        let mut bridge = ComputeBridge::<u32>::new(Some(signal));
+        let bridge_pan = bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, progress| {
+                progress(50, "half".into());
+                panic!("bridge-boom");
+            })
+            .unwrap();
+        let ok_handle = bridge
+            .submit_on(&pool, TaskPriority::Normal, |_, _| 99)
+            .unwrap();
+        let start = Instant::now();
+        let timer_id = reactor.timers_mut().schedule_once(2_000_000_000, 1);
+        let _ = reactor.run_once(0, 0, None);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = reactor.timers_mut().cancel(timer_id);
+        let _ = reactor.run_once(0, 0, Some(0));
+        let _ = bridge_pan.wait();
+        let _ = ok_handle.wait();
+        assert!(wake_hits.load(Ordering::Relaxed) >= 1);
+
+        let mut events = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| events.push(ev));
+        assert_eq!(report.committed, 3);
+        assert!(bridge.active.is_empty());
+        assert!(matches!(
+            events[0],
+            ComputeEvent::Progress {
+                percent: 50,
+                ref message,
+                ..
+            } if message == "half"
+        ));
+        assert!(matches!(
+            events[1],
+            ComputeEvent::Failed {
+                error: FormaError::InvalidOperation { ref reason },
+                ..
+            } if reason.contains("bridge-boom")
+        ));
+        assert!(matches!(
+            events[2],
+            ComputeEvent::Completed { value: 99, .. }
+        ));
+    }
+
+    struct MockWorkerTransport {
+        caps: WebComputeCapabilities,
+        worker_count: usize,
+        dispatched: Vec<(usize, WorkerTaskRequest)>,
+        cancelled: Vec<(usize, JobId)>,
+        inbox: VecDeque<WorkerTaskResponse>,
+        shutdown_called: bool,
+    }
+
+    impl MockWorkerTransport {
+        fn new(caps: WebComputeCapabilities, worker_count: usize) -> Self {
+            Self {
+                caps,
+                worker_count,
+                dispatched: Vec::new(),
+                cancelled: Vec::new(),
+                inbox: VecDeque::new(),
+                shutdown_called: false,
+            }
+        }
+    }
+
+    impl WorkerTransport for MockWorkerTransport {
+        fn capabilities(&self) -> WebComputeCapabilities {
+            self.caps
+        }
+        fn worker_count(&self) -> usize {
+            self.worker_count
+        }
+        fn dispatch(
+            &mut self,
+            worker_idx: usize,
+            req: WorkerTaskRequest,
+        ) -> Result<(), FormaError> {
+            self.dispatched.push((worker_idx, req));
+            Ok(())
+        }
+        fn cancel(&mut self, worker_idx: usize, id: JobId) {
+            self.cancelled.push((worker_idx, id));
+        }
+        fn poll_responses(&mut self) -> Vec<WorkerTaskResponse> {
+            self.inbox.drain(..).collect()
+        }
+        fn shutdown(&mut self) {
+            self.shutdown_called = true;
+        }
+    }
+
+    #[test]
+    fn web_compute_capabilities_rejects_missing_coop_without_hanging() {
+        for worker in [false, true] {
+            for sab in [false, true] {
+                for coi in [false, true] {
+                    let caps = WebComputeCapabilities {
+                        worker_supported: worker,
+                        shared_array_buffer: sab,
+                        cross_origin_isolated: coi,
+                    };
+                    let status = caps.classify();
+                    let ready = check_shared_memory_ready(caps);
+                    if !worker {
+                        assert!(matches!(
+                            status,
+                            ComputeCapabilityStatus::Unavailable {
+                                reason: "worker-api-unavailable"
+                            }
+                        ));
+                        assert!(matches!(
+                            ready,
+                            Err(FormaError::CapabilityDenied { ref extension, ref reason })
+                                if extension == "compute-pool" && reason == "worker-api-unavailable"
+                        ));
+                    } else if coi && sab {
+                        assert_eq!(status, ComputeCapabilityStatus::SharedMemoryWorkers);
+                        assert!(ready.is_ok());
+                    } else {
+                        assert_eq!(status, ComputeCapabilityStatus::MessageWorkersOnly);
+                        let expected_reason = if !coi {
+                            "missing-coop-coep: crossOriginIsolated=false"
+                        } else {
+                            "missing-shared-array-buffer"
+                        };
+                        assert_eq!(
+                            caps.shared_memory_unavailable_reason(),
+                            Some(expected_reason)
+                        );
+                        assert!(matches!(
+                            ready,
+                            Err(FormaError::CapabilityDenied { ref extension, ref reason })
+                                if extension == "compute-pool" && reason == expected_reason
+                        ));
+                        let transport = MockWorkerTransport::new(caps, 2);
+                        let err = match WorkerComputePool::new_shared_memory(transport, 2, 4) {
+                            Ok(_) => panic!("expected new_shared_memory to fail immediately"),
+                            Err(e) => e,
+                        };
+                        assert!(matches!(
+                            err,
+                            FormaError::CapabilityDenied { ref extension, ref reason }
+                                if extension == "compute-pool" && reason == expected_reason
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_compute_pool_dispatches_priority_propagates_panic_cancel_and_timeout() {
+        let caps = WebComputeCapabilities {
+            worker_supported: true,
+            shared_array_buffer: false,
+            cross_origin_isolated: false,
+        };
+        let mut pool = WorkerComputePool::new(MockWorkerTransport::new(caps, 1), 1, 8).unwrap();
+
+        // First job fills slot 0.
+        let h1 = pool
+            .try_submit(TaskPriority::Normal, 1, "echo".into(), vec![1], None)
+            .unwrap();
+        let bg = pool
+            .try_submit(TaskPriority::Background, 1, "echo".into(), vec![2], None)
+            .unwrap();
+        let hi = pool
+            .try_submit(TaskPriority::Interactive, 1, "echo".into(), vec![3], None)
+            .unwrap();
+        let queued_cancel = pool
+            .try_submit(TaskPriority::Normal, 1, "echo".into(), vec![4], None)
+            .unwrap();
+        pool.cancel(queued_cancel.id);
+        assert_eq!(queued_cancel.status(), JobStatus::Cancelled);
+
+        // First job panics (worker error) -> pool frees slot and dispatches Interactive before Background.
+        let gen1 = pool.transport.dispatched[0].1.generation;
+        pool.transport.inbox.push_back(WorkerTaskResponse::Failed {
+            id: h1.id,
+            epoch: 1,
+            generation: gen1,
+            error: FormaError::InvalidOperation {
+                reason: "worker panic_test".into(),
+            },
+        });
+        let events = pool.poll();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(h1.status(), JobStatus::Failed(_)));
+        assert_eq!(pool.transport.dispatched.len(), 2);
+        assert_eq!(pool.transport.dispatched[1].1.id, hi.id);
+
+        // Cancel in-flight `hi` -> worker slot bumps generation, late reply ignored even after slot reuse.
+        let hi_gen = pool.transport.dispatched[1].1.generation;
+        pool.cancel(hi.id);
+        assert_eq!(hi.status(), JobStatus::Cancelled);
+        assert_eq!(pool.transport.cancelled, vec![(0, hi.id)]);
+        // Dispatch next queued job (`bg`) into the same slot 0.
+        let _ = pool.poll();
+        assert_eq!(pool.transport.dispatched.len(), 3);
+        assert_eq!(pool.transport.dispatched[2].1.id, bg.id);
+        let bg_gen = pool.transport.dispatched[2].1.generation;
+        assert_ne!(bg_gen, hi_gen);
+
+        // Stale completion for cancelled `hi` (old generation) must be dropped.
+        pool.transport
+            .inbox
+            .push_back(WorkerTaskResponse::Completed {
+                id: hi.id,
+                epoch: 1,
+                generation: hi_gen,
+                payload: vec![99],
+            });
+        assert!(pool.poll().is_empty());
+        assert_eq!(hi.status(), JobStatus::Cancelled);
+        assert_eq!(bg.status(), JobStatus::Pending);
+
+        // Timeout check: advance clock past deadline -> job transitions to Failed and cancels worker.
+        let timed = pool
+            .try_submit(
+                TaskPriority::Interactive,
+                2,
+                "hang_test".into(),
+                vec![],
+                Some(5_000_000),
+            )
+            .unwrap();
+        pool.transport
+            .inbox
+            .push_back(WorkerTaskResponse::Completed {
+                id: bg.id,
+                epoch: 1,
+                generation: bg_gen,
+                payload: vec![2],
+            });
+        let _ = pool.poll();
+        assert_eq!(bg.status(), JobStatus::Completed);
+        assert_eq!(timed.status(), JobStatus::Pending);
+
+        let before = monotonic_now_ns();
+        pool.force_deadline_for_test(timed.id, before.saturating_sub(1));
+        let timed_events = pool.poll();
+        assert!(matches!(
+            timed_events.as_slice(),
+            [WorkerTaskResponse::Failed { id, .. }] if *id == timed.id
+        ));
+        assert!(matches!(
+            timed.status(),
+            JobStatus::Failed(FormaError::InvalidOperation { ref reason })
+                if reason.contains("timed out")
         ));
     }
 }

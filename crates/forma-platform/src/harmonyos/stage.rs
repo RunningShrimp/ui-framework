@@ -8,8 +8,10 @@
 //!   在 Vulkan 不可用或驱动报错时经 [`PresentPlanner::decide`] 自动回退
 //!   [`OhosPresentPath::NativeWindowCpu`]。
 
+use std::io::Write;
+
 use forma_kernel::{FormaError, Rect};
-use forma_runtime::{PresentDecision, PresentPlanner};
+use forma_runtime::{PresentDecision, PresentOutcome, PresentPlanner};
 
 /// `OH_ArkUI_SurfaceHolder` 表面生命周期状态(`SPEC-V3-03-R1`)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -525,11 +527,11 @@ impl HarmonySurfaceAdapter {
             Ok(()) => {
                 self.last_vulkan_error = None;
                 self.active_path = Some(OhosPresentPath::VulkanDirect);
+                self.planner = PresentPlanner::new();
                 Ok(OhosPresentPath::VulkanDirect)
             }
             Err(err) => {
-                self.last_vulkan_error = Some(err.to_string());
-                self.active_path = Some(OhosPresentPath::NativeWindowCpu);
+                self.fallback_to_cpu(err.to_string());
                 Ok(OhosPresentPath::NativeWindowCpu)
             }
         }
@@ -559,10 +561,11 @@ impl HarmonySurfaceAdapter {
         self.holder.on_hidden()
     }
 
-    /// 表面销毁并清理当前呈现路径。
+    /// 表面销毁并清理当前呈现路径与呈现规划器状态。
     pub fn on_surface_destroyed(&mut self) {
         self.holder.on_destroyed();
         self.active_path = None;
+        self.planner = PresentPlanner::new();
     }
 
     /// 经 [`PresentPlanner::decide`] 决定本帧是否上屏及采用整帧/局部策略。
@@ -573,11 +576,94 @@ impl HarmonySurfaceAdapter {
         self.planner.decide(viewport, damage)
     }
 
-    /// 当运行时 `VK_OHOS_SURFACE` 呈现失败时触发一次性降级到 CPU 拷贝路径。
-    pub fn fallback_to_cpu(&mut self, reason: impl Into<String>) {
-        self.last_vulkan_error = Some(reason.into());
-        self.active_path = Some(OhosPresentPath::NativeWindowCpu);
+    /// Dispatches a `SceneDirect` frame gated by `vulkan_probe` (`SPEC-V5-02-R2`, baseline `FG-10`).
+    ///
+    /// Returns `Ok(PresentOutcome::SkippedStatic)` when the surface is not `Shown` without
+    /// invoking `vulkan_probe`, `present_scene`, or mutating `PresentPlanner`. When the surface
+    /// is already latched on [`OhosPresentPath::NativeWindowCpu`], `vulkan_probe` fails, or
+    /// `present_scene` fails (e.g., context loss), records/logs the reason, falls back to
+    /// `NativeWindowCpu` (resetting the planner), and returns [`FormaError::CapabilityDenied`].
+    /// Existing [`FormaError::CapabilityDenied`] errors are passed through without double-wrapping.
+    ///
+    /// # Errors
+    /// - [`FormaError::InvalidOperation`] if `native_window_ptr == 0` or `viewport` has a zero dimension
+    ///   (does **not** trigger CPU fallback).
+    /// - [`FormaError::CapabilityDenied`] if Vulkan is unavailable, previously fell back, or failed
+    ///   during `present_scene`.
+    pub fn dispatch_scene_direct_with(
+        &mut self,
+        native_window_ptr: u64,
+        viewport: (u32, u32),
+        damage: &[Rect],
+        vulkan_probe: impl FnOnce(u64) -> Result<(), FormaError>,
+        present_scene: impl FnOnce(u64, &PresentDecision) -> Result<PresentOutcome, FormaError>,
+    ) -> Result<PresentOutcome, FormaError> {
+        if native_window_ptr == 0 {
+            return Err(invalid_stage("SceneDirect native_window_ptr 不可为 0"));
+        }
+        validate_surface_size(viewport.0, viewport.1)?;
+        if !self.holder.can_present() {
+            return Ok(PresentOutcome::SkippedStatic);
+        }
+        if self.active_path != Some(OhosPresentPath::VulkanDirect) {
+            let reason = self.last_vulkan_error.clone().unwrap_or_else(|| {
+                "VK_OHOS_surface unavailable; fallback to NativeWindowCpu".to_owned()
+            });
+            return Err(FormaError::CapabilityDenied {
+                extension: "platform.harmonyos".to_owned(),
+                reason,
+            });
+        }
+        if let Err(err) = vulkan_probe(native_window_ptr) {
+            return Err(self.fallback_capability_denied(err));
+        }
+        let decision = self.plan_present(viewport, damage);
+        if decision == PresentDecision::Skip {
+            return Ok(PresentOutcome::SkippedStatic);
+        }
+        match present_scene(native_window_ptr, &decision) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.fallback_capability_denied(err)),
+        }
     }
+
+    /// 当探测失败或运行时 `VK_OHOS_SURFACE` 呈现失败时记录退级原因并降级到 CPU 拷贝路径。
+    ///
+    /// 相同 `(active_path, reason)` 的重复回退仅输出一次 stderr 日志;每次调用都会重置
+    /// [`PresentPlanner`],确保首帧 `NativeWindowCpu` 恢复渲染不会被错误 `Skip`。
+    pub fn fallback_to_cpu(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if self.active_path != Some(OhosPresentPath::NativeWindowCpu)
+            || self.last_vulkan_error.as_deref() != Some(reason.as_str())
+        {
+            log_cpu_fallback("fallback to NativeWindowCpu", &reason);
+        }
+        self.last_vulkan_error = Some(reason);
+        self.active_path = Some(OhosPresentPath::NativeWindowCpu);
+        // Reset planner so the first NativeWindowCpu recovery frame repaints Full instead of Skip.
+        self.planner = PresentPlanner::new();
+    }
+
+    fn fallback_capability_denied(&mut self, err: FormaError) -> FormaError {
+        match err {
+            FormaError::CapabilityDenied { extension, reason } => {
+                self.fallback_to_cpu(reason.clone());
+                FormaError::CapabilityDenied { extension, reason }
+            }
+            other => {
+                let reason = other.to_string();
+                self.fallback_to_cpu(reason.clone());
+                FormaError::CapabilityDenied {
+                    extension: "platform.harmonyos".to_owned(),
+                    reason,
+                }
+            }
+        }
+    }
+}
+
+fn log_cpu_fallback(prefix: &str, reason: &str) {
+    let _ = writeln!(std::io::stderr(), "[forma-ohos] {prefix}: {reason}");
 }
 
 fn validate_surface_size(width: u32, height: u32) -> Result<(), FormaError> {
@@ -697,6 +783,338 @@ mod tests {
                 .last_vulkan_error()
                 .unwrap()
                 .contains("SURFACE_LOST")
+        );
+    }
+
+    #[test]
+    fn scene_direct_dispatches_when_probe_succeeds_without_cpu_fallback() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        let mut probe_calls = 0usize;
+        let mut present_calls = 0usize;
+        let outcome = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |ptr| {
+                    assert_eq!(ptr, 0x1234);
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |ptr, decision| {
+                    assert_eq!(ptr, 0x1234);
+                    assert_eq!(*decision, PresentDecision::Full);
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert_eq!(probe_calls, 1);
+        assert_eq!(present_calls, 1);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
+        );
+        assert!(adapter.last_vulkan_error().is_none());
+
+        // Same viewport with empty damage skips without calling presenter again.
+        let skipped = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped, PresentOutcome::SkippedStatic);
+        assert_eq!(present_calls, 1);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
+        );
+        assert!(adapter.last_vulkan_error().is_none());
+
+        let damage = [Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 80.0,
+        }];
+        let partial = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &damage,
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, decision| {
+                    assert!(
+                        matches!(decision, PresentDecision::Partial(rects) if rects.len() == 1)
+                    );
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedPartial { rects: 1 })
+                },
+            )
+            .unwrap();
+        assert_eq!(partial, PresentOutcome::PresentedPartial { rects: 1 });
+        assert_eq!(present_calls, 2);
+        assert_eq!(probe_calls, 3);
+    }
+
+    #[test]
+    fn scene_direct_probe_unavailable_falls_back_to_cpu_with_reason() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        let mut present_calls = 0usize;
+        let err = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| {
+                    Err(FormaError::InvalidOperation {
+                        reason: "libvulkan.so unavailable".to_owned(),
+                    })
+                },
+                |_, _| {
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied { ref extension, ref reason }
+                if extension == "platform.harmonyos" && reason.contains("libvulkan.so unavailable")
+        ));
+        assert_eq!(present_calls, 0);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert!(
+            adapter
+                .last_vulkan_error()
+                .unwrap()
+                .contains("libvulkan.so unavailable")
+        );
+        // Planner must not be poisoned by the failed SceneDirect attempt.
+        assert_eq!(
+            adapter.plan_present((1080, 2400), &[]),
+            PresentDecision::Full
+        );
+
+        // Once latched on NativeWindowCpu, subsequent SceneDirect frames deny without re-probing.
+        let mut probe_calls = 0usize;
+        let err2 = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            FormaError::CapabilityDenied { ref extension, ref reason }
+                if extension == "platform.harmonyos" && reason.contains("libvulkan.so unavailable")
+        ));
+        assert_eq!(probe_calls, 0);
+        assert_eq!(present_calls, 0);
+    }
+
+    #[test]
+    fn scene_direct_context_loss_falls_back_and_resets_planner() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        let first = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, _| Ok(PresentOutcome::PresentedFull),
+            )
+            .unwrap();
+        assert_eq!(first, PresentOutcome::PresentedFull);
+
+        let damage = [Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        }];
+        let err = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &damage,
+                |_| Ok(()),
+                |_, _| {
+                    Err(FormaError::InvalidOperation {
+                        reason: "VK_ERROR_SURFACE_LOST_KHR".to_owned(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied { ref extension, ref reason }
+                if extension == "platform.harmonyos" && reason.contains("VK_ERROR_SURFACE_LOST_KHR")
+        ));
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert!(
+            adapter
+                .last_vulkan_error()
+                .unwrap()
+                .contains("VK_ERROR_SURFACE_LOST_KHR")
+        );
+        assert_eq!(
+            adapter.plan_present((1080, 2400), &[]),
+            PresentDecision::Full
+        );
+    }
+
+    #[test]
+    fn scene_direct_passes_through_capability_denied_without_double_wrapping() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+        adapter.on_surface_shown().unwrap();
+
+        let err = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| Ok(()),
+                |_, _| {
+                    Err(FormaError::CapabilityDenied {
+                        extension: "platform.harmonyos.vulkan".to_owned(),
+                        reason: "PENDING-HARDWARE-OHOS".to_owned(),
+                    })
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FormaError::CapabilityDenied {
+                extension: "platform.harmonyos.vulkan".to_owned(),
+                reason: "PENDING-HARDWARE-OHOS".to_owned(),
+            }
+        );
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert_eq!(
+            adapter.last_vulkan_error().as_deref(),
+            Some("PENDING-HARDWARE-OHOS")
+        );
+        assert_eq!(
+            adapter.plan_present((1080, 2400), &[]),
+            PresentDecision::Full
+        );
+    }
+
+    #[test]
+    fn scene_direct_skips_hidden_and_rejects_invalid_geometry_without_fallback() {
+        let mut adapter = HarmonySurfaceAdapter::new();
+        adapter
+            .on_surface_created_with_probe(1080, 2400, 0x1234, |_| Ok(()))
+            .unwrap();
+
+        let mut probe_calls = 0usize;
+        let mut present_calls = 0usize;
+        // Created (not Shown) must skip without touching probe or presenter.
+        let skipped = adapter
+            .dispatch_scene_direct_with(
+                0x1234,
+                (1080, 2400),
+                &[],
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, _| {
+                    present_calls += 1;
+                    Ok(PresentOutcome::PresentedFull)
+                },
+            )
+            .unwrap();
+        assert_eq!(skipped, PresentOutcome::SkippedStatic);
+        assert_eq!(probe_calls, 0);
+        assert_eq!(present_calls, 0);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
+        );
+
+        adapter.on_surface_shown().unwrap();
+        assert!(matches!(
+            adapter.dispatch_scene_direct_with(
+                0,
+                (1080, 2400),
+                &[],
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, _| Ok(PresentOutcome::PresentedFull),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            adapter.dispatch_scene_direct_with(
+                0x1234,
+                (0, 100),
+                &[],
+                |_| {
+                    probe_calls += 1;
+                    Ok(())
+                },
+                |_, _| Ok(PresentOutcome::PresentedFull),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(probe_calls, 0);
+        assert_eq!(
+            adapter.active_present_path(),
+            Some(OhosPresentPath::VulkanDirect)
         );
     }
 

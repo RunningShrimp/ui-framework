@@ -1411,24 +1411,31 @@ impl FrameEngine {
                     );
                 }
             }
-            if let Some(&index) = self.editor.caret.get(node)
-                && let Some(r) = self.text.caret_rect_spec(
+            if let Some(&index) = self.editor.caret.get(node) {
+                let affinity = self
+                    .editor
+                    .caret_affinity
+                    .get(node)
+                    .copied()
+                    .unwrap_or(forma_text::CaretAffinity::Downstream);
+                if let Some(r) = self.text.caret_rect_spec_with_affinity(
                     &leaf.content,
                     &spec,
                     &span_specs,
                     Some(available),
                     index,
-                )
-            {
-                self.editor.caret_rects.insert(
-                    node,
-                    Rect {
-                        x: x + r.x / dpr,
-                        y: y + r.y / dpr,
-                        width: r.width / dpr,
-                        height: r.height / dpr,
-                    },
-                );
+                    affinity,
+                ) {
+                    self.editor.caret_rects.insert(
+                        node,
+                        Rect {
+                            x: x + r.x / dpr,
+                            y: y + r.y / dpr,
+                            width: r.width / dpr,
+                            height: r.height / dpr,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1458,6 +1465,183 @@ impl FrameEngine {
         self.editor.clear_selection(node);
         self.scene.mark_geometry_dirty();
     }
+    /// Capture an engine-wide checkpoint covering overlays, focus traps, AX (roles, names,
+    /// states, live regions, relations, agent actions, selection, focus), command handlers, and
+    /// shortcuts before a rollback-safe `.fuic` batch executes.
+    pub(crate) fn capture_rollback_checkpoint(&self) -> super::EngineRollbackCheckpoint {
+        let mut trapped_overlay_nodes = Vec::new();
+        self.trapped_overlay_nodes
+            .for_each(|node, ()| trapped_overlay_nodes.push(node));
+        let mut command_handlers = Vec::new();
+        self.command_handlers
+            .for_each(|node, list| command_handlers.push((node, list.clone())));
+        super::EngineRollbackCheckpoint {
+            overlay_stack: self.overlay_stack.clone(),
+            trapped_overlay_nodes,
+            focus_trap_stack: self.focus_trap_stack.clone(),
+            ax: self.ax.clone(),
+            command_handlers,
+            shortcut_bindings: self.shortcut_bindings.clone(),
+            triggered_shortcuts: self.triggered_shortcuts.clone(),
+        }
+    }
+
+    /// Restore an [`EngineRollbackCheckpoint`](super::EngineRollbackCheckpoint) on rollback.
+    pub(crate) fn restore_rollback_checkpoint(&mut self, cp: super::EngineRollbackCheckpoint) {
+        self.overlay_stack = cp.overlay_stack;
+        self.trapped_overlay_nodes = NodeTable::new();
+        for node in cp.trapped_overlay_nodes {
+            self.trapped_overlay_nodes.insert(node, ());
+        }
+        self.focus_trap_stack = cp.focus_trap_stack;
+        self.ax = cp.ax;
+        self.command_handlers = NodeTable::new();
+        for (node, list) in cp.command_handlers {
+            self.command_handlers.insert(node, list);
+        }
+        self.shortcut_bindings = cp.shortcut_bindings;
+        self.triggered_shortcuts = cp.triggered_shortcuts;
+        self.scene.mark_structure_dirty();
+    }
+
+    /// Re-attach `node` at a previously recorded `(parent, child_index)` on rollback.
+    pub(crate) fn reinsert_node(&mut self, node: NodeId, parent_pos: Option<(NodeId, usize)>) {
+        if self.scene.tree.flags(node).is_err() {
+            return;
+        }
+        if self.node_parent_pos(node) == parent_pos {
+            return;
+        }
+        if self.scene.tree.parent(node).ok().flatten().is_some() {
+            let _ = self.scene.tree.detach(node);
+        }
+        match parent_pos {
+            Some((parent, idx)) => {
+                let _ = self.scene.tree.insert_child(
+                    parent,
+                    node,
+                    InsertPos::At(u32::try_from(idx).unwrap_or(u32::MAX)),
+                );
+            }
+            None => {
+                let _ = self.scene.tree.detach(node);
+            }
+        }
+        self.scene.mark_structure_dirty();
+    }
+
+    /// Query a node's current `(parent, child_index)` for transactional detach/re-attach undo.
+    pub(crate) fn node_parent_pos(&self, node: NodeId) -> Option<(NodeId, usize)> {
+        let parent = self.scene.tree.parent(node).ok().flatten()?;
+        let children = self.scene.tree.children(parent).ok()?;
+        let idx = children.iter().position(|&c| c == node)?;
+        Some((parent, idx))
+    }
+
+    /// Detach any pre-existing children reparented under `created_nodes` before unmounting
+    /// `created_nodes`, preventing recursive destruction of live pre-reload nodes on rollback.
+    pub(crate) fn detach_non_created_children_before_unmount(&mut self, created_nodes: &[NodeId]) {
+        for &parent in created_nodes {
+            let Ok(children) = self.scene.tree.children(parent) else {
+                continue;
+            };
+            for child in children {
+                if !created_nodes.contains(&child) {
+                    let _ = self.scene.tree.detach(child);
+                }
+            }
+        }
+    }
+
+    /// Capture a restorable per-node snapshot before a rollback-safe `.fuic` batch mutates `node`.
+    pub(crate) fn snapshot_node_for_rollback(
+        &self,
+        node: NodeId,
+    ) -> Option<super::NodeUndoSnapshot> {
+        self.scene.tree.flags(node).ok()?;
+        let parent_pos = self.node_parent_pos(node);
+        Some(super::NodeUndoSnapshot {
+            style: self.scene.styles.get(node).cloned(),
+            leaf_text: self.scene.leaf_texts.get(node).cloned(),
+            action_intent: self.scene.action_intents.get(node).copied(),
+            z_index: self.scene.z_indices.get(node).copied(),
+            content_clamp: self.scene.content_clamps.get(node).copied(),
+            color: self.visual.colors.get(node).copied(),
+            color_role: self.visual.color_roles.get(node).copied(),
+            ink_color: self.visual.ink_colors.get(node).copied(),
+            ink_color_role: self.visual.ink_color_roles.get(node).copied(),
+            surface_role: self.visual.surface_roles.get(node).copied(),
+            surface_material: self.visual.surface_materials.get(node).copied(),
+            border: self.visual.borders.get(node).copied(),
+            border_role: self.visual.border_roles.get(node).copied(),
+            corner_radii: self.visual.corner_radii.get(node).copied(),
+            shadow: self.visual.shadows.get(node).copied(),
+            custom_paint: self.visual.custom_paint.get(node).cloned(),
+            opacity: self.visual.opacity.get(node).copied(),
+            cursor: self.cursors.get(node).copied(),
+            focusable: self.focusables.get(node).copied(),
+            focus_order: self.focus_orders.get(node).copied(),
+            transitions: self.node_transitions.get(node).cloned(),
+            when_state: self.when_states.get(node).cloned(),
+            scroll_offset: self.motion.scroll.get(node).copied(),
+            gestures: self.input.arena.snapshot_bindings(node),
+            parent_pos,
+        })
+    }
+
+    /// Restore a previously captured [`NodeUndoSnapshot`](super::NodeUndoSnapshot) on rollback.
+    pub(crate) fn restore_node_from_rollback(
+        &mut self,
+        node: NodeId,
+        snap: super::NodeUndoSnapshot,
+    ) {
+        if self.scene.tree.flags(node).is_err() {
+            return;
+        }
+        macro_rules! restore_opt {
+            ($table:expr, $val:expr) => {
+                match $val {
+                    Some(v) => {
+                        $table.insert(node, v);
+                    }
+                    None => {
+                        $table.remove(node);
+                    }
+                }
+            };
+        }
+        restore_opt!(self.scene.styles, snap.style);
+        restore_opt!(self.scene.leaf_texts, snap.leaf_text);
+        restore_opt!(self.scene.action_intents, snap.action_intent);
+        restore_opt!(self.scene.z_indices, snap.z_index);
+        restore_opt!(self.scene.content_clamps, snap.content_clamp);
+        restore_opt!(self.visual.colors, snap.color);
+        restore_opt!(self.visual.color_roles, snap.color_role);
+        restore_opt!(self.visual.ink_colors, snap.ink_color);
+        restore_opt!(self.visual.ink_color_roles, snap.ink_color_role);
+        restore_opt!(self.visual.surface_roles, snap.surface_role);
+        restore_opt!(self.visual.surface_materials, snap.surface_material);
+        restore_opt!(self.visual.borders, snap.border);
+        restore_opt!(self.visual.border_roles, snap.border_role);
+        restore_opt!(self.visual.corner_radii, snap.corner_radii);
+        restore_opt!(self.visual.shadows, snap.shadow);
+        restore_opt!(self.visual.custom_paint, snap.custom_paint);
+        restore_opt!(self.visual.opacity, snap.opacity);
+        restore_opt!(self.cursors, snap.cursor);
+        restore_opt!(self.focusables, snap.focusable);
+        restore_opt!(self.focus_orders, snap.focus_order);
+        restore_opt!(self.node_transitions, snap.transitions);
+        restore_opt!(self.when_states, snap.when_state);
+        restore_opt!(self.motion.scroll, snap.scroll_offset);
+        self.input.arena.restore_bindings(node, snap.gestures);
+        // Only detach previously unparented nodes here; parented sibling ordering is restored
+        // authoritatively from `original_children` captured prior to any topology mutation.
+        if snap.parent_pos.is_none() {
+            self.reinsert_node(node, None);
+        }
+        self.scene.mark_structure_dirty();
+    }
+
     /// 设置节点文本光标。
     pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
         self.editor.set_caret(&self.scene, node, byte_index);
@@ -1468,8 +1652,40 @@ impl FrameEngine {
         self.editor.clear_caret(node);
         self.scene.mark_geometry_dirty();
     }
-    /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x`)。
+    /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x` 与视觉 BiDi+ZWJ `ArrowLeft`/`ArrowRight`)。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(key, Key::ArrowLeft | Key::ArrowRight)
+            && let Some(leaf) = self.scene.leaf_texts.get(node).cloned()
+            && !leaf.content.is_empty()
+            && let Some(geom) = self.geometry.get(node)
+        {
+            let text_scale = self.visual.adaptive_env.text_scale;
+            let spec = text_spec_at_scale(&leaf, text_scale);
+            let span_specs = text_spans_at_scale(&leaf, text_scale);
+            let len = leaf.content.len();
+            let current = self.editor.caret.get(node).copied().unwrap_or(0).min(len);
+            let current_aff = self
+                .editor
+                .caret_affinity
+                .get(node)
+                .copied()
+                .unwrap_or(forma_text::CaretAffinity::Downstream);
+            let (next, next_aff) = self.text.move_visual_cursor_with_affinity(
+                &leaf.content,
+                &spec,
+                &span_specs,
+                Some(geom.content_width),
+                current,
+                current_aff,
+                matches!(key, Key::ArrowRight),
+            );
+            self.editor
+                .move_caret_to(node, len, current, next, shift, false);
+            self.editor.caret_affinity.insert(node, next_aff);
+            self.scene.mark_geometry_dirty();
+            return true;
+        }
         if matches!(key, Key::ArrowUp | Key::ArrowDown) {
             let Some(leaf) = self.scene.leaf_texts.get(node).cloned() else {
                 return false;

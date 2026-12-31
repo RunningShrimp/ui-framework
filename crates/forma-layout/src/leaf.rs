@@ -244,6 +244,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use alloc::borrow::ToOwned;
 
     #[test]
     fn bridge_round_trips_text_and_measurement() {

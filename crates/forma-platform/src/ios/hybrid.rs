@@ -1,8 +1,14 @@
-//! iOS `CVMetalTextureCache` / `WKWebView` hybrid native view host
+//! iOS `UIView` / `WKWebView` / `CVMetalTextureCache` hybrid native view host
 //! (`SPEC-V4-06-R1`, `PENDING-HARDWARE-IOS-SIM`).
 //!
 //! Deliberately zero `objc2` dependency (matches `ios/ffi.rs`): live CoreVideo and exact typed
 //! `objc_msgSend` runtime bindings live inside `ios/ffi.rs` (`#[cfg(target_os = "ios")]`).
+//! Until a live [`IosHybridHostBridge`] is attached, operations honestly return
+//! [`FormaError::CapabilityDenied`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use forma_kernel::{
     FormaError, HybridSurfaceHost, NativeViewId, NativeViewSlot, Rect, validate_native_view_slot,
@@ -12,6 +18,46 @@ use forma_runtime::capability_denied;
 use crate::hybrid::resolve_native_geometry;
 
 const EXT: &str = "hybrid.ios";
+
+/// Native UIKit view backing class mounted into `FormaMetalView`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IosNativeViewKind {
+    /// UIKit `UIView` container/overlay.
+    #[default]
+    UiView = 0,
+    /// `WebKit.WKWebView` container.
+    WkWebView = 1,
+}
+
+/// Callback bridge implemented by Swift (`FormaHybridSurfaceHost` / `FormaUIKitHybridBackend`).
+pub trait IosHybridHostBridge: Send + Sync {
+    /// Create and mount a native UIKit view for `view_id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the Swift host bridge rejects or fails to insert the view.
+    fn create_view(
+        &self,
+        view_id: NativeViewId,
+        kind: IosNativeViewKind,
+        geom: &IosHybridGeometry,
+    ) -> Result<(), FormaError>;
+
+    /// Update container/content frames, corner clipping, Z-position, and visibility for `view_id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the Swift host bridge rejects or fails to update the view.
+    fn update_view(
+        &self,
+        view_id: NativeViewId,
+        geom: &IosHybridGeometry,
+    ) -> Result<(), FormaError>;
+
+    /// Remove and release the native UIKit view backing `view_id`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the Swift host bridge rejects or fails to remove the view.
+    fn destroy_view(&self, view_id: NativeViewId) -> Result<(), FormaError>;
+}
 
 /// Resolved iOS `CALayer` / `CVMetalTextureCache` geometry descriptor.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,18 +108,58 @@ pub fn resolve_ios_hybrid_geometry(slot: &NativeViewSlot) -> IosHybridGeometry {
     }
 }
 
-/// iOS `HybridSurfaceHost` backed by `CVMetalTextureCache` and pure C ObjC runtime.
-#[derive(Debug, Default)]
+/// iOS `HybridSurfaceHost` dispatching real UIKit/`WKWebView` host bridge callbacks.
+#[derive(Default)]
 pub struct IosHybridSurfaceHost {
-    metal_device_attached: bool,
-    views: std::collections::BTreeMap<NativeViewId, IosHybridGeometry>,
+    view_kind: IosNativeViewKind,
+    host_bridge: Option<Arc<dyn IosHybridHostBridge>>,
+    views: BTreeMap<NativeViewId, IosHybridGeometry>,
+}
+
+impl fmt::Debug for IosHybridSurfaceHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IosHybridSurfaceHost")
+            .field("view_kind", &self.view_kind)
+            .field("host_bridge_attached", &self.host_bridge.is_some())
+            .field("views", &self.views)
+            .finish()
+    }
 }
 
 impl IosHybridSurfaceHost {
-    /// Construct an iOS hybrid host (Metal device / UIView container initially detached).
+    /// Construct an iOS hybrid host (UIKit host bridge initially detached, default `UiView`).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Select the native UIKit backing class for subsequent mounts.
+    #[must_use]
+    pub const fn with_view_kind(mut self, kind: IosNativeViewKind) -> Self {
+        self.view_kind = kind;
+        self
+    }
+
+    /// Attach a live Swift/UIKit host bridge for create/update/destroy dispatch.
+    pub fn attach_host_bridge(&mut self, bridge: Arc<dyn IosHybridHostBridge>) {
+        self.host_bridge = Some(bridge);
+    }
+
+    /// Detach the Swift/UIKit host bridge (subsequent mutations return `CapabilityDenied`).
+    pub fn detach_host_bridge(&mut self) {
+        self.host_bridge = None;
+    }
+
+    /// Whether a Swift/UIKit host bridge is currently attached.
+    #[must_use]
+    pub fn host_bridge_attached(&self) -> bool {
+        self.host_bridge.is_some()
+    }
+
+    /// Read the resolved geometry recorded for `view_id`.
+    #[must_use]
+    pub fn geometry_for(&self, view_id: NativeViewId) -> Option<IosHybridGeometry> {
+        self.views.get(&view_id).cloned()
     }
 
     /// Whether `WebKit.framework` and CoreVideo Metal cache symbols are available.
@@ -88,25 +174,22 @@ impl IosHybridSurfaceHost {
             false
         }
     }
-
-    /// Whether a Metal device is attached for zero-copy `CVMetalTextureCache` import.
-    #[must_use]
-    pub const fn metal_device_attached(&self) -> bool {
-        self.metal_device_attached
-    }
 }
 
 impl HybridSurfaceHost for IosHybridSurfaceHost {
     fn mount(&mut self, slot: &NativeViewSlot) -> Result<(), FormaError> {
         validate_native_view_slot(slot)?;
-        if !self.metal_device_attached || !self.runtime_available() {
-            return Err(capability_denied(
-                EXT,
-                "PENDING-HARDWARE-IOS-SIM: CVMetalTextureCache/WKWebView requires iOS target, WebKit.framework, and Metal device",
-            ));
+        if self.views.contains_key(&slot.view_id) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("iOS native view already mounted"),
+            });
         }
-        self.views
-            .insert(slot.view_id, resolve_ios_hybrid_geometry(slot));
+        let Some(bridge) = self.host_bridge.as_ref() else {
+            return Err(capability_denied(EXT, "iOS host bridge not attached"));
+        };
+        let geom = resolve_ios_hybrid_geometry(slot);
+        bridge.create_view(slot.view_id, self.view_kind, &geom)?;
+        self.views.insert(slot.view_id, geom);
         Ok(())
     }
 
@@ -115,18 +198,24 @@ impl HybridSurfaceHost for IosHybridSurfaceHost {
         if !self.views.contains_key(&slot.view_id) {
             return Err(FormaError::StaleNode);
         }
-        if !self.metal_device_attached {
-            return Err(capability_denied(EXT, "iOS Metal device not attached"));
-        }
-        self.views
-            .insert(slot.view_id, resolve_ios_hybrid_geometry(slot));
+        let Some(bridge) = self.host_bridge.as_ref() else {
+            return Err(capability_denied(EXT, "iOS host bridge not attached"));
+        };
+        let geom = resolve_ios_hybrid_geometry(slot);
+        bridge.update_view(slot.view_id, &geom)?;
+        self.views.insert(slot.view_id, geom);
         Ok(())
     }
 
     fn unmount(&mut self, view_id: NativeViewId) -> Result<(), FormaError> {
-        if view_id.generation == 0 || self.views.remove(&view_id).is_none() {
+        if view_id.generation == 0 || !self.views.contains_key(&view_id) {
             return Err(FormaError::StaleNode);
         }
+        let Some(bridge) = self.host_bridge.as_ref() else {
+            return Err(capability_denied(EXT, "iOS host bridge not attached"));
+        };
+        bridge.destroy_view(view_id)?;
+        let _ = self.views.remove(&view_id);
         Ok(())
     }
 }
@@ -166,10 +255,177 @@ mod tests {
         assert_eq!(geom.visible_frame.y, 50.0);
         assert_eq!(geom.content_offset, (0.0, -38.0));
         assert_eq!(geom.corner_radius, 16.0);
-        assert!(!host.metal_device_attached());
+        assert!(!host.host_bridge_attached());
         assert!(matches!(
             host.mount(&slot),
             Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.ios"
         ));
+    }
+
+    type IosCall = (String, NativeViewId, Option<IosNativeViewKind>, f32);
+
+    #[derive(Default)]
+    struct RecordingIosBridge {
+        calls: std::sync::Mutex<Vec<IosCall>>,
+        fail_next: std::sync::Mutex<Option<FormaError>>,
+    }
+
+    impl IosHybridHostBridge for RecordingIosBridge {
+        fn create_view(
+            &self,
+            view_id: NativeViewId,
+            kind: IosNativeViewKind,
+            geom: &IosHybridGeometry,
+        ) -> Result<(), FormaError> {
+            if let Some(err) = self.fail_next.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.calls.lock().unwrap().push((
+                String::from("create"),
+                view_id,
+                Some(kind),
+                geom.z_position,
+            ));
+            Ok(())
+        }
+
+        fn update_view(
+            &self,
+            view_id: NativeViewId,
+            geom: &IosHybridGeometry,
+        ) -> Result<(), FormaError> {
+            if let Some(err) = self.fail_next.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.calls.lock().unwrap().push((
+                String::from("update"),
+                view_id,
+                None,
+                geom.z_position,
+            ));
+            Ok(())
+        }
+
+        fn destroy_view(&self, view_id: NativeViewId) -> Result<(), FormaError> {
+            if let Some(err) = self.fail_next.lock().unwrap().take() {
+                return Err(err);
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((String::from("destroy"), view_id, None, 0.0));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ios_hybrid_invokes_swift_create_update_destroy_callbacks_and_rejects_detached() {
+        let mut host = IosHybridSurfaceHost::new().with_view_kind(IosNativeViewKind::WkWebView);
+        let slot = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 1,
+                generation: 2,
+            },
+            rect: Rect {
+                x: 8.0,
+                y: 12.0,
+                width: 180.0,
+                height: 120.0,
+            },
+            clip_radius: 16.0,
+            clip_rect: None,
+            z_order: 4,
+            occluding_rects: Vec::new(),
+        };
+
+        assert!(matches!(
+            host.mount(&slot),
+            Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.ios"
+        ));
+        assert_eq!(host.geometry_for(slot.view_id), None);
+        assert!(matches!(
+            host.unmount(NativeViewId {
+                index: 1,
+                generation: 0,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            host.sync_geometry(&slot),
+            Err(FormaError::StaleNode)
+        ));
+
+        let bridge = std::sync::Arc::new(RecordingIosBridge::default());
+        host.attach_host_bridge(bridge.clone());
+        assert!(host.host_bridge_attached());
+
+        host.mount(&slot).unwrap();
+        assert_eq!(host.geometry_for(slot.view_id).unwrap().z_position, 4.0);
+        assert!(matches!(
+            host.mount(&slot),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // Update failure preserves prior geometry.
+        *bridge.fail_next.lock().unwrap() = Some(FormaError::InvalidOperation {
+            reason: String::from("update failed"),
+        });
+        assert!(
+            host.sync_geometry(&NativeViewSlot {
+                z_order: 10,
+                ..slot.clone()
+            })
+            .is_err()
+        );
+        assert_eq!(host.geometry_for(slot.view_id).unwrap().z_position, 4.0);
+
+        host.sync_geometry(&NativeViewSlot {
+            z_order: 10,
+            ..slot.clone()
+        })
+        .unwrap();
+        assert_eq!(host.geometry_for(slot.view_id).unwrap().z_position, 10.0);
+
+        // Destroy failure retains view.
+        *bridge.fail_next.lock().unwrap() = Some(FormaError::InvalidOperation {
+            reason: String::from("destroy failed"),
+        });
+        assert!(host.unmount(slot.view_id).is_err());
+        assert!(host.geometry_for(slot.view_id).is_some());
+
+        // Detach rejects unmount of live view.
+        host.detach_host_bridge();
+        assert!(!host.host_bridge_attached());
+        assert!(matches!(
+            host.unmount(slot.view_id),
+            Err(FormaError::CapabilityDenied { extension, .. }) if extension == "hybrid.ios"
+        ));
+        assert!(host.geometry_for(slot.view_id).is_some());
+
+        host.attach_host_bridge(bridge.clone());
+        host.unmount(slot.view_id).unwrap();
+        assert_eq!(host.geometry_for(slot.view_id), None);
+
+        // Default UiView path works too.
+        let mut ui_host = IosHybridSurfaceHost::new();
+        ui_host.attach_host_bridge(bridge.clone());
+        let ui_slot = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 1,
+            },
+            ..slot
+        };
+        ui_host.mount(&ui_slot).unwrap();
+
+        let calls = bridge.calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "create");
+        assert_eq!(calls[0].2, Some(IosNativeViewKind::WkWebView));
+        assert_eq!(calls[1].0, "update");
+        assert_eq!(calls[1].3, 10.0);
+        assert_eq!(calls[2].0, "destroy");
+        assert_eq!(calls[3].0, "create");
+        assert_eq!(calls[3].2, Some(IosNativeViewKind::UiView));
     }
 }

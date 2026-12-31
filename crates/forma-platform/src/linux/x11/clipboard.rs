@@ -54,18 +54,108 @@ impl ClipboardAtoms {
     }
 }
 
+/// Shared encoded selection payload reused by both `X11ClipboardState` and `XdndSourceState`.
 #[derive(Clone, Debug)]
-struct X11OwnedClipboard {
-    payload: ClipboardPayload,
-    png: Option<Vec<u8>>,
-    bmp: Option<Vec<u8>>,
-    uri_list: Option<Vec<u8>>,
+pub(super) struct EncodedX11Selection {
+    pub(super) payload: ClipboardPayload,
+    pub(super) png: Option<Vec<u8>>,
+    pub(super) bmp: Option<Vec<u8>>,
+    pub(super) uri_list: Option<Vec<u8>>,
+}
+
+impl EncodedX11Selection {
+    pub(super) fn encode(payload: &ClipboardPayload) -> Result<Self, FormaError> {
+        let (png, bmp) = match payload.image_rgba.as_ref() {
+            Some(img) => {
+                let png = match encode_png_rgba(img) {
+                    Ok(bytes) => Some(bytes),
+                    Err(FormaError::CapabilityDenied { .. }) => None,
+                    Err(err) => return Err(err),
+                };
+                let bmp = Some(encode_bmp_rgba32(img)?);
+                (png, bmp)
+            }
+            None => (None, None),
+        };
+        let uri_list = if payload.file_uris.is_empty() {
+            None
+        } else {
+            Some(encode_uri_list(&payload.file_uris)?)
+        };
+        Ok(Self {
+            payload: payload.clone(),
+            png,
+            bmp,
+            uri_list,
+        })
+    }
+
+    pub(super) fn offered_atoms(
+        &self,
+        utf8: u32,
+        html: u32,
+        png: u32,
+        bmp: u32,
+        uri: u32,
+    ) -> Vec<u32> {
+        let mut list = Vec::new();
+        if self.payload.plain_text.is_some() {
+            list.push(utf8);
+        }
+        if self.payload.html.is_some() {
+            list.push(html);
+        }
+        if self.png.is_some() {
+            list.push(png);
+        }
+        if self.bmp.is_some() {
+            list.push(bmp);
+        }
+        if self.uri_list.is_some() {
+            list.push(uri);
+        }
+        list
+    }
+
+    pub(super) fn bytes_for_atom(
+        &self,
+        target: u32,
+        utf8: u32,
+        html: u32,
+        png: u32,
+        bmp: u32,
+        uri: u32,
+    ) -> Option<(&[u8], usize)> {
+        if target == utf8 || target == ATOM_STRING {
+            self.payload
+                .plain_text
+                .as_deref()
+                .map(|s| (s.as_bytes(), MAX_CLIPBOARD_BYTES))
+        } else if target == html {
+            self.payload
+                .html
+                .as_deref()
+                .map(|s| (s.as_bytes(), MAX_CLIPBOARD_HTML_WIRE_BYTES))
+        } else if target == png {
+            self.png
+                .as_deref()
+                .map(|b| (b, MAX_CLIPBOARD_IMAGE_WIRE_BYTES))
+        } else if target == bmp {
+            self.bmp
+                .as_deref()
+                .map(|b| (b, MAX_CLIPBOARD_IMAGE_WIRE_BYTES))
+        } else if target == uri {
+            self.uri_list.as_deref().map(|b| (b, MAX_CLIPBOARD_BYTES))
+        } else {
+            None
+        }
+    }
 }
 
 /// Pure-Rust owner buffer for X11 `CLIPBOARD` selection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct X11ClipboardState {
-    owned: Option<X11OwnedClipboard>,
+    owned: Option<EncodedX11Selection>,
 }
 
 impl X11ClipboardState {
@@ -100,30 +190,9 @@ impl X11ClipboardState {
         payload: &ClipboardPayload,
     ) -> Result<(), FormaError> {
         guard_clipboard_payload_write(authorized, payload)?;
-        let (png, bmp) = match payload.image_rgba.as_ref() {
-            Some(img) => {
-                let png = match encode_png_rgba(img) {
-                    Ok(bytes) => Some(bytes),
-                    Err(FormaError::CapabilityDenied { .. }) => None,
-                    Err(err) => return Err(err),
-                };
-                let bmp = Some(encode_bmp_rgba32(img)?);
-                (png, bmp)
-            }
-            None => (None, None),
-        };
-        let uri_list = if payload.file_uris.is_empty() {
-            None
-        } else {
-            Some(encode_uri_list(&payload.file_uris)?)
-        };
+        let encoded = EncodedX11Selection::encode(payload)?;
         conn.set_selection_owner(owner_window, atoms.clipboard, 0)?;
-        self.owned = Some(X11OwnedClipboard {
-            payload: payload.clone(),
-            png,
-            bmp,
-            uri_list,
-        });
+        self.owned = Some(encoded);
         Ok(())
     }
 
@@ -417,7 +486,7 @@ impl X11ClipboardState {
         let mut result_prop: Option<u32> = None;
 
         while Instant::now() < deadline {
-            conn.drain_available_nonblocking();
+            conn.drain_available_nonblocking()?;
             while let Some(pkt) = conn.pop_event() {
                 let code = pkt[0] & 0x7F;
                 if code == EV_SELECTION_NOTIFY {

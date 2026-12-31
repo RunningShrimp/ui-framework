@@ -783,6 +783,22 @@ impl VirtualWindowState {
             .saturating_add(self.free_slots.len())
     }
 
+    /// Returns all handles currently tracked in `active_slots` and `free_slots`.
+    #[must_use]
+    pub fn slot_handles(&self) -> Vec<NodeId> {
+        let mut out = Vec::with_capacity(self.active_slots.len() + self.free_slots.len());
+        out.extend(self.active_slots.iter().map(|slot| slot.node));
+        out.extend(self.free_slots.iter().copied());
+        out
+    }
+
+    /// Drops dead handles rejected by `is_live` from both `active_slots` and `free_slots`
+    /// so freed arena `NodeId`s are never moved into `free_slots` or reissued.
+    pub fn prune_slots(&mut self, mut is_live: impl FnMut(NodeId) -> bool) {
+        self.active_slots.retain(|slot| is_live(slot.node));
+        self.free_slots.retain(|&node| is_live(node));
+    }
+
     /// Looks up the active `NodeId` currently assigned to `item_index` in `O(log W)`.
     #[must_use]
     pub fn slot_of(&self, item_index: usize) -> Option<NodeId> {
@@ -1109,6 +1125,7 @@ mod tests {
 
         // 500-step scroll mix (forward, backward, large jumps) with timing & slot pool ceiling.
         let max_s = vw.max_scroll();
+        #[cfg(feature = "std")]
         let mut max_frame_ms = 0.0_f64;
         for step in 0..500_usize {
             let offset = match step % 5 {
@@ -1118,14 +1135,18 @@ mod tests {
                 3 => ((step as f32) * 0.002) * max_s,
                 _ => ((step as f32) * 12.0).min(max_s),
             };
+            #[cfg(feature = "std")]
             let t0 = std::time::Instant::now();
             vw.set_scroll_offset(offset);
             let win = vw.window();
             let _slots = vw.reconcile_slots();
             let _sticky = vw.sticky_header_y(0, Some(50), 32.0);
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if elapsed_ms > max_frame_ms {
-                max_frame_ms = elapsed_ms;
+            #[cfg(feature = "std")]
+            {
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if elapsed_ms > max_frame_ms {
+                    max_frame_ms = elapsed_ms;
+                }
             }
             assert_eq!(vw.active_slot_count(), win.end - win.start);
             assert!(
@@ -1134,12 +1155,12 @@ mod tests {
                 vw.allocated_slot_count()
             );
         }
-        #[cfg(not(debug_assertions))]
+        #[cfg(all(feature = "std", not(debug_assertions)))]
         assert!(
             max_frame_ms <= 1.0,
             "release 100k variable-height scroll frame exceeded 1.0 ms: max={max_frame_ms:.4} ms"
         );
-        #[cfg(debug_assertions)]
+        #[cfg(all(feature = "std", debug_assertions))]
         assert!(
             max_frame_ms <= 10.0,
             "debug 100k variable-height scroll frame exceeded 10.0 ms sanity ceiling: max={max_frame_ms:.4} ms"
@@ -1190,5 +1211,30 @@ mod tests {
         assert_eq!(vw.active_slot_count(), 0);
         assert!(vw.heights.is_none());
         assert!(vw.reconcile_slots().is_empty());
+    }
+
+    #[test]
+    fn prune_slots_drops_dead_active_and_free_handles() {
+        let mut vw = VirtualWindowState::new(20, 20.0, 60.0).with_overscan(0);
+        let initial = vw.reconcile_slots_with(|idx| NodeId {
+            index: idx as u32 + 1,
+            generation: 1,
+        });
+        assert_eq!(initial.len(), 3);
+        let kept_active = initial[0].node;
+        let dead_active = initial[1].node;
+        let dead_free = initial[2].node;
+        // Shrink viewport so row 2 moves into free_slots while rows 0..2 stay active.
+        vw.set_viewport_height(40.0);
+        let _ = vw.reconcile_slots_with(|idx| NodeId {
+            index: idx as u32 + 100,
+            generation: 2,
+        });
+        assert_eq!(vw.active_slot_count(), 2);
+        assert_eq!(vw.free_slot_count(), 1);
+        vw.prune_slots(|n| n != dead_active && n != dead_free);
+        assert_eq!(vw.slot_handles(), vec![kept_active]);
+        assert_eq!(vw.active_slot_count(), 1);
+        assert_eq!(vw.free_slot_count(), 0);
     }
 }

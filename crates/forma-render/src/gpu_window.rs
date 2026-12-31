@@ -377,6 +377,8 @@ pub enum GpuSurfaceSource {
         display_ptr: u64,
         /// X11 Window ID。
         window_id: u64,
+        /// X11 screen index (non-negative; e.g. from `xcb_connect(..., &mut screen)`).
+        screen: i32,
     },
     /// HarmonyOS `OHNativeWindow` / `OH_ArkUI_SurfaceHolder` 导出指针。
     OhosNativeWindow {
@@ -414,7 +416,11 @@ impl GpuSurfaceSource {
             Self::X11Window {
                 display_ptr,
                 window_id,
-            } => ("X11Window", display_ptr != 0 && window_id != 0),
+                screen,
+            } => (
+                "X11Window",
+                display_ptr != 0 && window_id != 0 && screen >= 0,
+            ),
             Self::OhosNativeWindow { native_window_ptr } => {
                 ("OhosNativeWindow", native_window_ptr != 0)
             }
@@ -540,34 +546,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_samp: sampler;
 
-fn srgb_to_linear_ch(c: f32) -> f32 {
-    let a = abs(c);
-    let v = select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045);
-    return select(v, -v, c < 0.0);
-}
-
-fn linear_to_srgb_ch(c: f32) -> f32 {
-    let a = abs(c);
-    let v = select(1.055 * pow(a, 1.0 / 2.4) - 0.055, a * 12.92, a <= 0.0031308);
-    return select(v, -v, c < 0.0);
-}
-
-fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
-}
-
-fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
-}
-
-fn linear_srgb_to_linear_p3(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        0.8224621 * rgb.x + 0.1775380 * rgb.y,
-        0.0331941 * rgb.x + 0.9668058 * rgb.y,
-        0.0170827 * rgb.x + 0.0723974 * rgb.y + 0.9105199 * rgb.z,
-    );
-}
-
 @fragment
 fn fs_passthrough(in: VsOut) -> @location(0) vec4<f32> {
     return textureSample(src_tex, src_samp, in.uv);
@@ -618,9 +596,10 @@ impl PresentBlitPipeline {
             BlitTransferMode::SrgbToDisplayP3Encoded => "fs_srgb_to_p3",
             BlitTransferMode::SrgbToExtendedLinearP3 => "fs_srgb_to_linear_p3",
         };
+        let blit_source = format!("{}\n{}", crate::common::COLOR_MATH_WGSL, PRESENT_BLIT_WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forma-present-blit-shader"),
-            source: wgpu::ShaderSource::Wgsl(PRESENT_BLIT_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(blit_source.into()),
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("forma-present-blit-sampler"),
@@ -1037,9 +1016,15 @@ fn map_surface_target(
         GpuSurfaceSource::X11Window {
             display_ptr,
             window_id,
+            screen,
         } => {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             {
+                if screen < 0 {
+                    return Err(denied(format!(
+                        "{platform_name} screen index must be non-negative: {screen}"
+                    )));
+                }
                 let connection =
                     core::ptr::NonNull::new(display_ptr as usize as *mut core::ffi::c_void)
                         .ok_or_else(|| denied(format!("{platform_name} display handle is null")))?;
@@ -1052,7 +1037,7 @@ fn map_surface_target(
                     .ok_or_else(|| denied(format!("{platform_name} window id is zero")))?;
                 Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(
-                        wgpu::rwh::XcbDisplayHandle::new(Some(connection), 0),
+                        wgpu::rwh::XcbDisplayHandle::new(Some(connection), screen),
                     )),
                     raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(
                         wgpu::rwh::XcbWindowHandle::new(window_nz),
@@ -1061,7 +1046,7 @@ fn map_surface_target(
             }
             #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             {
-                let _ = (display_ptr, window_id);
+                let _ = (display_ptr, window_id, screen);
                 Err(denied(format!(
                     "{platform_name} surface bridge is not compiled on this target OS"
                 )))
@@ -1267,8 +1252,8 @@ impl GpuWindowBackend {
     /// - [`GpuSurfaceSource::Win32Hwnd`]: `hwnd` 与非零 `hinstance` 标识当前进程存活的 Win32 窗口句柄。
     /// - [`GpuSurfaceSource::WaylandSurface`]: `display_ptr` 与 `surface_ptr` 分别指向存活的
     ///   `wl_display` 与 `wl_surface`。
-    /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向 screen `0` 上存活的 `xcb_connection_t`,
-    ///   `window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
+    /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向存活的 `xcb_connection_t`,
+    ///   `screen` 为非负 X11 screen 索引,`window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
     /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
@@ -1714,6 +1699,8 @@ impl GpuWindowBackend {
             &self.queue,
             w,
             h,
+            wgpu::TextureFormat::Rgba8Unorm,
+            None,
             &mut self.fonts,
             &mut self.image_cache,
             &mut self.missing_font_count,
@@ -1728,7 +1715,6 @@ impl GpuWindowBackend {
             "forma-gpu-window-frame-enc",
             &mut counters,
         );
-        let overlay_snapshot = self.blur.overlay_pool.clone();
         let mut blur_slot = 0usize;
         let mut comp_slot = 0usize;
         counters.encoded_blurs_per_frame = self.blur.encode_all(
@@ -1736,11 +1722,12 @@ impl GpuWindowBackend {
             &self.queue,
             &mut encoder,
             &texture,
-            &overlay_snapshot,
             &plan.ops,
             dirty_rect,
             &mut blur_slot,
             &mut comp_slot,
+            None,
+            None,
         );
         encode_present_to_surface(
             &mut encoder,
@@ -1778,6 +1765,14 @@ impl GpuWindowBackend {
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
+        if self.config.width == 0 || self.config.height == 0 {
+            self.last_frame_counters = crate::gpu::GpuFrameCounters::default();
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        }
         let start = std::time::Instant::now();
         // Acquire before allocating offscreen or rasterizing so occluded/timeout frames burn zero GPU work.
         let Some(frame_tex) = self.acquire_presentable()? else {
@@ -1802,6 +1797,14 @@ impl GpuWindowBackend {
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let (w, h) = (self.config.width, self.config.height);
+        if w == 0 || h == 0 {
+            self.last_frame_counters = crate::gpu::GpuFrameCounters::default();
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+                gpu_time_ns: 0,
+            });
+        }
         let offscreen_ready = matches!(
             self.offscreen.as_ref(),
             Some(t) if t.width() == w && t.height() == h
@@ -1898,6 +1901,8 @@ impl GpuWindowBackend {
         let mut counters = crate::gpu::GpuFrameCounters::default();
         {
             use vello::peniko::Color;
+            self.image_cache
+                .preserve_atlas_if_patchless(&mut self.scene);
             let mut renderer = self
                 .renderer
                 .lock()
@@ -1905,8 +1910,6 @@ impl GpuWindowBackend {
                     extension: String::from("render-gpu-window"),
                     reason: String::from("renderer 锁中毒"),
                 })?;
-            self.image_cache
-                .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
             crate::gpu::render_to_texture_counted(
                 &mut renderer,
                 &self.device,
@@ -1977,9 +1980,11 @@ impl GpuWindowBackend {
         )
     }
 
-    /// 重配置交换链尺寸并失效持久离屏(M6b)；零尺寸（窗口最小化）时安全跳过配置。
+    /// 重配置交换链尺寸并失效持久离屏(M6b)；零尺寸（窗口最小化）时清除瞬态缓存并跳过零尺寸配置。
     pub fn resize(&mut self, width: u16, height: u16) {
         if width == 0 || height == 0 {
+            self.damage_offscreen = None;
+            self.blur.clear_pool();
             return;
         }
         self.config.width = u32::from(width);
@@ -2347,6 +2352,7 @@ mod tests {
             GpuSurfaceSource::X11Window {
                 display_ptr: 0,
                 window_id: 0,
+                screen: 0,
             },
             GpuSurfaceSource::OhosNativeWindow {
                 native_window_ptr: 0,
@@ -2376,6 +2382,7 @@ mod tests {
             GpuSurfaceSource::X11Window {
                 display_ptr: 0x1000,
                 window_id: 0x42,
+                screen: 1,
             },
             "X11Window",
         );
@@ -2386,7 +2393,7 @@ mod tests {
                     raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(disp)),
                     raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(win),
                 } => {
-                    assert_eq!(disp.screen, 0);
+                    assert_eq!(disp.screen, 1);
                     assert_eq!(disp.connection.map(|p| p.as_ptr() as usize), Some(0x1000));
                     assert_eq!(win.window.get(), 0x42);
                     assert_eq!(win.visual_id, None);
@@ -2397,14 +2404,22 @@ mod tests {
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0,
                     window_id: 0x42,
+                    screen: 0,
                 },
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0x1000,
                     window_id: 0,
+                    screen: 0,
                 },
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0x1000,
                     window_id: u64::from(u32::MAX) + 1,
+                    screen: 0,
+                },
+                GpuSurfaceSource::X11Window {
+                    display_ptr: 0x1000,
+                    window_id: 0x42,
+                    screen: -1,
                 },
             ] {
                 assert!(matches!(
@@ -2775,33 +2790,10 @@ mod tests {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().unwrap().unwrap();
         let data = slice.get_mapped_range();
-        let f16_to_f32 = |bits: u16| -> f32 {
-            let sign = u32::from((bits >> 15) & 1);
-            let exp = u32::from((bits >> 10) & 0x1f);
-            let mant = u32::from(bits & 0x03ff);
-            let f_bits = if exp == 0 {
-                if mant == 0 {
-                    sign << 31
-                } else {
-                    let mut m = mant;
-                    let mut e = 127i32 - 14;
-                    while (m & 0x0400) == 0 {
-                        m <<= 1;
-                        e -= 1;
-                    }
-                    (sign << 31) | ((e as u32) << 23) | ((m & 0x03ff) << 13)
-                }
-            } else if exp == 0x1f {
-                (sign << 31) | (0xff << 23) | (mant << 13)
-            } else {
-                (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13)
-            };
-            f32::from_bits(f_bits)
-        };
-        let r = f16_to_f32(u16::from_le_bytes([data[0], data[1]]));
-        let g = f16_to_f32(u16::from_le_bytes([data[2], data[3]]));
-        let b = f16_to_f32(u16::from_le_bytes([data[4], data[5]]));
-        let a = f16_to_f32(u16::from_le_bytes([data[6], data[7]]));
+        let r = crate::common::f16_to_f32(u16::from_le_bytes([data[0], data[1]]));
+        let g = crate::common::f16_to_f32(u16::from_le_bytes([data[2], data[3]]));
+        let b = crate::common::f16_to_f32(u16::from_le_bytes([data[4], data[5]]));
+        let a = crate::common::f16_to_f32(u16::from_le_bytes([data[6], data[7]]));
         drop(data);
         hdr_staging.unmap();
         assert!((r - 0.822_462_1).abs() < 0.02, "r={r}");

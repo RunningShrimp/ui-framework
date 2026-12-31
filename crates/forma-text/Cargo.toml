@@ -26,7 +26,7 @@ embedded-cjk-font = []
 forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 # 说明:parley 0.14 的 complex-scripts 需显式开启(否则 ICU 缺 CJ 词典,告警 NotoSans 分词缺失)。
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
-ttf-parser = "0.25"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts"] }
 unicode-segmentation = "1.14"
 
 [lints]

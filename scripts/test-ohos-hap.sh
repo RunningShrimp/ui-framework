@@ -1609,9 +1609,40 @@ if ! echo "$HILOG_OUT" | grep -q 'DLSYM_SUMMARY ok=5/5'; then
   echo "ERROR: missing DLSYM_SUMMARY ok=5/5 in hilog" >&2
   exit 1
 fi
-if ! echo "$HILOG_OUT" | grep -q 'FORMA_TEST_RESULT passed=26 failed=0'; then
-  echo "ERROR: missing FORMA_TEST_RESULT passed=26 failed=0 in hilog" >&2
+MIN_PASSED=26
+NORM_HILOG="$(printf '%s\n' "$HILOG_OUT" | tr -d '\r')"
+RESULT_LINES="$(grep 'FORMA_TEST_RESULT' <<< "$NORM_HILOG" || true)"
+if [[ -z "$RESULT_LINES" ]]; then
+  echo "ERROR: missing FORMA_TEST_RESULT line in hilog" >&2
+  exit 1
+fi
+RESULT_RE='FORMA_TEST_RESULT[[:space:]]+passed=([0-9]+)[[:space:]]+failed=([0-9]+)([[:space:]]|$)'
+PASSED_COUNT=""
+while IFS= read -r result_line; do
+  [[ -n "$result_line" ]] || continue
+  if [[ ! "$result_line" =~ $RESULT_RE ]]; then
+    echo "ERROR: malformed FORMA_TEST_RESULT line: $result_line" >&2
+    exit 1
+  fi
+  line_passed="${BASH_REMATCH[1]}"
+  line_failed="${BASH_REMATCH[2]}"
+  trimmed_passed="${line_passed#"${line_passed%%[!0]*}"}"
+  [[ -n "$trimmed_passed" ]] || trimmed_passed="0"
+  # Reject >9 digits after stripping leading zeros to avoid Bash 3.2 64-bit wrap.
+  if (( ${#trimmed_passed} > 9 )); then
+    echo "ERROR: FORMA_TEST_RESULT passed count exceeds 9 digits: $line_passed" >&2
+    exit 1
+  fi
+  if [[ ! "$line_failed" =~ ^0+$ ]] || (( 10#$trimmed_passed < MIN_PASSED )); then
+    echo "ERROR: FORMA_TEST_RESULT check failed (passed=${line_passed}, failed=${line_failed}, expected passed>=${MIN_PASSED} and failed==0)" >&2
+    exit 1
+  fi
+  PASSED_COUNT="$((10#$trimmed_passed))"
+done <<< "$RESULT_LINES"
+# Reject any non-zero failed= marker anywhere in hilog without grep -q SIGPIPE fail-open.
+if grep -E '(^|[^[:alnum:]_])failed=0*[1-9][0-9]*([^0-9]|$)' <<< "$NORM_HILOG" >/dev/null; then
+  echo "ERROR: unexpected non-zero failed= count detected in hilog" >&2
   exit 1
 fi
 
-echo "PASS: HarmonyOS NEXT AppSpawn signed .hap verification succeeded (5/5 dlsym, 26 passed; 0 failed)."
+echo "PASS: HarmonyOS NEXT AppSpawn signed .hap verification succeeded (5/5 dlsym, ${PASSED_COUNT} passed; 0 failed)."

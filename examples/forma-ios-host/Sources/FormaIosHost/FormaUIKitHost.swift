@@ -1,6 +1,158 @@
 #if canImport(UIKit)
 import QuartzCore
 import UIKit
+import UniformTypeIdentifiers
+#if canImport(WebKit)
+import WebKit
+#endif
+
+/// `UIPasteboard.general` implementation keeping plain text, HTML, and file URLs co-resident.
+@MainActor
+final class FormaUIKitPasteboardBackend: FormaPasteboardBackend {
+    func readPayload() -> FormaClipboardPayload {
+        let pb = UIPasteboard.general
+        let plain = pb.string
+        let html: String?
+        if let data = pb.data(forPasteboardType: UTType.html.identifier) {
+            html = String(data: data, encoding: .utf8)
+        } else {
+            html = pb.value(forPasteboardType: UTType.html.identifier) as? String
+        }
+        let urls = Array((pb.urls ?? []).prefix(FormaClipboardPayload.maxFileUrls))
+        return FormaClipboardPayload(plainText: plain, html: html, fileUrls: urls)
+    }
+
+    func writePayload(_ payload: FormaClipboardPayload) {
+        let pb = UIPasteboard.general
+        if payload.isEmpty {
+            pb.items = []
+            return
+        }
+        var item: [String: Any] = [:]
+        if let plain = payload.plainText {
+            item[UTType.utf8PlainText.identifier] = plain
+        }
+        if let html = payload.html {
+            item[UTType.html.identifier] = Data(html.utf8)
+        }
+        if let firstUrl = payload.fileUrls.first {
+            item[UTType.fileURL.identifier] = firstUrl
+        }
+        var items: [[String: Any]] = item.isEmpty ? [] : [item]
+        if payload.fileUrls.count > 1 {
+            for url in payload.fileUrls.dropFirst() {
+                items.append([UTType.fileURL.identifier: url])
+            }
+        }
+        pb.items = items
+    }
+}
+
+/// UIKit `UIView` / `WKWebView` implementation of `FormaHybridViewBackend` using two-view
+/// nested clipping so rounded content stays clipped cleanly inside scrolled clip frames.
+@MainActor
+final class FormaUIKitHybridBackend: FormaHybridViewBackend {
+    private weak var containerView: UIView?
+    private var views: [UInt64: (container: UIView, content: UIView)] = [:]
+
+    init(containerView: UIView) {
+        self.containerView = containerView
+    }
+
+    func insertNativeView(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        guard let host = containerView else {
+            throw FormaHybridHostError.hostDetached
+        }
+        if let stale = views.removeValue(forKey: viewId) {
+            stale.container.removeFromSuperview()
+        }
+        let outer = UIView(frame: Self.cgRect(geometry.visibleFrame))
+        outer.clipsToBounds = true
+        outer.layer.zPosition = CGFloat(geometry.zPosition)
+        outer.isHidden = geometry.hidden
+
+        let contentFrame = CGRect(
+            x: geometry.contentOffsetX,
+            y: geometry.contentOffsetY,
+            width: geometry.contentWidth,
+            height: geometry.contentHeight
+        )
+        let content: UIView
+        switch kind {
+        case .uiView:
+            content = UIView(frame: contentFrame)
+        case .wkWebView:
+            #if canImport(WebKit)
+            content = WKWebView(frame: contentFrame)
+            #else
+            content = UIView(frame: contentFrame)
+            #endif
+        }
+        content.layer.cornerRadius = CGFloat(geometry.cornerRadius)
+        content.clipsToBounds = true
+        outer.addSubview(content)
+
+        let clampedIndex = min(max(index, 0), host.subviews.count)
+        host.insertSubview(outer, at: clampedIndex)
+        views[viewId] = (container: outer, content: content)
+    }
+
+    func updateNativeView(
+        viewId: UInt64,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        guard let host = containerView else {
+            throw FormaHybridHostError.hostDetached
+        }
+        guard let pair = views[viewId] else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        pair.container.frame = Self.cgRect(geometry.visibleFrame)
+        pair.container.layer.zPosition = CGFloat(geometry.zPosition)
+        pair.container.isHidden = geometry.hidden
+        pair.content.frame = CGRect(
+            x: geometry.contentOffsetX,
+            y: geometry.contentOffsetY,
+            width: geometry.contentWidth,
+            height: geometry.contentHeight
+        )
+        pair.content.layer.cornerRadius = CGFloat(geometry.cornerRadius)
+        pair.content.clipsToBounds = true
+
+        let maxReorderIndex = max(0, host.subviews.count - 1)
+        let clampedIndex = min(max(index, 0), maxReorderIndex)
+        host.insertSubview(pair.container, at: clampedIndex)
+    }
+
+    func removeNativeView(viewId: UInt64) throws {
+        guard containerView != nil else {
+            throw FormaHybridHostError.hostDetached
+        }
+        guard let pair = views.removeValue(forKey: viewId) else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        pair.container.removeFromSuperview()
+    }
+
+    /// Removes every tracked subview even if `FormaHybridSurfaceHost` was already detached.
+    func removeAll() {
+        let pairs = Array(views.values)
+        views.removeAll()
+        for pair in pairs {
+            pair.container.removeFromSuperview()
+        }
+    }
+
+    private static func cgRect(_ rect: FormaRect) -> CGRect {
+        CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+}
 
 /// Weak proxy preventing a `CADisplayLink` retain cycle with `FormaMetalView`.
 @MainActor
@@ -149,10 +301,21 @@ public final class FormaMetalView: UIView, UITextInput {
 
     public let sceneId: String
     public let registry: FormaSceneRegistry
+    /// Hybrid native view coordinator retaining `mountedOrder` across transient window reparents.
+    public let hybridHost = FormaHybridSurfaceHost()
 
+    /// Pasteboard bridge wired to `UIPasteboard.general` (injectable for UIKit tests).
+    public var pasteboardBridge: FormaPasteboardBridge = FormaPasteboardBridge(
+        backend: FormaUIKitPasteboardBackend()
+    )
+
+    private lazy var hybridBackend = FormaUIKitHybridBackend(containerView: self)
     private var displayLink: CADisplayLink?
     private var traitChangeRegistration: (any UITraitChangeRegistration)?
     private var reduceMotionObserver: NSObjectProtocol?
+    private var keyboardWillChangeFrameObserver: NSObjectProtocol?
+    private var keyboardWillHideObserver: NSObjectProtocol?
+    private var didEnterBackgroundObserver: NSObjectProtocol?
     private var pointerIds: [ObjectIdentifier: UInt64] = [:]
     private var nextPointerId: UInt64 = 1
     private var lastLiveLabels: [UInt64: String] = [:]
@@ -182,10 +345,14 @@ public final class FormaMetalView: UIView, UITextInput {
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let window else {
+            hybridHost.detach()
             stopDisplayLink()
             removeReduceMotionObserver()
+            removeKeyboardObservers()
+            resetKeyboardInset()
             return
         }
+        hybridHost.attach(backend: hybridBackend)
         let scale = Double(window.screen.scale)
         contentScaleFactor = window.screen.scale
         metalLayer?.contentsScale = window.screen.scale
@@ -194,13 +361,17 @@ public final class FormaMetalView: UIView, UITextInput {
         syncSafeArea()
         syncEnvironment()
         installReduceMotionObserver()
+        installKeyboardObservers()
         startDisplayLink()
     }
 
     public override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
+            hybridHost.detach()
             stopDisplayLink()
             removeReduceMotionObserver()
+            removeKeyboardObservers()
+            resetKeyboardInset()
         }
         super.willMove(toWindow: newWindow)
     }
@@ -217,8 +388,14 @@ public final class FormaMetalView: UIView, UITextInput {
 
     /// Explicitly stops display-link callbacks and removes observers on scene teardown.
     public func teardown() {
+        hybridHost.teardown()
+        // Clear any subviews left behind if `willMove(toWindow: nil)` detached `hybridHost` first.
+        hybridBackend.removeAll()
+        hybridHost.detach()
         stopDisplayLink()
         removeReduceMotionObserver()
+        removeKeyboardObservers()
+        resetKeyboardInset()
         if let registration = traitChangeRegistration {
             unregisterForTraitChanges(registration)
             traitChangeRegistration = nil
@@ -252,6 +429,78 @@ public final class FormaMetalView: UIView, UITextInput {
             NotificationCenter.default.removeObserver(observer)
             reduceMotionObserver = nil
         }
+    }
+
+    private func installKeyboardObservers() {
+        if keyboardWillChangeFrameObserver == nil {
+            keyboardWillChangeFrameObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    self?.handleKeyboardWillChangeFrame(note)
+                }
+            }
+        }
+        if keyboardWillHideObserver == nil {
+            keyboardWillHideObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillHideNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resetKeyboardInset()
+                }
+            }
+        }
+        if didEnterBackgroundObserver == nil {
+            didEnterBackgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resetKeyboardInset()
+                }
+            }
+        }
+    }
+
+    private func removeKeyboardObservers() {
+        if let obs = keyboardWillChangeFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+            keyboardWillChangeFrameObserver = nil
+        }
+        if let obs = keyboardWillHideObserver {
+            NotificationCenter.default.removeObserver(obs)
+            keyboardWillHideObserver = nil
+        }
+        if let obs = didEnterBackgroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+            didEnterBackgroundObserver = nil
+        }
+    }
+
+    private func handleKeyboardWillChangeFrame(_ notification: Notification) {
+        guard let window,
+              let rawValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else {
+            resetKeyboardInset()
+            return
+        }
+        // Convert both rects into `self` coordinate space so comparison stays exact across rotations/Split View.
+        let kbFrameInView = convert(rawValue.cgRectValue, from: window.screen.coordinateSpace)
+        let overlap = FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: bounds,
+            keyboardEndFrame: kbFrameInView
+        )
+        try? registry.setKeyboardInset(sceneId: sceneId, bottom: overlap)
+        syncSafeArea()
+    }
+
+    private func resetKeyboardInset() {
+        try? registry.setKeyboardInset(sceneId: sceneId, bottom: 0.0)
+        syncSafeArea()
     }
 
     private func startDisplayLink() {
@@ -305,11 +554,13 @@ public final class FormaMetalView: UIView, UITextInput {
             trailing: Double(isRtl ? raw.left : raw.right)
         )
         try? registry.setSafeArea(sceneId: sceneId, insets: insets)
-        // Forward unswapped physical edges to avoid double-swapping under RTL layout.
+        let kbBottom = registry.scene(id: sceneId)?.keyboardInsetBottom ?? 0.0
+        // Forward unswapped physical edges to avoid double-swapping under RTL layout,
+        // merging docked keyboard overlap into the physical bottom inset.
         try? uniffiBridge?.setSafeArea(
             top: Double(raw.top),
             right: Double(raw.right),
-            bottom: Double(raw.bottom),
+            bottom: max(Double(raw.bottom), kbBottom),
             left: Double(raw.left)
         )
     }
@@ -325,22 +576,22 @@ public final class FormaMetalView: UIView, UITextInput {
     // MARK: - Multi-Touch Forwarding
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        forwardTouches(touches, phase: .began)
+        forwardTouches(touches, phase: .began, event: event)
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        forwardTouches(touches, phase: .moved)
+        forwardTouches(touches, phase: .moved, event: event)
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        forwardTouches(touches, phase: .ended)
+        forwardTouches(touches, phase: .ended, event: event)
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        forwardTouches(touches, phase: .cancelled)
+        forwardTouches(touches, phase: .cancelled, event: event)
     }
 
-    private func forwardTouches(_ touches: Set<UITouch>, phase: FormaTouchPhase) {
+    private func forwardTouches(_ touches: Set<UITouch>, phase: FormaTouchPhase, event: UIEvent?) {
         for touch in touches {
             let key = ObjectIdentifier(touch)
             let pointerId: UInt64
@@ -351,15 +602,46 @@ public final class FormaMetalView: UIView, UITextInput {
                 nextPointerId += 1
                 pointerIds[key] = pointerId
             }
-            let location = touch.location(in: self)
-            let sample = FormaTouchEvent(
-                pointerId: pointerId,
-                phase: phase,
-                x: Double(location.x),
-                y: Double(location.y),
-                timestamp: touch.timestamp
-            )
-            try? registry.recordTouch(sceneId: sceneId, event: sample)
+            let coalesced = (phase == .moved ? event?.coalescedTouches(for: touch) : nil) ?? []
+            let samples = coalesced.isEmpty ? [touch] : coalesced
+            for (idx, t) in samples.enumerated() {
+                let location = t.location(in: self)
+                let kind: FormaPointerKind
+                switch t.type {
+                case .pencil:
+                    kind = .pencil
+                case .indirectPointer:
+                    kind = .indirect
+                default:
+                    kind = .touch
+                }
+                let pressure: Double
+                if t.maximumPossibleForce.isFinite, t.maximumPossibleForce > 0, t.force.isFinite {
+                    pressure = Double(t.force / t.maximumPossibleForce)
+                } else {
+                    pressure = 0.0
+                }
+                let alt = kind == .pencil ? Double(t.altitudeAngle) : (.pi / 2.0)
+                let az = kind == .pencil ? Double(t.azimuthAngle(in: self)) : 0.0
+                let tilt = kind == .pencil
+                    ? FormaTouchEvent.tiltDegrees(altitudeAngle: alt, azimuthAngle: az)
+                    : (tiltX: 0.0, tiltY: 0.0)
+                let sample = FormaTouchEvent(
+                    pointerId: pointerId,
+                    phase: phase,
+                    x: Double(location.x),
+                    y: Double(location.y),
+                    timestamp: t.timestamp,
+                    kind: kind,
+                    pressure: pressure,
+                    altitudeAngle: alt,
+                    azimuthAngle: az,
+                    tiltX: tilt.tiltX,
+                    tiltY: tilt.tiltY,
+                    isCoalesced: idx < samples.count - 1
+                )
+                try? registry.recordTouch(sceneId: sceneId, event: sample)
+            }
             if phase == .ended || phase == .cancelled {
                 pointerIds.removeValue(forKey: key)
             }
@@ -466,6 +748,37 @@ public final class FormaMetalView: UIView, UITextInput {
         inputDelegate?.textDidChange(self)
     }
 
+    public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(copy(_:)) || action == #selector(cut(_:)) {
+            return (registry.scene(id: sceneId)?.ime.selectedUtf16Range.length ?? 0) > 0
+        }
+        if action == #selector(paste(_:)) {
+            return pasteboardBridge.read().plainText.map { !$0.isEmpty } ?? false
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    public override func copy(_ sender: Any?) {
+        guard let ime = registry.scene(id: sceneId)?.ime else { return }
+        _ = pasteboardBridge.copy(from: ime)
+    }
+
+    public override func cut(_ sender: Any?) {
+        inputDelegate?.textWillChange(self)
+        _ = try? registry.withIme(sceneId: sceneId) { ime in
+            pasteboardBridge.cut(from: &ime)
+        }
+        inputDelegate?.textDidChange(self)
+    }
+
+    public override func paste(_ sender: Any?) {
+        inputDelegate?.textWillChange(self)
+        _ = try? registry.withIme(sceneId: sceneId) { ime in
+            pasteboardBridge.paste(into: &ime)
+        }
+        inputDelegate?.textDidChange(self)
+    }
+
     // MARK: - UITextInput
 
     public func text(in range: UITextRange) -> String? {
@@ -494,7 +807,7 @@ public final class FormaMetalView: UIView, UITextInput {
             guard let formaRange = newValue as? FormaTextRange else { return }
             inputDelegate?.selectionWillChange(self)
             try? registry.withIme(sceneId: sceneId) { ime in
-                ime.setCursorUtf16Offset(formaRange.endOffset)
+                ime.setSelectedUtf16Range(formaRange.nsRange)
             }
             inputDelegate?.selectionDidChange(self)
         }
@@ -512,7 +825,7 @@ public final class FormaMetalView: UIView, UITextInput {
         inputDelegate?.textWillChange(self)
         try? registry.withIme(sceneId: sceneId) { ime in
             if let markedText, !markedText.isEmpty {
-                ime.updateComposition(markedText)
+                ime.updateComposition(markedText, selectedUtf16Range: selectedRange)
             } else {
                 ime.cancelComposition()
             }

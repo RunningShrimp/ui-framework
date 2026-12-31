@@ -90,6 +90,7 @@
   const DIRECTION_MAP = buildLookup(IR.LAYOUT_DIRECTION);
   const ALIGN_MAP = buildLookup(IR.LAYOUT_ALIGN);
   const JUSTIFY_MAP = buildLookup(IR.LAYOUT_JUSTIFY);
+  const GRID_AUTO_FLOW_MAP = buildLookup(IR.GRID_AUTO_FLOW);
   const SCROLL_AXIS_MAP = buildLookup(IR.SCROLL_AXIS);
   const CLIP_SHAPE_MAP = buildLookup(IR.CLIP_SHAPE);
   const VISUAL_STATE_MAP = buildLookup(IR.VISUAL_STATE);
@@ -425,6 +426,15 @@
     }
     zIndex(z) { return this._with({ op: "ZIndex", value: z }); }
     contentClamp(maxCh) { return this._with({ op: "ContentClamp", maxCh: maxCh }); }
+    grid(spec) {
+      const s = spec || {};
+      return this._with({
+        op: "Grid",
+        columns: normalizeGridTracks(s.columns || []),
+        rows: normalizeGridTracks(s.rows || []),
+        autoFlow: resolveEnum(GRID_AUTO_FLOW_MAP, s.autoFlow == null ? "Row" : s.autoFlow, "grid autoFlow"),
+      });
+    }
 
     // --- 2. 视觉 ---
     background(color) { return this._with({ op: "Background", value: toColorSpec(color) }); }
@@ -1244,6 +1254,7 @@
   let nextCallbackId = 1;
   const callbackHandlers = new Map();
   const nodeTriggerIds = new Map();
+  const nodeChangeIds = new Map();
   const nodeModifierCallbackIds = new Map();
   const commandHandlers = new Map();
   const shortcutHandlers = new Map();
@@ -1293,27 +1304,31 @@
     }
   }
 
-  function bindOrUpdateTrigger(handle, fn, tx) {
+  function bindOrUpdateCallback(map, handle, fn, tx) {
     if (typeof fn !== "function") {
-      const stale = nodeTriggerIds.get(handle);
+      const stale = map.get(handle);
       if (stale !== undefined) {
         tx.commits.push(function () {
-          nodeTriggerIds.delete(handle);
+          map.delete(handle);
           callbackHandlers.delete(stale);
         });
       }
       return null;
     }
-    let cbId = nodeTriggerIds.get(handle);
+    let cbId = map.get(handle);
     const isNew = cbId === undefined;
     if (isNew) {
       cbId = nextCallbackId++;
     }
     tx.commits.push(function () {
-      if (isNew) nodeTriggerIds.set(handle, cbId);
+      if (isNew) map.set(handle, cbId);
       callbackHandlers.set(cbId, fn);
     });
     return cbId;
+  }
+
+  function bindOrUpdateTrigger(handle, fn, tx) {
+    return bindOrUpdateCallback(nodeTriggerIds, handle, fn, tx);
   }
 
   function clearNodeModifierBindings(handle) {
@@ -1412,6 +1427,11 @@
       nodeTriggerIds.delete(h);
       callbackHandlers.delete(triggerId);
     }
+    const changeId = nodeChangeIds.get(h);
+    if (changeId !== undefined) {
+      nodeChangeIds.delete(h);
+      callbackHandlers.delete(changeId);
+    }
     clearNodeModifierBindings(h);
     dragHandlers.delete(h);
     overlayCloseHandlers.delete(h);
@@ -1427,6 +1447,13 @@
       tx.commits.push(function () {
         nodeTriggerIds.delete(h);
         callbackHandlers.delete(triggerId);
+      });
+    }
+    const changeId = nodeChangeIds.get(h);
+    if (changeId !== undefined) {
+      tx.commits.push(function () {
+        nodeChangeIds.delete(h);
+        callbackHandlers.delete(changeId);
       });
     }
     stageClearNodeModifierBindings(h, tx);
@@ -1701,6 +1728,7 @@
           role: "body",
           text: String(p.value == null ? "" : p.value),
           color: IR.COLOR_ROLE.Text,
+          multiline: Boolean(p.multiline),
         })
       );
     }
@@ -1719,6 +1747,49 @@
   function row(props) {
     const kids = Array.prototype.slice.call(arguments, 1);
     return h.apply(null, ["view", mergeDefaultProps({ direction: "row" }, props)].concat(kids));
+  }
+
+  function normalizeGridTrack(track) {
+    if (track && typeof track === "object" && typeof track.kind === "string") {
+      return track;
+    }
+    if (typeof track === "number") {
+      return { kind: "Px", value: track };
+    }
+    if (typeof track === "string") {
+      const s = track.trim().toLowerCase();
+      if (s === "auto") return { kind: "Auto" };
+      if (s === "min-content" || s === "mincontent") return { kind: "MinContent" };
+      if (s === "max-content" || s === "maxcontent") return { kind: "MaxContent" };
+      if (s.endsWith("fr")) return { kind: "Fr", value: Number(s.slice(0, -2)) };
+      if (s.endsWith("%")) return { kind: "Percent", value: Number(s.slice(0, -1)) / 100 };
+      if (s.endsWith("px")) return { kind: "Px", value: Number(s.slice(0, -2)) };
+    }
+    throw new RangeError("invalid GridTrack specification: " + track);
+  }
+
+  function normalizeGridTracks(tracks) {
+    if (!Array.isArray(tracks)) {
+      throw new TypeError("grid tracks must be an array");
+    }
+    if (tracks.length > IR.MAX_GRID_TRACKS) {
+      throw new RangeError(
+        "grid track count " + tracks.length + " exceeds MAX_GRID_TRACKS (" + IR.MAX_GRID_TRACKS + ")"
+      );
+    }
+    return tracks.map(normalizeGridTrack);
+  }
+
+  function grid(props) {
+    const p = props || {};
+    const baseMod = Modifier.new().grid({
+      columns: p.columns || [],
+      rows: p.rows || [],
+      autoFlow: p.autoFlow == null ? "Row" : p.autoFlow,
+    });
+    const mergedMod = p.modifier ? baseMod.merge(p.modifier) : baseMod;
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", Object.assign({}, p, { modifier: mergedMod })].concat(kids));
   }
 
   function stack(props) {
@@ -1841,13 +1912,13 @@
         });
       }
       if (p.overflow === "hidden") ops.push({ op: "Clip", value: IR.CLIP_SHAPE.Rect });
-      if (p.flexShrink != null || p.shrink === false || p.flexGrow != null) {
+      if (p.flexShrink != null || p.shrink === false || p.flexGrow != null || p.flexWrap != null) {
         ops.push({
           op: "Flex",
           grow: p.flexGrow == null ? null : p.flexGrow,
           shrink: p.flexShrink != null ? p.flexShrink : (p.shrink === false ? 0 : null),
           basis: null,
-          wrap: null,
+          wrap: p.flexWrap == null ? null : Boolean(p.flexWrap),
         });
       }
       if (p.scrollOffset != null) {
@@ -1972,6 +2043,17 @@
     const triggerId = bindOrUpdateTrigger(handle, p.onTrigger, tx);
     if (triggerId !== null) {
       ops.push({ op: "BindCallback", event: IR.CALLBACK_EVENT.Click, id: triggerId });
+    }
+
+    const isTextInputNode = vnode.kind === "input" || p.role === "TextInput";
+    const changeId = bindOrUpdateCallback(
+      nodeChangeIds,
+      handle,
+      isTextInputNode ? p.onChange : undefined,
+      tx
+    );
+    if (changeId !== null) {
+      ops.push({ op: "BindCallback", event: IR.CALLBACK_EVENT.Input, id: changeId });
     }
 
     if (typeof p.onDrag === "function") {
@@ -2622,6 +2704,162 @@
     return h("view", viewProps);
   }
 
+  // Shared internal helpers for virtualized lists, calendars, tracks, and steppers.
+  function computeVirtualWindow(total, rowHeight, viewportHeight, scrollOffset, overscan, stickyBottom, rowHeights) {
+    const safeTotal = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
+    const safeRowH = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : 0;
+    const safeViewH = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+    const safeOver = Number.isFinite(overscan) && overscan >= 0 ? Math.floor(overscan) : 2;
+    if (safeTotal <= 0 || safeRowH <= 0 || safeViewH <= 0) {
+      return {
+        first: 0,
+        end: 0,
+        topPx: 0,
+        bottomPx: 0,
+        totalHeight: 0,
+        effectiveOffset: 0,
+        atBottom: true,
+      };
+    }
+
+    let totalHeight = safeTotal * safeRowH;
+    let prefix = null;
+    if (Array.isArray(rowHeights) && rowHeights.length > 0) {
+      prefix = new Array(safeTotal + 1);
+      prefix[0] = 0;
+      for (let i = 0; i < safeTotal; i += 1) {
+        const hVal = rowHeights[i];
+        const sanitized = Number.isFinite(hVal) && hVal > 0 ? hVal : safeRowH;
+        prefix[i + 1] = prefix[i] + sanitized;
+      }
+      totalHeight = prefix[safeTotal];
+    }
+
+    const maxScroll = Math.max(0, totalHeight - safeViewH);
+    const hasExplicitOffset = Number.isFinite(scrollOffset);
+    let effectiveOffset = hasExplicitOffset ? Math.max(0, Math.min(maxScroll, scrollOffset)) : 0;
+    if (stickyBottom && (!hasExplicitOffset || scrollOffset >= maxScroll)) {
+      effectiveOffset = maxScroll;
+    }
+    const atBottom = maxScroll <= 0 || effectiveOffset >= maxScroll - 1;
+
+    let first;
+    let end;
+    let topPx;
+    let bottomPx;
+    if (prefix) {
+      let lo = 0;
+      let hi = safeTotal;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (prefix[mid + 1] <= effectiveOffset) lo = mid + 1;
+        else hi = mid;
+      }
+      first = Math.max(0, lo - safeOver);
+      let visEnd = lo;
+      const limitY = effectiveOffset + safeViewH;
+      while (visEnd < safeTotal && prefix[visEnd] < limitY) {
+        visEnd += 1;
+      }
+      end = Math.min(safeTotal, visEnd + safeOver);
+      topPx = prefix[first];
+      bottomPx = Math.max(0, totalHeight - prefix[end]);
+    } else {
+      const visibleStart = Math.floor(effectiveOffset / safeRowH);
+      const visibleCount = Math.ceil(safeViewH / safeRowH);
+      first = Math.max(0, Math.min(safeTotal, visibleStart - safeOver));
+      end = Math.max(first, Math.min(safeTotal, visibleStart + visibleCount + safeOver));
+      topPx = first * safeRowH;
+      bottomPx = Math.max(0, (safeTotal - end) * safeRowH);
+    }
+
+    return { first, end, topPx, bottomPx, totalHeight, effectiveOffset, atBottom };
+  }
+
+  function daysInMonth(year, month) {
+    const y = Number.isFinite(year) ? Math.floor(year) : 2026;
+    const m = Number.isFinite(month) ? Math.max(1, Math.min(12, Math.floor(month))) : 1;
+    if (m === 2) {
+      return ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : 28;
+    }
+    if (m === 4 || m === 6 || m === 9 || m === 11) return 30;
+    return 31;
+  }
+
+  function pad2(n) {
+    const v = Math.floor(n);
+    return v < 10 ? "0" + v : String(v);
+  }
+
+  function calendarGridRows(headerRow, weekdays, cellW, rows, extraKids) {
+    const wkRow = row(
+      { key: "cal-weekdays", role: "Generic", name: "Weekdays", gap: 2 },
+      weekdays.map(function (wd, idx) {
+        return h("view", {
+          key: "wd-" + idx,
+          role: "Generic",
+          name: wd,
+          width: cellW,
+          align: "center",
+          justify: "center",
+        }, [caption(wd, { key: "lbl", color: "TextMuted" })]);
+      })
+    );
+    return [headerRow, wkRow].concat(rows, extraKids || []);
+  }
+
+  function renderStepButton(symbol, label, size, onPress, disabled) {
+    const sz = Number.isFinite(size) && size > 0 ? size : 24;
+    return button(symbol, {
+      key: "step-" + label.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      name: label,
+      width: sz,
+      height: sz,
+      padding: 0,
+      disabled: Boolean(disabled),
+      onTrigger: disabled ? undefined : onPress,
+    });
+  }
+
+  function renderTrackFill(width, height, bg, fillChildren, extraProps) {
+    const trackProps = Object.assign({
+      direction: "row",
+      align: "center",
+      width: width,
+      height: height,
+      background: bg,
+      clip: true,
+      shrink: false,
+    }, extraProps || {});
+    return h("view", trackProps, fillChildren || []);
+  }
+
+  function formatMmSs(secs) {
+    const safe = Number.isFinite(secs) ? Math.max(0, Math.floor(secs)) : 0;
+    const mins = Math.floor(safe / 60);
+    const rem = safe % 60;
+    return pad2(mins) + ":" + pad2(rem);
+  }
+
+  function parseLogSeverity(level) {
+    const s = String(level || "INFO").toUpperCase();
+    if (s === "TRACE") return { rank: 0, label: "TRACE", color: "TextMuted" };
+    if (s === "DEBUG") return { rank: 1, label: "DEBUG", color: "TextMuted" };
+    if (s === "WARN" || s === "WARNING") return { rank: 3, label: "WARN", color: "Warning" };
+    if (s === "ERROR" || s === "ERR") return { rank: 4, label: "ERROR", color: "Danger" };
+    if (s === "FATAL" || s === "CRIT") return { rank: 5, label: "FATAL", color: "Danger" };
+    return { rank: 2, label: "INFO", color: "Info" };
+  }
+
+  function toToneColorRole(tone) {
+    const s = String(tone || "").toLowerCase();
+    if (s === "danger" || s === "error") return "Danger";
+    if (s === "warning" || s === "warn") return "Warning";
+    if (s === "success" || s === "ok") return "Success";
+    if (s === "info") return "Info";
+    return "Accent";
+  }
+
   function Accordion(props) {
     const p = props || {};
     const expanded = Boolean(p.expanded);
@@ -2640,8 +2878,75 @@
 
   function AdaptiveShell(props) {
     const p = props || {};
-    const dir = (p.direction === "row" || p.direction === "column") ? p.direction : (p.compact ? "column" : "row");
-    return widgetBox("Generic", "AdaptiveShell", Object.assign({}, p, { direction: dir }), { gap: 8 }, restArgs(arguments, 1));
+    const name = nonEmptyName(p, "AdaptiveShell");
+    const widthDp = Number.isFinite(p.widthDp) ? Math.max(0, p.widthDp) : null;
+    const isSidebar = widthDp != null ? widthDp >= 840 : !p.compact;
+    const isRail = widthDp != null && widthDp >= 600 && widthDp < 840;
+    const dir = (p.direction === "row" || p.direction === "column")
+      ? p.direction
+      : (p.compact || (widthDp != null && widthDp < 600) ? "column" : "row");
+    const navItems = Array.isArray(p.navItems) ? p.navItems : [];
+    const activeIndex = Number.isFinite(p.active) ? Math.floor(p.active) : -1;
+    const kids = [];
+    if (navItems.length > 0) {
+      const navTabs = [];
+      for (let i = 0; i < navItems.length; i += 1) {
+        const raw = navItems[i];
+        const label = String(raw == null ? "" : raw) || ("Item " + (i + 1));
+        const isSel = i === activeIndex || (raw != null && p.active === raw);
+        navTabs.push(
+          widgetActionControl(
+            "Tab",
+            label,
+            {
+              key: "shell-nav-" + i,
+              name: label,
+              selected: isSel,
+              onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(i); } : undefined,
+            },
+            { direction: "row", align: "center", padding: 6 },
+            [caption(label, { key: "lbl" })]
+          )
+        );
+      }
+      const navDefaults = {
+        direction: (isSidebar || isRail) && dir === "row" ? "column" : "row",
+        gap: 4,
+        padding: 6,
+        width: isSidebar && dir === "row" ? 180 : (isRail && dir === "row" ? 72 : undefined),
+      };
+      const navNode = isSidebar && !p.compact
+        ? widgetBox("Navigation", name + " Nav", { key: "shell-nav", surface: "canvas" }, navDefaults, navTabs)
+        : widgetBox("TabList", name + " Nav", { key: "shell-nav", surface: "canvas" }, navDefaults, navTabs);
+      if (dir === "column") {
+        kids.push(
+          column({ key: "shell-main", role: "Generic", name: "Main", flexGrow: 1, gap: 8 },
+            (p.header != null ? [p.header] : []).concat(restArgs(arguments, 1))
+          )
+        );
+        kids.push(navNode);
+      } else {
+        kids.push(navNode);
+        kids.push(
+          column({ key: "shell-main", role: "Generic", name: "Main", flexGrow: 1, gap: 8 },
+            (p.header != null ? [p.header] : []).concat(restArgs(arguments, 1))
+          )
+        );
+      }
+    } else {
+      const mainKids = (p.header != null ? [p.header] : []).concat(restArgs(arguments, 1));
+      kids.push(column({ key: "shell-main", role: "Generic", name: "Main", flexGrow: 1, gap: 8 }, mainKids));
+    }
+    if (p.detailPane != null && isSidebar && !p.compact) {
+      kids.push(h("view", { key: "shell-detail", role: "Generic", name: "Detail", width: 260, surface: "canvas" }, [p.detailPane]));
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { direction: dir, selected: undefined, onTrigger: undefined }),
+      { gap: 8 },
+      kids
+    );
   }
 
   function AlertBanner(props) {
@@ -2750,23 +3055,121 @@
 
   function CalendarView(props) {
     const p = props || {};
+    const name = nonEmptyName(p, "CalendarView");
+    const year = Number.isFinite(p.year) ? Math.floor(p.year) : 2026;
+    const month = Number.isFinite(p.month) ? Math.max(1, Math.min(12, Math.floor(p.month))) : 1;
+    const totalDays = daysInMonth(year, month);
+    const startOffset = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
     const events = Array.isArray(p.events) ? p.events : [];
-    const header = caption((p.year || 2026) + "-" + (p.month || 1), { key: "cal-header" });
-    const eventRows = events.map(function (ev, i) {
-      const label = ev && ev.title ? String(ev.title) : ("Event " + (i + 1));
-      return widgetActionControl(
-        "Button",
-        label,
-        {
-          key: "ev-" + i,
-          name: label,
-          onTrigger: typeof p.onSelectDay === "function" ? function () { p.onSelectDay(ev.day != null ? ev.day : i + 1); } : undefined,
-        },
-        { direction: "row" },
-        [caption(label, { key: "lbl" })]
+    const eventsByDay = new Map();
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      if (!ev || !Number.isFinite(ev.day)) continue;
+      const d = Math.floor(ev.day);
+      let list = eventsByDay.get(d);
+      if (!list) {
+        list = [];
+        eventsByDay.set(d, list);
+      }
+      if (list.length < 3) list.push(ev);
+    }
+
+    const cellW = 36;
+    const headerRow = row(
+      { key: "cal-header", role: "Generic", name: "Calendar Header", align: "center", justify: "space_between", gap: 4 },
+      [
+        button("<", {
+          key: "cal-prev",
+          name: "Prev month",
+          width: 28,
+          height: 28,
+          padding: 0,
+          onTrigger: typeof p.onPrevMonth === "function" ? p.onPrevMonth : undefined,
+        }),
+        caption(year + "-" + pad2(month), { key: "cal-title" }),
+        button(">", {
+          key: "cal-next",
+          name: "Next month",
+          width: 28,
+          height: 28,
+          padding: 0,
+          onTrigger: typeof p.onNextMonth === "function" ? p.onNextMonth : undefined,
+        }),
+      ]
+    );
+
+    const weeks = [];
+    let cells = [];
+    for (let pad = 0; pad < startOffset; pad += 1) {
+      cells.push(h("view", { key: "pad-s-" + pad, role: "Generic", name: "", width: cellW, height: 32 }));
+    }
+    for (let day = 1; day <= totalDays; day += 1) {
+      const isSelected = Number.isFinite(p.selectedDay) && Math.floor(p.selectedDay) === day;
+      const dayEvents = eventsByDay.get(day) || [];
+      const dots = dayEvents.map(function (ev, ei) {
+        return h("view", {
+          key: "dot-" + day + "-" + ei,
+          role: "Generic",
+          name: "",
+          width: 5,
+          height: 5,
+          cornerRadius: 3,
+          background: toToneColorRole(ev.tone),
+        });
+      });
+      const dayKids = [caption(String(day), { key: "num" })];
+      if (dots.length > 0) dayKids.push(row({ key: "dots-" + day, gap: 2 }, dots));
+      cells.push(
+        widgetActionControl(
+          "Button",
+          year + "-" + pad2(month) + "-" + pad2(day),
+          {
+            key: "day-" + day,
+            name: year + "-" + pad2(month) + "-" + pad2(day),
+            selected: isSelected,
+            width: cellW,
+            height: 32,
+            background: isSelected ? "Accent" : undefined,
+            cornerRadius: 6,
+            onTrigger: typeof p.onSelectDay === "function" ? function () { p.onSelectDay(day); } : undefined,
+          },
+          { direction: "column", align: "center", justify: "center", gap: 2 },
+          dayKids
+        )
       );
-    });
-    return widgetBox("Grid", "CalendarView", p, { direction: "column", gap: 4 }, [header].concat(eventRows, restArgs(arguments, 1)));
+      if (cells.length === 7) {
+        weeks.push(row({ key: "wk-" + weeks.length, role: "Generic", name: "Week " + (weeks.length + 1), gap: 2 }, cells));
+        cells = [];
+      }
+    }
+    if (cells.length > 0) {
+      while (cells.length < 7) {
+        cells.push(h("view", { key: "pad-e-" + cells.length, role: "Generic", name: "", width: cellW, height: 32 }));
+      }
+      weeks.push(row({ key: "wk-" + weeks.length, role: "Generic", name: "Week " + (weeks.length + 1), gap: 2 }, cells));
+    }
+
+    const gridKids = calendarGridRows(
+      headerRow,
+      ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"],
+      cellW,
+      weeks,
+      restArgs(arguments, 1)
+    );
+    return widgetBox(
+      "Grid",
+      name,
+      Object.assign({}, p, { selected: undefined, onTrigger: undefined }),
+      {
+        direction: "column",
+        gap: 4,
+        padding: 8,
+        surface: "canvas",
+        border: { width: 1, color: "Border" },
+        cornerRadius: 8,
+      },
+      gridKids
+    );
   }
 
   function Card(props) {
@@ -2789,17 +3192,92 @@
 
   function Carousel(props) {
     const p = props || {};
-    return widgetItemsBar(
+    const name = nonEmptyName(p, "Carousel");
+    const items = Array.isArray(p.items) ? p.items : [];
+    const kids = [];
+    if (items.length === 0) {
+      kids.push(caption("No slides", { key: "empty", color: "TextMuted" }));
+    } else {
+      const rawIdx = Number.isFinite(p.active) ? Math.floor(p.active) : 0;
+      const activeIdx = Math.max(0, Math.min(items.length - 1, rawIdx));
+      const cur = items[activeIdx];
+      let slideNode;
+      if (cur && typeof cur === "object" && typeof cur.kind === "string") {
+        slideNode = cur;
+      } else {
+        const label = typeof cur === "string"
+          ? cur
+          : (cur && cur.label != null ? String(cur.label) : ("Slide " + (activeIdx + 1)));
+        slideNode = h("view", { key: "slide-" + activeIdx, role: "Generic", name: label, padding: 8 }, [
+          caption(label, { key: "lbl" }),
+        ]);
+      }
+      kids.push(slideNode);
+      if (items.length > 1) {
+        const dots = [];
+        for (let i = 0; i < items.length; i += 1) {
+          dots.push(
+            widgetActionControl(
+              "Button",
+              "Slide " + (i + 1),
+              {
+                key: "dot-" + i,
+                name: "Slide " + (i + 1),
+                selected: i === activeIdx,
+                width: 10,
+                height: 10,
+                cornerRadius: 5,
+                background: i === activeIdx ? "Accent" : "Border",
+                onTrigger: typeof p.onSelect === "function"
+                  ? function () { p.onSelect(i); }
+                  : (typeof p.onChange === "function" ? function () { p.onChange(i); } : undefined),
+              },
+              { direction: "row", align: "center", justify: "center" },
+              []
+            )
+          );
+        }
+        const prevIdx = (activeIdx - 1 + items.length) % items.length;
+        const nextIdx = (activeIdx + 1) % items.length;
+        const selectCb = typeof p.onSelect === "function"
+          ? p.onSelect
+          : (typeof p.onChange === "function" ? p.onChange : null);
+        kids.push(
+          row({ key: "carousel-controls", role: "Generic", name: "Carousel Controls", align: "center", justify: "space_between", gap: 8 }, [
+            button("Prev", {
+              key: "prev",
+              name: "Prev",
+              width: 56,
+              height: 28,
+              padding: 0,
+              onTrigger: selectCb ? function () { selectCb(prevIdx); } : undefined,
+            }),
+            row({ key: "dots", gap: 6, align: "center" }, dots),
+            button("Next", {
+              key: "next",
+              name: "Next",
+              width: 56,
+              height: 28,
+              padding: 0,
+              onTrigger: selectCb ? function () { selectCb(nextIdx); } : undefined,
+            }),
+          ])
+        );
+      }
+    }
+    return widgetBox(
       "Generic",
-      "Carousel",
-      p.items,
-      p,
-      { direction: "row", gap: 8, align: "center" },
-      function (it, i) {
-        const label = typeof it === "string" ? it : ("Slide " + (i + 1));
-        return h("view", { key: "slide-" + i, role: "Generic", name: label }, [caption(label, { key: "lbl" })]);
+      name,
+      Object.assign({}, p, { onTrigger: undefined }),
+      {
+        direction: "column",
+        gap: 8,
+        padding: 8,
+        surface: "canvas",
+        border: { width: 1, color: "Border" },
+        cornerRadius: 8,
       },
-      restArgs(arguments, 1)
+      kids.concat(restArgs(arguments, 1))
     );
   }
 
@@ -2817,8 +3295,92 @@
 
   function CodeView(props) {
     const p = props || {};
+    const name = nonEmptyName(p, "CodeView");
     const content = p.code != null ? String(p.code) : "";
-    return widgetBox("Generic", "CodeView", p, { direction: "column", padding: 8 }, [text(content, { key: "code", textRole: "Mono", multiline: true })].concat(restArgs(arguments, 1)));
+    const lines = content.split("\n");
+    const scrollLine = Number.isFinite(p.scrollLine) ? Math.max(0, Math.floor(p.scrollLine)) : 0;
+    const maxStart = Math.max(0, lines.length - 1);
+    const start = Math.min(scrollLine, maxStart);
+    const viewport = Number.isFinite(p.viewportLines) && p.viewportLines > 0
+      ? Math.floor(p.viewportLines)
+      : lines.length;
+    const end = Math.min(lines.length, start + viewport);
+    const activeLine = Number.isFinite(p.activeLine) ? Math.floor(p.activeLine) : null;
+    const showGutter = Boolean(p.lineNumbers) || activeLine != null || Array.isArray(p.lineDiagnostics);
+    const diagByLine = new Map();
+    const diagPriority = function (r) {
+      const s = String(r || "").toLowerCase();
+      if (s === "danger" || s === "error") return 3;
+      if (s === "warning" || s === "warn") return 2;
+      return 1;
+    };
+    if (Array.isArray(p.lineDiagnostics)) {
+      for (let i = 0; i < p.lineDiagnostics.length; i += 1) {
+        const pair = p.lineDiagnostics[i];
+        if (!Array.isArray(pair) || !Number.isFinite(pair[0])) continue;
+        const ln = Math.floor(pair[0]);
+        const role = pair[1] || "Info";
+        const prev = diagByLine.get(ln);
+        if (!prev || diagPriority(role) > diagPriority(prev)) {
+          diagByLine.set(ln, role);
+        }
+      }
+    }
+
+    const kids = [];
+    if (!showGutter) {
+      kids.push(text(lines.slice(start, end).join("\n"), { key: "code", textRole: "Mono", multiline: true }));
+    } else {
+      for (let i = start; i < end; i += 1) {
+        const lineNo = i + 1;
+        const diag = diagByLine.get(lineNo);
+        const isActive = activeLine === lineNo;
+        const rowKids = [];
+        if (diag != null) {
+          rowKids.push(h("view", {
+            key: "diag-" + lineNo,
+            role: "Generic",
+            name: "",
+            width: 6,
+            height: 6,
+            cornerRadius: 3,
+            background: toToneColorRole(diag),
+            shrink: false,
+          }));
+        }
+        if (p.lineNumbers) {
+          rowKids.push(caption(String(lineNo), {
+            key: "ln-" + lineNo,
+            width: 28,
+            color: isActive ? "Text" : "TextMuted",
+            textRole: "Mono",
+          }));
+        }
+        rowKids.push(text(lines[i], { key: "txt-" + lineNo, textRole: "Mono" }));
+        kids.push(row({
+          key: "line-" + lineNo,
+          role: "Generic",
+          name: "Line " + lineNo,
+          align: "center",
+          gap: 6,
+          background: isActive ? "Elevated" : undefined,
+        }, rowKids));
+      }
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      p,
+      {
+        direction: "column",
+        padding: 8,
+        gap: 2,
+        surface: "canvas",
+        border: { width: 1, color: "Border" },
+        cornerRadius: 6,
+      },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function CollectionView(props, renderRow) {
@@ -2827,7 +3389,6 @@
     const total = p.total === undefined ? 0 : (Number.isFinite(p.total) ? Math.floor(p.total) : 0);
     const height = p.height === undefined ? 320 : (Number.isFinite(p.height) ? p.height : 0);
     const rowHeight = p.rowHeight === undefined ? 40 : (Number.isFinite(p.rowHeight) ? p.rowHeight : 0);
-    const scrollOffset = Number.isFinite(p.scrollOffset) ? Math.max(0, p.scrollOffset) : 0;
     const overscan = Number.isFinite(p.overscan) && p.overscan >= 0 ? Math.floor(p.overscan) : 2;
     if (total <= 0 || height <= 0 || rowHeight <= 0) {
       return widgetBox("List", name, Object.assign({}, p, { height: Math.max(0, height) }), { direction: "column" }, []);
@@ -2835,27 +3396,22 @@
     if (typeof renderRow !== "function") {
       throw new TypeError("CollectionView requires a renderRow function");
     }
-    const visibleStart = Math.floor(scrollOffset / rowHeight);
-    const visibleCount = Math.ceil(height / rowHeight);
-    const first = Math.max(0, Math.min(total, visibleStart - overscan));
-    const end = Math.max(first, Math.min(total, visibleStart + visibleCount + overscan));
+    const win = computeVirtualWindow(total, rowHeight, height, p.scrollOffset, overscan, false, p.rowHeights);
     const kids = [];
-    const topPx = first * rowHeight;
-    if (topPx > 0) {
-      kids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: topPx, shrink: false }));
+    if (win.topPx > 0) {
+      kids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: win.topPx, shrink: false }));
     }
-    for (let i = first; i < end; i += 1) {
+    for (let i = win.first; i < win.end; i += 1) {
       const rowNode = renderRow(i);
       if (rowNode != null) kids.push(rowNode);
     }
-    const bottomPx = Math.max(0, (total - end) * rowHeight);
-    if (bottomPx > 0) {
-      kids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: bottomPx, shrink: false }));
+    if (win.bottomPx > 0) {
+      kids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: win.bottomPx, shrink: false }));
     }
     return widgetBox(
       "List",
       name,
-      Object.assign({}, p, { height: height, scrollOffset: scrollOffset, scrollAxis: p.scrollAxis || "Vertical" }),
+      Object.assign({}, p, { height: height, scrollOffset: win.effectiveOffset, scrollAxis: p.scrollAxis || "Vertical" }),
       { direction: "column" },
       kids
     );
@@ -2923,57 +3479,278 @@
     return widgetOverlay("Popover", "Dialog", "ConfirmPopover", p, { modalScrim: false, dismissOnOutside: true }, kids.concat(restArgs(arguments, 1)));
   }
 
-  function ContainerQueryBox(props) {
-    return widgetBox("Generic", "ContainerQueryBox", props, { direction: "column" }, restArgs(arguments, 1));
+  function ContainerQueryBox(props, builderOrChild) {
+    const p = props || {};
+    const name = nonEmptyName(p, "ContainerQueryBox");
+    const rawW = p.containerWidth != null ? p.containerWidth : p.width;
+    const widthDp = Number.isFinite(rawW) && rawW > 0 ? rawW : 0;
+    const sizeClass = widthDp < 600 ? "compact" : (widthDp < 840 ? "medium" : "expanded");
+    let visible = true;
+    if (p.minWidth != null && Number.isFinite(p.minWidth) && widthDp < p.minWidth) {
+      visible = false;
+    }
+    if (p.maxWidth != null && Number.isFinite(p.maxWidth) && widthDp > p.maxWidth) {
+      visible = false;
+    }
+    let kids = [];
+    if (typeof builderOrChild === "function") {
+      const built = builderOrChild(sizeClass, widthDp);
+      if (built != null) kids = Array.isArray(built) ? built : [built];
+    } else if (visible) {
+      kids = restArgs(arguments, 1);
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { sizeClass: sizeClass, containerWidth: widthDp }),
+      { direction: "column" },
+      kids
+    );
   }
 
   function DataTable(props) {
     const p = props || {};
+    const name = nonEmptyName(p, "DataTable");
     const columns = Array.isArray(p.columns) ? p.columns : [];
     const rows = Array.isArray(p.rows) ? p.rows : [];
-    const pad = p.compact ? 4 : 8;
+    const compact = Boolean(p.compact);
+    const pad = compact ? 4 : 8;
+    const rowH = Number.isFinite(p.rowHeight) && p.rowHeight > 0 ? p.rowHeight : (compact ? 28 : 36);
+    const viewportH = Number.isFinite(p.viewportHeight) && p.viewportHeight > 0
+      ? p.viewportHeight
+      : Math.max(rowH, rows.length * rowH);
+    const hasSelection = p.selectedRows != null;
+    const selectedSet = new Set();
+    if (p.selectedRows instanceof Set) {
+      p.selectedRows.forEach(function (v) { selectedSet.add(v); });
+    } else if (Array.isArray(p.selectedRows)) {
+      for (let i = 0; i < p.selectedRows.length; i += 1) selectedSet.add(p.selectedRows[i]);
+    }
+    const sortCol = Array.isArray(p.sortCol) ? p.sortCol[0] : null;
+    const sortAsc = Array.isArray(p.sortCol) ? Boolean(p.sortCol[1]) : true;
+
     const kids = [];
     if (columns.length > 0) {
-      kids.push(row(
-        { key: "header", role: "Generic", name: "Header", gap: pad },
-        columns.map(function (col, ci) {
-          const label = String(col == null ? "" : col) || ("Col " + (ci + 1));
-          return widgetActionControl(
+      const hdrCells = [];
+      if (hasSelection) {
+        hdrCells.push(h("view", { key: "h-sel", role: "Generic", name: "Select", width: 28, align: "center", justify: "center" }, [
+          caption(" ", { key: "sp" }),
+        ]));
+      }
+      for (let ci = 0; ci < columns.length; ci += 1) {
+        const baseLabel = String(columns[ci] == null ? "" : columns[ci]) || ("Col " + (ci + 1));
+        const marker = sortCol === ci ? (sortAsc ? " ↑" : " ↓") : "";
+        const fullLabel = baseLabel + marker;
+        hdrCells.push(
+          widgetActionControl(
             "Button",
-            label,
+            fullLabel,
             {
               key: "h-" + ci,
-              name: label,
+              name: fullLabel,
               onTrigger: typeof p.onSort === "function" ? function () { p.onSort(ci); } : undefined,
             },
             { direction: "row", padding: pad },
-            [caption(label, { key: "lbl" })]
-          );
-        })
-      ));
-    }
-    for (let r = 0; r < rows.length; r += 1) {
-      const cells = Array.isArray(rows[r]) ? rows[r] : [];
+            [caption(fullLabel, { key: "lbl" })]
+          )
+        );
+      }
       kids.push(row(
         {
-          key: "r-" + r,
+          key: "header",
           role: "Generic",
-          name: "Row " + (r + 1),
+          name: "Header",
           gap: pad,
-          onTrigger: typeof p.onRowClick === "function" ? function () { p.onRowClick(r); } : undefined,
+          surface: p.stickyHeader ? "elevated" : "canvas",
         },
-        cells.map(function (cell, ci) {
-          return text(cell == null ? "" : String(cell), { key: "c-" + r + "-" + ci });
-        })
+        hdrCells
       ));
+      kids.push(h("view", {
+        key: "header-divider",
+        role: "Generic",
+        name: "",
+        height: p.stickyHeader ? 2 : 1,
+        background: "Border",
+        shrink: false,
+      }));
     }
-    return widgetBox("Grid", "DataTable", p, { direction: "column", gap: pad }, kids.concat(restArgs(arguments, 1)));
+
+    if (rows.length === 0) {
+      kids.push(caption("No rows", { key: "empty", color: "TextMuted", padding: pad }));
+    } else {
+      const win = computeVirtualWindow(
+        rows.length,
+        rowH,
+        viewportH,
+        p.scrollOffset,
+        p.overscan,
+        false,
+        p.rowHeights
+      );
+      const rowKids = [];
+      if (win.topPx > 0) {
+        rowKids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: win.topPx, shrink: false }));
+      }
+      for (let r = win.first; r < win.end; r += 1) {
+        const cells = Array.isArray(rows[r]) ? rows[r] : [];
+        const isSelected = selectedSet.has(r);
+        const rowCells = [];
+        if (hasSelection) {
+          rowCells.push(
+            checkbox({
+              key: "sel-" + r,
+              name: "Select row " + (r + 1),
+              checked: isSelected,
+              onTrigger: typeof p.onRowSelect === "function" ? function () { p.onRowSelect(r); } : undefined,
+            })
+          );
+        }
+        for (let ci = 0; ci < cells.length; ci += 1) {
+          rowCells.push(text(cells[ci] == null ? "" : String(cells[ci]), { key: "c-" + r + "-" + ci }));
+        }
+        rowKids.push(row(
+          {
+            key: "r-" + r,
+            role: "ListItem",
+            name: "Row " + (r + 1),
+            gap: pad,
+            height: rowH,
+            align: "center",
+            selected: isSelected,
+            background: r % 2 === 1 ? "Surface" : undefined,
+            onTrigger: typeof p.onRowClick === "function" ? function () { p.onRowClick(r); } : undefined,
+          },
+          rowCells
+        ));
+      }
+      if (win.bottomPx > 0) {
+        rowKids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: win.bottomPx, shrink: false }));
+      }
+      kids.push(h("view", {
+        key: "dt-rows",
+        role: "Generic",
+        name: name + " Rows",
+        direction: "column",
+        gap: 0,
+        height: viewportH,
+        scrollOffset: win.effectiveOffset,
+        scrollAxis: p.scrollAxis || "Vertical",
+        clip: true,
+      }, rowKids));
+    }
+
+    const baseAx = hasSelection
+      ? mergeAxStates(p.axStates, IR.AX_STATE.MULTISELECTABLE, 0)
+      : p.axStates;
+    return widgetBox(
+      "Grid",
+      name,
+      Object.assign({}, p, {
+        axStates: baseAx,
+        selected: undefined,
+        onTrigger: undefined,
+        scrollOffset: undefined,
+        scrollAxis: undefined,
+      }),
+      {
+        direction: "column",
+        gap: 0,
+        border: { width: 1, color: "Border" },
+        cornerRadius: 8,
+        clip: true,
+      },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function DatePicker(props) {
     const p = props || {};
-    const label = (p.year || 2026) + "-" + (p.month || 1);
-    return widgetBox("Generic", "DatePicker", p, { direction: "column", gap: 4 }, [caption(label, { key: "date" })].concat(restArgs(arguments, 1)));
+    const name = nonEmptyName(p, "DatePicker");
+    const year = Number.isFinite(p.year) ? Math.floor(p.year) : 2026;
+    const month = Number.isFinite(p.month) ? Math.max(1, Math.min(12, Math.floor(p.month))) : 1;
+    const totalDays = daysInMonth(year, month);
+    const sunFirst = new Date(Date.UTC(year, month - 1, 1)).getUTCDay();
+    const monFirst = (sunFirst + 6) % 7;
+
+    let lo = Number.isFinite(p.start) ? Math.floor(p.start) : null;
+    let hi = Number.isFinite(p.end) ? Math.floor(p.end) : null;
+    if (lo != null && hi != null && lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+
+    const cellW = 34;
+    const headerRow = row(
+      { key: "dp-header", role: "Generic", name: "DatePicker Header", align: "center", justify: "space_between", gap: 4 },
+      [
+        caption(year + "-" + pad2(month), { key: "date" }),
+        caption("Range", { key: "dp-mode", color: "TextMuted" }),
+      ]
+    );
+
+    const weeks = [];
+    let cells = [];
+    for (let pad = 0; pad < monFirst; pad += 1) {
+      cells.push(h("view", { key: "dp-ps-" + pad, role: "Generic", name: "", width: cellW, height: 28 }));
+    }
+    for (let day = 1; day <= totalDays; day += 1) {
+      const ymd = year * 10000 + month * 100 + day;
+      const isEndpoint = (lo != null && ymd === lo) || (hi != null && ymd === hi);
+      const isInRange = lo != null && hi != null && ymd > lo && ymd < hi;
+      const label = year + "-" + pad2(month) + "-" + pad2(day);
+      cells.push(
+        widgetActionControl(
+          "Button",
+          label,
+          {
+            key: String(ymd),
+            name: label,
+            selected: isEndpoint || isInRange,
+            width: cellW,
+            height: 28,
+            padding: 0,
+            cornerRadius: 6,
+            background: isEndpoint ? "Accent" : (isInRange ? "Info" : undefined),
+            onTrigger: typeof p.onPick === "function" ? function () { p.onPick(ymd); } : undefined,
+          },
+          { direction: "row", align: "center", justify: "center" },
+          [caption(String(day), { key: "lbl" })]
+        )
+      );
+      if (cells.length === 7) {
+        weeks.push(row({ key: "dp-wk-" + weeks.length, role: "Generic", name: "Week " + (weeks.length + 1), gap: 2 }, cells));
+        cells = [];
+      }
+    }
+    if (cells.length > 0) {
+      while (cells.length < 7) {
+        cells.push(h("view", { key: "dp-pe-" + cells.length, role: "Generic", name: "", width: cellW, height: 28 }));
+      }
+      weeks.push(row({ key: "dp-wk-" + weeks.length, role: "Generic", name: "Week " + (weeks.length + 1), gap: 2 }, cells));
+    }
+
+    const gridKids = calendarGridRows(
+      headerRow,
+      ["M", "T", "W", "T", "F", "S", "S"],
+      cellW,
+      weeks,
+      restArgs(arguments, 1)
+    );
+    return widgetBox(
+      "Grid",
+      name,
+      Object.assign({}, p, { selected: undefined, onTrigger: undefined }),
+      {
+        direction: "column",
+        gap: 4,
+        padding: 8,
+        surface: "canvas",
+        border: { width: 1, color: "Border" },
+        cornerRadius: 10,
+      },
+      gridKids
+    );
   }
 
   function Divider(props) {
@@ -3128,17 +3905,123 @@
 
   function LogViewer(props) {
     const p = props || {};
-    return widgetItemsBar(
+    const name = nonEmptyName(p, "LogViewer");
+    const entries = Array.isArray(p.entries) ? p.entries : [];
+    const minSev = parseLogSeverity(p.minLevel || "TRACE");
+    const q = p.query != null ? String(p.query).trim().toLowerCase() : "";
+    const filtered = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const raw = entries[i];
+      const item = typeof raw === "string"
+        ? { message: raw, level: "INFO" }
+        : (raw || { message: "" });
+      const sev = parseLogSeverity(item.level || "INFO");
+      if (sev.rank < minSev.rank) continue;
+      const msg = item.message != null ? String(item.message) : (item.text != null ? String(item.text) : "");
+      const src = item.source != null ? String(item.source) : "";
+      const ts = item.timestamp != null ? String(item.timestamp) : "";
+      if (q.length > 0) {
+        const hay = (ts + " " + sev.label + " " + src + " " + msg).toLowerCase();
+        if (hay.indexOf(q) < 0) continue;
+      }
+      filtered.push({ id: item.id != null ? String(item.id) : ("log-" + i), ts, sev, src, msg });
+    }
+
+    const rowH = Number.isFinite(p.rowHeight) && p.rowHeight > 0 ? p.rowHeight : 24;
+    const viewportH = Number.isFinite(p.viewportHeight) && p.viewportHeight > 0 ? p.viewportHeight : 180;
+    const stickyBottom = p.stickyBottom !== undefined ? Boolean(p.stickyBottom) : true;
+    const win = computeVirtualWindow(
+      filtered.length,
+      rowH,
+      viewportH,
+      p.scrollOffset,
+      p.overscan,
+      stickyBottom,
+      p.rowHeights
+    );
+    const tailActive = stickyBottom && win.atBottom;
+
+    const headerKids = [
+      caption(name, { key: "lv-name" }),
+      Badge({ key: "lv-level", label: ">= " + minSev.label }),
+    ];
+    if (q.length > 0) {
+      headerKids.push(Badge({ key: "lv-query", label: "match: " + q }));
+    }
+    headerKids.push(caption(filtered.length + "/" + entries.length + " rows", { key: "lv-count", color: "TextMuted" }));
+    headerKids.push(Badge({ key: "lv-tail", label: tailActive ? "TAIL" : "PAUSED" }));
+    headerKids.push(button("Jump to latest", {
+      key: "lv-jump",
+      name: "Jump to latest",
+      height: 24,
+      padding: { top: 2, right: 8, bottom: 2, left: 8 },
+      onTrigger: typeof p.onJumpLatest === "function" ? p.onJumpLatest : undefined,
+    }));
+
+    const listKids = [];
+    if (filtered.length === 0) {
+      listKids.push(caption("No matching log lines", { key: "lv-empty", color: "TextMuted", padding: 8 }));
+    } else {
+      if (win.topPx > 0) {
+        listKids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: win.topPx, shrink: false }));
+      }
+      for (let i = win.first; i < win.end; i += 1) {
+        const entry = filtered[i];
+        const rowKids = [];
+        if (entry.ts) {
+          rowKids.push(caption(entry.ts, { key: "ts-" + i, color: "TextMuted", textRole: "Mono" }));
+        }
+        rowKids.push(caption(entry.sev.label, { key: "lvl-" + i, color: entry.sev.color, textRole: "Mono" }));
+        if (entry.src) {
+          rowKids.push(caption(entry.src, { key: "src-" + i, color: "Accent", textRole: "Mono" }));
+        }
+        rowKids.push(caption(entry.msg, { key: "msg-" + i, textRole: "Mono" }));
+        listKids.push(row({
+          key: entry.id,
+          role: "ListItem",
+          name: entry.sev.label + " " + entry.msg,
+          align: "center",
+          gap: 6,
+          height: rowH,
+        }, rowKids));
+      }
+      if (win.bottomPx > 0) {
+        listKids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: win.bottomPx, shrink: false }));
+      }
+    }
+
+    const listNode = widgetBox(
       "List",
-      "LogViewer",
-      p.entries,
-      p,
-      { direction: "column", gap: 2 },
-      function (entry, i) {
-        const line = typeof entry === "string" ? entry : (entry && entry.message ? String(entry.message) : "");
-        return caption(line, { key: "log-" + i, textRole: "Mono" });
+      name + " Lines",
+      {
+        key: "lv-list",
+        height: viewportH,
+        scrollOffset: win.effectiveOffset,
+        scrollAxis: "Vertical",
+        clip: true,
       },
-      restArgs(arguments, 1)
+      { direction: "column", gap: 0 },
+      listKids
+    );
+
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, {
+        selected: undefined,
+        onTrigger: undefined,
+        scrollOffset: undefined,
+        scrollAxis: undefined,
+        height: undefined,
+      }),
+      {
+        direction: "column",
+        gap: 4,
+        border: { width: 1, color: "Border" },
+        cornerRadius: 6,
+        padding: 6,
+      },
+      [row({ key: "lv-header", role: "Generic", name: "Log Header", align: "center", gap: 6, flexWrap: true }, headerKids), listNode].concat(restArgs(arguments, 1))
     );
   }
 
@@ -3187,14 +4070,104 @@
 
   function NumberInput(props) {
     const p = props || {};
-    const extra = [];
-    if (p.prefix != null) extra.push(caption(String(p.prefix), { key: "prefix" }));
-    if (p.suffix != null) extra.push(caption(String(p.suffix), { key: "suffix" }));
-    return widgetTextInput("TextInput", "NumberInput", p, { direction: "row" }, extra.concat(restArgs(arguments, 1)));
+    const name = nonEmptyName(p, "NumberInput");
+    const disabled = Boolean(p.disabled);
+    const hasMin = Number.isFinite(p.min);
+    const hasMax = Number.isFinite(p.max);
+    const min = hasMin ? p.min : null;
+    const max = hasMax ? p.max : null;
+    const step = Number.isFinite(p.step) && p.step > 0 ? p.step : 1;
+    const precision = Number.isFinite(p.precision)
+      ? Math.max(0, Math.min(20, Math.floor(p.precision)))
+      : 0;
+    const parsed = p.value === "" || p.value == null ? Number.NaN : Number(p.value);
+    const hasFinite = Number.isFinite(parsed);
+    const curVal = hasFinite ? parsed : 0;
+    const formatted = hasFinite
+      ? curVal.toFixed(precision)
+      : (p.value != null ? String(p.value) : (0).toFixed(precision));
+    const display = (p.prefix != null ? String(p.prefix) : "")
+      + formatted
+      + (p.suffix != null ? String(p.suffix) : "");
+
+    const decDisabled = disabled || (min != null && curVal <= min);
+    const incDisabled = disabled || (max != null && curVal >= max);
+    const nextDown = min != null ? Math.max(min, curVal - step) : (curVal - step);
+    const nextUp = max != null ? Math.min(max, curVal + step) : (curVal + step);
+
+    const readout = widgetTextInput(
+      "TextInput",
+      name,
+      {
+        key: "readout",
+        name: name,
+        value: display,
+        disabled: disabled,
+        onTrigger: p.onTrigger,
+      },
+      { direction: "row", align: "center" },
+      []
+    );
+    const kids = [
+      renderStepButton(
+        "−",
+        "Decrease",
+        28,
+        typeof p.onChange === "function" ? function () { p.onChange(nextDown); } : undefined,
+        decDisabled
+      ),
+      readout,
+      renderStepButton(
+        "+",
+        "Increase",
+        28,
+        typeof p.onChange === "function" ? function () { p.onChange(nextUp); } : undefined,
+        incDisabled
+      ),
+    ];
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { onTrigger: undefined, onChange: undefined }),
+      { direction: "row", align: "center", gap: 6 },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function OtpInput(props) {
-    return widgetTextInput("TextInput", "OtpInput", props, { direction: "row" }, restArgs(arguments, 1));
+    const p = props || {};
+    const name = nonEmptyName(p, "OtpInput");
+    const digits = Number.isFinite(p.digits) ? Math.max(1, Math.min(12, Math.floor(p.digits))) : 6;
+    const valStr = p.value == null ? "" : String(p.value);
+    const rawActive = Number.isFinite(p.activeIndex) ? Math.floor(p.activeIndex) : valStr.length;
+    const activeIdx = Math.max(0, Math.min(digits - 1, rawActive));
+    const cells = [];
+    for (let i = 0; i < digits; i += 1) {
+      const ch = i < valStr.length ? valStr.charAt(i) : "•";
+      const isFocused = i === activeIdx;
+      cells.push(
+        h("view", {
+          key: "otp-" + i,
+          role: "Generic",
+          name: "",
+          width: 34,
+          height: 40,
+          align: "center",
+          justify: "center",
+          cornerRadius: 8,
+          surface: "canvas",
+          border: { width: isFocused ? 2 : 1, color: isFocused ? "FocusRing" : "Border" },
+          shrink: false,
+        }, [text(ch, { key: "d-" + i, color: i < valStr.length ? "Text" : "TextMuted" })])
+      );
+    }
+    return widgetBox(
+      "TextInput",
+      name,
+      Object.assign({}, p, { onChange: p.onChange, onTrigger: p.onTrigger }),
+      { direction: "row", align: "center", gap: 6 },
+      cells.concat(restArgs(arguments, 1))
+    );
   }
 
   function Pagination(props) {
@@ -3235,19 +4208,175 @@
 
   function ProgressBar(props) {
     const p = props || {};
+    const name = nonEmptyName(p, "ProgressBar");
     const ratio = Number.isFinite(p.ratio) ? Math.max(0, Math.min(1, p.ratio)) : 0;
-    const kids = p.showLabel ? [caption(Math.round(ratio * 100) + "%", { key: "label" })] : [];
-    return widgetBox("ProgressBar", "ProgressBar", p, { direction: "row", align: "center", gap: 8 }, kids.concat(restArgs(arguments, 1)));
+    const width = Number.isFinite(p.width) && p.width > 0 ? p.width : 200;
+    const height = Number.isFinite(p.height) && p.height > 0 ? p.height : 8;
+    const pct = Math.round(ratio * 100);
+    const fillW = Math.round(width * ratio);
+    const fillNode = h("view", {
+      key: "fill",
+      role: "Generic",
+      name: "",
+      width: fillW,
+      height: height,
+      background: "Accent",
+      shrink: false,
+    });
+    const track = renderTrackFill(width, height, "Border", [fillNode], {
+      key: "track",
+      role: "ProgressBar",
+      name: name + ": " + pct + "%",
+      cornerRadius: height / 2,
+    });
+    if (!p.showLabel) {
+      return widgetBox(
+        "ProgressBar",
+        name + ": " + pct + "%",
+        Object.assign({}, p, { width: width, height: height, cornerRadius: height / 2, background: "Border", clip: true }),
+        { direction: "row", align: "center" },
+        [fillNode].concat(restArgs(arguments, 1))
+      );
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { width: undefined, height: undefined }),
+      { direction: "row", align: "center", gap: 8 },
+      [track, caption(pct + "%", { key: "label" })].concat(restArgs(arguments, 1))
+    );
   }
 
   function PullToRefresh(props) {
     const p = props || {};
-    const axStates = mergeAxStates(p.axStates, p.refreshing ? IR.AX_STATE.BUSY : 0, 0);
-    return widgetBox("Generic", "PullToRefresh", Object.assign({}, p, { axStates: axStates }), { direction: "column" }, restArgs(arguments, 1));
+    const name = nonEmptyName(p, "PullToRefresh");
+    const refreshing = Boolean(p.refreshing);
+    const pullRatio = Number.isFinite(p.pullRatio) ? Math.max(0, Math.min(1, p.pullRatio)) : 0;
+    const axStates = mergeAxStates(p.axStates, refreshing ? IR.AX_STATE.BUSY : 0, 0);
+    const kids = [];
+    if (refreshing || pullRatio > 0.01) {
+      const msg = refreshing
+        ? "Refreshing feed..."
+        : (pullRatio >= 1 ? "Release to refresh" : "Pull to refresh (" + Math.round(pullRatio * 100) + "%)");
+      const bannerKids = [
+        h("view", {
+          key: "ptr-dot",
+          role: "Generic",
+          name: "",
+          width: 8,
+          height: 8,
+          cornerRadius: 4,
+          background: refreshing || pullRatio >= 1 ? "Accent" : "TextMuted",
+        }),
+        caption(msg, { key: "ptr-msg" }),
+      ];
+      if (!refreshing && pullRatio >= 1 && typeof p.onRefresh === "function") {
+        bannerKids.push(button("Refresh", {
+          key: "ptr-btn",
+          name: "Refresh",
+          height: 24,
+          padding: { top: 2, right: 8, bottom: 2, left: 8 },
+          onTrigger: p.onRefresh,
+        }));
+      }
+      kids.push(row({
+        key: "ptr-banner",
+        role: "Status",
+        name: msg,
+        align: "center",
+        justify: "center",
+        gap: 6,
+        padding: 6,
+        surface: "canvas",
+      }, bannerKids));
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { axStates: axStates, onTrigger: undefined }),
+      { direction: "column", gap: 8 },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function RangeSlider(props) {
-    return widgetActionControl("Slider", "RangeSlider", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+    const p = props || {};
+    const name = nonEmptyName(p, "RangeSlider");
+    const min = Number.isFinite(p.min) ? p.min : 0;
+    const max = Number.isFinite(p.max) && p.max > min ? p.max : min + 100;
+    const span = max - min;
+    const step = Number.isFinite(p.step) && p.step > 0 ? p.step : 1;
+    const minGap = Number.isFinite(p.minGap) && p.minGap >= 0 ? Math.min(span, p.minGap) : 0;
+    let lo = Number.isFinite(p.low) ? Math.max(min, Math.min(max, p.low)) : min;
+    let hi = Number.isFinite(p.high) ? Math.max(min, Math.min(max, p.high)) : max;
+    if (lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    if (hi - lo < minGap) {
+      hi = Math.min(max, lo + minGap);
+      if (hi - lo < minGap) lo = Math.max(min, hi - minGap);
+    }
+
+    const width = Number.isFinite(p.width) && p.width > 0 ? p.width : 180;
+    const leftPx = Math.round(((lo - min) / span) * width);
+    const rightPx = Math.round(((max - hi) / span) * width);
+    const barPx = Math.max(0, width - leftPx - rightPx);
+    const track = renderTrackFill(
+      width,
+      12,
+      "Border",
+      [
+        h("view", { key: "pad-l", role: "Generic", name: "", width: leftPx, height: 12, shrink: false }),
+        h("view", { key: "span", role: "Generic", name: "", width: barPx, height: 12, background: "Accent", shrink: false }),
+        h("view", { key: "pad-r", role: "Generic", name: "", width: rightPx, height: 12, shrink: false }),
+      ],
+      {
+        key: "track",
+        role: "Slider",
+        name: name,
+        cornerRadius: 6,
+        onDrag: p.onDrag,
+      }
+    );
+
+    const hdrKids = [
+      caption(name, { key: "rs-name" }),
+      caption(lo + " – " + hi, { key: "rs-val", color: "TextMuted" }),
+    ];
+    if (typeof p.onChange === "function") {
+      hdrKids.push(renderStepButton("low−", "Decrease low", 24, function () {
+        const nextLo = Math.max(min, lo - step);
+        p.onChange([nextLo, hi]);
+      }, lo <= min));
+      hdrKids.push(renderStepButton("low+", "Increase low", 24, function () {
+        const nextLo = Math.min(hi - minGap, lo + step);
+        p.onChange([nextLo, hi]);
+      }, lo + minGap >= hi));
+      hdrKids.push(renderStepButton("high−", "Decrease high", 24, function () {
+        const nextHi = Math.max(lo + minGap, hi - step);
+        p.onChange([lo, nextHi]);
+      }, hi - minGap <= lo));
+      hdrKids.push(renderStepButton("high+", "Increase high", 24, function () {
+        const nextHi = Math.min(max, hi + step);
+        p.onChange([lo, nextHi]);
+      }, hi >= max));
+    }
+
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
+      { direction: "column", gap: 6 },
+      [row({ key: "rs-hdr", align: "center", gap: 6, flexWrap: true }, hdrKids), track].concat(restArgs(arguments, 1))
+    );
   }
 
   function Rating(props) {
@@ -3282,11 +4411,58 @@
 
   function ResponsiveGrid(props) {
     const p = props || {};
-    return widgetBox("Generic", "ResponsiveGrid", p, { direction: "row", gap: p.gap == null ? 8 : p.gap }, restArgs(arguments, 1));
+    const name = nonEmptyName(p, "ResponsiveGrid");
+    const gap = Number.isFinite(p.gap) && p.gap >= 0 ? p.gap : 8;
+    const rawW = p.containerWidth != null ? p.containerWidth : p.width;
+    let cols;
+    if (Number.isFinite(p.columns)) {
+      cols = Math.max(1, Math.floor(p.columns));
+    } else if (Number.isFinite(rawW)) {
+      cols = rawW >= 1024 ? 4 : (rawW >= 840 ? 3 : (rawW >= 600 ? 2 : 1));
+    } else {
+      cols = 1;
+    }
+    const items = restArgs(arguments, 1);
+    const gridRows = [];
+    for (let i = 0; i < items.length; i += cols) {
+      const cells = [];
+      for (let c = 0; c < cols; c += 1) {
+        const idx = i + c;
+        if (idx < items.length) {
+          cells.push(h("view", { key: "rg-c-" + idx, role: "Generic", name: "", flexGrow: 1 }, [items[idx]]));
+        } else {
+          cells.push(h("view", { key: "rg-pad-" + i + "-" + c, role: "Generic", name: "", flexGrow: 1 }));
+        }
+      }
+      gridRows.push(row({ key: "rg-r-" + Math.floor(i / cols), role: "Generic", name: "", gap: gap }, cells));
+    }
+    return widgetBox("Generic", name, p, { direction: "column", gap: gap }, gridRows);
   }
 
   function RichEditor(props) {
-    return widgetTextInput("TextInput", "RichEditor", props, { direction: "column", multiline: true }, restArgs(arguments, 1));
+    const p = props || {};
+    const name = nonEmptyName(p, "RichEditor");
+    const height = Number.isFinite(p.height) && p.height > 0 ? p.height : 96;
+    const val = p.value == null ? "" : String(p.value);
+    const kids = [
+      text(val, {
+        key: "editor-text",
+        color: p.disabled ? "TextMuted" : "Text",
+        multiline: true,
+      }),
+    ].concat(restArgs(arguments, 1));
+    return widgetBox(
+      "TextInput",
+      name,
+      Object.assign({}, p, {
+        height: height,
+        clip: true,
+        onChange: p.onChange,
+        onTrigger: p.onTrigger,
+      }),
+      { direction: "column", gap: 4, padding: 8 },
+      kids
+    );
   }
 
   function SearchInput(props) {
@@ -3299,7 +4475,70 @@
   }
 
   function SeekBar(props) {
-    return widgetActionControl("Slider", "SeekBar", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+    const p = props || {};
+    const name = nonEmptyName(p, "SeekBar");
+    const durationSecs = Number.isFinite(p.durationSecs) && p.durationSecs > 0 ? p.durationSecs : 1;
+    const currentSecs = Number.isFinite(p.currentSecs) ? Math.max(0, Math.min(durationSecs, p.currentSecs)) : 0;
+    const bufferedRaw = Number.isFinite(p.bufferedSecs) ? p.bufferedSecs : currentSecs;
+    const bufferedSecs = Math.max(currentSecs, Math.min(durationSecs, bufferedRaw));
+    const width = Number.isFinite(p.width) && p.width > 0 ? p.width : 280;
+    const playedW = Math.round((currentSecs / durationSecs) * width);
+    const bufferedW = Math.max(0, Math.round((bufferedSecs / durationSecs) * width) - playedW);
+    const trackKids = [
+      h("view", { key: "played", role: "Generic", name: "", width: playedW, height: 8, background: "Accent", shrink: false }),
+      h("view", { key: "buffered", role: "Generic", name: "", width: bufferedW, height: 8, background: "TextMuted", shrink: false }),
+    ];
+    if (Array.isArray(p.chapters)) {
+      for (let i = 0; i < p.chapters.length; i += 1) {
+        const frac = Number.isFinite(p.chapters[i]) ? Math.max(0, Math.min(1, p.chapters[i])) : null;
+        if (frac == null) continue;
+        trackKids.push(h("view", {
+          key: "ch-" + i,
+          role: "Generic",
+          name: "Chapter " + (i + 1),
+          width: 2,
+          height: 14,
+          background: "Surface",
+          shrink: false,
+        }));
+      }
+    }
+    const track = renderTrackFill(width, 20, "Border", trackKids, {
+      key: "track",
+      role: "Slider",
+      name: name,
+      cornerRadius: 4,
+      onDrag: p.onDrag,
+    });
+    const barKids = [];
+    if (typeof p.onChange === "function") {
+      barKids.push(renderStepButton("-10", "Seek backward", 28, function () {
+        p.onChange(Math.max(0, currentSecs - 10));
+      }, currentSecs <= 0));
+    }
+    barKids.push(track);
+    if (typeof p.onChange === "function") {
+      barKids.push(renderStepButton("+10", "Seek forward", 28, function () {
+        p.onChange(Math.min(durationSecs, currentSecs + 10));
+      }, currentSecs >= durationSecs));
+    }
+    const timeRow = row({ key: "times", justify: "space_between", width: width }, [
+      caption(formatMmSs(currentSecs), { key: "cur", color: "TextMuted" }),
+      caption(formatMmSs(durationSecs), { key: "dur", color: "TextMuted" }),
+    ]);
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
+      { direction: "column", gap: 4 },
+      [row({ key: "bar", align: "center", gap: 6 }, barKids), timeRow].concat(restArgs(arguments, 1))
+    );
   }
 
   function SegmentedControl(props) {
@@ -3383,8 +4622,36 @@
 
   function ShortcutRecorder(props) {
     const p = props || {};
-    const label = p.combo != null && String(p.combo).length > 0 ? String(p.combo) : nonEmptyName(p, "ShortcutRecorder");
-    return widgetActionControl("Button", label, p, { direction: "row", align: "center" }, [caption(label, { key: "combo" })].concat(restArgs(arguments, 1)));
+    const name = nonEmptyName(p, "ShortcutRecorder");
+    const recording = Boolean(p.recording);
+    const comboStr = p.combo != null ? String(p.combo).trim() : "";
+    const badgeLabel = recording ? "Press keys…" : (comboStr.length > 0 ? comboStr : "Unbound");
+    const badgeTone = recording ? "Warning" : (comboStr.length > 0 ? "Accent" : "Border");
+    const kids = [
+      Badge({ key: "combo", label: badgeLabel, background: badgeTone }),
+      button(recording ? "Stop" : "Record", {
+        key: "toggle",
+        name: recording ? "Stop recording" : "Record shortcut",
+        height: 28,
+        padding: { top: 2, right: 8, bottom: 2, left: 8 },
+        onTrigger: typeof p.onToggle === "function" ? p.onToggle : p.onTrigger,
+      }),
+      button("Clear", {
+        key: "clear",
+        name: "Clear",
+        height: 28,
+        padding: { top: 2, right: 8, bottom: 2, left: 8 },
+        disabled: comboStr.length === 0 && !recording,
+        onTrigger: typeof p.onClear === "function" ? p.onClear : undefined,
+      }),
+    ];
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { onTrigger: undefined, onToggle: undefined, onClear: undefined }),
+      { direction: "row", align: "center", gap: 6, flexWrap: true },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function Skeleton(props) {
@@ -3393,15 +4660,121 @@
   }
 
   function Slider(props) {
-    return widgetActionControl("Slider", "Slider", props, { direction: "row", align: "center" }, restArgs(arguments, 1));
+    const p = props || {};
+    const name = nonEmptyName(p, "Slider");
+    const disabled = Boolean(p.disabled);
+    const min = Number.isFinite(p.min) ? p.min : 0;
+    const max = Number.isFinite(p.max) && p.max > min ? p.max : min + 100;
+    const span = max - min;
+    const step = Number.isFinite(p.step) && p.step > 0 ? p.step : 1;
+    const val = Number.isFinite(p.value) ? Math.max(min, Math.min(max, p.value)) : min;
+    const ratio = Number.isFinite(p.ratio)
+      ? Math.max(0, Math.min(1, p.ratio))
+      : ((val - min) / span);
+    const width = Number.isFinite(p.width) && p.width > 0 ? p.width : 160;
+    const fillW = Math.round(width * ratio);
+    const fill = h("view", {
+      key: "fill",
+      role: "Generic",
+      name: "",
+      width: fillW,
+      height: 24,
+      background: disabled ? "TextMuted" : "Accent",
+      shrink: false,
+    });
+    const track = renderTrackFill(width, 24, "Border", [fill], {
+      key: "track",
+      role: "Slider",
+      name: name,
+      cornerRadius: 6,
+      disabled: disabled,
+      onDrag: disabled ? undefined : p.onDrag,
+      onTrigger: disabled ? undefined : p.onTrigger,
+    });
+    if (typeof p.onChange !== "function") {
+      return widgetBox(
+        "Slider",
+        name,
+        Object.assign({}, p, { width: width, height: 24, background: "Border", cornerRadius: 6, clip: true }),
+        { direction: "row", align: "center" },
+        [fill].concat(restArgs(arguments, 1))
+      );
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
+      { direction: "row", align: "center", gap: 6 },
+      [
+        renderStepButton("−", "Decrease", 24, function () {
+          p.onChange(Math.max(min, val - step));
+        }, disabled || val <= min),
+        track,
+        renderStepButton("+", "Increase", 24, function () {
+          p.onChange(Math.min(max, val + step));
+        }, disabled || val >= max),
+      ].concat(restArgs(arguments, 1))
+    );
   }
 
   function SplitPane(props) {
     const p = props || {};
+    const name = nonEmptyName(p, "SplitPane");
+    const vertical = p.orientation === "vertical";
+    const minPx = Number.isFinite(p.minPx) && p.minPx >= 0 ? p.minPx : 120;
+    const maxPx = Number.isFinite(p.maxPx) && p.maxPx >= minPx ? p.maxPx : Math.max(minPx, 640);
+    const hasSplitPx = Number.isFinite(p.splitPx);
+    const splitPx = hasSplitPx ? Math.max(minPx, Math.min(maxPx, p.splitPx)) : null;
+    const ratio = Number.isFinite(p.ratio) ? Math.max(0.1, Math.min(0.9, p.ratio)) : 0.5;
+    const leadProps = vertical
+      ? (splitPx != null ? { key: "leading", height: splitPx } : { key: "leading", flexGrow: ratio })
+      : (splitPx != null ? { key: "leading", width: splitPx } : { key: "leading", flexGrow: ratio });
+    const trailProps = { key: "trailing", flexGrow: splitPx != null ? 1 : (1 - ratio) };
     const kids = [];
-    if (p.leading != null) kids.push(p.leading);
-    if (p.trailing != null) kids.push(p.trailing);
-    return widgetBox("Generic", "SplitPane", p, { direction: "row", gap: 4 }, kids.concat(restArgs(arguments, 1)));
+    if (p.leading != null) {
+      kids.push(h("view", leadProps, [p.leading]));
+    }
+    const grip = h("view", {
+      key: "sash-grip",
+      role: "Generic",
+      name: "",
+      width: vertical ? 24 : 2,
+      height: vertical ? 2 : 24,
+      background: "TextMuted",
+      cornerRadius: 1,
+    });
+    kids.push(
+      widgetActionControl(
+        "Button",
+        "Resize " + name,
+        {
+          key: "sash",
+          name: "Resize " + name,
+          width: vertical ? undefined : 8,
+          height: vertical ? 8 : undefined,
+          background: "Border",
+          onDrag: p.onDrag,
+        },
+        { direction: "row", align: "center", justify: "center", shrink: false },
+        [grip]
+      )
+    );
+    if (p.trailing != null) {
+      kids.push(h("view", trailProps, [p.trailing]));
+    }
+    return widgetBox(
+      "Generic",
+      name,
+      Object.assign({}, p, { orientation: p.orientation, onDrag: undefined }),
+      { direction: vertical ? "column" : "row", gap: 0 },
+      kids.concat(restArgs(arguments, 1))
+    );
   }
 
   function StatusBar(props) {
@@ -3510,12 +4883,45 @@
   function Toggle(props) {
     const p = props || {};
     const label = nonEmptyName(p, "Toggle");
+    const checked = Boolean(p.checked);
+    const disabled = Boolean(p.disabled);
+    const track = h("view", {
+      key: "track",
+      role: "Generic",
+      name: "",
+      width: 36,
+      height: 20,
+      cornerRadius: 10,
+      background: checked ? "Accent" : "Border",
+      padding: 2,
+      direction: "row",
+      align: "center",
+      justify: checked ? "end" : "start",
+      shrink: false,
+    }, [
+      h("view", {
+        key: "thumb",
+        role: "Generic",
+        name: "",
+        width: 16,
+        height: 16,
+        cornerRadius: 8,
+        background: disabled ? "TextMuted" : "OnAccent",
+        shrink: false,
+      }),
+    ]);
     return widgetActionControl(
       "Switch",
       label,
-      p,
+      Object.assign({}, p, { checked: checked, disabled: disabled, onTrigger: p.onTrigger }),
       { direction: "row", align: "center", gap: 8, height: 24 },
-      [caption(p.label != null ? String(p.label) : label, { key: "lbl" })].concat(restArgs(arguments, 1))
+      [
+        track,
+        caption(p.label != null ? String(p.label) : label, {
+          key: "lbl",
+          color: disabled ? "TextMuted" : "Text",
+        }),
+      ].concat(restArgs(arguments, 1))
     );
   }
 
@@ -3544,28 +4950,94 @@
 
   function TreeView(props) {
     const p = props || {};
-    return widgetItemsBar(
-      "Tree",
-      "TreeView",
-      p.roots,
-      p,
-      { direction: "column", gap: 2 },
-      function (node, i) {
-        const spec = typeof node === "string" ? { label: node } : (node || {});
+    const name = nonEmptyName(p, "TreeView");
+    const roots = Array.isArray(p.roots) ? p.roots : [];
+    const expandedSet = new Set();
+    if (p.expanded instanceof Set) {
+      p.expanded.forEach(function (v) { expandedSet.add(String(v)); });
+    } else if (Array.isArray(p.expanded)) {
+      for (let i = 0; i < p.expanded.length; i += 1) expandedSet.add(String(p.expanded[i]));
+    }
+    const selectedId = p.selected != null ? String(p.selected) : null;
+    const rows = [];
+
+    function walkNodes(nodes, depth, pathVisited) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        const raw = nodes[i];
+        if (raw == null) continue;
+        const isObj = typeof raw === "object";
+        if (isObj && pathVisited.has(raw)) continue;
+        const spec = typeof raw === "string" ? { id: raw, label: raw } : raw;
+        const id = spec.id != null ? spec.id : (spec.label != null ? spec.label : i);
+        const idStr = String(id);
         const label = nonEmptyName(spec, "Node " + (i + 1));
-        return widgetActionControl(
-          "Button",
-          label,
-          {
-            key: spec.id != null ? String(spec.id) : "node-" + i,
-            name: label,
-            onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(spec.id != null ? spec.id : i); } : undefined,
-          },
-          { direction: "row", align: "center" },
-          [caption(label, { key: "lbl" })]
+        const children = Array.isArray(spec.children) ? spec.children : [];
+        const hasKids = children.length > 0;
+        const isExpanded = hasKids && expandedSet.has(idStr);
+        const isSelected = selectedId != null && selectedId === idStr;
+        const rowKids = [];
+        if (depth > 0) {
+          rowKids.push(h("view", {
+            key: "ind-" + idStr + "-" + depth,
+            role: "Generic",
+            name: "",
+            width: depth * 14,
+            height: 1,
+            shrink: false,
+          }));
+        }
+        if (hasKids) {
+          rowKids.push(
+            button(isExpanded ? "▾" : "▸", {
+              key: "tog-" + idStr,
+              name: "Toggle " + label,
+              width: 20,
+              height: 20,
+              padding: 0,
+              onTrigger: typeof p.onToggle === "function" ? function () { p.onToggle(id); } : undefined,
+            })
+          );
+        }
+        rowKids.push(
+          widgetActionControl(
+            "Button",
+            label,
+            {
+              key: "lbl-" + idStr,
+              name: label,
+              selected: isSelected,
+              onTrigger: typeof p.onSelect === "function" ? function () { p.onSelect(id); } : undefined,
+            },
+            { direction: "row", align: "center", padding: { top: 2, right: 6, bottom: 2, left: 6 } },
+            [caption(label, { key: "txt" })]
+          )
         );
-      },
-      restArgs(arguments, 1)
+        const axBits = mergeAxStates(0, (hasKids && isExpanded ? IR.AX_STATE.EXPANDED : 0) | (isSelected ? IR.AX_STATE.SELECTED : 0), 0);
+        rows.push(
+          row({
+            key: "node-" + idStr + "-" + depth + "-" + i,
+            role: "ListItem",
+            name: label,
+            align: "center",
+            gap: 4,
+            axStates: axBits,
+          }, rowKids)
+        );
+        if (isExpanded) {
+          if (isObj) pathVisited.add(raw);
+          walkNodes(children, depth + 1, pathVisited);
+          if (isObj) pathVisited.delete(raw);
+        }
+      }
+    }
+
+    walkNodes(roots, 0, new Set());
+    return widgetBox(
+      "Tree",
+      name,
+      Object.assign({}, p, { selected: undefined, onTrigger: undefined }),
+      { direction: "column", gap: 2 },
+      rows.concat(restArgs(arguments, 1))
     );
   }
 
@@ -3597,6 +5069,7 @@
     column,
     row,
     stack,
+    grid,
     scroll,
     text,
     title,

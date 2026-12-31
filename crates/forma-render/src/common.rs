@@ -451,6 +451,7 @@ pub(crate) fn scene_item_region(item: &SceneItem) -> Option<(Rect, Option<Rect>)
         SceneItem::Rect { rect, clip, .. }
         | SceneItem::BackdropBlur { rect, clip, .. }
         | SceneItem::Image { rect, clip, .. }
+        | SceneItem::WideRect { rect, clip, .. }
         | SceneItem::GlyphRun {
             bounds: rect, clip, ..
         } => Some((*rect, *clip)),
@@ -798,14 +799,161 @@ pub(crate) fn to_normalized_coords(variations: &[(u32, f32)]) -> Vec<i16> {
         .collect()
 }
 
-/// 创建离屏纹理(Rgba8Unorm,STORAGE_BINDING | TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC | COPY_DST)。
+/// Shared WGSL color-space transfer & gamut conversion helpers (`SPEC-V5-06-R2`).
 #[cfg(feature = "gpu")]
-pub(crate) fn create_offscreen_texture(
+pub(crate) const COLOR_MATH_WGSL: &str = r#"
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    let a = abs(c);
+    let v = select(pow((a + 0.055) / 1.055, 2.4), a / 12.92, a <= 0.04045);
+    return select(v, -v, c < 0.0);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let a = abs(c);
+    let v = select(1.055 * pow(a, 1.0 / 2.4) - 0.055, a * 12.92, a <= 0.0031308);
+    return select(v, -v, c < 0.0);
+}
+
+fn srgb_to_linear3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_ch(c.x), srgb_to_linear_ch(c.y), srgb_to_linear_ch(c.z));
+}
+
+fn linear_to_srgb3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_ch(c.x), linear_to_srgb_ch(c.y), linear_to_srgb_ch(c.z));
+}
+
+fn linear_srgb_to_linear_p3(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.8224621 * rgb.x + 0.1775380 * rgb.y,
+        0.0331941 * rgb.x + 0.9668058 * rgb.y,
+        0.0170827 * rgb.x + 0.0723974 * rgb.y + 0.9105199 * rgb.z,
+    );
+}
+
+fn linear_p3_to_linear_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249401 * rgb.x - 0.2249401 * rgb.y,
+        -0.0420569 * rgb.x + 1.0420569 * rgb.y,
+        -0.0196376 * rgb.x - 0.0786361 * rgb.y + 1.0982737 * rgb.z,
+    );
+}
+"#;
+
+/// Convert IEEE-754 binary16 bits to `f32` without extra crate dependencies.
+#[cfg(feature = "gpu")]
+#[inline]
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | ((e as u32) << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | (0xff << 23) | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+/// Bytes per pixel for Forma-supported color target formats.
+#[cfg(feature = "gpu")]
+#[inline]
+pub(crate) fn texture_format_bpp(format: wgpu::TextureFormat) -> u32 {
+    match format {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        _ => 4,
+    }
+}
+
+/// Overflow-safe resident byte footprint for a 2D texture of `format`.
+#[cfg(feature = "gpu")]
+#[inline]
+pub(crate) fn texture_bytes(width: u32, height: u32, format: wgpu::TextureFormat) -> usize {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(u64::from(texture_format_bpp(format)));
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// Sample WCAG relative luminance stats from extended-linear Display P3 `f32` RGBA pixels.
+#[cfg(feature = "gpu")]
+pub(crate) fn sample_luminance_stats_rgba_f32(
+    rgba: &[f32],
+    width: u32,
+    height: u32,
+    region: Rect,
+) -> Option<LuminanceStats> {
+    let x0 = region.x.max(0.0) as u32;
+    let y0 = region.y.max(0.0) as u32;
+    let x1 = ((region.x + region.width).max(0.0) as u32).min(width);
+    let y1 = ((region.y + region.height).max(0.0) as u32).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = ((y * width + x) * 4) as usize;
+            let px = rgba.get(off..off + 4)?;
+            let a = px[3];
+            let (r, g, b) = if a > 0.0 && a < 1.0 {
+                (px[0] / a, px[1] / a, px[2] / a)
+            } else if a <= 0.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (px[0], px[1], px[2])
+            };
+            // Display P3 D65 luminance row; clamp floor at 0.0 so negative lobes don't invert contrast.
+            let lum = (0.228_974_6 * r + 0.691_738_5 * g + 0.079_286_9 * b).max(0.0);
+            sum += lum;
+            count += 1;
+            min = min.min(lum);
+            max = max.max(lum);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let mean = sum / count as f32;
+    let contrast = if max > min {
+        (max + 0.05) / (min + 0.05)
+    } else {
+        1.0
+    };
+    Some(LuminanceStats { mean, contrast })
+}
+
+/// 创建指定格式的离屏纹理（仅 `Rgba8Unorm` 请求 `STORAGE_BINDING` 以兼容 `vello 0.9.0`；
+/// `Rgba16Float` 仅请求渲染/采样/拷贝标志以兼容受限适配器）。
+#[cfg(feature = "gpu")]
+pub(crate) fn create_offscreen_texture_with_format(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
     label: &str,
 ) -> wgpu::Texture {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    if format == wgpu::TextureFormat::Rgba8Unorm {
+        usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -816,25 +964,38 @@ pub(crate) fn create_offscreen_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        // SPEC-03-R1.3 #2 / SPEC-V3-01-R4: 持久离屏纹理支持脏区写入与 Dual-Kawase 采样/合成。
-        usage: wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
+        format,
+        usage,
         view_formats: &[],
     })
 }
 
+/// 创建离屏纹理(Rgba8Unorm,STORAGE_BINDING | TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC | COPY_DST)。
 #[cfg(feature = "gpu")]
-pub(crate) fn create_readback_buffer(
+pub(crate) fn create_offscreen_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
     label: &str,
+) -> wgpu::Texture {
+    create_offscreen_texture_with_format(
+        device,
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+        label,
+    )
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn create_readback_buffer_with_bpp(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    label: &str,
 ) -> wgpu::Buffer {
-    let bytes_per_row = (width * 4).next_multiple_of(256);
+    let bytes_per_row = (width * bpp).next_multiple_of(256);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: u64::from(bytes_per_row) * u64::from(height),
@@ -843,21 +1004,33 @@ pub(crate) fn create_readback_buffer(
     })
 }
 
-/// 将 `Rgba8Unorm` 纹理拷入 `staging` 并同步回读去对齐填充的 RGBA8 像素。
+#[cfg(all(test, feature = "gpu"))]
+pub(crate) fn create_readback_buffer(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Buffer {
+    create_readback_buffer_with_bpp(device, width, height, 4, label)
+}
+
+/// 将任意 `bpp` 字节/像素纹理拷入 `staging` 并同步回读去对齐填充的原始字节。
 #[cfg(feature = "gpu")]
-pub(crate) fn readback_texture(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn readback_texture_raw(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     width: u32,
     height: u32,
+    bpp: u32,
     staging: &wgpu::Buffer,
     extension: &str,
 ) -> Result<Vec<u8>, forma_kernel::FormaError> {
     use forma_kernel::FormaError;
     use std::sync::mpsc;
 
-    let bytes_per_row = (width * 4).next_multiple_of(256);
+    let bytes_per_row = (width * bpp).next_multiple_of(256);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("forma-gpu-readback-copy"),
     });
@@ -897,17 +1070,31 @@ pub(crate) fn readback_texture(
         })?;
 
     // MappedRange 必须在 unmap 之前 drop(wgpu 29 约束)。
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let row_bytes = (width * bpp) as usize;
+    let mut out = Vec::with_capacity(row_bytes * height as usize);
     {
         let data = staging.slice(..).get_mapped_range();
-        let row_bytes = (width * 4) as usize;
         for y in 0..height {
             let start = (y * bytes_per_row) as usize;
-            rgba.extend_from_slice(&data[start..start + row_bytes]);
+            out.extend_from_slice(&data[start..start + row_bytes]);
         }
     }
     staging.unmap();
-    Ok(rgba)
+    Ok(out)
+}
+
+/// 将 `Rgba8Unorm` 纹理拷入 `staging` 并同步回读去对齐填充的 RGBA8 像素。
+#[cfg(feature = "gpu")]
+pub(crate) fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    staging: &wgpu::Buffer,
+    extension: &str,
+) -> Result<Vec<u8>, forma_kernel::FormaError> {
+    readback_texture_raw(device, queue, texture, width, height, 4, staging, extension)
 }
 
 #[cfg(test)]

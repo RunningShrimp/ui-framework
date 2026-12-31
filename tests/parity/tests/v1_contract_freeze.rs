@@ -635,6 +635,7 @@ fn v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes() {
             (0x0C, "Scroll"),
             (0x0D, "ZIndex"),
             (0x0E, "ContentClamp"),
+            (0x0F, "Grid"),
             (0x10, "Background"),
             (0x11, "Foreground"),
             (0x12, "Surface"),

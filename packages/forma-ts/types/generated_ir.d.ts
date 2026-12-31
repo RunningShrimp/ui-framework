@@ -216,6 +216,13 @@ export type LayoutJustifyName =
   | "SpaceAround"
 ;
 
+export type GridAutoFlowName =
+  | "Row"
+  | "Column"
+  | "RowDense"
+  | "ColumnDense"
+;
+
 export interface FormaIRConstants {
   readonly FUIC_MAGIC: readonly [70, 85, 73, 67];
   readonly FUIC_VERSION: 2;
@@ -294,6 +301,7 @@ export interface FormaIRConstants {
   };
   readonly ALL_AX_STATES_MASK: 0x3FFF;
   readonly MAX_WHEN_STATE_DEPTH: 2;
+  readonly MAX_GRID_TRACKS: 64;
   readonly ICON_CUSTOM_TAG: 0xFFFF;
   readonly MIN_EVT_BYTES: 5;
   readonly KEY: {
@@ -423,6 +431,12 @@ export interface FormaIRConstants {
     readonly SpaceBetween: 3;
     readonly SpaceAround: 4;
   };
+  readonly GRID_AUTO_FLOW: {
+    readonly Row: 0;
+    readonly Column: 1;
+    readonly RowDense: 2;
+    readonly ColumnDense: 3;
+  };
   readonly CMD_TAG: {
     readonly CreateNode: 0x01;
     readonly SetModifiers: 0x02;
@@ -457,6 +471,7 @@ export interface FormaIRConstants {
     readonly Scroll: 0x0C;
     readonly ZIndex: 0x0D;
     readonly ContentClamp: 0x0E;
+    readonly Grid: 0x0F;
     readonly Background: 0x10;
     readonly Foreground: 0x11;
     readonly Surface: 0x12;

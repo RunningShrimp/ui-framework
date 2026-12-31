@@ -173,6 +173,11 @@ pub fn query_system_locale() -> String {
     }
 }
 
+/// Idempotently registers `forma_platform::query_system_locale` into `forma_runtime`.
+pub(crate) fn install_system_locale_provider() {
+    let _ = forma_runtime::register_system_locale_provider(query_system_locale);
+}
+
 /// 校验字符串是否符合基础 BCP 47 语言标签语法。
 #[must_use]
 pub fn is_valid_bcp47(tag: &str) -> bool {

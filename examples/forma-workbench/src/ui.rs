@@ -25,12 +25,16 @@ use forma_kernel::{
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{CustomPaint, EngineInput, FrameEngine, resolve_effective_root_insets};
+use forma_runtime::{
+    CustomPaint, EngineInput, ExtendedEngineInput, FrameEngine, NavigationOutcome, Router,
+    normalize_route, resolve_effective_root_insets,
+};
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
     Badge, BadgeTone, Card, Chip, CodeView, Divider, SearchInput, Tabs, TreeNode, TreeView,
 };
+#[cfg(feature = "json-export")]
 use serde_json::{Value, json};
 
 use crate::addons::{
@@ -305,6 +309,7 @@ pub struct WorkbenchApp {
     shell_listeners: Vec<ListenerId>,
     pending_actions: Rc<RefCell<Vec<String>>>,
     pub(crate) preview: PreviewViewport,
+    router: Router,
     search_query: String,
     inspector_tab: usize,
     mobile_tab: usize,
@@ -371,7 +376,9 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError`] if parsing, lookup, knob restore, or rendering fails.
     pub fn from_router_hash(hash: &str, width: u32, height: u32) -> Result<Self, FormaError> {
-        let state = RouterState::parse_hash(hash)?;
+        let canonical = canonical_router_hash(hash)?;
+        let _ = Router::new(&canonical)?;
+        let state = RouterState::parse_hash(&canonical)?;
         let catalog = DefaultCatalog::new();
         let entry =
             catalog
@@ -440,6 +447,14 @@ impl WorkbenchApp {
         sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
         let _ = shell_engine.tick(&shell_graph, shell_mounted.root)?;
 
+        let initial_hash = RouterState::capture(
+            preview.active_case().id.clone(),
+            preview.knobs(),
+            preview.addons(),
+        )
+        .to_hash();
+        let router = Router::new(&initial_hash)?;
+
         let mut app = Self {
             catalog,
             shell_graph,
@@ -448,6 +463,7 @@ impl WorkbenchApp {
             shell_listeners: Vec::new(),
             pending_actions: Rc::new(RefCell::new(Vec::new())),
             preview,
+            router,
             search_query: String::new(),
             inspector_tab: 0,
             mobile_tab: 0,
@@ -498,6 +514,77 @@ impl WorkbenchApp {
         )
     }
 
+    /// Borrow the framework navigation router owning stack, validation, and back history.
+    #[must_use]
+    pub const fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// Most recent frame counter reported by the shell `FrameEngine`.
+    #[must_use]
+    pub fn shell_last_frame(&self) -> Option<u64> {
+        self.shell_engine.last_report().map(|r| r.frame)
+    }
+
+    /// Navigate to a hash route, validating syntax, control chars, and story existence before
+    /// mutating live workbench state or router history.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the route is malformed, unknown, or fails to restore.
+    pub fn navigate_hash(&mut self, hash: &str) -> Result<NavigationOutcome, FormaError> {
+        let canonical = canonical_router_hash(hash)?;
+        let state = RouterState::parse_hash(&canonical)?;
+        let entry = self.catalog.find(&state.case_id).cloned().ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("unknown story `{}`", state.case_id),
+            }
+        })?;
+        self.preview.load_case(entry)?;
+        self.preview.apply_addons(state.addons)?;
+        self.preview.apply_encoded_knobs(&state.knobs)?;
+        let outcome = self.router.push(&canonical)?;
+        self.sync_shell()?;
+        Ok(outcome)
+    }
+
+    /// Pop the previous story route from the navigation router.
+    ///
+    /// Pre-validates `RouterState::parse_hash` and `catalog.find(&state.case_id)` before calling
+    /// `router.pop()`, guaranteeing a failed lookup never mutates the stack.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the previous route cannot be parsed or restored.
+    pub fn navigate_back(&mut self) -> Result<bool, FormaError> {
+        let entries = self.router.to_entries();
+        if entries.len() <= 1 {
+            return Ok(false);
+        }
+        let prev_route = entries[entries.len() - 2].clone();
+        let state = RouterState::parse_hash(&prev_route)?;
+        let entry = self.catalog.find(&state.case_id).cloned().ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("unknown story `{}`", state.case_id),
+            }
+        })?;
+        let current_before = self.router.current_route();
+        match self.router.pop()? {
+            NavigationOutcome::Popped { .. } => {
+                let restore = (|| -> Result<(), FormaError> {
+                    self.preview.load_case(entry)?;
+                    self.preview.apply_addons(state.addons)?;
+                    self.preview.apply_encoded_knobs(&state.knobs)?;
+                    self.sync_shell()
+                })();
+                if let Err(err) = restore {
+                    let _ = self.router.push(&current_before);
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Serialize current router state as a URL hash string.
     #[must_use]
     pub fn router_hash(&self) -> String {
@@ -535,6 +622,7 @@ impl WorkbenchApp {
             width: self.width as f32,
             height: self.height as f32,
         })?;
+        self.shell_engine.set_scale_factor(scale)?;
         self.scale_factor = scale;
         self.physical_size = physical_size;
         self.shell_engine
@@ -585,6 +673,7 @@ impl WorkbenchApp {
             width: logical_w as f32,
             height: logical_h as f32,
         })?;
+        self.shell_engine.set_scale_factor(scale)?;
         // Derive per-axis scale from rounded logical dp so pixels fill the buffer edge-to-edge.
         let scale_x = (f64::from(pw) / f64::from(logical_w)) as f32;
         let scale_y = (f64::from(ph) / f64::from(logical_h)) as f32;
@@ -777,6 +866,8 @@ impl WorkbenchApp {
                     reason: format!("unknown story `{case_id}`"),
                 })?;
         self.preview.load_case(entry)?;
+        let next = self.router_state().to_hash();
+        let _ = self.router.push(&next)?;
         self.sync_shell()
     }
 
@@ -942,7 +1033,7 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] if the endpoint is non-loopback or
     /// [`FormaError::InvalidOperation`] if the local endpoint is unreachable or returns invalid data.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
     pub fn attach_snapshot(&mut self) -> Result<String, FormaError> {
         use std::io::{BufReader, Write};
         use std::net::{TcpStream, ToSocketAddrs};
@@ -1067,15 +1158,31 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError`] if ticking fails.
     pub fn dispatch_shell_inputs(&mut self, inputs: &[EngineInput]) -> Result<(), FormaError> {
-        if inputs.is_empty() {
+        self.dispatch_shell_frame_inputs(inputs, &[])
+    }
+
+    /// Forward legacy and non-legacy extended inputs into the workbench in a single P0–P7 tick.
+    ///
+    /// Callers bridging Web queues should strip `EventType::Wheel` from `inputs` via
+    /// `forma_platform::web::filter_frame_inputs` so `ExtendedEngineInput::Scroll` never scrolls twice.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or preview forwarding fails.
+    pub fn dispatch_shell_frame_inputs(
+        &mut self,
+        inputs: &[EngineInput],
+        extended: &[ExtendedEngineInput],
+    ) -> Result<(), FormaError> {
+        if inputs.is_empty() && extended.is_empty() {
             return Ok(());
         }
         self.pending_actions.borrow_mut().clear();
         let preview_rect = self.preview_frame_world_rect();
-        let _ = self.shell_engine.tick_with_inputs(
+        let _ = self.shell_engine.tick_with_extended_inputs(
             &self.shell_graph,
             self.shell_mounted.root,
             inputs,
+            extended,
         )?;
         let fired: Vec<String> = self.pending_actions.borrow_mut().drain(..).collect();
 
@@ -1087,7 +1194,10 @@ impl WorkbenchApp {
                 }
             }
         } else if !self.command_palette_open {
-            // Forward clicks inside the actual laid-out Preview Frame rect directly into PreviewViewport.
+            let legacy_consumed = self.shell_engine.last_legacy_wheel_consumed();
+            let extended_consumed = self.shell_engine.last_extended_scroll_consumed();
+            let mut wheel_idx = 0usize;
+            // Forward clicks and unconsumed wheel events inside the Preview Frame rect.
             for input in inputs {
                 match input.event_type {
                     forma_kernel::EventType::PointerUp => {
@@ -1104,8 +1214,10 @@ impl WorkbenchApp {
                         }
                     }
                     forma_kernel::EventType::Wheel => {
-                        let scrolled_shell = self.shell_engine.scroll_by(input.at, input.delta);
-                        if !scrolled_shell
+                        let consumed = legacy_consumed.get(wheel_idx).copied().unwrap_or(false);
+                        wheel_idx += 1;
+                        if !consumed
+                            && input.delta != 0.0
                             && let Some(rect) = preview_rect
                             && point_in_rect(input.at, rect)
                         {
@@ -1114,6 +1226,21 @@ impl WorkbenchApp {
                         }
                     }
                     _ => {}
+                }
+            }
+            let mut scroll_idx = 0usize;
+            for item in extended {
+                if let ExtendedEngineInput::Scroll { at, delta, .. } = item {
+                    let consumed = extended_consumed.get(scroll_idx).copied().unwrap_or(false);
+                    scroll_idx += 1;
+                    if !consumed
+                        && delta.dy != 0.0
+                        && let Some(rect) = preview_rect
+                        && point_in_rect(*at, rect)
+                    {
+                        self.preview.wheel(delta.dy)?;
+                        needs_sync = true;
+                    }
                 }
             }
         }
@@ -1163,6 +1290,7 @@ impl WorkbenchApp {
     }
 
     /// Export combined AX JSON containing both the self-hosted shell and the live preview.
+    #[cfg(feature = "json-export")]
     #[must_use]
     pub fn export_ax_json(&self) -> Value {
         let mut shell_nodes = Vec::new();
@@ -1199,6 +1327,7 @@ impl WorkbenchApp {
     }
 
     /// Export the recorded interactive action log as structured JSON.
+    #[cfg(feature = "json-export")]
     #[must_use]
     pub fn export_interaction_log(&self) -> Value {
         json!({
@@ -1333,7 +1462,7 @@ impl WorkbenchApp {
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
             "wb:attach:snapshot" => {
                 let _ = self.attach_snapshot();
                 return Ok(true);
@@ -1572,9 +1701,31 @@ impl WorkbenchApp {
         let _ = self
             .shell_engine
             .tick(&self.shell_graph, self.shell_mounted.root)?;
+        let next_route = self.router_state().to_hash();
+        if next_route != self.router.current_route() {
+            let _ = self.router.replace(&next_route)?;
+        }
         self.rebind_shell_actions();
         Ok(())
     }
+}
+
+fn canonical_router_hash(hash: &str) -> Result<String, FormaError> {
+    if hash.chars().any(char::is_control) {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("route contains control characters"),
+        });
+    }
+    let trimmed = hash.trim();
+    if trimmed.is_empty() || trimmed == "#" {
+        return normalize_route(trimmed);
+    }
+    let candidate = if trimmed.starts_with('#') {
+        trimmed.to_owned()
+    } else {
+        format!("#{}", trimmed.trim_start_matches('?'))
+    };
+    normalize_route(&candidate)
 }
 
 struct ShellRenderCtx<'a> {
@@ -1598,12 +1749,12 @@ struct ShellRenderCtx<'a> {
     height: u32,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 const ATTACH_JSONRPC_VERSION: &str = "2.0";
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 const MAX_ATTACH_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<String, FormaError> {
     use std::io::{BufRead as _, Read as _};
 
@@ -1630,7 +1781,7 @@ fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<Strin
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "json-export"))]
 fn decode_attach_reply(line: &str, expected_id: u64) -> Result<String, FormaError> {
     let trimmed = line.trim();
     let reply: Value = serde_json::from_str(trimmed).map_err(|e| FormaError::InvalidOperation {

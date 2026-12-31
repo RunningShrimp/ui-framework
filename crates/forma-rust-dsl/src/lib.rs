@@ -24,9 +24,10 @@ pub use form::{AsyncFieldValidator, FieldBinding, FormController, FormMeta};
 pub use forma_kernel::{BackdropKind, ChromeHitZone, ResizeEdge, WindowChromeSpec};
 pub use forma_runtime::{
     CallbackEvent, CallbackId, ColorSpec, ControlSkinSpec, CustomPaint, GlyphRenderConfig,
-    GuardDecision, HostDiagnostics, Insets, LeafTextDirection, Modifier, ModifierOp,
-    NavigationOutcome, RadiusSpec, RouteContext, RouteDefinition, RouteGuard, RouteMatch, Router,
-    SizeSpec, Theme, ThemeAppearance, ThemeProvider,
+    GridAutoFlowMode, GridSpec, GridTrack, GuardDecision, HostDiagnostics, Insets,
+    LeafTextDirection, Modifier, ModifierOp, NavigationOutcome, RadiusSpec, RouteContext,
+    RouteDefinition, RouteGuard, RouteMatch, Router, SizeSpec, Theme, ThemeAppearance,
+    ThemeProvider,
 };
 pub use mount::{
     ActionRef, AgentActionRef, GestureCallbackRef, Mounted, Semantic, active_drag_for_action, bind,
@@ -36,7 +37,7 @@ pub use primitives::{CollectionView, RichEditor, Toggle};
 pub use view::{
     AgentActionTool, Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, IntoViews,
     Justify, ModifierExt, OverlaySpec, Radio, RichSpan, Text, TextKind, View, button, caption,
-    checkbox, column, input, radio, row, scroll, stack, text, title,
+    checkbox, column, grid, input, radio, row, scroll, stack, text, title,
 };
 pub use widgets::{
     Accordion, AdaptiveShell, AlertBanner, AutoForm, Avatar, AvatarGroup, Badge, BadgeTone,
@@ -73,12 +74,12 @@ pub mod prelude {
         ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, AsyncFieldValidator, Binding,
         Button, CallbackEvent, CallbackId, Checkbox, ColorSpec, ControlSkinSpec, CustomPaint,
         Direction, EdgeInsets, Element, FieldBinding, FormController, FormMeta, GestureCallbackRef,
-        GlyphRenderConfig, HostDiagnostics, Input, Insets, IntoViews, LeafTextDirection,
-        MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec, Radio, RadiusSpec,
-        RichSpan, Semantic, SignalHandle, SizeSpec, Text, TextKind, Theme, ThemeAppearance,
-        ThemeProvider, View, ViewContext, active_drag_for_action, bind, button, caption, checkbox,
-        column, input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays,
-        sync_semantics, text, title, unmount, update,
+        GlyphRenderConfig, GridAutoFlowMode, GridSpec, GridTrack, HostDiagnostics, Input, Insets,
+        IntoViews, LeafTextDirection, MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted,
+        OverlaySpec, Radio, RadiusSpec, RichSpan, Semantic, SignalHandle, SizeSpec, Text, TextKind,
+        Theme, ThemeAppearance, ThemeProvider, View, ViewContext, active_drag_for_action, bind,
+        button, caption, checkbox, column, grid, input, mount, radio, row, scroll, stack,
+        sync_mounted, sync_overlays, sync_semantics, text, title, unmount, update,
     };
     pub use forma_kernel::{
         BackdropKind, ChromeHitZone, FormaError, ResizeEdge, RiskTier, Role, WindowChromeSpec,

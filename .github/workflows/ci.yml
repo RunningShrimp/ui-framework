@@ -146,6 +146,16 @@ jobs:
           xvfb-run -a cargo test -p forma-platform --features linux-x11
           xvfb-run -a cargo test -p forma-platform --features linux-x11 -- --ignored x11_live_xvfb_smoke --nocapture
 
+      # Wave 45: pure-Rust XDG Desktop Portal D-Bus backend & Wayland/X11 appearance listeners.
+      - name: linux portal clippy/test
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo clippy -p forma-platform --features "linux-portal" --all-targets -- -D warnings
+          cargo test -p forma-platform --features linux-portal
+          cargo test -p forma-platform --features "linux-wayland,linux-portal"
+          xvfb-run -a cargo test -p forma-platform --features "linux-x11,linux-portal"
+
       # Wave 36: gtk-ffi omits #[link(name = "gtk-4")], so also link-build --features gtk against libgtk-4-dev.
       - name: linux gtk-ffi test & gtk link check
         if: runner.os == 'Linux'
@@ -216,6 +226,10 @@ jobs:
       - name: gpu test (forma-platform)
         run: cargo test -p forma-platform --features gpu -- --nocapture
 
+      - name: macos golden check (cpu,gpu)
+        if: runner.os == 'macOS'
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu --platform macos-aarch64
+
       - name: wasm32 web
         if: runner.os != 'Windows'
         run: |
@@ -258,7 +272,8 @@ jobs:
           targets: x86_64-pc-windows-gnu aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
-      - run: bash scripts/cross-check.sh
+      # Linux gtk-ffi 已在 gates job (ci.yml:150-155) 原生测试;此处允许在无 podman runner 上显式跳过。
+      - run: bash scripts/cross-check.sh --allow-skip-podman
 
   standalone-workspaces:
     name: standalone workspaces (apps + ohos-napi + uniffi + embedded)
@@ -460,9 +475,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-10-15
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
       - name: miri (forma-kernel)
@@ -471,25 +486,60 @@ jobs:
         run: cargo miri test -p forma-kernel
 
   asan-lsan:
-    name: asan/lsan (forma-render & forma-platform CPU)
+    name: asan/lsan (forma-render & forma-platform CPU + GPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-15
       - uses: Swatinem/rust-cache@v2
-      # Intentionally omits `--features gpu` to avoid false-positive LSan reports inside Mesa/Lavapipe C drivers.
-      - name: asan/lsan (forma-render & forma-platform CPU)
+      - name: install vulkan lavapipe for GPU asan/lsan
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          if ! compgen -G '/usr/share/vulkan/icd.d/*lvp*.json' >/dev/null; then
+            echo "ERROR: Lavapipe Vulkan ICD not found under /usr/share/vulkan/icd.d/" >&2
+            exit 1
+          fi
+      - name: guard lsan-gpu.supp stays driver-only
+        run: |
+          set -euo pipefail
+          non_empty=$(grep -vE '^[[:space:]]*(#|$)' scripts/lsan-gpu.supp || true)
+          if [ -z "$non_empty" ]; then
+            echo "ERROR: scripts/lsan-gpu.supp has no leak rules" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$non_empty" | grep -qvE '^leak:'; then
+            echo "ERROR: scripts/lsan-gpu.supp contains a rule not starting with '^leak:'" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$non_empty" | grep -qiE 'forma|vello|wgpu|\.\*|:\*$'; then
+            echo "ERROR: scripts/lsan-gpu.supp contains forbidden crate or wildcard suppression" >&2
+            exit 1
+          fi
+      - name: asan/lsan (forma-render & forma-platform CPU, unsuppressed)
         env:
           RUSTFLAGS: "-Z sanitizer=address"
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
-          LSAN_OPTIONS: "print_suppressions=0"
+          LSAN_OPTIONS: "print_suppressions=1"
         run: |
           set -euo pipefail
           TARGET=$(rustc -vV | awk '/^host:/ {print $2}')
           cargo test --target "$TARGET" -p forma-render --lib
           cargo test --target "$TARGET" -p forma-platform --lib
+      - name: asan/lsan (forma-render & forma-platform GPU, driver-only suppressions)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          LSAN_OPTIONS: "print_suppressions=1:suppressions=${{ github.workspace }}/scripts/lsan-gpu.supp"
+        run: |
+          set -euo pipefail
+          TARGET=$(rustc -vV | awk '/^host:/ {print $2}')
+          cargo test --target "$TARGET" -p forma-render --features gpu --lib
+          cargo test --target "$TARGET" -p forma-platform --features gpu --lib
 
   bench-gate:
     name: forma bench --check (release)
@@ -500,4 +550,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99
       - uses: Swatinem/rust-cache@v2
       - name: forma bench --check (release)
-        run: cargo run --release -p forma-cli -- bench --runs 3 --items 1000 --frames 24 --check --max-p95-ms 50.0 --json
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp)
+          trap 'rm -f "$TMP"' EXIT
+          cargo run --release -q -p forma-cli -- bench --runs 3 --items 1000 --frames 24 --check --max-p95-ms 50.0 --max-ttff-ms 150.0 --max-peak-rss-bytes 134217728 --json > "$TMP"
+          cat "$TMP"
+          python3 - "$TMP" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          cold = doc.get("cold_ttff_ms")
+          mx = doc.get("max_ttff_ms")
+          peak = doc.get("peak_rss_bytes")
+          assert cold is not None and mx is not None, f"missing ttff_ms fields: {doc}"
+          assert isinstance(peak, int) and peak > 0, f"expected positive peak_rss_bytes on Linux, got {peak!r}"
+          print(f"BENCH_GATE workload={doc['workload']} cold_ttff_ms={cold:.3f} max_ttff_ms={mx:.3f} p95_ms={doc['p95_ms']:.3f} peak_rss_bytes={peak}")
+          PY
+      - name: forma bench --variable-height --check (release)
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp)
+          trap 'rm -f "$TMP"' EXIT
+          cargo run --release -q -p forma-cli -- bench --runs 3 --items 100000 --frames 500 --variable-height --check --max-p95-ms 10.0 --max-ttff-ms 150.0 --max-peak-rss-bytes 20971520 --json > "$TMP"
+          cat "$TMP"
+          python3 - "$TMP" <<'PY'
+          import json, sys
+          doc = json.load(open(sys.argv[1], encoding="utf-8"))
+          cold = doc.get("cold_ttff_ms")
+          mx = doc.get("max_ttff_ms")
+          peak = doc.get("peak_rss_bytes")
+          assert cold is not None and mx is not None, f"missing ttff_ms fields: {doc}"
+          assert isinstance(peak, int) and peak > 0, f"expected positive peak_rss_bytes on Linux, got {peak!r}"
+          print(f"BENCH_GATE workload={doc['workload']} cold_ttff_ms={cold:.3f} max_ttff_ms={mx:.3f} p95_ms={doc['p95_ms']:.3f} peak_rss_bytes={peak}")
+          PY

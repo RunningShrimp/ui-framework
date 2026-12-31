@@ -19,9 +19,9 @@ pub struct FuicWebHost {
     engine: FrameEngine,
     executor: UiCommandExecutor,
     graph: ReactiveGraph,
-    #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+    #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
     width: u16,
-    #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+    #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
     height: u16,
     #[cfg(feature = "cpu")]
     needs_tick: bool,
@@ -31,23 +31,24 @@ impl FuicWebHost {
     /// 构造指定逻辑视口尺寸(px)的 [`FuicWebHost`]。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
+        crate::install_system_locale_provider();
         let w = width.max(1);
         let h = height.max(1);
         let viewport = Size {
             width: f32::from(w),
             height: f32::from(h),
         };
-        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
         let mut engine = FrameEngine::new(viewport);
+        engine.set_locale(crate::query_system_locale());
         #[cfg(feature = "cpu")]
         engine.set_backend(Box::new(forma_render::CpuBackend::new(w, h)));
         Self {
             engine,
             executor: UiCommandExecutor::new(),
             graph: ReactiveGraph::new(),
-            #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+            #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
             width: w,
-            #[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+            #[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
             height: h,
             #[cfg(feature = "cpu")]
             needs_tick: true,
@@ -225,7 +226,7 @@ fn map_dom_key(key: &str) -> Option<Key> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
 mod wasm_exports {
     use core::cell::RefCell;
 
@@ -399,12 +400,12 @@ mod wasm_exports {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+#[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
 pub use wasm_exports::{
     attach_fuic_canvas, dispatch_fuic_key, dispatch_fuic_pointer, register_fuic_font,
     render_fuic_frame,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
 pub use wasm_exports::{
     check_write_guard, drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host,
 };

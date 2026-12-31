@@ -30,6 +30,12 @@ pub static VIRTUAL_WINDOW_STATE_KEY: NodeStateKey<VirtualWindowState> =
 /// 虚拟化滚动列表的配置元信息键(用于在 `row_height`/`anchor`/`overscan` 变更时重建窗口)。
 pub(crate) static VIRTUAL_LIST_META_KEY: NodeStateKey<(f32, forma_design::VirtualAnchor, usize)> =
     NodeStateKey::new("forma.widget.virtual_window.meta");
+/// 虚拟化滚动列表已同步的变高数组缓存键(内容未变化时跳过重放 `FenwickHeights`)。
+pub(crate) static VIRTUAL_LIST_HEIGHTS_KEY: NodeStateKey<Arc<[f32]>> =
+    NodeStateKey::new("forma.widget.virtual_window.heights");
+/// 虚拟化滚动列表钳制后的粘滞表头 Y 偏移键(`VirtualWindowState::sticky_header_y`)。
+pub static VIRTUAL_STICKY_HEADER_Y_KEY: NodeStateKey<f32> =
+    NodeStateKey::new("forma.widget.virtual_window.sticky_header_y");
 
 /// 批量生成 `From<T> for View` 实现(委托至 `T::to_element`)。
 macro_rules! impl_view_from {

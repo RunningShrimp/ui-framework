@@ -1,0 +1,7 @@
+# Driver-only process-lifetime allocations inside dlopen'd Vulkan/Mesa/LLVM.
+# Strictly forbidden: forma_*, vello*, wgpu*, or broad wildcards.
+leak:libvulkan_lvp.so
+leak:libvulkan.so
+leak:libLLVM
+leak:libmesa
+leak:libdrm

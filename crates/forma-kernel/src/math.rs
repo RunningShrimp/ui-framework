@@ -4,12 +4,48 @@
 //! deterministic implementation here lets `forma-kernel` (`no_std`) and upper
 //! layers (`forma-design`, `forma-ax`) share identical contrast math without drift.
 
-/// Largest magnitude where `f64` can still hold a fractional part (`2^52`).
+/// Largest magnitude where `f32` can still have a fractional part (`2^23`).
+const F32_INT_LIMIT: f32 = 8_388_608.0;
+/// Largest magnitude where `f64` can still have a fractional part (`2^52`).
 const F64_INT_LIMIT: f64 = 4_503_599_627_370_496.0;
 
-/// Round `x` to the nearest integer in pure `core` (matching `f64::round`).
+/// Floor `x` toward negative infinity in pure `core`.
+#[must_use]
 #[inline]
-fn round_f64(x: f64) -> f64 {
+pub fn floor_f32(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() >= F32_INT_LIMIT {
+        return x;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let t = x as i32 as f32;
+    if x < t { t - 1.0 } else { t }
+}
+
+/// Ceiling `x` toward positive infinity in pure `core`.
+#[must_use]
+#[inline]
+pub fn ceil_f32(x: f32) -> f32 {
+    -floor_f32(-x)
+}
+
+/// Round `x` to the nearest integer in pure `core` (matching `f32::round`).
+#[must_use]
+#[inline]
+pub fn round_f32(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() >= F32_INT_LIMIT {
+        return x;
+    }
+    if x >= 0.0 {
+        floor_f32(x + 0.5)
+    } else {
+        -floor_f32(-(x - 0.5))
+    }
+}
+
+/// Round `x` to the nearest integer in pure `core` (matching `f64::round`).
+#[must_use]
+#[inline]
+pub fn round_f64(x: f64) -> f64 {
     if !x.is_finite() || x.abs() >= F64_INT_LIMIT {
         return x;
     }
@@ -26,8 +62,8 @@ fn round_f64(x: f64) -> f64 {
 }
 
 /// Natural exponential `e^x` in pure `core` (`f64` intermediate for `f32` precision).
-#[inline]
-fn exp_f32(x: f32) -> f32 {
+#[must_use]
+pub fn exp_f32(x: f32) -> f32 {
     let xf = f64::from(x);
     if xf.is_nan() {
         return f32::NAN;
@@ -60,8 +96,8 @@ fn exp_f32(x: f32) -> f32 {
 }
 
 /// Natural logarithm `ln(x)` in pure `core` (`f64` intermediate for `f32` precision).
-#[inline]
-fn ln_f32(x: f32) -> f32 {
+#[must_use]
+pub fn ln_f32(x: f32) -> f32 {
     if x < 0.0 || x.is_nan() {
         return f32::NAN;
     }
@@ -91,9 +127,9 @@ fn ln_f32(x: f32) -> f32 {
     (2.0 * series + (e as f64) * core::f64::consts::LN_2) as f32
 }
 
-/// Raise non-negative `base` to `exp` in pure `core`.
-#[inline]
-fn powf_f32(base: f32, exp: f32) -> f32 {
+/// Raise non-negative `base` to `exp` in pure `core` (returns `NaN` for negative `base`).
+#[must_use]
+pub fn powf_f32(base: f32, exp: f32) -> f32 {
     if base.is_nan() || exp.is_nan() {
         return f32::NAN;
     }
@@ -113,6 +149,136 @@ fn powf_f32(base: f32, exp: f32) -> f32 {
         return if exp > 0.0 { f32::INFINITY } else { 0.0 };
     }
     exp_f32(exp * ln_f32(base))
+}
+
+/// Sine in pure `core` (`f64` range reduction + degree-11 polynomial).
+#[must_use]
+pub fn sin_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    let xf = f64::from(x);
+    let tau = core::f64::consts::TAU;
+    let mut r = xf - round_f64(xf / tau) * tau;
+    let half_pi = core::f64::consts::FRAC_PI_2;
+    if r > half_pi {
+        r = core::f64::consts::PI - r;
+    } else if r < -half_pi {
+        r = -core::f64::consts::PI - r;
+    }
+    let r2 = r * r;
+    (r * (1.0
+        + r2 * (-1.0 / 6.0
+            + r2 * (1.0 / 120.0
+                + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362_880.0 + r2 * (-1.0 / 39_916_800.0)))))))
+        as f32
+}
+
+/// Cosine in pure `core`.
+#[must_use]
+pub fn cos_f32(x: f32) -> f32 {
+    sin_f32(x + core::f32::consts::FRAC_PI_2)
+}
+
+/// Cube root in pure `core`.
+#[must_use]
+pub fn cbrt_f32(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let neg = x < 0.0;
+    let mut ax = f64::from(x.abs());
+    let mut scale_back = 1.0_f64;
+    if ax < f64::MIN_POSITIVE {
+        // Normalize subnormals by 2^54 (exact cube: 2^18).
+        ax *= 18_014_398_509_481_984.0;
+        scale_back = 1.0 / 262_144.0;
+    }
+    let mut g = f64::from_bits(ax.to_bits() / 3 + 0x2aa0_0000_0000_0000);
+    for _ in 0..5 {
+        g = (2.0 * g + ax / (g * g)) / 3.0;
+    }
+    let res = (g * scale_back) as f32;
+    if neg { -res } else { res }
+}
+
+/// Four-quadrant arctangent in pure `core`.
+#[must_use]
+pub fn atan2_f32(y: f32, x: f32) -> f32 {
+    if y.is_nan() || x.is_nan() {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return if y > 0.0 {
+            core::f32::consts::FRAC_PI_2
+        } else if y < 0.0 {
+            -core::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
+    }
+    if y == 0.0 {
+        return if x.is_sign_negative() {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return match (y.is_infinite(), x.is_infinite()) {
+            (true, true) => {
+                let q = if x.is_sign_negative() {
+                    3.0 * core::f32::consts::FRAC_PI_4
+                } else {
+                    core::f32::consts::FRAC_PI_4
+                };
+                if y.is_sign_negative() { -q } else { q }
+            }
+            (true, false) => {
+                if y.is_sign_negative() {
+                    -core::f32::consts::FRAC_PI_2
+                } else {
+                    core::f32::consts::FRAC_PI_2
+                }
+            }
+            (false, true) => {
+                let q = if x.is_sign_negative() {
+                    core::f32::consts::PI
+                } else {
+                    0.0
+                };
+                if y.is_sign_negative() { -q } else { q }
+            }
+            (false, false) => 0.0,
+        };
+    }
+    let ay = f64::from(y.abs());
+    let ax = f64::from(x.abs());
+    let swap = ay > ax;
+    let t = if swap { ax / ay } else { ay / ax };
+    const TAN_PI_12: f64 = 0.267_949_192_431_122_7;
+    const SQRT_3: f64 = 1.732_050_807_568_877_2;
+    const FRAC_PI_6: f64 = core::f64::consts::FRAC_PI_6;
+    let (u, offset) = if t > TAN_PI_12 {
+        ((SQRT_3 * t - 1.0) / (SQRT_3 + t), FRAC_PI_6)
+    } else {
+        (t, 0.0)
+    };
+    let u2 = u * u;
+    let mut a = offset
+        + u * (1.0
+            + u2 * (-1.0 / 3.0
+                + u2 * (1.0 / 5.0 + u2 * (-1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (-1.0 / 11.0))))));
+    if swap {
+        a = core::f64::consts::FRAC_PI_2 - a;
+    }
+    if x < 0.0 {
+        a = core::f64::consts::PI - a;
+    }
+    if y < 0.0 {
+        a = -a;
+    }
+    a as f32
 }
 
 /// Square root in pure `core` (returns `NaN` for negative or `NaN` inputs).

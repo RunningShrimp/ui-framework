@@ -596,4 +596,406 @@ struct FormaIosHostTests {
         #expect(FormaUniffiBridge.mapRole("none") == .other)
         #expect(FormaUniffiBridge.mapRole("unknownTrait") == .other)
     }
+
+    @Test("Hybrid surface host rejects detached hosts and invalid IDs or geometry")
+    @MainActor
+    func hybridHostRejectsDetachedAndInvalidInput() throws {
+        let host = FormaHybridSurfaceHost()
+        let validGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: 8, y: 12, width: 180, height: 120),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 180,
+            contentHeight: 120,
+            cornerRadius: 12,
+            zPosition: 1,
+            hidden: false
+        )
+        let id = (UInt64(1) << 32) | 1
+        #expect(!host.isAttached)
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.mount(viewId: id, kind: .uiView, geometry: validGeom)
+        }
+        #expect(host.mountedViewIds().isEmpty)
+
+        let backend = MockHybridBackend()
+        host.attach(backend: backend)
+        #expect(host.isAttached)
+
+        #expect(throws: FormaHybridHostError.invalidViewId(0)) {
+            try host.mount(viewId: 0, kind: .uiView, geometry: validGeom)
+        }
+        let genZero = UInt64(5) << 32
+        #expect(throws: FormaHybridHostError.invalidViewId(genZero)) {
+            try host.mount(viewId: genZero, kind: .wkWebView, geometry: validGeom)
+        }
+        let nanGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: .nan, y: 0, width: 10, height: 10),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 10,
+            contentHeight: 10,
+            cornerRadius: 0,
+            zPosition: 0,
+            hidden: false
+        )
+        #expect(throws: FormaHybridHostError.invalidGeometry) {
+            try host.mount(viewId: id, kind: .uiView, geometry: nanGeom)
+        }
+        let negGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: 0, y: 0, width: -1, height: 10),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 10,
+            contentHeight: 10,
+            cornerRadius: 0,
+            zPosition: 0,
+            hidden: false
+        )
+        #expect(throws: FormaHybridHostError.invalidGeometry) {
+            try host.mount(viewId: id, kind: .uiView, geometry: negGeom)
+        }
+        #expect(backend.events.isEmpty)
+        #expect(host.mountedViewIds().isEmpty)
+    }
+
+    @Test("Hybrid surface host dispatches insert, reorder, remove callbacks and rolls back failures")
+    @MainActor
+    func hybridHostDispatchesInsertReorderRemoveCallbacksAndRollsBackFailures() throws {
+        let host = FormaHybridSurfaceHost()
+        let backend = MockHybridBackend()
+        host.attach(backend: backend)
+
+        let idA = (UInt64(1) << 32) | 1
+        let idB = (UInt64(2) << 32) | 1
+        let idC = (UInt64(3) << 32) | 1
+        func geom(z: Double) -> FormaHybridGeometry {
+            FormaHybridGeometry(
+                visibleFrame: FormaRect(x: 0, y: 0, width: 100, height: 80),
+                contentOffsetX: 0,
+                contentOffsetY: 0,
+                contentWidth: 100,
+                contentHeight: 80,
+                cornerRadius: 8,
+                zPosition: z,
+                hidden: false
+            )
+        }
+
+        try host.mount(viewId: idA, kind: .uiView, geometry: geom(z: 10))
+        try host.mount(viewId: idB, kind: .wkWebView, geometry: geom(z: 5))
+        #expect(host.mountedViewIds() == [idB, idA])
+        #expect(throws: FormaHybridHostError.viewAlreadyMounted(idA)) {
+            try host.mount(viewId: idA, kind: .uiView, geometry: geom(z: 1))
+        }
+
+        // Failed insert rolls back mountedOrder.
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.mount(viewId: idC, kind: .uiView, geometry: geom(z: 7))
+        }
+        #expect(host.mountedViewIds() == [idB, idA])
+
+        // Reorder B above A (z=20 -> index 1).
+        try host.syncGeometry(viewId: idB, geometry: geom(z: 20))
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        // Failed update preserves order.
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.syncGeometry(viewId: idB, geometry: geom(z: 0))
+        }
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        // Transient detach retains mountedOrder and rejects sync/unmount.
+        host.detach()
+        #expect(!host.isAttached)
+        #expect(host.mountedViewIds() == [idA, idB])
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.syncGeometry(viewId: idA, geometry: geom(z: 3))
+        }
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.unmount(viewId: idA)
+        }
+
+        host.attach(backend: backend)
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.unmount(viewId: idA)
+        }
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        try host.unmount(viewId: idA)
+        #expect(host.mountedViewIds() == [idB])
+        host.teardown()
+        #expect(host.mountedViewIds().isEmpty)
+
+        #expect(backend.events == [
+            "insert:\(idA):0:at0",
+            "insert:\(idB):1:at0",
+            "update:\(idB):at1",
+            "remove:\(idA)",
+            "remove:\(idB)",
+        ])
+    }
+
+    @Test("Keyboard inset merges with base safe area, guards floating keyboards, and restores on hide")
+    func keyboardInsetMergesWithBaseSafeAreaAndRestoresOnHide() throws {
+        let registry = FormaSceneRegistry()
+        try registry.createScene(
+            id: "kb-scene",
+            size: FormaViewportSize(width: 390, height: 844),
+            scaleFactor: 3.0,
+            safeInsets: FormaSafeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        )
+
+        // Docked keyboard overlapping view bottom (same coordinate space).
+        let overlap = FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        )
+        #expect(overlap == 336)
+
+        try registry.setKeyboardInset(sceneId: "kb-scene", bottom: overlap)
+        let active = try #require(registry.scene(id: "kb-scene"))
+        #expect(active.keyboardInsetBottom == 336)
+        #expect(active.effectiveSafeInsets.bottom == 336)
+        #expect(active.effectiveSafeInsets.top == 59)
+
+        // Hiding keyboard restores base Home Indicator safe area (34pt), never 0.
+        try registry.setKeyboardInset(sceneId: "kb-scene", bottom: 0)
+        let hidden = try #require(registry.scene(id: "kb-scene"))
+        #expect(hidden.keyboardInsetBottom == 0)
+        #expect(hidden.effectiveSafeInsets.bottom == 34)
+
+        // Floating iPad keyboard does not touch bottom edge -> overlap is 0.
+        let floating = FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 1024, height: 768),
+            keyboardEndFrame: CGRect(x: 300, y: 300, width: 320, height: 250)
+        )
+        #expect(floating == 0)
+
+        // Non-overlapping, empty, and non-finite rects return 0.
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 400),
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        ) == 0)
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: .zero,
+            keyboardEndFrame: CGRect(x: 0, y: 508, width: 390, height: 336)
+        ) == 0)
+        #expect(FormaSceneRegistry.computeKeyboardOverlapBottom(
+            viewFrame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            keyboardEndFrame: CGRect(x: 0, y: CGFloat.nan, width: 390, height: 336)
+        ) == 0)
+
+        // Invalid keyboard insets rejected cleanly.
+        for bad in [-1.0, .infinity, -.infinity] {
+            #expect(throws: FormaHostError.invalidSafeInsets(FormaSafeInsets(top: 0, leading: 0, bottom: bad, trailing: 0))) {
+                try registry.setKeyboardInset(sceneId: "kb-scene", bottom: bad)
+            }
+        }
+        do {
+            try registry.setKeyboardInset(sceneId: "kb-scene", bottom: .nan)
+            Issue.record("Expected invalidSafeInsets for NaN keyboard inset")
+        } catch let FormaHostError.invalidSafeInsets(rejected) {
+            #expect(rejected.bottom.isNaN)
+        }
+    }
+
+    @Test("IME preserves non-empty selection, replaces on commit/backspace, and tracks marked selectedRange")
+    func imeSelectionReplacementAndMarkedSelectedRange() {
+        var ime = FormaImeState(text: "hello")
+        ime.setSelectedUtf16Range(NSRange(location: 1, length: 3))
+        #expect(ime.selectedUtf16Range == NSRange(location: 1, length: 3))
+        #expect(ime.selectedText == "ell")
+
+        ime.commitText("i")
+        #expect(ime.currentText == "hio")
+        #expect(ime.selectedUtf16Range == NSRange(location: 2, length: 0))
+        #expect(ime.selectedText == nil)
+
+        ime.setSelectedUtf16Range(NSRange(location: 0, length: 2))
+        let deletedSelection = ime.deleteBackward()
+        #expect(deletedSelection)
+        #expect(ime.currentText == "o")
+        #expect(ime.selectedUtf16Range == NSRange(location: 0, length: 0))
+
+        // Marked text preserves intra-composition selectedRange and cleans up on cancel/replace.
+        ime.updateComposition("nihao", selectedUtf16Range: NSRange(location: 2, length: 0))
+        #expect(ime.markedText == "nihao")
+        #expect(ime.markedUtf16Range == NSRange(location: 0, length: 5))
+        #expect(ime.selectedUtf16Range == NSRange(location: 2, length: 0))
+        ime.cancelComposition()
+        #expect(ime.markedText == nil)
+        #expect(ime.markedUtf16Range == nil)
+        #expect(ime.currentText == "o")
+        #expect(ime.selectedUtf16Range == NSRange(location: 0, length: 0))
+
+        // Mid-surrogate & overflow ranges ignored.
+        var sur = FormaImeState(text: "a😀b")
+        sur.setSelectedUtf16Range(NSRange(location: 1, length: 1))
+        #expect(sur.selectedUtf16Range == NSRange(location: 4, length: 0))
+        sur.setSelectedUtf16Range(NSRange(location: Int.max, length: 1))
+        #expect(sur.selectedUtf16Range == NSRange(location: 4, length: 0))
+    }
+
+    @Test("Apple Pencil touch samples sanitize pressure, tilt, azimuth, and preserve coalesced order")
+    func pencilTouchSanitizesPressureTiltAzimuthAndCoalescing() throws {
+        let vertical = FormaTouchEvent.tiltDegrees(altitudeAngle: .pi / 2, azimuthAngle: 0)
+        #expect(abs(vertical.tiltX) < 1e-6)
+        #expect(abs(vertical.tiltY) < 1e-6)
+
+        let flatX = FormaTouchEvent.tiltDegrees(altitudeAngle: 0, azimuthAngle: 0)
+        #expect(abs(flatX.tiltX - 90) < 1e-6)
+        #expect(abs(flatX.tiltY) < 1e-6)
+
+        let flatY = FormaTouchEvent.tiltDegrees(altitudeAngle: 0, azimuthAngle: .pi / 2)
+        #expect(abs(flatY.tiltX) < 1e-6)
+        #expect(abs(flatY.tiltY - 90) < 1e-6)
+
+        let registry = FormaSceneRegistry()
+        try registry.createScene(id: "pencil")
+        let s1 = FormaTouchEvent(
+            pointerId: 7,
+            phase: .moved,
+            x: 10,
+            y: 20,
+            timestamp: 1.0,
+            kind: .pencil,
+            pressure: 1.5,
+            altitudeAngle: .pi / 2,
+            azimuthAngle: .nan,
+            tiltX: 120,
+            tiltY: -120,
+            isCoalesced: true
+        )
+        let s2 = FormaTouchEvent(
+            pointerId: 7,
+            phase: .moved,
+            x: 12,
+            y: 22,
+            timestamp: 1.004,
+            kind: .pencil,
+            pressure: .nan,
+            altitudeAngle: .infinity,
+            azimuthAngle: -.infinity,
+            tiltX: .nan,
+            tiltY: .infinity,
+            isCoalesced: false
+        )
+        try registry.recordTouch(sceneId: "pencil", event: s1)
+        try registry.recordTouch(sceneId: "pencil", event: s2)
+        let touches = try #require(registry.scene(id: "pencil")?.recentTouches)
+        #expect(touches.count == 2)
+        #expect(touches[0].kind == .pencil)
+        #expect(touches[0].pressure == 1.0)
+        #expect(touches[0].azimuthAngle == 0.0)
+        #expect(touches[0].tiltX == 90.0)
+        #expect(touches[0].tiltY == -90.0)
+        #expect(touches[0].isCoalesced == true)
+        #expect(touches[1].pressure == 0.0)
+        #expect(touches[1].altitudeAngle == .pi / 2)
+        #expect(touches[1].azimuthAngle == 0.0)
+        #expect(touches[1].tiltX == 0.0)
+        #expect(touches[1].tiltY == 0.0)
+        #expect(touches[1].isCoalesced == false)
+    }
+
+    @Test("Pasteboard bridge enforces SSOT 4 MiB / 512 URL limits, rejects NUL, and drives copy/cut/paste")
+    @MainActor
+    func pasteboardBridgeRoundTripsRichPayloadAndRejectsInvalid() throws {
+        #expect(FormaClipboardPayload.maxBytes == 4 * 1024 * 1024)
+        #expect(FormaClipboardPayload.maxFileUrls == 512)
+
+        let backend = MockPasteboardBackend()
+        let bridge = FormaPasteboardBridge(backend: backend)
+        let rich = FormaClipboardPayload(
+            plainText: "hi",
+            html: "<b>hi</b>",
+            fileUrls: [URL(fileURLWithPath: "/tmp/a.txt")]
+        )
+        try bridge.write(rich)
+        #expect(bridge.read() == rich)
+
+        let oversized = FormaClipboardPayload(plainText: String(repeating: "x", count: FormaClipboardPayload.maxBytes + 1))
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(oversized)
+        }
+        let nulPayload = FormaClipboardPayload(plainText: "bad\0text")
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(nulPayload)
+        }
+        let tooManyUrls = FormaClipboardPayload(
+            fileUrls: (0..<(FormaClipboardPayload.maxFileUrls + 1)).map { URL(fileURLWithPath: "/tmp/\($0)") }
+        )
+        #expect(throws: FormaHostError.self) {
+            try bridge.write(tooManyUrls)
+        }
+
+        var ime = FormaImeState(text: "abcdef")
+        ime.setSelectedUtf16Range(NSRange(location: 1, length: 3))
+        #expect(bridge.copy(from: ime))
+        #expect(bridge.read().plainText == "bcd")
+        #expect(bridge.cut(from: &ime))
+        #expect(ime.currentText == "aef")
+        #expect(bridge.paste(into: &ime))
+        #expect(ime.currentText == "abcdef")
+    }
+}
+
+@MainActor
+private final class MockPasteboardBackend: FormaPasteboardBackend {
+    var payload = FormaClipboardPayload()
+
+    func readPayload() -> FormaClipboardPayload {
+        payload
+    }
+
+    func writePayload(_ payload: FormaClipboardPayload) {
+        self.payload = payload
+    }
+}
+
+@MainActor
+private final class MockHybridBackend: FormaHybridViewBackend {
+    enum MockError: Error, Equatable {
+        case boom
+    }
+
+    var events: [String] = []
+    var nextError: Error?
+
+    func insertNativeView(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("insert:\(viewId):\(kind.rawValue):at\(index)")
+    }
+
+    func updateNativeView(
+        viewId: UInt64,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("update:\(viewId):at\(index)")
+    }
+
+    func removeNativeView(viewId: UInt64) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("remove:\(viewId)")
+    }
 }

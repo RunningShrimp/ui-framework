@@ -5,6 +5,7 @@ use forma_design::dlp::{
     Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusKind, FocusStyle,
     PackSpec, PrimaryModifier, ScrollPhysics, ShadowScale, Tokens,
 };
+#[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
 use forma_design::dtcg::load_dtcg_json;
 use forma_design::{ControlSkinSpec, PartId, PartStyle, Platform, Theme};
 use forma_kernel::{AdaptiveEnvironment, ColorRole, ContrastMode, FormaError};
@@ -63,7 +64,98 @@ pub const SUNSET_DTCG_JSON: &str = r##"{
 /// # Errors
 /// Returns [`FormaError`] if the embedded DTCG document fails validation.
 pub fn load_sunset_dtcg_pack() -> Result<PackSpec, FormaError> {
-    load_dtcg_json(SUNSET_DTCG_JSON)
+    #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+    {
+        load_dtcg_json(SUNSET_DTCG_JSON)
+    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+    {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("forma-workbench.dtcg"),
+            reason: String::from("runtime DTCG parser disabled in compact wasm build"),
+        })
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+fn apply_sunset_static(mut theme: Theme) -> Theme {
+    // Byte-for-byte mirror of `SUNSET_DTCG_JSON` so wasm32 demo drops the 42 KiB runtime JSON parser.
+    let bg = theme.tokens.colors.background;
+    let is_dark =
+        (u32::from(bg[0]) * 2126 + u32::from(bg[1]) * 7152 + u32::from(bg[2]) * 722) < 128_0000;
+    let (
+        background,
+        surface,
+        elevated,
+        text,
+        text_muted,
+        accent,
+        on_accent,
+        danger,
+        border,
+        focus_ring,
+        success,
+        warning,
+    ) = if is_dark {
+        (
+            [0x17, 0x12, 0x10, 0xff],
+            [0x24, 0x1c, 0x18, 0xff],
+            [0x31, 0x26, 0x20, 0xff],
+            [0xfa, 0xf5, 0xf0, 0xff],
+            [0xc6, 0xb6, 0xaa, 0xff],
+            [0xfb, 0x92, 0x3c, 0xff],
+            [0x17, 0x12, 0x10, 0xff],
+            [0xf8, 0x71, 0x71, 0xff],
+            [0x4a, 0x3a, 0x30, 0xff],
+            [0x2d, 0xd4, 0xbf, 0xff],
+            [0x2d, 0xd4, 0xbf, 0xff],
+            [0xfb, 0xbf, 0x24, 0xff],
+        )
+    } else {
+        (
+            [0xff, 0xfb, 0xf5, 0xff],
+            [0xff, 0xff, 0xff, 0xff],
+            [0xff, 0xf3, 0xe0, 0xff],
+            [0x1c, 0x19, 0x17, 0xff],
+            [0x57, 0x53, 0x4e, 0xff],
+            [0xc2, 0x41, 0x0c, 0xff],
+            [0xff, 0xff, 0xff, 0xff],
+            [0xb9, 0x1c, 0x1c, 0xff],
+            [0xe7, 0xd5, 0xc4, 0xff],
+            [0x0f, 0x76, 0x6e, 0xff],
+            [0x0f, 0x76, 0x6e, 0xff],
+            [0xb4, 0x53, 0x09, 0xff],
+        )
+    };
+    theme.id = String::from("dlp-sunset-dtcg");
+    theme.tokens.colors = Colors {
+        background,
+        surface,
+        elevated,
+        text,
+        text_muted,
+        accent,
+        on_accent,
+        danger,
+        border,
+        focus_ring,
+    };
+    theme.extended_colors.success = success;
+    theme.extended_colors.warning = warning;
+    theme.radii = CornerRadii {
+        sm: 6.0,
+        md: 10.0,
+        lg: 16.0,
+        pill: 999.0,
+    };
+    theme.focus_style = FocusStyle {
+        kind: FocusKind::Ring,
+        width: 2,
+        color: focus_ring,
+        ..theme.focus_style
+    };
+    theme.anatomy.button_order = ButtonOrder::PrimaryTrailing;
+    theme
 }
 
 /// Active visual debugging overlay flags toggled by `InspectorOverlayAddon` & `LayoutGuidesAddon`.
@@ -272,9 +364,16 @@ impl BrandMode {
                 if base.control_skin == ControlSkinSpec::HighContrast {
                     return base;
                 }
-                base.clone()
-                    .with_dtcg_json(SUNSET_DTCG_JSON)
-                    .unwrap_or(base)
+                #[cfg(any(not(target_arch = "wasm32"), feature = "full-showcase"))]
+                {
+                    base.clone()
+                        .with_dtcg_json(SUNSET_DTCG_JSON)
+                        .unwrap_or(base)
+                }
+                #[cfg(all(target_arch = "wasm32", not(feature = "full-showcase")))]
+                {
+                    apply_sunset_static(base)
+                }
             }
             Self::CustomStyle => {
                 if base.control_skin == ControlSkinSpec::HighContrast {

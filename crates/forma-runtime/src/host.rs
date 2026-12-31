@@ -347,6 +347,9 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                             u16::try_from(physical.1).unwrap_or(u16::MAX),
                         );
                         win.scale_factor = *scale;
+                        if scale.is_finite() && *scale > 0.0 {
+                            let _ = win.engine.set_scale_factor(*scale);
+                        }
                         win.dirty = true;
                     }
                 }
@@ -1088,6 +1091,7 @@ mod tests {
             width: 200.0,
             height: 120.0,
         });
+        engine.set_locale("en-US");
         let root = engine.create_node();
         let button = engine.create_node();
         engine
@@ -1711,6 +1715,7 @@ mod tests {
             width: 200.0,
             height: 120.0,
         });
+        engine.set_locale("en-US");
         let root = engine.create_node();
         let link = engine.create_node();
         engine.insert_child(root, link, InsertPos::Append).unwrap();

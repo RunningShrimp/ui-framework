@@ -26,8 +26,11 @@ use forma_kernel::{
     RecordedSceneFrame, Rect, RenderBackend, ScrollDelta, SurfaceRole, TouchBatch, UiEvent,
     VirtualClock, run_layout_passes,
 };
+#[cfg(test)]
+use forma_layout::run_layout_with_text;
 use forma_layout::{
-    Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
+    Dimension, LayoutCacheTable, LeafText, Point, Size, Style, StyleTable,
+    run_layout_with_text_dpr_dir,
 };
 use forma_text::{CacheStats, TextEngine};
 
@@ -58,6 +61,130 @@ use forma_kernel::{
 use forma_layout::Overflow;
 #[cfg(test)]
 use paint::{damage_between, with_alpha};
+
+#[cfg(not(target_arch = "wasm32"))]
+static SYSTEM_LOCALE_PROVIDER: OnceLock<fn() -> String> = OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SYSTEM_LOCALE_PROVIDER: std::cell::Cell<Option<fn() -> String>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn is_valid_bcp47(tag: &str) -> bool {
+    if tag.is_empty() || !tag.is_ascii() {
+        return false;
+    }
+    let mut parts = tag.split('-');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|sub| (1..=8).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Normalizes POSIX / BCP 47 locale strings identically to `forma-platform/src/common/locale.rs`
+/// (stripping `.encoding` and `@modifier` before rejecting `"C"` / `"POSIX"`).
+pub(crate) fn normalize_posix_locale(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    let base_end = trimmed.find(['.', '@']).unwrap_or(trimmed.len());
+    let base = trimmed[..base_end].trim();
+    if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+        return None;
+    }
+    let replaced = base.replace('_', "-");
+    if replaced.starts_with('-') || replaced.ends_with('-') || replaced.contains("--") {
+        return None;
+    }
+    let mut out = String::with_capacity(replaced.len());
+    for (idx, subtag) in replaced.split('-').enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        if idx == 0 {
+            for b in subtag.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            for (i, b) in subtag.bytes().enumerate() {
+                out.push(if i == 0 {
+                    b.to_ascii_uppercase() as char
+                } else {
+                    b.to_ascii_lowercase() as char
+                });
+            }
+        } else if subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            for b in subtag.bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+        } else {
+            for b in subtag.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+    }
+    is_valid_bcp47(&out).then_some(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn query_posix_env_locale() -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(tag) = normalize_posix_locale(&val)
+        {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// Registers the platform backend's native `query_system_locale` provider once.
+/// Returns `true` iff installed by this call (idempotent thereafter; zero `unsafe`).
+pub fn register_system_locale_provider(provider: fn() -> String) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SYSTEM_LOCALE_PROVIDER.set(provider).is_ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        SYSTEM_LOCALE_PROVIDER.with(|cell| {
+            if cell.get().is_none() {
+                cell.set(Some(provider));
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+/// Queries the active system locale (registered platform provider -> POSIX env -> `"en-US"`).
+#[must_use]
+pub fn query_system_locale() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(provider) = SYSTEM_LOCALE_PROVIDER.get() {
+        return normalize_posix_locale(&provider()).unwrap_or_else(|| String::from("en-US"));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(provider) = SYSTEM_LOCALE_PROVIDER.with(std::cell::Cell::get) {
+        return normalize_posix_locale(&provider()).unwrap_or_else(|| String::from("en-US"));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(tag) = query_posix_env_locale() {
+        return tag;
+    }
+    String::from("en-US")
+}
+
+fn resolve_layout_direction(locale: &str) -> forma_layout::LayoutDirection {
+    if forma_design::is_rtl_locale(locale) {
+        forma_layout::LayoutDirection::Rtl
+    } else {
+        forma_layout::LayoutDirection::Ltr
+    }
+}
 
 /// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
 const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
@@ -510,6 +637,46 @@ pub struct HostDiagnostics {
     pub render_level: u8,
 }
 
+/// Per-node undo snapshot used by [`UiCommandExecutor::apply_bytes_rollback_safe`].
+pub(crate) struct NodeUndoSnapshot {
+    style: Option<Style>,
+    leaf_text: Option<LeafText>,
+    action_intent: Option<ActionIntent>,
+    z_index: Option<i16>,
+    content_clamp: Option<u16>,
+    color: Option<[u8; 4]>,
+    color_role: Option<ColorRole>,
+    ink_color: Option<[u8; 4]>,
+    ink_color_role: Option<ColorRole>,
+    surface_role: Option<SurfaceRole>,
+    surface_material: Option<forma_kernel::ResolvedMaterial>,
+    border: Option<forma_kernel::Stroke>,
+    border_role: Option<ColorRole>,
+    corner_radii: Option<[f32; 4]>,
+    shadow: Option<forma_design::BoxShadowSpec>,
+    custom_paint: Option<crate::paint::CustomPaint>,
+    opacity: Option<f32>,
+    cursor: Option<CursorKind>,
+    focusable: Option<bool>,
+    focus_order: Option<i16>,
+    transitions: Option<Vec<ModifierTransition>>,
+    when_state: Option<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
+    scroll_offset: Option<f32>,
+    gestures: Vec<crate::input::GestureBinding>,
+    pub(crate) parent_pos: Option<(NodeId, usize)>,
+}
+
+/// Engine-wide checkpoint for transactional `.fuic` hot-reload rollback.
+pub(crate) struct EngineRollbackCheckpoint {
+    overlay_stack: Vec<OverlayEntry>,
+    trapped_overlay_nodes: Vec<NodeId>,
+    focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
+    ax: AccessibilityTree,
+    command_handlers: Vec<(NodeId, Vec<CommandId>)>,
+    shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
+    triggered_shortcuts: Vec<CommandId>,
+}
+
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
 pub struct FrameEngine {
     scene: SceneGraph,
@@ -528,6 +695,9 @@ pub struct FrameEngine {
     ax: AccessibilityTree,
     backend: Box<dyn RenderBackend>,
     viewport: Size<f32>,
+    scale_factor: f32,
+    locale: String,
+    layout_direction: forma_layout::LayoutDirection,
     safe_area: SafeAreaInsets,
     fold_posture: FoldPosture,
     clock: VirtualClock,
@@ -560,6 +730,8 @@ pub struct FrameEngine {
     last_pointer_button: Option<PointerButton>,
     last_pointer_sample: Option<PointerSample>,
     last_scroll_delta: Option<ScrollDelta>,
+    last_legacy_wheel_consumed: Vec<bool>,
+    last_extended_scroll_consumed: Vec<bool>,
     last_pointer_hit: Option<NodeId>,
     active_cursor: CursorIcon,
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
@@ -577,6 +749,8 @@ impl FrameEngine {
     pub fn new(viewport: Size<f32>) -> Self {
         let mut text = TextEngine::new();
         text.register_embedded_noto_sans();
+        let locale = query_system_locale();
+        let layout_direction = resolve_layout_direction(&locale);
         Self {
             scene: SceneGraph::new(),
             geometry: GeometryIndex::default(),
@@ -594,6 +768,9 @@ impl FrameEngine {
             ax: AccessibilityTree::default(),
             backend: Box::new(NullBackend::default()),
             viewport,
+            scale_factor: 1.0,
+            locale,
+            layout_direction,
             safe_area: SafeAreaInsets::zero(),
             fold_posture: FoldPosture::default(),
             clock: VirtualClock::new(0),
@@ -626,6 +803,8 @@ impl FrameEngine {
             last_pointer_button: None,
             last_pointer_sample: None,
             last_scroll_delta: None,
+            last_legacy_wheel_consumed: Vec::new(),
+            last_extended_scroll_consumed: Vec::new(),
             last_pointer_hit: None,
             active_cursor: CursorIcon::Default,
             pending_pointer_buttons: Vec::new(),
@@ -635,6 +814,66 @@ impl FrameEngine {
             cached_ime_hit_test: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: monotonic_now_ns,
+        }
+    }
+
+    /// Active display scale factor (DPR) passed to `run_layout_with_text_dpr_dir`.
+    #[must_use]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// Update display scale factor (DPR) for physical-pixel layout rounding.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `scale_factor` is non-finite or `<= 0.0`.
+    pub fn set_scale_factor(&mut self, scale_factor: f32) -> Result<(), FormaError> {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("scale_factor must be finite and > 0.0, got {scale_factor}"),
+            });
+        }
+        if self.scale_factor.to_bits() != scale_factor.to_bits() {
+            self.scale_factor = scale_factor;
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    /// Active layout writing direction (`Ltr` or `Rtl`).
+    #[must_use]
+    pub const fn layout_direction(&self) -> forma_layout::LayoutDirection {
+        self.layout_direction
+    }
+
+    /// Explicitly override the layout writing direction, invalidating layout when changed.
+    pub fn set_layout_direction(&mut self, direction: forma_layout::LayoutDirection) {
+        if self.layout_direction != direction {
+            self.layout_direction = direction;
+            self.scene.mark_structure_dirty();
+        }
+    }
+
+    /// Owned copy of the active BCP 47 locale tag used to derive layout direction.
+    #[must_use]
+    pub fn locale(&self) -> String {
+        self.locale.clone()
+    }
+
+    /// Update the active locale tag (blank defaults to `"en-US"`) and recompute layout direction.
+    pub fn set_locale(&mut self, locale: impl Into<String>) {
+        let raw = locale.into();
+        let trimmed = raw.trim();
+        let next = if trimmed.is_empty() {
+            String::from("en-US")
+        } else {
+            trimmed.to_owned()
+        };
+        let next_dir = resolve_layout_direction(&next);
+        self.locale = next;
+        if self.layout_direction != next_dir {
+            self.layout_direction = next_dir;
+            self.scene.mark_structure_dirty();
         }
     }
 
@@ -861,6 +1100,16 @@ impl FrameEngine {
     #[must_use]
     pub fn last_scroll_delta(&self) -> Option<ScrollDelta> {
         self.last_scroll_delta
+    }
+    /// Per-event scroll consumption flags for legacy `EventType::Wheel` inputs in the last tick.
+    #[must_use]
+    pub fn last_legacy_wheel_consumed(&self) -> Vec<bool> {
+        self.last_legacy_wheel_consumed.clone()
+    }
+    /// Per-event scroll consumption flags for `ExtendedEngineInput::Scroll` events in the last tick.
+    #[must_use]
+    pub fn last_extended_scroll_consumed(&self) -> Vec<bool> {
+        self.last_extended_scroll_consumed.clone()
     }
     /// 当前悬停命中的有效 OS 光标图标（`SPEC-V4-04-R1`）。
     #[must_use]
@@ -1389,6 +1638,9 @@ impl FrameEngine {
         let Some((hit_target, dispatch_target, suppress_click)) =
             self.route_p0_input(root, input, drag_threshold)?
         else {
+            if input.event_type == EventType::Wheel {
+                self.last_legacy_wheel_consumed.push(false);
+            }
             return Ok(());
         };
         self.bus.dispatch(
@@ -1407,10 +1659,13 @@ impl FrameEngine {
                     .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
             }
         }
-        if input.event_type == EventType::Wheel
-            && let Some(hit) = hit_target
-        {
-            self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
+        if input.event_type == EventType::Wheel {
+            let consumed = if let Some(hit) = hit_target {
+                self.scroll_from_hit(hit, input.delta, f32::EPSILON)?
+            } else {
+                false
+            };
+            self.last_legacy_wheel_consumed.push(consumed);
         }
         if input.event_type == EventType::KeyDown {
             match input.key {
@@ -1530,6 +1785,8 @@ impl FrameEngine {
         extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
         self.blocked_actions = 0;
+        self.last_legacy_wheel_consumed.clear();
+        self.last_extended_scroll_consumed.clear();
         let mut stamps = [0u64; 9];
         stamps[0] = (self.telemetry_clock)();
 
@@ -1711,11 +1968,13 @@ impl FrameEngine {
                     let hit = match hit_target {
                         Some(PointerHitTarget::UiNode(node)) => Some(node),
                         Some(PointerHitTarget::NativeView(_)) => {
+                            self.last_extended_scroll_consumed.push(false);
                             continue;
                         }
                         None => None,
                     };
                     if self.blocked_by_modal_scrim(hit) {
+                        self.last_extended_scroll_consumed.push(false);
                         continue;
                     }
                     let dispatch_target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
@@ -1724,11 +1983,14 @@ impl FrameEngine {
                         .with_modifiers(*modifiers);
                     self.bus
                         .dispatch_event(&self.scene.tree, wheel, dispatch_target)?;
-                    if let Some(h) = hit
+                    let consumed = if let Some(h) = hit
                         && delta.dy != 0.0
                     {
-                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?;
-                    }
+                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?
+                    } else {
+                        false
+                    };
+                    self.last_extended_scroll_consumed.push(consumed);
                 }
                 ExtendedEngineInput::Touch(batch) => {
                     self.apply_touch_batch(root, *batch, drag_threshold)?;
@@ -1911,12 +2173,19 @@ impl FrameEngine {
                     });
                     if has_root_insets {
                         let mut root_style = out.get(root).cloned().unwrap_or_default();
+                        // Physical cutouts/hinges never mirror under RTL (`world.rs:708-712`).
+                        let (inset_r, inset_l) =
+                            if self.layout_direction == forma_layout::LayoutDirection::Rtl {
+                                (root_insets.left, root_insets.right)
+                            } else {
+                                (root_insets.right, root_insets.left)
+                            };
                         forma_layout::add_root_inset_padding(
                             &mut root_style,
                             root_insets.top,
-                            root_insets.right,
+                            inset_r,
                             root_insets.bottom,
-                            root_insets.left,
+                            inset_l,
                             self.viewport,
                         );
                         out.insert(root, root_style);
@@ -1935,7 +2204,7 @@ impl FrameEngine {
                 layout_passes += run_layout_passes(|_round| {
                     let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
                         .with_text_scale(self.visual.adaptive_env.text_scale);
-                    if let Err(e) = run_layout_with_text(
+                    if let Err(e) = run_layout_with_text_dpr_dir(
                         &self.scene.tree,
                         root,
                         self.viewport,
@@ -1943,6 +2212,8 @@ impl FrameEngine {
                         &mut self.cache,
                         Some(&mut bridge),
                         round_dirty.as_deref(),
+                        self.scale_factor,
+                        self.layout_direction,
                     ) {
                         layout_err = Some(e);
                         return PassOutcome::Stable;

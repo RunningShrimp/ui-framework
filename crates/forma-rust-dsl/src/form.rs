@@ -385,6 +385,10 @@ impl FormController {
                         // Fail closed: cancelling a current-epoch check must not mark the field valid.
                         updates.push(Some("async validation cancelled".to_string()));
                     }
+                    ComputeEvent::Failed { error, .. } => {
+                        // Fail closed: a panicked current-epoch validator must not leave the field Pending or valid.
+                        updates.push(Some(format!("async validation failed: {error}")));
+                    }
                     ComputeEvent::Progress { .. } => {}
                 }),
                 None => continue,
@@ -1091,6 +1095,70 @@ mod tests {
                     if message == "async validation cancelled"
             ),
             "expected cancelled current-epoch check to fail closed as Invalid, got {:?}",
+            fb.validation
+        );
+        assert!(!ctrl.meta().valid);
+        assert!(!ctrl.meta().submit_allowed);
+    }
+
+    #[test]
+    fn async_validator_panic_fails_closed_as_invalid() {
+        let schema = FormSchema {
+            id: "signup_panic".into(),
+            title: None,
+            fields: vec![FieldSchema {
+                path: "username".into(),
+                label: "Username".into(),
+                helper: None,
+                kind: FieldKind::Text {
+                    multiline: false,
+                    secret: false,
+                    placeholder: None,
+                },
+                default_value: FormValue::Text(String::new()),
+                rules: vec![SyncRule::Required],
+                async_check_id: Some("check_username".into()),
+            }],
+            cross_rules: vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Save".into(),
+            require_confirm_phrase: None,
+        };
+
+        let graph = ReactiveGraph::new();
+        let cx = ViewContext::new(graph);
+        let ctrl = FormController::new(&cx, schema).unwrap();
+        let pool = ComputePool::new(1, 4).unwrap();
+
+        ctrl.register_async_validator(
+            "check_username",
+            Arc::new(|_val, _all, _tok| {
+                panic!("validator-boom");
+            }),
+        );
+
+        ctrl.set_value("username", FormValue::Text("alice".into()), Some(&pool))
+            .unwrap();
+        assert_eq!(
+            ctrl.field("username").unwrap().validation,
+            FieldValidation::Pending
+        );
+        // Joining the pool ensures the worker finished without spinning if a bug drops the event.
+        drop(pool);
+        assert_eq!(ctrl.pending_async_events(), 1);
+
+        let report = ctrl.poll_async(10_000_000);
+        assert_eq!(report.dropped_stale, 0);
+        assert_eq!(report.committed, 1);
+        let fb = ctrl.field("username").unwrap();
+        assert!(
+            matches!(
+                fb.validation,
+                FieldValidation::Invalid { ref message, .. }
+                    if message.contains("async validation failed:")
+                        && message.contains("validator-boom")
+            ),
+            "expected panicked validator to fail closed as Invalid, got {:?}",
             fb.validation
         );
         assert!(!ctrl.meta().valid);

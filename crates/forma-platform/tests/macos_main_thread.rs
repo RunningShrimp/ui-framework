@@ -9,19 +9,20 @@ mod imp {
 
     use forma_kernel::{
         AccessKitTreeUpdate, AccessibilityTree, AxStates, ClipboardPayload, CommandItem,
-        CommandTree, DragDropEvent, FormaError, ImageBuffer, NativeBackdrop, NodeId, OsShellBridge,
-        Rect, Role, WindowChromeSpec,
+        CommandTree, DragDropEvent, FormaError, HybridSurfaceHost, ImageBuffer, NativeBackdrop,
+        NativeViewId, NativeViewSlot, NodeId, OsShellBridge, Rect, Role, WindowChromeSpec,
     };
+    use forma_platform::macos::hybrid::{MacHybridSurfaceHost, hybrid_layer_has_background_color};
     use forma_platform::macos::{
         MacShellBridge, MacSurface, attach_layer, ax_probe_voiceover_and_parent_cycle,
-        dnd_probe_feed_sequence, make_metal_layer, pasteboard_probe_decode_bitmap_rep,
-        pasteboard_probe_roundtrip_unique,
+        dnd_probe_feed_sequence, dnd_probe_start_drag, make_metal_layer,
+        pasteboard_probe_decode_bitmap_rep, pasteboard_probe_roundtrip_unique,
     };
     use forma_runtime::{Surface, WindowId, WindowSpec};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSSize, NSString};
 
     static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -510,6 +511,31 @@ mod imp {
         assert!(matches!(off_main, Err(FormaError::CapabilityDenied { .. })));
     }
 
+    fn macos_outbound_start_drag_validates_and_initiates_session(mtm: MainThreadMarker) {
+        use forma_platform::shell::OsShell;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("outbound-dnd", 200, 120))
+            .expect("open window");
+        // Empty payload rejected with InvalidOperation.
+        assert!(matches!(
+            surface.start_drag(id, &ClipboardPayload::default()),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        // Missing active LeftMouseDown NSEvent fails closed with CapabilityDenied.
+        let payload = ClipboardPayload::from_plain_text("hello-drag");
+        assert!(matches!(
+            surface.start_drag(id, &payload),
+            Err(forma_kernel::FormaError::CapabilityDenied { .. })
+        ));
+        // Main-thread AppKit probe verifies real NSDraggingItem/NSDraggingSource session creation.
+        let win_state = surface.window_state(id).expect("window state");
+        let started = dnd_probe_start_drag(mtm, &win_state.container, &win_state.window, &payload)
+            .expect("probe start drag");
+        assert!(started);
+    }
+
     fn macos_dragging_destination_event_sequence(mtm: MainThreadMarker) {
         let mut surface = MacSurface::new(mtm);
         let id1 = surface
@@ -555,7 +581,7 @@ mod imp {
     }
 
     fn macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm: MainThreadMarker) {
-        use forma_platform::shell::{GlobalHotkeySpec, NotificationSpec, OsShell, PermissionKind};
+        use forma_platform::shell::{NotificationSpec, OsShell, PermissionKind};
         use forma_runtime::PlatformCapabilities;
         use objc2_app_kit::NSWindowStyleMask;
 
@@ -565,15 +591,9 @@ mod imp {
         assert!(caps.contains(PlatformCapabilities::NATIVE_POPUP));
         assert!(caps.contains(PlatformCapabilities::FILE_DIALOG));
         assert!(caps.contains(PlatformCapabilities::SYSTEM_TRAY));
-        assert!(!caps.contains(PlatformCapabilities::GLOBAL_HOTKEY));
+        assert!(caps.contains(PlatformCapabilities::GLOBAL_HOTKEY));
         assert!(!caps.contains(PlatformCapabilities::NOTIFICATIONS));
         assert!(!caps.contains(PlatformCapabilities::PERMISSIONS));
-        assert!(matches!(
-            surface.register_global_hotkey(&GlobalHotkeySpec {
-                shortcut: "Cmd+K".to_owned(),
-            }),
-            Err(FormaError::CapabilityDenied { .. })
-        ));
         assert!(matches!(
             surface.send_notification(&NotificationSpec {
                 title: "Hi".to_owned(),
@@ -691,6 +711,259 @@ mod imp {
         assert!(!surface.is_open(popup.window));
     }
 
+    fn macos_hybrid_mount_y_flip_z_order_clip_and_unmount(mtm: MainThreadMarker) {
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec {
+                title: String::from("hybrid-macos-test"),
+                width: 400,
+                height: 300,
+                scale_factor: 1.0,
+            })
+            .expect("open window");
+        let container = surface
+            .window_state(id)
+            .expect("window state")
+            .container
+            .clone();
+        let base_count = container.subviews().len();
+
+        let mut host = MacHybridSurfaceHost::new(300.0);
+        host.attach_parent_view(&container);
+
+        let mut slot_a = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 1,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 20.0,
+                y: 40.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            clip_radius: 12.0,
+            clip_rect: Some(Rect {
+                x: 20.0,
+                y: 60.0,
+                width: 120.0,
+                height: 80.0,
+            }),
+            z_order: 1,
+            occluding_rects: Vec::new(),
+        };
+        host.mount(&slot_a).expect("mount slot_a");
+
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 1);
+        let view_a = subs.objectAtIndex(base_count);
+        let frame_a = view_a.frame();
+        assert_eq!(frame_a.origin.x, 20.0);
+        assert_eq!(frame_a.origin.y, 180.0);
+        assert_eq!(frame_a.size.width, 120.0);
+        assert_eq!(frame_a.size.height, 60.0);
+
+        let layer_a = view_a.layer().expect("slot_a container layer");
+        assert!(layer_a.masksToBounds());
+        let mask_a = layer_a.mask().expect("slot_a rounded mask layer");
+        assert_eq!(mask_a.cornerRadius(), 12.0);
+        assert_eq!(mask_a.frame().size.height, 80.0);
+        assert!(hybrid_layer_has_background_color(&mask_a));
+        drop((mask_a, layer_a, subs));
+
+        // Duplicate mount must fail closed without creating another subview.
+        assert!(matches!(
+            host.mount(&slot_a),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(container.subviews().len(), base_count + 1);
+
+        let slot_b = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 50.0,
+                y: 50.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            clip_radius: 0.0,
+            clip_rect: None,
+            z_order: 5,
+            occluding_rects: Vec::new(),
+        };
+        host.mount(&slot_b).expect("mount slot_b");
+
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 2);
+        let view_a_pos = subs.objectAtIndex(base_count);
+        let view_b = subs.objectAtIndex(base_count + 1);
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&view_a_pos),
+            Retained::as_ptr(&view_a)
+        ));
+        assert_eq!(view_a_pos.layer().unwrap().zPosition(), 1.0);
+        assert_eq!(view_b.layer().unwrap().zPosition(), 5.0);
+        assert!(view_b.layer().unwrap().mask().is_none());
+        drop((view_a_pos, subs));
+
+        // Swap Z-order in place without duplicating subviews.
+        slot_a.z_order = 20;
+        host.sync_geometry(&slot_a).expect("sync slot_a z_order");
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 2);
+        let bottom = subs.objectAtIndex(base_count);
+        let top = subs.objectAtIndex(base_count + 1);
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&bottom),
+            Retained::as_ptr(&view_b)
+        ));
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&top),
+            Retained::as_ptr(&view_a)
+        ));
+        assert_eq!(bottom.layer().unwrap().zPosition(), 5.0);
+        assert_eq!(top.layer().unwrap().zPosition(), 20.0);
+        drop((bottom, top, subs));
+
+        // Resize window without calling set_container_height: sync tracks live parent bounds.
+        surface
+            .window_state(id)
+            .expect("window state")
+            .window
+            .setContentSize(NSSize::new(400.0, 400.0));
+        host.sync_geometry(&slot_b).expect("sync slot_b resized");
+        assert_eq!(view_b.frame().origin.y, 250.0);
+
+        // Unmount both and reject stale/unknown IDs.
+        host.unmount(slot_a.view_id).expect("unmount slot_a");
+        host.unmount(slot_b.view_id).expect("unmount slot_b");
+        assert_eq!(container.subviews().len(), base_count);
+        assert!(matches!(
+            host.unmount(slot_a.view_id),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            host.unmount(NativeViewId {
+                index: 0,
+                generation: 0,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+        drop((view_a, view_b, container));
+        surface.close(id).expect("close window");
+
+        // Released parent NSView must fail closed on both mount and sync_geometry.
+        let mut detached_host = MacHybridSurfaceHost::new(300.0);
+        let mut sync_detached_host = MacHybridSurfaceHost::new(300.0);
+        {
+            let temp_parent = NSView::new(mtm);
+            detached_host.attach_parent_view(&temp_parent);
+            sync_detached_host.attach_parent_view(&temp_parent);
+            sync_detached_host
+                .mount(&slot_b)
+                .expect("mount on temp parent");
+        }
+        assert!(matches!(
+            detached_host.mount(&slot_b),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            sync_detached_host.sync_geometry(&slot_b),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    fn surface_poll_drives_vsync_driver_mut_and_gpu_config(mtm: MainThreadMarker) {
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("vsync-gpu-config", 120, 80))
+            .expect("open hidden window");
+        let _ = surface.poll();
+        let first = surface.last_vsync_ns();
+        let _ = surface.poll();
+        let second = surface.last_vsync_ns();
+        if let (Some(a), Some(b)) = (first, second) {
+            assert!(b >= a, "vsync timestamps must be monotonic: {a} -> {b}");
+        }
+        #[cfg(feature = "gpu")]
+        {
+            // Exercises guarded `window.screen()` + `objc2` 0.6 selector encodings live.
+            let cfg = surface.window_gpu_config_for_test(id);
+            assert!(cfg.is_some());
+        }
+        surface.close(id).expect("close window");
+    }
+
+    fn mac_surface_send_notification_returns_capability_denied_when_unbundled(
+        mtm: MainThreadMarker,
+    ) {
+        use forma_platform::{NotificationSpec, OsShell, PermissionKind};
+        use forma_runtime::PlatformCapabilities;
+
+        let mut surface = MacSurface::new(mtm);
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::NOTIFICATIONS),
+            "unbundled test binary must not advertise NOTIFICATIONS"
+        );
+        let spec = NotificationSpec {
+            id: "test-1".to_owned(),
+            title: "Hello".to_owned(),
+            body: "Body".to_owned(),
+            subtitle: None,
+            silent: false,
+        };
+        let err = surface
+            .send_notification(&spec)
+            .expect_err("unbundled send_notification must return CapabilityDenied, not abort");
+        assert!(matches!(err, FormaError::CapabilityDenied { .. }));
+        let perm_err = surface
+            .request_permission(PermissionKind::Notifications)
+            .expect_err("unbundled request_permission must return CapabilityDenied");
+        assert!(matches!(perm_err, FormaError::CapabilityDenied { .. }));
+        let non_notif_err = surface
+            .request_permission(PermissionKind::Camera)
+            .expect_err("non-Notifications permission must return CapabilityDenied");
+        assert!(matches!(non_notif_err, FormaError::CapabilityDenied { .. }));
+    }
+
+    fn mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(
+        mtm: MainThreadMarker,
+    ) {
+        use forma_platform::{GlobalHotkeySpec, OsShell};
+        use forma_runtime::PlatformCapabilities;
+
+        let mut surface = MacSurface::new(mtm);
+        assert!(
+            surface
+                .capabilities()
+                .contains(PlatformCapabilities::GLOBAL_HOTKEY),
+            "macOS must advertise GLOBAL_HOTKEY"
+        );
+        let spec = GlobalHotkeySpec {
+            shortcut: "Ctrl+Alt+F12".to_owned(),
+        };
+        match surface.register_global_hotkey(&spec) {
+            Ok(handle) => {
+                assert!(surface.take_hotkey_triggers().is_empty());
+                surface
+                    .unregister_global_hotkey(handle)
+                    .expect("unregister hotkey cleanly");
+            }
+            Err(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("OSStatus"),
+                    "unexpected hotkey error: {reason}"
+                );
+            }
+            Err(other) => panic!("unexpected hotkey error variant: {other:?}"),
+        }
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -732,6 +1005,21 @@ mod imp {
         passed += 1;
 
         macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm);
+        passed += 1;
+
+        macos_hybrid_mount_y_flip_z_order_clip_and_unmount(mtm);
+        passed += 1;
+
+        surface_poll_drives_vsync_driver_mut_and_gpu_config(mtm);
+        passed += 1;
+
+        mac_surface_send_notification_returns_capability_denied_when_unbundled(mtm);
+        passed += 1;
+
+        mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(mtm);
+        passed += 1;
+
+        macos_outbound_start_drag_validates_and_initiates_session(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

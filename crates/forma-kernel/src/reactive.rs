@@ -17,7 +17,7 @@
 //! `Copy`:句柄按 ADR-013 弱引用所属图,规范的 Copy 代际句柄指树 [`crate::NodeId`]。
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
@@ -250,36 +250,91 @@ impl GraphCore {
         seq
     }
 
-    /// Compute dataflow depth from source nodes along `deps` (cycle-safe).
-    fn dep_depth(
-        &self,
-        key: Rid,
-        memo: &mut BTreeMap<u32, u32>,
-        visiting: &mut BTreeSet<u32>,
-    ) -> u32 {
+    /// Compute dataflow depth from source nodes along `deps`
+    /// (iterative, cycle-safe, bounded by `MAX_REACTIVE_DEPTH`).
+    fn dep_depth(&self, key: Rid, memo: &mut BTreeMap<u32, u32>) -> u32 {
         if let Some(&d) = memo.get(&key.index) {
             return d;
         }
-        if !visiting.insert(key.index) {
-            return 0;
+        struct DepFrame {
+            key: Rid,
+            depth: u32,
+            next_dep: usize,
+            max_d: u32,
+            saw_cycle: bool,
         }
-        let dep_keys: Vec<Rid> = self
-            .topo
-            .borrow()
-            .deps
-            .get(key.index as usize)
-            .map(|list| list.iter().map(|d| d.key).collect())
-            .unwrap_or_default();
-        let mut max_d = 0u32;
-        for dk in dep_keys {
-            let d = self.dep_depth(dk, memo, visiting).saturating_add(1);
-            if d > max_d {
-                max_d = d;
+        let topo = self.topo.borrow();
+        let mut stack: Vec<DepFrame> = alloc::vec![DepFrame {
+            key,
+            depth: 0,
+            next_dep: 0,
+            max_d: 0,
+            saw_cycle: false,
+        }];
+        while let Some((frame_key, frame_depth, next_idx)) =
+            stack.last().map(|f| (f.key, f.depth, f.next_dep))
+        {
+            let next_dep_key = topo
+                .deps
+                .get(frame_key.index as usize)
+                .and_then(|list| list.get(next_idx))
+                .map(|d| d.key);
+            let Some(dk) = next_dep_key else {
+                let Some(finished) = stack.pop() else {
+                    break;
+                };
+                if !finished.saw_cycle {
+                    memo.insert(finished.key.index, finished.max_d);
+                }
+                if let Some(parent) = stack.last_mut() {
+                    let cand = finished.max_d.saturating_add(1);
+                    if cand > parent.max_d {
+                        parent.max_d = cand;
+                    }
+                    parent.saw_cycle |= finished.saw_cycle;
+                    continue;
+                }
+                return finished.max_d;
+            };
+            if let Some(frame) = stack.last_mut() {
+                frame.next_dep = next_idx.saturating_add(1);
             }
+            if let Some(&d) = memo.get(&dk.index) {
+                if frame_depth.saturating_add(1).saturating_add(d) >= MAX_REACTIVE_DEPTH {
+                    memo.insert(key.index, MAX_REACTIVE_DEPTH);
+                    return MAX_REACTIVE_DEPTH;
+                }
+                let cand = d.saturating_add(1);
+                if let Some(frame) = stack.last_mut()
+                    && cand > frame.max_d
+                {
+                    frame.max_d = cand;
+                }
+                continue;
+            }
+            if stack.iter().any(|f| f.key.index == dk.index) {
+                if let Some(frame) = stack.last_mut() {
+                    frame.saw_cycle = true;
+                    if 1 > frame.max_d {
+                        frame.max_d = 1;
+                    }
+                }
+                continue;
+            }
+            let next_depth = frame_depth.saturating_add(1);
+            if next_depth >= MAX_REACTIVE_DEPTH {
+                memo.insert(key.index, MAX_REACTIVE_DEPTH);
+                return MAX_REACTIVE_DEPTH;
+            }
+            stack.push(DepFrame {
+                key: dk,
+                depth: next_depth,
+                next_dep: 0,
+                max_d: 0,
+                saw_cycle: false,
+            });
         }
-        visiting.remove(&key.index);
-        memo.insert(key.index, max_d);
-        max_d
+        0
     }
 
     /// Restore all Signal values written during the aborted flush and reset only the
@@ -979,11 +1034,10 @@ impl ReactiveGraph {
             }
             let (dirty_keys, dirty): (Vec<Rid>, Vec<NodeRef>) = if candidates.len() > 1 {
                 let mut memo = BTreeMap::new();
-                let mut visiting = BTreeSet::new();
                 let mut keyed: Vec<(u32, u32, u64, Rid, NodeRef)> = candidates
                     .drain(..)
                     .map(|(owner_depth, seq, key, rc)| {
-                        let d_depth = self.core.dep_depth(key, &mut memo, &mut visiting);
+                        let d_depth = self.core.dep_depth(key, &mut memo);
                         (owner_depth, d_depth, seq, key, rc)
                     })
                     .collect();
@@ -1458,6 +1512,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use alloc::rc::Rc;
+    use alloc::vec;
     use core::cell::{Cell, RefCell};
 
     fn matches_cycle(e: &FormaError) -> bool {
@@ -2681,5 +2736,81 @@ mod tests {
         assert_eq!(g.flush(), Ok(()));
         assert_eq!(observed.get(), 16);
         assert_eq!(g.last_flush_eval_count(), 4);
+    }
+
+    #[test]
+    fn reactive_dep_depth_bounded_on_deep_chain() {
+        let g = ReactiveGraph::new();
+        let owner = g.owner();
+        let ctx = g.context();
+        let s = owner.signal(0i32).unwrap();
+        let mut memos = Vec::with_capacity(10_000);
+        let s0 = s.clone();
+        let m0 = owner.memo(move |c| Ok(s0.get(c)? + 1)).unwrap();
+        assert_eq!(m0.get(&ctx), Ok(1));
+        memos.push(m0);
+        for i in 1..10_000usize {
+            let prev = memos[i - 1].clone();
+            let m = owner.memo(move |c| Ok(prev.get(c)? + 1)).unwrap();
+            assert_eq!(m.get(&ctx), Ok((i + 1) as i32));
+            memos.push(m);
+        }
+
+        let mut memo_deep = BTreeMap::new();
+        assert_eq!(
+            g.core.dep_depth(memos[9_999].key, &mut memo_deep),
+            MAX_REACTIVE_DEPTH
+        );
+        assert_eq!(memo_deep.len(), 1);
+        assert_eq!(
+            memo_deep.get(&memos[9_999].key.index),
+            Some(&MAX_REACTIVE_DEPTH)
+        );
+
+        let mut memo_shallow = BTreeMap::new();
+        assert_eq!(g.core.dep_depth(memos[5].key, &mut memo_shallow), 6);
+
+        let mut memo_62 = BTreeMap::new();
+        assert_eq!(g.core.dep_depth(memos[62].key, &mut memo_62), 63);
+
+        let mut memo_63 = BTreeMap::new();
+        assert_eq!(g.core.dep_depth(memos[63].key, &mut memo_63), 64);
+
+        let add_dep = |graph: &ReactiveGraph, from: Rid, to: Rid| {
+            let mut topo = graph.core.topo.borrow_mut();
+            let sub_idx = topo.subs[to.index as usize].len() as u32;
+            let dep_idx = topo.deps[from.index as usize].len() as u32;
+            topo.deps[from.index as usize].push(DepEdge {
+                key: to,
+                version: 0,
+                sub_idx,
+            });
+            topo.subs[to.index as usize].push(SubEdge { key: from, dep_idx });
+        };
+
+        // Synthetic 2-node cycle must terminate without caching cycle-dependent nodes.
+        let g2 = ReactiveGraph::new();
+        let o2 = g2.owner();
+        let a = o2.signal(0i32).unwrap();
+        let b = o2.signal(0i32).unwrap();
+        add_dep(&g2, a.key, b.key);
+        add_dep(&g2, b.key, a.key);
+        let mut memo_cycle2 = BTreeMap::new();
+        assert!(g2.core.dep_depth(a.key, &mut memo_cycle2) <= MAX_REACTIVE_DEPTH);
+        assert!(!memo_cycle2.contains_key(&a.key.index));
+        assert!(!memo_cycle2.contains_key(&b.key.index));
+
+        // Synthetic 100-node cycle must stop at MAX_REACTIVE_DEPTH without overflowing the stack.
+        let g100 = ReactiveGraph::new();
+        let o100 = g100.owner();
+        let nodes: Vec<_> = (0..100).map(|_| o100.signal(0i32).unwrap()).collect();
+        for i in 0..100usize {
+            add_dep(&g100, nodes[i].key, nodes[(i + 1) % 100].key);
+        }
+        let mut memo_cycle100 = BTreeMap::new();
+        assert_eq!(
+            g100.core.dep_depth(nodes[0].key, &mut memo_cycle100),
+            MAX_REACTIVE_DEPTH
+        );
     }
 }

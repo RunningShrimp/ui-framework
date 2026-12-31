@@ -802,6 +802,7 @@ pub fn run_layout_with_text_dpr_dir(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // 行为化测试允许断言式解包
     use super::*;
+    use alloc::string::ToString;
     use forma_kernel::InsertPos;
     use taffy::{Dimension, FlexDirection};
 

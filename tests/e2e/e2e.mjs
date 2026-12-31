@@ -286,6 +286,43 @@ async function main() {
     `PASS 初始状态 backend=${initialStats.backend} dpr=${initialStats.dpr} backing=${initialStats.backing} case=${initialStats.active_case} ax=${axCount} hash=${initialHash}`,
   );
 
+  const isGpuBackend = initialStats.backend === "webgpu" || initialStats.backend === "webgl2";
+  const hasFontParam = URL_UNDER_TEST.includes("font=");
+  if (isGpuBackend && hasFontParam) {
+    // Wait for async font fetch + next SceneDirect frame so glyph_atlas_uploads avoids startup race.
+    await waitFor(
+      sessionId,
+      "JSON.parse(window.__forma.debug_present_stats()).glyph_atlas_uploads >= 1",
+      "SceneDirect 字体加载并上传字形图集 (glyph_atlas_uploads >= 1)",
+    );
+  }
+  const initialPresent = await evaluate(
+    sessionId,
+    "JSON.parse(window.__forma.debug_present_stats())",
+  );
+  if (isGpuBackend) {
+    assert(
+      initialPresent.scene_direct_frames >= 1,
+      `GPU 后端应走 SceneDirect: ${JSON.stringify(initialPresent)}`,
+    );
+    assert(
+      initialPresent.cpu_pixels_uploads === 0 && initialPresent.cpu_pixels_bytes_uploaded === 0,
+      `GPU 后端不应发生 CpuPixels 全屏上传: ${JSON.stringify(initialPresent)}`,
+    );
+  } else {
+    assert(
+      initialPresent.scene_direct_frames === 0,
+      `Canvas2d 不应走 SceneDirect: ${JSON.stringify(initialPresent)}`,
+    );
+    assert(
+      initialPresent.cpu_pixels_uploads >= 1,
+      `Canvas2d 应记录 CpuPixels 上传: ${JSON.stringify(initialPresent)}`,
+    );
+  }
+  console.log(
+    `PASS SceneDirect 统计校验 backend=${initialStats.backend} scene_direct=${initialPresent.scene_direct_frames} cpu_uploads=${initialPresent.cpu_pixels_uploads} cpu_bytes=${initialPresent.cpu_pixels_bytes_uploaded} atlas_uploads=${initialPresent.glyph_atlas_uploads}`,
+  );
+
   // 2) 通过真实导出 API 测试搜索查询往返与复位。
   await evaluate(sessionId, `window.__forma.debug_set_search_query("button")`);
   const queryAfter = await evaluate(sessionId, "window.__forma.debug_search_query()");
@@ -341,8 +378,19 @@ async function main() {
     "JSON.parse(window.__forma.debug_present_stats())",
   );
   assert(stats.full >= 1, `首帧应整帧上屏: ${JSON.stringify(stats)}`);
+  if (isGpuBackend) {
+    assert(
+      stats.scene_direct_frames - prePresent.scene_direct_frames >= 1,
+      `主题切换后应新增 SceneDirect 帧: before=${JSON.stringify(prePresent)} after=${JSON.stringify(stats)}`,
+    );
+    assert(
+      stats.cpu_pixels_uploads - prePresent.cpu_pixels_uploads === 0 &&
+        stats.cpu_pixels_bytes_uploaded - prePresent.cpu_pixels_bytes_uploaded === 0,
+      `主题切换不应触发 CpuPixels 上传: before=${JSON.stringify(prePresent)} after=${JSON.stringify(stats)}`,
+    );
+  }
   console.log(
-    `PASS 上屏规划器 full=${stats.full} partial=${stats.partial} skipped=${stats.skipped}`,
+    `PASS 上屏规划器 full=${stats.full} partial=${stats.partial} skipped=${stats.skipped} scene_direct=${stats.scene_direct_frames} cpu_uploads=${stats.cpu_pixels_uploads} atlas_uploads=${stats.glyph_atlas_uploads}`,
   );
 
   // 6) 键盘 Tab 导航事件被宿主正常消费且保持队列排空。
@@ -406,6 +454,86 @@ async function main() {
   );
   console.log(
     `PASS PNG 合成校验 backend=${initialStats.backend} png=${postShot.png.width}x${postShot.png.height} distinct=${preShot.distinctCount}->${postShot.distinctCount} theme_rgb_delta_px=${changedPixels}/${preShot.samples.length}`,
+  );
+
+  // 8) 真实 DOM ARIA 镜像快照校验(SPEC-V5-05-R4):在帧刷完后断言节点数与 debug_ax_count() 精确一致。
+  await waitFor(
+    sessionId,
+    `(() => {
+      const m = document.querySelector('[data-forma-aria-mirror="true"]');
+      const n = window.__forma.debug_ax_count();
+      return m !== null && n > 0 && m.children.length === n;
+    })()`,
+    "ARIA 镜像容器子节点数与 debug_ax_count() 精确一致",
+  );
+  const ariaSnap = await evaluate(
+    sessionId,
+    `(() => {
+      const m = document.querySelector('[data-forma-aria-mirror="true"]');
+      const axCount = window.__forma.debug_ax_count();
+      if (!m) return { exists: false, axCount };
+      const validRoles = new Set([
+        "button", "textbox", "switch", "checkbox", "radio", "link", "slider",
+        "tab", "tabpanel", "dialog", "img", "paragraph", "heading", "listbox",
+        "option", "navigation", "group", "progressbar", "alert", "menu",
+        "menuitem", "tree", "grid", "combobox", "tooltip", "tablist", "status",
+      ]);
+      const interactiveRoles = new Set(["button", "textbox", "tab", "checkbox"]);
+      const checkableRoles = new Set(["checkbox", "switch", "radio"]);
+      const children = Array.from(m.children);
+      let missingId = 0;
+      let missingLabel = 0;
+      let invalidRoles = [];
+      let interactiveLabeled = 0;
+      let badChecked = 0;
+      let focusedCount = 0;
+      for (const el of children) {
+        const fid = el.getAttribute("data-forma-id");
+        if (!fid || !fid.includes(":")) missingId++;
+        const role = el.getAttribute("role");
+        if (!role || role === "text" || !validRoles.has(role)) invalidRoles.push(role);
+        const label = el.getAttribute("aria-label");
+        if (label === null) missingLabel++;
+        if (interactiveRoles.has(role) && label && label.trim().length > 0) interactiveLabeled++;
+        if (checkableRoles.has(role)) {
+          const checked = el.getAttribute("aria-checked");
+          if (checked !== "true" && checked !== "false") badChecked++;
+        }
+        if (el.getAttribute("tabindex") === "0" || el.getAttribute("data-forma-focused") === "true") {
+          focusedCount++;
+        }
+      }
+      return {
+        exists: true,
+        axCount,
+        childCount: children.length,
+        missingId,
+        missingLabel,
+        invalidRoles,
+        interactiveLabeled,
+        badChecked,
+        focusedCount,
+      };
+    })()`,
+  );
+  assert(ariaSnap.exists === true, "缺少 [data-forma-aria-mirror=\"true\"] 容器");
+  assert(
+    ariaSnap.axCount > 0 && ariaSnap.childCount === ariaSnap.axCount,
+    `ARIA 镜像节点数不匹配: children=${ariaSnap.childCount} axCount=${ariaSnap.axCount}`,
+  );
+  assert(ariaSnap.missingId === 0, `存在缺少有效 data-forma-id 的 ARIA 节点: ${ariaSnap.missingId}`);
+  assert(ariaSnap.missingLabel === 0, `存在缺少 aria-label 的 ARIA 节点: ${ariaSnap.missingLabel}`);
+  assert(
+    ariaSnap.invalidRoles.length === 0,
+    `存在非法 ARIA role(含禁止的 "text"): ${JSON.stringify(ariaSnap.invalidRoles)}`,
+  );
+  assert(
+    ariaSnap.interactiveLabeled >= 1,
+    `至少应有 1 个带非空 aria-label 的交互节点: ${JSON.stringify(ariaSnap)}`,
+  );
+  assert(ariaSnap.badChecked === 0, `可勾选节点 aria-checked 非法: ${ariaSnap.badChecked}`);
+  console.log(
+    `PASS ARIA 镜像 DOM 校验 nodes=${ariaSnap.childCount}/${ariaSnap.axCount} interactive_labeled=${ariaSnap.interactiveLabeled} focused=${ariaSnap.focusedCount}`,
   );
 
   if (SCREENSHOT) {

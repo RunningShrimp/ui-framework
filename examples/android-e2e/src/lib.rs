@@ -32,6 +32,435 @@ mod session {
     /// Upper bound for navigation events queued while detached.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) const MAX_PENDING_SESSION_EVENTS: usize = 256;
+    /// Upper bound for pending JNI hybrid native-view operations drained per tick.
+    pub(crate) const MAX_PENDING_HYBRID_OPS: usize = 256;
+    /// Upper bound for pending JNI clipboard / drag-drop operations drained per tick.
+    pub(crate) const MAX_PENDING_CLIPBOARD_OPS: usize = 64;
+
+    /// Single-pass wire escaper keeping tab-delimited JNI rows lossless and NUL-free.
+    #[must_use]
+    pub(crate) fn escape_wire_field(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\t' => out.push_str("\\t"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\0' => out.push_str("\\0"),
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Single-pass state-machine wire unescaper (immune to double-unescape).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn unescape_wire_field(input: &str) -> Option<String> {
+        let mut out = String::with_capacity(input.len());
+        let mut escaped = false;
+        for ch in input.chars() {
+            if escaped {
+                match ch {
+                    '\\' => out.push('\\'),
+                    't' => out.push('\t'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    '0' => out.push('\0'),
+                    _ => return None,
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        (!escaped).then_some(out)
+    }
+
+    /// Validate an Android clipboard payload against `forma-kernel` SSOT bounds, NUL bytes,
+    /// and unbridged `image_rgba`.
+    pub(crate) fn validate_android_clipboard_payload(
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        payload.validate()?;
+        if payload
+            .plain_text
+            .as_deref()
+            .is_some_and(|s| s.contains('\0'))
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: "android clipboard plain_text must not contain NUL bytes".to_owned(),
+            });
+        }
+        if payload.html.as_deref().is_some_and(|s| s.contains('\0')) {
+            return Err(FormaError::InvalidOperation {
+                reason: "android clipboard html must not contain NUL bytes".to_owned(),
+            });
+        }
+        if payload.image_rgba.is_some() {
+            return Err(forma_runtime::capability_denied(
+                "clipboard",
+                "Android ClipData RGBA bitmap encoding not yet bridged",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queued clipboard / drag-drop operation drained by `FormaSurfaceView.nativeDrainClipboardOps`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum AndroidClipboardOp {
+        WriteClipboard(forma_kernel::ClipboardPayload),
+        StartDragDrop(forma_kernel::ClipboardPayload),
+    }
+
+    fn format_clipboard_op(op: &AndroidClipboardOp) -> String {
+        let (tag, payload) = match op {
+            AndroidClipboardOp::WriteClipboard(p) => ("W", p),
+            AndroidClipboardOp::StartDragDrop(p) => ("D", p),
+        };
+        let (has_plain, plain) = match payload.plain_text.as_deref() {
+            Some(s) => ("1", escape_wire_field(s)),
+            None => ("0", String::new()),
+        };
+        let (has_html, html) = match payload.html.as_deref() {
+            Some(s) => ("1", escape_wire_field(s)),
+            None => ("0", String::new()),
+        };
+        let mut row = format!(
+            "{tag}\t{has_plain}\t{plain}\t{has_html}\t{html}\t{}",
+            payload.file_uris.len()
+        );
+        for uri in &payload.file_uris {
+            row.push('\t');
+            row.push_str(&escape_wire_field(uri));
+        }
+        row
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_clipboard_op_row(
+        row: &str,
+    ) -> Option<(String, forma_kernel::ClipboardPayload)> {
+        let parts: Vec<&str> = row.split('\t').collect();
+        if parts.len() < 6 {
+            return None;
+        }
+        let tag = parts[0];
+        if tag != "W" && tag != "D" {
+            return None;
+        }
+        let plain_text = match parts[1] {
+            "0" => None,
+            "1" => Some(unescape_wire_field(parts[2])?),
+            _ => return None,
+        };
+        let html = match parts[3] {
+            "0" => None,
+            "1" => Some(unescape_wire_field(parts[4])?),
+            _ => return None,
+        };
+        let uri_count: usize = parts[5].parse().ok()?;
+        if uri_count > forma_kernel::MAX_CLIPBOARD_FILE_URIS || parts.len() != 6 + uri_count {
+            return None;
+        }
+        let mut file_uris = Vec::with_capacity(uri_count);
+        for raw in &parts[6..] {
+            file_uris.push(unescape_wire_field(raw)?);
+        }
+        Some((
+            tag.to_owned(),
+            forma_kernel::ClipboardPayload {
+                plain_text,
+                html,
+                image_rgba: None,
+                file_uris,
+            },
+        ))
+    }
+
+    #[derive(Debug, Default)]
+    struct ClipboardQueueInner {
+        clipboard_synced: bool,
+        latest_clipboard: forma_kernel::ClipboardPayload,
+        ops: std::collections::VecDeque<AndroidClipboardOp>,
+    }
+
+    /// Bounded FIFO queue bridging [`forma_platform::android::AndroidClipboardBridge`]
+    /// to `nativeOnClipboardSnapshot` and `nativeDrainClipboardOps`.
+    #[derive(Debug, Default)]
+    pub(crate) struct HostClipboardQueueBridge {
+        inner: std::sync::Mutex<ClipboardQueueInner>,
+    }
+
+    impl HostClipboardQueueBridge {
+        #[must_use]
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(crate) fn update_snapshot(
+            &self,
+            payload: forma_kernel::ClipboardPayload,
+        ) -> Result<(), FormaError> {
+            validate_android_clipboard_payload(&payload)?;
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.latest_clipboard = payload;
+            guard.clipboard_synced = true;
+            Ok(())
+        }
+
+        fn push_op(&self, op: AndroidClipboardOp) -> Result<(), FormaError> {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.ops.len() >= MAX_PENDING_CLIPBOARD_OPS {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "android clipboard op queue reached capacity ({MAX_PENDING_CLIPBOARD_OPS})"
+                    ),
+                });
+            }
+            guard.ops.push_back(op);
+            Ok(())
+        }
+
+        #[must_use]
+        pub(crate) fn drain_formatted(&self) -> Vec<String> {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .ops
+                .drain(..)
+                .map(|op| format_clipboard_op(&op))
+                .collect()
+        }
+
+        #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+        pub(crate) fn clear(&self) {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.ops.clear();
+            guard.clipboard_synced = false;
+            guard.latest_clipboard = forma_kernel::ClipboardPayload::default();
+        }
+    }
+
+    impl forma_platform::android::AndroidClipboardBridge for HostClipboardQueueBridge {
+        fn read_clipboard(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.clipboard_synced {
+                return Err(forma_runtime::capability_denied(
+                    "clipboard",
+                    "Android clipboard snapshot not yet synced",
+                ));
+            }
+            Ok(guard.latest_clipboard.clone())
+        }
+
+        fn write_clipboard(
+            &self,
+            payload: &forma_kernel::ClipboardPayload,
+        ) -> Result<(), FormaError> {
+            validate_android_clipboard_payload(payload)?;
+            self.push_op(AndroidClipboardOp::WriteClipboard(payload.clone()))
+        }
+
+        fn start_drag_drop(
+            &self,
+            payload: &forma_kernel::ClipboardPayload,
+        ) -> Result<(), FormaError> {
+            validate_android_clipboard_payload(payload)?;
+            if payload.is_empty() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "cannot start Android drag-drop with empty payload".to_owned(),
+                });
+            }
+            if payload
+                .file_uris
+                .iter()
+                .any(|u| u.trim().to_ascii_lowercase().starts_with("file:"))
+            {
+                return Err(FormaError::InvalidOperation {
+                    reason: "Android drag-drop rejects file: URIs (use content://)".to_owned(),
+                });
+            }
+            self.push_op(AndroidClipboardOp::StartDragDrop(payload.clone()))
+        }
+    }
+
+    /// Queued hybrid native-view operation drained by `FormaSurfaceView.nativeDrainHybridOps`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum AndroidHybridOp {
+        Create {
+            view_id: forma_kernel::NativeViewId,
+            kind: forma_platform::android::hybrid::AndroidNativeViewKind,
+            geom: forma_platform::android::hybrid::AndroidHybridGeometry,
+        },
+        Update {
+            view_id: forma_kernel::NativeViewId,
+            geom: forma_platform::android::hybrid::AndroidHybridGeometry,
+        },
+        Destroy {
+            view_id: forma_kernel::NativeViewId,
+        },
+    }
+
+    /// Pack a `NativeViewId` into a positive signed-Java-`long`-safe `u64` (`index <= i32::MAX`).
+    ///
+    /// Capping `index <= i32::MAX` keeps bit 63 clear so API 24+ `Long.parseLong` never throws
+    /// without requiring API 26+ `Long.parseUnsignedLong`.
+    fn pack_android_view_id(view_id: forma_kernel::NativeViewId) -> Result<u64, FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        if view_id.index > i32::MAX as u32 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "android hybrid view_id index {} exceeds i32::MAX",
+                    view_id.index
+                ),
+            });
+        }
+        Ok(forma_platform::hybrid::pack_native_view_id(view_id))
+    }
+
+    /// Encode one [`AndroidHybridOp`] into a tab-delimited JNI transport row.
+    pub(crate) fn format_hybrid_op(op: &AndroidHybridOp) -> Result<String, FormaError> {
+        match op {
+            AndroidHybridOp::Create {
+                view_id,
+                kind,
+                geom,
+            } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!(
+                    "C\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    *kind as u8,
+                    geom.visible_rect.x,
+                    geom.visible_rect.y,
+                    geom.visible_rect.width,
+                    geom.visible_rect.height,
+                    geom.corner_radius,
+                    geom.z_order,
+                    u8::from(geom.hidden),
+                ))
+            }
+            AndroidHybridOp::Update { view_id, geom } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!(
+                    "U\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    geom.visible_rect.x,
+                    geom.visible_rect.y,
+                    geom.visible_rect.width,
+                    geom.visible_rect.height,
+                    geom.corner_radius,
+                    geom.z_order,
+                    u8::from(geom.hidden),
+                ))
+            }
+            AndroidHybridOp::Destroy { view_id } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!("D\t{id}"))
+            }
+        }
+    }
+
+    /// Bounded FIFO queue bridging [`forma_platform::android::hybrid::AndroidHybridJniBridge`]
+    /// to `nativeDrainHybridOps` (reuses verified `jni::build_string_array` slots).
+    #[derive(Debug, Default)]
+    pub(crate) struct HostHybridQueueBridge {
+        ops: std::sync::Mutex<std::collections::VecDeque<AndroidHybridOp>>,
+    }
+
+    impl HostHybridQueueBridge {
+        #[must_use]
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        fn push_op(&self, op: AndroidHybridOp) -> Result<(), FormaError> {
+            // Validate ID before enqueue so rejected ops never consume queue capacity.
+            let _ = format_hybrid_op(&op)?;
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_PENDING_HYBRID_OPS {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "android hybrid op queue reached capacity ({MAX_PENDING_HYBRID_OPS})"
+                    ),
+                });
+            }
+            guard.push_back(op);
+            Ok(())
+        }
+
+        #[must_use]
+        pub(crate) fn drain_formatted(&self) -> Vec<String> {
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .drain(..)
+                .filter_map(|op| format_hybrid_op(&op).ok())
+                .collect()
+        }
+
+        #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+        pub(crate) fn clear(&self) {
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+        }
+    }
+
+    impl forma_platform::android::hybrid::AndroidHybridJniBridge for HostHybridQueueBridge {
+        fn create_view(
+            &self,
+            view_id: forma_kernel::NativeViewId,
+            kind: forma_platform::android::hybrid::AndroidNativeViewKind,
+            geom: &forma_platform::android::hybrid::AndroidHybridGeometry,
+        ) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Create {
+                view_id,
+                kind,
+                geom: geom.clone(),
+            })
+        }
+
+        fn update_view(
+            &self,
+            view_id: forma_kernel::NativeViewId,
+            geom: &forma_platform::android::hybrid::AndroidHybridGeometry,
+        ) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Update {
+                view_id,
+                geom: geom.clone(),
+            })
+        }
+
+        fn destroy_view(&self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Destroy { view_id })
+        }
+    }
 
     /// Clamp a valid positive DPR into `[MIN_DPR, MAX_DPR]`; map non-finite/`<= 0` to `1.0`.
     #[must_use]
@@ -883,5 +1312,167 @@ mod tests {
             .unwrap();
             assert_eq!(app.preview().addons().theme, expected);
         }
+    }
+
+    #[test]
+    fn android_hybrid_op_codec_and_bounded_queue_roundtrip() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, Rect};
+        use forma_platform::android::hybrid::{
+            AndroidHybridJniBridge, AndroidNativeViewKind, resolve_android_hybrid_geometry,
+        };
+
+        let bridge = HostHybridQueueBridge::new();
+        let slot = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 3,
+            },
+            rect: Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            clip_radius: 12.0,
+            clip_rect: None,
+            z_order: 4,
+            occluding_rects: Vec::new(),
+        };
+        let geom = resolve_android_hybrid_geometry(&slot);
+        let packed = (2u64 << 32) | 3;
+
+        bridge
+            .create_view(slot.view_id, AndroidNativeViewKind::SurfaceView, &geom)
+            .unwrap();
+        bridge.update_view(slot.view_id, &geom).unwrap();
+        bridge.destroy_view(slot.view_id).unwrap();
+
+        let rows = bridge.drain_formatted();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            format!("C\t{packed}\t0\t10\t20\t120\t80\t12\t4\t0")
+        );
+        assert_eq!(rows[1], format!("U\t{packed}\t10\t20\t120\t80\t12\t4\t0"));
+        assert_eq!(rows[2], format!("D\t{packed}"));
+
+        // API 24+ Long.parseLong safety: index > i32::MAX must be rejected.
+        let high_id = NativeViewId {
+            index: (i32::MAX as u32) + 1,
+            generation: 1,
+        };
+        assert!(matches!(
+            bridge.create_view(high_id, AndroidNativeViewKind::TextureView, &geom),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        assert!(bridge.drain_formatted().is_empty());
+
+        // Bounded queue rejects overflow instead of silently dropping ops.
+        for i in 0..MAX_PENDING_HYBRID_OPS {
+            bridge
+                .create_view(
+                    NativeViewId {
+                        index: i as u32,
+                        generation: 1,
+                    },
+                    AndroidNativeViewKind::TextureView,
+                    &geom,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            bridge.destroy_view(slot.view_id),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(bridge.drain_formatted().len(), MAX_PENDING_HYBRID_OPS);
+    }
+
+    #[test]
+    fn android_clipboard_queue_escapes_special_chars_presence_flags_and_rejects_file_uri_drag() {
+        use forma_kernel::{ClipboardPayload, FormaError};
+        use forma_platform::android::AndroidClipboardBridge;
+
+        let bridge = HostClipboardQueueBridge::new();
+        // Unsynced read must stay honest CapabilityDenied.
+        assert!(matches!(
+            bridge.read_clipboard(),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // Presence flags distinguish None from Some("") and single-pass escaping preserves `\t`, `\n`, `\r`, `\\`, and Unicode.
+        let special = ClipboardPayload {
+            plain_text: Some("a\tb\nc\r\\n😀".to_owned()),
+            html: Some(String::new()),
+            image_rgba: None,
+            file_uris: vec!["content://com.example/a\u{0020}b".to_owned()],
+        };
+        bridge.write_clipboard(&special).unwrap();
+        let none_payload = ClipboardPayload {
+            plain_text: None,
+            html: None,
+            image_rgba: None,
+            file_uris: Vec::new(),
+        };
+        bridge.write_clipboard(&none_payload).unwrap();
+        let rows = bridge.drain_formatted();
+        assert_eq!(rows.len(), 2);
+        let decoded_special = decode_clipboard_op_row(&rows[0]).unwrap();
+        assert_eq!(decoded_special.0, "W");
+        assert_eq!(decoded_special.1, special);
+        let decoded_none = decode_clipboard_op_row(&rows[1]).unwrap();
+        assert_eq!(decoded_none.0, "W");
+        assert_eq!(decoded_none.1, none_payload);
+
+        // `file:` URIs (any case / leading whitespace) rejected on drag-drop, `content://` accepted.
+        for bad_uri in [
+            "file:///sdcard/a.txt",
+            "FILE:///sdcard/a.txt",
+            "  file:/sdcard/a.txt",
+        ] {
+            let drag = ClipboardPayload {
+                file_uris: vec![bad_uri.to_owned()],
+                ..ClipboardPayload::default()
+            };
+            assert!(matches!(
+                bridge.start_drag_drop(&drag),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+        }
+        assert!(matches!(
+            bridge.start_drag_drop(&none_payload),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let ok_drag = ClipboardPayload {
+            file_uris: vec!["content://com.example/item/1".to_owned()],
+            ..ClipboardPayload::default()
+        };
+        bridge.start_drag_drop(&ok_drag).unwrap();
+        let drag_rows = bridge.drain_formatted();
+        assert_eq!(drag_rows.len(), 1);
+        assert_eq!(
+            decode_clipboard_op_row(&drag_rows[0]).unwrap(),
+            ("D".to_owned(), ok_drag)
+        );
+
+        // Escaper encodes literal NUL as `\0` and unescaper round-trips it without double-unescape.
+        let esc = escape_wire_field("x\\0\0\t\n\r");
+        assert!(!esc.contains('\0'));
+        assert_eq!(unescape_wire_field(&esc).as_deref(), Some("x\\0\0\t\n\r"));
+        assert_eq!(unescape_wire_field("dangling\\"), None);
+
+        // Snapshot update allows subsequent read.
+        bridge.update_snapshot(special.clone()).unwrap();
+        assert_eq!(bridge.read_clipboard().unwrap(), special);
+
+        // Exact 4 MiB SSOT clipboard text passes validation; 4 MiB + 1 byte is rejected.
+        let full_4mib =
+            ClipboardPayload::from_plain_text("a".repeat(forma_kernel::MAX_CLIPBOARD_BYTES));
+        assert!(validate_android_clipboard_payload(&full_4mib).is_ok());
+        let over_4mib =
+            ClipboardPayload::from_plain_text("a".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1));
+        assert!(matches!(
+            validate_android_clipboard_payload(&over_4mib),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }

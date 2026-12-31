@@ -383,6 +383,7 @@ fn spawn_watcher(
 fn change_kind_label(kind: ChangeKind) -> &'static str {
     match kind {
         ChangeKind::TsScript => "ts",
+        ChangeKind::FuicIr => "fuic",
         ChangeKind::Tokens => "tokens",
         ChangeKind::RustSource => "rust",
     }
@@ -727,4 +728,278 @@ fn dev_reload_syntax_error_keeps_previous_state_alive() {
 
     client.stop();
     let _ = fs::remove_dir_all(watch_dir);
+}
+
+#[test]
+#[ignore = "invoked as FUIC child host process by dev_reload_e2e tests"]
+fn dev_reload_fuic_test_host_entry() {
+    use forma_kernel::Role;
+    use forma_runtime::Size;
+    use forma_runtime::ir_schema::NodeKind;
+    use forma_runtime::{
+        CommandNodeId, FrameEngine, ModifierMode, ModifierOp, UiCommand, UiCommandExecutor,
+        encode_batch,
+    };
+
+    if std::env::var_os("FORMA_DEV_FUIC_HOST").is_none() {
+        return;
+    }
+    let token = std::env::var(DEFAULT_ATTACH_TOKEN_ENV).expect("token env set by parent");
+    let unix_sock = std::env::var_os("FORMA_DEV_TEST_UNIX_SOCK").map(PathBuf::from);
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let mut exec = UiCommandExecutor::new();
+    let init_bytes = encode_batch(&[
+        UiCommand::CreateNode {
+            id: CommandNodeId(1),
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: CommandNodeId(1),
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::AxRole(Role::TabPanel),
+                ModifierOp::AxName("fuic-root".to_owned()),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: CommandNodeId(2),
+            kind: NodeKind::Text,
+            key: None,
+        },
+        UiCommand::SetText {
+            id: CommandNodeId(2),
+            text: "FUIC-V1".to_owned(),
+            role_discriminant: 0,
+            multiline: false,
+        },
+        UiCommand::InsertChild {
+            parent: CommandNodeId(1),
+            child: CommandNodeId(2),
+            index: None,
+        },
+        UiCommand::Commit {
+            root: CommandNodeId(1),
+        },
+    ])
+    .expect("encode init fuic");
+    let _ = exec
+        .apply_bytes_rollback_safe(&mut engine, &init_bytes)
+        .expect("init apply");
+    let graph = ReactiveGraph::new();
+    let root_node = exec.node_id(exec.root_command_id().unwrap()).unwrap();
+    let _ = engine
+        .tick_with_inputs(&graph, root_node, &[])
+        .expect("init tick");
+
+    let mut bridge = LiveAxBridge::from_config(LiveAxConfig {
+        tcp_addr: Some("127.0.0.1:0".parse().unwrap()),
+        unix_socket: unix_sock.clone(),
+        named_pipe: None,
+        bearer_token: token,
+        profile: SessionProfile::Sandbox,
+    })
+    .expect("bind LiveAxBridge")
+    .with_dev_reload();
+
+    let ready = json!({
+        "pid": std::process::id(),
+        "tcp_addr": bridge.tcp_addr().expect("tcp addr").to_string(),
+        "unix_socket": unix_sock.map(|p| p.display().to_string()),
+    });
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "READY {ready}").unwrap();
+    stdout.flush().unwrap();
+    drop(stdout);
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut hitl = HitlLedger::new();
+    let mut actions = NullActions;
+    loop {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd.trim() {
+                "TEXT" => {
+                    let node = exec.node_id(CommandNodeId(2)).unwrap();
+                    let txt = engine.leaf_text(node).unwrap().content.clone();
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "TEXT {txt}").unwrap();
+                    out.flush().unwrap();
+                }
+                "QUIT" => return,
+                _ => {}
+            }
+        }
+        let _ = bridge.poll_dev_reload(|params| {
+            forma_ax::dispatch_fuic_reload_rpc(&mut exec, &mut engine, params)
+        });
+        if let Some(root_cmd) = exec.root_command_id()
+            && let Some(root) = exec.node_id(root_cmd)
+        {
+            let mut ctx = AxContext {
+                graph: &graph,
+                engine: &mut engine,
+                root,
+                hitl: &mut hitl,
+                actions: &mut actions,
+            };
+            let _ = bridge.poll_once(&mut ctx);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state() {
+    use forma_cli::dev::{MAX_RELOAD_FUIC_BYTES, classify_change};
+    use forma_runtime::{CommandNodeId, UiCommand, encode_batch};
+
+    assert_eq!(
+        classify_change(Path::new("view.FUIC")),
+        Some(ChangeKind::FuicIr)
+    );
+    assert_eq!(
+        classify_change(Path::new("view.fuic")),
+        Some(ChangeKind::FuicIr)
+    );
+
+    let watch_dir = temp_watch_dir("fuic-rollback");
+    let fuic_path = watch_dir.join("app.FUIC");
+    let make_text_fuic = |text: &str| {
+        encode_batch(&[
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: text.to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap()
+    };
+    let initial = make_text_fuic("FUIC-V1");
+    fs::write(&fuic_path, &initial).unwrap();
+    let mut mtime = fs::metadata(&fuic_path).unwrap().modified().unwrap();
+
+    let sock_dir = PathBuf::from(format!("/tmp/ffu-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sock_dir);
+    fs::create_dir_all(&sock_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let sock_path = sock_dir.join("ax.sock");
+    let exe = std::env::current_exe().expect("test exe");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "dev_reload_fuic_test_host_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("FORMA_DEV_FUIC_HOST", "1")
+        .env("FORMA_DEV_TEST_UNIX_SOCK", &sock_path)
+        .env(DEFAULT_ATTACH_TOKEN_ENV, TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn fuic host");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let ready_line = read_line_with_prefix(&mut stdout, "READY ");
+    let ready: Value = serde_json::from_str(ready_line.trim_start_matches("READY ")).unwrap();
+    let host_pid = ready["pid"].as_u64().unwrap();
+
+    let target = AttachTarget::UnixSocket {
+        path: sock_path,
+        token: Some(TOKEN.to_owned()),
+    };
+    let (stop_tx, event_rx, handle) = spawn_watcher(watch_dir.clone(), target);
+
+    let write_bytes = |path: &Path, bytes: &[u8], prev: &mut SystemTime| {
+        for _ in 0..50 {
+            fs::write(path, bytes).unwrap();
+            let now = fs::metadata(path).unwrap().modified().unwrap();
+            if now > *prev {
+                *prev = now;
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("mtime did not advance");
+    };
+    let query_text = |stdin: &mut ChildStdin, stdout: &mut BufReader<std::process::ChildStdout>| {
+        writeln!(stdin, "TEXT").unwrap();
+        stdin.flush().unwrap();
+        read_line_with_prefix(stdout, "TEXT ")
+            .trim_start_matches("TEXT ")
+            .trim()
+            .to_owned()
+    };
+
+    // 1. Valid update commits cleanly.
+    let v2 = make_text_fuic("FUIC-V2");
+    write_bytes(&fuic_path, &v2, &mut mtime);
+    let ev1 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ev1.kind, ChangeKind::FuicIr);
+    let out1 = ev1.outcome.unwrap();
+    assert_eq!(out1["ok"], true, "{out1}");
+    assert_eq!(out1["pid"], host_pid, "{out1}");
+    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+
+    // 2. Malformed mid-edit truncated .fuic rejected, PID alive, previous UI intact.
+    write_bytes(&fuic_path, &v2[..4], &mut mtime);
+    let ev2 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ev2.kind, ChangeKind::FuicIr);
+    let out2 = ev2.outcome.unwrap();
+    assert_eq!(out2["ok"], false, "{out2}");
+    assert_eq!(out2["pid"], host_pid, "{out2}");
+    assert_eq!(out2["error"]["stage"], "fuic_decode", "{out2}");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "host PID must stay alive"
+    );
+    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+
+    // 3. Oversized .fuic (> 512 KiB) blocked by watcher security check.
+    write_bytes(
+        &fuic_path,
+        &vec![0u8; MAX_RELOAD_FUIC_BYTES + 1],
+        &mut mtime,
+    );
+    let ev3 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ev3.kind, ChangeKind::FuicIr);
+    assert!(ev3.outcome.is_err(), "{ev3:?}");
+    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V2");
+
+    // 4. Subsequent valid .fuic recovers cleanly.
+    let v3 = make_text_fuic("FUIC-V3");
+    write_bytes(&fuic_path, &v3, &mut mtime);
+    let ev4 = event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let out4 = ev4.outcome.unwrap();
+    assert_eq!(out4["ok"], true, "{out4}");
+    assert_eq!(query_text(&mut stdin, &mut stdout), "FUIC-V3");
+
+    let _ = stop_tx.send(());
+    handle.join().unwrap();
+    let _ = writeln!(stdin, "QUIT");
+    let _ = stdin.flush();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(watch_dir);
+    let _ = fs::remove_dir_all(sock_dir);
 }

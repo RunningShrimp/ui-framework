@@ -99,6 +99,10 @@ pub struct MacSurface {
     pending_ime_events: Vec<ImeEvent>,
     /// 每窗口跨应用拖放状态机与事件队列。
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    /// Recent left-mouse-down NSEvent paired with owning window (outbound `start_drag`).
+    last_mouse_down_event: Option<(WindowId, Retained<objc2_app_kit::NSEvent>)>,
+    /// Retained `NSDraggingSource` delegates alive until `endedAtPoint:operation:` or window close.
+    active_drag_sources: BTreeMap<u64, Vec<Retained<ffi::FormaDragSource>>>,
     /// 每窗口装饰规格与实时可交互命中矩形（逻辑 dp）。
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
     /// 活跃系统菜单栏状态项。
@@ -109,9 +113,20 @@ pub struct MacSurface {
     next_shell_id: u64,
     /// 跨线程 `TrayHandle::drop` 入队的待销毁 ID，主线程消费。
     pending_tray_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    /// 活跃 Carbon 全局热键：surface handle ID → `(EventHotKeyRef usize, Carbon u32 id)`。
+    hotkey_items: BTreeMap<u64, (usize, u32)>,
+    /// Carbon `u32` `EventHotKeyID.id` → surface `u64` ID 显式反向映射。
+    hotkey_carbon_to_surface: BTreeMap<u32, u64>,
+    /// 下一个 Carbon `u32` 热键 ID。
+    next_carbon_hotkey_id: u32,
+    /// 跨线程 `GlobalHotkeyHandle::drop` 入队的待注销 ID，主线程消费。
+    pending_hotkey_removals: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    /// 主线程已排空的全局热键触发队列（有界 FIFO）。
+    pending_hotkey_triggers: VecDeque<u64>,
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
+    last_vsync_ns: Option<u64>,
     #[cfg(feature = "gpu")]
     gpu_fallback_cpu: bool,
     #[cfg(feature = "gpu")]
@@ -325,6 +340,7 @@ impl MacSurface {
     /// 初始化 AppKit 应用(常规激活策略 + 完成启动)。
     #[must_use]
     pub fn new(mtm: MainThreadMarker) -> Self {
+        crate::install_system_locale_provider();
         let app = ffi::make_app(mtm);
         let menu_target = ffi::FormaMenuTarget::new(mtm);
         Self {
@@ -347,13 +363,21 @@ impl MacSurface {
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
+            last_mouse_down_event: None,
+            active_drag_sources: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
             tray_items: BTreeMap::new(),
             popup_children: BTreeMap::new(),
             next_shell_id: 1,
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            hotkey_items: BTreeMap::new(),
+            hotkey_carbon_to_surface: BTreeMap::new(),
+            next_carbon_hotkey_id: 1,
+            pending_hotkey_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            pending_hotkey_triggers: VecDeque::new(),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
+            last_vsync_ns: None,
             #[cfg(feature = "gpu")]
             gpu_fallback_cpu: false,
             #[cfg(feature = "gpu")]
@@ -370,6 +394,25 @@ impl MacSurface {
     /// 返回 macOS VSync 驱动可变引用（`SPEC-V4-01-R4`）。
     pub fn vsync_driver_mut(&mut self) -> &mut crate::macos::MacVsyncDriver {
         &mut self.vsync
+    }
+
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
+    }
+
+    /// Probes the live window's DisplayP3/EDR `GpuWindowConfig` (for `tests/macos_main_thread.rs`).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn window_gpu_config_for_test(
+        &self,
+        id: WindowId,
+    ) -> Option<forma_render::GpuWindowConfig> {
+        self.windows
+            .get(&id.0)
+            .map(|w| ffi::window_gpu_config(&w.window))
     }
 
     /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
@@ -630,6 +673,49 @@ impl MacSurface {
         self.ax_focus
     }
 
+    /// Queries the live AppKit `NSAccessibility` tree attached to `id`'s container view.
+    ///
+    /// Intentionally looks up `self.windows.get(&id.0)` without filtering on `win.open` so
+    /// post-close queries verify cleanup returns an empty `Vec` (`SPEC-V5-05-R4`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `id` is unknown or a child cannot be decoded.
+    #[doc(hidden)]
+    pub fn query_ns_accessibility_tree(
+        &self,
+        id: WindowId,
+    ) -> Result<Vec<ffi::MacAxNodeSnapshot>, FormaError> {
+        let win = self
+            .windows
+            .get(&id.0)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口不存在".to_owned(),
+            })?;
+        ffi::snapshot_ax_children(&win.container)
+    }
+
+    /// Fires `accessibilityPerformPress` on the live `FormaAxElement` matching `identifier`.
+    ///
+    /// Raw actions remain queued until `resolve_a11y_reverse_action` validates them inside
+    /// [`Self::take_semantic_actions`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if the window is closed/unknown, no matching
+    /// `FormaAxElement` exists, or `accessibilityPerformPress` returns `false`.
+    #[doc(hidden)]
+    pub fn perform_ns_accessibility_press(
+        &mut self,
+        id: WindowId,
+        identifier: &str,
+    ) -> Result<(), FormaError> {
+        let win = self.windows.get(&id.0).filter(|w| w.open).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            }
+        })?;
+        ffi::perform_ax_press_by_identifier(&win.container, identifier)
+    }
+
     /// 把 `ax_elements` 挂到活动窗口容器，并按变化类型发布 VoiceOver 通知。
     fn attach_ax_children(&mut self, layout_changed: bool, focus_changed: bool) {
         let Some(id) = self.active else {
@@ -813,6 +899,10 @@ impl MacSurface {
                     }
                 }
                 let button = ffi::event_button(event);
+                if ffi::event_type(event) == NSEventType::LeftMouseDown {
+                    use objc2::Message as _;
+                    self.last_mouse_down_event = Some((id, event.retain()));
+                }
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, true));
                 Some(NativeEvent::Pointer {
@@ -823,6 +913,9 @@ impl MacSurface {
                 })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+                if ffi::event_type(event) == NSEventType::LeftMouseUp {
+                    self.last_mouse_down_event = None;
+                }
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, false));
@@ -1089,7 +1182,8 @@ impl MacSurface {
                             .ok_or_else(|| FormaError::InvalidOperation {
                                 reason: String::from("GPU 分派竞态:金属层已撤下"),
                             })?;
-                    match ffi::attach_gpu_window(layer, target_w, target_h) {
+                    let config = ffi::window_gpu_config(&window.window);
+                    match ffi::attach_gpu_window(layer, target_w, target_h, config) {
                         Ok(mut backend) => {
                             ffi::configure_metal_layer_color_space(
                                 layer,
@@ -1191,6 +1285,17 @@ impl MacSurface {
                 ffi::remove_status_item(mtm, &item);
             }
         }
+        let hk_ids: Vec<u64> = self
+            .pending_hotkey_removals
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for id in hk_ids {
+            if let Some((hk_ref, carbon_id)) = self.hotkey_items.remove(&id) {
+                self.hotkey_carbon_to_surface.remove(&carbon_id);
+                ffi::unregister_global_hotkey(mtm, hk_ref);
+            }
+        }
     }
 }
 
@@ -1201,6 +1306,10 @@ impl Drop for MacSurface {
             for (_id, item) in core::mem::take(&mut self.tray_items) {
                 ffi::remove_status_item(mtm, &item);
             }
+            for (_id, (hk_ref, _carbon_id)) in core::mem::take(&mut self.hotkey_items) {
+                ffi::unregister_global_hotkey(mtm, hk_ref);
+            }
+            self.hotkey_carbon_to_surface.clear();
         }
         // `apply_menu` uses window id 0 when no active window is selected.
         ffi::clear_menu_for_window(0);
@@ -1275,8 +1384,23 @@ impl Surface for MacSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
         self.drain_tray_removals();
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
+        // Non-blocking atomic store in `cv_display_link_request_frame`.
+        self.vsync_driver_mut().request_next_tick();
         self.pump_os();
+        for carbon_id in ffi::drain_hotkey_events() {
+            if let Some(&surface_id) = self.hotkey_carbon_to_surface.get(&carbon_id) {
+                if self.pending_hotkey_triggers.len() >= 256 {
+                    let _ = self.pending_hotkey_triggers.pop_front();
+                }
+                self.pending_hotkey_triggers.push_back(surface_id);
+            }
+        }
         self.pending_shell.drain(..).collect()
     }
 
@@ -1324,6 +1448,14 @@ impl Surface for MacSurface {
             ffi::clear_ime_state_for_window(id.0, !any_open);
             ffi::clear_drag_drop_events_for_window(id.0);
             self.drag_trackers.remove(&id.0);
+            self.active_drag_sources.remove(&id.0);
+            if self
+                .last_mouse_down_event
+                .as_ref()
+                .is_some_and(|(w, _)| *w == id)
+            {
+                self.last_mouse_down_event = None;
+            }
             self.chrome_specs.remove(&id.0);
         }
         if self.active == Some(id) {
@@ -1384,7 +1516,7 @@ impl Surface for MacSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        let base = PlatformCapabilities::PRESENT_PIXELS
+        let mut base = PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::IME
             | PlatformCapabilities::ACCESSIBILITY
@@ -1394,7 +1526,11 @@ impl Surface for MacSurface {
             | PlatformCapabilities::WINDOW_CHROME
             | PlatformCapabilities::NATIVE_POPUP
             | PlatformCapabilities::FILE_DIALOG
+            | PlatformCapabilities::GLOBAL_HOTKEY
             | PlatformCapabilities::SYSTEM_TRAY;
+        if ffi::notifications_available() {
+            base |= PlatformCapabilities::NOTIFICATIONS;
+        }
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -1555,9 +1691,109 @@ impl crate::shell::OsShell for MacSurface {
         spec.validate()?;
         Ok(ffi::run_save_panel_dialog(self.mtm, spec))
     }
+
+    fn register_global_hotkey(
+        &mut self,
+        spec: &crate::shell::GlobalHotkeySpec,
+    ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
+        spec.validate()?;
+        let carbon_id = self.next_carbon_hotkey_id;
+        let hk_ref = ffi::register_global_hotkey(self.mtm, carbon_id, &spec.shortcut)?;
+        let id = self.next_shell_id;
+        self.next_shell_id = self.next_shell_id.saturating_add(1);
+        self.next_carbon_hotkey_id = self.next_carbon_hotkey_id.wrapping_add(1).max(1);
+        self.hotkey_items.insert(id, (hk_ref, carbon_id));
+        self.hotkey_carbon_to_surface.insert(carbon_id, id);
+        Ok(crate::shell::GlobalHotkeyHandle::new(
+            id,
+            spec.shortcut.clone(),
+            Some(std::sync::Arc::clone(&self.pending_hotkey_removals)),
+        ))
+    }
+
+    fn unregister_global_hotkey(
+        &mut self,
+        mut handle: crate::shell::GlobalHotkeyHandle,
+    ) -> Result<(), FormaError> {
+        let id = handle.id();
+        if let Some((hk_ref, carbon_id)) = self.hotkey_items.remove(&id) {
+            self.hotkey_carbon_to_surface.remove(&carbon_id);
+            ffi::unregister_global_hotkey(self.mtm, hk_ref);
+        }
+        handle.mark_removed();
+        Ok(())
+    }
+
+    fn send_notification(
+        &mut self,
+        spec: &crate::shell::NotificationSpec,
+    ) -> Result<(), FormaError> {
+        ffi::send_notification(self.mtm, spec)
+    }
+
+    fn request_permission(
+        &mut self,
+        kind: crate::shell::PermissionKind,
+    ) -> Result<crate::shell::PermissionStatus, FormaError> {
+        match kind {
+            crate::shell::PermissionKind::Notifications => {
+                ffi::request_notification_permission(self.mtm)
+            }
+            other => Err(forma_runtime::capability_denied(
+                "permission",
+                format!("macOS permission request unsupported for {other:?}"),
+            )),
+        }
+    }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        let Some(mac_win) = self.windows.get(&window.0) else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "macOS window not open for outbound drag",
+            ));
+        };
+        if !mac_win.open {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "macOS window closed for outbound drag",
+            ));
+        }
+        let Some((ev_win, event)) = self.last_mouse_down_event.as_ref() else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "no active LeftMouseDown NSEvent for outbound drag",
+            ));
+        };
+        let win_matches = *ev_win == window
+            && event
+                .window(self.mtm)
+                .is_some_and(|ew| Retained::as_ptr(&ew) == Retained::as_ptr(&mac_win.window));
+        if !win_matches {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "active LeftMouseDown NSEvent does not belong to target window",
+            ));
+        }
+        let source = ffi::start_dragging_session(self.mtm, &mac_win.container, event, payload)?;
+        let bucket = self.active_drag_sources.entry(window.0).or_default();
+        bucket.retain(|s| !s.is_ended());
+        bucket.push(source);
+        Ok(())
+    }
 }
 
 impl MacSurface {
+    /// Take queued global hotkey trigger IDs drained since the last poll (bounded FIFO).
+    pub fn take_hotkey_triggers(&mut self) -> Vec<u64> {
+        self.pending_hotkey_triggers.drain(..).collect()
+    }
+
     /// Applies a queued cursor icon on the main thread (invoked by `MacShellBridge::drain_into`).
     pub(crate) fn apply_cursor(&self, cursor: CursorIcon) {
         ffi::set_cursor(self.mtm, cursor);
@@ -1637,7 +1873,9 @@ impl PresentTarget for MacSurface {
                             ffi::physical_dims(target.width, target.height, target.scale);
                         let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
                         let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
-                        let mut backend = match ffi::attach_gpu_window(layer, width, height) {
+                        let config = ffi::window_gpu_config(&target.window);
+                        let mut backend = match ffi::attach_gpu_window(layer, width, height, config)
+                        {
                             Ok(backend) => backend,
                             Err(err) => {
                                 crate::common::record_gpu_surface_failure(
