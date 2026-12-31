@@ -1018,3 +1018,209 @@ public final class FormaSceneRegistry: @unchecked Sendable {
         return result
     }
 }
+
+/// Native UIKit view backing class mounted inside `FormaMetalView`.
+public enum FormaHybridViewKind: UInt8, Equatable, Sendable {
+    case uiView = 0
+    case wkWebView = 1
+}
+
+/// Resolved container + rounded content geometry forwarded to the UIKit hybrid backend.
+public struct FormaHybridGeometry: Equatable, Sendable {
+    public var visibleFrame: FormaRect
+    public var contentOffsetX: Double
+    public var contentOffsetY: Double
+    public var contentWidth: Double
+    public var contentHeight: Double
+    public var cornerRadius: Double
+    public var zPosition: Double
+    public var hidden: Bool
+
+    public init(
+        visibleFrame: FormaRect,
+        contentOffsetX: Double,
+        contentOffsetY: Double,
+        contentWidth: Double,
+        contentHeight: Double,
+        cornerRadius: Double,
+        zPosition: Double,
+        hidden: Bool
+    ) {
+        self.visibleFrame = visibleFrame
+        self.contentOffsetX = contentOffsetX
+        self.contentOffsetY = contentOffsetY
+        self.contentWidth = contentWidth
+        self.contentHeight = contentHeight
+        self.cornerRadius = cornerRadius
+        self.zPosition = zPosition
+        self.hidden = hidden
+    }
+
+    /// Returns `true` when every scalar is finite and dimensions/radius are non-negative.
+    public var isValid: Bool {
+        visibleFrame.x.isFinite && visibleFrame.y.isFinite
+            && visibleFrame.width.isFinite && visibleFrame.height.isFinite
+            && visibleFrame.width >= 0 && visibleFrame.height >= 0
+            && contentOffsetX.isFinite && contentOffsetY.isFinite
+            && contentWidth.isFinite && contentHeight.isFinite
+            && contentWidth >= 0 && contentHeight >= 0
+            && cornerRadius.isFinite && cornerRadius >= 0
+            && zPosition.isFinite
+    }
+}
+
+/// Errors thrown by `FormaHybridSurfaceHost` before or during backend callbacks.
+public enum FormaHybridHostError: Error, Equatable, Sendable {
+    case hostDetached
+    case invalidViewId(UInt64)
+    case invalidGeometry
+    case viewAlreadyMounted(UInt64)
+    case viewNotFound(UInt64)
+}
+
+/// Main-actor UIKit view mounting backend wired to `FormaHybridSurfaceHost`.
+@MainActor
+public protocol FormaHybridViewBackend: AnyObject {
+    func insertNativeView(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws
+
+    func updateNativeView(
+        viewId: UInt64,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws
+
+    func removeNativeView(viewId: UInt64) throws
+}
+
+/// Callback-first hybrid native view coordinator managing Z-order and detach honesty.
+@MainActor
+public final class FormaHybridSurfaceHost {
+    private struct MountedEntry: Equatable {
+        let viewId: UInt64
+        var geometry: FormaHybridGeometry
+        let seq: UInt64
+    }
+
+    private weak var backend: (any FormaHybridViewBackend)?
+    private var mountedOrder: [MountedEntry] = []
+    private var nextSeq: UInt64 = 1
+
+    public init() {}
+
+    /// Whether a live UIKit backend is currently attached.
+    public var isAttached: Bool {
+        backend != nil
+    }
+
+    /// Attach a weak reference to the active `FormaHybridViewBackend`.
+    public func attach(backend: any FormaHybridViewBackend) {
+        self.backend = backend
+    }
+
+    /// Detach the backend while retaining `mountedOrder` across transient window reparents.
+    public func detach() {
+        backend = nil
+    }
+
+    /// Mount a native view using Z-order `(zPosition, insertionSeq)` ascending placement.
+    public func mount(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry
+    ) throws {
+        guard Self.isValidViewId(viewId) else {
+            throw FormaHybridHostError.invalidViewId(viewId)
+        }
+        guard geometry.isValid else {
+            throw FormaHybridHostError.invalidGeometry
+        }
+        guard !mountedOrder.contains(where: { $0.viewId == viewId }) else {
+            throw FormaHybridHostError.viewAlreadyMounted(viewId)
+        }
+        guard let backend else {
+            throw FormaHybridHostError.hostDetached
+        }
+        let seq = nextSeq
+        let index = Self.sortedInsertIndex(in: mountedOrder, zPosition: geometry.zPosition, seq: seq)
+        try backend.insertNativeView(viewId: viewId, kind: kind, geometry: geometry, at: index)
+        mountedOrder.insert(MountedEntry(viewId: viewId, geometry: geometry, seq: seq), at: index)
+        nextSeq += 1
+    }
+
+    /// Sync updated geometry and Z-order index for a previously mounted native view.
+    public func syncGeometry(viewId: UInt64, geometry: FormaHybridGeometry) throws {
+        guard Self.isValidViewId(viewId) else {
+            throw FormaHybridHostError.invalidViewId(viewId)
+        }
+        guard geometry.isValid else {
+            throw FormaHybridHostError.invalidGeometry
+        }
+        guard let existingIndex = mountedOrder.firstIndex(where: { $0.viewId == viewId }) else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        guard let backend else {
+            throw FormaHybridHostError.hostDetached
+        }
+        var updated = mountedOrder[existingIndex]
+        updated.geometry = geometry
+        var remaining = mountedOrder
+        remaining.remove(at: existingIndex)
+        let targetIndex = Self.sortedInsertIndex(in: remaining, zPosition: geometry.zPosition, seq: updated.seq)
+        try backend.updateNativeView(viewId: viewId, geometry: geometry, at: targetIndex)
+        remaining.insert(updated, at: targetIndex)
+        mountedOrder = remaining
+    }
+
+    /// Unmount a native view after its backend removal callback succeeds.
+    public func unmount(viewId: UInt64) throws {
+        guard Self.isValidViewId(viewId) else {
+            throw FormaHybridHostError.invalidViewId(viewId)
+        }
+        guard let existingIndex = mountedOrder.firstIndex(where: { $0.viewId == viewId }) else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        guard let backend else {
+            throw FormaHybridHostError.hostDetached
+        }
+        try backend.removeNativeView(viewId: viewId)
+        mountedOrder.remove(at: existingIndex)
+    }
+
+    /// Owned snapshot of mounted view IDs in ascending Z-order.
+    public func mountedViewIds() -> [UInt64] {
+        mountedOrder.map(\.viewId)
+    }
+
+    /// Best-effort removal of all mounted views on permanent host teardown.
+    public func teardown() {
+        if let backend {
+            for entry in mountedOrder {
+                try? backend.removeNativeView(viewId: entry.viewId)
+            }
+        }
+        mountedOrder.removeAll()
+    }
+
+    private static func isValidViewId(_ viewId: UInt64) -> Bool {
+        viewId != 0 && (viewId & 0xFFFF_FFFF) != 0
+    }
+
+    private static func sortedInsertIndex(
+        in entries: [MountedEntry],
+        zPosition: Double,
+        seq: UInt64
+    ) -> Int {
+        for (idx, entry) in entries.enumerated() {
+            if entry.geometry.zPosition > zPosition
+                || (entry.geometry.zPosition == zPosition && entry.seq > seq) {
+                return idx
+            }
+        }
+        return entries.count
+    }
+}

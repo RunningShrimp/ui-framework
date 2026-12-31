@@ -76,7 +76,14 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.isPcFormFactor = isPcDeviceType(deviceInfo.deviceType);
-    formaHost.setFormFactor(this.isPcFormFactor);
+    const isDark = this.context?.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    this.syncAppearance(isDark);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_FORM_FACTOR pc=%{public}d',
+      this.isPcFormFactor ? 1 : 0
+    );
     hilog.warn(
       LOG_DOMAIN,
       LOG_TAG,
@@ -104,18 +111,22 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnContinueResult.REJECT;
   }
 
-  // Note: Task 1 exposed formaHost.setAppearance(isPc, dark, contrastMode, reducedMotion)
-  // in forma_xcomponent_napi.cpp:1917 / index.d.ts:4; EntryAbility currently forwards
-  // setFormFactor + setDarkMode only (ContrastMode::High / reducedMotion hand-off pending).
+  // DevEco SDK @ohos.app.ability.Configuration exposes colorMode only (no contrastMode or
+  // reducedMotion getters/observers), so contrastMode=0 (Standard) and reducedMotion=false
+  // are passed honestly until OHOS exposes OS getters.
+  private syncAppearance(dark: boolean): void {
+    formaHost.setAppearance(this.isPcFormFactor, dark, 0, false);
+  }
+
   onConfigurationUpdate(newConfig: Configuration): void {
     const isDark = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    formaHost.setDarkMode(isDark);
+    this.syncAppearance(isDark);
     hilog.warn(LOG_DOMAIN, LOG_TAG, 'ConfigurationUpdate dark=%{public}s', String(isDark));
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     const isDark = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
-    formaHost.setDarkMode(isDark);
+    this.syncAppearance(isDark);
 
     windowStage.getMainWindow((err, win) => {
       if (err.code !== 0 || !win) {
@@ -309,7 +320,9 @@ export default class EntryAbility extends UIAbility {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow failed name=%{public}s err=%{public}s', trimmed, String(err));
       return undefined;
     } finally {
-      this.pendingChildWindows.delete(trimmed);
+      if (this.windowStageEpoch === epoch) {
+        this.pendingChildWindows.delete(trimmed);
+      }
     }
   }
 

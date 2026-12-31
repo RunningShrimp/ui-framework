@@ -32,6 +32,168 @@ mod session {
     /// Upper bound for navigation events queued while detached.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) const MAX_PENDING_SESSION_EVENTS: usize = 256;
+    /// Upper bound for pending JNI hybrid native-view operations drained per tick.
+    pub(crate) const MAX_PENDING_HYBRID_OPS: usize = 256;
+
+    /// Queued hybrid native-view operation drained by `FormaSurfaceView.nativeDrainHybridOps`.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum AndroidHybridOp {
+        Create {
+            view_id: forma_kernel::NativeViewId,
+            kind: forma_platform::android::hybrid::AndroidNativeViewKind,
+            geom: forma_platform::android::hybrid::AndroidHybridGeometry,
+        },
+        Update {
+            view_id: forma_kernel::NativeViewId,
+            geom: forma_platform::android::hybrid::AndroidHybridGeometry,
+        },
+        Destroy {
+            view_id: forma_kernel::NativeViewId,
+        },
+    }
+
+    /// Pack a `NativeViewId` into a positive signed-Java-`long`-safe `u64` (`index <= i32::MAX`).
+    ///
+    /// Capping `index <= i32::MAX` keeps bit 63 clear so API 24+ `Long.parseLong` never throws
+    /// without requiring API 26+ `Long.parseUnsignedLong`.
+    fn pack_android_view_id(view_id: forma_kernel::NativeViewId) -> Result<u64, FormaError> {
+        if view_id.generation == 0 {
+            return Err(FormaError::StaleNode);
+        }
+        if view_id.index > i32::MAX as u32 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "android hybrid view_id index {} exceeds i32::MAX",
+                    view_id.index
+                ),
+            });
+        }
+        Ok(forma_platform::hybrid::pack_native_view_id(view_id))
+    }
+
+    /// Encode one [`AndroidHybridOp`] into a tab-delimited JNI transport row.
+    pub(crate) fn format_hybrid_op(op: &AndroidHybridOp) -> Result<String, FormaError> {
+        match op {
+            AndroidHybridOp::Create {
+                view_id,
+                kind,
+                geom,
+            } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!(
+                    "C\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    *kind as u8,
+                    geom.visible_rect.x,
+                    geom.visible_rect.y,
+                    geom.visible_rect.width,
+                    geom.visible_rect.height,
+                    geom.corner_radius,
+                    geom.z_order,
+                    u8::from(geom.hidden),
+                ))
+            }
+            AndroidHybridOp::Update { view_id, geom } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!(
+                    "U\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    geom.visible_rect.x,
+                    geom.visible_rect.y,
+                    geom.visible_rect.width,
+                    geom.visible_rect.height,
+                    geom.corner_radius,
+                    geom.z_order,
+                    u8::from(geom.hidden),
+                ))
+            }
+            AndroidHybridOp::Destroy { view_id } => {
+                let id = pack_android_view_id(*view_id)?;
+                Ok(format!("D\t{id}"))
+            }
+        }
+    }
+
+    /// Bounded FIFO queue bridging [`forma_platform::android::hybrid::AndroidHybridJniBridge`]
+    /// to `nativeDrainHybridOps` (reuses verified `jni::build_string_array` slots).
+    #[derive(Debug, Default)]
+    pub(crate) struct HostHybridQueueBridge {
+        ops: std::sync::Mutex<std::collections::VecDeque<AndroidHybridOp>>,
+    }
+
+    impl HostHybridQueueBridge {
+        #[must_use]
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        fn push_op(&self, op: AndroidHybridOp) -> Result<(), FormaError> {
+            // Validate ID before enqueue so rejected ops never consume queue capacity.
+            let _ = format_hybrid_op(&op)?;
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_PENDING_HYBRID_OPS {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "android hybrid op queue reached capacity ({MAX_PENDING_HYBRID_OPS})"
+                    ),
+                });
+            }
+            guard.push_back(op);
+            Ok(())
+        }
+
+        #[must_use]
+        pub(crate) fn drain_formatted(&self) -> Vec<String> {
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .drain(..)
+                .filter_map(|op| format_hybrid_op(&op).ok())
+                .collect()
+        }
+
+        #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+        pub(crate) fn clear(&self) {
+            let mut guard = self
+                .ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clear();
+        }
+    }
+
+    impl forma_platform::android::hybrid::AndroidHybridJniBridge for HostHybridQueueBridge {
+        fn create_view(
+            &self,
+            view_id: forma_kernel::NativeViewId,
+            kind: forma_platform::android::hybrid::AndroidNativeViewKind,
+            geom: &forma_platform::android::hybrid::AndroidHybridGeometry,
+        ) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Create {
+                view_id,
+                kind,
+                geom: geom.clone(),
+            })
+        }
+
+        fn update_view(
+            &self,
+            view_id: forma_kernel::NativeViewId,
+            geom: &forma_platform::android::hybrid::AndroidHybridGeometry,
+        ) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Update {
+                view_id,
+                geom: geom.clone(),
+            })
+        }
+
+        fn destroy_view(&self, view_id: forma_kernel::NativeViewId) -> Result<(), FormaError> {
+            self.push_op(AndroidHybridOp::Destroy { view_id })
+        }
+    }
 
     /// Clamp a valid positive DPR into `[MIN_DPR, MAX_DPR]`; map non-finite/`<= 0` to `1.0`.
     #[must_use]
@@ -883,5 +1045,78 @@ mod tests {
             .unwrap();
             assert_eq!(app.preview().addons().theme, expected);
         }
+    }
+
+    #[test]
+    fn android_hybrid_op_codec_and_bounded_queue_roundtrip() {
+        use forma_kernel::{NativeViewId, NativeViewSlot, Rect};
+        use forma_platform::android::hybrid::{
+            AndroidHybridJniBridge, AndroidNativeViewKind, resolve_android_hybrid_geometry,
+        };
+
+        let bridge = HostHybridQueueBridge::new();
+        let slot = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 3,
+            },
+            rect: Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            clip_radius: 12.0,
+            clip_rect: None,
+            z_order: 4,
+            occluding_rects: Vec::new(),
+        };
+        let geom = resolve_android_hybrid_geometry(&slot);
+        let packed = (2u64 << 32) | 3;
+
+        bridge
+            .create_view(slot.view_id, AndroidNativeViewKind::SurfaceView, &geom)
+            .unwrap();
+        bridge.update_view(slot.view_id, &geom).unwrap();
+        bridge.destroy_view(slot.view_id).unwrap();
+
+        let rows = bridge.drain_formatted();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            format!("C\t{packed}\t0\t10\t20\t120\t80\t12\t4\t0")
+        );
+        assert_eq!(rows[1], format!("U\t{packed}\t10\t20\t120\t80\t12\t4\t0"));
+        assert_eq!(rows[2], format!("D\t{packed}"));
+
+        // API 24+ Long.parseLong safety: index > i32::MAX must be rejected.
+        let high_id = NativeViewId {
+            index: (i32::MAX as u32) + 1,
+            generation: 1,
+        };
+        assert!(matches!(
+            bridge.create_view(high_id, AndroidNativeViewKind::TextureView, &geom),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        assert!(bridge.drain_formatted().is_empty());
+
+        // Bounded queue rejects overflow instead of silently dropping ops.
+        for i in 0..MAX_PENDING_HYBRID_OPS {
+            bridge
+                .create_view(
+                    NativeViewId {
+                        index: i as u32,
+                        generation: 1,
+                    },
+                    AndroidNativeViewKind::TextureView,
+                    &geom,
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            bridge.destroy_view(slot.view_id),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(bridge.drain_formatted().len(), MAX_PENDING_HYBRID_OPS);
     }
 }

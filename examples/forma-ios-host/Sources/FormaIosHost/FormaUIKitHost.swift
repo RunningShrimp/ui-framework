@@ -1,6 +1,115 @@
 #if canImport(UIKit)
 import QuartzCore
 import UIKit
+#if canImport(WebKit)
+import WebKit
+#endif
+
+/// UIKit `UIView` / `WKWebView` implementation of `FormaHybridViewBackend` using two-view
+/// nested clipping so rounded content stays clipped cleanly inside scrolled clip frames.
+@MainActor
+final class FormaUIKitHybridBackend: FormaHybridViewBackend {
+    private weak var containerView: UIView?
+    private var views: [UInt64: (container: UIView, content: UIView)] = [:]
+
+    init(containerView: UIView) {
+        self.containerView = containerView
+    }
+
+    func insertNativeView(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        guard let host = containerView else {
+            throw FormaHybridHostError.hostDetached
+        }
+        if let stale = views.removeValue(forKey: viewId) {
+            stale.container.removeFromSuperview()
+        }
+        let outer = UIView(frame: Self.cgRect(geometry.visibleFrame))
+        outer.clipsToBounds = true
+        outer.layer.zPosition = CGFloat(geometry.zPosition)
+        outer.isHidden = geometry.hidden
+
+        let contentFrame = CGRect(
+            x: geometry.contentOffsetX,
+            y: geometry.contentOffsetY,
+            width: geometry.contentWidth,
+            height: geometry.contentHeight
+        )
+        let content: UIView
+        switch kind {
+        case .uiView:
+            content = UIView(frame: contentFrame)
+        case .wkWebView:
+            #if canImport(WebKit)
+            content = WKWebView(frame: contentFrame)
+            #else
+            content = UIView(frame: contentFrame)
+            #endif
+        }
+        content.layer.cornerRadius = CGFloat(geometry.cornerRadius)
+        content.clipsToBounds = true
+        outer.addSubview(content)
+
+        let clampedIndex = min(max(index, 0), host.subviews.count)
+        host.insertSubview(outer, at: clampedIndex)
+        views[viewId] = (container: outer, content: content)
+    }
+
+    func updateNativeView(
+        viewId: UInt64,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        guard let host = containerView else {
+            throw FormaHybridHostError.hostDetached
+        }
+        guard let pair = views[viewId] else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        pair.container.frame = Self.cgRect(geometry.visibleFrame)
+        pair.container.layer.zPosition = CGFloat(geometry.zPosition)
+        pair.container.isHidden = geometry.hidden
+        pair.content.frame = CGRect(
+            x: geometry.contentOffsetX,
+            y: geometry.contentOffsetY,
+            width: geometry.contentWidth,
+            height: geometry.contentHeight
+        )
+        pair.content.layer.cornerRadius = CGFloat(geometry.cornerRadius)
+        pair.content.clipsToBounds = true
+
+        let maxReorderIndex = max(0, host.subviews.count - 1)
+        let clampedIndex = min(max(index, 0), maxReorderIndex)
+        host.insertSubview(pair.container, at: clampedIndex)
+    }
+
+    func removeNativeView(viewId: UInt64) throws {
+        guard containerView != nil else {
+            throw FormaHybridHostError.hostDetached
+        }
+        guard let pair = views.removeValue(forKey: viewId) else {
+            throw FormaHybridHostError.viewNotFound(viewId)
+        }
+        pair.container.removeFromSuperview()
+    }
+
+    /// Removes every tracked subview even if `FormaHybridSurfaceHost` was already detached.
+    func removeAll() {
+        let pairs = Array(views.values)
+        views.removeAll()
+        for pair in pairs {
+            pair.container.removeFromSuperview()
+        }
+    }
+
+    private static func cgRect(_ rect: FormaRect) -> CGRect {
+        CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+}
 
 /// Weak proxy preventing a `CADisplayLink` retain cycle with `FormaMetalView`.
 @MainActor
@@ -149,7 +258,10 @@ public final class FormaMetalView: UIView, UITextInput {
 
     public let sceneId: String
     public let registry: FormaSceneRegistry
+    /// Hybrid native view coordinator retaining `mountedOrder` across transient window reparents.
+    public let hybridHost = FormaHybridSurfaceHost()
 
+    private lazy var hybridBackend = FormaUIKitHybridBackend(containerView: self)
     private var displayLink: CADisplayLink?
     private var traitChangeRegistration: (any UITraitChangeRegistration)?
     private var reduceMotionObserver: NSObjectProtocol?
@@ -182,10 +294,12 @@ public final class FormaMetalView: UIView, UITextInput {
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let window else {
+            hybridHost.detach()
             stopDisplayLink()
             removeReduceMotionObserver()
             return
         }
+        hybridHost.attach(backend: hybridBackend)
         let scale = Double(window.screen.scale)
         contentScaleFactor = window.screen.scale
         metalLayer?.contentsScale = window.screen.scale
@@ -199,6 +313,7 @@ public final class FormaMetalView: UIView, UITextInput {
 
     public override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
+            hybridHost.detach()
             stopDisplayLink()
             removeReduceMotionObserver()
         }
@@ -217,6 +332,10 @@ public final class FormaMetalView: UIView, UITextInput {
 
     /// Explicitly stops display-link callbacks and removes observers on scene teardown.
     public func teardown() {
+        hybridHost.teardown()
+        // Clear any subviews left behind if `willMove(toWindow: nil)` detached `hybridHost` first.
+        hybridBackend.removeAll()
+        hybridHost.detach()
         stopDisplayLink()
         removeReduceMotionObserver()
         if let registration = traitChangeRegistration {

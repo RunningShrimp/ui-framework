@@ -349,9 +349,14 @@ export default class EntryAbility extends UIAbility {
     this.childWindows = new Map();
     this.pendingChildWindows = new Set();
     this.windowStageEpoch = 0;
-    if (this.formaHost && typeof this.formaHost.setFormFactor === 'function') {
-      this.formaHost.setFormFactor(this.isPcFormFactor);
-    }
+    const isDark = Boolean(this.context && this.context.config && this.context.config.colorMode === 0);
+    this.syncAppearance(isDark);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_FORM_FACTOR pc=%{public}d',
+      this.isPcFormFactor ? 1 : 0
+    );
     hilog.warn(
       LOG_DOMAIN,
       LOG_TAG,
@@ -379,18 +384,32 @@ export default class EntryAbility extends UIAbility {
     return 1;
   }
 
+  // DevEco SDK @ohos.app.ability.Configuration exposes colorMode only (no contrastMode or
+  // reducedMotion getters/observers), so contrastMode=0 (Standard) and reducedMotion=false
+  // are passed honestly until OHOS exposes OS getters.
+  syncAppearance(dark) {
+    if (!this.formaHost) return;
+    if (typeof this.formaHost.setAppearance === 'function') {
+      this.formaHost.setAppearance(this.isPcFormFactor, dark, 0, false);
+      return;
+    }
+    if (typeof this.formaHost.setFormFactor === 'function') {
+      this.formaHost.setFormFactor(this.isPcFormFactor);
+    }
+    if (typeof this.formaHost.setDarkMode === 'function') {
+      this.formaHost.setDarkMode(dark);
+    }
+  }
+
   onConfigurationUpdate(newConfig) {
-    // Note: Task 1 exposed formaHost.setAppearance(isPc, dark, contrastMode, reducedMotion)
-    // in forma_xcomponent_napi.cpp:1917 / index.d.ts:4; EntryAbility currently forwards
-    // setFormFactor + setDarkMode only (ContrastMode::High / reducedMotion hand-off pending).
     if (!this.formaHost || !newConfig) return;
     const isDark = newConfig.colorMode === 0;
-    this.formaHost.setDarkMode(isDark);
+    this.syncAppearance(isDark);
   }
 
   onWindowStageCreate(windowStage) {
     if (this.formaHost && this.context && this.context.config) {
-      this.formaHost.setDarkMode(this.context.config.colorMode === 0);
+      this.syncAppearance(this.context.config.colorMode === 0);
     }
     try {
       windowStage.getMainWindow((err, win) => {
@@ -660,7 +679,9 @@ export default class EntryAbility extends UIAbility {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow failed name=%{public}s err=%{public}s', trimmed, String(err));
       return undefined;
     } finally {
-      this.pendingChildWindows.delete(trimmed);
+      if ((this.windowStageEpoch || 0) === epoch && this.pendingChildWindows) {
+        this.pendingChildWindows.delete(trimmed);
+      }
     }
   }
 

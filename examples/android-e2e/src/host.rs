@@ -20,6 +20,7 @@ use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{
     AccessKitTreeUpdate, ColorScheme, ContrastMode, FoldPosture, FormaError, NodeId, TreeUpdate,
 };
+use forma_platform::android::hybrid::AndroidHybridSurfaceHost;
 use forma_platform::android::{
     AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface, LifecycleAction,
     WindowLifecycleState, apply_android_environment_events, window_handle_from_raw,
@@ -33,9 +34,9 @@ use forma_runtime::{
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
-    HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
-    fold_posture_from_jni, pack_node_id, rebuild_app_for_route, safe_area_from_android,
-    sanitize_dpr, theme_mode_from_appearance,
+    HostHybridQueueBridge, HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics,
+    apply_session_event, fold_posture_from_jni, pack_node_id, rebuild_app_for_route,
+    safe_area_from_android, sanitize_dpr, theme_mode_from_appearance,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -358,6 +359,7 @@ impl StateSignature {
 /// Active rendering session bound to a live `ANativeWindow`.
 struct HostState {
     surface: AndroidSurface,
+    hybrid_host: AndroidHybridSurfaceHost,
     window_id: WindowId,
     session_id: u64,
     app: WorkbenchApp,
@@ -378,6 +380,8 @@ struct HostState {
 struct HostRuntime {
     lifecycle: WindowLifecycleState,
     host: Option<HostState>,
+    hybrid_bridge_attached: bool,
+    hybrid_bridge: Arc<HostHybridQueueBridge>,
     next_session_id: u64,
     snapshot_slot: SessionSnapshotSlot,
     display_dpr: f32,
@@ -395,6 +399,8 @@ impl HostRuntime {
         Self {
             lifecycle: WindowLifecycleState::new(),
             host: None,
+            hybrid_bridge_attached: false,
+            hybrid_bridge: Arc::new(HostHybridQueueBridge::new()),
             next_session_id: 1,
             snapshot_slot: SessionSnapshotSlot::new(),
             display_dpr: 1.0,
@@ -651,8 +657,13 @@ fn boot(
 
     let now = Instant::now();
     let placeholder_sig = StateSignature::from_app(&app);
+    let mut hybrid_host = AndroidHybridSurfaceHost::new();
+    if rt.hybrid_bridge_attached {
+        hybrid_host.attach_jni_bridge(Arc::clone(&rt.hybrid_bridge));
+    }
     let mut host = HostState {
         surface,
+        hybrid_host,
         window_id,
         session_id,
         app,
@@ -1439,6 +1450,40 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativePerformAxA
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeSetHybridBridgeAttached(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    attached: jni::JBoolean,
+) {
+    catch_jni(c"e2e_panic nativeSetHybridBridgeAttached", (), || {
+        let is_attached = attached != 0;
+        let _ = with_runtime(|rt| {
+            rt.hybrid_bridge_attached = is_attached;
+            if let Some(host) = rt.host.as_mut() {
+                if is_attached {
+                    host.hybrid_host
+                        .attach_jni_bridge(Arc::clone(&rt.hybrid_bridge));
+                } else {
+                    host.hybrid_host.detach_jni_bridge();
+                }
+            }
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeDrainHybridOps(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+) -> jni::JObjectArray {
+    catch_jni(c"e2e_panic nativeDrainHybridOps", ptr::null_mut(), || {
+        let rows = with_runtime(|rt| rt.hybrid_bridge.drain_formatted()).unwrap_or_default();
+        // SAFETY: `env` is valid for the active JNI call and reuses verified `jni::build_string_array` slots.
+        unsafe { jni::build_string_array(env, &rows) }
+    })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeShutdown(
     _env: *mut jni::JNIEnv,
     _cls: jni::JClass,
@@ -1449,6 +1494,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeShutdown(
                 && let Some(mut rt) = guard.take()
             {
                 let _ = rt.lifecycle.on_destroy();
+                rt.hybrid_bridge_attached = false;
+                if let Some(host) = rt.host.as_mut() {
+                    host.hybrid_host.detach_jni_bridge();
+                }
+                rt.hybrid_bridge.clear();
                 drop(rt.host.take());
             }
         });

@@ -14,6 +14,7 @@ import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.widget.FrameLayout;
 
 /**
  * FormaUI {@link SurfaceView} bridge forwarding surface lifecycle, touch, key, IME,
@@ -33,6 +34,8 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     }
 
     private Activity hostActivity;
+    private FrameLayout hybridContainer;
+    private boolean hybridBridgeAttached;
     private final AccessibilityNodeProvider axProvider;
 
     public FormaSurfaceView(Activity hostActivity) {
@@ -46,12 +49,83 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
+    void attachHybridContainer(FrameLayout container) {
+        this.hybridContainer = container;
+        if (!hybridBridgeAttached && container != null) {
+            hybridBridgeAttached = true;
+            nativeSetHybridBridgeAttached(true);
+        }
+    }
+
     void detachHost() {
+        if (hybridBridgeAttached) {
+            hybridBridgeAttached = false;
+            nativeSetHybridBridgeAttached(false);
+        }
+        hybridContainer = null;
         hostActivity = null;
     }
 
     boolean onVsync(long frameTimeNanos) {
-        return nativeTick(frameTimeNanos);
+        boolean keepRunning = nativeTick(frameTimeNanos);
+        applyPendingHybridOps();
+        return keepRunning;
+    }
+
+    void applyPendingHybridOps() {
+        if (hybridContainer == null || !(hostActivity instanceof FormaActivity)) {
+            return;
+        }
+        String[] ops = nativeDrainHybridOps();
+        if (ops == null || ops.length == 0) {
+            return;
+        }
+        FormaActivity activity = (FormaActivity) hostActivity;
+        for (String row : ops) {
+            if (row == null || row.isEmpty()) {
+                continue;
+            }
+            String[] parts = row.split("\t");
+            if (parts.length < 2) {
+                continue;
+            }
+            long id;
+            try {
+                // API 24+ safe: Rust caps NativeViewId.index <= i32::MAX so bit 63 stays 0.
+                id = Long.parseLong(parts[1]);
+            } catch (NumberFormatException ignored) {
+                continue;
+            }
+            if (id <= 0L) {
+                continue;
+            }
+            try {
+                String tag = parts[0];
+                if ("C".equals(tag) && parts.length == 10) {
+                    int kind = Integer.parseInt(parts[2]);
+                    float x = Float.parseFloat(parts[3]);
+                    float y = Float.parseFloat(parts[4]);
+                    float w = Float.parseFloat(parts[5]);
+                    float h = Float.parseFloat(parts[6]);
+                    float r = Float.parseFloat(parts[7]);
+                    int z = Integer.parseInt(parts[8]);
+                    boolean hidden = Integer.parseInt(parts[9]) != 0;
+                    activity.createHybridView(id, kind, x, y, w, h, r, z, hidden);
+                } else if ("U".equals(tag) && parts.length == 9) {
+                    float x = Float.parseFloat(parts[2]);
+                    float y = Float.parseFloat(parts[3]);
+                    float w = Float.parseFloat(parts[4]);
+                    float h = Float.parseFloat(parts[5]);
+                    float r = Float.parseFloat(parts[6]);
+                    int z = Integer.parseInt(parts[7]);
+                    boolean hidden = Integer.parseInt(parts[8]) != 0;
+                    activity.updateHybridView(id, x, y, w, h, r, z, hidden);
+                } else if ("D".equals(tag) && parts.length == 2) {
+                    activity.destroyHybridView(id);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
     }
 
     @Override
@@ -73,6 +147,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         nativeOnSurfaceDestroyed();
+        applyPendingHybridOps();
     }
 
     @Override
@@ -375,5 +450,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
             int accentArgb);
     private static native String[] nativeGetAxNodes();
     private static native boolean nativePerformAxAction(int virtualViewId, int action);
+    private static native void nativeSetHybridBridgeAttached(boolean attached);
+    private static native String[] nativeDrainHybridOps();
     static native void nativeShutdown();
 }

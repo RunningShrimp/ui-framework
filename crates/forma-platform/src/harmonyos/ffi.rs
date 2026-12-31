@@ -1215,6 +1215,8 @@ mod tests {
 // ============================================================================
 
 const RTLD_LAZY: c_int = 1; // verified in sysroot dlfcn.h:12
+const RTLD_NOLOAD: c_int = 4; // verified in sysroot dlfcn.h:14
+const RTLD_DEFAULT: *mut c_void = ptr::null_mut(); // verified in sysroot dlfcn.h:20
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -1222,6 +1224,9 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
+/// # Safety
+/// Caller guarantees `handle` is either a valid `dlopen` handle or `RTLD_DEFAULT` (null),
+/// and `name` is a NUL-terminated symbol name.
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
         return None;
@@ -1868,7 +1873,14 @@ struct NodeContentApi {
 
 static NODE_CONTENT_API: OnceLock<Option<NodeContentApi>> = OnceLock::new();
 
-const ARKUI_ERROR_CODE_NO_ERROR: i32 = 0;
+#[derive(Clone, Copy)]
+struct AbiV3NodeContentHooks {
+    mount: unsafe extern "C" fn(u64, u64, u64, f32, f32, f32, f32, f32, i32, u8) -> i32,
+    sync: unsafe extern "C" fn(u64, u64, u64, f32, f32, f32, f32, f32, i32, u8) -> i32,
+    unmount: unsafe extern "C" fn(u64, u64, u64) -> i32,
+}
+
+static ABI_V3_NODE_CONTENT_API: OnceLock<Option<AbiV3NodeContentHooks>> = OnceLock::new();
 
 fn node_content_api(ext: &'static str) -> Result<&'static NodeContentApi, FormaError> {
     let cached = NODE_CONTENT_API.get_or_init(|| {
@@ -1903,20 +1915,159 @@ fn node_content_api(ext: &'static str) -> Result<&'static NodeContentApi, FormaE
     })
 }
 
-pub(crate) fn ohos_node_content_mount(ext: &'static str) -> Result<(), FormaError> {
-    let api = node_content_api(ext)?;
-    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
-    Err(forma_runtime::capability_denied(
-        ext,
-        "ArkUI_NodeContentHandle host hook not yet registered via C-ABI v3 (Wave 44)",
-    ))
+fn abi_v3_node_content_api(
+    ext: &'static str,
+) -> Result<&'static AbiV3NodeContentHooks, FormaError> {
+    let cached = ABI_V3_NODE_CONTENT_API.get_or_init(|| {
+        // SAFETY: Static NUL-terminated library name with verified `RTLD_LAZY | RTLD_NOLOAD` flags.
+        let handle = unsafe { dlopen(c"libforma_ohos_napi.so".as_ptr(), RTLD_LAZY | RTLD_NOLOAD) };
+        if !handle.is_null() {
+            // SAFETY: `handle` is non-null from `dlopen` above; symbol names are static NUL-terminated strings.
+            let mount = unsafe { load_sym(handle, c"forma_ohos_node_content_mount") };
+            // SAFETY: `handle` is non-null from `dlopen` above; symbol names are static NUL-terminated strings.
+            let sync = unsafe { load_sym(handle, c"forma_ohos_node_content_sync") };
+            // SAFETY: `handle` is non-null from `dlopen` above; symbol names are static NUL-terminated strings.
+            let unmount = unsafe { load_sym(handle, c"forma_ohos_node_content_unmount") };
+            if let (Some(mount), Some(sync), Some(unmount)) = (mount, sync, unmount) {
+                // Keep `handle` open for process lifetime so resolved function pointers stay valid.
+                return Some(AbiV3NodeContentHooks {
+                    mount,
+                    sync,
+                    unmount,
+                });
+            }
+            // SAFETY: Close uncached handle when any required symbol is missing to avoid leaking.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+            return None;
+        }
+        // Fallback for statically linked hosts/tests (`RTLD_DEFAULT` allocates no handle to close).
+        // SAFETY: `RTLD_DEFAULT` is valid per OHOS `dlfcn.h`; symbol names are static NUL-terminated strings.
+        let mount = unsafe { load_sym(RTLD_DEFAULT, c"forma_ohos_node_content_mount") };
+        // SAFETY: `RTLD_DEFAULT` is valid per OHOS `dlfcn.h`; symbol names are static NUL-terminated strings.
+        let sync = unsafe { load_sym(RTLD_DEFAULT, c"forma_ohos_node_content_sync") };
+        // SAFETY: `RTLD_DEFAULT` is valid per OHOS `dlfcn.h`; symbol names are static NUL-terminated strings.
+        let unmount = unsafe { load_sym(RTLD_DEFAULT, c"forma_ohos_node_content_unmount") };
+        match (mount, sync, unmount) {
+            (Some(mount), Some(sync), Some(unmount)) => Some(AbiV3NodeContentHooks {
+                mount,
+                sync,
+                unmount,
+            }),
+            _ => None,
+        }
+    });
+    cached.as_ref().ok_or_else(|| {
+        forma_runtime::capability_denied(
+            ext,
+            "forma_ohos_node_content_{mount,sync,unmount} ABI v3 symbols unavailable",
+        )
+    })
 }
 
-pub(crate) fn ohos_node_content_sync(ext: &'static str) -> Result<(), FormaError> {
+fn map_abi_v3_rc(ext: &'static str, rc: i32) -> Result<(), FormaError> {
+    if rc >= 0 {
+        return Ok(());
+    }
+    if rc == -4 {
+        return Err(forma_runtime::capability_denied(
+            ext,
+            "C-ABI v3 NodeContent hooks not registered",
+        ));
+    }
+    Err(FormaError::InvalidOperation {
+        reason: format!("{ext} C-ABI v3 node_content failed rc={rc}"),
+    })
+}
+
+pub(crate) fn ohos_node_content_mount(
+    ext: &'static str,
+    content_handle: u64,
+    view_id: forma_kernel::NativeViewId,
+    geom: &crate::harmonyos::hybrid::OhosHybridGeometry,
+) -> Result<(), FormaError> {
     let api = node_content_api(ext)?;
-    let _ = (api.add_node, api.remove_node, ARKUI_ERROR_CODE_NO_ERROR);
-    Err(forma_runtime::capability_denied(
-        ext,
-        "ArkUI_NodeContentHandle host hook not yet registered via C-ABI v3 (Wave 44)",
-    ))
+    let _ = (api.add_node, api.remove_node);
+    if content_handle == 0 {
+        return Err(forma_runtime::capability_denied(
+            ext,
+            "ArkUI_NodeContentHandle not attached",
+        ));
+    }
+    let abi = abi_v3_node_content_api(ext)?;
+    let packed_id = crate::hybrid::pack_native_view_id(view_id);
+    // SAFETY: `abi.mount` matches Wave 43 C-ABI v3 `forma_ohos_node_content_mount` signature
+    // and `content_handle` was verified non-zero above.
+    let rc = unsafe {
+        (abi.mount)(
+            content_handle,
+            geom.window_id,
+            packed_id,
+            geom.visible_rect.x,
+            geom.visible_rect.y,
+            geom.visible_rect.width,
+            geom.visible_rect.height,
+            geom.clip_radius,
+            geom.z_order,
+            u8::from(geom.hidden),
+        )
+    };
+    map_abi_v3_rc(ext, rc)
+}
+
+pub(crate) fn ohos_node_content_sync(
+    ext: &'static str,
+    content_handle: u64,
+    view_id: forma_kernel::NativeViewId,
+    geom: &crate::harmonyos::hybrid::OhosHybridGeometry,
+) -> Result<(), FormaError> {
+    let api = node_content_api(ext)?;
+    let _ = (api.add_node, api.remove_node);
+    if content_handle == 0 {
+        return Err(forma_runtime::capability_denied(
+            ext,
+            "ArkUI_NodeContentHandle not attached",
+        ));
+    }
+    let abi = abi_v3_node_content_api(ext)?;
+    let packed_id = crate::hybrid::pack_native_view_id(view_id);
+    // SAFETY: `abi.sync` matches Wave 43 C-ABI v3 `forma_ohos_node_content_sync` signature
+    // and `content_handle` was verified non-zero above.
+    let rc = unsafe {
+        (abi.sync)(
+            content_handle,
+            geom.window_id,
+            packed_id,
+            geom.visible_rect.x,
+            geom.visible_rect.y,
+            geom.visible_rect.width,
+            geom.visible_rect.height,
+            geom.clip_radius,
+            geom.z_order,
+            u8::from(geom.hidden),
+        )
+    };
+    map_abi_v3_rc(ext, rc)
+}
+
+pub(crate) fn ohos_node_content_unmount(
+    ext: &'static str,
+    content_handle: u64,
+    window_id: u64,
+    view_id: forma_kernel::NativeViewId,
+) -> Result<(), FormaError> {
+    // Skip `node_content_api(ext)` probe so teardown never stalls if symbols were not cached.
+    if content_handle == 0 {
+        return Err(forma_runtime::capability_denied(
+            ext,
+            "ArkUI_NodeContentHandle not attached",
+        ));
+    }
+    let abi = abi_v3_node_content_api(ext)?;
+    let packed_id = crate::hybrid::pack_native_view_id(view_id);
+    // SAFETY: `abi.unmount` matches Wave 43 C-ABI v3 `forma_ohos_node_content_unmount` signature
+    // and `content_handle` was verified non-zero above.
+    let rc = unsafe { (abi.unmount)(content_handle, window_id, packed_id) };
+    map_abi_v3_rc(ext, rc)
 }

@@ -596,4 +596,189 @@ struct FormaIosHostTests {
         #expect(FormaUniffiBridge.mapRole("none") == .other)
         #expect(FormaUniffiBridge.mapRole("unknownTrait") == .other)
     }
+
+    @Test("Hybrid surface host rejects detached hosts and invalid IDs or geometry")
+    @MainActor
+    func hybridHostRejectsDetachedAndInvalidInput() throws {
+        let host = FormaHybridSurfaceHost()
+        let validGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: 8, y: 12, width: 180, height: 120),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 180,
+            contentHeight: 120,
+            cornerRadius: 12,
+            zPosition: 1,
+            hidden: false
+        )
+        let id = (UInt64(1) << 32) | 1
+        #expect(!host.isAttached)
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.mount(viewId: id, kind: .uiView, geometry: validGeom)
+        }
+        #expect(host.mountedViewIds().isEmpty)
+
+        let backend = MockHybridBackend()
+        host.attach(backend: backend)
+        #expect(host.isAttached)
+
+        #expect(throws: FormaHybridHostError.invalidViewId(0)) {
+            try host.mount(viewId: 0, kind: .uiView, geometry: validGeom)
+        }
+        let genZero = UInt64(5) << 32
+        #expect(throws: FormaHybridHostError.invalidViewId(genZero)) {
+            try host.mount(viewId: genZero, kind: .wkWebView, geometry: validGeom)
+        }
+        let nanGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: .nan, y: 0, width: 10, height: 10),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 10,
+            contentHeight: 10,
+            cornerRadius: 0,
+            zPosition: 0,
+            hidden: false
+        )
+        #expect(throws: FormaHybridHostError.invalidGeometry) {
+            try host.mount(viewId: id, kind: .uiView, geometry: nanGeom)
+        }
+        let negGeom = FormaHybridGeometry(
+            visibleFrame: FormaRect(x: 0, y: 0, width: -1, height: 10),
+            contentOffsetX: 0,
+            contentOffsetY: 0,
+            contentWidth: 10,
+            contentHeight: 10,
+            cornerRadius: 0,
+            zPosition: 0,
+            hidden: false
+        )
+        #expect(throws: FormaHybridHostError.invalidGeometry) {
+            try host.mount(viewId: id, kind: .uiView, geometry: negGeom)
+        }
+        #expect(backend.events.isEmpty)
+        #expect(host.mountedViewIds().isEmpty)
+    }
+
+    @Test("Hybrid surface host dispatches insert, reorder, remove callbacks and rolls back failures")
+    @MainActor
+    func hybridHostDispatchesInsertReorderRemoveCallbacksAndRollsBackFailures() throws {
+        let host = FormaHybridSurfaceHost()
+        let backend = MockHybridBackend()
+        host.attach(backend: backend)
+
+        let idA = (UInt64(1) << 32) | 1
+        let idB = (UInt64(2) << 32) | 1
+        let idC = (UInt64(3) << 32) | 1
+        func geom(z: Double) -> FormaHybridGeometry {
+            FormaHybridGeometry(
+                visibleFrame: FormaRect(x: 0, y: 0, width: 100, height: 80),
+                contentOffsetX: 0,
+                contentOffsetY: 0,
+                contentWidth: 100,
+                contentHeight: 80,
+                cornerRadius: 8,
+                zPosition: z,
+                hidden: false
+            )
+        }
+
+        try host.mount(viewId: idA, kind: .uiView, geometry: geom(z: 10))
+        try host.mount(viewId: idB, kind: .wkWebView, geometry: geom(z: 5))
+        #expect(host.mountedViewIds() == [idB, idA])
+        #expect(throws: FormaHybridHostError.viewAlreadyMounted(idA)) {
+            try host.mount(viewId: idA, kind: .uiView, geometry: geom(z: 1))
+        }
+
+        // Failed insert rolls back mountedOrder.
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.mount(viewId: idC, kind: .uiView, geometry: geom(z: 7))
+        }
+        #expect(host.mountedViewIds() == [idB, idA])
+
+        // Reorder B above A (z=20 -> index 1).
+        try host.syncGeometry(viewId: idB, geometry: geom(z: 20))
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        // Failed update preserves order.
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.syncGeometry(viewId: idB, geometry: geom(z: 0))
+        }
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        // Transient detach retains mountedOrder and rejects sync/unmount.
+        host.detach()
+        #expect(!host.isAttached)
+        #expect(host.mountedViewIds() == [idA, idB])
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.syncGeometry(viewId: idA, geometry: geom(z: 3))
+        }
+        #expect(throws: FormaHybridHostError.hostDetached) {
+            try host.unmount(viewId: idA)
+        }
+
+        host.attach(backend: backend)
+        backend.nextError = MockHybridBackend.MockError.boom
+        #expect(throws: MockHybridBackend.MockError.boom) {
+            try host.unmount(viewId: idA)
+        }
+        #expect(host.mountedViewIds() == [idA, idB])
+
+        try host.unmount(viewId: idA)
+        #expect(host.mountedViewIds() == [idB])
+        host.teardown()
+        #expect(host.mountedViewIds().isEmpty)
+
+        #expect(backend.events == [
+            "insert:\(idA):0:at0",
+            "insert:\(idB):1:at0",
+            "update:\(idB):at1",
+            "remove:\(idA)",
+            "remove:\(idB)",
+        ])
+    }
+}
+
+@MainActor
+private final class MockHybridBackend: FormaHybridViewBackend {
+    enum MockError: Error, Equatable {
+        case boom
+    }
+
+    var events: [String] = []
+    var nextError: Error?
+
+    func insertNativeView(
+        viewId: UInt64,
+        kind: FormaHybridViewKind,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("insert:\(viewId):\(kind.rawValue):at\(index)")
+    }
+
+    func updateNativeView(
+        viewId: UInt64,
+        geometry: FormaHybridGeometry,
+        at index: Int
+    ) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("update:\(viewId):at\(index)")
+    }
+
+    func removeNativeView(viewId: UInt64) throws {
+        if let err = nextError {
+            nextError = nil
+            throw err
+        }
+        events.append("remove:\(viewId)")
+    }
 }
