@@ -2083,18 +2083,59 @@ pub(crate) fn layer_ptr(layer: &CAMetalLayer) -> u64 {
     ptr.cast::<core::ffi::c_void>() as u64
 }
 
+/// Probes the window's active `NSScreen` for DisplayP3 gamut and EDR headroom, returning a
+/// [`forma_render::GpuWindowConfig`] honoring `FORMA_COLOR_SPACE` overrides (`SPEC-V5-04-R3`, `IC-07`).
+#[cfg(feature = "gpu")]
+pub(crate) fn window_gpu_config(window: &NSWindow) -> forma_render::GpuWindowConfig {
+    // Verified in macOS SDK `NSGraphics.h`: `NSDisplayGamutP3 = 2` (`NSInteger` -> `isize`).
+    const NS_DISPLAY_GAMUT_P3: isize = 2;
+
+    // SAFETY: Caller runs on the main thread with a live `NSWindow`; `screen` is explicitly
+    // checked for `nil` before messaging; `respondsToSelector:` guards macOS 10.12+/10.15+
+    // selectors; non-variadic ObjC signatures match `canRepresentDisplayGamut:(isize)->bool`
+    // and `maximumPotentialExtendedDynamicRangeColorComponentValue()->f64` (`CGFloat` on 64-bit).
+    let (supports_p3, supports_edr) = unsafe {
+        let screen: Option<Retained<AnyObject>> = msg_send![window, screen];
+        let Some(screen) = screen else {
+            return crate::common::resolve_apple_gpu_window_config(false, false);
+        };
+        let can_gamut: bool =
+            msg_send![&*screen, respondsToSelector: sel!(canRepresentDisplayGamut:)];
+        let p3 = if can_gamut {
+            msg_send![&*screen, canRepresentDisplayGamut: NS_DISPLAY_GAMUT_P3]
+        } else {
+            false
+        };
+        let can_edr: bool = msg_send![
+            &*screen,
+            respondsToSelector: sel!(maximumPotentialExtendedDynamicRangeColorComponentValue)
+        ];
+        let max_edr: f64 = if can_edr {
+            msg_send![
+                &*screen,
+                maximumPotentialExtendedDynamicRangeColorComponentValue
+            ]
+        } else {
+            1.0
+        };
+        (p3, max_edr.is_finite() && max_edr > 1.0)
+    };
+    crate::common::resolve_apple_gpu_window_config(supports_p3, supports_edr)
+}
+
 /// 将 `MacWindow` 持有的 `CAMetalLayer` 安全挂接到 `GpuWindowBackend`。
 #[cfg(feature = "gpu")]
 pub(crate) fn attach_gpu_window(
     layer: &Retained<CAMetalLayer>,
     width: u16,
     height: u16,
+    config: forma_render::GpuWindowConfig,
 ) -> Result<forma_render::GpuWindowBackend, FormaError> {
     let source = forma_render::GpuSurfaceSource::from_apple_calayer(layer_ptr(layer));
     // SAFETY: `layer` 是 `MacWindow` 持有的存活 `Retained<CAMetalLayer>`;
     // `MacWindow` 将 `gpu_backend` 声明在 `gpu_layer` 之前,且 `close()` 先清空 `gpu_backend`,
     // 确保层寿命严格覆盖 `wgpu::Surface`。
-    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+    unsafe { forma_render::GpuWindowBackend::attach_with_config(source, width, height, config) }
 }
 
 #[cfg(all(feature = "gpu", target_os = "macos"))]

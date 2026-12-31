@@ -349,6 +349,7 @@ impl X11Surface {
     }
 
     fn connect_inner(config: X11DisplayConfig, init_portal: bool) -> Result<Self, FormaError> {
+        crate::install_system_locale_provider();
         let display_str = match config.display {
             Some(d) => d,
             None => std::env::var("DISPLAY")

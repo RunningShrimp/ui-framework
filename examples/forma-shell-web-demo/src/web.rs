@@ -17,7 +17,7 @@ use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, FormaError};
 use forma_platform::web::{
     WebCanvasBackend, WebEnvironmentEvent, WebGpuCanvasTarget, WebNavigationHost, WebSurface,
-    backing_size, sanitize_dpr,
+    backing_size, filter_frame_inputs, sanitize_dpr,
 };
 use forma_runtime::{PresentFrame, PresentTarget, ShellEvent, WindowId};
 use forma_workbench::{ThemeMode, WorkbenchApp};
@@ -145,12 +145,12 @@ impl Demo {
         let t0 = now_ms();
         self.frames = self.frames.saturating_add(1);
 
-        let events = self.surface.take_events();
+        let batch = self.surface.drain_frame_events();
         let mut search_changed = false;
         let mut state_changed = false;
 
-        for env_event in self.surface.take_environment_events() {
-            match env_event {
+        for env_event in &batch.env_events {
+            match *env_event {
                 WebEnvironmentEvent::ColorSchemeChanged(scheme) => {
                     self.prefers_dark = matches!(scheme, ColorScheme::Dark);
                     let current = self.app.preview().addons().theme;
@@ -184,10 +184,6 @@ impl Demo {
                 WebEnvironmentEvent::Signal(_) => {}
             }
         }
-        // Drain bounded side queues every frame so 256-slot FIFOs stay serviced.
-        let _ = self.surface.take_pointer_button_events();
-        let _ = self.surface.take_key_modifier_events();
-        let _ = self.surface.take_touch_batches();
 
         let current_route = self.nav.current_route();
         if let Some(fragment) = route_fragment(&current_route)
@@ -211,7 +207,7 @@ impl Demo {
             }
         }
 
-        for event in events {
+        for event in batch.shell_events.iter().cloned() {
             match event {
                 ShellEvent::CompositionBegan { .. } => {
                     self.preedit.clear();
@@ -270,9 +266,10 @@ impl Demo {
             }
         }
 
-        let inputs = self.surface.take_inputs();
-        if !inputs.is_empty() {
-            self.app.dispatch_shell_inputs(&inputs)?;
+        let (legacy_inputs, extended_inputs) = filter_frame_inputs(&batch);
+        if !legacy_inputs.is_empty() || !extended_inputs.is_empty() {
+            self.app
+                .dispatch_shell_frame_inputs(&legacy_inputs, &extended_inputs)?;
             state_changed = true;
         }
 

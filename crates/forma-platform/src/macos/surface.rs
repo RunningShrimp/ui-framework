@@ -112,6 +112,7 @@ pub struct MacSurface {
     /// 已通过 `PresentTarget::register_font_bytes` 注册的字体字节缓存(供懒加载 GPU 后端重放)。
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
     vsync: crate::macos::MacVsyncDriver,
+    last_vsync_ns: Option<u64>,
     #[cfg(feature = "gpu")]
     gpu_fallback_cpu: bool,
     #[cfg(feature = "gpu")]
@@ -325,6 +326,7 @@ impl MacSurface {
     /// 初始化 AppKit 应用(常规激活策略 + 完成启动)。
     #[must_use]
     pub fn new(mtm: MainThreadMarker) -> Self {
+        crate::install_system_locale_provider();
         let app = ffi::make_app(mtm);
         let menu_target = ffi::FormaMenuTarget::new(mtm);
         Self {
@@ -354,6 +356,7 @@ impl MacSurface {
             pending_tray_removals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registered_fonts: BTreeMap::new(),
             vsync: crate::macos::MacVsyncDriver::new(),
+            last_vsync_ns: None,
             #[cfg(feature = "gpu")]
             gpu_fallback_cpu: false,
             #[cfg(feature = "gpu")]
@@ -370,6 +373,25 @@ impl MacSurface {
     /// 返回 macOS VSync 驱动可变引用（`SPEC-V4-01-R4`）。
     pub fn vsync_driver_mut(&mut self) -> &mut crate::macos::MacVsyncDriver {
         &mut self.vsync
+    }
+
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
+    }
+
+    /// Probes the live window's DisplayP3/EDR `GpuWindowConfig` (for `tests/macos_main_thread.rs`).
+    #[cfg(feature = "gpu")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn window_gpu_config_for_test(
+        &self,
+        id: WindowId,
+    ) -> Option<forma_render::GpuWindowConfig> {
+        self.windows
+            .get(&id.0)
+            .map(|w| ffi::window_gpu_config(&w.window))
     }
 
     /// 更新 IME 候选窗光标矩形（`FormaContentView` 的 `NSTextInputClient::firstRectForCharacterRange:actualRange:` 读取该值）。
@@ -1089,7 +1111,8 @@ impl MacSurface {
                             .ok_or_else(|| FormaError::InvalidOperation {
                                 reason: String::from("GPU 分派竞态:金属层已撤下"),
                             })?;
-                    match ffi::attach_gpu_window(layer, target_w, target_h) {
+                    let config = ffi::window_gpu_config(&window.window);
+                    match ffi::attach_gpu_window(layer, target_w, target_h, config) {
                         Ok(mut backend) => {
                             ffi::configure_metal_layer_color_space(
                                 layer,
@@ -1275,7 +1298,14 @@ impl Surface for MacSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
         self.drain_tray_removals();
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
+        // Non-blocking atomic store in `cv_display_link_request_frame`.
+        self.vsync_driver_mut().request_next_tick();
         self.pump_os();
         self.pending_shell.drain(..).collect()
     }
@@ -1637,7 +1667,9 @@ impl PresentTarget for MacSurface {
                             ffi::physical_dims(target.width, target.height, target.scale);
                         let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
                         let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
-                        let mut backend = match ffi::attach_gpu_window(layer, width, height) {
+                        let config = ffi::window_gpu_config(&target.window);
+                        let mut backend = match ffi::attach_gpu_window(layer, width, height, config)
+                        {
                             Ok(backend) => backend,
                             Err(err) => {
                                 crate::common::record_gpu_surface_failure(

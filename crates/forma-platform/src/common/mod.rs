@@ -206,6 +206,45 @@ pub(crate) fn scene_direct_supported(
     )
 }
 
+#[cfg(feature = "gpu")]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub(crate) fn apple_gpu_window_config(
+    supports_display_p3: bool,
+    supports_edr: bool,
+    env_override: Option<&str>,
+) -> forma_render::GpuWindowConfig {
+    let color_space = match env_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("sdr" | "srgb") => forma_render::ColorSpacePreference::SdrSrgb,
+        Some("p3" | "display-p3" | "displayp3") => forma_render::ColorSpacePreference::DisplayP3,
+        Some("hdr" | "edr" | "extended-linear" | "extended_linear") => {
+            forma_render::ColorSpacePreference::HdrExtendedLinear
+        }
+        _ if supports_edr => forma_render::ColorSpacePreference::HdrExtendedLinear,
+        _ if supports_display_p3 => forma_render::ColorSpacePreference::DisplayP3,
+        _ => forma_render::ColorSpacePreference::SdrSrgb,
+    };
+    forma_render::GpuWindowConfig { color_space }
+}
+
+#[cfg(feature = "gpu")]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_apple_gpu_window_config(
+    supports_display_p3: bool,
+    supports_edr: bool,
+) -> forma_render::GpuWindowConfig {
+    let env_val = std::env::var("FORMA_COLOR_SPACE").ok();
+    apple_gpu_window_config(supports_display_p3, supports_edr, env_val.as_deref())
+}
+
 #[cfg(all(test, feature = "gpu"))]
 mod tests {
     use std::sync::atomic::Ordering;
@@ -248,6 +287,40 @@ mod tests {
         );
         assert!(!super::scene_direct_supported(false, false));
         assert!(!super::scene_direct_supported(true, true));
+    }
+
+    #[test]
+    fn apple_gpu_window_config_selects_display_p3_hdr_and_env_override() {
+        use forma_render::ColorSpacePreference;
+
+        assert_eq!(
+            super::apple_gpu_window_config(false, false, None).color_space,
+            ColorSpacePreference::SdrSrgb
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(true, false, None).color_space,
+            ColorSpacePreference::DisplayP3
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(true, true, None).color_space,
+            ColorSpacePreference::HdrExtendedLinear
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(false, false, Some("p3")).color_space,
+            ColorSpacePreference::DisplayP3
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(true, true, Some("sdr")).color_space,
+            ColorSpacePreference::SdrSrgb
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(true, false, Some("hdr")).color_space,
+            ColorSpacePreference::HdrExtendedLinear
+        );
+        assert_eq!(
+            super::apple_gpu_window_config(true, false, Some("unknown")).color_space,
+            ColorSpacePreference::DisplayP3
+        );
     }
 
     #[test]

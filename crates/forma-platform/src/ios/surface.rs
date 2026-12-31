@@ -79,6 +79,7 @@ impl IosSurface {
     /// 构造表面;`attach_layer` 之后 `open`。
     #[must_use]
     pub fn new() -> Self {
+        crate::install_system_locale_provider();
         Self {
             #[cfg(feature = "gpu")]
             gpu_backend: None,
@@ -642,7 +643,8 @@ impl PresentTarget for IosSurface {
                         });
                     }
                     if self.gpu_backend.is_none() {
-                        let mut backend = match ffi::attach_gpu_window(layer, pw, ph) {
+                        let config = ffi::screen_gpu_config();
+                        let mut backend = match ffi::attach_gpu_window(layer, pw, ph, config) {
                             Ok(backend) => backend,
                             Err(err) => {
                                 crate::common::record_gpu_surface_failure(

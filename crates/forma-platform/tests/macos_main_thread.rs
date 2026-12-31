@@ -857,6 +857,27 @@ mod imp {
         ));
     }
 
+    fn surface_poll_drives_vsync_driver_mut_and_gpu_config(mtm: MainThreadMarker) {
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("vsync-gpu-config", 120, 80))
+            .expect("open hidden window");
+        let _ = surface.poll();
+        let first = surface.last_vsync_ns();
+        let _ = surface.poll();
+        let second = surface.last_vsync_ns();
+        if let (Some(a), Some(b)) = (first, second) {
+            assert!(b >= a, "vsync timestamps must be monotonic: {a} -> {b}");
+        }
+        #[cfg(feature = "gpu")]
+        {
+            // Exercises guarded `window.screen()` + `objc2` 0.6 selector encodings live.
+            let cfg = surface.window_gpu_config_for_test(id);
+            assert!(cfg.is_some());
+        }
+        surface.close(id).expect("close window");
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -901,6 +922,9 @@ mod imp {
         passed += 1;
 
         macos_hybrid_mount_y_flip_z_order_clip_and_unmount(mtm);
+        passed += 1;
+
+        surface_poll_drives_vsync_driver_mut_and_gpu_config(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

@@ -124,6 +124,7 @@ pub struct HarmonyosSurface {
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
     vsync: crate::harmonyos::OhosVsyncDriver,
+    last_vsync_ns: Option<u64>,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
@@ -157,6 +158,7 @@ impl HarmonyosSurface {
     /// 以指定设备形态(`Mobile` 或 `Pc2In1`)构造表面。
     #[must_use]
     pub fn with_form_factor(form_factor: HarmonyFormFactor) -> Self {
+        crate::install_system_locale_provider();
         Self {
             core: SurfaceCore::new(),
             adapters: BTreeMap::new(),
@@ -165,6 +167,7 @@ impl HarmonyosSurface {
             pending_window: None,
             form_factor,
             vsync: crate::harmonyos::OhosVsyncDriver::new(),
+            last_vsync_ns: None,
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
             pending_pointer_buttons: Vec::new(),
@@ -212,6 +215,12 @@ impl HarmonyosSurface {
     /// 返回鸿蒙 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
     pub fn vsync_driver_mut(&mut self) -> &mut crate::harmonyos::OhosVsyncDriver {
         &mut self.vsync
+    }
+
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
     }
 
     /// 返回最近活跃窗口的表面适配器(无打开窗口时返回默认适配器)。
@@ -742,6 +751,13 @@ impl Surface for HarmonyosSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
+        // Async and guarded by `request_in_flight` in `OhosVsyncDriver`.
+        self.vsync_driver_mut().request_next_tick();
         self.core.drain_events()
     }
 
@@ -1622,5 +1638,13 @@ mod tests {
             ),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn surface_poll_drives_vsync_driver_mut_without_blocking() {
+        let mut surface = HarmonyosSurface::new();
+        let _ = surface.poll();
+        let ts = surface.last_vsync_ns();
+        assert!(ts.is_none_or(|v| v > 0));
     }
 }

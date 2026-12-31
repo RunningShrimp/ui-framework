@@ -70,6 +70,7 @@ impl AndroidSurface {
     /// 构造表面:取本线程 looper。`attach_window` 之后再 `open`。
     #[must_use]
     pub fn new() -> Self {
+        crate::install_system_locale_provider();
         Self {
             #[cfg(all(target_os = "android", feature = "gpu"))]
             gpu_backends: BTreeMap::new(),

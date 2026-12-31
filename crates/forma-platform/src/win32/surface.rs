@@ -49,6 +49,7 @@ pub struct Win32Surface {
     core: SurfaceCore<isize>,
     open_windows: BTreeMap<u64, isize>,
     vsync: Win32VsyncDriver,
+    last_vsync_ns: Option<u64>,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
     ime_states: BTreeMap<u64, WindowImeState>,
@@ -88,6 +89,7 @@ impl Default for Win32Surface {
                 crate::DEFAULT_VSYNC_REFRESH_HZ,
                 crate::VsyncFallbackReason::DisplayHandleUnavailable,
             ),
+            last_vsync_ns: None,
             bgra: Vec::new(),
             ime: crate::ImeBridgeState::default(),
             ime_states: BTreeMap::new(),
@@ -202,6 +204,7 @@ impl Win32Surface {
     }
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
+        crate::install_system_locale_provider();
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
         let mut surface = Self::default();
         surface.vsync = Win32VsyncDriver::new();
@@ -217,6 +220,12 @@ impl Win32Surface {
     /// 返回 Win32 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
     pub fn vsync_driver_mut(&mut self) -> &mut Win32VsyncDriver {
         &mut self.vsync
+    }
+
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
     }
 
     /// 查询当前 Windows 系统应用主题是否为深色模式(`AppsUseLightTheme == 0`,失败回退 `false`)。
@@ -767,7 +776,14 @@ impl Surface for Win32Surface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
         self.drain_shell_removals();
+        // Strictly non-blocking: `Win32VsyncDriver::request_next_tick` calls blocking `DwmFlush`,
+        // so it must NEVER run inside `poll()` (only after CPU `present_bgra`).
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
         self.pump_os();
         self.core.drain_events()
     }
@@ -1142,6 +1158,12 @@ impl PresentTarget for Win32Surface {
         convert_rgba_to_bgra_opaque(&pixels.rgba, &mut self.bgra);
         ffi::present_bgra(target.handle, &self.bgra, pixels.width, pixels.height)
             .map_err(|reason| FormaError::InvalidOperation { reason })?;
+        // Pace ONLY the CPU `present_bgra` path with `DwmFlush`; vsynced `wgpu` `SceneDirect`
+        // `Fifo` present already blocks on swapchain VBlank (calling `DwmFlush` there risks 60->30 FPS).
+        {
+            use crate::VsyncDriver;
+            self.vsync_driver_mut().request_next_tick();
+        }
         Ok(PresentOutcome::PresentedFull)
     }
 }
@@ -1864,5 +1886,13 @@ mod tests {
 
         let driver = Win32VsyncDriver::new();
         assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+    }
+
+    #[test]
+    fn surface_poll_drives_vsync_driver_mut_without_blocking() {
+        let mut surface = Win32Surface::new().expect("win32 surface init");
+        let _ = surface.poll();
+        let ts = surface.last_vsync_ns();
+        assert!(ts.is_none_or(|v| v > 0));
     }
 }

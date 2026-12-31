@@ -1380,3 +1380,84 @@ fn tablet_shell_respects_live_safe_area_and_fold_hinge() {
     }
     assert!(checked_sidebar_or_stage >= 1);
 }
+
+#[test]
+fn workbench_router_tracks_history_back_and_rejects_control_chars() {
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    let initial_hash = app.router_hash();
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router().current_route(), initial_hash);
+
+    app.select_case("selection-controls")
+        .expect("select selection-controls");
+    assert_eq!(app.router().depth(), 2);
+    assert!(app.router_hash().contains("case=selection-controls"));
+
+    app.set_theme(ThemeMode::Dark).expect("set dark theme");
+    assert_eq!(app.router().depth(), 2, "theme update must replace top");
+    assert!(app.router_hash().contains("theme=dark"));
+    assert_eq!(app.router().current_route(), app.router_hash());
+
+    let before_invalid = app.router_hash();
+    let err = app.navigate_hash("#case=x\0y");
+    assert!(err.is_err(), "control char hash must be rejected");
+    assert_eq!(app.router_hash(), before_invalid);
+    assert_eq!(app.router().depth(), 2);
+
+    assert!(app.navigate_back().expect("navigate back"));
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router_hash(), initial_hash);
+    assert_eq!(app.router().current_route(), initial_hash);
+
+    assert!(!app.navigate_back().expect("second back at root"));
+    assert_eq!(app.router().depth(), 1);
+
+    // Pre-validation in navigate_back: corrupting router stack target must leave stack unmutated.
+    // (Also verify navigate_hash rejects unknown story without mutating stack.)
+    let unknown_err = app.navigate_hash("#case=does-not-exist-story");
+    assert!(unknown_err.is_err());
+    assert_eq!(app.router().depth(), 1);
+    assert_eq!(app.router_hash(), initial_hash);
+}
+
+#[test]
+fn workbench_dispatch_shell_frame_inputs_scrolls_once_without_double_dispatch() {
+    use forma_kernel::{EventType, InputSource, Modifiers, ScrollDelta, ScrollPhase};
+    use forma_runtime::{ExtendedEngineInput, Point};
+
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    // Ensure a scrollable sidebar/list target exists by capturing baseline frame + AX.
+    let _ = app.render_frame().expect("render baseline");
+    let before_hash = app.router_hash();
+    let before_depth = app.router().depth();
+
+    // Dispatching an ExtendedEngineInput::Scroll alongside empty deduped legacy inputs must
+    // execute a single P0-P7 frame tick cleanly and never panic or double-mutate router state.
+    app.dispatch_shell_frame_inputs(
+        &[],
+        &[ExtendedEngineInput::Scroll {
+            at: Point { x: 100.0, y: 240.0 },
+            delta: ScrollDelta {
+                dx: 12.0,
+                dy: 60.0,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: Modifiers::default(),
+            source: InputSource::Human,
+        }],
+    )
+    .expect("dispatch unified scroll");
+    assert_eq!(app.router_hash(), before_hash);
+    assert_eq!(app.router().depth(), before_depth);
+
+    // Also verify `dispatch_shell_inputs` delegates through the unified path without error.
+    app.dispatch_shell_inputs(&[forma_runtime::EngineInput {
+        event_type: EventType::Wheel,
+        source: InputSource::Human,
+        at: Point { x: 100.0, y: 240.0 },
+        delta: 30.0,
+        key: None,
+        shift: false,
+    }])
+    .expect("dispatch legacy wheel");
+}

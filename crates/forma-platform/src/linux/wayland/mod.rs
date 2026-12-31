@@ -381,6 +381,7 @@ impl WaylandWindowSurface {
     /// 构造未连接的 Wayland 表面（`capabilities()` 为 [`PlatformCapabilities::NONE`]）。
     #[must_use]
     pub fn new() -> Self {
+        crate::install_system_locale_provider();
         Self {
             core: SurfaceCore::new(),
             protocol: WaylandProtocolState::default(),

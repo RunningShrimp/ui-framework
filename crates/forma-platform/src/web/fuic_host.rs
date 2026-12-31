@@ -31,14 +31,15 @@ impl FuicWebHost {
     /// 构造指定逻辑视口尺寸(px)的 [`FuicWebHost`]。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
+        crate::install_system_locale_provider();
         let w = width.max(1);
         let h = height.max(1);
         let viewport = Size {
             width: f32::from(w),
             height: f32::from(h),
         };
-        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
         let mut engine = FrameEngine::new(viewport);
+        engine.set_locale(crate::query_system_locale());
         #[cfg(feature = "cpu")]
         engine.set_backend(Box::new(forma_render::CpuBackend::new(w, h)));
         Self {

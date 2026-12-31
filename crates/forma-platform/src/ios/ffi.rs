@@ -169,6 +169,62 @@ pub unsafe fn layer_handle_from_raw(ptr: *mut c_void) -> Option<OpaqueLayerHandl
     OpaqueLayerHandle::from_raw_addr(ptr as usize)
 }
 
+/// Probes `UIScreen.mainScreen.traitCollection.displayGamut` for DisplayP3 and honors
+/// `FORMA_COLOR_SPACE` overrides (`SPEC-V5-04-R3`, `IC-07`).
+#[cfg(all(feature = "gpu", target_os = "ios"))]
+pub(crate) fn screen_gpu_config() -> forma_render::GpuWindowConfig {
+    // Verified in iOS SDK `UIInterface.h`: `UIDisplayGamutUnspecified = -1`, `SRGB = 0`, `P3 = 1`.
+    const UI_DISPLAY_GAMUT_P3: isize = 1;
+
+    type MsgSendRetPtr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendResponds = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8;
+    type MsgSendRetIsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+
+    // SAFETY: Caller runs on the main thread; every ObjC class/object/selector pointer is
+    // null-checked and every instance selector is guarded by `respondsToSelector:`; each
+    // `objc_msgSend` cast matches the exact non-variadic arm64/x86_64 Apple ABI signature.
+    let supports_p3 = unsafe {
+        let sel_responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        let cls = objc_getClass(c"UIScreen".as_ptr());
+        let sel_main = sel_registerName(c"mainScreen".as_ptr());
+        let sel_traits = sel_registerName(c"traitCollection".as_ptr());
+        let sel_gamut = sel_registerName(c"displayGamut".as_ptr());
+        if sel_responds.is_null()
+            || cls.is_null()
+            || sel_main.is_null()
+            || sel_traits.is_null()
+            || sel_gamut.is_null()
+        {
+            false
+        } else {
+            let responds_fn: MsgSendResponds = core::mem::transmute(objc_msgSend as *const ());
+            let ret_ptr: MsgSendRetPtr = core::mem::transmute(objc_msgSend as *const ());
+            let ret_isize: MsgSendRetIsize = core::mem::transmute(objc_msgSend as *const ());
+            if responds_fn(cls, sel_responds, sel_main) == 0 {
+                false
+            } else {
+                let screen = ret_ptr(cls, sel_main);
+                if screen.is_null() || responds_fn(screen, sel_responds, sel_traits) == 0 {
+                    false
+                } else {
+                    let traits = ret_ptr(screen, sel_traits);
+                    if traits.is_null() || responds_fn(traits, sel_responds, sel_gamut) == 0 {
+                        false
+                    } else {
+                        ret_isize(traits, sel_gamut) == UI_DISPLAY_GAMUT_P3
+                    }
+                }
+            }
+        }
+    };
+    crate::common::resolve_apple_gpu_window_config(supports_p3, false)
+}
+
+#[cfg(all(feature = "gpu", not(target_os = "ios")))]
+pub(crate) fn screen_gpu_config() -> forma_render::GpuWindowConfig {
+    forma_render::GpuWindowConfig::default()
+}
+
 /// 将 `IosSurface` 持有的 `CAMetalLayer` 安全句柄挂接到 `GpuWindowBackend`。
 ///
 /// 内部寿命契约由 `ios::surface::IosSurface` 唯一维护:
@@ -179,13 +235,14 @@ pub(crate) fn attach_gpu_window(
     layer: OpaqueLayerHandle,
     width: u16,
     height: u16,
+    config: forma_render::GpuWindowConfig,
 ) -> Result<forma_render::GpuWindowBackend, FormaError> {
     let source = forma_render::GpuSurfaceSource::AppleMetalLayer {
         layer_ptr: layer.addr() as u64,
     };
     // SAFETY: 宿主经 `unsafe fn layer_handle_from_raw` 保证非空 `CAMetalLayer` 在窗口存活期有效;
     // `IosSurface` 确保 `gpu_backend` 在 `close()` / `Drop` 中先于窗口句柄销毁。
-    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+    unsafe { forma_render::GpuWindowBackend::attach_with_config(source, width, height, config) }
 }
 
 #[cfg(all(feature = "gpu", target_os = "ios"))]

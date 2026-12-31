@@ -8366,3 +8366,211 @@ fn native_view_occluding_hit_test_and_clipped_off_view() {
         Some(PointerHitTarget::UiNode(root))
     );
 }
+
+#[test]
+fn frame_engine_ltr_matches_baseline_and_rtl_mirrors_without_flipping_physical_insets() {
+    let vp = Size {
+        width: 400.0,
+        height: 200.0,
+    };
+    let mut engine = FrameEngine::new(vp);
+    engine.set_locale("en-US");
+    assert_eq!(
+        engine.layout_direction(),
+        forma_layout::LayoutDirection::Ltr
+    );
+    assert_eq!(engine.scale_factor(), 1.0);
+
+    let root = engine.create_node();
+    let a = engine.create_node();
+    let b = engine.create_node();
+    engine.insert_child(root, a, InsertPos::Append).unwrap();
+    engine.insert_child(root, b, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                size: forma_layout::Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(200.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    for (node, w) in [(a, 100.0), (b, 50.0)] {
+        engine
+            .set_style(
+                node,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(40.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).unwrap();
+
+    // Baseline direct call to `run_layout_with_text` must produce identical LTR coordinates.
+    let mut base_cache = LayoutCacheTable::new();
+    run_layout_with_text(
+        &engine.scene.tree,
+        root,
+        vp,
+        &engine.scene.styles,
+        &mut base_cache,
+        None,
+        None,
+    )
+    .unwrap();
+    let base_a = base_cache.final_layout(a).unwrap();
+    let base_b = base_cache.final_layout(b).unwrap();
+    let ltr_a = engine.world_rect(a).unwrap();
+    let ltr_b = engine.world_rect(b).unwrap();
+    assert_eq!(ltr_a.x, base_a.location.x);
+    assert_eq!(ltr_a.width, base_a.size.width);
+    assert_eq!(ltr_b.x, base_b.location.x);
+    assert_eq!(ltr_b.width, base_b.size.width);
+    assert_eq!(ltr_a.x, 0.0);
+    assert_eq!(ltr_b.x, 100.0);
+
+    // Switch to RTL with asymmetric physical safe-area insets: physical left=24, right=8 must NOT flip.
+    engine
+        .set_safe_area(SafeAreaInsets {
+            top: 0.0,
+            right: 8.0,
+            bottom: 0.0,
+            left: 24.0,
+        })
+        .unwrap();
+    engine.set_locale("ar-SA");
+    assert_eq!(
+        engine.layout_direction(),
+        forma_layout::LayoutDirection::Rtl
+    );
+    engine.tick(&graph, root).unwrap();
+
+    let rtl_root = engine.cache.final_layout(root).unwrap();
+    assert_eq!(
+        rtl_root.padding.left, 24.0,
+        "physical left inset must stay 24dp under RTL"
+    );
+    assert_eq!(
+        rtl_root.padding.right, 8.0,
+        "physical right inset must stay 8dp under RTL"
+    );
+    let rtl_a = engine.world_rect(a).unwrap();
+    let rtl_b = engine.world_rect(b).unwrap();
+    assert!(
+        rtl_a.x > rtl_b.x,
+        "expected RTL sibling a ({}) to sit to the right of b ({})",
+        rtl_a.x,
+        rtl_b.x
+    );
+    assert!(
+        (rtl_a.x + rtl_a.width - (400.0 - 8.0)).abs() <= 1e-3,
+        "expected RTL sibling a right edge at 392dp, got {}",
+        rtl_a.x + rtl_a.width
+    );
+
+    // Invalid DPR inputs are rejected without mutating existing scale_factor.
+    assert!(engine.set_scale_factor(0.0).is_err());
+    assert!(engine.set_scale_factor(-1.0).is_err());
+    assert!(engine.set_scale_factor(f32::NAN).is_err());
+    assert!(engine.set_scale_factor(f32::INFINITY).is_err());
+    assert_eq!(engine.scale_factor(), 1.0);
+
+    // Valid DPR 2.0 snaps odd fractional widths to the 0.5dp physical-pixel grid.
+    engine.set_locale("en-US");
+    engine.set_safe_area(SafeAreaInsets::zero()).unwrap();
+    let c = engine.create_node();
+    engine.insert_child(root, c, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            a,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: Dimension::length(10.25),
+                    height: Dimension::length(40.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            c,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: Dimension::length(10.0),
+                    height: Dimension::length(40.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine.set_scale_factor(2.0).unwrap();
+    assert_eq!(engine.scale_factor(), 2.0);
+    engine.tick(&graph, root).unwrap();
+    let snapped_a = engine.world_rect(a).unwrap();
+    assert!(
+        (snapped_a.width - 10.5).abs() <= 1e-3,
+        "expected 10.25dp at DPR 2.0 to snap to 10.5dp, got {}",
+        snapped_a.width
+    );
+}
+
+#[test]
+fn frame_engine_locale_sets_layout_direction_and_query_system_locale_is_valid() {
+    let tag = query_system_locale();
+    assert!(!tag.is_empty());
+    assert!(tag.is_ascii());
+    assert!(!tag.eq_ignore_ascii_case("C"));
+    assert!(!tag.eq_ignore_ascii_case("POSIX"));
+    assert!(!tag.contains('.'));
+    assert!(!tag.contains('@'));
+
+    // POSIX normalization parity with `forma-platform/src/common/locale.rs`.
+    assert_eq!(
+        normalize_posix_locale("zh_CN.UTF-8").as_deref(),
+        Some("zh-CN")
+    );
+    assert_eq!(
+        normalize_posix_locale("ar_SA.UTF-8").as_deref(),
+        Some("ar-SA")
+    );
+    assert_eq!(normalize_posix_locale("C.UTF-8"), None);
+    assert_eq!(normalize_posix_locale("POSIX.UTF-8"), None);
+    assert_eq!(normalize_posix_locale("C@euro"), None);
+    assert_eq!(normalize_posix_locale("POSIX"), None);
+    assert_eq!(normalize_posix_locale(""), None);
+
+    let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("ar-SA");
+    assert_eq!(engine.locale(), "ar-SA");
+    assert_eq!(
+        engine.layout_direction(),
+        forma_layout::LayoutDirection::Rtl
+    );
+
+    engine.set_locale("en-US");
+    assert_eq!(engine.locale(), "en-US");
+    assert_eq!(
+        engine.layout_direction(),
+        forma_layout::LayoutDirection::Ltr
+    );
+
+    engine.set_locale("   ");
+    assert_eq!(engine.locale(), "en-US");
+    assert_eq!(
+        engine.layout_direction(),
+        forma_layout::LayoutDirection::Ltr
+    );
+}

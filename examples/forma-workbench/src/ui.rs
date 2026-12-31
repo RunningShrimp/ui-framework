@@ -25,7 +25,10 @@ use forma_kernel::{
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{CustomPaint, EngineInput, FrameEngine, resolve_effective_root_insets};
+use forma_runtime::{
+    CustomPaint, EngineInput, ExtendedEngineInput, FrameEngine, NavigationOutcome, Router,
+    normalize_route, resolve_effective_root_insets,
+};
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
@@ -305,6 +308,7 @@ pub struct WorkbenchApp {
     shell_listeners: Vec<ListenerId>,
     pending_actions: Rc<RefCell<Vec<String>>>,
     pub(crate) preview: PreviewViewport,
+    router: Router,
     search_query: String,
     inspector_tab: usize,
     mobile_tab: usize,
@@ -371,7 +375,9 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError`] if parsing, lookup, knob restore, or rendering fails.
     pub fn from_router_hash(hash: &str, width: u32, height: u32) -> Result<Self, FormaError> {
-        let state = RouterState::parse_hash(hash)?;
+        let canonical = canonical_router_hash(hash)?;
+        let _ = Router::new(&canonical)?;
+        let state = RouterState::parse_hash(&canonical)?;
         let catalog = DefaultCatalog::new();
         let entry =
             catalog
@@ -440,6 +446,14 @@ impl WorkbenchApp {
         sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
         let _ = shell_engine.tick(&shell_graph, shell_mounted.root)?;
 
+        let initial_hash = RouterState::capture(
+            preview.active_case().id.clone(),
+            preview.knobs(),
+            preview.addons(),
+        )
+        .to_hash();
+        let router = Router::new(&initial_hash)?;
+
         let mut app = Self {
             catalog,
             shell_graph,
@@ -448,6 +462,7 @@ impl WorkbenchApp {
             shell_listeners: Vec::new(),
             pending_actions: Rc::new(RefCell::new(Vec::new())),
             preview,
+            router,
             search_query: String::new(),
             inspector_tab: 0,
             mobile_tab: 0,
@@ -498,6 +513,71 @@ impl WorkbenchApp {
         )
     }
 
+    /// Borrow the framework navigation router owning stack, validation, and back history.
+    #[must_use]
+    pub const fn router(&self) -> &Router {
+        &self.router
+    }
+
+    /// Navigate to a hash route, validating syntax, control chars, and story existence before
+    /// mutating live workbench state or router history.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the route is malformed, unknown, or fails to restore.
+    pub fn navigate_hash(&mut self, hash: &str) -> Result<NavigationOutcome, FormaError> {
+        let canonical = canonical_router_hash(hash)?;
+        let state = RouterState::parse_hash(&canonical)?;
+        let entry = self.catalog.find(&state.case_id).cloned().ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("unknown story `{}`", state.case_id),
+            }
+        })?;
+        self.preview.load_case(entry)?;
+        self.preview.apply_addons(state.addons)?;
+        self.preview.apply_encoded_knobs(&state.knobs)?;
+        let outcome = self.router.push(&canonical)?;
+        self.sync_shell()?;
+        Ok(outcome)
+    }
+
+    /// Pop the previous story route from the navigation router.
+    ///
+    /// Pre-validates `RouterState::parse_hash` and `catalog.find(&state.case_id)` before calling
+    /// `router.pop()`, guaranteeing a failed lookup never mutates the stack.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the previous route cannot be parsed or restored.
+    pub fn navigate_back(&mut self) -> Result<bool, FormaError> {
+        let entries = self.router.to_entries();
+        if entries.len() <= 1 {
+            return Ok(false);
+        }
+        let prev_route = entries[entries.len() - 2].clone();
+        let state = RouterState::parse_hash(&prev_route)?;
+        let entry = self.catalog.find(&state.case_id).cloned().ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("unknown story `{}`", state.case_id),
+            }
+        })?;
+        let current_before = self.router.current_route();
+        match self.router.pop()? {
+            NavigationOutcome::Popped { .. } => {
+                let restore = (|| -> Result<(), FormaError> {
+                    self.preview.load_case(entry)?;
+                    self.preview.apply_addons(state.addons)?;
+                    self.preview.apply_encoded_knobs(&state.knobs)?;
+                    self.sync_shell()
+                })();
+                if let Err(err) = restore {
+                    let _ = self.router.push(&current_before);
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Serialize current router state as a URL hash string.
     #[must_use]
     pub fn router_hash(&self) -> String {
@@ -535,6 +615,7 @@ impl WorkbenchApp {
             width: self.width as f32,
             height: self.height as f32,
         })?;
+        self.shell_engine.set_scale_factor(scale)?;
         self.scale_factor = scale;
         self.physical_size = physical_size;
         self.shell_engine
@@ -585,6 +666,7 @@ impl WorkbenchApp {
             width: logical_w as f32,
             height: logical_h as f32,
         })?;
+        self.shell_engine.set_scale_factor(scale)?;
         // Derive per-axis scale from rounded logical dp so pixels fill the buffer edge-to-edge.
         let scale_x = (f64::from(pw) / f64::from(logical_w)) as f32;
         let scale_y = (f64::from(ph) / f64::from(logical_h)) as f32;
@@ -777,6 +859,8 @@ impl WorkbenchApp {
                     reason: format!("unknown story `{case_id}`"),
                 })?;
         self.preview.load_case(entry)?;
+        let next = self.router_state().to_hash();
+        let _ = self.router.push(&next)?;
         self.sync_shell()
     }
 
@@ -1067,15 +1151,31 @@ impl WorkbenchApp {
     /// # Errors
     /// Returns [`FormaError`] if ticking fails.
     pub fn dispatch_shell_inputs(&mut self, inputs: &[EngineInput]) -> Result<(), FormaError> {
-        if inputs.is_empty() {
+        self.dispatch_shell_frame_inputs(inputs, &[])
+    }
+
+    /// Forward legacy and non-legacy extended inputs into the workbench in a single P0–P7 tick.
+    ///
+    /// Callers bridging Web queues should strip `EventType::Wheel` from `inputs` via
+    /// `forma_platform::web::filter_frame_inputs` so `ExtendedEngineInput::Scroll` never scrolls twice.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or preview forwarding fails.
+    pub fn dispatch_shell_frame_inputs(
+        &mut self,
+        inputs: &[EngineInput],
+        extended: &[ExtendedEngineInput],
+    ) -> Result<(), FormaError> {
+        if inputs.is_empty() && extended.is_empty() {
             return Ok(());
         }
         self.pending_actions.borrow_mut().clear();
         let preview_rect = self.preview_frame_world_rect();
-        let _ = self.shell_engine.tick_with_inputs(
+        let _ = self.shell_engine.tick_with_extended_inputs(
             &self.shell_graph,
             self.shell_mounted.root,
             inputs,
+            extended,
         )?;
         let fired: Vec<String> = self.pending_actions.borrow_mut().drain(..).collect();
 
@@ -1572,9 +1672,31 @@ impl WorkbenchApp {
         let _ = self
             .shell_engine
             .tick(&self.shell_graph, self.shell_mounted.root)?;
+        let next_route = self.router_state().to_hash();
+        if next_route != self.router.current_route() {
+            let _ = self.router.replace(&next_route)?;
+        }
         self.rebind_shell_actions();
         Ok(())
     }
+}
+
+fn canonical_router_hash(hash: &str) -> Result<String, FormaError> {
+    if hash.chars().any(char::is_control) {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("route contains control characters"),
+        });
+    }
+    let trimmed = hash.trim();
+    if trimmed.is_empty() || trimmed == "#" {
+        return normalize_route(trimmed);
+    }
+    let candidate = if trimmed.starts_with('#') {
+        trimmed.to_owned()
+    } else {
+        format!("#{}", trimmed.trim_start_matches('?'))
+    };
+    normalize_route(&candidate)
 }
 
 struct ShellRenderCtx<'a> {
