@@ -62,6 +62,66 @@ impl CancellationToken {
     }
 }
 
+/// 计算任务执行状态(供 [`JobHandle`] 查询与阻塞等待)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobStatus {
+    /// 排队中或正在执行。
+    Pending,
+    /// 正常完成。
+    Completed,
+    /// 在排队期或执行中取消。
+    Cancelled,
+    /// 工作线程捕获到任务 panic 或失败。
+    Failed(FormaError),
+}
+
+#[derive(Debug)]
+struct JobOutcome {
+    status: Mutex<JobStatus>,
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    cond: Condvar,
+}
+
+impl JobOutcome {
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(JobStatus::Pending),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn status(&self) -> JobStatus {
+        lock_unpoison(&self.status).clone()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    fn finish(&self, status: JobStatus) {
+        let mut guard = lock_unpoison(&self.status);
+        *guard = status;
+        drop(guard);
+        self.cond.notify_all();
+    }
+
+    fn wait(&self) -> JobStatus {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.status()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            let mut guard = lock_unpoison(&self.status);
+            while matches!(*guard, JobStatus::Pending) {
+                guard = self
+                    .cond
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            guard.clone()
+        }
+    }
+}
+
 /// 已提交任务的句柄(含代际号与取消令牌)。
 #[derive(Clone, Debug)]
 pub struct JobHandle {
@@ -71,12 +131,31 @@ pub struct JobHandle {
     pub epoch: u64,
     /// 协作式取消令牌。
     pub token: CancellationToken,
+    outcome: Arc<JobOutcome>,
 }
 
 impl JobHandle {
     /// 请求取消该任务。
     pub fn cancel(&self) {
         self.token.cancel();
+    }
+    /// 查询当前任务状态(非阻塞,返回拥有副本)。
+    #[must_use]
+    pub fn status(&self) -> JobStatus {
+        self.outcome.status()
+    }
+    /// 若任务失败(例如工作线程捕获到 panic),返回对应 [`FormaError`]。
+    #[must_use]
+    pub fn error(&self) -> Option<FormaError> {
+        match self.status() {
+            JobStatus::Failed(err) => Some(err),
+            JobStatus::Pending | JobStatus::Completed | JobStatus::Cancelled => None,
+        }
+    }
+    /// 阻塞等待任务到达终态并唤醒等待者;无 `atomics` 的 `wasm32` 退化为瞬时查询。
+    #[must_use]
+    pub fn wait(&self) -> JobStatus {
+        self.outcome.wait()
     }
 }
 
@@ -110,6 +189,15 @@ pub enum ComputeEvent<T> {
         /// 任务代际。
         epoch: u64,
     },
+    /// 任务执行失败(例如工作线程捕获到 panic)。
+    Failed {
+        /// 任务 ID。
+        id: JobId,
+        /// 任务代际。
+        epoch: u64,
+        /// 结构化失败原因。
+        error: FormaError,
+    },
 }
 
 impl<T> ComputeEvent<T> {
@@ -117,9 +205,10 @@ impl<T> ComputeEvent<T> {
     #[must_use]
     pub const fn id(&self) -> JobId {
         match self {
-            Self::Progress { id, .. } | Self::Completed { id, .. } | Self::Cancelled { id, .. } => {
-                *id
-            }
+            Self::Progress { id, .. }
+            | Self::Completed { id, .. }
+            | Self::Cancelled { id, .. }
+            | Self::Failed { id, .. } => *id,
         }
     }
     /// 返回事件所属代际号。
@@ -128,7 +217,8 @@ impl<T> ComputeEvent<T> {
         match self {
             Self::Progress { epoch, .. }
             | Self::Completed { epoch, .. }
-            | Self::Cancelled { epoch, .. } => *epoch,
+            | Self::Cancelled { epoch, .. }
+            | Self::Failed { epoch, .. } => *epoch,
         }
     }
 }
@@ -152,6 +242,8 @@ const WORKER_SPAWN_UNAVAILABLE: &str = "worker-spawn-unavailable";
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type CancelHook = Box<dyn FnOnce() + Send + 'static>;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+type PanicHook = Box<dyn FnOnce(FormaError) + Send + 'static>;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 type JobTask = Box<dyn FnOnce(&CancellationToken) + Send + 'static>;
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
@@ -159,6 +251,19 @@ struct QueuedJob {
     token: CancellationToken,
     run: JobTask,
     on_cancel: Option<CancelHook>,
+    on_panic: Option<PanicHook>,
+    outcome: Arc<JobOutcome>,
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::from("non-string panic payload")
+    }
 }
 
 #[derive(Default)]
@@ -306,7 +411,7 @@ impl ComputePool {
         epoch: u64,
         task: impl FnOnce(&CancellationToken) + Send + 'static,
     ) -> Result<JobHandle, FormaError> {
-        self.try_submit_internal(priority, epoch, move |_, tok| task(tok), None)
+        self.try_submit_internal(priority, epoch, move |_, tok| task(tok), None, None)
     }
 
     fn try_submit_internal(
@@ -315,6 +420,7 @@ impl ComputePool {
         epoch: u64,
         task: impl FnOnce(JobId, &CancellationToken) + Send + 'static,
         on_cancel: Option<Box<dyn FnOnce(JobId) + Send + 'static>>,
+        on_panic: Option<Box<dyn FnOnce(JobId, FormaError) + Send + 'static>>,
     ) -> Result<JobHandle, FormaError> {
         if self.workers.is_empty() {
             return Err(capability_denied(
@@ -324,7 +430,7 @@ impl ComputePool {
         }
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            let _ = (priority, epoch, task, on_cancel);
+            let _ = (priority, epoch, task, on_cancel, on_panic);
             Err(capability_denied(
                 COMPUTE_POOL_EXTENSION,
                 "worker-spawn-unavailable: wasm-threads-unavailable",
@@ -334,10 +440,13 @@ impl ComputePool {
         {
             let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
             let token = CancellationToken::new();
+            let outcome = Arc::new(JobOutcome::new());
             let job = QueuedJob {
                 token: token.clone(),
                 run: Box::new(move |tok| task(id, tok)),
                 on_cancel: on_cancel.map(|f| -> CancelHook { Box::new(move || f(id)) }),
+                on_panic: on_panic.map(|f| -> PanicHook { Box::new(move |err| f(id, err)) }),
+                outcome: Arc::clone(&outcome),
             };
             let mut queues = lock_unpoison(&self.shared.queues);
             if queues.shutdown {
@@ -357,7 +466,12 @@ impl ComputePool {
             }
             drop(queues);
             self.shared.cond.notify_one();
-            Ok(JobHandle { id, epoch, token })
+            Ok(JobHandle {
+                id,
+                epoch,
+                token,
+                outcome,
+            })
         }
     }
 }
@@ -392,16 +506,41 @@ fn worker_loop(shared: Arc<PoolShared>) {
             queues.pop_highest()
         };
         let Some(job) = job else { continue };
-        if job.token.is_cancelled() {
-            if let Some(on_cancel) = job.on_cancel {
-                on_cancel();
+        let QueuedJob {
+            token,
+            run,
+            on_cancel,
+            on_panic,
+            outcome,
+        } = job;
+        if token.is_cancelled() {
+            if let Some(cancel) = on_cancel {
+                cancel();
             }
+            outcome.finish(JobStatus::Cancelled);
             continue;
         }
-        // 隔离任务 panic,避免单个异常计算任务杀死工作线程导致池永久缩容。
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (job.run)(&job.token);
-        }));
+        // 隔离任务 panic,先通知事件桥/AsyncSignal 再唤醒句柄等待者,确保 worker 存活并继续服务后续任务。
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&token))) {
+            Ok(()) => {
+                let terminal = if token.is_cancelled() {
+                    JobStatus::Cancelled
+                } else {
+                    JobStatus::Completed
+                };
+                outcome.finish(terminal);
+            }
+            Err(payload) => {
+                let summary = panic_payload_message(&*payload);
+                let err = FormaError::InvalidOperation {
+                    reason: format!("compute worker panicked: {summary}"),
+                };
+                if let Some(notify_panic) = on_panic {
+                    notify_panic(err.clone());
+                }
+                outcome.finish(JobStatus::Failed(err));
+            }
+        }
     }
 }
 
@@ -461,11 +600,19 @@ impl<T: Send + 'static> ComputeBridge<T> {
     ) -> Result<JobHandle, FormaError> {
         let (ev_run, sig_run) = (Arc::clone(&self.events), self.signal.clone());
         let (ev_can, sig_can) = (Arc::clone(&self.events), self.signal.clone());
+        let (ev_pan, sig_pan) = (Arc::clone(&self.events), self.signal.clone());
         let on_cancel = Box::new(move |id| {
             push_and_notify(
                 &ev_can,
                 sig_can.as_ref(),
                 ComputeEvent::Cancelled { id, epoch },
+            );
+        });
+        let on_panic = Box::new(move |id, error| {
+            push_and_notify(
+                &ev_pan,
+                sig_pan.as_ref(),
+                ComputeEvent::Failed { id, epoch, error },
             );
         });
         pool.try_submit_internal(
@@ -491,6 +638,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 push_and_notify(&ev_run, sig_run.as_ref(), ev);
             },
             Some(on_cancel),
+            Some(on_panic),
         )
     }
 
@@ -546,14 +694,16 @@ impl<T: Send + 'static> ComputeBridge<T> {
 
         while let Some(ev) = pending.pop_front() {
             let finished_id = match &ev {
-                ComputeEvent::Completed { id, .. } | ComputeEvent::Cancelled { id, .. } => {
-                    Some(*id)
-                }
+                ComputeEvent::Completed { id, .. }
+                | ComputeEvent::Cancelled { id, .. }
+                | ComputeEvent::Failed { id, .. } => Some(*id),
                 ComputeEvent::Progress { .. } => None,
             };
             let completed_id = match &ev {
                 ComputeEvent::Completed { id, .. } => Some(*id),
-                ComputeEvent::Progress { .. } | ComputeEvent::Cancelled { .. } => None,
+                ComputeEvent::Progress { .. }
+                | ComputeEvent::Cancelled { .. }
+                | ComputeEvent::Failed { .. } => None,
             };
             let stale_epoch = ev.epoch() != self.current_epoch;
             let stale_same_epoch = self
@@ -909,13 +1059,19 @@ mod tests {
         drop(pool);
 
         let mut values = Vec::new();
-        let report = bridge.drain_budgeted(10_000_000, |ev| {
-            if let ComputeEvent::Completed { value, .. } = ev {
-                values.push(value);
-            }
+        let mut failures = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| match ev {
+            ComputeEvent::Completed { value, .. } => values.push(value),
+            ComputeEvent::Failed { error, .. } => failures.push(error),
+            _ => {}
         });
-        assert_eq!(report.committed, 1);
+        assert_eq!(report.committed, 2);
         assert_eq!(values, vec![42]);
+        assert!(matches!(
+            failures.as_slice(),
+            [FormaError::InvalidOperation { reason }] if reason.contains("boom from worker task")
+        ));
+        assert!(bridge.active.is_empty());
     }
 
     #[test]
@@ -1042,6 +1198,102 @@ mod tests {
                 ref extension,
                 ref reason
             } if extension == "compute-pool" && reason.contains("worker-spawn-unavailable")
+        ));
+    }
+
+    #[test]
+    fn compute_pool_propagates_worker_panic_and_keeps_serving() {
+        // 1) Direct ComputePool: String panic payload & subsequent healthy job.
+        let pool = ComputePool::new(1, 4).unwrap();
+        let panicked = pool
+            .try_submit(TaskPriority::Interactive, 0, |_| {
+                panic!("worker-boom-{}", 7);
+            })
+            .unwrap();
+        let ok = pool.try_submit(TaskPriority::Normal, 0, |_| {}).unwrap();
+        match panicked.wait() {
+            JobStatus::Failed(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("worker-boom-7"),
+                    "expected panic summary to contain worker-boom-7, got {reason}"
+                );
+            }
+            other => panic!("expected JobStatus::Failed(InvalidOperation), got {other:?}"),
+        }
+        assert!(matches!(
+            panicked.error(),
+            Some(FormaError::InvalidOperation { reason }) if reason.contains("worker-boom-7")
+        ));
+        assert_eq!(ok.wait(), JobStatus::Completed);
+        assert_eq!(ok.error(), None);
+
+        // 2) Direct ComputePool: non-string panic payload.
+        let non_str = pool
+            .try_submit(TaskPriority::Interactive, 0, |_| {
+                std::panic::panic_any(123u32);
+            })
+            .unwrap();
+        match non_str.wait() {
+            JobStatus::Failed(FormaError::InvalidOperation { reason }) => {
+                assert!(
+                    reason.contains("non-string panic payload"),
+                    "expected non-string panic summary, got {reason}"
+                );
+            }
+            other => panic!("expected JobStatus::Failed(InvalidOperation), got {other:?}"),
+        }
+        drop(pool);
+
+        // 3) ComputeBridge + AsyncSignal + Reactor: panic wakes reactor, emits Progress -> Failed -> Completed, clears active.
+        let mut reactor = Reactor::new(CondvarWaiter::new(), ReactorConfig::default());
+        let wake_hits = Arc::new(AtomicU64::new(0));
+        let hits = Arc::clone(&wake_hits);
+        let signal = reactor.create_async_signal(move || {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        let pool = ComputePool::new(1, 4).unwrap();
+        let mut bridge = ComputeBridge::<u32>::new(Some(signal));
+        let bridge_pan = bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, progress| {
+                progress(50, "half".into());
+                panic!("bridge-boom");
+            })
+            .unwrap();
+        let ok_handle = bridge
+            .submit_on(&pool, TaskPriority::Normal, |_, _| 99)
+            .unwrap();
+        let start = Instant::now();
+        let timer_id = reactor.timers_mut().schedule_once(2_000_000_000, 1);
+        let _ = reactor.run_once(0, 0, None);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = reactor.timers_mut().cancel(timer_id);
+        let _ = reactor.run_once(0, 0, Some(0));
+        let _ = bridge_pan.wait();
+        let _ = ok_handle.wait();
+        assert!(wake_hits.load(Ordering::Relaxed) >= 1);
+
+        let mut events = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| events.push(ev));
+        assert_eq!(report.committed, 3);
+        assert!(bridge.active.is_empty());
+        assert!(matches!(
+            events[0],
+            ComputeEvent::Progress {
+                percent: 50,
+                ref message,
+                ..
+            } if message == "half"
+        ));
+        assert!(matches!(
+            events[1],
+            ComputeEvent::Failed {
+                error: FormaError::InvalidOperation { ref reason },
+                ..
+            } if reason.contains("bridge-boom")
+        ));
+        assert!(matches!(
+            events[2],
+            ComputeEvent::Completed { value: 99, .. }
         ));
     }
 }

@@ -2610,9 +2610,9 @@ mod tests {
     fn gpu_backend_allocated_bytes_reports_live_vram() {
         use forma_kernel::RenderBackend;
 
-        if !super::gpu_available() {
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "gpu_backend_allocated_bytes_reports_live_vram",
+        );
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
         // Static zero-initialized 32 B `blit_ubo` is allocated once in `DualKawasePipelines::new`.
         assert_eq!(gpu.allocated_bytes(), 32);
@@ -2645,10 +2645,8 @@ mod tests {
     fn video_texture_zero_cpu_readback() {
         use forma_kernel::{NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend};
 
-        if !super::gpu_available() {
-            eprintln!("PENDING-HARDWARE-GPU: skipping video_texture_zero_cpu_readback");
-            return;
-        }
+        let _adapter =
+            crate::common::assert_gpu_adapter_available("video_texture_zero_cpu_readback");
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
         let ext_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("external-video-test"),
@@ -2737,12 +2735,9 @@ mod tests {
             Affine2D, RecordedSceneFrame, Rect, RenderBackend, RoundedClip, SceneItem,
         };
 
-        if !super::gpu_available() {
-            eprintln!(
-                "PENDING-HARDWARE-GPU: skipping three_blurs_including_nested_encode_in_single_command_encoder"
-            );
-            return;
-        }
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "three_blurs_including_nested_encode_in_single_command_encoder",
+        );
         let mut bg_items = Vec::new();
         // High-contrast 8x8 checkerboard across the entire 256x256 canvas, including behind nested PushLayer.
         for row in 0..32u32 {

@@ -42,7 +42,7 @@ pub use command::{
 };
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
-    TaskPriority,
+    JobStatus, TaskPriority,
 };
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
