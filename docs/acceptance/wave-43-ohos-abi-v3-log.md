@@ -6,21 +6,21 @@
   - Task 1: `429598c` (`feat(ohos): bump C-ABI to v3 with appearance, rich a11y/IME, and NodeContent hooks`)
   - Task 2: `d70349c` (`feat(ohos): route SceneDirect through OH_Vulkan probe with honest CPU fallback`)
   - Task 3: `eacf362` (`fix(ohos): establish real FFI panic boundary within 2.5 MB stripped size budget`)
-  - Task 4: this commit (`feat(ohos-pc): add multi-window createWindow contract and Wave 43 gate log`)
+  - Task 4: `c1f9608` (`feat(ohos-pc): add multi-window createWindow contract and Wave 43 gate log`)
 - **Host OS / Toolchain:** macOS (arm64), `rustc 1.99.1 (58cf8f9c3 2026-10-13)`
-- **Linux Container:** `PENDING-STEP6-GATE` (`docker.io/library/rust:1.99-trixie` / `localhost/forma-wayland-vm:trixie` via Podman)
+- **Linux Container:** `localhost/forma-wayland-vm:trixie` (`--offline --locked -j 1`) via Podman
 - **Search Tool Note:** `rg` (ripgrep) is not installed on the local macOS host; `git grep -n` / `grep -rnE` were used as local equivalents.
 
 ## `SPEC-V5-02` AC1–AC6 Tracking Table
 
 | AC | Criterion | Evidence / Commit | Task 4 Local Status | Final Dual-OS / Hardware Status |
 | --- | --- | --- | --- | --- |
-| **AC1** | `forma_ohos_abi_version() == 3`, version `2` rejected with `FORMA_OHOS_ERR_ABI_MISMATCH = -10`, zero `NEEDS-ABI-V3` hits | Task 1 (`429598c`): `capi_exports_abi_version_three_and_rejects_v2` PASS (`17/17` in `forma-ohos-napi`); `! git grep -n 'NEEDS-ABI-V3' crates/forma-platform/src/harmonyos/ bindings/forma-ohos-napi/` -> `NEEDS_ABI_V3_CLEAN` | **PASS** (verified locally) | `PENDING-STEP6-GATE` |
-| **AC2** | `forma_ohos_session_get_ax_snapshot_v3` round-trip (`live_region`, `relations`, `agent_actions`, `states` bits `0..=13`) and IME v3 validation | Task 1 (`429598c`): `capi_get_ax_snapshot_v3_handles_null_short_buf_and_roundtrips_rich_fields`, `capi_ime_commit_v3_validates_utf8_sentinels_and_updates_caret_selection`, `ime_commit_v3_validates_byte_boundaries_and_sentinels` PASS | **PASS** (from `429598c`) | `PENDING-STEP6-GATE` |
-| **AC3** | `SceneDirect` probe-driven dispatch accepted when Vulkan probe succeeds; honest CPU fallback when unavailable | Task 2 (`d70349c`): `stage.rs` 5 cross-platform TDD tests + `surface.rs` 3 OHOS hook tests (`32/32` `forma-platform --lib harmonyos`). Spec updated honestly: `OhosNativeWindow` `wgpu` swapchain is not yet implemented (`crates/forma-render/src/gpu_window.rs:1070-1076`, `bindings/forma-ohos-napi` uses `features = ["cpu"]`). | **PASS** (dispatch contract) | `PENDING-HARDWARE-OHOS` (swapchain) / `PENDING-STEP6-GATE` |
-| **AC4** | Panic boundary decision (`unwind` vs `abort`) with stripped `libforma_ohos_napi.so <= 2,500,000 B` | Task 3 (`eacf362`): **Branch B (`abort`)** selected empirically — `unwind` was `2,961,960 B` (`+461,960 B` OVER budget); `abort` is `2,376,664 B` (`123,336 B` headroom). Zero `catch_unwind`/`AssertUnwindSafe`/`ERR_PANIC` in `bindings/forma-ohos-napi/src/`; `clippy::panic = "deny"`; `18/18` `forma-ohos-napi` tests PASS; `25` exported symbols (`-6` retired). | **PASS** (from `eacf362`) | `PENDING-STEP6-GATE` |
-| **AC5** | `EntryAbility.ets` (and synced `scripts/build-ohos-host.sh` `EntryAbility.js`) contain `window.createWindow`; `harmonyos::desktop_2in1` verifies PC multi-window create/close and `Mobile` rejection | Task 4: `cargo test -p forma-platform harmonyos::desktop_2in1` -> `5 passed; 0 failed` (preserving both `scripts/test-ohos-hap.sh:1037-1038` test names verbatim); `grep -q 'window.createWindow' EntryAbility.ets` PASS; `scripts/build-ohos-host.sh` `EntryAbility.js` contains `window.createWindow` and compiles with `es2abc --module --target-api-version 12` (`446` lines, `16,304 B` `.abc`). | **PASS** (local) | `PENDING-HARDWARE-OHOS` (runtime `createWindow`) / `PENDING-STEP6-GATE` |
-| **AC6** | Dual-OS Wave Exit Gate + `aarch64-unknown-linux-ohos` cross-compile + `arch-lint` + `codegen-ir --check` + `AGENTS.md <= 3000` chars + `forma-kernel < 15000` LOC | Local metrics measured in Task 4: `AGENTS.md` = `2,841 <= 3,000` chars; `forma-kernel` = `11,143 < 15,000` LOC; `cargo check -p forma-platform --target aarch64-unknown-linux-ohos` exit `0` (1 pre-existing warning in `hybrid.rs:16`); `cargo fmt --all --check` exit `0`; `cargo clippy -p forma-platform --all-targets -- -D warnings` exit `0`. | **PARTIAL** (Task 4 subset) | `PENDING-STEP6-GATE` |
+| **AC1** | `forma_ohos_abi_version() == 3`, version `2` rejected with `FORMA_OHOS_ERR_ABI_MISMATCH = -10`, zero `NEEDS-ABI-V3` hits | Task 1 (`429598c`): `capi_exports_abi_version_three_and_rejects_v2` PASS (`17/17` in `forma-ohos-napi`); `! git grep -n 'NEEDS-ABI-V3' crates/forma-platform/src/harmonyos/ bindings/forma-ohos-napi/` -> `NEEDS_ABI_V3_CLEAN` | **PASS** (verified locally) | **PASS** (Dual-OS: macOS `1,707 passed`, `forma-ohos-napi` `18/18`, `NEEDS-ABI-V3` 0 hits; Podman Linux `1,666 passed`) |
+| **AC2** | `forma_ohos_session_get_ax_snapshot_v3` round-trip (`live_region`, `relations`, `agent_actions`, `states` bits `0..=13`) and IME v3 validation | Task 1 (`429598c`): `capi_get_ax_snapshot_v3_handles_null_short_buf_and_roundtrips_rich_fields`, `capi_ime_commit_v3_validates_utf8_sentinels_and_updates_caret_selection`, `ime_commit_v3_validates_byte_boundaries_and_sentinels` PASS | **PASS** (from `429598c`) | **PASS** (Dual-OS: macOS `1,707 passed`, `forma-ohos-napi` `18/18`; Podman Linux `1,666 passed`) |
+| **AC3** | `SceneDirect` probe-driven dispatch accepted when Vulkan probe succeeds; honest CPU fallback when unavailable | Task 2 (`d70349c`): `stage.rs` 5 cross-platform TDD tests verified in the macOS `32/32` `forma-platform --lib harmonyos` run; the 3 `#[cfg(all(test, target_os = "linux", target_env = "ohos"))]` `surface.rs` tests are **written but uncompiled/unrun on OHOS** until pre-existing `surface.rs:1424` (`OhosFormFactor -> HarmonyFormFactor`) is fixed. Spec updated honestly: `OhosNativeWindow` `wgpu` swapchain is not yet implemented (`crates/forma-render/src/gpu_window.rs:1070-1076`, `bindings/forma-ohos-napi` uses `features = ["cpu"]`). | **PASS** (dispatch contract) | **PASS** (Dual-OS `stage.rs` dispatch contract: macOS `32/32`, `1,707 passed`; Podman Linux `1,666 passed`); `PENDING-HARDWARE-OHOS` (swapchain & 3 `surface.rs` OHOS tests blocked on `surface.rs:1424`) |
+| **AC4** | Panic boundary decision (`unwind` vs `abort`) with stripped `libforma_ohos_napi.so <= 2,500,000 B` | Task 3 (`eacf362`): **Branch B (`abort`)** selected empirically — `unwind` was `2,961,960 B` (`+461,960 B` OVER budget); `abort` is `2,376,664 B` (`123,336 B` headroom). Zero `catch_unwind`/`AssertUnwindSafe`/`ERR_PANIC` in `bindings/forma-ohos-napi/src/`; `clippy::panic = "deny"`; `18/18` `forma-ohos-napi` tests PASS; `25` exported symbols (`-6` retired). | **PASS** (from `eacf362`) | **PASS** (Dual-OS: `forma-ohos-napi` `18 passed; 0 failed` + clippy `-D warnings` PASS; macOS `1,707 passed`; Podman Linux `1,666 passed`) |
+| **AC5** | `EntryAbility.ets` (and synced `scripts/build-ohos-host.sh` `EntryAbility.js`) contain `window.createWindow`; `harmonyos::desktop_2in1` verifies PC multi-window create/close and `Mobile` rejection | Task 4 (`c1f9608`): `cargo test -p forma-platform harmonyos::desktop_2in1` -> `5 passed; 0 failed` (preserving both `scripts/test-ohos-hap.sh:1037-1038` test names verbatim); `grep -q 'window.createWindow' EntryAbility.ets` PASS; `scripts/build-ohos-host.sh` `EntryAbility.js` contains `window.createWindow` and compiles with `es2abc --module --target-api-version 12` (`446` lines, `16,304 B` `.abc`). | **PASS** (local) | **PASS** (Dual-OS contract & `window.createWindow` present: macOS `1,707 passed`; Podman Linux `1,666 passed`); `PENDING-HARDWARE-OHOS` (runtime `createWindow`) |
+| **AC6** | Dual-OS Wave Exit Gate + `aarch64-unknown-linux-ohos` cross-compile + `arch-lint` + `codegen-ir --check` + `AGENTS.md <= 3000` chars + `forma-kernel < 15000` LOC | Local metrics measured in Task 4 (`c1f9608`) and verified in Dual-OS Exit Gate: `AGENTS.md` = `2,841 <= 3,000` chars; `forma-kernel` = `11,143 < 15,000` LOC; `aarch64-unknown-linux-ohos`, `x86_64-pc-windows-gnu`, `wasm32` checks PASS; `forma-kernel --no-default-features` build PASS; `arch-lint` `clean (11 crates checked, 0 violations)`; `codegen-ir --check` `OK`; `SAFETY_AUDIT` `total_prod_unsafe=523 missing=0`. | **PASS** (Dual-OS Exit Gate stamped) | **PASS** (Dual-OS Exit Gate stamped below); `PENDING-CI-REMOTE` |
 
 ## Task 3 Empirical `.so` Size Comparison (`HEAD` `d70349c` -> `eacf362`)
 
@@ -66,21 +66,24 @@ cargo check -p forma-platform --target aarch64-unknown-linux-ohos -> exit 0 (1 p
 
 *(Exact final `desktop_2in1` test, `clippy`, and `fmt` outputs recorded in Wave 43 Task 4 report after rustfmt.)*
 
-## Dual-OS Wave Exit Gate (`PENDING-STEP6-GATE`)
+## Dual-OS Wave Exit Gate (Stamped)
 
-- **FinalBranchReviewer (`4564007..HEAD`):** `PENDING-STEP6-GATE`
-- **macOS (`rustc 1.99.1`):**
-  - `cargo fmt --all --check`: `PENDING-STEP6-GATE`
-  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: `PENDING-STEP6-GATE`
-  - `cargo test --workspace`: `PENDING-STEP6-GATE`
-  - `cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml`: `PENDING-STEP6-GATE` (`18/18` verified in Task 3 `eacf362`)
-  - `cargo build -p forma-kernel --no-default-features`: `PENDING-STEP6-GATE`
-  - `cargo build -p forma-platform --target wasm32-unknown-unknown`: `PENDING-STEP6-GATE`
-  - `cargo check -p forma-platform --target aarch64-unknown-linux-ohos`: PASS in Task 4 (1 pre-existing warning: `hybrid.rs:16`)
-  - `cargo run -q -p forma-cli -- arch-lint`: `PENDING-STEP6-GATE` (`clean`, 11 crates in Task 3 `eacf362`)
-  - `cargo run -q -p forma-cli -- codegen-ir --check`: `PENDING-STEP6-GATE`
+- **W43 FinalBranchReviewer (`4564007..c1f9608`):** `APPROVE` (0 Critical, 1 tracked non-blocking Important: `EntryAbility` `setAppearance` forwarding for Wave 44).
+- **macOS (`rustc 1.99.1`, `task-2969`, exit `0`):**
+  - `cargo fmt --all --check`: PASS
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: PASS
+  - `cargo test --workspace`: **`1,707 passed; 0 failed; 2 ignored`** (62 suites)
+  - `cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml`: **`18 passed; 0 failed`** + clippy `-D warnings` PASS
+  - Cross-target checks (`aarch64-unknown-linux-ohos`, `x86_64-pc-windows-gnu`, `wasm32`): PASS
+  - `cargo build -p forma-kernel --no-default-features`: PASS
+  - `cargo run -q -p forma-cli -- arch-lint`: `clean (11 crates checked, 0 violations)`
+  - `cargo run -q -p forma-cli -- codegen-ir --check`: `OK`
   - `AGENTS.md`: `2,841 <= 3,000` chars; `forma-kernel`: `11,143 < 15,000` LOC
-- **Podman Linux (`docker.io/library/rust:1.99-trixie` / `localhost/forma-wayland-vm:trixie`):**
-  - `cargo test --workspace`: `PENDING-STEP6-GATE`
-  - `cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml`: `PENDING-STEP6-GATE`
-  - Feature checks (`linux-x11`, `linux-wayland,fbdev`, `linux-atspi`, `linux-portal`, `gtk-ffi`): `PENDING-STEP6-GATE`
+  - `NEEDS-ABI-V3`: 0 hits; `window.createWindow` present
+  - `SAFETY_AUDIT`: **`total_prod_unsafe=523 missing=0`**
+- **Podman Linux (`localhost/forma-wayland-vm:trixie`, `--offline --locked -j 1`, `task-2970`, exit `0`):**
+  - `cargo test --workspace`: **`1,666 passed; 0 failed; 2 ignored`** (62 suites)
+  - Feature checks (`linux-x11`, `linux-wayland,fbdev`, `linux-atspi`, `linux-portal`): ALL PASS
+- **Pending Remote / Hardware Gates (Explicitly Retained):**
+  - `PENDING-HARDWARE-OHOS`: `OhosNativeWindow` `wgpu` swapchain, runtime `window.createWindow` / `SYSTEM_FLOAT_WINDOW` / multi-window `HostState`, 3 `surface.rs` OHOS tests (blocked on pre-existing `surface.rs:1424`), and emulator `--sign-and-test`.
+  - `PENDING-CI-REMOTE`: remote CI runners (e.g., Ubuntu `gtk-ffi` and nightly Miri/ASan).
