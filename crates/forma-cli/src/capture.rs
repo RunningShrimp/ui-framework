@@ -1672,6 +1672,72 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     })
 }
 
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn entry_is_verified_record(entry: &Value) -> bool {
+    entry.get("status").and_then(Value::as_str) == Some("verified")
+        && entry
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| validate_relative_golden_path(p).is_ok())
+        && entry
+            .get("sha256")
+            .and_then(Value::as_str)
+            .is_some_and(is_valid_sha256_hex)
+}
+
+fn expected_entry_keys_for_platform(entry_platform: &str) -> Vec<String> {
+    if entry_platform == "web-chromium" {
+        WEB_SCENES
+            .iter()
+            .map(|scene| format!("web-chromium/web/{scene}"))
+            .collect()
+    } else if matches!(entry_platform, "ios-sim" | "android-emu") {
+        vec![format!("{entry_platform}/sim/default")]
+    } else {
+        let mut keys = Vec::with_capacity(CPU_GPU_SCENES.len() * 2);
+        for backend in ["cpu", "gpu"] {
+            for scene in CPU_GPU_SCENES {
+                keys.push(format!("{entry_platform}/{backend}/{scene}"));
+            }
+        }
+        keys
+    }
+}
+
+fn derive_platform_status(entry_platform: &str, entries: &Map<String, Value>) -> &'static str {
+    let prefix = format!("{entry_platform}/");
+    let platform_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|(k, v)| {
+            k.starts_with(&prefix)
+                || v.get("platform").and_then(Value::as_str) == Some(entry_platform)
+        })
+        .map(|(_, v)| v)
+        .collect();
+    let verified_count = platform_entries
+        .iter()
+        .filter(|v| entry_is_verified_record(v))
+        .count();
+    if verified_count == 0 {
+        return "PENDING-CI-REMOTE";
+    }
+    let all_present_verified = verified_count == platform_entries.len();
+    let all_expected_verified = expected_entry_keys_for_platform(entry_platform)
+        .iter()
+        .all(|key| entries.get(key).is_some_and(entry_is_verified_record));
+    if all_present_verified && all_expected_verified {
+        "verified"
+    } else {
+        "partial"
+    }
+}
+
 fn commit_goldens(
     goldens_dir: &Path,
     captured: &[BackendCapturedFrame],
@@ -1763,13 +1829,31 @@ fn commit_goldens(
             .remove(&entry_platform)
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        plat_obj.insert("status".into(), Value::String("verified".into()));
-        plat_obj
-            .entry("os".to_owned())
-            .or_insert_with(|| Value::String(std::env::consts::OS.to_owned()));
-        plat_obj
-            .entry("arch".to_owned())
-            .or_insert_with(|| Value::String(std::env::consts::ARCH.to_owned()));
+        let derived_status = derive_platform_status(&entry_platform, &entries);
+        plat_obj.insert("status".into(), Value::String(derived_status.to_owned()));
+        if entry_platform == "web-chromium" {
+            // Web goldens may be captured on macOS or Linux CDP runners; keep host metadata honest.
+            plat_obj.insert("os".into(), Value::String(std::env::consts::OS.to_owned()));
+            plat_obj.insert(
+                "arch".into(),
+                Value::String(std::env::consts::ARCH.to_owned()),
+            );
+            plat_obj.insert("capture_host".into(), Value::String(capture_host.clone()));
+            plat_obj
+                .entry("gpu_driver".to_owned())
+                .or_insert_with(|| Value::String("webgpu-chromium".to_owned()));
+            plat_obj.insert(
+                "runner".into(),
+                Value::String("multi-host (see entry capture_host)".into()),
+            );
+        } else {
+            plat_obj
+                .entry("os".to_owned())
+                .or_insert_with(|| Value::String(std::env::consts::OS.to_owned()));
+            plat_obj
+                .entry("arch".to_owned())
+                .or_insert_with(|| Value::String(std::env::consts::ARCH.to_owned()));
+        }
         platforms.insert(entry_platform, Value::Object(plat_obj));
     }
 
@@ -2119,22 +2203,77 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
                     ));
                     continue;
                 };
-                let status = entry
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("PENDING-CI-REMOTE");
-                let path_opt = entry.get("path").and_then(Value::as_str);
-                if status == "PENDING-CI-REMOTE" || path_opt.is_none() {
+                let status_val = entry.get("status");
+                let status = match status_val {
+                    None => {
+                        results.push(unavailable_entry(
+                            &entry_platform,
+                            frame.backend,
+                            &frame.scene,
+                            "pending-ci-remote",
+                            format!("manifest entry `{key}` missing status"),
+                        ));
+                        continue;
+                    }
+                    Some(v) => match v.as_str() {
+                        Some("PENDING-CI-REMOTE") => {
+                            results.push(unavailable_entry(
+                                &entry_platform,
+                                frame.backend,
+                                &frame.scene,
+                                "pending-ci-remote",
+                                format!("baseline `{key}` is PENDING-CI-REMOTE"),
+                            ));
+                            continue;
+                        }
+                        Some("verified") => "verified",
+                        Some(other) => {
+                            results.push(unavailable_entry(
+                                &entry_platform,
+                                frame.backend,
+                                &frame.scene,
+                                "manifest-sha-mismatch",
+                                format!("manifest entry `{key}` has non-verified status `{other}`"),
+                            ));
+                            continue;
+                        }
+                        None => {
+                            results.push(unavailable_entry(
+                                &entry_platform,
+                                frame.backend,
+                                &frame.scene,
+                                "manifest-sha-mismatch",
+                                format!("manifest entry `{key}` has non-string status"),
+                            ));
+                            continue;
+                        }
+                    },
+                };
+                let _ = status;
+                let Some(rel_str) = entry.get("path").and_then(Value::as_str) else {
                     results.push(unavailable_entry(
                         &entry_platform,
                         frame.backend,
                         &frame.scene,
-                        "pending-ci-remote",
-                        format!("baseline `{key}` is PENDING-CI-REMOTE"),
+                        "manifest-sha-mismatch",
+                        format!("verified manifest entry `{key}` missing string path"),
                     ));
                     continue;
-                }
-                let Some(rel_str) = path_opt else {
+                };
+                let Some(expected_sha) = entry
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_valid_sha256_hex(s))
+                else {
+                    results.push(unavailable_entry(
+                        &entry_platform,
+                        frame.backend,
+                        &frame.scene,
+                        "manifest-sha-mismatch",
+                        format!(
+                            "verified manifest entry `{key}` missing valid 64-char lowercase hex sha256"
+                        ),
+                    ));
                     continue;
                 };
                 let rel_path = match validate_relative_golden_path(rel_str) {
@@ -2151,12 +2290,11 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
                     }
                 };
                 let golden_path = config.goldens_dir.join(rel_path);
-                let expected_sha = entry.get("sha256").and_then(Value::as_str);
                 results.push(verify_frame_against_png(
                     &entry_platform,
                     frame,
                     &golden_path,
-                    expected_sha,
+                    Some(expected_sha),
                 ));
             }
             _ => {
@@ -3584,6 +3722,128 @@ mod tests {
         assert_eq!(sha_json["results"][0]["status"], "manifest-sha-mismatch");
         assert_eq!(sha_json["results"][0]["pass"], Value::Bool(false));
 
+        // Verified entry with sha256: null must fail closed (never silently skip SHA verification).
+        manifest["entries"]["macos-aarch64/cpu/default"]["sha256"] = Value::Null;
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let (null_sha_out, null_sha_code) = run_cli(&[
+            "capture",
+            "--check",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "default",
+            "--platform",
+            "macos-aarch64",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(null_sha_code, EXIT_GATE, "{null_sha_out}");
+        let null_sha_json: Value = serde_json::from_str(&null_sha_out).unwrap();
+        assert_eq!(
+            null_sha_json["results"][0]["status"],
+            "manifest-sha-mismatch"
+        );
+        assert_eq!(null_sha_json["results"][0]["pass"], Value::Bool(false));
+
+        // Verified entry with malformed/short sha256 must fail closed.
+        manifest["entries"]["macos-aarch64/cpu/default"]["sha256"] =
+            Value::String("deadbeef".into());
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let (bad_sha_out, bad_sha_code) = run_cli(&[
+            "capture",
+            "--check",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "default",
+            "--platform",
+            "macos-aarch64",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(bad_sha_code, EXIT_GATE, "{bad_sha_out}");
+        let bad_sha_json: Value = serde_json::from_str(&bad_sha_out).unwrap();
+        assert_eq!(
+            bad_sha_json["results"][0]["status"],
+            "manifest-sha-mismatch"
+        );
+        assert_eq!(bad_sha_json["results"][0]["pass"], Value::Bool(false));
+
+        // Restore valid disk sha256, then set unknown status with non-null path -> must fail closed!
+        let disk_png = std::fs::read(dir.join("macos-aarch64/cpu/default.png")).unwrap();
+        let valid_sha = sha256_hex(&disk_png);
+        manifest["entries"]["macos-aarch64/cpu/default"]["sha256"] = Value::String(valid_sha);
+        for bad_status in ["runner-pending", "pending", "verifed"] {
+            manifest["entries"]["macos-aarch64/cpu/default"]["status"] =
+                Value::String(bad_status.into());
+            std::fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let (unk_out, unk_code) = run_cli(&[
+                "capture",
+                "--check",
+                "--backends",
+                "cpu",
+                "--scenes",
+                "default",
+                "--platform",
+                "macos-aarch64",
+                "--goldens-dir",
+                dir_s,
+            ])
+            .unwrap();
+            assert_eq!(unk_code, EXIT_GATE, "status={bad_status}: {unk_out}");
+            let unk_json: Value = serde_json::from_str(&unk_out).unwrap();
+            assert_eq!(unk_json["overall_pass"], Value::Bool(false));
+            assert_eq!(unk_json["results"][0]["pass"], Value::Bool(false));
+            assert!(
+                matches!(
+                    unk_json["results"][0]["status"].as_str(),
+                    Some("pending-ci-remote" | "manifest-sha-mismatch")
+                ),
+                "unexpected status for `{bad_status}`: {unk_out}"
+            );
+        }
+
+        // Verified entry with path: null must fail closed.
+        manifest["entries"]["macos-aarch64/cpu/default"]["status"] =
+            Value::String("verified".into());
+        manifest["entries"]["macos-aarch64/cpu/default"]["path"] = Value::Null;
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let (np_out, np_code) = run_cli(&[
+            "capture",
+            "--check",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "default",
+            "--platform",
+            "macos-aarch64",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(np_code, EXIT_GATE, "{np_out}");
+        let np_json: Value = serde_json::from_str(&np_out).unwrap();
+        assert_eq!(np_json["results"][0]["status"], "manifest-sha-mismatch");
+        assert_eq!(np_json["results"][0]["pass"], Value::Bool(false));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3668,6 +3928,73 @@ mod tests {
         assert_eq!(
             merged["entries"]["windows-x64/cpu/default"]["path"],
             "windows-x64/cpu/default.png"
+        );
+        // Partial single-scene update must NOT mark the whole platform "verified".
+        assert_eq!(
+            merged["platforms"]["windows-x64"]["status"], "partial",
+            "partial update must not mark platform verified: {merged}"
+        );
+
+        // Full cpu+gpu coverage marks the platform "verified".
+        let mut full_frames = Vec::new();
+        for scene in CPU_GPU_SCENES {
+            let cpu_f = render_cpu_scene(scene).unwrap();
+            let mut gpu_f = cpu_f.clone();
+            gpu_f.backend = CaptureBackend::Gpu;
+            gpu_f.renderer = "vello_gpu".to_owned();
+            full_frames.push(cpu_f);
+            full_frames.push(gpu_f);
+        }
+        commit_goldens(&dir, &full_frames, "windows-x64").unwrap();
+        let full_merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            full_merged["platforms"]["windows-x64"]["status"], "verified",
+            "full cpu+gpu coverage must mark platform verified: {full_merged}"
+        );
+
+        // Updating web-chromium refreshes multi-host metadata instead of leaving stale runner.
+        let mut stale_web = full_merged;
+        stale_web["platforms"]["web-chromium"] = json!({
+            "os": "stale-os",
+            "arch": "stale-arch",
+            "runner": "macos-latest",
+            "gpu_driver": "webgpu-chromium",
+            "status": "PENDING-CI-REMOTE"
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&stale_web).unwrap(),
+        )
+        .unwrap();
+        let mut web_frame = render_cpu_scene("default").unwrap();
+        web_frame.backend = CaptureBackend::Web;
+        web_frame.renderer = "webgpu".to_owned();
+        web_frame.scene = "workbench-default".to_owned();
+        commit_goldens(&dir, &[web_frame], "linux-wayland").unwrap();
+        let web_merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            web_merged["platforms"]["web-chromium"]["status"],
+            "verified"
+        );
+        assert_eq!(
+            web_merged["platforms"]["web-chromium"]["os"],
+            std::env::consts::OS
+        );
+        assert_eq!(
+            web_merged["platforms"]["web-chromium"]["arch"],
+            std::env::consts::ARCH
+        );
+        assert_eq!(
+            web_merged["platforms"]["web-chromium"]["capture_host"],
+            host_platform_id()
+        );
+        assert_eq!(
+            web_merged["platforms"]["web-chromium"]["runner"],
+            "multi-host (see entry capture_host)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

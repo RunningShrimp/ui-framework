@@ -756,9 +756,10 @@
     },
     "web-chromium": {
       "arch": "aarch64",
+      "capture_host": "macos-aarch64",
       "gpu_driver": "webgpu-chromium",
       "os": "macos",
-      "runner": "macos-latest",
+      "runner": "multi-host (see entry capture_host)",
       "status": "verified"
     },
     "windows-x64": {
