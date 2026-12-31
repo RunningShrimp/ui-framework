@@ -513,3 +513,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: forma bench --check (release)
         run: cargo run --release -p forma-cli -- bench --runs 3 --items 1000 --frames 24 --check --max-p95-ms 50.0 --json
+      - name: forma bench --variable-height --check (release)
+        run: cargo run --release -p forma-cli -- bench --runs 3 --items 100000 --frames 500 --variable-height --check --max-p95-ms 10.0 --json

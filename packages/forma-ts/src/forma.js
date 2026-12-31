@@ -90,6 +90,7 @@
   const DIRECTION_MAP = buildLookup(IR.LAYOUT_DIRECTION);
   const ALIGN_MAP = buildLookup(IR.LAYOUT_ALIGN);
   const JUSTIFY_MAP = buildLookup(IR.LAYOUT_JUSTIFY);
+  const GRID_AUTO_FLOW_MAP = buildLookup(IR.GRID_AUTO_FLOW);
   const SCROLL_AXIS_MAP = buildLookup(IR.SCROLL_AXIS);
   const CLIP_SHAPE_MAP = buildLookup(IR.CLIP_SHAPE);
   const VISUAL_STATE_MAP = buildLookup(IR.VISUAL_STATE);
@@ -425,6 +426,15 @@
     }
     zIndex(z) { return this._with({ op: "ZIndex", value: z }); }
     contentClamp(maxCh) { return this._with({ op: "ContentClamp", maxCh: maxCh }); }
+    grid(spec) {
+      const s = spec || {};
+      return this._with({
+        op: "Grid",
+        columns: normalizeGridTracks(s.columns || []),
+        rows: normalizeGridTracks(s.rows || []),
+        autoFlow: resolveEnum(GRID_AUTO_FLOW_MAP, s.autoFlow == null ? "Row" : s.autoFlow, "grid autoFlow"),
+      });
+    }
 
     // --- 2. 视觉 ---
     background(color) { return this._with({ op: "Background", value: toColorSpec(color) }); }
@@ -1719,6 +1729,49 @@
   function row(props) {
     const kids = Array.prototype.slice.call(arguments, 1);
     return h.apply(null, ["view", mergeDefaultProps({ direction: "row" }, props)].concat(kids));
+  }
+
+  function normalizeGridTrack(track) {
+    if (track && typeof track === "object" && typeof track.kind === "string") {
+      return track;
+    }
+    if (typeof track === "number") {
+      return { kind: "Px", value: track };
+    }
+    if (typeof track === "string") {
+      const s = track.trim().toLowerCase();
+      if (s === "auto") return { kind: "Auto" };
+      if (s === "min-content" || s === "mincontent") return { kind: "MinContent" };
+      if (s === "max-content" || s === "maxcontent") return { kind: "MaxContent" };
+      if (s.endsWith("fr")) return { kind: "Fr", value: Number(s.slice(0, -2)) };
+      if (s.endsWith("%")) return { kind: "Percent", value: Number(s.slice(0, -1)) / 100 };
+      if (s.endsWith("px")) return { kind: "Px", value: Number(s.slice(0, -2)) };
+    }
+    throw new RangeError("invalid GridTrack specification: " + track);
+  }
+
+  function normalizeGridTracks(tracks) {
+    if (!Array.isArray(tracks)) {
+      throw new TypeError("grid tracks must be an array");
+    }
+    if (tracks.length > IR.MAX_GRID_TRACKS) {
+      throw new RangeError(
+        "grid track count " + tracks.length + " exceeds MAX_GRID_TRACKS (" + IR.MAX_GRID_TRACKS + ")"
+      );
+    }
+    return tracks.map(normalizeGridTrack);
+  }
+
+  function grid(props) {
+    const p = props || {};
+    const baseMod = Modifier.new().grid({
+      columns: p.columns || [],
+      rows: p.rows || [],
+      autoFlow: p.autoFlow == null ? "Row" : p.autoFlow,
+    });
+    const mergedMod = p.modifier ? baseMod.merge(p.modifier) : baseMod;
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", Object.assign({}, p, { modifier: mergedMod })].concat(kids));
   }
 
   function stack(props) {
@@ -3597,6 +3650,7 @@
     column,
     row,
     stack,
+    grid,
     scroll,
     text,
     title,

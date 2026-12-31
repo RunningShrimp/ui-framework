@@ -11,7 +11,10 @@ use forma_kernel::{
 };
 
 use crate::input::{Edge, GestureAxis};
-use crate::ir_schema::{LayoutAlign, LayoutDirection, LayoutJustify, MAX_WHEN_STATE_DEPTH};
+use crate::ir_schema::{
+    GridSpec, GridTrack, LayoutAlign, LayoutDirection, LayoutJustify, MAX_GRID_TRACKS,
+    MAX_WHEN_STATE_DEPTH,
+};
 
 /// 过渡属性掩码:位移(空间属性,受 `EI-05` reduced motion 抑制)。
 pub const TRANSITION_TRANSLATE: u16 = 1 << 0;
@@ -374,6 +377,8 @@ pub enum ModifierOp {
         /// 最大行宽字符数。
         max_ch: u16,
     },
+    /// CSS Grid 容器模板(`Display::Grid`, `OP_GRID = 0x0F`, `SPEC-V5-04-R3`).
+    Grid(GridSpec),
     // ── 2. 表面 / 视觉 ──────────────────────────────────────────────────────
     /// 背景色。
     Background(ColorSpec),
@@ -560,6 +565,8 @@ impl Modifier {
         fn direction(direction: LayoutDirection) => Direction;
         /// 设置绘制 Z 层级。
         fn z_index(z: i16) => ZIndex;
+        /// 切换容器为 CSS Grid(`Display::Grid`)并指定轨道与自动流。
+        fn grid(spec: GridSpec) => Grid;
 
         // ── 2. 表面 / 视觉构建器 ────────────────────────────────────────────
         /// 设置背景色。
@@ -776,6 +783,8 @@ pub struct FoldedNode {
     pub z_index: Option<i16>,
     /// 行宽字符上限。
     pub content_clamp_ch: Option<u16>,
+    /// CSS Grid 容器模板(`Display::Grid`, `SPEC-V5-04-R3`).
+    pub grid: Option<GridSpec>,
     /// 前景/文本色。
     pub foreground: Option<ColorSpec>,
     /// 整体不透明度。
@@ -855,6 +864,7 @@ impl Default for FoldedNode {
             scroll_offset: None,
             z_index: None,
             content_clamp_ch: None,
+            grid: None,
             foreground: None,
             opacity: 1.0,
             resolved_radii: [0.0; 4],
@@ -972,6 +982,34 @@ fn validate_op_recursive(op: &ModifierOp, depth: usize) -> Result<(), FormaError
         }
         ModifierOp::Gap(g) => {
             require_non_neg_finite(*g, "gap")?;
+        }
+        ModifierOp::Grid(spec) => {
+            if spec.columns.len() > MAX_GRID_TRACKS {
+                return Err(invalid_mod(format!(
+                    "grid.columns len {} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})",
+                    spec.columns.len()
+                )));
+            }
+            if spec.rows.len() > MAX_GRID_TRACKS {
+                return Err(invalid_mod(format!(
+                    "grid.rows len {} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})",
+                    spec.rows.len()
+                )));
+            }
+            for track in spec.columns.iter().chain(spec.rows.iter()) {
+                match *track {
+                    GridTrack::Px(v) => {
+                        require_non_neg_finite(v, "grid.track.px")?;
+                    }
+                    GridTrack::Percent(v) => {
+                        require_non_neg_finite(v, "grid.track.percent")?;
+                    }
+                    GridTrack::Fr(v) => {
+                        require_non_neg_finite(v, "grid.track.fr")?;
+                    }
+                    GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent => {}
+                }
+            }
         }
         ModifierOp::Flex {
             grow,
@@ -1256,6 +1294,7 @@ pub(crate) fn fold_modifier_ops(
             }
             ModifierOp::ZIndex(z) => out.z_index = Some(*z),
             ModifierOp::ContentClamp { max_ch } => out.content_clamp_ch = Some(*max_ch),
+            ModifierOp::Grid(spec) => out.grid = Some(spec.clone()),
             ModifierOp::Background(color) => out.paint_layers.push(PaintLayer {
                 inset: cursor.paint_inset,
                 radii: cursor.active_radii,

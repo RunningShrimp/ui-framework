@@ -2,14 +2,15 @@
 //! `TreeNode`、`TreeView`(`Role::Tree`)、`DataTable`(`Role::Grid`)。
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use forma_design::{IconId, VirtualAnchor, VirtualWindow};
+use forma_design::{IconId, RecycledSlot, VirtualAnchor, VirtualWindow, VirtualWindowState};
 use forma_kernel::{AxStates, ColorRole, NodeId, Role};
 use forma_runtime::FrameEngine;
 
 use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::Divider;
-use crate::widgets::{Icon, VIRTUAL_WINDOW_STATE_KEY};
+use crate::widgets::{Icon, VIRTUAL_STICKY_HEADER_Y_KEY, VIRTUAL_WINDOW_STATE_KEY};
 
 /// 持久化虚拟列表内核(`DataTable` 与 `LogViewer` 共用):
 /// 状态存储于 `FrameEngine::state_store_mut()`,卸载时自动逐出。
@@ -17,12 +18,16 @@ pub(crate) struct VirtualList;
 
 impl VirtualList {
     /// 构造挂载时自动初始化/同步 `VirtualWindowState` 的 [`LocalStateSpec`]。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn local_state_spec(
         item_count: usize,
         row_height: f32,
         viewport_height: f32,
         anchor: VirtualAnchor,
         overscan: usize,
+        initial_scroll_offset: f32,
+        row_heights: Arc<[f32]>,
+        sticky_header_height: Option<f32>,
     ) -> LocalStateSpec {
         LocalStateSpec::VirtualList {
             item_count,
@@ -30,7 +35,85 @@ impl VirtualList {
             viewport_height,
             anchor,
             overscan,
+            initial_scroll_offset,
+            row_heights,
+            sticky_header_height,
         }
+    }
+
+    /// 规范化初始滚动偏移:`NaN`/`-Inf`/`<=0` 归零,`+Inf` 保留用于 `sync_heights` 后贴底。
+    pub(crate) fn sanitize_initial_scroll(offset: f32) -> f32 {
+        if offset.is_infinite() && offset.is_sign_positive() {
+            f32::INFINITY
+        } else if !offset.is_finite() || offset <= 0.0 {
+            0.0
+        } else {
+            offset
+        }
+    }
+
+    /// 将实测行高同步进 `VirtualWindowState` 惰性 `FenwickHeights`(仅在有限正值时记录)。
+    pub(crate) fn sync_heights(st: &mut VirtualWindowState, row_heights: &[f32]) {
+        for (idx, &h) in row_heights.iter().enumerate() {
+            if h.is_finite() && h > 0.0 {
+                st.record_height(idx, h);
+            }
+        }
+    }
+
+    /// 在 `sync_heights` 之后应用初始滚动偏移(`+Inf` 滚到底部,避免被 `set_scroll_offset` 忽略)。
+    pub(crate) fn apply_initial_scroll(st: &mut VirtualWindowState, offset: f32) {
+        if offset.is_infinite() && offset.is_sign_positive() {
+            st.scroll_to_bottom();
+        } else if offset.is_finite() && offset > 0.0 {
+            st.set_scroll_offset(offset);
+        } else {
+            st.set_scroll_offset(0.0);
+        }
+    }
+
+    /// 记录指定行实测高度并返回更新后的总高度。
+    pub(crate) fn record_height(
+        engine: &mut FrameEngine,
+        node: NodeId,
+        index: usize,
+        height: f32,
+    ) -> Option<f32> {
+        let st = engine
+            .state_store_mut()
+            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+        st.record_height(index, height);
+        Some(st.total_height())
+    }
+
+    /// 读取持久化的钳制粘滞表头内容空间 Y 偏移。
+    pub(crate) fn sticky_header_y(engine: &FrameEngine, node: NodeId) -> Option<f32> {
+        engine
+            .state_store()
+            .get(node, &VIRTUAL_STICKY_HEADER_Y_KEY)
+            .copied()
+    }
+
+    /// 先清理 `active_slots` 与 `free_slots` 中已被释放的 `NodeId`,再执行槽位协调。
+    pub(crate) fn reconcile_slots_with(
+        engine: &mut FrameEngine,
+        node: NodeId,
+        alloc_node: impl FnMut(usize) -> NodeId,
+    ) -> Option<Vec<RecycledSlot>> {
+        let dead: Vec<NodeId> = engine
+            .state_store()
+            .get(node, &VIRTUAL_WINDOW_STATE_KEY)?
+            .slot_handles()
+            .into_iter()
+            .filter(|&h| engine.tree().parent(h).is_err())
+            .collect();
+        let st = engine
+            .state_store_mut()
+            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+        if !dead.is_empty() {
+            st.prune_slots(|h| !dead.contains(&h));
+        }
+        Some(st.reconcile_slots_with(alloc_node))
     }
 
     /// 按 [`VirtualWindow`] 裁剪行区间并返回 `(start, end, top_spacer, bottom_spacer)`。
@@ -287,8 +370,16 @@ pub struct DataTable {
     pub sort_action_prefix: Option<String>,
     /// 行点击行动前缀(`"{prefix}:{row}"`)。
     pub row_action_prefix: Option<String>,
-    /// 可选虚拟化窗口(仅渲染 `start..end` 行并插入上下占位块)。
+    /// 可选虚拟化窗口(仅渲染 `start..end` 行并插入上下占位块;
+    /// 与 [`Self::row_heights`] 同时设置时,`virtual_window` 优先决定当前渲染区间与 spacer,
+    /// `row_heights` 仍同步至 `NodeStateStore` 的 `FenwickHeights`)。
     pub virtual_window: Option<VirtualWindow>,
+    /// 可选每行实测高度(空切片走等高快路径,不分配 `FenwickHeights`)。
+    pub row_heights: Arc<[f32]>,
+    /// 可选视口高度(dp;与 `row_heights` 或 `scroll_offset` 配合启用内部窗口化)。
+    pub viewport_height: Option<f32>,
+    /// 可选初始滚动偏移(dp;`NaN`/`-Inf`/`<0` 归零,`+Inf` 在 `sync_heights` 后贴底)。
+    pub initial_scroll_offset: Option<f32>,
     /// 可选已选中行下标集合(启用复选框列及 `AxStates::MULTISELECTABLE`)。
     pub selected_rows: Option<BTreeSet<usize>>,
     /// 行复选框点击行动前缀(`"{prefix}:{row}"`)。
@@ -314,6 +405,9 @@ impl DataTable {
             sort_action_prefix: None,
             row_action_prefix: None,
             virtual_window: None,
+            row_heights: Arc::from([]),
+            viewport_height: None,
+            initial_scroll_offset: None,
             selected_rows: None,
             row_select_action_prefix: None,
             sticky_header: false,
@@ -344,10 +438,61 @@ impl DataTable {
         self
     }
     /// 启用行虚拟化窗口。
+    ///
+    /// 同时提供 [`Self::row_heights`] 时,`virtual_window` 优先决定当前渲染行区间与 spacer,
+    /// `row_heights` 仍写入 `NodeStateStore` 的 `FenwickHeights` 供后续滚动与粘滞表头查询。
     #[must_use]
     pub fn virtual_window(mut self, window: &VirtualWindow) -> Self {
         self.virtual_window = Some(*window);
         self
+    }
+    /// 设置变高行实测高度序列(空序列保持等高快路径)。
+    #[must_use]
+    pub fn row_heights(mut self, heights: impl IntoIterator<Item = f32>) -> Self {
+        let collected: Vec<f32> = heights.into_iter().collect();
+        self.row_heights = Arc::from(collected);
+        self
+    }
+    /// 设置表格视口高度(dp)。
+    #[must_use]
+    pub fn viewport_height(mut self, height: f32) -> Self {
+        self.viewport_height = Some(if height.is_finite() {
+            height.max(1.0)
+        } else {
+            1.0
+        });
+        self
+    }
+    /// 设置初始滚动偏移(dp;`NaN`/`-Inf`/`<0` 归零,`+Inf` 在高度同步后滚到底部)。
+    #[must_use]
+    pub fn scroll_offset(mut self, offset: f32) -> Self {
+        self.initial_scroll_offset = Some(VirtualList::sanitize_initial_scroll(offset));
+        self
+    }
+    /// 按增量调整持久化表格窗口滚动偏移(dp)。
+    pub fn scroll_by(engine: &mut FrameEngine, grid_node: NodeId, dy: f32) -> Option<f32> {
+        VirtualList::scroll_by(engine, grid_node, dy)
+    }
+    /// 更新指定行实测高度并返回新的总高度(dp)。
+    pub fn record_row_height(
+        engine: &mut FrameEngine,
+        grid_node: NodeId,
+        index: usize,
+        height: f32,
+    ) -> Option<f32> {
+        VirtualList::record_height(engine, grid_node, index, height)
+    }
+    /// 读取持久化钳制后的粘滞表头 Y 偏移(dp)。
+    pub fn sticky_header_offset(engine: &FrameEngine, grid_node: NodeId) -> Option<f32> {
+        VirtualList::sticky_header_y(engine, grid_node)
+    }
+    /// 清理已释放槽位并协调表格虚拟窗口回收槽位。
+    pub fn reconcile_slots(
+        engine: &mut FrameEngine,
+        grid_node: NodeId,
+        alloc_node: impl FnMut(usize) -> NodeId,
+    ) -> Option<Vec<RecycledSlot>> {
+        VirtualList::reconcile_slots_with(engine, grid_node, alloc_node)
     }
     /// 启用行多选复选框列并设置已选行集合。
     #[must_use]
@@ -387,19 +532,44 @@ impl DataTable {
                 AxStates::default()
             })
             .clip();
-        let viewport_h = self
-            .virtual_window
-            .map_or((self.rows.len() as f32) * row_h, |w| {
-                (w.total_height - w.top_spacer - w.bottom_spacer).max(row_h)
-            });
+        let viewport_h = if let Some(h) = self.viewport_height {
+            h.max(row_h)
+        } else if let Some(w) = self.virtual_window {
+            (w.total_height - w.top_spacer - w.bottom_spacer).max(row_h)
+        } else {
+            (self.rows.len() as f32) * row_h
+        };
+        let initial_scroll = self
+            .initial_scroll_offset
+            .or_else(|| self.virtual_window.map(|w| w.top_spacer))
+            .map_or(0.0, VirtualList::sanitize_initial_scroll);
+        let computed_window = if self.virtual_window.is_some() {
+            self.virtual_window
+        } else if !self.row_heights.is_empty()
+            || self.viewport_height.is_some()
+            || self.initial_scroll_offset.is_some()
+        {
+            let mut win_state = VirtualWindowState::new(self.rows.len(), row_h, viewport_h)
+                .with_anchor(VirtualAnchor::Top)
+                .with_overscan(1);
+            VirtualList::sync_heights(&mut win_state, &self.row_heights);
+            VirtualList::apply_initial_scroll(&mut win_state, initial_scroll);
+            Some(win_state.window())
+        } else {
+            None
+        };
         table.local_state = Some(VirtualList::local_state_spec(
             self.rows.len(),
             row_h,
             viewport_h,
             VirtualAnchor::Top,
             1,
+            initial_scroll,
+            Arc::clone(&self.row_heights),
+            self.sticky_header.then_some(row_h),
         ));
         let mut header = Element::row(0.0)
+            .key("header")
             .height(row_h)
             .align(Align::Center)
             .fill_role(if self.sticky_header {
@@ -444,14 +614,15 @@ impl DataTable {
         }
         table = table.push(header).push(if self.sticky_header {
             Element::new(Role::Generic, "StickyHeaderDivider")
+                .key("header-divider")
                 .height(2.0)
                 .fill_role(ColorRole::Border)
         } else {
-            Divider::horizontal().to_element()
+            Divider::horizontal().to_element().key("header-divider")
         });
         let (start, end, top_spacer, bottom_spacer) =
-            VirtualList::clamp_window(self.rows.len(), self.virtual_window);
-        table = VirtualList::push_spacer(table, "top-spacer", "TopSpacer", top_spacer, false);
+            VirtualList::clamp_window(self.rows.len(), computed_window);
+        table = VirtualList::push_spacer(table, "top-spacer", "TopSpacer", top_spacer, true);
         for row_idx in start..end {
             let Some(cells) = self.rows.get(row_idx) else {
                 continue;
@@ -466,11 +637,17 @@ impl DataTable {
             } else {
                 joined
             };
+            let effective_row_h = self
+                .row_heights
+                .get(row_idx)
+                .copied()
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(row_h);
             let mut row = Element::new(Role::ListItem, row_name)
                 .key(format!("row-{row_idx}"))
                 .direction(Direction::Row)
                 .align(Align::Center)
-                .height(row_h)
+                .height(effective_row_h)
                 .fill_role(if is_sel {
                     ColorRole::Info
                 } else if row_idx % 2 == 1 {
@@ -547,7 +724,7 @@ impl DataTable {
             }
             table = table.push(row);
         }
-        VirtualList::push_spacer(table, "bottom-spacer", "BottomSpacer", bottom_spacer, false)
+        VirtualList::push_spacer(table, "bottom-spacer", "BottomSpacer", bottom_spacer, true)
     }
 }
 
@@ -627,5 +804,149 @@ mod tests {
                 .get(grid_node, &VIRTUAL_WINDOW_STATE_KEY)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn datatable_variable_heights_sticky_clamp_and_boundary_scroll() {
+        use crate::mount::unmount;
+        use crate::widgets::VIRTUAL_STICKY_HEADER_Y_KEY;
+
+        let heights = vec![28.0, 96.0, 40.0, 64.0, 32.0, 80.0];
+        let total: f32 = heights.iter().sum();
+        let rows: Vec<Vec<String>> = (0..heights.len())
+            .map(|i| vec![format!("Item {i}")])
+            .collect();
+
+        // Both sticky_header=true and false must key header and header-divider, and keep spacers.
+        for sticky in [true, false] {
+            let el = DataTable::new("Vars", ["Name"], rows.clone())
+                .sticky_header(sticky)
+                .row_heights(heights.clone())
+                .viewport_height(100.0)
+                .to_element();
+            assert_eq!(el.children[0].key_ref(), Some("header"));
+            assert_eq!(el.children[1].key_ref(), Some("header-divider"));
+            assert!(el.children.iter().all(|c| c.key_ref().is_some()));
+            assert!(
+                el.children
+                    .iter()
+                    .any(|c| c.key_ref() == Some("top-spacer"))
+            );
+            assert!(
+                el.children
+                    .iter()
+                    .any(|c| c.key_ref() == Some("bottom-spacer"))
+            );
+        }
+
+        // Boundary scroll offsets: <0, past end, NaN, -Inf, +Inf, and empty rows.
+        for offset in [
+            -100.0,
+            999_999.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        ] {
+            let mut engine = FrameEngine::new(Size {
+                width: 480.0,
+                height: 320.0,
+            });
+            let view: View = DataTable::new("Vars", ["Name"], rows.clone())
+                .sticky_header(true)
+                .row_heights(heights.clone())
+                .viewport_height(100.0)
+                .scroll_offset(offset)
+                .into();
+            let mounted = mount(&mut engine, None, &view).unwrap();
+            let grid = mounted.root;
+            let st = engine
+                .state_store()
+                .get(grid, &VIRTUAL_WINDOW_STATE_KEY)
+                .unwrap();
+            assert!((st.total_height() - total).abs() < 0.01);
+            if offset == f32::INFINITY || offset > total {
+                assert!((st.scroll_offset() - (total - 100.0)).abs() < 0.01);
+            } else {
+                assert_eq!(st.scroll_offset(), 0.0);
+            }
+            let sticky_y = DataTable::sticky_header_offset(&engine, grid).unwrap();
+            assert!(sticky_y.is_finite());
+            unmount(&mut engine, mounted).unwrap();
+            assert_eq!(engine.table_counts().state_store_entries, 0);
+        }
+
+        // Empty list stays safe with finite sticky header offset 0.0.
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let empty_view: View = DataTable::new("Empty", ["Name"], Vec::new())
+            .sticky_header(true)
+            .viewport_height(120.0)
+            .into();
+        let mounted = mount(&mut engine, None, &empty_view).unwrap();
+        assert_eq!(
+            engine
+                .state_store()
+                .get(mounted.root, &VIRTUAL_STICKY_HEADER_Y_KEY)
+                .copied(),
+            Some(0.0)
+        );
+        assert!(
+            DataTable::reconcile_slots(&mut engine, mounted.root, |_| mounted.root)
+                .unwrap()
+                .is_empty()
+        );
+        unmount(&mut engine, mounted).unwrap();
+        assert_eq!(engine.table_counts().state_store_entries, 0);
+
+        // Precedence: when both virtual_window and row_heights are set, virtual_window drives
+        // rendered slice/spacers while row_heights still populates FenwickHeights.
+        let mut vw_state = forma_design::VirtualWindowState::new(rows.len(), 36.0, 72.0);
+        vw_state.set_scroll_offset(36.0);
+        let explicit_win = vw_state.window();
+        let prec_view: View = DataTable::new("Precedence", ["Name"], rows.clone())
+            .row_heights(heights.clone())
+            .virtual_window(&explicit_win)
+            .into();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let mut mounted = mount(&mut engine, None, &prec_view).unwrap();
+        let rendered_rows = mounted
+            .semantics
+            .iter()
+            .filter(|s| s.role == Role::ListItem)
+            .count();
+        assert_eq!(rendered_rows, explicit_win.end - explicit_win.start);
+        assert!(
+            (engine
+                .state_store()
+                .get(mounted.root, &VIRTUAL_WINDOW_STATE_KEY)
+                .unwrap()
+                .total_height()
+                - total)
+                .abs()
+                < 0.01
+        );
+
+        // Unchanged row_heights must NOT replay on update() (engine-side record_row_height survives).
+        let updated_total =
+            DataTable::record_row_height(&mut engine, mounted.root, 0, 128.0).unwrap();
+        assert!((updated_total - (total + 100.0)).abs() < 0.01);
+        crate::mount::update(&mut engine, &mut mounted, &prec_view).unwrap();
+        assert!(
+            (engine
+                .state_store()
+                .get(mounted.root, &VIRTUAL_WINDOW_STATE_KEY)
+                .unwrap()
+                .total_height()
+                - updated_total)
+                .abs()
+                < 0.01
+        );
+        unmount(&mut engine, mounted).unwrap();
+        assert_eq!(engine.table_counts().state_store_entries, 0);
     }
 }

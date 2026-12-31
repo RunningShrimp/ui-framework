@@ -12,6 +12,7 @@ export const {
   column,
   row,
   stack,
+  grid,
   scroll,
   text,
   title,

@@ -783,6 +783,22 @@ impl VirtualWindowState {
             .saturating_add(self.free_slots.len())
     }
 
+    /// Returns all handles currently tracked in `active_slots` and `free_slots`.
+    #[must_use]
+    pub fn slot_handles(&self) -> Vec<NodeId> {
+        let mut out = Vec::with_capacity(self.active_slots.len() + self.free_slots.len());
+        out.extend(self.active_slots.iter().map(|slot| slot.node));
+        out.extend(self.free_slots.iter().copied());
+        out
+    }
+
+    /// Drops dead handles rejected by `is_live` from both `active_slots` and `free_slots`
+    /// so freed arena `NodeId`s are never moved into `free_slots` or reissued.
+    pub fn prune_slots(&mut self, mut is_live: impl FnMut(NodeId) -> bool) {
+        self.active_slots.retain(|slot| is_live(slot.node));
+        self.free_slots.retain(|&node| is_live(node));
+    }
+
     /// Looks up the active `NodeId` currently assigned to `item_index` in `O(log W)`.
     #[must_use]
     pub fn slot_of(&self, item_index: usize) -> Option<NodeId> {
@@ -1195,5 +1211,30 @@ mod tests {
         assert_eq!(vw.active_slot_count(), 0);
         assert!(vw.heights.is_none());
         assert!(vw.reconcile_slots().is_empty());
+    }
+
+    #[test]
+    fn prune_slots_drops_dead_active_and_free_handles() {
+        let mut vw = VirtualWindowState::new(20, 20.0, 60.0).with_overscan(0);
+        let initial = vw.reconcile_slots_with(|idx| NodeId {
+            index: idx as u32 + 1,
+            generation: 1,
+        });
+        assert_eq!(initial.len(), 3);
+        let kept_active = initial[0].node;
+        let dead_active = initial[1].node;
+        let dead_free = initial[2].node;
+        // Shrink viewport so row 2 moves into free_slots while rows 0..2 stay active.
+        vw.set_viewport_height(40.0);
+        let _ = vw.reconcile_slots_with(|idx| NodeId {
+            index: idx as u32 + 100,
+            generation: 2,
+        });
+        assert_eq!(vw.active_slot_count(), 2);
+        assert_eq!(vw.free_slot_count(), 1);
+        vw.prune_slots(|n| n != dead_active && n != dead_free);
+        assert_eq!(vw.slot_handles(), vec![kept_active]);
+        assert_eq!(vw.active_slot_count(), 1);
+        assert_eq!(vw.free_slot_count(), 0);
     }
 }

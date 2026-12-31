@@ -194,6 +194,57 @@ wire_enum! {
     decode = decode_layout_direction,
 }
 
+/// Maximum grid template tracks per axis accepted on the wire (DoS bound).
+pub const MAX_GRID_TRACKS: usize = 64;
+
+wire_enum! {
+    /// CSS Grid auto-placement flow (`SPEC-V5-04-R3`, `IC-01`).
+    #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+    #[repr(u8)]
+    pub enum GridAutoFlowMode {
+        /// Fill rows sequentially (default).
+        #[default]
+        Row = 0,
+        /// Fill columns sequentially.
+        Column = 1,
+        /// Fill rows sequentially with dense packing.
+        RowDense = 2,
+        /// Fill columns sequentially with dense packing.
+        ColumnDense = 3,
+    }
+    table = GRID_AUTO_FLOW_DISCRIMINANTS,
+    encode = encode_grid_auto_flow,
+    decode = decode_grid_auto_flow,
+}
+
+/// Single grid track sizing specification (flat value type, zero `<'a>`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    /// Fixed length in dp (`>= 0`, finite).
+    Px(f32),
+    /// Percentage fraction in `0.0..=1.0` scale (matching Taffy `from_percent`).
+    Percent(f32),
+    /// Flexible grid track weight (`>= 0`, finite).
+    Fr(f32),
+    /// Automatic track sizing.
+    Auto,
+    /// Intrinsic minimum content sizing.
+    MinContent,
+    /// Intrinsic maximum content sizing.
+    MaxContent,
+}
+
+/// Container specification for `Display::Grid` (`OP_GRID = 0x0F`, `SPEC-V5-04-R3`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridSpec {
+    /// Explicit column track definitions (`<= MAX_GRID_TRACKS`).
+    pub columns: Vec<GridTrack>,
+    /// Explicit row track definitions (`<= MAX_GRID_TRACKS`).
+    pub rows: Vec<GridTrack>,
+    /// Auto-placement flow mode.
+    pub auto_flow: GridAutoFlowMode,
+}
+
 wire_enum! {
     /// Flex 交叉轴对齐。
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -503,9 +554,9 @@ pub const FUEV_EVENT_TAGS: &[(u8, &str)] = &[
     (0x05, "KeyShortcut"),
 ];
 
-/// `ModifierOp` 线标签表(覆盖全部 42 个 `ModifierOp` 变体,`SPEC-V2-02` §4.3)。
+/// `ModifierOp` 线标签表(覆盖全部 43 个 `ModifierOp` 变体,`SPEC-V2-02` §4.3 / `SPEC-V5-04-R3`)。
 pub const MODIFIER_OP_TAGS: &[(u8, &str)] = &[
-    // Layout / Box Model (0x01..=0x0E)
+    // Layout / Box Model (0x01..=0x0F)
     (0x01, "Width"),
     (0x02, "Height"),
     (0x03, "MinSize"),
@@ -520,6 +571,7 @@ pub const MODIFIER_OP_TAGS: &[(u8, &str)] = &[
     (0x0C, "Scroll"),
     (0x0D, "ZIndex"),
     (0x0E, "ContentClamp"),
+    (0x0F, "Grid"),
     // Visual / Surface (0x10..=0x17)
     (0x10, "Background"),
     (0x11, "Foreground"),
@@ -614,7 +666,7 @@ mod tests {
         assert_unique_u8_tags(FUEV_EVENT_TAGS, "FUEV_EVENT_TAGS");
         assert_eq!(FUEV_EVENT_TAGS.len(), 5);
         assert_unique_u8_tags(MODIFIER_OP_TAGS, "MODIFIER_OP_TAGS");
-        assert_eq!(MODIFIER_OP_TAGS.len(), 42);
+        assert_eq!(MODIFIER_OP_TAGS.len(), 43);
 
         for b in 0u8..=26 {
             let role = decode_role(b).unwrap();

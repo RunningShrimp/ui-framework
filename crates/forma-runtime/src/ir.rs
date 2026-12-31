@@ -17,21 +17,24 @@ use forma_kernel::{
     validate_native_view_slot,
 };
 use forma_layout::{
-    AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, Overflow, Point, Rect as LayoutRect, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, FromFr, FromLength, FromPercent,
+    GridAutoFlow, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto,
+    Overflow, Point, Rect as LayoutRect, Size, Style, TaffyAuto, TaffyMaxContent, TaffyMinContent,
 };
 
 use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
 use crate::input::{Edge, Gesture, GestureAxis, GestureBinding, GestureOutcome, GesturePhase};
 use crate::ir_schema::{
     CommandNodeId, FUEV_FLAGS_DEFAULT, FUEV_MAGIC, FUEV_VERSION, FUIC_FLAGS_DEFAULT,
-    FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, LayoutAlign, LayoutDirection, LayoutJustify,
-    MAX_WHEN_STATE_DEPTH, NodeKind, TEXT_ROLE_DISCRIMINANTS, decode_action_intent,
-    decode_ax_states, decode_color_role, decode_key, decode_layout_align, decode_layout_direction,
+    FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, GridAutoFlowMode, GridSpec, GridTrack, LayoutAlign,
+    LayoutDirection, LayoutJustify, MAX_GRID_TRACKS, MAX_WHEN_STATE_DEPTH, NodeKind,
+    TEXT_ROLE_DISCRIMINANTS, decode_action_intent, decode_ax_states, decode_color_role,
+    decode_grid_auto_flow, decode_key, decode_layout_align, decode_layout_direction,
     decode_layout_justify, decode_node_kind, decode_overlay_kind, decode_risk_tier, decode_role,
-    decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role, encode_key,
-    encode_layout_align, encode_layout_direction, encode_layout_justify, encode_node_kind,
-    encode_overlay_kind, encode_risk_tier, encode_role, encode_surface_role,
+    decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role,
+    encode_grid_auto_flow, encode_key, encode_layout_align, encode_layout_direction,
+    encode_layout_justify, encode_node_kind, encode_overlay_kind, encode_risk_tier, encode_role,
+    encode_surface_role,
 };
 use crate::modifier::{
     BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpec, CursorKind, CustomPaintSpec,
@@ -74,6 +77,7 @@ const OP_ALIGN: u8 = 0x0B;
 const OP_SCROLL: u8 = 0x0C;
 const OP_Z_INDEX: u8 = 0x0D;
 const OP_CONTENT_CLAMP: u8 = 0x0E;
+const OP_GRID: u8 = 0x0F;
 const OP_BACKGROUND: u8 = 0x10;
 const OP_FOREGROUND: u8 = 0x11;
 const OP_SURFACE: u8 = 0x12;
@@ -1388,6 +1392,10 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
             w.u8(OP_CONTENT_CLAMP);
             w.u16(*max_ch);
         }
+        ModifierOp::Grid(spec) => {
+            w.u8(OP_GRID);
+            encode_grid_spec(w, spec)?;
+        }
         ModifierOp::Background(color) => {
             w.u8(OP_BACKGROUND);
             encode_color(w, *color);
@@ -1598,6 +1606,93 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
     Ok(())
 }
 
+fn encode_grid_tracks(
+    w: &mut WireWriter,
+    tracks: &[GridTrack],
+    label: &str,
+) -> Result<(), FormaError> {
+    if tracks.len() > MAX_GRID_TRACKS {
+        return Err(invalid_ir(format!(
+            "{label} len {} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})",
+            tracks.len()
+        )));
+    }
+    let count = u16::try_from(tracks.len())
+        .map_err(|_| invalid_ir(format!("{label} len exceeds u16::MAX")))?;
+    w.u16(count);
+    for track in tracks {
+        match *track {
+            GridTrack::Px(v) => {
+                w.u8(0);
+                w.non_neg_f32(v, "grid.track.px")?;
+            }
+            GridTrack::Percent(v) => {
+                w.u8(1);
+                w.non_neg_f32(v, "grid.track.percent")?;
+            }
+            GridTrack::Fr(v) => {
+                w.u8(2);
+                w.non_neg_f32(v, "grid.track.fr")?;
+            }
+            GridTrack::Auto => w.u8(3),
+            GridTrack::MinContent => w.u8(4),
+            GridTrack::MaxContent => w.u8(5),
+        }
+    }
+    Ok(())
+}
+
+fn encode_grid_spec(w: &mut WireWriter, spec: &GridSpec) -> Result<(), FormaError> {
+    w.u8(encode_grid_auto_flow(spec.auto_flow));
+    encode_grid_tracks(w, &spec.columns, "grid.columns")?;
+    encode_grid_tracks(w, &spec.rows, "grid.rows")
+}
+
+fn decode_grid_tracks(r: &mut WireReader<'_>, label: &str) -> Result<Vec<GridTrack>, FormaError> {
+    let len = usize::from(r.u16()?);
+    if len > MAX_GRID_TRACKS {
+        return Err(invalid_ir(format!(
+            "{label} len {len} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})"
+        )));
+    }
+    let mut out = Vec::with_capacity(len.min(MAX_INITIAL_DECODE_CAP));
+    for _ in 0..len {
+        let track = match r.u8()? {
+            0 => GridTrack::Px(r.non_neg_f32("grid.track.px")?),
+            1 => GridTrack::Percent(r.non_neg_f32("grid.track.percent")?),
+            2 => GridTrack::Fr(r.non_neg_f32("grid.track.fr")?),
+            3 => GridTrack::Auto,
+            4 => GridTrack::MinContent,
+            5 => GridTrack::MaxContent,
+            tag => return Err(invalid_ir(format!("invalid GridTrack tag {tag}"))),
+        };
+        out.push(track);
+    }
+    Ok(out)
+}
+
+fn decode_grid_spec(r: &mut WireReader<'_>) -> Result<GridSpec, FormaError> {
+    let auto_flow = decode_grid_auto_flow(r.u8()?)?;
+    let columns = decode_grid_tracks(r, "grid.columns")?;
+    let rows = decode_grid_tracks(r, "grid.rows")?;
+    Ok(GridSpec {
+        columns,
+        rows,
+        auto_flow,
+    })
+}
+
+fn grid_track_to_taffy(track: &GridTrack) -> GridTemplateComponent<String> {
+    match *track {
+        GridTrack::Px(v) => GridTemplateComponent::from_length(v),
+        GridTrack::Percent(v) => GridTemplateComponent::from_percent(v),
+        GridTrack::Fr(v) => GridTemplateComponent::from_fr(v),
+        GridTrack::Auto => GridTemplateComponent::AUTO,
+        GridTrack::MinContent => GridTemplateComponent::MIN_CONTENT,
+        GridTrack::MaxContent => GridTemplateComponent::MAX_CONTENT,
+    }
+}
+
 fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp, FormaError> {
     match r.u8()? {
         OP_WIDTH => Ok(ModifierOp::Width(decode_size_spec(r)?)),
@@ -1632,6 +1727,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
         }),
         OP_Z_INDEX => Ok(ModifierOp::ZIndex(r.i16()?)),
         OP_CONTENT_CLAMP => Ok(ModifierOp::ContentClamp { max_ch: r.u16()? }),
+        OP_GRID => Ok(ModifierOp::Grid(decode_grid_spec(r)?)),
         OP_BACKGROUND => Ok(ModifierOp::Background(decode_color(r)?)),
         OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color(r)?)),
         OP_SURFACE => Ok(ModifierOp::Surface(decode_surface_role(r.u8()?)?)),
@@ -3131,6 +3227,17 @@ impl UiCommandExecutor {
             style.flex_direction = match dir {
                 LayoutDirection::Row => FlexDirection::Row,
                 LayoutDirection::Column => FlexDirection::Column,
+            };
+        }
+        if let Some(ref grid) = folded.grid {
+            style.display = Display::Grid;
+            style.grid_template_columns = grid.columns.iter().map(grid_track_to_taffy).collect();
+            style.grid_template_rows = grid.rows.iter().map(grid_track_to_taffy).collect();
+            style.grid_auto_flow = match grid.auto_flow {
+                GridAutoFlowMode::Row => GridAutoFlow::Row,
+                GridAutoFlowMode::Column => GridAutoFlow::Column,
+                GridAutoFlowMode::RowDense => GridAutoFlow::RowDense,
+                GridAutoFlowMode::ColumnDense => GridAutoFlow::ColumnDense,
             };
         }
         if let Some(grow) = folded.flex_grow {
@@ -6221,5 +6328,104 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn grid_modifier_op_roundtrips_and_rejects_invalid_tracks() {
+        use crate::ir_schema::{GridAutoFlowMode, GridSpec, GridTrack, MAX_GRID_TRACKS};
+
+        for flow in [
+            GridAutoFlowMode::Row,
+            GridAutoFlowMode::Column,
+            GridAutoFlowMode::RowDense,
+            GridAutoFlowMode::ColumnDense,
+        ] {
+            let spec = GridSpec {
+                columns: vec![
+                    GridTrack::Px(100.0),
+                    GridTrack::Percent(0.25),
+                    GridTrack::Fr(1.0),
+                    GridTrack::Auto,
+                    GridTrack::MinContent,
+                    GridTrack::MaxContent,
+                ],
+                rows: vec![GridTrack::Px(40.0), GridTrack::Fr(2.0)],
+                auto_flow: flow,
+            };
+            let batch = vec![UiCommand::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Grid(spec.clone())],
+            }];
+            let bytes = encode_batch(&batch).unwrap();
+            let decoded = decode_batch(&bytes).unwrap();
+            assert_eq!(decoded, batch);
+        }
+
+        // Encode rejects > MAX_GRID_TRACKS.
+        let too_many = GridSpec {
+            columns: vec![GridTrack::Fr(1.0); MAX_GRID_TRACKS + 1],
+            rows: vec![],
+            auto_flow: GridAutoFlowMode::Row,
+        };
+        assert!(
+            encode_batch(&[UiCommand::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Grid(too_many)],
+            }])
+            .is_err()
+        );
+
+        // Encode rejects negative and NaN tracks.
+        for bad_track in [
+            GridTrack::Px(-1.0),
+            GridTrack::Percent(f32::NAN),
+            GridTrack::Fr(f32::INFINITY),
+        ] {
+            assert!(
+                encode_batch(&[UiCommand::SetModifiers {
+                    id: CommandNodeId(1),
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::Grid(GridSpec {
+                        columns: vec![bad_track],
+                        rows: vec![],
+                        auto_flow: GridAutoFlowMode::Row,
+                    })],
+                }])
+                .is_err()
+            );
+        }
+
+        // Decode rejects > MAX_GRID_TRACKS and invalid track tag.
+        let mut raw_too_many = Vec::from(*FUIC_MAGIC);
+        raw_too_many.push(FUIC_VERSION);
+        raw_too_many.push(FUIC_FLAGS_DEFAULT);
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // 1 cmd
+        raw_too_many.push(CMD_SET_MODIFIERS);
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // node id
+        raw_too_many.push(0); // Replace
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // 1 op
+        raw_too_many.push(OP_GRID);
+        raw_too_many.push(0); // Row
+        raw_too_many.extend_from_slice(&((MAX_GRID_TRACKS + 1) as u16).to_le_bytes());
+        raw_too_many.extend(std::iter::repeat_n(3u8, MAX_GRID_TRACKS + 1)); // Auto
+        raw_too_many.extend_from_slice(&0u16.to_le_bytes());
+        assert!(decode_batch(&raw_too_many).is_err());
+
+        let mut raw_bad_tag = Vec::from(*FUIC_MAGIC);
+        raw_bad_tag.push(FUIC_VERSION);
+        raw_bad_tag.push(FUIC_FLAGS_DEFAULT);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(CMD_SET_MODIFIERS);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(0);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(OP_GRID);
+        raw_bad_tag.push(0);
+        raw_bad_tag.extend_from_slice(&1u16.to_le_bytes());
+        raw_bad_tag.push(9); // invalid track tag
+        raw_bad_tag.extend_from_slice(&0u16.to_le_bytes());
+        assert!(decode_batch(&raw_bad_tag).is_err());
     }
 }

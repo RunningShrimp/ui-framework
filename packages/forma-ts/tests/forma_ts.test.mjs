@@ -565,6 +565,27 @@ function decodeFuicModifierOps(buffer) {
       case IR.MODIFIER_OP.Scroll: u8(); opt(() => { pos += 4; }); return { tag };
       case IR.MODIFIER_OP.ZIndex: pos += 4; return { tag };
       case IR.MODIFIER_OP.ContentClamp: pos += 2; return { tag };
+      case IR.MODIFIER_OP.Grid: {
+        const autoFlow = u8();
+        const readTracks = () => {
+          const n = u16();
+          const out = [];
+          for (let i = 0; i < n; i += 1) {
+            const k = u8();
+            if (k <= 2) {
+              const v = view.getFloat32(pos, true);
+              pos += 4;
+              out.push({ kind: k, value: v });
+            } else {
+              out.push({ kind: k });
+            }
+          }
+          return out;
+        };
+        const columns = readTracks();
+        const rows = readTracks();
+        return { tag, autoFlow, columns, rows };
+      }
       case IR.MODIFIER_OP.Background:
       case IR.MODIFIER_OP.Foreground: skipColor(); return { tag };
       case IR.MODIFIER_OP.Border: pos += 4; skipColor(); return { tag };
@@ -985,4 +1006,57 @@ test("widgets_bind_onTrigger_once_and_adaptive_shell_honors_explicit_direction",
   const colDir = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Direction);
   assert.equal(colDir.value, IR.LAYOUT_DIRECTION.Column);
   assert.equal(FormaTS.AdaptiveShell({ name: "Shell", compact: true, direction: "row" }).props.direction, "row");
+});
+
+test("grid builder and Modifier.grid encode OP_GRID and reject invalid tracks", () => {
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+
+  const vnode = FormaTS.grid(
+    {
+      columns: [{ kind: "Px", value: 120 }, "1fr", "auto", "25%", "min-content", "max-content"],
+      rows: [{ kind: "Px", value: 48 }],
+      autoFlow: "RowDense",
+      gap: 8,
+    },
+    text("Cell A"),
+    text("Cell B"),
+  );
+  mount(vnode);
+  assert.equal(batches.length, 1);
+  const nodes = decodeFuicModifierOps(batches[0]);
+  const gridOp = nodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Grid);
+  assert.ok(gridOp, "expected OP_GRID in FUIC v2 batch");
+  assert.equal(gridOp.autoFlow, IR.GRID_AUTO_FLOW.RowDense);
+  assert.equal(gridOp.columns.length, 6);
+  assert.equal(gridOp.rows.length, 1);
+  assert.equal(gridOp.columns[0].kind, 0);
+  assert.equal(gridOp.columns[0].value, 120);
+  assert.equal(gridOp.columns[1].kind, 2);
+  assert.equal(gridOp.columns[1].value, 1);
+
+  batches.length = 0;
+  const modNode = column(
+    { modifier: FormaTS.Modifier.new().grid({ columns: ["1fr", "2fr"], autoFlow: "Column" }) },
+    text("X"),
+  );
+  mount(modNode);
+  const modGrid = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Grid);
+  assert.ok(modGrid);
+  assert.equal(modGrid.autoFlow, IR.GRID_AUTO_FLOW.Column);
+  assert.equal(modGrid.columns.length, 2);
+
+  assert.throws(
+    () => mount(FormaTS.grid({ columns: Array.from({ length: 65 }, () => "1fr") })),
+    RangeError,
+  );
+  assert.throws(
+    () => mount(FormaTS.grid({ columns: [{ kind: "Px", value: -1 }] })),
+    RangeError,
+  );
 });

@@ -15,6 +15,8 @@ import type {
   EnvOverride,
   FormaIRNamespace,
   FuicBatch,
+  GridAutoFlowName,
+  GridTrack,
   IconIdName,
   Insets,
   KeyName,
@@ -46,6 +48,8 @@ export type {
   EnvOverride,
   FormaIRNamespace,
   FuicBatch,
+  GridAutoFlowName,
+  GridTrack,
   IconIdName,
   Insets,
   KeyName,
@@ -180,6 +184,7 @@ export declare class Modifier {
   scroll(axis?: string | number, offset?: number | null): Modifier;
   zIndex(z: number): Modifier;
   contentClamp(maxCh: number): Modifier;
+  grid(spec: GridSpecInput): Modifier;
 
   // 2. 视觉
   background(color: ColorInput): Modifier;
@@ -333,10 +338,19 @@ export interface VNode {
 
 export type VNodeChild = VNode | null | undefined | VNodeChild[];
 
+export type GridTrackInput = GridTrack | number | "auto" | "min-content" | "max-content" | `${number}fr` | `${number}%` | `${number}px`;
+
+export interface GridSpecInput {
+  columns?: ReadonlyArray<GridTrackInput>;
+  rows?: ReadonlyArray<GridTrackInput>;
+  autoFlow?: EnumInput<GridAutoFlowName>;
+}
+
 export function h(kind: string, props?: VNodeProps | null, ...children: VNodeChild[]): VNode;
 export function column(props?: VNodeProps | null, ...children: VNodeChild[]): VNode;
 export function row(props?: VNodeProps | null, ...children: VNodeChild[]): VNode;
 export function stack(props?: VNodeProps | null, ...children: VNodeChild[]): VNode;
+export function grid(props?: (VNodeProps & GridSpecInput) | null, ...children: VNodeChild[]): VNode;
 export function scroll(props?: VNodeProps | null, ...children: VNodeChild[]): VNode;
 export function text(content: string | number | boolean, props?: VNodeProps | null): VNode;
 export function text(props: VNodeProps): VNode;

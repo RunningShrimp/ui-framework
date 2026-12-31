@@ -15,8 +15,8 @@ use forma_kernel::{
     ActionIntent, AxRelation, AxStates, ColorRole, CommandId, RiskTier, Role, Stroke,
 };
 use forma_runtime::{
-    CallbackEvent, CallbackId, ColorSpec, CustomPaint, GestureBinding, Insets, Modifier,
-    OverlayKind, RadiusSpec, SizeSpec,
+    CallbackEvent, CallbackId, ColorSpec, CustomPaint, GestureBinding, GridAutoFlowMode, GridSpec,
+    GridTrack, Insets, Modifier, OverlayKind, RadiusSpec, SizeSpec,
 };
 
 use crate::context::ViewContext;
@@ -168,6 +168,20 @@ pub fn stack(children: impl IntoViews) -> View {
     View::Element(el)
 }
 
+/// 自由构造函数:CSS Grid 容器(`Display::Grid`, `SPEC-V5-04-R3`, `IC-01`)。
+#[must_use]
+pub fn grid(
+    columns: impl IntoIterator<Item = GridTrack>,
+    gap: f32,
+    children: impl IntoViews,
+) -> View {
+    let mut el = Element::new(Role::Generic, "")
+        .grid_columns(columns)
+        .with_gap(gap.max(0.0));
+    el.children = children.into_views();
+    View::Element(el)
+}
+
 /// 自由构造函数:垂直滚动容器(`View::Element`)。
 #[must_use]
 pub fn scroll(name: impl Into<String>, height: f32, children: impl IntoViews) -> View {
@@ -250,6 +264,9 @@ pub(crate) enum LocalStateSpec {
         viewport_height: f32,
         anchor: forma_design::VirtualAnchor,
         overscan: usize,
+        initial_scroll_offset: f32,
+        row_heights: Arc<[f32]>,
+        sticky_header_height: Option<f32>,
     },
 }
 
@@ -672,6 +689,30 @@ impl View {
     pub fn push(self, child: impl Into<View>) -> Self {
         Self::Element(self.into_element().push(child))
     }
+
+    /// 启用 CSS `Display::Grid` 并指定完整 [`GridSpec`]。
+    #[must_use]
+    pub fn grid(self, spec: GridSpec) -> Self {
+        Self::Element(self.into_element().grid(spec))
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置列轨道列表。
+    #[must_use]
+    pub fn grid_columns(self, columns: impl IntoIterator<Item = GridTrack>) -> Self {
+        Self::Element(self.into_element().grid_columns(columns))
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置行轨道列表。
+    #[must_use]
+    pub fn grid_rows(self, rows: impl IntoIterator<Item = GridTrack>) -> Self {
+        Self::Element(self.into_element().grid_rows(rows))
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置自动流方向。
+    #[must_use]
+    pub fn grid_auto_flow(self, flow: GridAutoFlowMode) -> Self {
+        Self::Element(self.into_element().grid_auto_flow(flow))
+    }
 }
 
 /// 容器元素:方向/间距/内边距/尺寸/底色 + 语义角色 + 可选列键。
@@ -689,6 +730,8 @@ pub struct Element {
     pub intent: ActionIntent,
     /// 主轴方向。
     pub direction: Direction,
+    /// 可选 CSS Grid 布局规格(`Display::Grid`, `SPEC-V5-04-R3`)。
+    pub grid: Option<GridSpec>,
     /// 交叉轴对齐(默认 [`Align::Stretch`])。
     pub align: Align,
     /// 主轴对齐(默认 [`Justify::Start`])。
@@ -772,6 +815,7 @@ impl Element {
             states: AxStates::default(),
             intent: ActionIntent::Primary,
             direction: Direction::Column,
+            grid: None,
             align: Align::Stretch,
             justify: Justify::Start,
             gap: 0.0,
@@ -876,6 +920,37 @@ impl Element {
     #[must_use]
     pub fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    /// 启用 CSS `Display::Grid` 并指定完整 [`GridSpec`]。
+    #[must_use]
+    pub fn grid(mut self, spec: GridSpec) -> Self {
+        self.grid = Some(spec);
+        self
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置列轨道列表。
+    #[must_use]
+    pub fn grid_columns(mut self, columns: impl IntoIterator<Item = GridTrack>) -> Self {
+        let spec = self.grid.get_or_insert_with(GridSpec::default);
+        spec.columns = columns.into_iter().collect();
+        self
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置行轨道列表。
+    #[must_use]
+    pub fn grid_rows(mut self, rows: impl IntoIterator<Item = GridTrack>) -> Self {
+        let spec = self.grid.get_or_insert_with(GridSpec::default);
+        spec.rows = rows.into_iter().collect();
+        self
+    }
+
+    /// 启用 CSS `Display::Grid` 并设置自动流方向。
+    #[must_use]
+    pub fn grid_auto_flow(mut self, flow: GridAutoFlowMode) -> Self {
+        let spec = self.grid.get_or_insert_with(GridSpec::default);
+        spec.auto_flow = flow;
         self
     }
 

@@ -493,33 +493,36 @@ fn resolve_view_states(
                         viewport_height,
                         anchor,
                         overscan,
+                        initial_scroll_offset,
+                        row_heights,
+                        ..
                     } => {
                         if let Some(st) = engine
                             .state_store()
                             .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
                         {
-                            let mut snap = if engine
+                            let meta_same = engine
                                 .state_store()
                                 .get(node, &crate::widgets::VIRTUAL_LIST_META_KEY)
                                 .copied()
-                                == Some((*row_height, *anchor, *overscan))
-                            {
-                                st.clone()
-                            } else {
-                                let mut rebuilt = forma_design::VirtualWindowState::new(
-                                    *item_count,
-                                    *row_height,
-                                    *viewport_height,
-                                )
-                                .with_anchor(*anchor)
-                                .with_overscan(*overscan);
-                                if st.anchor() == *anchor && !st.is_stuck_to_bottom() {
-                                    rebuilt.set_scroll_offset(st.scroll_offset());
-                                }
-                                rebuilt
-                            };
-                            snap.set_viewport_height(*viewport_height);
-                            snap.set_item_count(*item_count);
+                                == Some((*row_height, *anchor, *overscan));
+                            let prev_heights = engine
+                                .state_store()
+                                .get(node, &crate::widgets::VIRTUAL_LIST_HEIGHTS_KEY);
+                            let heights_same = prev_heights
+                                .is_some_and(|prev| virtual_heights_equal(prev, row_heights));
+                            let snap = sync_virtual_window_state(
+                                Some(st),
+                                meta_same,
+                                heights_same,
+                                *item_count,
+                                *row_height,
+                                *viewport_height,
+                                *anchor,
+                                *overscan,
+                                *initial_scroll_offset,
+                                row_heights,
+                            );
                             let win = snap.window();
                             apply_virtual_spacers(&mut el, win.top_spacer, win.bottom_spacer);
                         }
@@ -601,6 +604,67 @@ fn apply_tabs_selected(
             }
         }
     }
+}
+
+fn virtual_heights_equal(a: &std::sync::Arc<[f32]>, b: &std::sync::Arc<[f32]>) -> bool {
+    std::sync::Arc::ptr_eq(a, b)
+        || (a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(lhs, rhs)| lhs.to_bits() == rhs.to_bits()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_virtual_window_state(
+    prev_state: Option<&forma_design::VirtualWindowState>,
+    meta_same: bool,
+    heights_same: bool,
+    item_count: usize,
+    row_height: f32,
+    viewport_height: f32,
+    anchor: forma_design::VirtualAnchor,
+    overscan: usize,
+    initial_scroll_offset: f32,
+    row_heights: &[f32],
+) -> forma_design::VirtualWindowState {
+    let reset_to_uniform = meta_same && !heights_same && row_heights.is_empty();
+    let Some(prev) = prev_state else {
+        let mut next =
+            forma_design::VirtualWindowState::new(item_count, row_height, viewport_height)
+                .with_anchor(anchor)
+                .with_overscan(overscan);
+        crate::widgets::data::VirtualList::sync_heights(&mut next, row_heights);
+        if anchor != forma_design::VirtualAnchor::BottomSticky {
+            crate::widgets::data::VirtualList::apply_initial_scroll(
+                &mut next,
+                initial_scroll_offset,
+            );
+        }
+        return next;
+    };
+    if !meta_same || reset_to_uniform {
+        let mut next =
+            forma_design::VirtualWindowState::new(item_count, row_height, viewport_height)
+                .with_anchor(anchor)
+                .with_overscan(overscan);
+        crate::widgets::data::VirtualList::sync_heights(&mut next, row_heights);
+        if prev.anchor() == anchor && !prev.is_stuck_to_bottom() {
+            next.set_scroll_offset(prev.scroll_offset());
+        } else if anchor != forma_design::VirtualAnchor::BottomSticky {
+            crate::widgets::data::VirtualList::apply_initial_scroll(
+                &mut next,
+                initial_scroll_offset,
+            );
+        }
+        return next;
+    }
+    let mut next = prev.clone();
+    next.set_viewport_height(viewport_height);
+    next.set_item_count(item_count);
+    if !heights_same {
+        crate::widgets::data::VirtualList::sync_heights(&mut next, row_heights);
+    }
+    next
 }
 
 fn apply_virtual_spacers(el: &mut Element, top_spacer: f32, bottom_spacer: f32) {
@@ -975,30 +1039,40 @@ fn apply_post_batch(
                 viewport_height,
                 anchor,
                 overscan,
+                initial_scroll_offset,
+                row_heights,
+                sticky_header_height,
             } => {
-                let prev_meta = engine
+                let target_meta = (row_height, anchor, overscan);
+                let meta_same = engine
                     .state_store()
                     .get(node, &crate::widgets::VIRTUAL_LIST_META_KEY)
-                    .copied();
-                let target_meta = (row_height, anchor, overscan);
-                if prev_meta != Some(target_meta) {
-                    let prev_scroll = engine
+                    .copied()
+                    == Some(target_meta);
+                let heights_same = engine
+                    .state_store()
+                    .get(node, &crate::widgets::VIRTUAL_LIST_HEIGHTS_KEY)
+                    .is_some_and(|prev| virtual_heights_equal(prev, &row_heights));
+                let reset_to_uniform = meta_same && !heights_same && row_heights.is_empty();
+                let (win, clamped_sticky) = if !meta_same || reset_to_uniform {
+                    let prev_state = engine
                         .state_store()
-                        .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
-                        .and_then(|s| {
-                            (s.anchor() == anchor && !s.is_stuck_to_bottom())
-                                .then_some(s.scroll_offset())
-                        });
-                    let mut next = forma_design::VirtualWindowState::new(
+                        .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY);
+                    let next = sync_virtual_window_state(
+                        prev_state,
+                        meta_same,
+                        heights_same,
                         item_count,
                         row_height,
                         viewport_height,
-                    )
-                    .with_anchor(anchor)
-                    .with_overscan(overscan);
-                    if let Some(offset) = prev_scroll {
-                        next.set_scroll_offset(offset);
-                    }
+                        anchor,
+                        overscan,
+                        initial_scroll_offset,
+                        &row_heights,
+                    );
+                    let win = next.window();
+                    let sticky = sticky_header_height
+                        .map(|h| next.sticky_header_y(0, None, h).unwrap_or(0.0));
                     if let Ok(slot) = engine.state_store_mut().get_or_insert_with(
                         node,
                         &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
@@ -1013,21 +1087,126 @@ fn apply_post_batch(
                     ) {
                         *meta_slot = target_meta;
                     }
-                } else if let Ok(st) = engine.state_store_mut().get_or_insert_with(
-                    node,
-                    &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
-                    || {
-                        forma_design::VirtualWindowState::new(
-                            item_count,
-                            row_height,
-                            viewport_height,
+                    if let Ok(h_slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::VIRTUAL_LIST_HEIGHTS_KEY,
+                        || std::sync::Arc::clone(&row_heights),
+                    ) {
+                        *h_slot = std::sync::Arc::clone(&row_heights);
+                    }
+                    (win, sticky)
+                } else {
+                    let (win, sticky) = if let Ok(st) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
+                        || {
+                            sync_virtual_window_state(
+                                None,
+                                false,
+                                false,
+                                item_count,
+                                row_height,
+                                viewport_height,
+                                anchor,
+                                overscan,
+                                initial_scroll_offset,
+                                &row_heights,
+                            )
+                        },
+                    ) {
+                        st.set_viewport_height(viewport_height);
+                        st.set_item_count(item_count);
+                        if !heights_same {
+                            crate::widgets::data::VirtualList::sync_heights(st, &row_heights);
+                        }
+                        (
+                            st.window(),
+                            sticky_header_height
+                                .map(|h| st.sticky_header_y(0, None, h).unwrap_or(0.0)),
                         )
-                        .with_anchor(anchor)
-                        .with_overscan(overscan)
-                    },
-                ) {
-                    st.set_viewport_height(viewport_height);
-                    st.set_item_count(item_count);
+                    } else {
+                        (
+                            forma_design::VirtualWindow {
+                                start: 0,
+                                end: 0,
+                                top_spacer: 0.0,
+                                bottom_spacer: 0.0,
+                                total_height: 0.0,
+                            },
+                            None,
+                        )
+                    };
+                    if !heights_same
+                        && let Ok(h_slot) = engine.state_store_mut().get_or_insert_with(
+                            node,
+                            &crate::widgets::VIRTUAL_LIST_HEIGHTS_KEY,
+                            || std::sync::Arc::clone(&row_heights),
+                        )
+                    {
+                        *h_slot = std::sync::Arc::clone(&row_heights);
+                    }
+                    (win, sticky)
+                };
+                if let Some(clamped) = clamped_sticky
+                    && let Ok(slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::VIRTUAL_STICKY_HEADER_Y_KEY,
+                        || clamped,
+                    )
+                {
+                    *slot = clamped;
+                }
+                // Scoped lookup strictly within direct children of `node` filtered by `node_keys`.
+                let mut child_row_nodes: BTreeMap<usize, NodeId> = BTreeMap::new();
+                if let Ok(children) = engine.tree().children(node) {
+                    for child in children {
+                        if let Some(key) = node_keys.get(&child)
+                            && let Some(idx) = key
+                                .strip_prefix("row-")
+                                .or_else(|| key.strip_prefix("log-"))
+                                .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            child_row_nodes.insert(idx, child);
+                        }
+                    }
+                }
+                let live_child_set: BTreeSet<NodeId> = child_row_nodes.values().copied().collect();
+                let dead_or_stale: Vec<NodeId> = engine
+                    .state_store()
+                    .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
+                    .map(|st| {
+                        st.slot_handles()
+                            .into_iter()
+                            .filter(|&h| {
+                                engine.tree().parent(h).is_err() || !live_child_set.contains(&h)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let can_reconcile = win.start >= win.end
+                    || (win.start..win.end).all(|idx| child_row_nodes.contains_key(&idx));
+                if let Some(st) = engine
+                    .state_store_mut()
+                    .get_mut(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
+                {
+                    if !dead_or_stale.is_empty() {
+                        st.prune_slots(|h| !dead_or_stale.contains(&h));
+                    }
+                    if can_reconcile {
+                        let mut missing_row = false;
+                        let _ = st.reconcile_slots_with(|idx| {
+                            child_row_nodes.get(&idx).copied().unwrap_or_else(|| {
+                                missing_row = true;
+                                NodeId {
+                                    index: u32::MAX,
+                                    generation: 0,
+                                }
+                            })
+                        });
+                        if missing_row {
+                            st.prune_slots(|h| h.index != u32::MAX);
+                        }
+                    }
                 }
                 if anchor == forma_design::VirtualAnchor::BottomSticky
                     && !jump_latest_candidates.is_empty()
@@ -1377,6 +1556,9 @@ impl<'a> MountDraft<'a> {
             Direction::Row => LayoutDirection::Row,
             Direction::Column => LayoutDirection::Column,
         }));
+        if let Some(ref grid) = element.grid {
+            ops.push(ModifierOp::Grid(grid.clone()));
+        }
         ops.push(ModifierOp::Align {
             items: Some(match element.align {
                 Align::Stretch => LayoutAlign::Stretch,
@@ -2990,5 +3172,133 @@ mod tests {
             drag_began_count, 1,
             "Modifier::drag must survive Element.gestures and fire Began once"
         );
+    }
+
+    #[test]
+    fn grid_dsl_mounts_real_display_grid_and_positions_cells() {
+        use crate::view::grid;
+        use forma_layout::Display;
+        use forma_runtime::GridTrack;
+
+        let mut engine = FrameEngine::new(Size {
+            width: 310.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let make_view = |h: f32| {
+            grid(
+                [GridTrack::Px(100.0), GridTrack::Fr(1.0)],
+                10.0,
+                (
+                    Element::new(Role::Generic, "a").key("a").height(h),
+                    Element::new(Role::Generic, "b").key("b").height(h),
+                    Element::new(Role::Generic, "c").key("c").height(h),
+                ),
+            )
+            .width(310.0)
+            .height(200.0)
+        };
+        let mut mounted = mount(&mut engine, None, &make_view(40.0)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+        assert_eq!(engine.style(mounted.root).unwrap().display, Display::Grid);
+        let children = engine.tree().children(mounted.root).unwrap();
+        let la = engine.world_rect(children[0]).unwrap();
+        let lb = engine.world_rect(children[1]).unwrap();
+        let lc = engine.world_rect(children[2]).unwrap();
+        assert!((la.x - 0.0).abs() < 0.5 && (la.width - 100.0).abs() < 0.5);
+        assert!((lb.x - 110.0).abs() < 0.5 && (lb.width - 200.0).abs() < 0.5);
+        assert!((lc.x - 0.0).abs() < 0.5 && lc.y > 40.0);
+
+        update(&mut engine, &mut mounted, &make_view(50.0)).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+        assert_eq!(engine.style(mounted.root).unwrap().display, Display::Grid);
+    }
+
+    #[test]
+    fn virtual_list_prunes_dead_active_and_free_slots_and_scopes_keys_per_table() {
+        use crate::widgets::{DataTable, VIRTUAL_WINDOW_STATE_KEY};
+
+        let make_rows = |prefix: &str, count: usize| -> Vec<Vec<String>> {
+            (0..count).map(|i| vec![format!("{prefix}-{i}")]).collect()
+        };
+        let build = |off_a: f32, off_b: f32| {
+            View::Element(
+                Element::column(8.0)
+                    .push(
+                        View::from(
+                            DataTable::new("TableA", ["Val"], make_rows("A", 30))
+                                .compact(true)
+                                .sticky_header(true)
+                                .viewport_height(84.0)
+                                .scroll_offset(off_a),
+                        )
+                        .key("table-a"),
+                    )
+                    .push(
+                        View::from(
+                            DataTable::new("TableB", ["Val"], make_rows("B", 30))
+                                .compact(true)
+                                .sticky_header(false)
+                                .viewport_height(84.0)
+                                .scroll_offset(off_b),
+                        )
+                        .key("table-b"),
+                    ),
+            )
+        };
+
+        let mut engine = FrameEngine::new(Size {
+            width: 640.0,
+            height: 480.0,
+        });
+        let mut mounted = mount(&mut engine, None, &build(0.0, 0.0)).unwrap();
+        let grids: Vec<NodeId> = engine.tree().children(mounted.root).unwrap();
+        assert_eq!(grids.len(), 2);
+        let grid_a = grids[0];
+        let grid_b = grids[1];
+
+        let st_a = engine
+            .state_store()
+            .get(grid_a, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap();
+        let st_b = engine
+            .state_store()
+            .get(grid_b, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap();
+        let a_row0 = st_a.slot_of(0).expect("table A slot 0");
+        let b_row0 = st_b.slot_of(0).expect("table B slot 0");
+        assert_ne!(a_row0, b_row0, "scoped keys must not collide across tables");
+        assert_eq!(engine.tree().parent(a_row0).unwrap(), Some(grid_a));
+        assert_eq!(engine.tree().parent(b_row0).unwrap(), Some(grid_b));
+
+        // Directly scroll state first so window shifts past row 0 on next update.
+        DataTable::scroll_by(&mut engine, grid_a, 280.0);
+        update(&mut engine, &mut mounted, &build(280.0, 0.0)).unwrap();
+
+        let st_a_after = engine
+            .state_store()
+            .get(grid_a, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap();
+        for h in st_a_after.slot_handles() {
+            assert!(
+                engine.tree().parent(h).is_ok(),
+                "dead handle {h:?} survived in VirtualWindowState"
+            );
+        }
+        // Verify all active slots of A belong to A, and B's belong to B.
+        for idx in 0..30 {
+            if let Some(n) = st_a_after.slot_of(idx) {
+                assert_eq!(engine.tree().parent(n).unwrap(), Some(grid_a));
+            }
+        }
+        let st_b_after = engine
+            .state_store()
+            .get(grid_b, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap();
+        for idx in 0..30 {
+            if let Some(n) = st_b_after.slot_of(idx) {
+                assert_eq!(engine.tree().parent(n).unwrap(), Some(grid_b));
+            }
+        }
     }
 }

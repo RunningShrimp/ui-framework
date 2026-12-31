@@ -17,12 +17,12 @@ use forma_kernel::{ActionIntent, FormaError, RiskTier};
 use forma_runtime::ir_schema::{
     ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_EVENT_TAGS,
     FUEV_FLAGS_DEFAULT, FUEV_HEADER_LEN, FUEV_MAGIC, FUEV_VERSION, FUIC_CMD_TAGS,
-    FUIC_FLAGS_DEFAULT, FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, ICON_CUSTOM_TAG,
-    ICON_ID_DISCRIMINANTS, KEY_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS,
-    LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS, MAX_WHEN_STATE_DEPTH,
-    MODIFIER_OP_TAGS, NODE_KIND_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS, PART_ID_DISCRIMINANTS,
-    ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS, encode_action_intent,
-    encode_risk_tier,
+    FUIC_FLAGS_DEFAULT, FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, GRID_AUTO_FLOW_DISCRIMINANTS,
+    ICON_CUSTOM_TAG, ICON_ID_DISCRIMINANTS, KEY_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS,
+    LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS, MAX_GRID_TRACKS,
+    MAX_WHEN_STATE_DEPTH, MODIFIER_OP_TAGS, NODE_KIND_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS,
+    PART_ID_DISCRIMINANTS, ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS,
+    encode_action_intent, encode_risk_tier,
 };
 use forma_rust_dsl::widgets::CORE_WIDGET_META;
 
@@ -450,6 +450,7 @@ fn render_js() -> String {
         out,
         "  const MAX_WHEN_STATE_DEPTH = {MAX_WHEN_STATE_DEPTH};"
     );
+    let _ = writeln!(out, "  const MAX_GRID_TRACKS = {MAX_GRID_TRACKS};");
     let _ = writeln!(out, "  const ICON_CUSTOM_TAG = 0x{ICON_CUSTOM_TAG:04X};");
     out.push_str("  const MIN_EVT_BYTES = 5;\n\n");
 
@@ -481,6 +482,12 @@ fn render_js() -> String {
         &mut out,
         "LAYOUT_JUSTIFY",
         LAYOUT_JUSTIFY_DISCRIMINANTS,
+        false,
+    );
+    push_js_u8_map(
+        &mut out,
+        "GRID_AUTO_FLOW",
+        GRID_AUTO_FLOW_DISCRIMINANTS,
         false,
     );
     push_js_u8_map(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);
@@ -530,6 +537,7 @@ fn render_js() -> String {
         "FUEV_HEADER_LEN",
         "ALL_AX_STATES_MASK",
         "MAX_WHEN_STATE_DEPTH",
+        "MAX_GRID_TRACKS",
         "ICON_CUSTOM_TAG",
         "MIN_EVT_BYTES",
         "ROLE",
@@ -547,6 +555,7 @@ fn render_js() -> String {
         "LAYOUT_DIRECTION",
         "LAYOUT_ALIGN",
         "LAYOUT_JUSTIFY",
+        "GRID_AUTO_FLOW",
         "CMD_TAG",
         "EVENT_TAG",
         "MODIFIER_OP",
@@ -603,6 +612,7 @@ fn render_dts() -> String {
     );
     push_dts_union_u8(&mut out, "LayoutAlignName", LAYOUT_ALIGN_DISCRIMINANTS);
     push_dts_union_u8(&mut out, "LayoutJustifyName", LAYOUT_JUSTIFY_DISCRIMINANTS);
+    push_dts_union_u8(&mut out, "GridAutoFlowName", GRID_AUTO_FLOW_DISCRIMINANTS);
 
     out.push_str("export interface FormaIRConstants {\n");
     let _ = writeln!(
@@ -638,6 +648,7 @@ fn render_dts() -> String {
         out,
         "  readonly MAX_WHEN_STATE_DEPTH: {MAX_WHEN_STATE_DEPTH};"
     );
+    let _ = writeln!(out, "  readonly MAX_GRID_TRACKS: {MAX_GRID_TRACKS};");
     let _ = writeln!(out, "  readonly ICON_CUSTOM_TAG: 0x{ICON_CUSTOM_TAG:04X};");
     out.push_str("  readonly MIN_EVT_BYTES: 5;\n");
     push_dts_const_map_u8(&mut out, "KEY", KEY_DISCRIMINANTS, false);
@@ -664,6 +675,12 @@ fn render_dts() -> String {
         &mut out,
         "LAYOUT_JUSTIFY",
         LAYOUT_JUSTIFY_DISCRIMINANTS,
+        false,
+    );
+    push_dts_const_map_u8(
+        &mut out,
+        "GRID_AUTO_FLOW",
+        GRID_AUTO_FLOW_DISCRIMINANTS,
         false,
     );
     push_dts_const_map_u8(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);

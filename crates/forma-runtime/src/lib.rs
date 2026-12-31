@@ -77,10 +77,11 @@ pub use ir::{
     decode_events, encode_batch, encode_events,
 };
 pub use ir_schema::{
-    CommandNodeId, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS,
-    LAYOUT_JUSTIFY_DISCRIMINANTS, LayoutAlign, LayoutDirection, LayoutJustify, decode_layout_align,
-    decode_layout_direction, decode_layout_justify, encode_layout_align, encode_layout_direction,
-    encode_layout_justify,
+    CommandNodeId, GRID_AUTO_FLOW_DISCRIMINANTS, GridAutoFlowMode, GridSpec, GridTrack,
+    LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS,
+    LayoutAlign, LayoutDirection, LayoutJustify, MAX_GRID_TRACKS, decode_grid_auto_flow,
+    decode_layout_align, decode_layout_direction, decode_layout_justify, encode_grid_auto_flow,
+    encode_layout_align, encode_layout_direction, encode_layout_justify,
 };
 pub use modifier::{
     BorderSpec, CallbackEvent, CallbackId, ColorSpec, EnvOverride, FoldedNode, Insets, Modifier,
