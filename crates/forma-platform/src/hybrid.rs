@@ -10,6 +10,12 @@ use forma_kernel::{
     validate_native_view_slot,
 };
 
+/// Pack a generational [`NativeViewId`] into a flat `u64` (`index << 32 | generation`).
+#[must_use]
+pub const fn pack_native_view_id(view_id: NativeViewId) -> u64 {
+    ((view_id.index as u64) << 32) | (view_id.generation as u64)
+}
+
 /// Resolved platform-agnostic geometry produced from a [`NativeViewSlot`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedNativeGeometry {

@@ -19,6 +19,8 @@ pub(crate) mod common;
 pub mod glyph_atlas;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
+#[cfg(all(feature = "vello-cpu", not(target_arch = "wasm32")))]
+pub mod subpixel;
 
 #[cfg(feature = "gpu")]
 pub(crate) mod dual_kawase;
@@ -156,7 +158,8 @@ mod cpu_backend {
         fonts: ByteBudgetLru<u64, CachedFont>,
         missing_font_count: u64,
         deterministic_atlas: bool,
-        active_atlas_map: std::collections::BTreeMap<crate::glyph_atlas::GlyphAtlasKey, [u8; 4]>,
+        deterministic_frame_sig: Option<(usize, u64)>,
+        active_atlas_map: ByteBudgetLru<crate::glyph_atlas::GlyphAtlasKey, [u8; 4]>,
     }
 
     /// Vello CPU 无头后端。
@@ -167,6 +170,8 @@ mod cpu_backend {
         pixmap: Pixmap,
         scratch: Mutex<CpuScratch>,
         frames: u64,
+        #[cfg(not(target_arch = "wasm32"))]
+        subpixel_order: crate::subpixel::SubpixelOrder,
         texture_counters: forma_kernel::ExternalTextureCounters,
     }
 
@@ -195,11 +200,29 @@ mod cpu_backend {
                     fonts: ByteBudgetLru::new(font_budget_bytes),
                     missing_font_count: 0,
                     deterministic_atlas: false,
-                    active_atlas_map: std::collections::BTreeMap::new(),
+                    deterministic_frame_sig: None,
+                    active_atlas_map: ByteBudgetLru::new(
+                        crate::cache::DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES,
+                    ),
                 }),
                 frames: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                subpixel_order: crate::subpixel::SubpixelOrder::Grayscale,
                 texture_counters: forma_kernel::ExternalTextureCounters::new(),
             }
+        }
+
+        /// Set LCD subpixel antialiasing mode (`Grayscale` default preserves golden baselines).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_subpixel_order(&mut self, order: crate::subpixel::SubpixelOrder) {
+            self.subpixel_order = order;
+        }
+
+        /// Current LCD subpixel antialiasing mode.
+        #[cfg(not(target_arch = "wasm32"))]
+        #[must_use]
+        pub fn subpixel_order(&self) -> crate::subpixel::SubpixelOrder {
+            self.subpixel_order
         }
 
         /// Enable or disable strictly history-independent glyph atlas packing (`SPEC-V4-06-R3`).
@@ -212,8 +235,29 @@ mod cpu_backend {
                 // Drop any prior non-deterministic atlas state immediately.
                 scratch.resources = Resources::new();
                 scratch.active_atlas_map.clear();
+                scratch.deterministic_frame_sig = None;
             }
             scratch.deterministic_atlas = enabled;
+        }
+
+        /// Number of resident entries tracked in the bounded `active_atlas_map` LRU.
+        #[must_use]
+        pub fn active_atlas_map_len(&self) -> usize {
+            self.scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_atlas_map
+                .len()
+        }
+
+        /// Resident byte footprint tracked in the bounded `active_atlas_map` LRU.
+        #[must_use]
+        pub fn active_atlas_map_bytes(&self) -> usize {
+            self.scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_atlas_map
+                .bytes_used()
         }
 
         /// Whether strictly history-independent glyph atlas packing is enabled (`SPEC-V4-06-R3`).
@@ -238,12 +282,8 @@ mod cpu_backend {
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::glyph_atlas::build_snapshot(
-                &scratch.active_atlas_map,
-                &mut scratch.fonts,
-                width,
-                height,
-            )
+            let ordered = crate::glyph_atlas::active_atlas_map_to_btree(&scratch.active_atlas_map);
+            crate::glyph_atlas::build_snapshot(&ordered, &mut scratch.fonts, width, height)
         }
 
         /// Snapshot of CPU readback / external texture counters (`SPEC-V4-06-AC2`).
@@ -576,6 +616,30 @@ mod cpu_backend {
                     }
                     true
                 }
+                SceneItem::WideRect {
+                    rect,
+                    radii,
+                    color,
+                    clip,
+                } => {
+                    let Ok(rgba) = color.to_srgb_rgba8() else {
+                        return false;
+                    };
+                    Self::paint_item(
+                        ctx,
+                        resources,
+                        image_cache,
+                        fonts,
+                        missing_font_count,
+                        &SceneItem::RoundedRect {
+                            rect: *rect,
+                            radii: *radii,
+                            fill: Paint::Solid(rgba),
+                            border: None,
+                            clip: *clip,
+                        },
+                    )
+                }
                 SceneItem::NativeViewSlot(_)
                 | SceneItem::PushLayer { .. }
                 | SceneItem::PopLayer => false,
@@ -604,6 +668,79 @@ mod cpu_backend {
             *rendered_any = true;
         }
 
+        /// Synchronize bounded `active_atlas_map` for `frame`, returning `false` if deterministic
+        /// mode detected a set change (caller must fall back to full `draw`).
+        fn sync_active_atlas_map(
+            scratch: &mut CpuScratch,
+            frame: &RecordedSceneFrame,
+            rebuild_on_deterministic_change: bool,
+        ) -> bool {
+            let frame_map =
+                crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
+            if scratch.deterministic_atlas {
+                let sig = crate::glyph_atlas::deterministic_atlas_signature(&frame_map);
+                let unchanged = if frame_map.len() <= crate::cache::DEFAULT_ACTIVE_ATLAS_MAX_ENTRIES
+                    && scratch.active_atlas_map.len() == frame_map.len()
+                {
+                    scratch.deterministic_frame_sig == Some(sig)
+                        && frame_map
+                            .keys()
+                            .all(|k| scratch.active_atlas_map.peek(k).is_some())
+                } else {
+                    scratch.deterministic_frame_sig == Some(sig)
+                };
+                if unchanged {
+                    return true;
+                }
+                if !rebuild_on_deterministic_change {
+                    return false;
+                }
+                scratch.resources = Resources::new();
+                scratch.active_atlas_map.clear();
+                // Insert in canonical sorted order; ByteBudgetLru retains deterministic suffix.
+                for (k, v) in frame_map {
+                    let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
+                    let _ = scratch.active_atlas_map.insert_with_bytes(k, v, cost);
+                }
+                // Warm strictly from retained LRU entries, never all evicted keys.
+                let retained =
+                    crate::glyph_atlas::active_atlas_map_to_btree(&scratch.active_atlas_map);
+                crate::glyph_atlas::preheat_resources(
+                    &mut scratch.resources,
+                    &mut scratch.fonts,
+                    &retained,
+                );
+                scratch.deterministic_frame_sig = Some(sig);
+                return true;
+            }
+            let mut unseen = std::collections::BTreeMap::new();
+            for (k, v) in frame_map {
+                if scratch.active_atlas_map.get(&k).is_none() {
+                    let cost = crate::cache::glyph_atlas_entry_bytes(k.variations.len());
+                    if scratch
+                        .active_atlas_map
+                        .insert_with_bytes(k.clone(), v, cost)
+                    {
+                        unseen.insert(k, v);
+                    }
+                }
+            }
+            if !unseen.is_empty() {
+                let mut retained = std::collections::BTreeMap::new();
+                for (k, v) in unseen {
+                    if scratch.active_atlas_map.peek(&k).is_some() {
+                        retained.insert(k, v);
+                    }
+                }
+                crate::glyph_atlas::preheat_resources(
+                    &mut scratch.resources,
+                    &mut scratch.fonts,
+                    &retained,
+                );
+            }
+            true
+        }
+
         fn draw(&mut self, frame: &RecordedSceneFrame) -> u32 {
             let scratch = self
                 .scratch
@@ -611,32 +748,7 @@ mod cpu_backend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
             scratch.ctx.reset();
-            let frame_map =
-                crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
-            if scratch.deterministic_atlas {
-                if !frame_map.keys().eq(scratch.active_atlas_map.keys()) {
-                    scratch.resources = Resources::new();
-                    crate::glyph_atlas::preheat_resources(
-                        &mut scratch.resources,
-                        &mut scratch.fonts,
-                        &frame_map,
-                    );
-                    scratch.active_atlas_map = frame_map;
-                }
-            } else {
-                let unseen: std::collections::BTreeMap<_, _> = frame_map
-                    .into_iter()
-                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
-                    .collect();
-                if !unseen.is_empty() {
-                    crate::glyph_atlas::preheat_resources(
-                        &mut scratch.resources,
-                        &mut scratch.fonts,
-                        &unseen,
-                    );
-                    scratch.active_atlas_map.extend(unseen);
-                }
-            }
+            let _ = Self::sync_active_atlas_map(scratch, frame, true);
             let mut transform_stack: Vec<Affine> = Vec::new();
             let mut draw_calls = 0u32;
             let mut rendered_any = false;
@@ -689,6 +801,50 @@ mod cpu_backend {
                         scratch.ctx.reset();
                         draw_calls = draw_calls.saturating_add(1);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    SceneItem::GlyphRun { run, bounds, clip }
+                        if transform_stack.is_empty()
+                            && self.subpixel_order != crate::subpixel::SubpixelOrder::Grayscale
+                            && !run.is_color
+                            && run.rgba[3] > 0
+                            && common::is_valid_rect(*bounds) =>
+                    {
+                        let font_data = scratch.fonts.get(&run.font_id).and_then(|cached| {
+                            common::is_valid_font_bytes(&cached.bytes, run.font_index)
+                                .then(|| FontData::new(cached.blob.clone(), run.font_index))
+                        });
+                        if let Some(font) = font_data {
+                            // Flush pending draws before checking dst alpha < 255 in subpixel pass.
+                            Self::flush_segment(
+                                &mut self.pixmap,
+                                &mut scratch.ctx,
+                                &mut scratch.resources,
+                                &mut rendered_any,
+                            );
+                            scratch.ctx.reset();
+                            if crate::subpixel::rasterize_subpixel_glyph_run(
+                                &mut self.pixmap,
+                                &mut scratch.resources,
+                                &font,
+                                run,
+                                *bounds,
+                                *clip,
+                                self.subpixel_order,
+                            ) || Self::paint_item(
+                                &mut scratch.ctx,
+                                &mut scratch.resources,
+                                &mut scratch.image_cache,
+                                &mut scratch.fonts,
+                                &mut scratch.missing_font_count,
+                                item,
+                            ) {
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
+                        } else {
+                            scratch.missing_font_count =
+                                scratch.missing_font_count.saturating_add(1);
+                        }
+                    }
                     other => {
                         if Self::paint_item(
                             &mut scratch.ctx,
@@ -725,6 +881,10 @@ mod cpu_backend {
         /// 仅当合成层或 `BackdropBlur` 的有效影响范围与任一脏区相交(或含无裁剪/
         /// 变换层)时才回退整帧重绘,其余情形保持局部光栅快路径。
         fn draw_damaged(&mut self, frame: &RecordedSceneFrame, damage: &[Rect]) -> u32 {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.subpixel_order != crate::subpixel::SubpixelOrder::Grayscale {
+                return self.draw(frame);
+            }
             let mut regions: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(damage.len());
             for r in damage {
                 let x0 = (r.x.max(0.0).floor() as usize).min(usize::from(self.width));
@@ -747,38 +907,12 @@ mod cpu_backend {
             if damage_touches_layer_or_blur(&frame.items, &regions) {
                 return self.draw(frame);
             }
-            let frame_map = {
-                let scratch = self
-                    .scratch
-                    .get_mut()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let map = crate::glyph_atlas::collect_sorted_glyph_keys(frame, &mut scratch.fonts);
-                if scratch.deterministic_atlas && !map.keys().eq(scratch.active_atlas_map.keys()) {
-                    None
-                } else {
-                    Some(map)
-                }
-            };
-            let Some(frame_map) = frame_map else {
-                return self.draw(frame);
-            };
             let scratch = self
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !scratch.deterministic_atlas {
-                let unseen: std::collections::BTreeMap<_, _> = frame_map
-                    .into_iter()
-                    .filter(|(k, _)| !scratch.active_atlas_map.contains_key(k))
-                    .collect();
-                if !unseen.is_empty() {
-                    crate::glyph_atlas::preheat_resources(
-                        &mut scratch.resources,
-                        &mut scratch.fonts,
-                        &unseen,
-                    );
-                    scratch.active_atlas_map.extend(unseen);
-                }
+            if !Self::sync_active_atlas_map(scratch, frame, false) {
+                return self.draw(frame);
             }
             let mut draw_calls = 0u32;
             let mut d_ctx = scratch.damage_ctx.take();
@@ -2387,9 +2521,14 @@ mod cpu_backend {
                     fonts: ByteBudgetLru::new(DEFAULT_FONT_CACHE_BUDGET_BYTES),
                     missing_font_count: 0,
                     deterministic_atlas: false,
-                    active_atlas_map: std::collections::BTreeMap::new(),
+                    deterministic_frame_sig: None,
+                    active_atlas_map: ByteBudgetLru::new(
+                        crate::cache::DEFAULT_ACTIVE_ATLAS_MAP_BUDGET_BYTES,
+                    ),
                 }),
                 frames: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                subpixel_order: crate::subpixel::SubpixelOrder::Grayscale,
                 texture_counters: forma_kernel::ExternalTextureCounters::new(),
             };
             parallel.submit_frame(&frame).unwrap();

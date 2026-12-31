@@ -14,6 +14,7 @@
   const FUEV_HEADER_LEN = 10;
   const ALL_AX_STATES_MASK = 0x3FFF;
   const MAX_WHEN_STATE_DEPTH = 2;
+  const MAX_GRID_TRACKS = 64;
   const ICON_CUSTOM_TAG = 0xFFFF;
   const MIN_EVT_BYTES = 5;
 
@@ -226,6 +227,13 @@
     SpaceAround: 4,
   });
 
+  const GRID_AUTO_FLOW = Object.freeze({
+    Row: 0,
+    Column: 1,
+    RowDense: 2,
+    ColumnDense: 3,
+  });
+
   const CMD_TAG = Object.freeze({
     CreateNode: 0x01,
     SetModifiers: 0x02,
@@ -262,6 +270,7 @@
     Scroll: 0x0C,
     ZIndex: 0x0D,
     ContentClamp: 0x0E,
+    Grid: 0x0F,
     Background: 0x10,
     Foreground: 0x11,
     Surface: 0x12,
@@ -411,6 +420,7 @@
     FUEV_HEADER_LEN: FUEV_HEADER_LEN,
     ALL_AX_STATES_MASK: ALL_AX_STATES_MASK,
     MAX_WHEN_STATE_DEPTH: MAX_WHEN_STATE_DEPTH,
+    MAX_GRID_TRACKS: MAX_GRID_TRACKS,
     ICON_CUSTOM_TAG: ICON_CUSTOM_TAG,
     MIN_EVT_BYTES: MIN_EVT_BYTES,
     ROLE: ROLE,
@@ -428,6 +438,7 @@
     LAYOUT_DIRECTION: LAYOUT_DIRECTION,
     LAYOUT_ALIGN: LAYOUT_ALIGN,
     LAYOUT_JUSTIFY: LAYOUT_JUSTIFY,
+    GRID_AUTO_FLOW: GRID_AUTO_FLOW,
     CMD_TAG: CMD_TAG,
     EVENT_TAG: EVENT_TAG,
     MODIFIER_OP: MODIFIER_OP,

@@ -14,11 +14,15 @@ use crate::common::clipboard_codec::{
 };
 
 use super::X11DropEvent;
-use super::clipboard::read_property_bounded;
+use super::clipboard::{EncodedX11Selection, read_property_bounded};
 use super::wire::{ATOM_ATOM, ATOM_NONE, EV_CLIENT_MESSAGE, X11Connection};
 
 const XDND_VERSION: u32 = 5;
 const DROP_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_XDND_TREE_DEPTH: usize = 16;
+const MAX_XDND_SINGLE_SHOT_BYTES: usize = 256 * 1024;
+const XDND_INCR_CHUNK_BYTES: usize = 64 * 1024;
+const EV_SELECTION_NOTIFY: u8 = 31;
 
 /// Cached atoms for `Xdnd` v5 negotiation.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +42,8 @@ pub(crate) struct XdndAtoms {
     pub(crate) image_png: u32,
     pub(crate) image_bmp: u32,
     pub(crate) property: u32,
+    pub(crate) proxy: u32,
+    pub(crate) targets: u32,
     pub(crate) action_copy: u32,
     pub(crate) incr: u32,
 }
@@ -60,6 +66,8 @@ impl XdndAtoms {
             image_png: conn.intern_atom("image/png")?,
             image_bmp: conn.intern_atom("image/bmp")?,
             property: conn.intern_atom("FORMA_XDND")?,
+            proxy: conn.intern_atom("XdndProxy")?,
+            targets: conn.intern_atom("TARGETS")?,
             action_copy: conn.intern_atom("XdndActionCopy")?,
             incr,
         })
@@ -429,5 +437,533 @@ impl XdndState {
             ev[20..24].copy_from_slice(&atoms.action_copy.to_le_bytes());
         }
         let _ = conn.send_event(source, 0, &ev);
+    }
+}
+
+/// Active outbound `INCR` transfer state for `XdndSelection`.
+#[derive(Clone, Debug)]
+struct PendingXdndIncr {
+    requestor: u32,
+    property: u32,
+    target: u32,
+    data: Vec<u8>,
+    offset: usize,
+}
+
+/// Outbound X11 `Xdnd` v5 source state machine (`SPEC-V5-06-R4`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct XdndSourceState {
+    source_window: Option<u32>,
+    target_window: Option<u32>,
+    proxy_window: Option<u32>,
+    target_version: u32,
+    encoded: Option<EncodedX11Selection>,
+    offered_atoms: Vec<u32>,
+    accepted: bool,
+    drop_sent: bool,
+    pending_incr: Option<PendingXdndIncr>,
+}
+
+impl XdndSourceState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            source_window: None,
+            target_window: None,
+            proxy_window: None,
+            target_version: 0,
+            encoded: None,
+            offered_atoms: Vec::new(),
+            accepted: false,
+            drop_sent: false,
+            pending_incr: None,
+        }
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        self.source_window.is_some()
+    }
+
+    pub(crate) const fn is_drop_sent(&self) -> bool {
+        self.drop_sent
+    }
+
+    pub(crate) fn on_selection_clear(&mut self, selection: u32, atoms: XdndAtoms) -> bool {
+        if selection == atoms.selection && self.source_window.is_some() {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Walk `TranslateCoordinates` downward from `root_win` under `(root_x, root_y)` and
+    /// resolve `(target_wid, proxy_wid, min(version, 5))`.
+    pub(crate) fn discover_target_window(
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        root_win: u32,
+        source_wid: u32,
+        root_x: i16,
+        root_y: i16,
+    ) -> Result<Option<(u32, u32, u32)>, FormaError> {
+        let mut cur = root_win;
+        let mut cur_x = root_x;
+        let mut cur_y = root_y;
+        let mut candidates = Vec::new();
+        for _ in 0..MAX_XDND_TREE_DEPTH {
+            let (child, nx, ny) = conn.translate_coordinates(root_win, cur, root_x, root_y)?;
+            cur_x = nx;
+            cur_y = ny;
+            if child == 0 || child == cur {
+                break;
+            }
+            if child == source_wid {
+                return Ok(None);
+            }
+            candidates.push(child);
+            cur = child;
+        }
+        let _ = (cur_x, cur_y);
+        for wid in candidates.into_iter().rev() {
+            if let Some((proxy_wid, ver)) = Self::query_xdnd_aware(conn, atoms, wid)? {
+                return Ok(Some((wid, proxy_wid, ver)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn query_xdnd_aware(
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        wid: u32,
+    ) -> Result<Option<(u32, u32)>, FormaError> {
+        let proxy_wid = if let Ok(reply) =
+            conn.get_property(false, wid, atoms.proxy, super::wire::ATOM_WINDOW, 0, 1)
+            && reply.prop_type == super::wire::ATOM_WINDOW
+            && reply.value.len() >= 4
+        {
+            let p = u32::from_le_bytes([
+                reply.value[0],
+                reply.value[1],
+                reply.value[2],
+                reply.value[3],
+            ]);
+            // Verify `XdndProxy` points back to itself per Xdnd v5 spec before trusting it.
+            if p != 0
+                && let Ok(reply2) =
+                    conn.get_property(false, p, atoms.proxy, super::wire::ATOM_WINDOW, 0, 1)
+                && reply2.prop_type == super::wire::ATOM_WINDOW
+                && reply2.value.len() >= 4
+                && u32::from_le_bytes([
+                    reply2.value[0],
+                    reply2.value[1],
+                    reply2.value[2],
+                    reply2.value[3],
+                ]) == p
+            {
+                p
+            } else {
+                wid
+            }
+        } else {
+            wid
+        };
+
+        let Ok(reply) = conn.get_property(false, proxy_wid, atoms.aware, ATOM_ATOM, 0, 1) else {
+            return Ok(None);
+        };
+        if reply.prop_type != ATOM_ATOM || reply.value.len() < 4 {
+            return Ok(None);
+        }
+        let ver = u32::from_le_bytes([
+            reply.value[0],
+            reply.value[1],
+            reply.value[2],
+            reply.value[3],
+        ]);
+        if ver == 0 {
+            return Ok(None);
+        }
+        Ok(Some((proxy_wid, ver.min(XDND_VERSION))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_drag(
+        &mut self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        source_wid: u32,
+        target: Option<(u32, u32, u32)>,
+        payload: &ClipboardPayload,
+        root_xy: (i16, i16),
+        time: u32,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        if time == 0 {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "Xdnd SetSelectionOwner requires a non-CurrentTime server timestamp",
+            ));
+        }
+        let encoded = EncodedX11Selection::encode(payload)?;
+        let offered = encoded.offered_atoms(
+            atoms.utf8_string,
+            atoms.text_html,
+            atoms.image_png,
+            atoms.image_bmp,
+            atoms.uri_list,
+        );
+        if offered.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: "outbound Xdnd payload produced zero MIME targets".to_owned(),
+            });
+        }
+        conn.set_selection_owner(source_wid, atoms.selection, time)?;
+        if offered.len() > 3 {
+            let mut type_bytes = Vec::with_capacity(offered.len() * 4);
+            for &a in &offered {
+                type_bytes.extend_from_slice(&a.to_le_bytes());
+            }
+            conn.change_property_chunked(
+                source_wid,
+                atoms.type_list,
+                ATOM_ATOM,
+                32,
+                &type_bytes,
+                MAX_XDND_SINGLE_SHOT_BYTES,
+            )?;
+        }
+        self.source_window = Some(source_wid);
+        self.encoded = Some(encoded);
+        self.offered_atoms = offered;
+        self.accepted = false;
+        self.drop_sent = false;
+        self.pending_incr = None;
+        if let Some((target_wid, proxy_wid, target_ver)) = target {
+            let ver = target_ver.clamp(1, XDND_VERSION);
+            self.target_window = Some(target_wid);
+            self.proxy_window = Some(proxy_wid);
+            self.target_version = ver;
+            self.send_enter(conn, atoms, source_wid, target_wid, proxy_wid, ver)?;
+            self.send_position(
+                conn, atoms, source_wid, target_wid, proxy_wid, root_xy, time,
+            )?;
+        } else {
+            self.target_window = None;
+            self.proxy_window = None;
+            self.target_version = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_motion_notify(
+        &mut self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        root_win: u32,
+        root_x: i16,
+        root_y: i16,
+        time: u32,
+    ) -> Result<(), FormaError> {
+        if self.drop_sent {
+            return Ok(());
+        }
+        let Some(source_wid) = self.source_window else {
+            return Ok(());
+        };
+        let discovered =
+            Self::discover_target_window(conn, atoms, root_win, source_wid, root_x, root_y)?;
+        match discovered {
+            Some((new_target, new_proxy, ver)) => {
+                if self.target_window != Some(new_target) {
+                    if let (Some(old_target), Some(old_proxy)) =
+                        (self.target_window, self.proxy_window)
+                    {
+                        self.send_leave(conn, atoms, source_wid, old_target, old_proxy)?;
+                    }
+                    self.target_window = Some(new_target);
+                    self.proxy_window = Some(new_proxy);
+                    self.target_version = ver;
+                    self.accepted = false;
+                    self.send_enter(conn, atoms, source_wid, new_target, new_proxy, ver)?;
+                }
+                self.send_position(
+                    conn,
+                    atoms,
+                    source_wid,
+                    new_target,
+                    new_proxy,
+                    (root_x, root_y),
+                    time,
+                )?;
+            }
+            None => {
+                if let (Some(old_target), Some(old_proxy)) =
+                    (self.target_window.take(), self.proxy_window.take())
+                {
+                    self.send_leave(conn, atoms, source_wid, old_target, old_proxy)?;
+                }
+                self.accepted = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_xdnd_status(&mut self, atoms: XdndAtoms, pkt: &[u8; 32]) -> bool {
+        let msg_type = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        if msg_type != atoms.status || self.source_window.is_none() {
+            return false;
+        }
+        let target = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+        if self.target_window == Some(target) {
+            let flags = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+            self.accepted = (flags & 1) != 0;
+        }
+        true
+    }
+
+    pub(crate) fn on_button_release(
+        &mut self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        time: u32,
+    ) -> Result<bool, FormaError> {
+        let Some(source_wid) = self.source_window else {
+            return Ok(false);
+        };
+        let (Some(target_wid), Some(proxy_wid)) = (self.target_window, self.proxy_window) else {
+            self.clear();
+            return Ok(true);
+        };
+        if self.accepted {
+            let mut ev = [0u8; 32];
+            ev[0] = EV_CLIENT_MESSAGE;
+            ev[1] = 32;
+            ev[4..8].copy_from_slice(&target_wid.to_le_bytes());
+            ev[8..12].copy_from_slice(&atoms.drop_atom.to_le_bytes());
+            ev[12..16].copy_from_slice(&source_wid.to_le_bytes());
+            ev[20..24].copy_from_slice(&time.to_le_bytes());
+            conn.send_event(proxy_wid, 0, &ev)?;
+            self.drop_sent = true;
+        } else {
+            self.send_leave(conn, atoms, source_wid, target_wid, proxy_wid)?;
+            self.clear();
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn on_xdnd_finished(&mut self, atoms: XdndAtoms, pkt: &[u8; 32]) -> bool {
+        let msg_type = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        if msg_type != atoms.finished || self.source_window.is_none() {
+            return false;
+        }
+        self.clear();
+        true
+    }
+
+    pub(crate) fn handle_selection_request(
+        &mut self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        pkt: &[u8; 32],
+    ) -> Result<bool, FormaError> {
+        let selection = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+        if selection != atoms.selection {
+            return Ok(false);
+        }
+        let time = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+        let requestor = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+        let target = u32::from_le_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
+        let property = u32::from_le_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+        let reply_prop = if property == ATOM_NONE {
+            target
+        } else {
+            property
+        };
+        let mut notify_prop = ATOM_NONE;
+
+        if let Some(encoded) = self.encoded.as_ref() {
+            if target == atoms.targets {
+                let mut list = vec![atoms.targets];
+                list.extend_from_slice(&self.offered_atoms);
+                let mut data = Vec::with_capacity(list.len() * 4);
+                for a in list {
+                    data.extend_from_slice(&a.to_le_bytes());
+                }
+                conn.change_property_chunked(
+                    requestor,
+                    reply_prop,
+                    ATOM_ATOM,
+                    32,
+                    &data,
+                    MAX_XDND_SINGLE_SHOT_BYTES,
+                )?;
+                notify_prop = reply_prop;
+            } else if let Some((bytes, max_wire)) = encoded.bytes_for_atom(
+                target,
+                atoms.utf8_string,
+                atoms.text_html,
+                atoms.image_png,
+                atoms.image_bmp,
+                atoms.uri_list,
+            ) && bytes.len() <= max_wire
+            {
+                if bytes.len() <= MAX_XDND_SINGLE_SHOT_BYTES {
+                    conn.change_property_chunked(
+                        requestor,
+                        reply_prop,
+                        target,
+                        8,
+                        bytes,
+                        MAX_XDND_SINGLE_SHOT_BYTES,
+                    )?;
+                } else {
+                    // Initiate X11 INCR protocol for payloads above single-shot bound.
+                    // Select PropertyChangeMask on requestor before SelectionNotify so the server
+                    // delivers PropertyNotify(PropertyDelete) to advance subsequent chunks.
+                    let event_mask = if Some(requestor) == self.source_window {
+                        super::wire::WINDOW_EVENT_MASK | super::wire::EM_PROPERTY_CHANGE
+                    } else {
+                        super::wire::EM_PROPERTY_CHANGE
+                    };
+                    conn.change_window_event_mask(requestor, event_mask)?;
+                    let size_bytes = (bytes.len() as u32).to_le_bytes();
+                    conn.change_property(requestor, reply_prop, atoms.incr, 32, &size_bytes)?;
+                    self.pending_incr = Some(PendingXdndIncr {
+                        requestor,
+                        property: reply_prop,
+                        target,
+                        data: bytes.to_vec(),
+                        offset: 0,
+                    });
+                }
+                notify_prop = reply_prop;
+            }
+        }
+
+        let mut ev = [0u8; 32];
+        ev[0] = EV_SELECTION_NOTIFY;
+        ev[4..8].copy_from_slice(&time.to_le_bytes());
+        ev[8..12].copy_from_slice(&requestor.to_le_bytes());
+        ev[12..16].copy_from_slice(&selection.to_le_bytes());
+        ev[16..20].copy_from_slice(&target.to_le_bytes());
+        ev[20..24].copy_from_slice(&notify_prop.to_le_bytes());
+        conn.send_event(requestor, 0, &ev)?;
+        Ok(true)
+    }
+
+    pub(crate) fn on_property_delete(
+        &mut self,
+        conn: &mut X11Connection,
+        pkt: &[u8; 32],
+    ) -> Result<(), FormaError> {
+        let state = pkt[16];
+        if state != 1 {
+            return Ok(());
+        }
+        let wid = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+        let prop = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        let Some(ref mut incr) = self.pending_incr else {
+            return Ok(());
+        };
+        if incr.requestor != wid || incr.property != prop {
+            return Ok(());
+        }
+        let end = incr
+            .offset
+            .saturating_add(XDND_INCR_CHUNK_BYTES)
+            .min(incr.data.len());
+        let chunk = &incr.data[incr.offset..end];
+        conn.change_property_chunked(
+            incr.requestor,
+            incr.property,
+            incr.target,
+            8,
+            chunk,
+            XDND_INCR_CHUNK_BYTES,
+        )?;
+        incr.offset = end;
+        if chunk.is_empty() {
+            self.pending_incr = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.source_window = None;
+        self.target_window = None;
+        self.proxy_window = None;
+        self.target_version = 0;
+        self.encoded = None;
+        self.offered_atoms.clear();
+        self.accepted = false;
+        self.drop_sent = false;
+        self.pending_incr = None;
+    }
+
+    fn send_enter(
+        &self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        source_wid: u32,
+        target_wid: u32,
+        proxy_wid: u32,
+        ver: u32,
+    ) -> Result<(), FormaError> {
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&target_wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&atoms.enter.to_le_bytes());
+        ev[12..16].copy_from_slice(&source_wid.to_le_bytes());
+        let more_than_3 = u32::from(self.offered_atoms.len() > 3);
+        let flags = (ver << 24) | more_than_3;
+        ev[16..20].copy_from_slice(&flags.to_le_bytes());
+        for (idx, &atom) in self.offered_atoms.iter().take(3).enumerate() {
+            let off = 20 + idx * 4;
+            ev[off..off + 4].copy_from_slice(&atom.to_le_bytes());
+        }
+        conn.send_event(proxy_wid, 0, &ev)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_position(
+        &self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        source_wid: u32,
+        target_wid: u32,
+        proxy_wid: u32,
+        root_xy: (i16, i16),
+        time: u32,
+    ) -> Result<(), FormaError> {
+        let packed = ((u32::from(root_xy.0 as u16)) << 16) | u32::from(root_xy.1 as u16);
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&target_wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&atoms.position.to_le_bytes());
+        ev[12..16].copy_from_slice(&source_wid.to_le_bytes());
+        ev[20..24].copy_from_slice(&packed.to_le_bytes());
+        ev[24..28].copy_from_slice(&time.to_le_bytes());
+        ev[28..32].copy_from_slice(&atoms.action_copy.to_le_bytes());
+        conn.send_event(proxy_wid, 0, &ev)
+    }
+
+    fn send_leave(
+        &self,
+        conn: &mut X11Connection,
+        atoms: XdndAtoms,
+        source_wid: u32,
+        target_wid: u32,
+        proxy_wid: u32,
+    ) -> Result<(), FormaError> {
+        let mut ev = [0u8; 32];
+        ev[0] = EV_CLIENT_MESSAGE;
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&target_wid.to_le_bytes());
+        ev[8..12].copy_from_slice(&atoms.leave.to_le_bytes());
+        ev[12..16].copy_from_slice(&source_wid.to_le_bytes());
+        conn.send_event(proxy_wid, 0, &ev)
     }
 }

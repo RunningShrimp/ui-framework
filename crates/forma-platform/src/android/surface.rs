@@ -70,6 +70,7 @@ impl AndroidSurface {
     /// 构造表面:取本线程 looper。`attach_window` 之后再 `open`。
     #[must_use]
     pub fn new() -> Self {
+        crate::install_system_locale_provider();
         Self {
             #[cfg(all(target_os = "android", feature = "gpu"))]
             gpu_backends: BTreeMap::new(),
@@ -89,43 +90,42 @@ impl AndroidSurface {
         }
     }
 
-    /// 读取 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
-    ///
-    /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
-    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-        Err(forma_runtime::capability_denied(
-            "clipboard",
-            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
-        ))
+    /// Install or clear an optional JNI/host `ClipboardManager` + `startDragAndDrop` bridge.
+    pub fn set_clipboard_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::android::AndroidClipboardBridge>>,
+    ) {
+        self.bridge.set_clipboard_bridge(bridge);
     }
 
-    /// 写入 Android 剪贴板富载荷（NDK 无剪贴板 API，恒返回 `CapabilityDenied`）。
+    /// 读取 Android 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
     ///
     /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    /// 未挂接桥或权限/焦点不可用时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        self.bridge.read_clipboard_payload()
+    }
+
+    /// 写入 Android 剪贴板富载荷（未挂接桥时诚实返回 `CapabilityDenied`）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
     pub fn write_clipboard_payload(
         &mut self,
-        _payload: &forma_kernel::ClipboardPayload,
+        payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        Err(forma_runtime::capability_denied(
-            "clipboard",
-            "Android NDK lacks clipboard API (`PENDING-HARDWARE-ANDROID`)",
-        ))
+        self.bridge.write_clipboard_payload(payload)
     }
 
-    /// 发起 Android 拖放（NDK 无 `startDragAndDrop`，恒返回 `CapabilityDenied`）。
+    /// 发起 Android 拖放（未挂接桥时诚实返回 `CapabilityDenied`）。
     ///
     /// # Errors
-    /// 恒返回 [`FormaError::CapabilityDenied`]。
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未挂接桥返回 [`FormaError::CapabilityDenied`]。
     pub fn start_drag_drop(
         &mut self,
-        _payload: &forma_kernel::ClipboardPayload,
+        payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        Err(forma_runtime::capability_denied(
-            "drag_drop",
-            "Android NDK lacks startDragAndDrop (`PENDING-HARDWARE-ANDROID`)",
-        ))
+        self.bridge.start_drag_drop(payload)
     }
 
     /// 供未来 Kotlin/JNI 宿主桥投递校验后的跨应用拖放事件。

@@ -8,7 +8,11 @@ use crate::addons::{
 };
 use crate::knobs::KnobState;
 
-/// Serializable workbench view state usable identically for Web hashes and native CLI restore.
+/// Serializable workbench view state codec (`#case=...`).
+///
+/// Navigation stack ownership, route normalization, and back history live in
+/// [`forma_runtime::Router`] on `WorkbenchApp`; this struct strictly encodes/decodes the
+/// fragment payload.
 #[derive(Clone, Debug)]
 pub struct RouterState {
     /// Active story identifier.

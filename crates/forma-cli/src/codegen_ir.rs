@@ -7,7 +7,7 @@
 //! The hand-maintained binary codec lives in `packages/forma-ts/src/ir_codec.js` and
 //! `packages/forma-ts/types/ir_codec.d.ts`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -17,12 +17,12 @@ use forma_kernel::{ActionIntent, FormaError, RiskTier};
 use forma_runtime::ir_schema::{
     ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_EVENT_TAGS,
     FUEV_FLAGS_DEFAULT, FUEV_HEADER_LEN, FUEV_MAGIC, FUEV_VERSION, FUIC_CMD_TAGS,
-    FUIC_FLAGS_DEFAULT, FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, ICON_CUSTOM_TAG,
-    ICON_ID_DISCRIMINANTS, KEY_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS,
-    LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS, MAX_WHEN_STATE_DEPTH,
-    MODIFIER_OP_TAGS, NODE_KIND_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS, PART_ID_DISCRIMINANTS,
-    ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS, encode_action_intent,
-    encode_risk_tier,
+    FUIC_FLAGS_DEFAULT, FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, GRID_AUTO_FLOW_DISCRIMINANTS,
+    ICON_CUSTOM_TAG, ICON_ID_DISCRIMINANTS, KEY_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS,
+    LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS, MAX_GRID_TRACKS,
+    MAX_WHEN_STATE_DEPTH, MODIFIER_OP_TAGS, NODE_KIND_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS,
+    PART_ID_DISCRIMINANTS, ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS,
+    encode_action_intent, encode_risk_tier,
 };
 use forma_rust_dsl::widgets::CORE_WIDGET_META;
 
@@ -450,6 +450,7 @@ fn render_js() -> String {
         out,
         "  const MAX_WHEN_STATE_DEPTH = {MAX_WHEN_STATE_DEPTH};"
     );
+    let _ = writeln!(out, "  const MAX_GRID_TRACKS = {MAX_GRID_TRACKS};");
     let _ = writeln!(out, "  const ICON_CUSTOM_TAG = 0x{ICON_CUSTOM_TAG:04X};");
     out.push_str("  const MIN_EVT_BYTES = 5;\n\n");
 
@@ -481,6 +482,12 @@ fn render_js() -> String {
         &mut out,
         "LAYOUT_JUSTIFY",
         LAYOUT_JUSTIFY_DISCRIMINANTS,
+        false,
+    );
+    push_js_u8_map(
+        &mut out,
+        "GRID_AUTO_FLOW",
+        GRID_AUTO_FLOW_DISCRIMINANTS,
         false,
     );
     push_js_u8_map(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);
@@ -530,6 +537,7 @@ fn render_js() -> String {
         "FUEV_HEADER_LEN",
         "ALL_AX_STATES_MASK",
         "MAX_WHEN_STATE_DEPTH",
+        "MAX_GRID_TRACKS",
         "ICON_CUSTOM_TAG",
         "MIN_EVT_BYTES",
         "ROLE",
@@ -547,6 +555,7 @@ fn render_js() -> String {
         "LAYOUT_DIRECTION",
         "LAYOUT_ALIGN",
         "LAYOUT_JUSTIFY",
+        "GRID_AUTO_FLOW",
         "CMD_TAG",
         "EVENT_TAG",
         "MODIFIER_OP",
@@ -603,6 +612,7 @@ fn render_dts() -> String {
     );
     push_dts_union_u8(&mut out, "LayoutAlignName", LAYOUT_ALIGN_DISCRIMINANTS);
     push_dts_union_u8(&mut out, "LayoutJustifyName", LAYOUT_JUSTIFY_DISCRIMINANTS);
+    push_dts_union_u8(&mut out, "GridAutoFlowName", GRID_AUTO_FLOW_DISCRIMINANTS);
 
     out.push_str("export interface FormaIRConstants {\n");
     let _ = writeln!(
@@ -638,6 +648,7 @@ fn render_dts() -> String {
         out,
         "  readonly MAX_WHEN_STATE_DEPTH: {MAX_WHEN_STATE_DEPTH};"
     );
+    let _ = writeln!(out, "  readonly MAX_GRID_TRACKS: {MAX_GRID_TRACKS};");
     let _ = writeln!(out, "  readonly ICON_CUSTOM_TAG: 0x{ICON_CUSTOM_TAG:04X};");
     out.push_str("  readonly MIN_EVT_BYTES: 5;\n");
     push_dts_const_map_u8(&mut out, "KEY", KEY_DISCRIMINANTS, false);
@@ -664,6 +675,12 @@ fn render_dts() -> String {
         &mut out,
         "LAYOUT_JUSTIFY",
         LAYOUT_JUSTIFY_DISCRIMINANTS,
+        false,
+    );
+    push_dts_const_map_u8(
+        &mut out,
+        "GRID_AUTO_FLOW",
+        GRID_AUTO_FLOW_DISCRIMINANTS,
         false,
     );
     push_dts_const_map_u8(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);
@@ -826,7 +843,7 @@ const TS_RUNTIME_EXPORTS: &[&str] = &[
 /// Internal non-public keys permitted on `globalThis.FormaTS` inside `forma.js` only.
 const TS_INTERNAL_KEYS: &[&str] = &["_lastFlushVisitCount"];
 
-/// Deterministic catalog diff report (`SPEC-V4-05-R2`).
+/// Deterministic catalog diff and behavioral report (`SPEC-V4-05-R2`, `SPEC-V5-04-R4`).
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct WidgetCatalogReport {
     /// Canonical Rust widgets/constructors (`widgets/*.rs` + `primitives.rs` + `-> View` free fns).
@@ -847,10 +864,13 @@ pub struct WidgetCatalogReport {
     pub dts_drift: Vec<String>,
     /// Duplicate identifiers inside `index.mjs` or `forma.js` (`types/forma-ts.d.ts` overloads are deduplicated).
     pub duplicate_exports: Vec<String>,
+    /// Forma-TS widget bodies failing hollow-stub ban, export-binding checks, duplicate decls,
+    /// or structural/behavioral contracts (`SPEC-V5-04-R4`).
+    pub stub_or_incomplete_widgets: Vec<String>,
 }
 
 impl WidgetCatalogReport {
-    /// Returns `true` when every catalog and export parity check is clean.
+    /// Returns `true` when every catalog, export parity, and behavioral check is clean.
     #[must_use]
     pub fn is_clean(&self) -> bool {
         self.missing_in_ts.is_empty()
@@ -860,8 +880,298 @@ impl WidgetCatalogReport {
             && self.forma_js_drift.is_empty()
             && self.dts_drift.is_empty()
             && self.duplicate_exports.is_empty()
+            && self.stub_or_incomplete_widgets.is_empty()
     }
 }
+
+/// Structural & behavioral contract for a Forma-TS widget implementation (`SPEC-V5-04-R4`).
+struct WidgetContract {
+    name: &'static str,
+    /// Required roles bound via `widgetBox("Role"` / `widgetActionControl("Role"` /
+    /// `widgetItemsBar("Role"` / `widgetTextInput("Role"` / `widgetOverlay(..., "Role"` / `role: "Role"`.
+    required_roles: &'static [&'static str],
+    /// Required member-access prop reads (`p.<prop>` / `props.<prop>`) in string-stripped code.
+    required_props: &'static [&'static str],
+    /// Required whitespace-normalized control-flow / builder tokens in string-stripped code.
+    required_structure: &'static [&'static str],
+    /// Required string literals checked against comment-stripped (NOT string-stripped) body.
+    required_literals: &'static [&'static str],
+    /// Required wired callback references (`p.<ev>(...)`, handler prop RHS, or control helper arg).
+    required_events: &'static [&'static str],
+}
+
+/// Behavioral contracts for all 21 replaced hollow wrappers plus core parity widgets.
+const TS_WIDGET_CONTRACTS: &[WidgetContract] = &[
+    WidgetContract {
+        name: "Accordion",
+        required_roles: &["Generic", "Button"],
+        required_props: &["expanded", "title"],
+        required_structure: &["widgetActionControl("],
+        required_literals: &[],
+        required_events: &["onToggle"],
+    },
+    WidgetContract {
+        name: "AdaptiveShell",
+        required_roles: &["TabList", "Navigation"],
+        required_props: &["navItems", "active", "direction", "compact"],
+        required_structure: &["if("],
+        required_literals: &["\"Tab\"", "\"Main\""],
+        required_events: &["onSelect"],
+    },
+    WidgetContract {
+        name: "CalendarView",
+        required_roles: &["Grid"],
+        required_props: &["year", "month", "selectedDay", "events"],
+        required_structure: &["calendarGridRows(", "daysInMonth(", "for("],
+        required_literals: &["\"Prev month\"", "\"Next month\""],
+        required_events: &["onSelectDay", "onPrevMonth", "onNextMonth"],
+    },
+    WidgetContract {
+        name: "Card",
+        required_roles: &["Generic"],
+        required_props: &["title"],
+        required_structure: &["if("],
+        required_literals: &[],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "Carousel",
+        required_roles: &["Button"],
+        required_props: &["items", "active"],
+        required_structure: &["for(", "if("],
+        required_literals: &["\"No slides\"", "\"Prev\"", "\"Next\""],
+        required_events: &["onSelect"],
+    },
+    WidgetContract {
+        name: "CodeView",
+        required_roles: &["Generic"],
+        required_props: &[
+            "code",
+            "lineNumbers",
+            "scrollLine",
+            "viewportLines",
+            "activeLine",
+            "lineDiagnostics",
+        ],
+        required_structure: &[".split(", "for("],
+        required_literals: &["\"Mono\""],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "ContainerQueryBox",
+        required_roles: &["Generic"],
+        required_props: &["minWidth", "maxWidth"],
+        required_structure: &["if("],
+        required_literals: &["\"compact\"", "\"medium\"", "\"expanded\""],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "DataTable",
+        required_roles: &["Grid", "ListItem"],
+        required_props: &[
+            "columns",
+            "rows",
+            "compact",
+            "sortCol",
+            "selectedRows",
+            "stickyHeader",
+        ],
+        required_structure: &["computeVirtualWindow(", "MULTISELECTABLE", "checkbox("],
+        required_literals: &["\"__spacer_top\"", "\"__spacer_bottom\"", "\"No rows\""],
+        required_events: &["onSort", "onRowClick", "onRowSelect"],
+    },
+    WidgetContract {
+        name: "DatePicker",
+        required_roles: &["Grid"],
+        required_props: &["year", "month", "start", "end"],
+        required_structure: &["calendarGridRows(", "daysInMonth(", "for("],
+        required_literals: &["\"Range\""],
+        required_events: &["onPick"],
+    },
+    WidgetContract {
+        name: "LogViewer",
+        required_roles: &["List", "ListItem"],
+        required_props: &["entries", "minLevel", "query", "stickyBottom"],
+        required_structure: &["computeVirtualWindow("],
+        required_literals: &[
+            "\"Jump to latest\"",
+            "\"TAIL\"",
+            "\"PAUSED\"",
+            "\"__spacer_top\"",
+        ],
+        required_events: &["onJumpLatest"],
+    },
+    WidgetContract {
+        name: "ModalDialog",
+        required_roles: &["Dialog"],
+        required_props: &["title"],
+        required_structure: &["widgetOverlay("],
+        required_literals: &["\"Modal\""],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "NumberInput",
+        required_roles: &["TextInput"],
+        required_props: &[
+            "value",
+            "min",
+            "max",
+            "step",
+            "precision",
+            "prefix",
+            "suffix",
+        ],
+        required_structure: &["renderStepButton(", "Number(", ".toFixed("],
+        required_literals: &["\"Decrease\"", "\"Increase\""],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "OtpInput",
+        required_roles: &["TextInput"],
+        required_props: &["digits", "value", "activeIndex"],
+        required_structure: &["for("],
+        required_literals: &["\"FocusRing\""],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "ProgressBar",
+        required_roles: &["ProgressBar"],
+        required_props: &["ratio", "showLabel"],
+        required_structure: &["renderTrackFill("],
+        required_literals: &[],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "PullToRefresh",
+        required_roles: &["Status"],
+        required_props: &["refreshing", "pullRatio"],
+        required_structure: &["if(", "BUSY"],
+        required_literals: &["\"Refreshing", "\"Release to refresh\""],
+        required_events: &["onRefresh"],
+    },
+    WidgetContract {
+        name: "RangeSlider",
+        required_roles: &["Slider"],
+        required_props: &["low", "high", "min", "max", "step"],
+        required_structure: &["renderTrackFill(", "renderStepButton("],
+        required_literals: &[],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "ResponsiveGrid",
+        required_roles: &["Generic"],
+        required_props: &["columns", "gap"],
+        required_structure: &["for(", "flexGrow"],
+        required_literals: &[],
+        required_events: &[],
+    },
+    WidgetContract {
+        name: "RichEditor",
+        required_roles: &["TextInput"],
+        required_props: &["height", "value"],
+        required_structure: &["text(", "multiline", "clip"],
+        required_literals: &["\"TextInput\""],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "SeekBar",
+        required_roles: &["Slider"],
+        required_props: &["currentSecs", "bufferedSecs", "durationSecs", "chapters"],
+        required_structure: &["renderTrackFill(", "renderStepButton("],
+        required_literals: &[],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "Select",
+        required_roles: &["ComboBox", "Button"],
+        required_props: &["options", "selected", "open"],
+        required_structure: &["widgetActionControl(", "if("],
+        required_literals: &["\"Popover\""],
+        required_events: &["onSelect"],
+    },
+    WidgetContract {
+        name: "ShortcutRecorder",
+        required_roles: &["Generic"],
+        required_props: &["combo", "recording"],
+        required_structure: &["Badge(", "button("],
+        required_literals: &["\"Unbound\"", "\"Press keys", "\"Clear\""],
+        required_events: &["onToggle", "onClear"],
+    },
+    WidgetContract {
+        name: "Slider",
+        required_roles: &["Slider"],
+        required_props: &["value", "min", "max", "step"],
+        required_structure: &["renderTrackFill(", "renderStepButton("],
+        required_literals: &[],
+        required_events: &["onChange"],
+    },
+    WidgetContract {
+        name: "SplitPane",
+        required_roles: &["Button"],
+        required_props: &["leading", "trailing", "splitPx", "ratio", "orientation"],
+        required_structure: &["widgetActionControl("],
+        required_literals: &["\"Resize \""],
+        required_events: &["onDrag"],
+    },
+    WidgetContract {
+        name: "Tabs",
+        required_roles: &["TabList", "Tab"],
+        required_props: &["labels", "selected"],
+        required_structure: &["widgetItemsBar(", "widgetActionControl("],
+        required_literals: &[],
+        required_events: &["onSelect"],
+    },
+    WidgetContract {
+        name: "Toggle",
+        required_roles: &["Switch"],
+        required_props: &["checked", "disabled", "label"],
+        required_structure: &["widgetActionControl(", "h("],
+        required_literals: &["\"view\""],
+        required_events: &["onTrigger"],
+    },
+    WidgetContract {
+        name: "TreeView",
+        required_roles: &["Tree", "ListItem"],
+        required_props: &["roots", "expanded"],
+        required_structure: &["children", "for("],
+        required_literals: &["\"Toggle \""],
+        required_events: &["onSelect", "onToggle"],
+    },
+];
+
+/// Core layout/text/form primitives excluded from `is_hollow_widget_stub` (Task 4 owns `grid`).
+const JS_LAYOUT_PRIMITIVES: &[&str] = &[
+    "column", "row", "stack", "grid", "scroll", "text", "title", "caption", "button", "input",
+    "checkbox", "radio", "AutoForm",
+];
+
+/// Leaf decorative/status visual widgets allowed to return a single styled box or text leaf.
+const JS_DECORATIVE_WIDGETS: &[&str] = &[
+    "Avatar",
+    "Badge",
+    "Divider",
+    "Skeleton",
+    "StatusBar",
+    "StatusDot",
+    "perf_hud",
+];
+
+/// Callback prop names that prove a handler expression is wired rather than dead code.
+const JS_CALLBACK_PROP_KEYS: &[&str] = &[
+    "onTrigger",
+    "onChange",
+    "onDrag",
+    "onToggle",
+    "onSelect",
+    "onOverlayClose",
+    "onDismiss",
+    "onConfirm",
+    "onCancel",
+    "onBack",
+    "onClear",
+    "onRefresh",
+    "onPick",
+];
 
 fn read_repo_file(repo_root: &Path, rel: &str) -> Result<String, CliError> {
     fs::read_to_string(repo_root.join(rel))
@@ -1533,39 +1843,802 @@ fn kebab_to_pascal(s: &str) -> String {
     out
 }
 
-fn strip_js_comments(src: &str) -> String {
+fn skip_js_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Returns `true` when a `/` after `prev_tok` starts a JS regex literal rather than division.
+fn js_prev_allows_regex(prev_tok: &str) -> bool {
+    if prev_tok.is_empty() {
+        return true;
+    }
+    if matches!(
+        prev_tok,
+        "(" | "["
+            | "{"
+            | ","
+            | ";"
+            | ":"
+            | "="
+            | "?"
+            | "!"
+            | "&"
+            | "|"
+            | "^"
+            | "~"
+            | "+"
+            | "-"
+            | "*"
+            | "%"
+            | "<"
+            | ">"
+            | "return"
+            | "throw"
+            | "case"
+            | "delete"
+            | "void"
+            | "typeof"
+            | "yield"
+            | "await"
+            | "in"
+            | "of"
+            | "instanceof"
+            | "new"
+            | "else"
+            | "do"
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Attempts to skip a single-line JS regex literal starting at `i` (`bytes[i] == b'/'`).
+/// Returns `None` if no closing unescaped `/` exists before end-of-line so division is never swallowed.
+fn try_skip_js_regex(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut p = i + 1;
+    if p >= bytes.len() || bytes[p] == b'\n' || bytes[p] == b'\r' {
+        return None;
+    }
+    let mut in_class = false;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            p += 1;
+            if p >= bytes.len() || bytes[p] == b'\n' || bytes[p] == b'\r' {
+                return None;
+            }
+            p += 1;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+            p += 1;
+            continue;
+        }
+        if b == b']' {
+            in_class = false;
+            p += 1;
+            continue;
+        }
+        if b == b'/' && !in_class {
+            let mut end = p + 1;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            return Some(end);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Scans JS source preserving template-literal `${...}` interpolation brace stacks and regex literals.
+/// When `strip_strings` is `false`, strips comments and normalizes `\r`.
+/// When `strip_strings` is `true`, also empties quoted/template literal text and regex bodies while
+/// keeping every `${...}` interpolation expression intact as live code.
+fn scan_js_code(src: &str, strip_strings: bool) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
+    let mut in_template = false;
+    let mut interp_stack: Vec<usize> = Vec::new();
+    let mut prev_tok = String::new();
+
     while i < bytes.len() {
         let b = bytes[i];
+        if in_template {
+            if b == b'\\' {
+                let end = (i + 2).min(bytes.len());
+                if !strip_strings {
+                    out.push_str(&src[i..end]);
+                }
+                i = end;
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                out.push('`');
+                prev_tok.clear();
+                prev_tok.push('`');
+                i += 1;
+                continue;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                interp_stack.push(0);
+                in_template = false;
+                out.push_str("${");
+                prev_tok.clear();
+                prev_tok.push('{');
+                i += 2;
+                continue;
+            }
+            if b == b'\r' {
+                i += 1;
+                continue;
+            }
+            if let Some(ch) = src[i..].chars().next() {
+                if !strip_strings {
+                    out.push(ch);
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
         if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
             i = skip_line_comment(bytes, i + 2);
             continue;
         }
         if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
-            i = skip_nested_block_comment(bytes, i);
+            i = skip_js_block_comment(bytes, i);
             out.push(' ');
             continue;
         }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let end = skip_quoted_string(bytes, i, b);
-            out.push_str(&src[i..end]);
+        if b == b'/'
+            && js_prev_allows_regex(&prev_tok)
+            && let Some(end) = try_skip_js_regex(bytes, i)
+        {
+            if strip_strings {
+                out.push_str("/(?:)/");
+            } else {
+                out.push_str(&src[i..end]);
+            }
+            prev_tok.clear();
+            prev_tok.push_str("regex");
             i = end;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let end = skip_quoted_string(bytes, i, b);
+            if strip_strings {
+                out.push(b as char);
+                out.push(b as char);
+            } else {
+                out.push_str(&src[i..end]);
+            }
+            prev_tok.clear();
+            prev_tok.push_str("str");
+            i = end;
+            continue;
+        }
+        if b == b'`' {
+            in_template = true;
+            out.push('`');
+            prev_tok.clear();
+            prev_tok.push('`');
+            i += 1;
             continue;
         }
         if b == b'\r' {
             i += 1;
             continue;
         }
+        if b == b'{' {
+            if let Some(top) = interp_stack.last_mut() {
+                *top += 1;
+            }
+            out.push('{');
+            prev_tok.clear();
+            prev_tok.push('{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if let Some(top) = interp_stack.last_mut() {
+                if *top == 0 {
+                    interp_stack.pop();
+                    in_template = true;
+                } else {
+                    *top -= 1;
+                }
+            }
+            out.push('}');
+            prev_tok.clear();
+            prev_tok.push('}');
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b)
+            && let Some((ident, end)) = read_ident(bytes, i)
+        {
+            out.push_str(&ident);
+            prev_tok = ident;
+            i = end;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
         if let Some(ch) = src[i..].chars().next() {
             out.push(ch);
+            prev_tok.clear();
+            prev_tok.push(ch);
             i += ch.len_utf8();
         } else {
             break;
         }
     }
     out
+}
+
+fn strip_js_comments(src: &str) -> String {
+    scan_js_code(src, false)
+}
+
+fn strip_js_string_literals(comment_stripped: &str) -> String {
+    scan_js_code(comment_stripped, true)
+}
+
+fn compact_js_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            let prev = out.chars().last();
+            let next = chars[idx + 1..]
+                .iter()
+                .copied()
+                .find(|c| !c.is_whitespace());
+            if let (Some(p), Some(n)) = (prev, next)
+                && (p.is_ascii_alphanumeric() || p == '_' || p == '$')
+                && (n.is_ascii_alphanumeric() || n == '_' || n == '$')
+            {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Finds the matching `}` offset (exclusive) for `bytes[open] == b'{'` inside comment-stripped JS,
+/// honoring quotes, regex literals, and nested `${...}` template-literal brace stacks.
+fn skip_js_balanced_block(src: &str, open: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut brace_depth = 1usize;
+    let mut in_template = false;
+    let mut interp_stack: Vec<usize> = Vec::new();
+    let mut prev_tok = String::from("{");
+
+    while i < bytes.len() && brace_depth > 0 {
+        let b = bytes[i];
+        if in_template {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                prev_tok.clear();
+                prev_tok.push('`');
+                i += 1;
+                continue;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                interp_stack.push(0);
+                in_template = false;
+                prev_tok.clear();
+                prev_tok.push('{');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/'
+            && js_prev_allows_regex(&prev_tok)
+            && let Some(end) = try_skip_js_regex(bytes, i)
+        {
+            prev_tok.clear();
+            prev_tok.push_str("regex");
+            i = end;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i = skip_quoted_string(bytes, i, b);
+            prev_tok.clear();
+            prev_tok.push_str("str");
+            continue;
+        }
+        if b == b'`' {
+            in_template = true;
+            prev_tok.clear();
+            prev_tok.push('`');
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(top) = interp_stack.last_mut() {
+                *top += 1;
+            } else {
+                brace_depth += 1;
+            }
+            prev_tok.clear();
+            prev_tok.push('{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if let Some(top) = interp_stack.last_mut() {
+                if *top == 0 {
+                    interp_stack.pop();
+                    in_template = true;
+                } else {
+                    *top -= 1;
+                }
+            } else {
+                brace_depth -= 1;
+            }
+            prev_tok.clear();
+            prev_tok.push('}');
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b)
+            && let Some((ident, end)) = read_ident(bytes, i)
+        {
+            prev_tok = ident;
+            i = end;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        prev_tok.clear();
+        prev_tok.push(b as char);
+        i += 1;
+    }
+
+    if brace_depth == 0 { Some(i) } else { None }
+}
+
+/// Extracts top-level and outer-IIFE (`brace_depth <= 1`) `function <Ident>(...) { ... }` bodies
+/// from comment-stripped JS, recording any duplicate declarations.
+fn extract_js_function_bodies(
+    src: &str,
+) -> Result<(BTreeMap<String, String>, Vec<String>), CliError> {
+    let cleaned = strip_js_comments(src);
+    let bytes = cleaned.as_bytes();
+    let mut bodies: BTreeMap<String, String> = BTreeMap::new();
+    let mut duplicates: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_template = false;
+    let mut interp_stack: Vec<usize> = Vec::new();
+    let mut prev_tok = String::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_template {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                prev_tok.clear();
+                prev_tok.push('`');
+                i += 1;
+                continue;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                interp_stack.push(0);
+                in_template = false;
+                prev_tok.clear();
+                prev_tok.push('{');
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/'
+            && js_prev_allows_regex(&prev_tok)
+            && let Some(end) = try_skip_js_regex(bytes, i)
+        {
+            prev_tok.clear();
+            prev_tok.push_str("regex");
+            i = end;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            i = skip_quoted_string(bytes, i, b);
+            prev_tok.clear();
+            prev_tok.push_str("str");
+            continue;
+        }
+        if b == b'`' {
+            in_template = true;
+            prev_tok.clear();
+            prev_tok.push('`');
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(top) = interp_stack.last_mut() {
+                *top += 1;
+            } else {
+                brace_depth += 1;
+            }
+            prev_tok.clear();
+            prev_tok.push('{');
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if let Some(top) = interp_stack.last_mut() {
+                if *top == 0 {
+                    interp_stack.pop();
+                    in_template = true;
+                } else {
+                    *top -= 1;
+                }
+            } else {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            prev_tok.clear();
+            prev_tok.push('}');
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b)
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && let Some((ident, after_ident)) = read_ident(bytes, i)
+        {
+            if brace_depth <= 1 && interp_stack.is_empty() && ident == "function" {
+                let name_pos = skip_ws(bytes, after_ident);
+                if let Some((fn_name, after_name)) = read_ident(bytes, name_pos) {
+                    let paren_pos = skip_ws(bytes, after_name);
+                    if bytes.get(paren_pos) == Some(&b'(') {
+                        let after_params = skip_balanced_delim(bytes, paren_pos, b'(', b')');
+                        let body_open = skip_ws(bytes, after_params);
+                        if bytes.get(body_open) == Some(&b'{') {
+                            let body_close = skip_js_balanced_block(&cleaned, body_open)
+                                .ok_or_else(|| {
+                                    CliError::new(
+                                        EXIT_GATE,
+                                        format!(
+                                            "{TS_FORMA_JS_REL}: unterminated body for function `{fn_name}`"
+                                        ),
+                                    )
+                                })?;
+                            let body_slice = cleaned[body_open + 1..body_close - 1].to_owned();
+                            if bodies.insert(fn_name.clone(), body_slice).is_some() {
+                                duplicates.push(fn_name);
+                            }
+                            prev_tok.clear();
+                            prev_tok.push('}');
+                            i = body_close;
+                            continue;
+                        }
+                    }
+                }
+            }
+            prev_tok = ident;
+            i = after_ident;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        prev_tok.clear();
+        prev_tok.push(b as char);
+        i += 1;
+    }
+    Ok((bodies, duplicates))
+}
+
+fn contains_member_access(code: &str, prop: &str) -> bool {
+    for prefix in ["p.", "props."] {
+        let needle = format!("{prefix}{prop}");
+        let bytes = code.as_bytes();
+        let mut search = 0usize;
+        while let Some(rel) = code[search..].find(&needle) {
+            let start = search + rel;
+            let before_ok = start == 0 || !is_ident_continue(bytes[start - 1]);
+            let end = start + needle.len();
+            let after_ok = end >= bytes.len() || !is_ident_continue(bytes[end]);
+            if before_ok && after_ok {
+                return true;
+            }
+            search = start + 1;
+        }
+    }
+    false
+}
+
+/// Checks that `event` (`p.<event>` / `props.<event>`) appears in a real callback-wiring context:
+/// called (`p.ev(`), in the RHS of a callback prop binding (`onTrigger: ...`), or passed as an
+/// argument to a control builder (`renderStepButton(`, `widgetActionControl(`, `button(`, etc.).
+fn has_wired_event(code: &str, event: &str) -> bool {
+    let bytes = code.as_bytes();
+    for prefix in ["p.", "props."] {
+        let needle = format!("{prefix}{event}");
+        let mut search = 0usize;
+        while let Some(rel) = code[search..].find(&needle) {
+            let start = search + rel;
+            let end = start + needle.len();
+            let before_ok = start == 0 || !is_ident_continue(bytes[start - 1]);
+            let after_ok = end >= bytes.len() || !is_ident_continue(bytes[end]);
+            if before_ok && after_ok {
+                let after_ws = skip_ws(bytes, end);
+                if bytes.get(after_ws) == Some(&b'(') {
+                    return true;
+                }
+                if is_in_callback_rhs_or_builder_arg(code, start) {
+                    return true;
+                }
+            }
+            search = start + 1;
+        }
+    }
+    false
+}
+
+fn is_in_callback_rhs_or_builder_arg(code: &str, pos: usize) -> bool {
+    let prefix = &code[..pos];
+    let bytes = prefix.as_bytes();
+    // Walk backward to the enclosing `,`, `{`, `;`, or `(` at depth 0 relative to `pos`.
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        match b {
+            b')' => paren += 1,
+            b'(' => {
+                if paren == 0 {
+                    // Check if immediately preceded by a control-builder call name.
+                    let mut name_end = i;
+                    while name_end > 0 && bytes[name_end - 1].is_ascii_whitespace() {
+                        name_end -= 1;
+                    }
+                    let mut name_start = name_end;
+                    while name_start > 0 && is_ident_continue(bytes[name_start - 1]) {
+                        name_start -= 1;
+                    }
+                    let callee = &prefix[name_start..name_end];
+                    if matches!(
+                        callee,
+                        "renderStepButton"
+                            | "widgetActionControl"
+                            | "widgetTextInput"
+                            | "button"
+                            | "input"
+                    ) {
+                        return true;
+                    }
+                    // Continue scanning outside this call to see if inside a callback prop RHS.
+                } else {
+                    paren -= 1;
+                }
+            }
+            b'}' => brace += 1,
+            b'{' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b';' if paren == 0 && brace == 0 => break,
+            b',' if paren == 0 && brace == 0 => break,
+            b':' if paren == 0 && brace == 0 => {
+                let mut key_end = i;
+                while key_end > 0 && bytes[key_end - 1].is_ascii_whitespace() {
+                    key_end -= 1;
+                }
+                let mut key_start = key_end;
+                while key_start > 0 && is_ident_continue(bytes[key_start - 1]) {
+                    key_start -= 1;
+                }
+                let key = &prefix[key_start..key_end];
+                if JS_CALLBACK_PROP_KEYS.contains(&key) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_bound_role(body_no_comments: &str, role: &str) -> bool {
+    let compact = compact_js_ws(body_no_comments);
+    let patterns = [
+        format!("widgetBox(\"{role}\""),
+        format!("widgetBox('{role}'"),
+        format!("widgetActionControl(\"{role}\""),
+        format!("widgetActionControl('{role}'"),
+        format!("widgetItemsBar(\"{role}\""),
+        format!("widgetItemsBar('{role}'"),
+        format!("widgetTextInput(\"{role}\""),
+        format!("widgetTextInput('{role}'"),
+        format!("role:\"{role}\""),
+        format!("role:'{role}'"),
+    ];
+    if patterns.iter().any(|p| compact.contains(p)) {
+        return true;
+    }
+    // `widgetOverlay(kind, role, ...)` passes role as the 2nd argument.
+    let overlay_pats = [format!(",\"{role}\""), format!(",'{role}'")];
+    compact.contains("widgetOverlay(") && overlay_pats.iter().any(|p| compact.contains(p))
+}
+
+fn is_hollow_widget_stub(name: &str, body_no_comments: &str) -> bool {
+    if JS_LAYOUT_PRIMITIVES.contains(&name) {
+        return false;
+    }
+    let code = strip_js_string_literals(body_no_comments);
+    let compact = compact_js_ws(&code);
+    if compact.trim().is_empty() {
+        return true;
+    }
+    if JS_DECORATIVE_WIDGETS.contains(&name) {
+        return !contains_member_access(&code, "color")
+            && !contains_member_access(&code, "orientation")
+            && !contains_member_access(&code, "thickness")
+            && !contains_member_access(&code, "width")
+            && !contains_member_access(&code, "height")
+            && !contains_member_access(&code, "cornerRadius")
+            && !contains_member_access(&code, "label")
+            && !contains_member_access(&code, "initials")
+            && !contains_member_access(&code, "size")
+            && !contains_member_access(&code, "text")
+            && !contains_member_access(&code, "diagnostics");
+    }
+    // Single-action leaf button wrappers and FocusScope modifier wrapper are valid non-container widgets.
+    if matches!(name, "Chip" | "FloatingActionButton") {
+        return !compact.contains("widgetActionControl(");
+    }
+    if name == "FocusScope" {
+        return !compact.contains("focusTrap(");
+    }
+    if name == "RichEditor" {
+        return !compact.contains("widgetBox(")
+            || !compact.contains("text(")
+            || !compact.contains("multiline")
+            || !compact.contains("clip");
+    }
+
+    let has_iteration_or_branch = compact.contains("for(")
+        || compact.contains("while(")
+        || compact.contains(".map(")
+        || compact.contains("if(");
+    let has_child_builder = [
+        "h(",
+        "row(",
+        "column(",
+        "stack(",
+        "button(",
+        "input(",
+        "checkbox(",
+        "radio(",
+        "Avatar(",
+        "Chip(",
+        "Badge(",
+        "computeVirtualWindow(",
+        "calendarGridRows(",
+        "renderTrackFill(",
+        "renderStepButton(",
+        "widgetOverlay(",
+        "widgetIcon(",
+    ]
+    .iter()
+    .any(|tok| compact.contains(tok));
+
+    let action_ctrl_count = compact.matches("widgetActionControl(").count();
+    let has_text_input = compact.contains("widgetTextInput(");
+    let has_items_bar = compact.contains("widgetItemsBar(");
+    let has_widget_box = compact.contains("widgetBox(");
+    let has_structured_items_bar = has_items_bar && (has_child_builder || action_ctrl_count > 0);
+    let has_nested_action_in_box = has_widget_box && action_ctrl_count > 0;
+
+    if has_items_bar && !has_child_builder && action_ctrl_count == 0 {
+        return true;
+    }
+    if has_text_input && !has_iteration_or_branch && !has_child_builder {
+        return true;
+    }
+    if action_ctrl_count == 1
+        && !has_iteration_or_branch
+        && !has_child_builder
+        && !has_structured_items_bar
+        && !has_nested_action_in_box
+    {
+        return true;
+    }
+    if !has_iteration_or_branch
+        && !has_child_builder
+        && !has_structured_items_bar
+        && !has_nested_action_in_box
+    {
+        return true;
+    }
+    false
+}
+
+fn check_widget_behavior(
+    name: &str,
+    body_no_comments: &str,
+    contract: Option<&WidgetContract>,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if is_hollow_widget_stub(name, body_no_comments) {
+        issues.push(format!("{name}:hollow_stub"));
+    }
+    if let Some(c) = contract {
+        let code = strip_js_string_literals(body_no_comments);
+        let compact_code = compact_js_ws(&code);
+        for role in c.required_roles {
+            if !has_bound_role(body_no_comments, role) {
+                issues.push(format!("{name}:missing_role({role})"));
+            }
+        }
+        for prop in c.required_props {
+            if !contains_member_access(&code, prop) {
+                issues.push(format!("{name}:missing_prop({prop})"));
+            }
+        }
+        for tok in c.required_structure {
+            let norm = compact_js_ws(tok);
+            if !compact_code.contains(&norm) {
+                issues.push(format!("{name}:missing_structure({tok})"));
+            }
+        }
+        for lit in c.required_literals {
+            if !body_no_comments.contains(lit) {
+                issues.push(format!("{name}:missing_literal({lit})"));
+            }
+        }
+        for ev in c.required_events {
+            if !has_wired_event(&code, ev) {
+                issues.push(format!("{name}:missing_event({ev})"));
+            }
+        }
+    }
+    issues
 }
 
 fn extract_ts_index_exports(src: &str) -> Result<(BTreeSet<String>, Vec<String>), CliError> {
@@ -1609,7 +2682,13 @@ fn extract_ts_index_exports(src: &str) -> Result<(BTreeSet<String>, Vec<String>)
     Ok((exports, dupes))
 }
 
-fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), CliError> {
+struct FormaJsObject {
+    keys: BTreeSet<String>,
+    bindings: BTreeMap<String, String>,
+    dupes: Vec<String>,
+}
+
+fn extract_forma_js_keys(src: &str) -> Result<FormaJsObject, CliError> {
     let normalized: String = src.lines().collect::<Vec<_>>().join("\n");
     let cleaned = strip_js_comments(&normalized);
     let anchor = "const FormaTS = {";
@@ -1625,7 +2704,10 @@ fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), C
     let mut i = open_pos + 1;
     let mut expecting_key = true;
     let mut keys = BTreeSet::new();
+    let mut bindings: BTreeMap<String, String> = BTreeMap::new();
     let mut dupes = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut val_start: Option<usize> = None;
 
     while i < bytes.len() && depth > 0 {
         if depth == 1 && expecting_key {
@@ -1645,7 +2727,17 @@ fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), C
                 if !keys.insert(ident.clone()) {
                     dupes.push(format!("{TS_FORMA_JS_REL}:{ident}"));
                 }
-                i = after_ident;
+                let next_ws = skip_ws(bytes, after_ident);
+                if bytes.get(next_ws) == Some(&b':') {
+                    current_key = Some(ident);
+                    val_start = Some(next_ws + 1);
+                    i = next_ws + 1;
+                } else {
+                    bindings.insert(ident.clone(), ident);
+                    current_key = None;
+                    val_start = None;
+                    i = after_ident;
+                }
                 expecting_key = false;
                 continue;
             }
@@ -1663,8 +2755,16 @@ fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), C
         if b == b'{' {
             depth += 1;
         } else if b == b'}' {
+            if depth == 1
+                && let (Some(k), Some(vs)) = (current_key.take(), val_start.take())
+            {
+                bindings.insert(k, cleaned[vs..i].trim().to_owned());
+            }
             depth = depth.saturating_sub(1);
         } else if b == b',' && depth == 1 {
+            if let (Some(k), Some(vs)) = (current_key.take(), val_start.take()) {
+                bindings.insert(k, cleaned[vs..i].trim().to_owned());
+            }
             expecting_key = true;
         }
         i += 1;
@@ -1677,7 +2777,11 @@ fn extract_forma_js_keys(src: &str) -> Result<(BTreeSet<String>, Vec<String>), C
         ));
     }
 
-    Ok((keys, dupes))
+    Ok(FormaJsObject {
+        keys,
+        bindings,
+        dupes,
+    })
 }
 
 fn extract_dts_exports(src: &str) -> BTreeSet<String> {
@@ -1781,8 +2885,14 @@ pub fn check_widget_catalog(repo_root: &Path) -> Result<WidgetCatalogReport, Cli
     let (index_exports, mut duplicate_exports) = extract_ts_index_exports(&index_src)?;
 
     let forma_js_src = read_repo_file(repo_root, TS_FORMA_JS_REL)?;
-    let (forma_keys_all, mut forma_dupes) = extract_forma_js_keys(&forma_js_src)?;
+    let FormaJsObject {
+        keys: forma_keys_all,
+        bindings: forma_bindings,
+        dupes: mut forma_dupes,
+    } = extract_forma_js_keys(&forma_js_src)?;
     duplicate_exports.append(&mut forma_dupes);
+
+    let (fn_bodies, duplicate_fn_decls) = extract_js_function_bodies(&forma_js_src)?;
 
     let internal_keys: BTreeSet<String> =
         TS_INTERNAL_KEYS.iter().map(|s| (*s).to_owned()).collect();
@@ -1800,6 +2910,26 @@ pub fn check_widget_catalog(repo_root: &Path) -> Result<WidgetCatalogReport, Cli
         .difference(&runtime_exports)
         .cloned()
         .collect();
+
+    let mut stub_or_incomplete_widgets = Vec::new();
+    for dup in duplicate_fn_decls {
+        if ts_widgets.contains(&dup) {
+            stub_or_incomplete_widgets.push(format!("{dup}:duplicate_function_declaration"));
+        }
+    }
+    for name in &ts_widgets {
+        if let Some(binding) = forma_bindings.get(name)
+            && binding != name
+        {
+            stub_or_incomplete_widgets.push(format!("{name}:invalid_export_binding({binding})"));
+        }
+        let Some(body) = fn_bodies.get(name) else {
+            stub_or_incomplete_widgets.push(format!("{name}:missing_function_body"));
+            continue;
+        };
+        let contract = TS_WIDGET_CONTRACTS.iter().find(|c| c.name == name.as_str());
+        stub_or_incomplete_widgets.extend(check_widget_behavior(name, body, contract));
+    }
 
     let missing_in_ts: Vec<String> = rust_widgets.difference(&ts_widgets).cloned().collect();
     let extra_in_ts: Vec<String> = ts_widgets.difference(&rust_widgets).cloned().collect();
@@ -1825,6 +2955,7 @@ pub fn check_widget_catalog(repo_root: &Path) -> Result<WidgetCatalogReport, Cli
         forma_js_drift,
         dts_drift,
         duplicate_exports,
+        stub_or_incomplete_widgets,
     })
 }
 
@@ -1838,18 +2969,19 @@ pub fn run_check_widget_catalog(repo_root: &Path) -> Result<(String, i32), CliEr
         let count = report.rust_widgets.len();
         return Ok((
             format!(
-                "codegen-ir --check-widget-catalog OK: {count}/{count} widgets aligned (missing=0, extra=0).\n"
+                "codegen-ir --check-widget-catalog OK: {count}/{count} widgets aligned (missing=0, extra=0, stubs=0).\n"
             ),
             EXIT_OK,
         ));
     }
 
     let mut out = format!(
-        "codegen-ir --check-widget-catalog FAILED (rust={}, ts={}, missing={}, extra={}):\n",
+        "codegen-ir --check-widget-catalog FAILED (rust={}, ts={}, missing={}, extra={}, stubs={}):\n",
         report.rust_widgets.len(),
         report.ts_widgets.len(),
         report.missing_in_ts.len(),
         report.extra_in_ts.len(),
+        report.stub_or_incomplete_widgets.len(),
     );
     for (label, items) in [
         ("missing_in_ts", &report.missing_in_ts),
@@ -1859,6 +2991,10 @@ pub fn run_check_widget_catalog(repo_root: &Path) -> Result<(String, i32), CliEr
         ("forma_js_drift", &report.forma_js_drift),
         ("dts_drift", &report.dts_drift),
         ("duplicate_exports", &report.duplicate_exports),
+        (
+            "stub_or_incomplete_widgets",
+            &report.stub_or_incomplete_widgets,
+        ),
     ] {
         if !items.is_empty() {
             let _ = writeln!(out, "  {label} ({}): {}", items.len(), items.join(", "));
@@ -2080,8 +3216,83 @@ mod tests {
             .map(|name| format!("    {name},"))
             .collect();
         forma_lines.push("    _lastFlushVisitCount: function () { return 0; },".to_owned());
+        let fixture_fns = r#"
+  function row(props) { return h("view", props); }
+  function Toggle(props) {
+    const p = props || {};
+    const checked = Boolean(p.checked);
+    const disabled = Boolean(p.disabled);
+    const label = p.label || "Toggle";
+    const track = h("view", { width: 36, height: 20 });
+    return widgetActionControl("Switch", label, Object.assign({}, p, { onTrigger: p.onTrigger }), {}, [track]);
+  }
+  function Accordion(props) {
+    const p = props || {};
+    const expanded = Boolean(p.expanded);
+    return widgetBox("Generic", p.title || "Accordion", {}, {}, [
+      widgetActionControl("Button", p.title || "Accordion", { onTrigger: p.onToggle }, {}, []),
+    ]);
+  }
+  function AutoForm(props) { return h("view", props); }
+  function Card(props) {
+    const p = props || {};
+    const kids = [];
+    if (p.title != null) kids.push(text(p.title));
+    return widgetBox("Generic", "Card", p, {}, kids);
+  }
+  function DataTable(props) {
+    const p = props || {};
+    const cols = p.columns || [];
+    const rows = p.rows || [];
+    const pad = p.compact ? 4 : 8;
+    const win = computeVirtualWindow(rows.length, 36, 200, p.scrollOffset, 2, false);
+    const axStates = p.selectedRows ? IR.AX_STATE.MULTISELECTABLE : 0;
+    const kids = [
+      row({ name: p.stickyHeader ? "Sticky" : "Hdr", gap: pad }, cols.map(function (c, i) {
+        return widgetActionControl("Button", c, { onTrigger: function () { p.onSort(i); } }, {}, []);
+      })),
+      h("view", { key: "__spacer_top", height: win.topPx }),
+      row({ role: "ListItem", name: "r", onTrigger: function () { p.onRowClick(0); } }, [
+        checkbox({ name: "sel", onTrigger: function () { p.onRowSelect(0); } }),
+      ]),
+      h("view", { key: "__spacer_bottom", height: win.bottomPx }),
+      caption(p.sortCol ? "No rows" : "No rows"),
+    ];
+    return widgetBox("Grid", "DataTable", { axStates }, {}, kids);
+  }
+  function ModalDialog(props) {
+    const p = props || {};
+    return widgetOverlay("Modal", "Dialog", p.title || "Modal", p, {}, []);
+  }
+  function Select(props) {
+    const p = props || {};
+    const options = p.options || [];
+    const selected = p.selected || 0;
+    const kids = [widgetActionControl("Button", "sel", {}, {}, [])];
+    if (p.open) {
+      kids.push(h("overlay", { overlayKind: "Popover" }, options.map(function (o, i) {
+        return widgetActionControl("MenuItem", o, { selected: i === selected, onTrigger: function () { p.onSelect(i); } }, {}, []);
+      })));
+    }
+    return widgetActionControl("ComboBox", "Select", {}, {}, kids);
+  }
+  function Tabs(props) {
+    const p = props || {};
+    return widgetItemsBar("TabList", "Tabs", p.labels, {}, {}, function (lbl, i) {
+      return widgetActionControl("Tab", lbl, { selected: p.selected === i, onTrigger: function () { p.onSelect(i); } }, {}, []);
+    });
+  }
+  function SampleWidget(props) {
+    const p = props || {};
+    const kids = [];
+    for (let i = 0; i < (p.items || []).length; i += 1) {
+      kids.push(h("view", { key: "i-" + i }, [caption(String(p.items[i]))]));
+    }
+    return widgetBox("Generic", "SampleWidget", p, { direction: "column" }, kids);
+  }
+"#;
         let forma_js_crlf = format!(
-            "const FormaTS = {{\r\n{}\r\n  }};\r\n",
+            "(function () {{\r\n{fixture_fns}\r\n  const FormaTS = {{\r\n{}\r\n  }};\r\n}})();\r\n",
             forma_lines.join("\r\n")
         );
         write_fixture_file(&dir, TS_FORMA_JS_REL, &forma_js_crlf);
@@ -2164,6 +3375,178 @@ mod tests {
         assert!(msg.contains("missing_in_ts"), "{msg}");
         assert!(msg.contains("extra_in_ts"), "{msg}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_hollow_generic_widget_stub() {
+        let dir = create_aligned_catalog_fixture("hollow");
+        let forma_src = fs::read_to_string(dir.join(TS_FORMA_JS_REL)).unwrap();
+        let start = forma_src.find("function SampleWidget(props) {").unwrap();
+        let end = forma_src[start..].find("const FormaTS = {").unwrap() + start;
+        let mutated = format!(
+            "{}function SampleWidget(props) {{ return widgetBox(\"Generic\", \"SampleWidget\", props, {{ direction: \"column\" }}, restArgs(arguments, 1)); }}\r\n  {}",
+            &forma_src[..start],
+            &forma_src[end..]
+        );
+        write_fixture_file(&dir, TS_FORMA_JS_REL, &mutated);
+
+        let report = check_widget_catalog(&dir).unwrap();
+        assert!(!report.is_clean());
+        assert!(
+            report
+                .stub_or_incomplete_widgets
+                .contains(&"SampleWidget:hollow_stub".to_owned()),
+            "{:?}",
+            report.stub_or_incomplete_widgets
+        );
+        let (msg, code) = run_check_widget_catalog(&dir).unwrap();
+        assert_eq!(code, EXIT_GATE, "{msg}");
+        assert!(msg.contains("stub_or_incomplete_widgets"), "{msg}");
+        assert!(msg.contains("SampleWidget:hollow_stub"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_trivial_ternary_and_unwired_helper_stubs() {
+        assert!(is_hollow_widget_stub(
+            "PullToRefresh",
+            "const p = props || {}; const ax = mergeAxStates(p.axStates, p.refreshing ? 1 : 0, 0); return widgetBox(\"Generic\", \"PullToRefresh\", p, {}, restArgs(arguments, 1));"
+        ));
+        assert!(is_hollow_widget_stub(
+            "RangeSlider",
+            "return widgetActionControl(\"Slider\", \"RangeSlider\", props, { direction: \"row\" }, restArgs(arguments, 1));"
+        ));
+        assert!(is_hollow_widget_stub(
+            "OtpInput",
+            "return widgetTextInput(\"TextInput\", \"OtpInput\", props, { direction: \"row\" }, restArgs(arguments, 1));"
+        ));
+        assert!(is_hollow_widget_stub(
+            "EmptyBar",
+            "return widgetItemsBar(\"List\", \"EmptyBar\", props.items, props, {}, function () { return null; }, []);"
+        ));
+        // Task 4 layout primitive `grid` is excluded from hollow-stub check.
+        assert!(!is_hollow_widget_stub("grid", "return h(\"view\", props);"));
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_comment_and_string_literal_spoofing() {
+        let spoofed = r#"
+            const p = props || {};
+            // p.sortCol p.rows p.columns p.compact p.selectedRows p.stickyHeader onSort onRowClick onRowSelect
+            /* computeVirtualWindow( MULTISELECTABLE checkbox( */
+            const fake = "Grid ListItem p.sortCol p.rows onSort onRowClick onRowSelect __spacer_top __spacer_bottom No rows";
+            return widgetBox("Generic", "DataTable", p, { direction: "column" }, [caption(fake)]);
+        "#;
+        let contract = TS_WIDGET_CONTRACTS
+            .iter()
+            .find(|c| c.name == "DataTable")
+            .unwrap();
+        let issues = check_widget_behavior("DataTable", spoofed, Some(contract));
+        assert!(
+            issues.contains(&"DataTable:hollow_stub".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DataTable:missing_role(Grid)".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DataTable:missing_prop(sortCol)".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DataTable:missing_event(onSort)".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DataTable:missing_literal(\"__spacer_top\")".to_owned()),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_missing_role_literal_or_unwired_event() {
+        let unwired = r#"
+            const p = props || {};
+            const _dead = p.onPick;
+            const rows = calendarGridRows(daysInMonth(p.year, p.month));
+            for (let i = 0; i < rows.length; i += 1) {
+              const _ = [p.start, p.end];
+            }
+            return widgetBox("Generic", "DatePicker", p, {}, [h("view", {})]);
+        "#;
+        let contract = TS_WIDGET_CONTRACTS
+            .iter()
+            .find(|c| c.name == "DatePicker")
+            .unwrap();
+        let issues = check_widget_behavior("DatePicker", unwired, Some(contract));
+        assert!(
+            issues.contains(&"DatePicker:missing_role(Grid)".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DatePicker:missing_literal(\"Range\")".to_owned()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.contains(&"DatePicker:missing_event(onPick)".to_owned()),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn widget_catalog_check_rejects_bad_export_binding_and_duplicate_function_decl() {
+        let dir = create_aligned_catalog_fixture("badbind");
+        let forma_src = fs::read_to_string(dir.join(TS_FORMA_JS_REL))
+            .unwrap()
+            .replace("    SampleWidget,", "    SampleWidget: () => h(\"view\"),")
+            .replace(
+                "function Card(props) {",
+                "function Card(props) { return h(\"view\", props); }\r\n  function Card(props) {",
+            );
+        write_fixture_file(&dir, TS_FORMA_JS_REL, &forma_src);
+
+        let report = check_widget_catalog(&dir).unwrap();
+        assert!(!report.is_clean());
+        assert!(
+            report
+                .stub_or_incomplete_widgets
+                .iter()
+                .any(|s| s.starts_with("SampleWidget:invalid_export_binding(")),
+            "{:?}",
+            report.stub_or_incomplete_widgets
+        );
+        assert!(
+            report
+                .stub_or_incomplete_widgets
+                .contains(&"Card:duplicate_function_declaration".to_owned()),
+            "{:?}",
+            report.stub_or_incomplete_widgets
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_scanner_preserves_template_interpolations_and_handles_regex_literals() {
+        let src = r#"
+          function Foo(props) {
+            const p = props || {};
+            const cleaned = String(p.code).replace(/[}]/g, "");
+            const msg = `prefix ${ { nested: `${p.label}` }.nested } suffix }`;
+            return h("view", { name: msg, code: cleaned });
+          }
+          function Bar() { return h("view", {}); }
+        "#;
+        let (bodies, dupes) = extract_js_function_bodies(src).unwrap();
+        assert!(dupes.is_empty());
+        assert!(bodies.contains_key("Foo"));
+        assert!(bodies.contains_key("Bar"));
+
+        let stripped = strip_js_string_literals(&strip_js_comments(bodies.get("Foo").unwrap()));
+        assert!(contains_member_access(&stripped, "label"), "{stripped}");
+        assert!(contains_member_access(&stripped, "code"), "{stripped}");
+        assert!(!stripped.contains("prefix"), "{stripped}");
+        assert!(!stripped.contains("suffix"), "{stripped}");
     }
 
     #[test]

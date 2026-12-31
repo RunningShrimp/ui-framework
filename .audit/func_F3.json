@@ -1,1069 +1,645 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "track": "functional",
   "domain_id": "F3_interaction_nav",
-  "summary": "FormaUI delivers a well-structured Rust interaction core (GestureArena with combinators, SpringSolver velocity-preserving retargeting, FocusTrap/Escape/scrim/EI-07 destructive-key guards, EventCoalescer wired into Host::step_once, and a single-threaded glitch-free Push-Pull ReactiveGraph with 64-depth cycle fuses and rollback). However, end-to-end user-facing interaction parity across all 8 canonical platforms shows stark gaps: NativeEvent strips mouse button identity, Ctrl/Alt/Meta modifiers, horizontal wheel deltas, multi-touch IDs, and stylus fields; OS cursor shape updates (FrameEngine::set_cursor) are never forwarded to any OS backend; OS drag-and-drop and rich HTML/image clipboard are completely absent on all 8 platforms (plain-text clipboard exists only on Windows, macOS, and Linux Wayland); Linux X11 has zero backend; HarmonyOS-PC has zero native PC mouse/key/axis/UDMF/Pasteboard bindings (sharing the touch-only OHOS Mobile host); there is no general-purpose framework Router/Navigator stack, deep-link handler, or working mobile back-pop flow (Android OnBackInvokedCallback immediately drains a counter and logs without popping); and VSync/120Hz pacing is missing on Windows, macOS, HarmonyOS-PC, and HarmonyOS-Mobile.",
+  "head_sha": "91798d6",
+  "summary": "FormaUI (HEAD 91798d6) has strong pure-Rust interaction, gesture, focus-trap, routing, spring-motion, and reactive-DAG foundations (forma-kernel/forma-runtime), plus meaningful post-Wave-36-41 platform upgrades: lossless NativeEvent::{Pointer, PointerCancel, Scroll, Key} variants, rich clipboard codecs with clipboard-png feature gating, Win32 OpenClipboard + COM IDropTarget, macOS NSPasteboard + NSDraggingDestination + NSEvent tablet/scroll-phase, Linux Wayland wl_data_device/wl_touch/wp_cursor_shape + X11 CLIPBOARD/Xdnd v5, Web DOM PointerEvent/DragDrop/async clipboard write + WebNavigationHost, and Android AMotionEvent stylus/cancel bindings. However, end-to-end maturity remains L2 on desktop/web and weak L2 (with L1 clipboard/DnD) on mobile/HarmonyOS due to critical wiring and completeness gaps: (1) outbound drag-and-drop (DoDragDrop / beginDraggingSessionWithItems / start_drag / Xdnd source) is absent on all 8 OSes; (2) Android, iOS, HarmonyOS-PC, and HarmonyOS-Mobile clipboard and DnD return CapabilityDenied or empty queues; (3) forma_runtime::router::Router is never instantiated by any OS host or example (only normalize_route is reused by WebNavigationHost); (4) GestureArena::cancel_pointer removes tracking state without emitting GesturePhase::Cancelled; (5) HarmonyOS DispatchAxisEventCB and DispatchHoverEventCB are log-only, and examples/forma-shell-web-demo/src/web.rs drains only legacy take_inputs() (bypassing extended stylus/cancel/2D-scroll/DnD queues); (6) trackpad pinch/rotate gestures, Win32 WM_POINTER/pen, Wayland zwp_tablet_manager_v2, X11 XInput2, and iOS Apple Pencil remain unimplemented; (7) Android, HarmonyOS-PC, and HarmonyOS-Mobile CI matrix jobs are runner-pending (exit 2).",
   "benchmark_gaps": {
     "vs_qt": [
-      "No OS cross-app drag-and-drop or file drop on any platform (Qt provides QDrag/QDropEvent across Win32 OLE, macOS NSDragging, X11 XDND, Wayland wl_data_device, and mobile).",
-      "No HTML, image, or file-URI clipboard formats; plain-text clipboard is missing on Linux GTK4, HarmonyOS-PC, HarmonyOS-Mobile, Web, Android, and iOS (Qt QClipboard supports MIME/text/HTML/image/URLs everywhere).",
-      "No stylus/pen pressure/tilt/eraser/hover handling, trackpad pinch/momentum scroll, or gamepad input on any platform; FrameEngine::run_frame hardcodes pointer_id=0 and ExtendedEngineInput::Touch never feeds GestureArena (Qt provides QTabletEvent, QNativeGestureEvent, and multi-point QTouchEvent).",
-      "No OS cursor shape synchronization (SetCursor/NSCursor/wl_pointer_set_cursor/CSS cursor) despite FrameEngine::set_cursor existing; no horizontal wheel scrolling (AxAction::ScrollBy rejects dx != 0).",
-      "No Linux X11 backend (only Wayland plus untested GTK4 FFI and embedded fbdev), and Wayland hardcodes VsyncScheduler::new(60) instead of adapting to monitor refresh rates."
+      "No outbound cross-app drag-and-drop source on any of the 8 platforms (Qt QDrag provides unified source+target DnD across Windows/macOS/Linux/mobile).",
+      "Windows lacks WM_POINTER/GetPointerPenInfo touch+stylus input, Linux Wayland lacks zwp_tablet_manager_v2 and zwp_pointer_gestures_v1, Linux X11 lacks XInput2 multi-touch/stylus/smooth-scroll, and iOS lacks UITouchTypePencil (Qt QTabletEvent/QNativeGestureEvent cover these uniformly).",
+      "HarmonyOS-PC, HarmonyOS-Mobile, Android, and iOS clipboard/DnD return CapabilityDenied instead of native OH_Pasteboard/ClipboardManager/UIPasteboard bridges; Web lacks navigator.clipboard.read/readText.",
+      "Win32/Wayland/X11/Web hardcode ScrollPhase::Update (no momentum/discrete-detent parity with QWheelEvent::phase); macOS ignores NSEventType::Magnify/Rotate/Swipe.",
+      "No Linux/Android/Web VsyncDriver trait implementation; Win32 uses blocking DwmFlush instead of waitable DXGI swapchain pacing; macOS uses deprecated CVDisplayLink."
     ],
     "vs_flutter": [
-      "No framework-level Router/Navigator stack, nested routes, route guards, Browser History pushState/popstate integration, or OS deep-link dispatch (only Workbench-local RouterState hash serialization and OHOS FHMC continuity codec exist).",
-      "Android predictive back (OnBackInvokedCallback) drains a counter and logs without popping routes or overlays; iOS has no swipe-back navigation or continueUserActivity handler.",
-      "No arrow-key roving tabindex navigation in Tabs, List, Menu, or DataTable at the engine level, and no focus-visible distinction between mouse click and keyboard Tab (Flutter provides FocusTraversalPolicy, Shortcuts/Actions, and directional focus).",
-      "No platform VSync loop on Windows, macOS, HarmonyOS-PC, or HarmonyOS-Mobile; iOS CADisplayLink omits preferredFrameRateRange/maximumFramesPerSecond for 120Hz ProMotion and is not connected to Rust FrameEngine; no cubic-bezier/keyframe animations or shared-element runtime (TransitionSpec.shared_key is unused and LinearMs collapses into spring mask).",
-      "No multi-touch/pressure gesture pipeline connected end-to-end from native OS callbacks to GestureArena (iOS buffers touches in Swift FormaHostCore without feeding Rust; Android and OHOS forward only primary touch x/y)."
+      "GestureArena::cancel_pointer drops tracking state without dispatching GesturePhase::Cancelled to registered listeners (Flutter GestureRecognizer emits cancel callbacks consistently).",
+      "forma_runtime::router::Router (guards, nested params, deep-link dispatcher) is not wired into any platform host, Android OnBackInvokedCallback/ACTION_VIEW, iOS openURLContexts/continueUserActivity, or HarmonyOS onNewWant/onBackPress (Flutter Navigator 2.0/GoRouter integrate end-to-end with platform routes).",
+      "No roving tabindex implementation (only mentioned in comments at crates/forma-kernel/src/events.rs:8), and no OS focus-system bridge (e.g., UIFocusSystem).",
+      "iOS Swift host (FormaUIKitHost.swift) does not forward Apple Pencil force/altitude/azimuth/roll, trackpad scroll, or UIGestureRecognizer events; Android AKeyEvent drops ACTION_UP and lacks ACTION_SCROLL.",
+      "Web flagship demo (examples/forma-shell-web-demo/src/web.rs) consumes only legacy take_inputs(), dropping PointerEvent stylus/cancel/2D-scroll and DragDrop events already queued by WebSurface."
     ],
     "vs_tauri": [
-      "Web target lacks navigator.clipboard/ClipboardEvent, DOM drag-and-drop/DataTransfer, CSS cursor mirroring, History API/hashchange routing, and WebView-native trackpad pinch/momentum/hover UX that Tauri apps inherit automatically from OS WebViews.",
-      "No OS deep-link/custom URI scheme protocol handling or unified clipboard/DnD plugin parity across desktop and mobile targets.",
-      "HarmonyOS-PC has no real desktop XComponent key/mouse/axis, UDMF drag-drop, or Pasteboard bindings; Linux lacks X11 support and GTK4 backend tests never run in CI.",
-      "No explicit user-facing async signal batch() or thread-safe Send/Sync reactive handle ergonomics (ReactiveGraph is single-threaded Rc<GraphCore>, requiring AsyncSignal wakeup hops for background tasks)."
+      "While FormaUI avoids WebView overhead and provides genuine native OS clipboard/drop-target code on Windows/macOS/Linux, Tauri ecosystem plugins expose working clipboard read/write and deep-link plugins across desktop and mobile whereas FormaUI mobile/OHOS clipboard/DnD return CapabilityDenied and deep-link OS receivers are absent on all native platforms.",
+      "Web lacks asynchronous clipboard read (navigator.clipboard.read/readText), ignores file_uris on write_clipboard_payload_async, and lacks HTML5 outbound draggable drag initiation.",
+      "No live automated cross-client clipboard/DnD E2E tests in CI for Wayland, macOS Finder/inter-app drag, Win32 OLE IDropTarget cross-process drop, or Web CDP clipboard/DnD."
     ]
   },
   "domain_platform_ratings": {
     "Windows": "L2",
     "Linux": "L2",
     "macOS": "L2",
-    "HarmonyOS-PC": "L1",
-    "HarmonyOS-Mobile": "L1",
+    "HarmonyOS-PC": "L2",
+    "HarmonyOS-Mobile": "L2",
     "Web": "L2",
-    "Android": "L1",
-    "iOS": "L1"
+    "Android": "L2",
+    "iOS": "L2"
   },
   "items": [
     {
-      "item_id": "F3-01",
-      "title": "Mouse, Pointer Buttons, Hover, Wheel & OS Cursor Shape UX",
+      "item_id": "F3.1",
+      "title": "Multimodal Pointer, Touch, Trackpad, Stylus, Keyboard & Cursors",
       "cross_ref_tags": ["input_multimodal_pointer_key"],
-      "description": "End-to-end mouse/pointer click, hover move, secondary/middle/back/forward auxiliary buttons, vertical and horizontal scroll wheel, and OS cursor icon synchronization (FrameEngine::set_cursor -> OS window cursor).",
+      "description": "Cross-platform input pipeline covering mouse, multi-button, keyboard modifiers, touch, trackpad 2D scroll/momentum/pinch, stylus/pen (pressure/tilt/twist), pointer cancel, and OS cursor icons. Shared kernel defines Copy PointerSample (with no_std sanitization), ScrollDelta/ScrollPhase, 4-bit Modifiers, and 9 CursorIcon variants; NativeEvent adds lossless Pointer, PointerCancel, Scroll, and Key variants alongside legacy lossy variants.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:907-958",
-            "crates/forma-platform/src/win32/decode.rs:429-436",
-            "crates/forma-platform/src/win32/surface.rs:422-450",
-            "crates/forma-runtime/src/native/translate.rs:110-150",
-            "crates/forma-runtime/src/engine/text.rs:269-297"
+            "crates/forma-kernel/src/events.rs:39-215 (PointerSample, ScrollDelta/ScrollPhase, Modifiers, CursorIcon)",
+            "crates/forma-runtime/src/native/translate.rs:68-218,380-505 (NativeEvent lossless variants + extended_input_event)",
+            "crates/forma-platform/src/win32/ffi.rs:2669-2754 (WM_MOUSEMOVE, WM_L/R/MBUTTONDOWN/UP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_SETCURSOR, WM_KEYDOWN/SYSKEYDOWN)",
+            "crates/forma-platform/src/win32/ffi.rs:2119-2141 (apply_cursor_icon mapping all 9 CursorIcon variants to Win32 IDC_* cursors)",
+            "crates/forma-platform/src/win32/surface.rs:577-652,827 (RawKind translation to NativeEvent + set_cursor)",
+            "crates/forma-runtime/src/engine/mod.rs:564,867,1225-1275 (FrameEngine active_cursor hover/drag resolution)"
           ],
-          "implementation_depth": "Real Win32 WndProc handles WM_MOUSEMOVE, L/R/M button down/up, and vertical WM_MOUSEWHEEL with ScreenToClient conversion and DPI scaling; button identity sits in a side queue while NativeEvent drops button and horizontal scroll.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing WM_MOUSEHWHEEL (horizontal scroll), WM_XBUTTONDOWN (Back/Forward aux buttons), SetCursor/cursor-icon application (FrameEngine::set_cursor never reaches OS), and button passthrough on NativeEvent."
+          "gaps": [
+            "No WM_POINTERDOWN / GetPointerPenInfo / touch / stylus / pen pressure, tilt, twist, or multi-pointer IDs.",
+            "WM_MOUSEWHEEL and WM_MOUSEHWHEEL hardcode ScrollPhase::Update (win32/surface.rs:606,624); no trackpad Begin/End/Momentum or pinch/rotate gestures.",
+            "RawKind::Down/Up/Move emit legacy NativeEvent::PointerPressed/Released/Moved (win32/surface.rs:577-595), and KeyDown/KeyUp emit legacy KeyPressed/KeyReleased dropping Ctrl/Alt/Meta from the core stream (stored in side queues).",
+            "Grab and Grabbing cursors both alias to IDC_HAND (win32/ffi.rs:2122-2124).",
+            "No PointerCancel emission on Windows."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:756-820",
-            "crates/forma-platform/src/linux/wayland/state.rs:634-686",
-            "crates/forma-platform/src/linux/ffi.rs:110-160",
-            "crates/forma-platform/src/linux/ffi.rs:243-286",
-            "crates/forma-platform/src/linux/keymap.rs:156-162",
-            "crates/forma-runtime/src/engine/mod.rs:789-795"
+            "crates/forma-platform/src/linux/wayland/wire.rs:900-961 (wl_pointer motion/button/2D axis)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:966-1002 (wl_touch Down/Motion/Up/Cancel -> NativeEvent::PointerCancel)",
+            "crates/forma-platform/src/linux/wayland/state.rs:725-875 (Wayland pointer/touch/axis NativeEvent synthesis)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:2570-2582,2703-2714 (wp_cursor_shape_device_v1 cursor mapping; returns CapabilityDenied if compositor lacks protocol)",
+            "crates/forma-platform/src/linux/x11/surface.rs:629-718 (X11 core key/button/motion/wheel buttons 4..7)",
+            "crates/forma-platform/src/linux/x11/input.rs:14-125 (X11 keysym/modifier/button decoding)",
+            "crates/forma-platform/src/linux/x11/surface.rs:1170-1188,1272-1281 (X11 create_glyph_cursor for all 9 CursorIcon variants)",
+            "crates/forma-platform/src/linux/ffi.rs:243,375 (GTK4 legacy gtk_gesture_click_new and cursor)",
+            "crates/forma-platform/src/linux/surface.rs:301-319 (GTK4 set_cursor gated on gtk/gtk-ffi)"
           ],
-          "implementation_depth": "Wayland binds real wl_pointer Enter/Leave/Motion/Button/Axis events into NativeEvent with last_pointer_button tracking; GTK4 connects click/motion/scroll controllers. Horizontal scroll and OS cursor shape updates are dropped.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Real wl_pointer Enter/Leave/Motion/Button/Axis via wayland-client; vertical scroll only (on_pointer_axis returns None for horizontal), ignores AxisDiscrete/AxisValue120/AxisStop, no wl_pointer_set_cursor shape updates, NativeEvent strips button identity, and CI runs unit/state tests without a live compositor.",
-            "X11": "Absent (L0): zero Xlib/XCB backend, event loop, or pointer/cursor handling anywhere in the repository."
-          },
-          "gap_notes": "GTK4 click gesture ignores button number (defaults to primary only) and keymap.rs:156 discards Scroll dx; FrameEngine AxAction::ScrollBy rejects dx != 0; no live compositor or GTK4 CI test."
+          "gaps": [
+            "Wayland lacks zwp_tablet_manager_v2: stylus pressure/tilt/twist are hardcoded to 0.0 (wayland/state.rs:743-745,808-810,836-838,861-863).",
+            "Wayland lacks zwp_pointer_gestures_v1 (no trackpad pinch/swipe gestures) and hardcodes ScrollPhase::Update (wayland/wire.rs:956; no axis_discrete/axis_value120/axis_stop).",
+            "X11 lacks XInput2 (XIQueryDevice), multi-touch, stylus/pen, smooth scrolling, and PointerCancel; emits legacy PointerPressed/Released/Moved/KeyPressed (x11/surface.rs:645-717).",
+            "X11 aliases Grab and Grabbing to glyph 58 (x11/surface.rs:1278).",
+            "GTK4 legacy backend has minimal click-gesture/cursor only; no stylus/touch/2D-scroll parity."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:564-588",
-            "crates/forma-platform/src/macos/ffi.rs:1379-1393",
-            "crates/forma-platform/src/macos/ffi.rs:1523-1525",
-            "crates/forma-runtime/src/native/translate.rs:110-150"
+            "crates/forma-platform/src/macos/ffi.rs:2382-2395 (event_scroll_phase mapping NSEventPhase to Begin/Update/End/Momentum)",
+            "crates/forma-platform/src/macos/ffi.rs:2419-2472 (event_pressure, event_tilt, event_rotation, event_pointer_kind for TabletPoint/TabletProximity)",
+            "crates/forma-platform/src/macos/surface.rs:781-855 (NSEvent -> lossless NativeEvent::Pointer with PointerSample and NativeEvent::Scroll with ScrollDelta/phase)",
+            "crates/forma-platform/src/macos/ffi.rs:2516-2532 (NSCursor mapping for all 9 CursorIcon variants)",
+            "crates/forma-platform/src/macos/surface.rs:1405-1412 (AppKit set_cursor)"
           ],
-          "implementation_depth": "Real AppKit NSEvent handling maps Left/Right/OtherMouse (Middle=2, Back=3, Forward=4), Dragged, MouseMoved (setAcceptsMouseMovedEvents(true)), and ScrollWheel with Y-axis inversion; NativeEvent drops button identity.",
-          "test_verification": "unit-only",
-          "gap_notes": "Vertical scroll delta_y only (no delta_x / horizontal scroll), no NSCursor shape syncing from FrameEngine::set_cursor, and NativeEvent strips auxiliary button identity."
+          "gaps": [
+            "No NSEventType::Magnify, Rotate, or Swipe trackpad gesture handling (falls through `_ => None` at macos/surface.rs:891).",
+            "No standalone NSEventType::TabletPoint match arm (only mouse-typed events carrying NSEventSubtype::TabletPoint at macos/ffi.rs:2413-2416).",
+            "KeyDown/KeyUp emit legacy NativeEvent::KeyPressed/KeyReleased with shift-only (macos/surface.rs:861-889); full modifiers sit only in side queue pending_key_modifiers.",
+            "No PointerCancel emission; CursorIcon::Move maps to crosshairCursor() (macos/ffi.rs:2521).",
+            "No physical tablet/trackpad automated CI test (unit helper make_mouse_event_for_test constructs synthetic mouse events only)."
+          ]
         },
         "HarmonyOS-PC": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:205-285",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738"
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:829-1091,1653-1669 (OH_NativeXComponent_RegisterCallback touch, RegisterKeyEventCallback, RegisterMouseEventCallback, RegisterUIInputEventCallback(AXIS))",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:955-999 (OnKeyEventCB tracks 4-bit modifiers and calls api->on_key)",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1001-1064 (DispatchMouseEventCB maps buttons and calls api->pointer)",
+            "bindings/forma-ohos-napi/src/lib.rs:174-208 (event_kind 3 calls session.engine.cancel_pointer(0))",
+            "crates/forma-platform/src/harmonyos/surface.rs:254-305 (safe Rust push_pointer_sample/push_scroll/push_key_multimodal DTO hooks)",
+            "crates/forma-platform/src/harmonyos/surface.rs:1273-1287 (honest CapabilityDenied for cursor)"
           ],
-          "implementation_depth": "Push-only Rust APIs (push_pointer_button, push_pointer_moved, push_wheel_2d) validate finite coordinates and bound queues at 256, but zero native OH_NativeXComponent mouse or axis callbacks are registered.",
-          "test_verification": "build-only",
-          "gap_notes": "No OH_NativeXComponent_RegisterMouseEventCallback or RegisterAxisEventCallback, no hover/right-click/wheel/cursor from real OHOS PC hardware, and build-only CI on aarch64-unknown-linux-ohos."
+          "gaps": [
+            "DispatchAxisEventCB (forma_xcomponent_napi.cpp:1076-1091) is log-only: reads OH_ArkUI_AxisEvent_Get{Vertical,Horizontal}AxisValue and increments g_state.axis_events, never forwarding scroll deltas to Rust.",
+            "DispatchHoverEventCB (forma_xcomponent_napi.cpp:1066-1069) is log-only.",
+            "api->pointer(sid, kind, sx, sy, button) drops pointer_id, modifiers, and stylus pressure/tilt/twist; Rust multimodal DTO hooks are not called by C++ NAPI.",
+            "HarmonyosSurface::set_cursor honestly returns CapabilityDenied(\"cursor\").",
+            "platform-matrix.yml job harmonyos-pc is runner-pending (exit 2); zero live OHOS 2in1 runtime verification."
+          ]
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738"
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:829-898 (DispatchTouchEventCB via OH_NativeXComponent_GetTouchEvent forwarding DOWN/MOVE/UP/CANCEL to api->pointer)",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:955-999 (OnKeyEventCB forwarding keys with 4-bit modifiers)",
+            "bindings/forma-ohos-napi/src/lib.rs:174-208 (kind=3 cancel triggers cancel_pointer(0))",
+            "crates/forma-platform/src/harmonyos/surface.rs:254-305,1273-1287 (DTO hooks + honest CapabilityDenied for cursor)"
           ],
-          "implementation_depth": "XComponent DispatchTouchEventCB forwards single touch down/move/up/cancel coordinates through C-ABI pointer() as pointer 0 only; no hover, mouse button, wheel, or cursor support exists.",
-          "test_verification": "build-only",
-          "gap_notes": "Single-touch only without auxiliary mouse/pointer or scroll-wheel callbacks; build-only CI."
+          "gaps": [
+            "Single pointer_id=0 only in C API; multi-touch contact IDs, pressure, tilt, twist, and stylus type are dropped.",
+            "DispatchAxisEventCB and DispatchHoverEventCB are log-only (forma_xcomponent_napi.cpp:1066-1091).",
+            "HarmonyosSurface::set_cursor returns CapabilityDenied(\"cursor\").",
+            "platform-matrix.yml job harmonyos-mobile is runner-pending (exit 2); zero live Mate 90 Pro runtime verification."
+          ]
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:170-255",
-            "crates/forma-platform/src/web/mapping.rs:15-22",
-            "crates/forma-platform/src/web/mapping.rs:68-78",
-            "tests/e2e/e2e.mjs:131-152",
-            ".github/workflows/e2e-cron.yml:23-77"
+            "crates/forma-platform/src/web/web_surface.rs:182-371 (DOM pointerdown/pointerup/pointermove/pointercancel extracting pointer_id, pointer_type, pressure, tilt_x, tilt_y, twist, 4 modifiers + touchstart/move/end/cancel)",
+            "crates/forma-platform/src/web/web_surface.rs:372-410 (DOM wheel 2D delta_x/delta_y + modifiers)",
+            "crates/forma-platform/src/web/mapping.rs:16-28 (cursor_to_css mapping all 9 CursorIcon variants)",
+            "crates/forma-platform/src/web/web_surface.rs:1061-1074 (CSS style.set_property(\"cursor\", ...))"
           ],
-          "implementation_depth": "Real DOM pointerdown/pointerup/pointermove/wheel listeners map Primary/Middle/Secondary/Back/Forward buttons into bounded queues and push EngineInput; daily cron Chrome CDP E2E clicks wb:theme and verifies state transition.",
-          "test_verification": "real-test",
-          "gap_notes": "Wheel listener forwards delta_y only (drops delta_x), no pointerenter/pointerleave hover exit event, no CSS cursor sync from FrameEngine::set_cursor, and Chrome CDP E2E runs on daily cron/manual dispatch rather than push/PR."
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:79-100",
-            "crates/forma-platform/src/android/ffi.rs:348-366"
-          ],
-          "implementation_depth": "SurfaceView onTouchEvent and NDK translate_event handle only primary touch DOWN/MOVE/UP/CANCEL coordinates; no onGenericMotionEvent exists for hover, wheel, or mouse buttons.",
-          "test_verification": "build-only",
-          "gap_notes": "No hover, mouse button (secondary/aux), scroll wheel, or cursor icon support for Android desktop/tablet/mouse users; build-only CI."
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:269-310",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:466",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:648"
-          ],
-          "implementation_depth": "UIKit view overrides touchesBegan/Moved/Ended/Cancelled and stores FormaTouchEvent in Swift FormaHostCore ring buffer without connecting to Rust FrameEngine; no pointer/hover/wheel/cursor APIs exist.",
-          "test_verification": "build-only",
-          "gap_notes": "No UIHoverGestureRecognizer, UIPointerInteraction, mouse button/scroll wheel forwarding, or Rust engine connection; swift test runs only FormaHostCore on macOS host."
-        }
-      }
-    },
-    {
-      "item_id": "F3-02",
-      "title": "Keyboard Shortcuts, Full Modifiers, Key Repeat & Command Responder UX",
-      "cross_ref_tags": ["input_multimodal_pointer_key", "focus_navigation_routing"],
-      "description": "Keyboard event delivery with Shift/Ctrl/Alt/Meta 4-bit modifiers, OS key repeat, shortcut matching (FrameEngine::register_shortcut/dispatch_key_modifiers with EI-07 Human-only gate), modal command responder truncation, and ShortcutRecorder widget.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:959-988",
-            "crates/forma-platform/src/win32/decode.rs:403-425",
-            "crates/forma-platform/src/win32/surface.rs:451-478",
-            "crates/forma-runtime/src/engine/mod.rs:730-765",
-            "crates/forma-runtime/src/engine/selection.rs:226-254",
-            "crates/forma-rust-dsl/src/widgets/input.rs:793-835"
-          ],
-          "implementation_depth": "Real Win32 WM_KEYDOWN/SYSKEYDOWN/KEYUP/SYSKEYUP capture 4-bit modifiers (preserving Alt+F4/Alt+Space via DefWindowProcW) into side queue, paired with FrameEngine Human-only shortcut dispatch and modal responder truncation.",
-          "test_verification": "unit-only",
-          "gap_notes": "NativeEvent drops Ctrl/Alt/Meta (carries shift: bool only), unmapped alphanumeric shortcut keys never emit NativeEvent, and ShortcutRecorder widget is a visual badge/button card without live key-capture engine wiring."
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:822-880",
-            "crates/forma-platform/src/linux/wayland/state.rs:688-731",
-            "crates/forma-platform/src/linux/ffi.rs:229-242",
-            "crates/forma-runtime/src/engine/mod.rs:730-765"
-          ],
-          "implementation_depth": "Wayland processes wl_keyboard Enter/Leave/Modifiers/RepeatInfo/Key (tracking repeat_rate/repeat_delay_ms and clearing pressed keys on focus leave); GTK4 connects key-pressed only.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Real wl_keyboard protocol handler with XKB modifier decoding and RepeatInfo state tracking, though NativeEvent strips Ctrl/Alt/Meta and unmapped keys; unit tests run in CI without a live compositor.",
-            "X11": "Absent (L0): zero X11 keyboard or XKB event loop implementation."
-          },
-          "gap_notes": "GTK4 omits key-released signal connection (only key-pressed at linux/ffi.rs:229-242); no live compositor shortcut E2E tests; ShortcutRecorder has no live capture hook."
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:589-619",
-            "crates/forma-platform/src/macos/ffi.rs:1360-1376",
-            "crates/forma-platform/src/macos/ffi.rs:344-381",
-            "crates/forma-runtime/src/engine/mod.rs:730-765"
-          ],
-          "implementation_depth": "Real AppKit KeyDown/KeyUp decode Shift/Ctrl/Opt/Cmd into KeyModifiers, keep Cmd/Ctrl shortcuts out of TextInput (should_emit_text_input) and preserve shortcuts outside active IME composition.",
-          "test_verification": "unit-only",
-          "gap_notes": "NativeEvent strips Ctrl/Alt/Meta modifiers and unmapped character keys; no native Cmd+K/Cmd+Z end-to-end window test; ShortcutRecorder is visual-only."
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:172-194",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:733-738"
-          ],
-          "implementation_depth": "push_key_with_modifiers tracks 4-bit KeyModifiers in a bounded side queue on HarmonyosSurface, but zero XComponent key event callbacks are registered in the native OHOS host.",
-          "test_verification": "build-only",
-          "gap_notes": "Missing OH_NativeXComponent_RegisterKeyEventCallback; PC keyboard shortcuts cannot reach the app on hardware; build-only CI."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:733-738",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114",
-            "examples/forma-ohos-host/entry/src/main/ets/pages/Index.ets:1-29"
-          ],
-          "implementation_depth": "No keyboard event callback exists in native C++ XComponent glue or ArkTS host.",
-          "test_verification": "none",
-          "gap_notes": "External/hardware keyboard shortcuts and modifiers are completely unhandled on HarmonyOS-Mobile."
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:259-319",
-            "crates/forma-platform/src/web/mapping.rs:25-39",
-            "tests/e2e/e2e.mjs:176-189"
-          ],
-          "implementation_depth": "Real keydown/keyup listeners on both canvas and hidden IME <input> skip events during IME composition, decode 4-bit DOM modifiers, call prevent_default() on Tab, and avoid duplicating shortcut keys as TextInput.",
-          "test_verification": "real-test",
-          "gap_notes": "Only Tab queue drain is exercised in cron Chrome CDP E2E (no Ctrl/Cmd shortcut assertion, no key-repeat hold assertion); NativeEvent-free FuicWebHost still depends on host calling dispatch_key_modifiers."
+          "gaps": [
+            "examples/forma-shell-web-demo/src/web.rs:273 calls only legacy self.surface.take_inputs() and never calls take_extended_inputs(), so multimodal stylus/touch/pointercancel/2D-scroll events are never consumed by the flagship web demo.",
+            "wheel hardcodes ScrollPhase::Update (web_surface.rs:382) with no momentum detection or ctrlKey pinch mapping.",
+            "No CDP E2E tests verifying stylus/pen pressure/tilt, multi-touch, pointercancel, or cursor changes."
+          ]
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:109-130",
-            "crates/forma-platform/src/android/ffi.rs:367-374"
+            "crates/forma-platform/src/android/ffi.rs:400-476 (NDK AMotionEvent multi-touch + AINPUT_TOOL_TYPE_STYLUS/ERASER -> PointerKind::Pen, pressure, tilt_x/tilt_y, twist, and ACTION_CANCEL -> NativeEvent::PointerCancel per pointer_id)",
+            "crates/forma-platform/src/android/ffi.rs:478-493 (AKeyEvent -> NativeEvent::Key with 4 modifiers)",
+            "crates/forma-platform/src/android/surface.rs:732-739 (honest CapabilityDenied for cursor)"
           ],
-          "implementation_depth": "Java onKeyDown/onKeyUp forward keyCode, shift, and pressed state over JNI (suppressing Ctrl/Alt/Meta combos from text input); NDK translate_event forwards AKEY_EVENT_ACTION_DOWN with shift only.",
-          "test_verification": "build-only",
-          "gap_notes": "Drops Ctrl/Alt/Meta modifiers over JNI and NDK, NDK translate_event drops ACTION_UP, no shortcut matching test or emulator CI run."
+          "gaps": [
+            "AKeyEvent only forwards AKEY_EVENT_ACTION_DOWN, dropping ACTION_UP (android/ffi.rs:478-493).",
+            "No AMOTION_EVENT_ACTION_SCROLL / mouse wheel / trackpad / hover handling.",
+            "AndroidSurface::set_cursor returns CapabilityDenied(\"cursor\").",
+            "platform-matrix.yml job android-emulator is runner-pending (exit 2); CI only runs NDK build checks."
+          ]
         },
         "iOS": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:378-383"
-          ],
-          "implementation_depth": "No pressesBegan/pressesEnded or UIKeyCommand hardware keyboard forwarding exists; only UITextInput deleteBackward() is wired.",
-          "test_verification": "none",
-          "gap_notes": "iPad/iPhone external keyboard shortcuts, modifiers, and key-repeat events are completely unhandled."
-        }
-      }
-    },
-    {
-      "item_id": "F3-03",
-      "title": "Multi-Touch Gestures, Trackpad Pinch/Momentum Scroll & Stylus/Pen Input UX",
-      "cross_ref_tags": ["input_multimodal_pointer_key"],
-      "description": "GestureArena (Tap/DoubleTap/LongPress/Drag/Pinch/Pan/EdgeSwipe/Combine), bounded 10-point TouchBatch, multi-pointer touch delivery, trackpad pinch/magnify and momentum scroll, stylus/pen pressure/tilt/eraser/hover, and gamepad/aux input.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/win32/decode.rs:440-441",
-            "crates/forma-runtime/src/engine/mod.rs:856-858",
-            "crates/forma-runtime/src/engine/mod.rs:1013"
-          ],
-          "implementation_depth": "Pure-Rust decode_win32_touch_points helper wraps TouchBatch (10-point cap) but is never called from win32/ffi.rs; FrameEngine P0 hardcodes pointer_id=0 and ExtendedEngineInput::Touch never feeds GestureArena.",
-          "test_verification": "unit-only",
-          "gap_notes": "Zero WM_POINTERDOWN, WM_TOUCH, GetPointerPenInfo, stylus tilt/pressure, trackpad pinch/momentum, or gamepad APIs in win32/."
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:542-549",
-            "crates/forma-platform/src/linux/fbdev.rs:517-575",
-            "crates/forma-runtime/src/engine/mod.rs:856-858",
-            "crates/forma-runtime/src/input.rs:268-335"
-          ],
-          "implementation_depth": "GestureArena implements multi-pointer pinch/drag/long-press/edge-swipe in core engine (unit-tested), Wayland exposes a push-only set_touch_batch setter with zero protocol handlers, and embedded evdev collapses ABS_MT_POSITION_X/Y to single pointer id=0.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Push-only set_touch_batch only; zero wl_touch, zwp_tablet_manager_v2 (stylus), or zwp_pointer_gestures_v1 (pinch/swipe) bindings in wayland/wire.rs.",
-            "X11": "Absent (L0): zero XI2/XInput2 touch, gesture, or tablet/stylus handling."
-          },
-          "gap_notes": "GTK4 has no touch/gesture/stylus controllers; no trackpad pinch/momentum or gamepad; TouchBatch is disconnected from GestureArena."
-        },
-        "macOS": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:564-625"
-          ],
-          "implementation_depth": "No handling of NSEventType::Magnify, SmartMagnify, touchesWithEvent, hasPreciseScrollingDeltas, momentumPhase, pressure, tilt, or NSTabletPoint in macOS backend.",
-          "test_verification": "none",
-          "gap_notes": "Trackpad pinch-to-zoom, rubber-band/momentum scroll phases, multi-touch, stylus/tablet input, and gamepad buttons are completely missing."
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738"
-          ],
-          "implementation_depth": "No multi-touch, trackpad pinch/momentum, or stylus/M-Pencil event handling exists for HarmonyOS-PC.",
-          "test_verification": "none",
-          "gap_notes": "No RegisterAxisEventCallback, touchPoints[] iteration, pressure/tilt, or gamepad support."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-730"
-          ],
-          "implementation_depth": "DispatchTouchEventCB reads only aggregate touch.x/touch.y and submits pointer id=0; ignores touch.touchPoints[] array, pointer IDs, force/pressure, tiltX/tiltY, and toolType.",
-          "test_verification": "build-only",
-          "gap_notes": "Multi-touch pinch/zoom, palm rejection, M-Pencil pressure/tilt, and momentum velocity handoff are missing; build-only CI."
-        },
-        "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:217-241",
-            "crates/forma-platform/src/web/mapping.rs:43-47",
-            "crates/forma-runtime/src/engine/mod.rs:856-858",
-            "crates/forma-runtime/src/engine/mod.rs:1013"
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:327-365 (UIKit touchesBegan/Moved/Ended/Cancelled forwarding with per-touch pointerIds)",
+            "crates/forma-platform/src/ios/surface.rs:169-260 (push_hid_key, push_touch_*, push_pointer_sample, push_scroll, push_key_multimodal DTO hooks)",
+            "crates/forma-platform/src/ios/surface.rs:1169 (honest CapabilityDenied for cursor)"
           ],
-          "implementation_depth": "Real DOM touchstart/touchmove/touchend listeners capture up to 10 TouchPoints including identifier, client_x/y, and t.force() pressure into bounded queues; however, ExtendedEngineInput::Touch only caches active_touches without feeding GestureArena.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing PointerEvent pointerType=='pen'/tiltX/tiltY/twist, ctrl+wheel/Safari gesture trackpad pinch, momentum physics handoff, Gamepad API, end-to-end multi-touch routing into GestureArena, and Chrome CDP touch test."
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:79-100",
-            "crates/forma-platform/src/android/ffi.rs:355-366"
-          ],
-          "implementation_depth": "Both Java onTouchEvent and NDK translate_event handle only primary pointer (index 0) DOWN/MOVE/UP/CANCEL; no ACTION_POINTER_DOWN/UP or pointer IDs.",
-          "test_verification": "build-only",
-          "gap_notes": "Missing multi-touch (GestureArena pinch unreachable), getPressure(), TOOL_TYPE_STYLUS, AXIS_TILT, trackpad gestures, and gamepad input; build-only CI."
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:269-310",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:466",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:648"
-          ],
-          "implementation_depth": "FormaUIKitHost tracks per-UITouch pointerId across began/moved/ended/cancelled into a 64-entry Swift ring buffer in FormaHostCore, disconnected from Rust FrameEngine.",
-          "test_verification": "build-only",
-          "gap_notes": "Drops UITouch.force, UITouchTypePencil, altitudeAngle/azimuthAngle, and UIGestureRecognizer; never feeds Rust GestureArena; no iOS Simulator/device test in CI."
+          "gaps": [
+            "FormaUIKitHost.swift does not inspect UITouch.type == .pencil, force, altitudeAngle, azimuthAngle, or rollAngle (no Apple Pencil support).",
+            "No UIGestureRecognizer, trackpad scroll, hover, or mouse button support in Swift host; Rust push_pointer_sample/push_scroll/push_key_multimodal hooks have no Swift callers.",
+            "IosSurface::set_cursor returns CapabilityDenied(\"cursor\")."
+          ]
         }
       }
     },
     {
-      "item_id": "F3-04",
-      "title": "OS Clipboard Read/Write (Text / HTML / Image) & Security Gating UX",
+      "item_id": "F3.2",
+      "title": "Rich Clipboard & Cross-App Drag-and-Drop",
       "cross_ref_tags": ["clipboard_drag_drop"],
-      "description": "Cross-app OS clipboard integration covering plain UTF-8 text, HTML, images, and file URIs, bounded by MAX_CLIPBOARD_BYTES (4 MiB) and guard_clipboard_write authorization checks.",
+      "description": "Structured ClipboardPayload (plain_text, html, image_rgba, file_uris) and DragDropEvent (Enter/Over/Drop/Leave) with bounded DragDropTracker FIFO (256), authorization guards (CapabilityDenied), <=4 MiB limits, pure-safe CF_HTML/DIB/BMP/text-uri-list codecs, and optional clipboard-png feature gating (returning CapabilityDenied(\"clipboard.png\") when disabled).",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:1431-1521",
-            "crates/forma-platform/src/win32/surface.rs:309-321",
-            "crates/forma-platform/src/win32/surface.rs:640",
-            "crates/forma-platform/src/win32/bridge.rs:635-641",
-            "crates/forma-platform/src/lib.rs:239-246"
+            "crates/forma-platform/src/common/clipboard_codec.rs:1-499 (pure-safe CF_HTML v0.9, DIB/BMP RGBA32, file:// URI codecs)",
+            "crates/forma-platform/src/win32/ffi.rs:3477-3649 (OpenClipboard read/atomic pre-staged write for CF_UNICODETEXT, HTML Format, CF_DIBV5/CF_DIB, CF_HDROP)",
+            "crates/forma-platform/src/win32/ffi.rs:1899-2115,3941 (COM IDropTarget + RegisterDragDrop/RevokeDragDrop inbound Enter/Over/Leave/Drop)",
+            "crates/forma-platform/src/win32/surface.rs:410-450 (Win32Surface clipboard and drain_drag_drop_events API)",
+            "crates/forma-platform/tests/win32_clipboard.rs:29-95 (real OpenClipboard integration tests run on windows-latest CI)"
           ],
-          "implementation_depth": "Real Win32 OpenClipboard/GetClipboardData/SetClipboardData using CF_UNICODETEXT with GlobalSize bounds, RAII ClipboardGuard/GlobalLockGuard, prepare-before-EmptyClipboard safety, authorization toggle, and 4 MiB limit.",
-          "test_verification": "mock-only",
-          "gap_notes": "Plain text only (no CF_HTML, CF_DIB/PNG images, or HDROP file lists); win32/bridge.rs:635-641 tests in-memory bridge mock rather than exercising live OS clipboard roundtrip."
+          "gaps": [
+            "No outbound OLE DoDragDrop (inbound drop target only).",
+            "No PNG clipboard format read/write (uses DIB/BMP only; does not wire clipboard-png).",
+            "No live cross-process OLE IDropTarget automated test in CI."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:883-990",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1382-1455",
-            "crates/forma-platform/src/linux/wayland/mod.rs:554-592",
-            "crates/forma-platform/src/linux/wayland/mod.rs:794",
-            "crates/forma-platform/src/linux/surface.rs:290-292"
+            "crates/forma-platform/src/common/clipboard_codec.rs:501-555 (encode_png_rgba/decode_png_rgba gated by clipboard-png; returns CapabilityDenied when off)",
+            "crates/forma-platform/Cargo.toml:17-21 (clipboard-png default-on feature)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1126-1260,2141-2370 (wl_data_device/wl_data_offer/wl_data_source rich clipboard + inbound DnD with offer.finish())",
+            "crates/forma-platform/src/linux/wayland/state.rs:1727-1734 (image MIME selection respecting clipboard-png)",
+            "crates/forma-platform/src/linux/wayland/mod.rs:849-907 (Wayland read/write_clipboard_payload honest CapabilityDenied when disconnected)",
+            "crates/forma-platform/src/linux/x11/clipboard.rs:70-420 (X11 CLIPBOARD selection ownership/retrieval: UTF8_STRING, text/html, image/png gated on clipboard-png, image/bmp, text/uri-list)",
+            "crates/forma-platform/src/linux/x11/dnd.rs:25-300 (Xdnd v5 inbound Enter/Position/Status/Leave/Drop/Finished gated on clipboard-png)",
+            "crates/forma-platform/src/linux/x11/tests.rs:1288,1347,1580,1672,1770 (mock X11 server + xvfb-run clipboard text test)"
           ],
-          "implementation_depth": "Real Wayland wl_data_device/wl_data_offer/wl_data_source plain-text UTF-8 clipboard with bounded MIME tracking (64), local-selection self-deadlock avoidance, worker pipe threads, 250ms read timeout, and 4 MiB cap.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Real wl_data_device selection read/write for text/plain;charset=utf-8 and text/plain; no text/html, image/png, or text/uri-list; CI runs state/unit tests only without a live Wayland compositor.",
-            "X11": "Absent (L0): zero XSetSelectionOwner/XConvertSelection or clipboard implementation."
-          },
-          "gap_notes": "GTK4 LinuxSurface reports no CLIPBOARD capability and has zero gdk_display_get_clipboard calls; no HTML or image MIME support."
+          "gaps": [
+            "No outbound drag source on Wayland (wl_data_device.start_drag absent) or X11 (Xdnd source absent).",
+            "X11 clipboard rejects INCR incremental transfers (x11/tests.rs:1288).",
+            "Wayland clipboard/DnD tests run against synthetic state/dispatch, not live cross-client Weston clipboard/DnD E2E.",
+            "Legacy GTK4 backend (linux/surface.rs) has no rich clipboard or DnD implementation."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/ffi.rs:735-757",
-            "crates/forma-platform/src/macos/bridge.rs:346-375",
-            "crates/forma-platform/src/macos/bridge.rs:608-625",
-            "crates/forma-platform/src/macos/surface.rs:981"
+            "crates/forma-platform/src/macos/ffi.rs:1270-1465 (NSPasteboard::generalPasteboard read/write for NSString, HTML, PNG, TIFF read, and fileURL)",
+            "crates/forma-platform/src/macos/ffi.rs:634-695 (NSDraggingDestination draggingEntered:/draggingUpdated:/draggingExited:/performDragOperation: on FormaContentView)",
+            "crates/forma-platform/src/macos/ffi.rs:1519-1605 (ObjC selector test helpers on NSPasteboard::pasteboardWithUniqueName)",
+            "crates/forma-platform/src/macos/bridge.rs:362,390 (main-thread enforcement returning CapabilityDenied off main thread)",
+            "crates/forma-platform/src/macos/surface.rs:711-720 (MacSurface rich clipboard methods)"
           ],
-          "implementation_depth": "Real NSPasteboard::generalPasteboard read/write using NSPasteboardTypeString on main thread with 4 MiB limit and authorization gate; bridge tests use cfg(test) in-memory test_clipboard.",
-          "test_verification": "mock-only",
-          "gap_notes": "Plain text only (no NSPasteboardTypeHTML, PNG/TIFF image, or file URLs); automated test uses in-memory mock instead of live NSPasteboard."
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:8-24",
-            "crates/forma-platform/src/harmonyos/surface.rs:511-513"
-          ],
-          "implementation_depth": "No OH_Pasteboard call exists anywhere in crates/forma-platform/src/harmonyos/ or examples/forma-ohos-host/; capabilities() returns PRESENT_PIXELS only.",
-          "test_verification": "none",
-          "gap_notes": "Plain-text, HTML, and image OS clipboard are completely missing on HarmonyOS-PC."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:8-24",
-            "crates/forma-platform/src/harmonyos/surface.rs:511-513"
-          ],
-          "implementation_depth": "No OH_Pasteboard call exists anywhere in shared OHOS backend or ArkTS host; capabilities() omits CLIPBOARD.",
-          "test_verification": "none",
-          "gap_notes": "Plain-text, HTML, and image OS clipboard are completely missing on HarmonyOS-Mobile."
-        },
-        "Web": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:681-686"
-          ],
-          "implementation_depth": "No navigator.clipboard or ClipboardEvent (copy/cut/paste) listener exists in crates/forma-platform/src/web/ or examples/forma-shell-web-demo/; capabilities() omits CLIPBOARD.",
-          "test_verification": "none",
-          "gap_notes": "Users cannot copy/paste text, HTML, or images via browser clipboard APIs on Web."
-        },
-        "Android": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/android/surface.rs:540-555"
-          ],
-          "implementation_depth": "No ClipboardManager calls in examples/android-e2e/ or crates/forma-platform/src/android/; capabilities() explicitly omits CLIPBOARD.",
-          "test_verification": "none",
-          "gap_notes": "OS clipboard read/write (text, HTML, image) is completely absent on Android."
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:597-611"
-          ],
-          "implementation_depth": "No UIPasteboard calls in examples/forma-ios-host/ or crates/forma-platform/src/ios/; capabilities() explicitly omits CLIPBOARD.",
-          "test_verification": "none",
-          "gap_notes": "OS clipboard read/write (text, HTML, image) is completely absent on iOS."
-        }
-      }
-    },
-    {
-      "item_id": "F3-05",
-      "title": "In-App & OS Cross-App Drag-and-Drop / File Drop UX",
-      "cross_ref_tags": ["clipboard_drag_drop"],
-      "description": "In-app drag reordering (DragDropState + Gesture::Drag), FileUploadDropzone widget, and real OS cross-app drag-and-drop and file-drop delivery across all 8 platforms.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:344-401",
-            "crates/forma-rust-dsl/src/widgets/input.rs:719-789"
-          ],
-          "implementation_depth": "Headless in-app DragDropState and visual FileUploadDropzone card (with Browse button only) exist in shared crates; zero RegisterDragDrop, WM_DROPFILES, or DragAcceptFiles exist in win32/.",
-          "test_verification": "unit-only",
-          "gap_notes": "Cannot drag files or payloads from Windows Explorer or other apps into FormaUI windows, nor initiate OS drag-out."
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:914-958",
-            "crates/forma-design/src/state/collections.rs:344-401",
-            "crates/forma-rust-dsl/src/widgets/input.rs:719-789"
-          ],
-          "implementation_depth": "In-app DragDropState and FileUploadDropzone card exist; Wayland wl_data_device handles DataOffer/Selection only and silently ignores Enter/Motion/Leave/Drop at wire.rs:956; GTK4 lacks GtkDropTarget/GtkDragSource.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "wl_data_device DnD events (Enter/Motion/Leave/Drop) fall into catch-all _ => {} at wire.rs:956; no file drop or cross-app DnD.",
-            "X11": "Absent (L0): zero XdndEnter/XdndDrop or X11 DnD implementation."
-          },
-          "gap_notes": "No OS file drop or cross-app drag-and-drop on Wayland, GTK4, or X11."
-        },
-        "macOS": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-design/src/state/collections.rs:344-401",
-            "crates/forma-rust-dsl/src/widgets/input.rs:719-789"
-          ],
-          "implementation_depth": "In-app DragDropState and static FileUploadDropzone card exist; zero NSDraggingDestination, registerForDraggedTypes, or draggingSession calls exist in crates/forma-platform/src/macos/.",
-          "test_verification": "unit-only",
-          "gap_notes": "Cannot drag files or text from Finder or other macOS apps into FormaUI windows, nor drag items out."
+          "gaps": [
+            "No outbound NSView beginDraggingSessionWithItems: (inbound drop only).",
+            "Bypasses clipboard-png feature gating (always uses AppKit NSBitmapImageRep PNG directly).",
+            "No live cross-app Finder/external drag E2E test; pasteboard access restricted to main thread."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:247-315",
-            "crates/forma-design/src/state/collections.rs:344-401"
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:23-83 (validates payload, rejects html/image_rgba with CapabilityDenied, delegates to ffi)",
+            "crates/forma-platform/src/harmonyos/ffi.rs:1788-1812 (ohos_read_pasteboard_payload/ohos_write_pasteboard_payload only dlopen libpasteboard.so and always return CapabilityDenied)",
+            "crates/forma-platform/src/harmonyos/ffi.rs:1435-1775 (lazy libudmf.so loader for pc_udmf_roundtrip_probe self-roundtrip probe only)",
+            "crates/forma-platform/src/harmonyos/surface.rs:201-204 (drain_drag_drop_events returns empty Vec::new())",
+            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:283-380 (UdmfDropPayload DTO adapter)"
           ],
-          "implementation_depth": "UdmfDropPayload validates MIME/URI counts (64/256) and finite coordinates in pure Rust, converting to HarmonyDragDropEvent DTO; zero OH_UdmfData native FFI or ArkTS onDrop wiring exists.",
-          "test_verification": "unit-only",
-          "gap_notes": "Pure DTO validation only with no native UDMF/drag-drop integration into HarmonyOS-PC shell or FrameEngine."
+          "gaps": [
+            "OH_Pasteboard C symbol bindings are unimplemented (always returns CapabilityDenied).",
+            "OH_UdmfData is only exercised by pc_udmf_roundtrip_probe; no live drop-target event callback or outbound drag source exists, and drain_drag_drop_events() unconditionally returns Vec::new().",
+            "OH_UdsHtml/OH_UdsPixelMap rejected with CapabilityDenied; harmonyos-pc CI is runner-pending (exit 2)."
+          ]
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/pages/Index.ets:1-29",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738"
-          ],
-          "implementation_depth": "No UDMF, onDragStart, or onDrop wiring exists anywhere in the HarmonyOS-Mobile host.",
-          "test_verification": "none",
-          "gap_notes": "OS drag-and-drop and file drop are completely missing on HarmonyOS-Mobile."
-        },
-        "Web": {
           "level": "L1",
           "evidence": [
-            "crates/forma-design/src/state/collections.rs:344-401",
-            "crates/forma-rust-dsl/src/widgets/input.rs:719-789"
+            "crates/forma-platform/src/harmonyos/ffi.rs:1788-1812 (ohos_read/write_pasteboard_payload always return CapabilityDenied)",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:30-40 (validate_udmf_drag_allowed explicitly rejects Mobile with CapabilityDenied)",
+            "crates/forma-platform/src/harmonyos/surface.rs:201-204 (drain_drag_drop_events returns empty Vec::new())"
           ],
-          "implementation_depth": "In-app DragDropState and visual FileUploadDropzone exist; zero DOM dragstart/dragover/drop or DataTransfer listeners exist in crates/forma-platform/src/web/ or examples/forma-shell-web-demo/.",
-          "test_verification": "unit-only",
-          "gap_notes": "No browser file drop or HTML5 drag-and-drop interoperability."
+          "gaps": [
+            "No working OH_Pasteboard read/write on Mobile.",
+            "No mobile drag-and-drop support (UDMF explicitly restricted to Pc2In1).",
+            "harmonyos-mobile CI is runner-pending (exit 2)."
+          ]
+        },
+        "Web": {
+          "level": "L2",
+          "evidence": [
+            "crates/forma-platform/src/web/web_surface.rs:662-727 (DOM dragenter/dragover/dragleave/drop listeners)",
+            "crates/forma-platform/src/web/clipboard_dnd.rs:44-156 (WebClipboardDndState preserving text/plain, text/html, text/uri-list or sandbox-safe file-name:<encoded>)",
+            "crates/forma-platform/src/web/web_surface.rs:773-846 (read_clipboard_payload cache, sync write CapabilityDenied, async write_clipboard_payload_async via navigator.clipboard.write + ClipboardItem + clipboard-png + .catch())"
+          ],
+          "gaps": [
+            "No navigator.clipboard.read() or readText() call anywhere in crates/forma-platform/src/web/ (read_clipboard_payload only reads an in-memory cache).",
+            "Synchronous write_clipboard_payload returns CapabilityDenied(\"navigator.clipboard.write is async\"); write_clipboard_payload_async omits payload.file_uris.",
+            "Drop sets image_rgba: None (async File.arrayBuffer() not implemented); no outbound HTML5 draggable drag source.",
+            "examples/forma-shell-web-demo/src/web.rs never calls take_drag_drop_events() or clipboard methods; no CDP E2E test for clipboard/DnD."
+          ]
         },
         "Android": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:1-160"
+            "crates/forma-platform/src/android/surface.rs:97-129 (read_clipboard_payload, write_clipboard_payload, start_drag_drop all return honest CapabilityDenied)",
+            "crates/forma-platform/src/android/surface.rs:135-145 (push_drag_drop_event/drain_drag_drop_events unattached DragDropTracker hook)"
           ],
-          "implementation_depth": "No startDragAndDrop or onDragEvent wiring exists in examples/android-e2e/ or crates/forma-platform/src/android/.",
-          "test_verification": "none",
-          "gap_notes": "OS drag-and-drop and split-screen file/text drop are completely absent on Android."
+          "gaps": [
+            "No JNI bridge to Android ClipboardManager or View.startDragAndDrop.",
+            "push_drag_drop_event has no Kotlin/Java caller in the repository."
+          ]
         },
         "iOS": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:269-310"
+            "crates/forma-platform/src/ios/surface.rs:111-145 (read_clipboard_payload, write_clipboard_payload, start_drag_drop all return honest CapabilityDenied)",
+            "crates/forma-platform/src/ios/surface.rs:149-160 (push_drag_drop_event/drain_drag_drop_events unattached DragDropTracker hook)"
           ],
-          "implementation_depth": "No UIDragInteraction or UIDropInteraction exists in examples/forma-ios-host/ or crates/forma-platform/src/ios/.",
-          "test_verification": "none",
-          "gap_notes": "iPadOS/iOS cross-app drag-and-drop and file drop are completely absent."
+          "gaps": [
+            "No Swift/objc2-ui-kit bridge to UIPasteboard or UIDragInteraction/UIDropInteraction.",
+            "FormaUIKitHost.swift contains zero UIPasteboard or UIDragInteraction usage."
+          ]
         }
       }
     },
     {
-      "item_id": "F3-06",
-      "title": "Focus Traversal, Focus Rings, Modal Focus Trapping & Keyboard Navigation UX",
+      "item_id": "F3.3",
+      "title": "Focus Scopes, Keyboard Navigation, & Router / Deep-Link Integration",
       "cross_ref_tags": ["focus_navigation_routing"],
-      "description": "Tab/Shift+Tab traversal with focus_order sorting and DISABLED skip, 4-bar contrast-clamped focus rings, Modal focus trap stack with restore and unmount cleanup, Escape dismissal, modal scrim blocking, EI-07 destructive Enter/Space blocking, and directional keyboard navigation.",
+      "description": "DFS focus traversal with explicit focusables, DISABLED skipping, stable focus_order sorting, modal FocusTrap stack with focus restoration, and pure-Rust forma_runtime::router::Router supporting nested routes (max 16), dynamic :id params (max 32), outer-to-inner RouteGuard (redirect cycle cap 8), deep-link scheme allowlist/blocklist and path-traversal rejection, and root-preserving history cap (64).",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753",
-            "crates/forma-runtime/src/engine/text.rs:117-143",
-            "crates/forma-runtime/src/engine/mod.rs:1187-1203",
-            "crates/forma-runtime/src/engine_tests.rs:509-532",
-            "crates/forma-rust-dsl/src/widgets/overlay.rs:294-350"
+            "crates/forma-runtime/src/input.rs:1089-1155 (InputRouter::collect_focusables/focus_step with focus_order sorting)",
+            "crates/forma-runtime/src/engine/selection.rs:445-469,936-1010 (push/pop_focus_trap, Modal overlay wiring, Escape dismissal)",
+            "crates/forma-runtime/src/router.rs:43-595 (pure-Rust Router, guards, dispatch_deep_link, unit tests run on windows-latest)"
           ],
-          "implementation_depth": "FrameEngine provides Tab/Shift+Tab DFS traversal sorted by focus_order, 4-bar focus rings (unit-tested), ModalDialog focus trapping with unmount focus restoration, Escape close, and EI-07 destructive Enter/Space interception; CI runs workspace tests on windows-latest.",
-          "test_verification": "unit-only",
-          "gap_notes": "ArrowUp/ArrowDown (and ArrowLeft/ArrowRight outside text editing) are ignored at engine/mod.rs:1187-1203 — zero roving tabindex for Tabs/List/Menu/DataTable; no focus-visible (keyboard vs pointer) gating; no live Win32 window Tab E2E."
+          "gaps": [
+            "forma_runtime::router::Router is not wired into Win32Surface or any Windows example app.",
+            "No Windows custom URI protocol/deep-link OS registration or activation handler.",
+            "No roving tabindex implementation (comment-only at forma-kernel/src/events.rs:8); KeyDown drops Ctrl/Alt/Meta in legacy NativeEvent::KeyPressed."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753",
-            "crates/forma-runtime/src/engine/text.rs:117-143",
-            "crates/forma-runtime/src/engine/mod.rs:1187-1203",
-            "crates/forma-platform/src/linux/wayland/state.rs:688-705"
+            "crates/forma-runtime/src/input.rs:1089-1155 (InputRouter focus traversal and sorting)",
+            "crates/forma-runtime/src/engine/selection.rs:445-469,936-1010 (FocusTrap stack + Modal overlay + Escape)",
+            "crates/forma-runtime/src/router.rs:43-595 (pure-Rust Router unit-tested on ubuntu-latest)"
           ],
-          "implementation_depth": "Same FrameEngine focus/trap/scrim/ring engine tested on ubuntu-latest, paired with Wayland wl_keyboard Enter/Leave window focus events; GTK4 exposes set_focus.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Window keyboard focus Enter/Leave clears pressed keys and repeat state cleanly; Tab/Shift+Tab works through engine, but no live compositor E2E test.",
-            "X11": "Absent (L0): zero X11 focus event handling."
-          },
-          "gap_notes": "No engine-level ArrowUp/ArrowDown roving tabindex or Home/End list navigation; no focus-visible suppression after mouse click."
+          "gaps": [
+            "forma_runtime::router::Router is not wired into Wayland, X11, or GTK4 hosts.",
+            "No XDG/desktop-entry deep-link handler forwarding URIs into Router::dispatch_deep_link.",
+            "No roving tabindex implementation; X11 emits legacy KeyPressed with shift-only."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753",
-            "crates/forma-runtime/src/engine/text.rs:117-143",
-            "crates/forma-runtime/src/engine_tests.rs:509-532",
-            "crates/forma-rust-dsl/src/widgets/navigation.rs:168-229"
+            "crates/forma-runtime/src/input.rs:1089-1155 (InputRouter focus traversal and sorting)",
+            "crates/forma-runtime/src/engine/selection.rs:445-469,936-1010 (FocusTrap stack + Modal overlay + Escape)",
+            "crates/forma-runtime/src/router.rs:43-595 (pure-Rust Router unit-tested on macos-latest)"
           ],
-          "implementation_depth": "Same FrameEngine focus/trap/scrim/ring engine tested on macos-latest with AppKit key-window detection; ModalDialog attaches FocusTrap and Escape dismiss.",
-          "test_verification": "unit-only",
-          "gap_notes": "Tabs/List/Menu lack arrow-key roving tabindex; no focus-visible distinction; no live AppKit window Tab/trap E2E."
+          "gaps": [
+            "forma_runtime::router::Router is not wired into MacSurface or AppKit delegate.",
+            "No application:openURLs: or Universal Link deep-link handler.",
+            "No roving tabindex; KeyDown drops Ctrl/Alt/Meta from NativeEvent::KeyPressed (side queue only)."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753",
-            "crates/forma-platform/src/harmonyos/surface.rs:172-194"
+            "crates/forma-runtime/src/input.rs:1089-1155 (core focus traversal and focus_order)",
+            "crates/forma-runtime/src/engine/selection.rs:936-1010 (core FocusTrap stack)",
+            "crates/forma-runtime/src/router.rs:43-595 (pure-Rust Router)",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:955-999 (OnKeyEventCB with 4-bit modifiers)"
           ],
-          "implementation_depth": "Shares full FrameEngine focus traversal, ring, and modal trap implementation, with Rust-side push_key_with_modifiers support; however XComponent does not forward real Tab keys yet.",
-          "test_verification": "build-only",
-          "gap_notes": "Native OHOS PC key callback missing; no arrow-key roving nav; build-only CI."
+          "gaps": [
+            "EntryAbility.ets has no onNewWant deep-link handler, no onBackPress handler, and no Router wiring.",
+            "No roving tabindex; harmonyos-pc CI is runner-pending (exit 2)."
+          ]
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:733-738"
+            "crates/forma-runtime/src/input.rs:1089-1155 (core focus traversal and focus_order)",
+            "crates/forma-runtime/src/engine/selection.rs:936-1010 (core FocusTrap stack)",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:49-79 (onCreate CONTINUATION + onContinue FHMC packet export/restore)",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:955-999 (OnKeyEventCB)"
           ],
-          "implementation_depth": "Touch-only XComponent host forwards zero keyboard/Tab events; focus traversal and modal trap logic in shared FrameEngine cannot be exercised via hardware keyboard on OHOS Mobile.",
-          "test_verification": "build-only",
-          "gap_notes": "No keyboard/Tab delivery or arrow-key navigation; build-only CI."
+          "gaps": [
+            "EntryAbility.ets lacks onNewWant deep-link dispatch and onBackPress predictive back handling; Router is not wired.",
+            "harmonyos-mobile CI is runner-pending (exit 2)."
+          ]
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:277-279",
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753",
-            "tests/e2e/e2e.mjs:176-189"
+            "crates/forma-platform/src/web/navigation.rs:51-82,218-420 (WebNavigationHost attaching window.history pushState/replaceState/back, window.location, popstate, hashchange with Drop cleanup; reuses router::normalize_route)",
+            "examples/forma-shell-web-demo/src/web.rs:125,192,206,326,357,397 (live WebNavigationHost integration in web demo)",
+            "crates/forma-runtime/src/input.rs:1089-1155 + crates/forma-runtime/src/engine/selection.rs:936-1010 (core focus traversal and FocusTrap)"
           ],
-          "implementation_depth": "WebSurface calls keyboard.prevent_default() on Tab to keep focus inside the canvas engine and runs Chrome CDP Tab dispatch in e2e-cron.yml alongside focus rings and modal focus traps.",
-          "test_verification": "real-test",
-          "gap_notes": "tests/e2e/e2e.mjs:176-189 only verifies queue drained and hash format after Tab (does not assert focused NodeId changed); no arrow-key roving tabindex or focus-visible gating."
+          "gaps": [
+            "WebNavigationHost does not instantiate forma_runtime::router::Router (no nested routes, :id params, RouteGuard, or scheme deep-link dispatcher).",
+            "extract_route_from_parts drops ?query at root '/' when a #hash fragment is present (web/navigation.rs:64-82).",
+            "pop_route() returns predicted target before popstate resolves on attached wasm32 (web/navigation.rs:390-396); no automated browser Back/Forward focus-restoration E2E test."
+          ]
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:109-130",
-            "crates/forma-runtime/src/input.rs:1043-1102",
-            "crates/forma-runtime/src/engine/selection.rs:644-753"
+            "crates/forma-runtime/src/input.rs:1089-1155 + crates/forma-runtime/src/engine/selection.rs:936-1010 (core focus traversal and FocusTrap)",
+            "crates/forma-platform/src/android/ffi.rs:478-493 (AKeyEvent DOWN with 4 modifiers)",
+            "crates/forma-platform/src/android/surface.rs:259-266 (push_back_invoked/take_back_invoked_count hook for OnBackInvokedCallback)"
           ],
-          "implementation_depth": "Java onKeyDown/Up forward Tab and D-pad keys over JNI into shared FrameEngine focus traversal, ring, and trap logic.",
-          "test_verification": "build-only",
-          "gap_notes": "Arrow/D-pad Up/Down keys are ignored by FrameEngine::run_frame (engine/mod.rs:1187-1203); no on-device focus/trap CI test."
+          "gaps": [
+            "No Kotlin/Java caller invokes push_back_invoked(), and Router is not connected to back events.",
+            "No ACTION_VIEW Intent / App Links deep-link handler.",
+            "android-emulator CI is runner-pending (exit 2); AKEY_EVENT_ACTION_UP dropped."
+          ]
         },
         "iOS": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:378-383",
-            "crates/forma-runtime/src/input.rs:1043-1102"
+            "crates/forma-runtime/src/input.rs:1089-1155 + crates/forma-runtime/src/engine/selection.rs:936-1010 (core focus traversal and FocusTrap)",
+            "crates/forma-platform/src/ios/surface.rs:169-260 (push_hid_key and push_key_multimodal hooks via ios/keymap.rs)"
           ],
-          "implementation_depth": "Core FrameEngine supports focus/traps, but UIKit host delivers no hardware keyboard/Tab events and is disconnected from Rust FrameEngine.",
-          "test_verification": "build-only",
-          "gap_notes": "No external keyboard Tab traversal or modal Escape dismissal on iOS; build-only CI."
+          "gaps": [
+            "FormaUIKitHost.swift has no openURLContexts or continueUserActivity universal-link handler and no UIFocusSystem bridge.",
+            "forma_runtime::router::Router is not wired into iOS host; push_key_multimodal has no Swift caller."
+          ]
         }
       }
     },
     {
-      "item_id": "F3-07",
-      "title": "SPA/Stack/Nested Routing, Back Gesture/Button & Deep-Link Route Dispatch UX",
-      "cross_ref_tags": ["focus_navigation_routing"],
-      "description": "General-purpose SPA/stack/nested view routing, browser history sync, OS predictive back/swipe-back handling, and deep-link/URI scheme/continuity route dispatch.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-workbench/src/router.rs:13-140"
-          ],
-          "implementation_depth": "Only a Workbench-specific RouterState hash serializer/parser exists for story/knob restore; there is no reusable framework Router/Navigator stack or nested route engine in forma-runtime/forma-rust-dsl.",
-          "test_verification": "unit-only",
-          "gap_notes": "No stack push/pop/nested routes, no route transition animation hooks, and no Windows URI scheme / protocol activation handler."
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-workbench/src/router.rs:13-140"
-          ],
-          "implementation_depth": "Same Workbench-local RouterState hash serializer only; zero framework stack/nested router or desktop URI deep-link dispatch.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "No framework router, xdg-activation token routing, or URI deep-link dispatch.",
-            "X11": "Absent (L0): zero X11 window/URI integration."
-          },
-          "gap_notes": "Apps must hand-roll navigation stacks, back history, and deep-link parsing."
-        },
-        "macOS": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-workbench/src/router.rs:13-140"
-          ],
-          "implementation_depth": "Same Workbench-local RouterState hash serializer only; no framework stack/nested router or NSURL/Apple Event deep-link handler in crates/forma-platform/src/macos/.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing Universal Links/URL scheme dispatch and reusable navigation stack."
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/continuity.rs:33-165",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:27-46"
-          ],
-          "implementation_depth": "FHMC binary continuity codec validates whitelisted route strings and state JSON across onContinue/onCreate; shared verbatim with Mobile with no PC navigation stack router.",
-          "test_verification": "unit-only",
-          "gap_notes": "No general-purpose stack/nested router, onNewWant deep-link handler, or PC back-button integration; build-only CI on OHOS target."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/continuity.rs:33-165",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:27-46"
-          ],
-          "implementation_depth": "Same FHMC continuity route codec wired in EntryAbility onContinue/onCreate; no onNewWant handler, no system back-gesture routing, and no framework navigation stack.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing back-gesture pop, onNewWant App Linking deep links, and reusable nested stack router; build-only OHOS CI."
-        },
-        "Web": {
-          "level": "L1",
-          "evidence": [
-            "examples/forma-workbench/src/router.rs:13-140",
-            "examples/forma-shell-web-demo/index.html:1-90",
-            "examples/forma-shell-web-demo/examples/explorer/index.html:201",
-            "tests/e2e/e2e.mjs:115-152"
-          ],
-          "implementation_depth": "Workbench exports a debug_hash() string tested in e2e.mjs, and an isolated explorer HTML demo attaches window.onhashchange, but main WebSurface and index.html lack History.pushState, popstate, or hashchange listeners.",
-          "test_verification": "real-test",
-          "gap_notes": "Browser Back/Forward buttons and URL deep-link routing are not integrated into WebSurface or a framework Router."
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:209-229",
-            "examples/android-e2e/src/host.rs:1006-1022"
-          ],
-          "implementation_depth": "FormaActivity registers real API 33+ OnBackInvokedCallback, but JNI nativeOnBackInvoked immediately calls push_back_invoked() then take_back_invoked_count() and logs e2e_back without popping any route or overlay.",
-          "test_verification": "build-only",
-          "gap_notes": "Predictive back is a telemetry counter/no-op in UX; zero ACTION_VIEW App Links deep-link dispatch and zero framework stack/nested router."
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:1-120"
-          ],
-          "implementation_depth": "No continueUserActivity, URL scheme deep-link handler, UINavigationController/swipe-back integration, or framework router exists in examples/forma-ios-host/ or crates/forma-platform/src/ios/.",
-          "test_verification": "none",
-          "gap_notes": "Routing, back swipe, and Universal Link deep-link dispatch are completely absent on iOS."
-        }
-      }
-    },
-    {
-      "item_id": "F3-08",
-      "title": "Spring/Physics Animations, Mid-Flight Interruption & Reduced-Motion UX",
+      "item_id": "F3.4",
+      "title": "Spring Animation, GestureArena Interruption & VSync Scheduling",
       "cross_ref_tags": ["animation_vsync_interrupt"],
-      "description": "Semi-implicit Euler SpringSolver preserving velocity on mid-flight retarget, 4-axis TransitionRuntime (alpha/dx/dy/scale with critical/over-damping clamping on effects), ScrollInertia fling decay, and OS reduced-motion honoring.",
+      "description": "Semi-implicit Euler spring TransitionRuntime with velocity-preserving retargeting, critically-damped effects clamping, reduced-motion (EI-05) collapse, ScrollInertia decay, multi-pointer GestureArena (Tap/DoubleTap/LongPress/Drag/Pinch/Pan/EdgeSwipe + Exclusive/Simultaneous/Sequence combinators + EI-08 fallback audit), and platform VsyncDriver trait with explicit MonotonicFallback diagnostics.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:337-420",
-            "crates/forma-runtime/src/motion.rs:501-588",
-            "crates/forma-runtime/src/engine_tests.rs:3342-3365",
-            "crates/forma-platform/src/win32/ffi.rs:896",
-            "crates/forma-platform/src/win32/ffi.rs:1222-1235",
-            "crates/forma-platform/src/win32/bridge.rs:208-218",
-            "crates/forma-platform/src/win32/bridge.rs:345"
+            "crates/forma-runtime/src/motion.rs:1-430 (SpringSolver, ScrollInertia, TransitionRuntime with velocity-preserving retarget and EI-05)",
+            "crates/forma-runtime/src/input.rs:290-591 (GestureArena multi-pointer combinators, cancel_pointer, remove_node)",
+            "crates/forma-platform/src/win32/decode.rs:928-1030 + crates/forma-platform/src/win32/ffi.rs:4078 (Win32VsyncDriver wrapping DwmFlush with MonotonicFallback)",
+            "crates/forma-platform/src/win32/surface.rs:87,207 (Win32Surface vsync driver wiring)"
           ],
-          "implementation_depth": "SpringSolver/TransitionRuntime preserve velocity on retarget and collapse spatial motion/inertia on reduced_motion (unit-tested in CI); Win32 queries real SPI_GETCLIENTAREAANIMATION and listens to WM_SETTINGCHANGE.",
-          "test_verification": "unit-only",
-          "gap_notes": "TransitionSpec.shared_key is unused (no shared-element transitions), ModifierTransition::LinearMs collapses into spring mask (engine/selection.rs:581-585), no cubic-bezier/keyframe API, no live Win32 WM_SETTINGCHANGE test, and no gesture-to-spring velocity handoff."
+          "gaps": [
+            "GestureArena::cancel_pointer (input.rs:573-578) removes tracking state without emitting GesturePhase::Cancelled outcomes (no code path in GestureArena constructs GesturePhase::Cancelled).",
+            "Win32VsyncDriver uses synchronous blocking DwmFlush (no DXGI waitable swapchain/VRR pacing), and Win32Surface::new() initializes in MonotonicFallback.",
+            "No PointerCancel emitted by Win32 WndProc; no live 120Hz VRR frame-pacing test in CI."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:337-420",
-            "crates/forma-runtime/src/engine_tests.rs:3342-3365",
-            "crates/forma-runtime/src/engine/selection.rs:581-585"
+            "crates/forma-runtime/src/motion.rs:1-430 (TransitionRuntime + SpringSolver + ScrollInertia)",
+            "crates/forma-runtime/src/input.rs:290-591 (GestureArena)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:994-998 (wl_touch::Cancel -> NativeEvent::PointerCancel)"
           ],
-          "implementation_depth": "Full SpringSolver/TransitionRuntime/ScrollInertia interruptible physics and reduced-motion collapse run and pass unit tests on ubuntu-latest, but Linux backends perform zero OS reduced-motion queries.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "No org.freedesktop.portal.Settings reduced-motion query; engine honors explicit AdaptiveEnvironment.reduced_motion flag only.",
-            "X11": "Absent (L0): zero X11 backend or desktop animation preference query."
-          },
-          "gap_notes": "Missing org.freedesktop.portal.Settings / gtk-enable-animations detection; missing shared-element transitions, bezier/keyframe curves, and LinearMs timing."
+          "gaps": [
+            "No VsyncDriver trait implementation exists for Wayland (wl_surface.frame), X11, or GTK4.",
+            "GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes.",
+            "X11 does not emit NativeEvent::PointerCancel."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:501-588",
-            "crates/forma-runtime/src/engine_tests.rs:3342-3365",
-            "crates/forma-platform/src/macos/ffi.rs:1529-1538",
-            "crates/forma-platform/src/macos/bridge.rs:193-208"
+            "crates/forma-runtime/src/motion.rs:1-430 (TransitionRuntime + SpringSolver + ScrollInertia)",
+            "crates/forma-runtime/src/input.rs:290-591 (GestureArena)",
+            "crates/forma-platform/src/macos/vsync.rs:1-170 (MacVsyncDriver wrapping CVDisplayLink with injectable FFI + MonotonicFallback)",
+            "crates/forma-platform/src/macos/surface.rs:114,356-371 (MacSurface vsync_driver)"
           ],
-          "implementation_depth": "Core interruptible spring/inertia runtime tested on macos-latest; MacBridge polls real NSWorkspace.accessibilityDisplayShouldReduceMotion() and diffs SignalSnapshot into EnvironmentSignal updates.",
-          "test_verification": "unit-only",
-          "gap_notes": "No push notification observer for live Reduce Motion toggles (polled via bridge), no shared-element runtime, no bezier/keyframe curves, and LinearMs ignored."
+          "gaps": [
+            "MacVsyncDriver wraps CVDisplayLink (deprecated on macOS 15+ in favor of CADisplayLink/CAMetalDisplayLink).",
+            "AppKit event handler does not emit PointerCancel.",
+            "GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes; no live 120Hz ProMotion frame-pacing CI test."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:337-420",
-            "crates/forma-runtime/src/engine/selection.rs:509-595"
+            "crates/forma-runtime/src/motion.rs:1-430 + crates/forma-runtime/src/input.rs:290-591 (core TransitionRuntime + GestureArena)",
+            "crates/forma-platform/src/harmonyos/ffi.rs:783-912 + crates/forma-platform/src/harmonyos/framebuffer.rs:406-565 (OhosVsyncDriver binding OH_NativeVSync_Create/GetPeriod/RequestFrame/Destroy)",
+            "bindings/forma-ohos-napi/src/lib.rs:208 (cancel kind=3 calls cancel_pointer(0))"
           ],
-          "implementation_depth": "Shares full SpringSolver/TransitionRuntime interruptible animation core compiled for OHOS; zero OHOS reduced-motion OS setting query exists.",
-          "test_verification": "build-only",
-          "gap_notes": "No HarmonyOS system reduced-motion query, no shared-element/bezier/LinearMs support, and build-only CI."
+          "gaps": [
+            "NAPI cancel hardcodes pointer_id=0; GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes.",
+            "harmonyos-pc CI is runner-pending (exit 2); no live 120Hz OH_NativeVSync pacing verification."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:337-420",
-            "crates/forma-runtime/src/engine/selection.rs:509-595"
+            "crates/forma-runtime/src/motion.rs:1-430 + crates/forma-runtime/src/input.rs:290-591 (core TransitionRuntime + GestureArena)",
+            "crates/forma-platform/src/harmonyos/ffi.rs:783-912 + crates/forma-platform/src/harmonyos/framebuffer.rs:406-565 (OhosVsyncDriver binding OH_NativeVSync_*)",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:855-858 + bindings/forma-ohos-napi/src/lib.rs:208 (OH_NATIVEXCOMPONENT_CANCEL -> cancel_pointer(0))"
           ],
-          "implementation_depth": "Shares full SpringSolver/TransitionRuntime interruptible animation core compiled for OHOS; zero OHOS reduced-motion OS setting query exists.",
-          "test_verification": "build-only",
-          "gap_notes": "No HarmonyOS system reduced-motion query, no gesture-to-fling velocity handoff from XComponent touch, and build-only CI."
+          "gaps": [
+            "NAPI cancel hardcodes pointer_id=0; GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes.",
+            "harmonyos-mobile CI is runner-pending (exit 2); no live Mate 90 Pro 120Hz LTPO frame-pacing verification."
+          ]
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/motion.rs:146-262",
-            "crates/forma-runtime/src/motion.rs:337-420",
-            "crates/forma-platform/src/web/mod.rs:73",
-            "crates/forma-platform/src/web/mod.rs:146-174",
-            "crates/forma-platform/src/web/web_surface.rs:444-475"
+            "crates/forma-runtime/src/motion.rs:1-430 + crates/forma-runtime/src/input.rs:290-591 (core TransitionRuntime + GestureArena)",
+            "crates/forma-platform/src/web/web_surface.rs:308-319,356-371 (DOM pointercancel and touchcancel queued as ExtendedEngineInput::CancelPointer)"
           ],
-          "implementation_depth": "Real event-driven window.matchMedia('(prefers-reduced-motion: reduce)') listener emits ReducedMotionChanged signals (dropped cleanly on Drop) feeding shared interruptible SpringSolver/TransitionRuntime.",
-          "test_verification": "unit-only",
-          "gap_notes": "Chrome CDP E2E does not test prefers-reduced-motion live toggling or mid-flight spring interruption; missing bezier/keyframe/shared-element/LinearMs."
+          "gaps": [
+            "No VsyncDriver trait implementation in crates/forma-platform/src/web/.",
+            "examples/forma-shell-web-demo/src/web.rs:273 drains only legacy take_inputs(), so pointercancel/touchcancel never reach GestureArena in the demo.",
+            "GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes."
+          ]
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:178-186",
-            "examples/android-e2e/src/host.rs:1025-1055",
-            "crates/forma-runtime/src/motion.rs:146-262"
+            "crates/forma-runtime/src/motion.rs:1-430 + crates/forma-runtime/src/input.rs:290-591 (core TransitionRuntime + GestureArena)",
+            "crates/forma-platform/src/android/ffi.rs:470-476 (AMOTION_EVENT_ACTION_CANCEL emits NativeEvent::PointerCancel per pointer_id)"
           ],
-          "implementation_depth": "FormaActivity reads real Settings.Global.ANIMATOR_DURATION_SCALE == 0.0f and forwards ReducedMotionChanged over JNI into AndroidSurface; core SpringSolver/TransitionRuntime supports retargeting.",
-          "test_verification": "build-only",
-          "gap_notes": "No ContentObserver for live ANIMATOR_DURATION_SCALE changes without config reload; no shared-element/bezier/LinearMs; build-only CI."
+          "gaps": [
+            "No AChoreographer_postFrameCallback64 or VsyncDriver implementation in crates/forma-platform/src/android/.",
+            "GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes.",
+            "android-emulator CI is runner-pending (exit 2)."
+          ]
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:198-215",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:256-264",
-            "crates/forma-runtime/src/motion.rs:146-262"
+            "crates/forma-runtime/src/motion.rs:1-430 + crates/forma-runtime/src/input.rs:290-591 (core TransitionRuntime + GestureArena)",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:153,257-281,339-364 (CADisplayLink with ProMotion 60..=120Hz preferred range + touchesCancelled)",
+            "bindings/forma-uniffi/src/session.rs:701 (UniFFI Cancel calls engine.cancel_pointer(0))"
           ],
-          "implementation_depth": "FormaUIKitHost observes UIAccessibility.reduceMotionStatusDidChangeNotification and reads UIAccessibility.isReduceMotionEnabled into FormaHostCore; core Rust TransitionRuntime supports interruptible springs.",
-          "test_verification": "build-only",
-          "gap_notes": "Swift FormaHostCore reduceMotion flag is not forwarded to Rust FrameEngine/IosSurface; no shared-element/bezier/LinearMs; build-only CI."
+          "gaps": [
+            "No Rust VsyncDriver implementation inside crates/forma-platform/src/ios/.",
+            "IosSurface::push_touch_* has no cancel helper; UniFFI Cancel hardcodes pointer_id=0.",
+            "GestureArena::cancel_pointer omits GesturePhase::Cancelled outcomes."
+          ]
         }
       }
     },
     {
-      "item_id": "F3-09",
-      "title": "VSync Frame Pacing, 120Hz High-Refresh Feel & Dirty-Driven Idle Skipping UX",
-      "cross_ref_tags": ["animation_vsync_interrupt"],
-      "description": "Platform-native display VSync integration, dynamic high-refresh (120Hz ProMotion / variable refresh) frame pacing, and skipping idle renders when no input/animation is dirty.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/lib.rs:290-325",
-            "crates/forma-runtime/src/reactor/mod.rs:54-61"
-          ],
-          "implementation_depth": "Only platform-agnostic VsyncScheduler interval math and ReactorConfig 8.33ms budget constant exist; win32/ contains no DwmFlush, IDXGIOutput::WaitForVBlank, or display-refresh query.",
-          "test_verification": "unit-only",
-          "gap_notes": "No real OS VSync or 120Hz/144Hz monitor refresh adaptation on Windows."
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:307",
-            "crates/forma-platform/src/linux/wayland/mod.rs:632-637",
-            "crates/forma-platform/src/lib.rs:290-325"
-          ],
-          "implementation_depth": "WaylandWindowSurface wires VsyncScheduler::new(60) into should_present/mark_presented pacing checks; GTK4 has no gtk_widget_add_tick_callback.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Hardcodes VsyncScheduler::new(60) at wayland/mod.rs:307; does not read wl_output refresh rate or dynamically pace 120Hz/144Hz displays; unit tests only.",
-            "X11": "Absent (L0): zero X11/RandR/GLX/Present VSync loop."
-          },
-          "gap_notes": "Locked to 60Hz constant rather than actual display refresh; no GTK4 frame clock tick callback."
-        },
-        "macOS": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/lib.rs:290-325",
-            "crates/forma-runtime/src/reactor/mod.rs:54-61"
-          ],
-          "implementation_depth": "Only abstract VsyncScheduler and ReactorConfig 8.33ms default budget exist; crates/forma-platform/src/macos/ contains zero CVDisplayLink or CADisplayLink integration.",
-          "test_verification": "unit-only",
-          "gap_notes": "No ProMotion 120Hz display link or VSync-driven frame loop on macOS."
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:680-725"
-          ],
-          "implementation_depth": "Zero OH_NativeVSync_RequestFrame integration exists in crates/forma-platform/src/harmonyos/ or examples/forma-ohos-host/.",
-          "test_verification": "none",
-          "gap_notes": "No display VSync or 120Hz frame pacing for HarmonyOS-PC."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:680-725"
-          ],
-          "implementation_depth": "Zero OH_NativeVSync_RequestFrame integration; DispatchTouchEventCB triggers api->tick(sid) synchronously only on DOWN/UP/CANCEL.",
-          "test_verification": "none",
-          "gap_notes": "Continuous 60/120Hz animations and scroll inertia cannot tick smoothly without OH_NativeVSync."
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": [
-            "examples/forma-shell-web-demo/index.html:75-84",
-            "tests/e2e/e2e.mjs:159-174",
-            ".github/workflows/e2e-cron.yml:23-77"
-          ],
-          "implementation_depth": "Web demo drives rendering with requestAnimationFrame(loop) plus a 200ms setInterval fallback while document.hidden; Chrome CDP cron E2E verifies static-frame skipping (skipped >= 1).",
-          "test_verification": "real-test",
-          "gap_notes": "No dt/timestamp propagation inside rAF loop() to pace animations identically across 60Hz and 120Hz displays; E2E runs on daily cron rather than push/PR."
-        },
-        "Android": {
-          "level": "L2",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:22",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:82-107"
-          ],
-          "implementation_depth": "FormaActivity implements real Choreographer.FrameCallback driving FormaSurfaceView.onVsync(frameTimeNanos) with lifecycle startVsync/stopVsync on resume/pause/destroy.",
-          "test_verification": "build-only",
-          "gap_notes": "No AChoreographer native path, no Surface.setFrameRate 120Hz hint, and no emulator/device frame-pacing CI test."
-        },
-        "iOS": {
-          "level": "L2",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:217-235",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:406-447"
-          ],
-          "implementation_depth": "FormaMetalView creates a weak-proxy CADisplayLink on .main (.common) gated by dirty-driven FormaDisplayLinkPacer that skips idle vsync callbacks without retaining self.",
-          "test_verification": "build-only",
-          "gap_notes": "Does not configure preferredFrameRateRange or maximumFramesPerSecond for 120Hz ProMotion, is disconnected from Rust FrameEngine, and runs no iOS Simulator test in CI."
-        }
-      }
-    },
-    {
-      "item_id": "F3-10",
-      "title": "Reactive Glitch-Free State Stability, Cycle/Re-Entrancy Guards & Input Coalescing UX",
+      "item_id": "F3.5",
+      "title": "Reactive Engine DAG, Glitch-Free Diamond, Cycle Guard & Threading",
       "cross_ref_tags": ["reactive_engine_threading_sync"],
-      "description": "Glitch-free Push-Pull 3-state reactive DAG preventing stale frames, MAX_REACTIVE_DEPTH=64 cycle detection with undo rollback, re-entrant flush protection, P3-P7 write guard, panic isolation, EventCoalescer preserving discrete click order under input bursts, and AsyncSignal cross-thread wakeup coalescing.",
+      "description": "no_std single-threaded Push-Pull 3-state reactive DAG (Clean/Check/Dirty) using Rc<RefCell<...>> and flat Rid dependency tables, glitch-free diamond evaluation, PartialEq push pruning, MAX_REACTIVE_DEPTH=64 + try_borrow cycle guard returning FormaError::ReactiveCycleDetected, panic isolation under std, and UI/worker separation via ComputePool + ComputeBridge (drain_budgeted on UI thread before P3 layout).",
       "platform_matrix": {
         "Windows": {
           "level": "L3",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:1-160",
-            "crates/forma-kernel/src/reactive.rs:582-655",
-            "crates/forma-kernel/src/reactive.rs:704-731",
-            "crates/forma-kernel/src/reactive.rs:775-830",
-            "crates/forma-kernel/src/reactive.rs:1307-1344",
-            "crates/forma-kernel/src/reactive.rs:1425-1475",
-            "crates/forma-kernel/src/reactive.rs:1585-1625",
-            "crates/forma-runtime/src/reactor/coalesce.rs:19-146",
-            "crates/forma-runtime/src/reactor/coalesce.rs:168-298",
-            "crates/forma-runtime/src/reactor/waiter.rs:300-320",
-            "crates/forma-runtime/src/host.rs:200-220",
-            ".github/workflows/ci.yml:20-47"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (Push-Pull DAG, MAX_REACTIVE_DEPTH=64, try_borrow/try_borrow_mut cycle guard, Rid edge tables)",
+            "crates/forma-runtime/src/compute.rs:1-70 (ComputePool + ComputeBridge UI-thread isolation, CancellationToken AtomicBool)",
+            ".github/workflows/ci.yml (gates windows-latest runs cargo test --workspace)"
           ],
-          "implementation_depth": "Full Push-Pull 3-state ReactiveGraph guarantees diamond memos evaluate once, fuses cycles at depth 64 with dependency chains and flush_undo Signal rollback, blocks re-entrant flush() and P3-P7 writes, isolates compute panics (preserving old values), coalesces Move/Wheel/Resize/Redraw bursts in Host::step_once without reordering clicks, and coalesces 100k concurrent AsyncSignal sends; all verified via CI cargo test --workspace on windows-latest.",
-          "test_verification": "real-test",
-          "gap_notes": "ReactiveGraph is intentionally single-threaded Rc<GraphCore> (!Send/!Sync, no direct cross-thread Signal writes); lacks explicit user-facing batch() helper; no live windowed Win32 stress test under rapid input + async updates."
+          "gaps": [
+            "Single-threaded Rc<RefCell> graph by design (intentionally !Send/!Sync); cross-thread updates require ComputeBridge."
+          ]
         },
         "Linux": {
           "level": "L3",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:1-160",
-            "crates/forma-kernel/src/reactive.rs:775-830",
-            "crates/forma-kernel/src/reactive.rs:1307-1344",
-            "crates/forma-kernel/src/reactive.rs:1425-1475",
-            "crates/forma-kernel/src/reactive.rs:1585-1625",
-            "crates/forma-runtime/src/reactor/coalesce.rs:19-146",
-            "crates/forma-runtime/src/reactor/waiter.rs:300-320",
-            "crates/forma-runtime/src/host.rs:200-220",
-            ".github/workflows/ci.yml:20-47"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (Push-Pull DAG, cycle guard, panic isolation)",
+            "crates/forma-runtime/src/compute.rs:1-70 (ComputePool + ComputeBridge)",
+            ".github/workflows/ci.yml (gates ubuntu-latest + miri on forma-kernel with -Zmiri-strict-provenance)"
           ],
-          "implementation_depth": "Identical deterministic ReactiveGraph, FramePhase write guard, panic isolation, EventCoalescer wired into Host::step_once, and multi-threaded AsyncSignal burst coalescing execute and pass cargo test --workspace on ubuntu-latest in CI.",
-          "test_verification": "real-test",
-          "sub_protocol_notes": {
-            "Wayland": "Protocol-independent kernel/runtime stability passes CI; Wayland wire worker threads for clipboard are bounded with AtomicUsize slot limits and 250ms read timeouts.",
-            "X11": "Absent (L0): core reactive/coalescing layer is protocol-independent, but no X11 event loop exists to drive it."
-          },
-          "gap_notes": "Single-threaded Rc<GraphCore> (!Send/!Sync), no explicit batch() API, and no live Wayland compositor rapid-input frame-pacing test."
+          "gaps": [
+            "Single-threaded Rc<RefCell> graph by design; ci.yml miri uses unpinned nightly."
+          ]
         },
         "macOS": {
           "level": "L3",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:1-160",
-            "crates/forma-kernel/src/reactive.rs:775-830",
-            "crates/forma-kernel/src/reactive.rs:1307-1344",
-            "crates/forma-kernel/src/reactive.rs:1425-1475",
-            "crates/forma-kernel/src/reactive.rs:1585-1625",
-            "crates/forma-runtime/src/reactor/coalesce.rs:19-146",
-            "crates/forma-runtime/src/reactor/waiter.rs:300-320",
-            "crates/forma-runtime/src/host.rs:200-220",
-            ".github/workflows/ci.yml:20-47"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (Push-Pull DAG, cycle guard, panic isolation)",
+            "crates/forma-runtime/src/compute.rs:1-70 (ComputePool + ComputeBridge)",
+            ".github/workflows/ci.yml (gates macos-latest runs cargo test --workspace)"
           ],
-          "implementation_depth": "Identical deterministic ReactiveGraph, FramePhase write guard, panic isolation, EventCoalescer wired into Host::step_once, and multi-threaded AsyncSignal burst coalescing execute and pass cargo test --workspace on macos-latest in CI.",
-          "test_verification": "real-test",
-          "gap_notes": "Single-threaded Rc<GraphCore> (!Send/!Sync), no explicit batch() API, and no live AppKit rapid-input stutter test."
+          "gaps": [
+            "Single-threaded Rc<RefCell> graph by design."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:729-830",
-            "crates/forma-runtime/src/host.rs:200-220",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:699",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (shared pure-Rust DAG)",
+            "crates/forma-runtime/src/compute.rs:1-70 (shared ComputePool)"
           ],
-          "implementation_depth": "Shares ReactiveGraph/EventCoalescer core compiled for aarch64-unknown-linux-ohos; OHOS C++ glue serializes touch/tick calls with g_draw_mutex to prevent concurrent re-entrancy into Rust sessions.",
-          "test_verification": "build-only",
-          "gap_notes": "CI only runs cargo check for OHOS target (no on-device rapid-input/async stress test); single-threaded Rc<GraphCore> requires host thread marshalling."
+          "gaps": [
+            "platform-matrix.yml job harmonyos-pc is runner-pending (exit 2); reactive/ComputePool tests run on desktop host only, not on OHOS PC hardware."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:729-830",
-            "crates/forma-runtime/src/host.rs:200-220",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:699",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (shared pure-Rust DAG)",
+            "crates/forma-runtime/src/compute.rs:1-70 (shared ComputePool)"
           ],
-          "implementation_depth": "Same shared ReactiveGraph/EventCoalescer core compiled for aarch64-unknown-linux-ohos with g_draw_mutex serialization in C++ XComponent glue.",
-          "test_verification": "build-only",
-          "gap_notes": "CI is build-only for OHOS; no on-device frame-stability or async-update E2E test."
+          "gaps": [
+            "platform-matrix.yml job harmonyos-mobile is runner-pending (exit 2); reactive/ComputePool tests run on desktop host only, not on OHOS Mobile hardware."
+          ]
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:729-830",
-            "crates/forma-runtime/src/host.rs:200-220",
-            "tests/e2e/e2e.mjs:155-156",
-            ".github/workflows/ci.yml:136-140"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (single-threaded DAG compiles & runs on wasm32)",
+            "crates/forma-runtime/src/compute.rs:8-15,152-170 (worker queues/Condvar/thread compiled out on wasm32 without target_feature=\"atomics\")"
           ],
-          "implementation_depth": "ReactiveGraph (naturally aligned with single-threaded wasm32) and FrameScheduler run inside forma-shell-web-demo, with cron Chrome CDP E2E checking queue drain; push/PR CI only runs cargo build for wasm32.",
-          "test_verification": "real-test",
-          "gap_notes": "No wasm32 unit test suite executed in CI (ci.yml:136-140 is build-only), and no rapid-click/async burst stress test in e2e.mjs."
+          "gaps": [
+            "ComputePool worker threads are unavailable on standard wasm32-unknown-unknown (no Web Worker / atomics backend)."
+          ]
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:729-830",
-            "crates/forma-runtime/src/host.rs:200-220",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (shared pure-Rust DAG)",
+            "crates/forma-runtime/src/compute.rs:1-70 (shared ComputePool)"
           ],
-          "implementation_depth": "Shares full ReactiveGraph, cycle fuse, write guard, and EventCoalescer compiled for aarch64-linux-android; CI performs cross-check compilation only.",
-          "test_verification": "build-only",
-          "gap_notes": "No Android emulator/device rapid-input or async-update stability test in CI; single-threaded Rc<GraphCore> requires JNI thread discipline."
+          "gaps": [
+            "platform-matrix.yml job android-emulator is runner-pending (exit 2); CI runs NDK build-only checks, not runtime tests on Android."
+          ]
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-kernel/src/reactive.rs:729-830",
-            "crates/forma-runtime/src/host.rs:200-220",
-            ".github/workflows/ci.yml:163-172"
+            "crates/forma-kernel/src/reactive.rs:1-120,720-765 (shared pure-Rust DAG)",
+            "crates/forma-runtime/src/compute.rs:1-70 (shared ComputePool)"
           ],
-          "implementation_depth": "Shares full ReactiveGraph, cycle fuse, write guard, and EventCoalescer compiled for aarch64-apple-ios; CI performs cross-check compilation only.",
-          "test_verification": "build-only",
-          "gap_notes": "Swift FormaHostCore is not yet wired to Rust FrameEngine; no iOS Simulator/device rapid-input stress test in CI."
+          "gaps": [
+            "platform-matrix.yml ios-simulator tests Swift host + FormaUIKitSimProbe, not native iOS forma-kernel/forma-runtime unit test suites."
+          ]
         }
       }
     }
   ],
   "l3_l4_claims": [
     {
-      "item_id": "F3-10",
+      "item_id": "F3.5",
       "platform": "Windows",
       "level": "L3",
-      "justification": "GitHub Actions gates (windows-latest, .github/workflows/ci.yml:20-47) executes cargo test --workspace verifying ReactiveGraph diamond glitch-free single evaluation (reactive.rs:1307-1344), MAX_REACTIVE_DEPTH=64 cycle detection with dependency chain and flush_undo Signal rollback (reactive.rs:775-830,1425-1467), re-entrant flush bailout (reactive.rs:1585-1625), P3-P7 write guard (reactive.rs:1469-1475), panic isolation preserving old value (reactive.rs:704-715), EventCoalescer wired into Host::step_once preserving discrete event order across 1,000-move bursts (coalesce.rs:168-298, host.rs:200-220), and 4-thread 100k-send AsyncSignal coalescing (waiter.rs:300-320). Gaps honestly noted: single-threaded Rc<GraphCore>, no explicit batch() API, no live windowed stress E2E."
+      "claim": "Pure-Rust no_std Push-Pull 3-state reactive DAG with MAX_REACTIVE_DEPTH=64, cycle guard, panic isolation, and ComputePool UI-thread bridge verified by cargo test --workspace on windows-latest.",
+      "evidence": [
+        "crates/forma-kernel/src/reactive.rs:1-120,720-765",
+        "crates/forma-runtime/src/compute.rs:1-70"
+      ],
+      "redteam_verification_hint": "Confirm ci.yml gates (windows-latest) executes forma-kernel reactive tests and forma-runtime compute tests without skipping or mocking."
     },
     {
-      "item_id": "F3-10",
+      "item_id": "F3.5",
       "platform": "Linux",
       "level": "L3",
-      "justification": "GitHub Actions gates (ubuntu-latest, .github/workflows/ci.yml:20-47) executes cargo test --workspace verifying the same deterministic ReactiveGraph invariants (diamond single-eval, depth-64 cycle fuse with rollback, re-entrant flush protection, P3-P7 write guard, panic isolation), EventCoalescer in Host::step_once, and multi-threaded AsyncSignal burst coalescing. Gaps honestly noted: single-threaded Rc<GraphCore>, no explicit batch() API, X11 absent, and no live Wayland compositor rapid-input stress E2E."
+      "claim": "Same reactive DAG and ComputePool verified on ubuntu-latest plus Miri strict-provenance execution on forma-kernel.",
+      "evidence": [
+        "crates/forma-kernel/src/reactive.rs:1-120,720-765",
+        "crates/forma-runtime/src/compute.rs:1-70"
+      ],
+      "redteam_verification_hint": "Confirm ci.yml gates (ubuntu-latest) and ci.yml miri pass on forma-kernel reactive tests."
     },
     {
-      "item_id": "F3-10",
+      "item_id": "F3.5",
       "platform": "macOS",
       "level": "L3",
-      "justification": "GitHub Actions gates (macos-latest, .github/workflows/ci.yml:20-47) executes cargo test --workspace verifying the same deterministic ReactiveGraph invariants (diamond single-eval, depth-64 cycle fuse with rollback, re-entrant flush protection, P3-P7 write guard, panic isolation), EventCoalescer in Host::step_once, and multi-threaded AsyncSignal burst coalescing. Gaps honestly noted: single-threaded Rc<GraphCore>, no explicit batch() API, and no live AppKit rapid-input stutter E2E."
+      "claim": "Same reactive DAG and ComputePool verified by cargo test --workspace on macos-latest.",
+      "evidence": [
+        "crates/forma-kernel/src/reactive.rs:1-120,720-765",
+        "crates/forma-runtime/src/compute.rs:1-70"
+      ],
+      "redteam_verification_hint": "Confirm ci.yml gates (macos-latest) executes forma-kernel reactive and forma-runtime compute tests."
     }
   ]
 }

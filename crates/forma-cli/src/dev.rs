@@ -2,9 +2,10 @@
 //!
 //! - Uses stdlib `std::fs::metadata().modified()` polling (default `200 ms`, zero new deps).
 //! - Rust source changes trigger incremental `cargo build` and restart preserving `--attach-port`.
-//! - `.js`/`.mjs`/JS-compatible `.ts`/`.tsx` and DTCG `.json` changes dispatch `dev/reload_script`
-//!   over the existing `forma attach` IPC transport (production `TsRuntime` executes JS only;
-//!   `.ts`/`.tsx` syntax errors emit a JS-only diagnostic hint, and `.fuic` binary IR is skipped).
+//! - `.js`/`.mjs`/JS-compatible `.ts`/`.tsx`, `.fuic` binary IR, and DTCG `.json` changes dispatch
+//!   `dev/reload_script` over the existing `forma attach` IPC transport (production `TsRuntime`
+//!   executes JS only; `.ts`/`.tsx` syntax errors emit a JS-only diagnostic hint, and `.fuic`
+//!   changes send rollback-safe `fuic_base64` frames).
 //! - `--workbench` spawns the outer `forma-workbench` binary (`cargo run -p forma-workbench`)
 //!   without linking it into `forma-cli`.
 
@@ -64,6 +65,8 @@ pub const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
 pub const MAX_RELOAD_BUNDLE_BYTES: usize = 512 * 1024;
 /// Maximum inline DTCG 2025.10 JSON override accepted per reload (128 KiB; matches `forma-runtime-ts`).
 pub const MAX_RELOAD_DTCG_BYTES: usize = 128 * 1024;
+/// Maximum raw `.fuic` v2 binary payload accepted per reload (512 KiB; base64 <= 699,052 B).
+pub const MAX_RELOAD_FUIC_BYTES: usize = 512 * 1024;
 /// Read/write timeout applied to `dev/reload_script` RPCs (matches `LiveAxBridge::REPLY_WAIT_TIMEOUT`).
 pub const DEV_RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -111,8 +114,10 @@ impl Default for DevConfig {
 /// Classification of a detected filesystem modification.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChangeKind {
-    /// Forma-TS / JS / FUIC script candidate for stateful hot reload.
+    /// Forma-TS / JS script candidate for stateful hot reload.
     TsScript,
+    /// Binary `FUIC` v2 IR frame for rollback-safe hot reload (`SPEC-V5-06-R4`).
+    FuicIr,
     /// W3C DTCG design token file (`*.dtcg.json` / `tokens.json`).
     Tokens,
     /// Rust source or `Cargo.toml` requiring incremental rebuild + restart.
@@ -176,8 +181,11 @@ pub fn classify_change(path: &Path) -> Option<ChangeKind> {
     if file_name == "Cargo.toml" {
         return Some(ChangeKind::RustSource);
     }
+    if is_fuic_path(path) {
+        return Some(ChangeKind::FuicIr);
+    }
     match path.extension().and_then(|e| e.to_str()) {
-        Some("ts" | "tsx" | "js" | "mjs" | "fuic") => Some(ChangeKind::TsScript),
+        Some("ts" | "tsx" | "js" | "mjs") => Some(ChangeKind::TsScript),
         Some("rs") => Some(ChangeKind::RustSource),
         _ => None,
     }
@@ -386,11 +394,13 @@ pub fn read_watched_file_bounded(
     })
 }
 
-fn read_watched_file_opt(
+/// Safely read bounded raw bytes from a watched regular file inside `watch_roots`,
+/// refusing symlinks, path swaps, and oversized files (`EXIT_SECURITY`).
+pub fn read_watched_bytes_bounded(
     path: &Path,
     watch_roots: &[PathBuf],
     max_bytes: usize,
-) -> Result<Option<String>, CliError> {
+) -> Result<Option<Vec<u8>>, CliError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -474,9 +484,70 @@ fn read_watched_file_opt(
             ),
         ));
     }
+    Ok(Some(buf))
+}
+
+fn read_watched_file_opt(
+    path: &Path,
+    watch_roots: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Option<String>, CliError> {
+    let Some(buf) = read_watched_bytes_bounded(path, watch_roots, max_bytes)? else {
+        return Ok(None);
+    };
     String::from_utf8(buf)
         .map(Some)
         .map_err(|err| CliError::new(EXIT_IO, format!("read UTF-8 {}: {err}", path.display())))
+}
+
+fn send_reload_params(target: &AttachTarget, params: Value) -> Result<Value, CliError> {
+    // Use `u64::MAX` for the preflight envelope check so actual session IDs never push past 1 MiB.
+    let probe = json!({
+        "jsonrpc": "2.0",
+        "id": u64::MAX,
+        "method": METHOD_DEV_RELOAD_SCRIPT,
+        "params": &params,
+    });
+    let probe_len = serde_json::to_vec(&probe)
+        .map_err(|err| CliError::usage(format!("encode dev/reload_script request: {err}")))?
+        .len()
+        .saturating_add(1);
+    if probe_len > attach::MAX_PROTOCOL_LINE_BYTES {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "encoded dev/reload_script request ({probe_len} bytes) exceeds {} byte limit",
+                attach::MAX_PROTOCOL_LINE_BYTES
+            ),
+        ));
+    }
+    let mut session = ProtocolSession::connect_with_timeout(target, DEV_RELOAD_TIMEOUT)?;
+    session.send_request(METHOD_DEV_RELOAD_SCRIPT, params)
+}
+
+/// Send a rollback-safe `.fuic` v2 hot-reload RPC (`fuic_base64`) over `attach::ProtocolSession`.
+pub fn send_reload_fuic(
+    target: &AttachTarget,
+    fuic_bytes: &[u8],
+    path_label: Option<&str>,
+) -> Result<Value, CliError> {
+    use base64::Engine as _;
+
+    if fuic_bytes.len() > MAX_RELOAD_FUIC_BYTES {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("fuic payload exceeds {MAX_RELOAD_FUIC_BYTES} byte limit"),
+        ));
+    }
+    let mut params_obj = Map::new();
+    params_obj.insert(
+        "fuic_base64".to_owned(),
+        Value::String(base64::engine::general_purpose::STANDARD.encode(fuic_bytes)),
+    );
+    if let Some(p) = path_label {
+        params_obj.insert("path".to_owned(), Value::String(p.to_owned()));
+    }
+    send_reload_params(target, Value::Object(params_obj))
 }
 
 /// Send a single `dev/reload_script` RPC to `target` over `attach::ProtocolSession`
@@ -519,29 +590,7 @@ pub fn send_reload_script(
     if let Some(p) = path_label {
         params_obj.insert("path".to_owned(), Value::String(p.to_owned()));
     }
-    let params = Value::Object(params_obj);
-    // Use `u64::MAX` for the preflight envelope check so actual session IDs never push past 1 MiB.
-    let probe = json!({
-        "jsonrpc": "2.0",
-        "id": u64::MAX,
-        "method": METHOD_DEV_RELOAD_SCRIPT,
-        "params": &params,
-    });
-    let probe_len = serde_json::to_vec(&probe)
-        .map_err(|err| CliError::usage(format!("encode dev/reload_script request: {err}")))?
-        .len()
-        .saturating_add(1);
-    if probe_len > attach::MAX_PROTOCOL_LINE_BYTES {
-        return Err(CliError::new(
-            EXIT_SECURITY,
-            format!(
-                "encoded dev/reload_script request ({probe_len} bytes) exceeds {} byte limit",
-                attach::MAX_PROTOCOL_LINE_BYTES
-            ),
-        ));
-    }
-    let mut session = ProtocolSession::connect_with_timeout(target, DEV_RELOAD_TIMEOUT)?;
-    session.send_request(METHOD_DEV_RELOAD_SCRIPT, params)
+    send_reload_params(target, Value::Object(params_obj))
 }
 
 fn canonical_watch_roots(watch_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -650,25 +699,25 @@ fn dispatch_dev_changes(
     }
 
     let mut text_scripts = Vec::new();
+    let mut fuic_files = Vec::new();
     let mut token_files = Vec::new();
     for change in changes {
         match change.kind {
-            ChangeKind::TsScript if is_fuic_path(&change.path) => {
-                eprintln!(
-                    "forma dev: skipping binary FUIC v2 IR {} (not JS source; rebuild or supply JS bundle)",
-                    change.path.display()
-                );
-            }
             ChangeKind::TsScript => text_scripts.push(change.path.clone()),
+            ChangeKind::FuicIr => fuic_files.push(change.path.clone()),
             ChangeKind::Tokens => token_files.push(change.path.clone()),
             ChangeKind::RustSource => {}
         }
     }
-    if text_scripts.is_empty() && token_files.is_empty() {
+    if text_scripts.is_empty() && fuic_files.is_empty() && token_files.is_empty() {
         return;
     }
     let Some(ref target) = cfg.attach else {
-        for path in text_scripts.iter().chain(token_files.iter()) {
+        for path in text_scripts
+            .iter()
+            .chain(fuic_files.iter())
+            .chain(token_files.iter())
+        {
             eprintln!(
                 "forma dev: detected change {} (no --attach/--attach-port configured)",
                 path.display()
@@ -678,6 +727,28 @@ fn dispatch_dev_changes(
     };
 
     let watch_roots = canonical_watch_roots(&cfg.watch_dirs);
+    for path in fuic_files {
+        let outcome = match read_watched_bytes_bounded(&path, &watch_roots, MAX_RELOAD_FUIC_BYTES) {
+            Ok(Some(bytes)) => {
+                let label = path.display().to_string();
+                send_reload_fuic(target, &bytes, Some(&label)).map_err(|e| e.message)
+            }
+            Ok(None) => {
+                eprintln!("forma dev: skipping vanished file {}", path.display());
+                continue;
+            }
+            Err(err) => Err(err.message),
+        };
+        log_reload_outcome(&path, &outcome);
+        emit_reload_event(
+            event_tx,
+            DevReloadEvent {
+                path,
+                kind: ChangeKind::FuicIr,
+                outcome,
+            },
+        );
+    }
     let mut ready_scripts: Vec<(PathBuf, String)> = Vec::new();
     for path in text_scripts {
         match read_watched_file_opt(&path, &watch_roots, MAX_RELOAD_BUNDLE_BYTES) {

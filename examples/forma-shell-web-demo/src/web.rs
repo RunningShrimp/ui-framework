@@ -15,11 +15,17 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal, FormaError};
+use forma_platform::web::worker::{
+    BrowserWorkerTransport, probe_web_compute_capabilities, run_worker_task_promise,
+};
 use forma_platform::web::{
     WebCanvasBackend, WebEnvironmentEvent, WebGpuCanvasTarget, WebNavigationHost, WebSurface,
-    backing_size, sanitize_dpr,
+    backing_size, filter_frame_inputs, sanitize_dpr,
 };
-use forma_runtime::{PresentFrame, PresentTarget, ShellEvent, WindowId};
+use forma_runtime::{
+    JobStatus, PresentFrame, PresentTarget, ShellEvent, Size, TaskPriority, WindowId,
+    WorkerComputePool, check_shared_memory_ready,
+};
 use forma_workbench::{ThemeMode, WorkbenchApp};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -40,6 +46,8 @@ thread_local! {
             scheduled: false,
         })
     };
+    static WORKER_POOL: RefCell<Option<Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>>> =
+        const { RefCell::new(None) };
 }
 
 /// 零尺寸安全微任务唤醒器（避免引入 `wasm-bindgen-futures`）。
@@ -136,6 +144,7 @@ struct Demo {
     rendered_frames: u64,
     skipped_frames: u64,
     last_tick_ms: f64,
+    last_counters: forma_platform::web::scene_gpu::WebPresentCounters,
 }
 
 impl Demo {
@@ -145,12 +154,12 @@ impl Demo {
         let t0 = now_ms();
         self.frames = self.frames.saturating_add(1);
 
-        let events = self.surface.take_events();
+        let batch = self.surface.drain_frame_events();
         let mut search_changed = false;
         let mut state_changed = false;
 
-        for env_event in self.surface.take_environment_events() {
-            match env_event {
+        for env_event in &batch.env_events {
+            match *env_event {
                 WebEnvironmentEvent::ColorSchemeChanged(scheme) => {
                     self.prefers_dark = matches!(scheme, ColorScheme::Dark);
                     let current = self.app.preview().addons().theme;
@@ -184,10 +193,6 @@ impl Demo {
                 WebEnvironmentEvent::Signal(_) => {}
             }
         }
-        // Drain bounded side queues every frame so 256-slot FIFOs stay serviced.
-        let _ = self.surface.take_pointer_button_events();
-        let _ = self.surface.take_key_modifier_events();
-        let _ = self.surface.take_touch_batches();
 
         let current_route = self.nav.current_route();
         if let Some(fragment) = route_fragment(&current_route)
@@ -211,7 +216,7 @@ impl Demo {
             }
         }
 
-        for event in events {
+        for event in batch.shell_events.iter().cloned() {
             match event {
                 ShellEvent::CompositionBegan { .. } => {
                     self.preedit.clear();
@@ -270,9 +275,10 @@ impl Demo {
             }
         }
 
-        let inputs = self.surface.take_inputs();
-        if !inputs.is_empty() {
-            self.app.dispatch_shell_inputs(&inputs)?;
+        let (legacy_inputs, extended_inputs) = filter_frame_inputs(&batch);
+        if !legacy_inputs.is_empty() || !extended_inputs.is_empty() {
+            self.app
+                .dispatch_shell_frame_inputs(&legacy_inputs, &extended_inputs)?;
             state_changed = true;
         }
 
@@ -298,25 +304,58 @@ impl Demo {
                 return Ok(());
             }
             self.dirty = false;
-            let frame = self.app.render_frame()?;
-            if let Some(target) = self.target.as_mut() {
-                self.context_lost = target.is_context_lost();
-                self.context_restored_count = target.context_restored_count();
-                self.context_loss_message = target.last_context_loss_message();
-                if target.canvas().width() != frame.width
-                    || target.canvas().height() != frame.height
-                {
-                    target.set_backing_size(frame.width, frame.height);
-                    self.backing_w = frame.width;
-                    self.backing_h = frame.height;
+            let use_scene_direct = self
+                .target
+                .as_ref()
+                .is_some_and(PresentTarget::supports_scene_direct);
+            if use_scene_direct {
+                let scene = self.app.render_scene_frame()?;
+                if let Some(target) = self.target.as_mut() {
+                    self.context_lost = target.is_context_lost();
+                    self.context_restored_count = target.context_restored_count();
+                    self.context_loss_message = target.last_context_loss_message();
+                    if target.canvas().width() != self.backing_w
+                        || target.canvas().height() != self.backing_h
+                    {
+                        target.set_backing_size(self.backing_w, self.backing_h);
+                    }
+                    self.app.sync_shell_fonts_to_target(target)?;
+                    target.present_frame(
+                        WindowId(1),
+                        PresentFrame::SceneDirect {
+                            scene,
+                            damage: Vec::new(),
+                            viewport: Size {
+                                width: VIEWPORT_WIDTH as f32,
+                                height: VIEWPORT_HEIGHT as f32,
+                            },
+                            scale_factor: self.dpr,
+                        },
+                    )?;
+                    self.last_counters = target.present_counters();
                 }
-                target.present_frame(
-                    WindowId(1),
-                    PresentFrame::CpuPixels {
-                        pixels: Arc::new(frame),
-                        damage: Vec::new(),
-                    },
-                )?;
+            } else {
+                let frame = self.app.render_frame()?;
+                if let Some(target) = self.target.as_mut() {
+                    self.context_lost = target.is_context_lost();
+                    self.context_restored_count = target.context_restored_count();
+                    self.context_loss_message = target.last_context_loss_message();
+                    if target.canvas().width() != frame.width
+                        || target.canvas().height() != frame.height
+                    {
+                        target.set_backing_size(frame.width, frame.height);
+                        self.backing_w = frame.width;
+                        self.backing_h = frame.height;
+                    }
+                    target.present_frame(
+                        WindowId(1),
+                        PresentFrame::CpuPixels {
+                            pixels: Arc::new(frame),
+                            damage: Vec::new(),
+                        },
+                    )?;
+                    self.last_counters = target.present_counters();
+                }
             }
             self.surface
                 .sync_aria_tree(self.app.shell_ax(), self.app.shell_focus())?;
@@ -420,6 +459,7 @@ fn start_impl() -> Result<(), JsValue> {
         rendered_frames: 0,
         skipped_frames: 0,
         last_tick_ms: 0.0,
+        last_counters: forma_platform::web::scene_gpu::WebPresentCounters::default(),
     };
 
     DEMO.with(|d| *d.borrow_mut() = Some(Rc::new(RefCell::new(demo))));
@@ -595,19 +635,122 @@ pub fn debug_queued() -> Result<u32, JsValue> {
     })
 }
 
-/// 调试探针:返回帧跳过/提交统计(JSON)。
+/// 调试探针:返回帧跳过/提交统计及 `WebPresentCounters`(JSON)。
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn debug_present_stats() -> Result<String, JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => {
             let d = demo.borrow();
+            let c = d
+                .target
+                .as_ref()
+                .map_or(d.last_counters, WebGpuCanvasTarget::present_counters);
             Ok(format!(
-                "{{\"frames\":{},\"full\":{},\"partial\":0,\"skipped\":{}}}",
-                d.frames, d.rendered_frames, d.skipped_frames
+                "{{\"frames\":{},\"full\":{},\"partial\":0,\"skipped\":{},\"scene_direct_frames\":{},\"cpu_pixels_uploads\":{},\"cpu_pixels_bytes_uploaded\":{},\"glyph_atlas_hits\":{},\"glyph_atlas_misses\":{},\"glyph_atlas_uploads\":{},\"glyph_atlas_evictions\":{},\"image_cache_hits\":{},\"image_cache_uploads\":{},\"draw_calls\":{}}}",
+                d.frames,
+                d.rendered_frames,
+                d.skipped_frames,
+                c.scene_direct_frames,
+                c.cpu_pixels_uploads,
+                c.cpu_pixels_bytes_uploaded,
+                c.glyph_atlas_hits,
+                c.glyph_atlas_misses,
+                c.glyph_atlas_uploads,
+                c.glyph_atlas_evictions,
+                c.image_cache_hits,
+                c.image_cache_uploads,
+                c.draw_calls,
             ))
         }
         None => Err(JsValue::from_str("demo 未初始化")),
     })
+}
+
+fn ensure_worker_pool() -> Result<Rc<RefCell<WorkerComputePool<BrowserWorkerTransport>>>, FormaError>
+{
+    WORKER_POOL.with(|cell| {
+        if let Some(existing) = cell.borrow().as_ref() {
+            return Ok(Rc::clone(existing));
+        }
+        let transport = BrowserWorkerTransport::new_default(2)?;
+        let pool = WorkerComputePool::new(transport, 2, 8)?;
+        let rc = Rc::new(RefCell::new(pool));
+        *cell.borrow_mut() = Some(Rc::clone(&rc));
+        Ok(rc)
+    })
+}
+
+/// 调试探针:返回 Web Worker / `COOP` / `COEP` / `SharedArrayBuffer` 实时探测结果(JSON)。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_worker_status() -> Result<String, JsValue> {
+    let caps = probe_web_compute_capabilities();
+    let capability = match caps.classify() {
+        forma_runtime::ComputeCapabilityStatus::NativeThreads => "native-threads",
+        forma_runtime::ComputeCapabilityStatus::SharedMemoryWorkers => "shared-memory-workers",
+        forma_runtime::ComputeCapabilityStatus::MessageWorkersOnly => "message-workers-only",
+        forma_runtime::ComputeCapabilityStatus::Unavailable { .. } => "unavailable",
+    };
+    let reason = caps.shared_memory_unavailable_reason().unwrap_or("");
+    Ok(format!(
+        "{{\"worker_supported\":{},\"shared_array_buffer\":{},\"cross_origin_isolated\":{},\"capability\":\"{}\",\"shared_memory_reason\":\"{}\"}}",
+        caps.worker_supported,
+        caps.shared_array_buffer,
+        caps.cross_origin_isolated,
+        capability,
+        json_escape(reason),
+    ))
+}
+
+/// 调试探针:按模式(`"echo"` / `"panic"` / `"cancel"` / `"shared_memory"`)验证 Web Worker。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_worker_smoke(mode: &str) -> js_sys::Promise {
+    match mode {
+        "shared_memory" => {
+            let caps = probe_web_compute_capabilities();
+            if let Err(e) = check_shared_memory_ready(caps) {
+                return js_sys::Promise::reject(&err(e));
+            }
+            match ensure_worker_pool() {
+                Ok(pool) => run_worker_task_promise(&pool, "echo", b"shm-ok", true, 2000),
+                Err(e) => js_sys::Promise::reject(&err(e)),
+            }
+        }
+        "echo" => match ensure_worker_pool() {
+            Ok(pool) => run_worker_task_promise(&pool, "echo", b"forma-ok", false, 2000),
+            Err(e) => js_sys::Promise::reject(&err(e)),
+        },
+        "panic" => match ensure_worker_pool() {
+            Ok(pool) => run_worker_task_promise(&pool, "panic_test", b"", false, 2000),
+            Err(e) => js_sys::Promise::reject(&err(e)),
+        },
+        "cancel" => {
+            sync_monotonic_clock();
+            match ensure_worker_pool() {
+                Ok(pool) => {
+                    let handle = match pool.borrow_mut().try_submit(
+                        TaskPriority::Interactive,
+                        1,
+                        String::from("hang_test"),
+                        Vec::new(),
+                        Some(5_000_000_000),
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => return js_sys::Promise::reject(&err(e)),
+                    };
+                    pool.borrow_mut().cancel(handle.id);
+                    if handle.status() == JobStatus::Cancelled {
+                        js_sys::Promise::resolve(&JsValue::from_str("cancelled"))
+                    } else {
+                        js_sys::Promise::reject(&JsValue::from_str(
+                            "cancel did not transition state",
+                        ))
+                    }
+                }
+                Err(e) => js_sys::Promise::reject(&err(e)),
+            }
+        }
+        _ => js_sys::Promise::reject(&JsValue::from_str("unknown worker smoke mode")),
+    }
 }
 
 /// 调试探针:返回 Workbench 运行态快照(JSON)。
@@ -709,5 +852,5 @@ fn json_escape(input: &str) -> String {
 
 /// [`forma_kernel::FormaError`] → `JsValue` 错误。
 fn err(e: forma_kernel::FormaError) -> JsValue {
-    JsValue::from_str(&format!("{e:?}"))
+    JsValue::from_str(&e.to_string())
 }

@@ -8,13 +8,14 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "workbench"))]
 mod web;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "workbench"))]
 pub use web::{
     debug_action_center, debug_ax_count, debug_hash, debug_present_stats, debug_queued,
-    debug_search_query, debug_set_search_query, debug_stats, negotiate_backend, start, tick,
+    debug_search_query, debug_set_search_query, debug_stats, debug_text_input_center,
+    debug_worker_smoke, debug_worker_status, negotiate_backend, register_font_bytes, start, tick,
 };
 
 /// 视口逻辑宽(dp;桌面三栏 Workbench 布局)。

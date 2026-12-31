@@ -20,8 +20,84 @@ pub const OHOS_WINDOW_MANAGER_EXT: &str = "harmonyos.pc.window_manager";
 pub const OHOS_WINDOW_DECOR_EXT: &str = "harmonyos.pc.window_decor";
 /// `OH_UdmfData_*` / `OH_Uds*` 扩展标识（懒加载 `libudmf.so`，核心 API 12+ / FileUri API 13+）。
 pub const OHOS_UDMF_EXT: &str = "harmonyos.pc.udmf";
-/// `OH_Pasteboard_*` 扩展标识（懒加载 `libpasteboard.so`，`PENDING-HARDWARE-OHOS`）。
+/// `OH_Pasteboard_*` 扩展标识（懒加载 `libpasteboard.so`，API 13+）。
 pub const OHOS_PASTEBOARD_EXT: &str = "harmonyos.pasteboard";
+
+/// Pure-safe host/test pasteboard bridge mirroring `OhosNodeContentBridge` (`SPEC-V5-05-R3`).
+pub trait OhosClipboardBridge: Send + Sync {
+    /// Read rich clipboard payload from system pasteboard.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] on missing permission/service or
+    /// [`FormaError::InvalidOperation`] on malformed payloads.
+    fn read_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError>;
+
+    /// Write validated rich clipboard payload to system pasteboard.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if unsupported or denied, or
+    /// [`FormaError::InvalidOperation`] on invalid payloads or OS error.
+    fn write_payload(&self, payload: &forma_kernel::ClipboardPayload) -> Result<(), FormaError>;
+}
+
+/// Map HarmonyOS `OH_Pasteboard` error codes honestly (`201`/`801` -> `CapabilityDenied`).
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn map_pasteboard_err_code(rc: i32, op: &str) -> FormaError {
+    match rc {
+        // ERR_PERMISSION_ERROR = 201, ERR_DEVICE_NOT_SUPPORTED = 801 (oh_pasteboard_err_code.h).
+        201 | 801 => capability_denied(OHOS_PASTEBOARD_EXT, format!("{op} denied rc={rc}")),
+        _ => FormaError::InvalidOperation {
+            reason: format!("{op} failed rc={rc}"),
+        },
+    }
+}
+
+/// Co-resident `(plain_text, html, file_uris)` extracted from UDMF records.
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) type DecodedUdmfFields = (Option<String>, Option<String>, Vec<String>);
+
+/// Collect plain text, HTML, and file URIs from UDMF records without early `continue`,
+/// preserving co-resident representations and capping total scanned records at `uri_cap + 2`.
+#[cfg_attr(
+    not(any(all(target_os = "linux", target_env = "ohos"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn collect_udmf_records<R: Copy>(
+    records: &[R],
+    uri_cap: usize,
+    mut read_plain: impl FnMut(R) -> Result<Option<String>, FormaError>,
+    mut read_html: impl FnMut(R) -> Result<Option<String>, FormaError>,
+    mut read_uri: impl FnMut(R) -> Result<Option<String>, FormaError>,
+) -> Result<DecodedUdmfFields, FormaError> {
+    let limit = records.len().min(uri_cap.saturating_add(2));
+    let mut out_text: Option<String> = None;
+    let mut out_html: Option<String> = None;
+    let mut out_uris: Vec<String> = Vec::new();
+    for &rec in &records[..limit] {
+        if out_text.is_none()
+            && let Some(text) = read_plain(rec)?
+        {
+            out_text = Some(text);
+        }
+        if out_html.is_none()
+            && let Some(html) = read_html(rec)?
+        {
+            out_html = Some(html);
+        }
+        if out_uris.len() < uri_cap
+            && let Some(uri) = read_uri(rec)?
+        {
+            out_uris.push(uri);
+        }
+    }
+    Ok((out_text, out_html, out_uris))
+}
 
 /// 校验当前设备形态是否允许 UDMF 跨窗口拖放（仅 `Pc2In1` 支持，`Mobile` 诚实拒绝）。
 ///
@@ -39,13 +115,20 @@ pub fn validate_udmf_drag_allowed(
     Ok(())
 }
 
-/// 读取 HarmonyOS 剪贴板富载荷（非 OHOS 或缺乏 `libpasteboard.so` 时诚实返回 `CapabilityDenied`）。
+/// Read HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
 ///
 /// # Errors
-/// 目标/符号不可用时返回 [`FormaError::CapabilityDenied`]。
-pub fn read_pasteboard_payload(
+/// Returns [`FormaError::CapabilityDenied`] when detached off-OHOS, missing
+/// `ohos.permission.READ_PASTEBOARD` (`rc=201`), or when `libpasteboard.so` is unavailable.
+pub fn read_pasteboard_payload_with(
     _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+    bridge: Option<&dyn OhosClipboardBridge>,
 ) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    if let Some(b) = bridge {
+        let payload = b.read_payload()?;
+        crate::common::drag_drop::validate_platform_clipboard_payload(&payload)?;
+        return Ok(payload);
+    }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
     {
         crate::harmonyos::ffi::ohos_read_pasteboard_payload()
@@ -56,21 +139,38 @@ pub fn read_pasteboard_payload(
     }
 }
 
-/// 写入 HarmonyOS 剪贴板富载荷（拒绝不支持的 `html`/`image_rgba` 或缺失 `libpasteboard.so`）。
+/// 读取 HarmonyOS 剪贴板富载荷（非 OHOS 或缺乏 `libpasteboard.so` 时诚实返回 `CapabilityDenied`）。
 ///
 /// # Errors
-/// 载荷非法返回 [`FormaError::InvalidOperation`]；
-/// 目标/符号/表示不可用返回 [`FormaError::CapabilityDenied`]。
-pub fn write_pasteboard_payload(
+/// 目标/符号不可用时返回 [`FormaError::CapabilityDenied`]。
+pub fn read_pasteboard_payload(
+    form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+    read_pasteboard_payload_with(form_factor, None)
+}
+
+/// Write HarmonyOS clipboard payload using an optional injected [`OhosClipboardBridge`].
+///
+/// Supports plain text, API 12 HTML (`OH_UdsHtml`), and API 13+ file URIs (`OH_UdsFileUri`);
+/// `image_rgba` remains honestly denied until `OH_PixelmapNative` conversion is bridged.
+///
+/// # Errors
+/// Invalid/NUL/oversized payloads return [`FormaError::InvalidOperation`];
+/// `image_rgba`, missing symbols, or off-OHOS detached calls return [`FormaError::CapabilityDenied`].
+pub fn write_pasteboard_payload_with(
     _form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
     payload: &forma_kernel::ClipboardPayload,
+    bridge: Option<&dyn OhosClipboardBridge>,
 ) -> Result<(), FormaError> {
-    payload.validate()?;
-    if payload.html.is_some() || payload.image_rgba.is_some() {
+    crate::common::drag_drop::validate_platform_clipboard_payload(payload)?;
+    if payload.image_rgba.is_some() {
         return Err(capability_denied(
             OHOS_PASTEBOARD_EXT,
-            "OH_UdsHtml/OH_UdsPixelMap symbols pending DevEco API 13+ verification",
+            "OH_UdsPixelMap requires OH_PixelmapNative bridge",
         ));
+    }
+    if let Some(b) = bridge {
+        return b.write_payload(payload);
     }
     #[cfg(all(target_os = "linux", target_env = "ohos"))]
     {
@@ -80,6 +180,18 @@ pub fn write_pasteboard_payload(
     {
         Err(capability_denied(OHOS_PASTEBOARD_EXT, NON_OHOS_REASON))
     }
+}
+
+/// 写入 HarmonyOS 剪贴板富载荷（拒绝不支持的 `image_rgba` 或缺失 `libpasteboard.so`）。
+///
+/// # Errors
+/// 载荷非法返回 [`FormaError::InvalidOperation`]；
+/// 目标/符号/表示不可用返回 [`FormaError::CapabilityDenied`]。
+pub fn write_pasteboard_payload(
+    form_factor: crate::harmonyos::framebuffer::HarmonyFormFactor,
+    payload: &forma_kernel::ClipboardPayload,
+) -> Result<(), FormaError> {
+    write_pasteboard_payload_with(form_factor, payload, None)
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "ohos")))]
@@ -190,5 +302,164 @@ pub fn udmf_roundtrip_probe(payload: &UdmfDropPayload) -> Result<UdmfDropPayload
     {
         let _ = payload;
         Err(capability_denied(OHOS_UDMF_EXT, NON_OHOS_REASON))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Mutex;
+
+    use forma_kernel::{
+        ClipboardPayload, FormaError, ImageBuffer, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_FILE_URIS,
+    };
+
+    use super::*;
+    use crate::harmonyos::HarmonyFormFactor;
+
+    struct MockOhosClipboard {
+        stored: Mutex<ClipboardPayload>,
+    }
+
+    impl MockOhosClipboard {
+        fn new() -> Self {
+            Self {
+                stored: Mutex::new(ClipboardPayload::default()),
+            }
+        }
+    }
+
+    impl OhosClipboardBridge for MockOhosClipboard {
+        fn read_payload(&self) -> Result<ClipboardPayload, FormaError> {
+            Ok(self
+                .stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone())
+        }
+
+        fn write_payload(&self, payload: &ClipboardPayload) -> Result<(), FormaError> {
+            *self
+                .stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = payload.clone();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ohos_clipboard_bridge_roundtrips_plain_html_and_uris() {
+        let mock = MockOhosClipboard::new();
+        let payload = ClipboardPayload {
+            plain_text: Some("hello ohos".to_owned()),
+            html: Some("<b>hello ohos</b>".to_owned()),
+            image_rgba: None,
+            file_uris: vec!["file://media/a.txt".to_owned()],
+        };
+        write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &payload, Some(&mock)).unwrap();
+        let read = read_pasteboard_payload_with(HarmonyFormFactor::Mobile, Some(&mock)).unwrap();
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn ohos_clipboard_validates_and_denies_image_and_unattached() {
+        let mock = MockOhosClipboard::new();
+        // Unattached non-OHOS stays honest CapabilityDenied.
+        assert!(matches!(
+            read_pasteboard_payload_with(HarmonyFormFactor::Mobile, None),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        let img = ClipboardPayload {
+            plain_text: None,
+            html: None,
+            image_rgba: Some(ImageBuffer::new(1, 1, vec![255, 0, 0, 255])),
+            file_uris: Vec::new(),
+        };
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &img, Some(&mock)),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        // NUL in plain_text/html and control chars in file_uris + oversized payloads rejected.
+        let nul_plain = ClipboardPayload::from_plain_text("bad\0text");
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &nul_plain, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let nul_html = ClipboardPayload {
+            html: Some("<p>\0</p>".to_owned()),
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &nul_html, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let bad_uri = ClipboardPayload {
+            file_uris: vec!["file:///tmp/bad\nuri".to_owned()],
+            ..ClipboardPayload::default()
+        };
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &bad_uri, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let huge = ClipboardPayload::from_plain_text("x".repeat(MAX_CLIPBOARD_BYTES + 1));
+        assert!(matches!(
+            write_pasteboard_payload_with(HarmonyFormFactor::Mobile, &huge, Some(&mock)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn ohos_pasteboard_err_codes_map_permission_honestly() {
+        assert!(matches!(
+            map_pasteboard_err_code(201, "OH_Pasteboard_GetData"),
+            FormaError::CapabilityDenied { .. }
+        ));
+        assert!(matches!(
+            map_pasteboard_err_code(801, "OH_Pasteboard_GetData"),
+            FormaError::CapabilityDenied { .. }
+        ));
+        for rc in [401, 12_900_000, 12_900_003, 12_900_010] {
+            assert!(matches!(
+                map_pasteboard_err_code(rc, "OH_Pasteboard_GetData"),
+                FormaError::InvalidOperation { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn ohos_udmf_collect_records_preserves_coresident_and_512_uris_plus_text_html() {
+        // Single record carrying all 3 co-resident representations must not skip HTML/URI.
+        let (pt, html, uris) = collect_udmf_records(
+            &[0usize],
+            MAX_CLIPBOARD_FILE_URIS,
+            |_| Ok(Some("plain".to_owned())),
+            |_| Ok(Some("<i>html</i>".to_owned())),
+            |_| Ok(Some("file://media/one".to_owned())),
+        )
+        .unwrap();
+        assert_eq!(pt.as_deref(), Some("plain"));
+        assert_eq!(html.as_deref(), Some("<i>html</i>"));
+        assert_eq!(uris, vec!["file://media/one".to_owned()]);
+
+        // 512 separate URI records + 1 plain text + 1 HTML record (514 total) + 1 overflow URI.
+        let total = MAX_CLIPBOARD_FILE_URIS + 3;
+        let indices: Vec<usize> = (0..total).collect();
+        let (pt2, html2, uris2) = collect_udmf_records(
+            &indices,
+            MAX_CLIPBOARD_FILE_URIS,
+            |i| Ok((i == 0).then(|| "t".to_owned())),
+            |i| Ok((i == 1).then(|| "<b>h</b>".to_owned())),
+            |i| Ok((i >= 2).then(|| format!("file://media/{i}"))),
+        )
+        .unwrap();
+        assert_eq!(pt2.as_deref(), Some("t"));
+        assert_eq!(html2.as_deref(), Some("<b>h</b>"));
+        assert_eq!(uris2.len(), MAX_CLIPBOARD_FILE_URIS);
+        assert_eq!(uris2[0], "file://media/2");
+        assert_eq!(
+            uris2[MAX_CLIPBOARD_FILE_URIS - 1],
+            format!("file://media/{}", MAX_CLIPBOARD_FILE_URIS + 1)
+        );
     }
 }

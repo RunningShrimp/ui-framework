@@ -50,24 +50,8 @@ type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
 type JsValueClosure = Closure<dyn FnMut(wasm_bindgen::JsValue)>;
 type ListenerEntry = (EventTarget, &'static str, EventClosure);
 
-/// 共享事件队列(闭包写入,宿主经 `take_*` 排空)。
-#[derive(Default)]
-struct Queues {
-    /// 壳层事件(尺寸/焦点/重绘/关闭/IME)。
-    events: Vec<ShellEvent>,
-    /// 引擎输入(指针/键/滚轮)。
-    inputs: Vec<EngineInput>,
-    /// 无损扩展引擎输入队列（多模态指针/取消/双轴滚动/修饰键，`SPEC-V4-04-R1`）。
-    extended_inputs: Vec<forma_runtime::ExtendedEngineInput>,
-    /// 逐事件保留的指针按键快照（防止同帧多次事件互相覆盖）。
-    pointer_buttons: Vec<(EventType, PointerButton, f64, f64)>,
-    /// 逐事件保留的键盘修饰键快照。
-    key_modifiers: Vec<(EventType, Option<Key>, KeyModifiers)>,
-    /// 多指触控批次队列（上限 10 点）。
-    touches: Vec<TouchBatch>,
-    /// 环境偏好变更队列（`matchMedia` 事件驱动,FIFO 有界）。
-    env_events: Vec<WebEnvironmentEvent>,
-}
+/// 共享事件队列(闭包写入,宿主经 `drain_frame_events` 原子排空)。
+type Queues = crate::web::WebEventQueues;
 
 /// Web 表面状态。
 pub struct WebSurface {
@@ -122,6 +106,7 @@ impl WebSurface {
     /// # Errors
     /// 画布不存在/上下文初始化失败/事件注册失败 → [`FormaError::InvalidOperation`]。
     pub fn attach(canvas_id: &str) -> Result<Self, FormaError> {
+        crate::install_system_locale_provider();
         let window = web_sys::window().ok_or_else(|| invalid("window 不可用"))?;
         let document = window
             .document()
@@ -903,7 +888,16 @@ impl WebSurface {
         let _ = self.ime_input.focus();
     }
 
+    /// Atomically drains every Web queue for one frame (`SPEC-V5-04-R3`, `IC-10`).
+    pub fn drain_frame_events(&mut self) -> crate::web::WebEventBatch {
+        let drag_drop = self.clip_dnd.borrow_mut().drain_drag_drop_events();
+        self.queues.borrow_mut().drain_all(drag_drop)
+    }
+
     /// 排空自上次调用以来的引擎输入。
+    #[deprecated(
+        note = "use drain_frame_events() so shell, matchMedia, extended, and drag-drop queues are never bypassed"
+    )]
     pub fn take_inputs(&mut self) -> Vec<EngineInput> {
         std::mem::take(&mut self.queues.borrow_mut().inputs)
     }

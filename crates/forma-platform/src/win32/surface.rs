@@ -49,6 +49,7 @@ pub struct Win32Surface {
     core: SurfaceCore<isize>,
     open_windows: BTreeMap<u64, isize>,
     vsync: Win32VsyncDriver,
+    last_vsync_ns: Option<u64>,
     bgra: Vec<u8>,
     ime: crate::ImeBridgeState,
     ime_states: BTreeMap<u64, WindowImeState>,
@@ -88,6 +89,7 @@ impl Default for Win32Surface {
                 crate::DEFAULT_VSYNC_REFRESH_HZ,
                 crate::VsyncFallbackReason::DisplayHandleUnavailable,
             ),
+            last_vsync_ns: None,
             bgra: Vec::new(),
             ime: crate::ImeBridgeState::default(),
             ime_states: BTreeMap::new(),
@@ -202,6 +204,7 @@ impl Win32Surface {
     }
     /// 初始化 Win32 后端(首次调用注册窗口类)。
     pub fn new() -> Result<Self, FormaError> {
+        crate::install_system_locale_provider();
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
         let mut surface = Self::default();
         surface.vsync = Win32VsyncDriver::new();
@@ -217,6 +220,12 @@ impl Win32Surface {
     /// 返回 Win32 VSync 驱动可变引用（`SPEC-V4-01-R4`）。
     pub fn vsync_driver_mut(&mut self) -> &mut Win32VsyncDriver {
         &mut self.vsync
+    }
+
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
     }
 
     /// 查询当前 Windows 系统应用主题是否为深色模式(`AppsUseLightTheme == 0`,失败回退 `false`)。
@@ -767,7 +776,14 @@ impl Surface for Win32Surface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
         self.drain_shell_removals();
+        // Strictly non-blocking: `Win32VsyncDriver::request_next_tick` calls blocking `DwmFlush`,
+        // so it must NEVER run inside `poll()` (only after CPU `present_bgra`).
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
         self.pump_os();
         self.core.drain_events()
     }
@@ -820,6 +836,7 @@ impl Surface for Win32Surface {
     fn capabilities(&self) -> PlatformCapabilities {
         crate::win32::decode::win32_shell_capabilities(
             !self.tray_items.is_empty(),
+            ffi::win32_toast_available(),
             cfg!(feature = "gpu"),
         )
     }
@@ -893,7 +910,8 @@ impl crate::shell::OsShell for Win32Surface {
         let hwnd = self.core.open_handle(first_id, "Win32")?;
         let id = self.next_shell_id;
         self.next_shell_id = self.next_shell_id.saturating_add(1);
-        let uid = (id & 0xFFFF_FFFF) as u32;
+        // `NOTIFYICON_VERSION_4` delivers `uID` in `HIWORD(lparam)` (16-bit max 65,535 active IDs).
+        let uid = (id & 0xFFFF) as u32;
         ffi::create_tray_icon(hwnd, uid, &spec.tooltip)?;
         self.tray_items.insert(id, (hwnd, uid));
         Ok(crate::shell::TrayHandle::new(
@@ -916,6 +934,9 @@ impl crate::shell::OsShell for Win32Surface {
         spec: &crate::shell::GlobalHotkeySpec,
     ) -> Result<crate::shell::GlobalHotkeyHandle, FormaError> {
         spec.validate()?;
+        // Note: when no window is open (`hwnd == 0`), Windows delivers `WM_HOTKEY` as a thread
+        // message (`msg.hwnd == null`); `ffi::pump()` dispatches via `DispatchMessageW`, so
+        // `hwnd = 0` hotkeys are only delivered through `wnd_proc` once an owner window exists.
         let hwnd = self
             .first_open_window()
             .and_then(|w| self.handle(w))
@@ -968,10 +989,13 @@ impl crate::shell::OsShell for Win32Surface {
         spec: &crate::shell::NotificationSpec,
     ) -> Result<(), FormaError> {
         spec.validate()?;
-        let Some((&(hwnd, uid))) = self.tray_items.values().next() else {
+        if ffi::send_toast_notification(spec).is_ok() {
+            return Ok(());
+        }
+        let Some(&(hwnd, uid)) = self.tray_items.values().next() else {
             return Err(forma_runtime::capability_denied(
                 "notifications",
-                "Win32 balloon notification requires an active tray item",
+                "WinRT Toast failed and no active tray item exists for balloon fallback",
             ));
         };
         ffi::send_balloon_notification(
@@ -982,6 +1006,48 @@ impl crate::shell::OsShell for Win32Surface {
             &spec.body,
             spec.silent,
         )
+    }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let _hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::start_drag(payload)
+    }
+}
+
+impl Win32Surface {
+    /// Non-blocking outbound COM DnD probe for `tests/win32_clipboard.rs` (`SPEC-V5-06-R4`).
+    #[doc(hidden)]
+    pub fn probe_outbound_drag_object(
+        &self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<bool, FormaError> {
+        ffi::probe_outbound_drag_object(payload)
+    }
+    /// Register popup context menu items (`(command_id, label)`) for an active tray item.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `handle_id` is unknown.
+    pub fn set_tray_menu(
+        &mut self,
+        handle_id: u64,
+        items: Vec<(u32, String)>,
+    ) -> Result<(), FormaError> {
+        let Some(&(hwnd, uid)) = self.tray_items.get(&handle_id) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unknown Win32 tray handle {handle_id}"),
+            });
+        };
+        ffi::set_tray_menu(hwnd, uid, items);
+        Ok(())
+    }
+
+    /// Take queued tray activation and context-menu command events.
+    pub fn take_tray_events(&mut self) -> Vec<crate::win32::decode::Win32TrayEvent> {
+        ffi::drain_tray_events()
     }
 }
 
@@ -1142,6 +1208,12 @@ impl PresentTarget for Win32Surface {
         convert_rgba_to_bgra_opaque(&pixels.rgba, &mut self.bgra);
         ffi::present_bgra(target.handle, &self.bgra, pixels.width, pixels.height)
             .map_err(|reason| FormaError::InvalidOperation { reason })?;
+        // Pace ONLY the CPU `present_bgra` path with `DwmFlush`; vsynced `wgpu` `SceneDirect`
+        // `Fifo` present already blocks on swapchain VBlank (calling `DwmFlush` there risks 60->30 FPS).
+        {
+            use crate::VsyncDriver;
+            self.vsync_driver_mut().request_next_tick();
+        }
         Ok(PresentOutcome::PresentedFull)
     }
 }
@@ -1864,5 +1936,13 @@ mod tests {
 
         let driver = Win32VsyncDriver::new();
         assert!(driver.target_refresh_hz().is_finite() && driver.target_refresh_hz() > 0.0);
+    }
+
+    #[test]
+    fn surface_poll_drives_vsync_driver_mut_without_blocking() {
+        let mut surface = Win32Surface::new().expect("win32 surface init");
+        let _ = surface.poll();
+        let ts = surface.last_vsync_ns();
+        assert!(ts.is_none_or(|v| v > 0));
     }
 }

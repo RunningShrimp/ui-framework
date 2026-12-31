@@ -19,7 +19,17 @@ pub const MAX_DBUS_DEPTH: usize = 32;
 pub const DBUS_FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
 
 const DBUS_MAX_SIGNATURE_BYTES: usize = 255;
-#[cfg(all(unix, not(target_env = "ohos"), feature = "linux-atspi"))]
+#[cfg(any(
+    all(
+        unix,
+        not(target_env = "ohos"),
+        any(
+            feature = "linux-atspi",
+            all(target_os = "linux", feature = "linux-portal")
+        )
+    ),
+    test
+))]
 const DBUS_MAX_BUS_NAME_BYTES: usize = 255;
 
 pub(super) fn invalid_op(reason: impl Into<String>) -> FormaError {
@@ -264,6 +274,32 @@ impl DbusMessage {
             sender: None,
             signature: "s".to_owned(),
             body: vec![DbusValue::String(message.into())],
+        }
+    }
+
+    /// Constructs a `SIGNAL` message (`destination = None`, `reply_serial = None`).
+    #[must_use]
+    pub fn signal(
+        serial: u32,
+        path: impl Into<String>,
+        interface: impl Into<String>,
+        member: impl Into<String>,
+        signature: impl Into<String>,
+        body: Vec<DbusValue>,
+    ) -> Self {
+        Self {
+            msg_type: DbusMessageType::Signal,
+            flags: 0,
+            serial,
+            path: Some(path.into()),
+            interface: Some(interface.into()),
+            member: Some(member.into()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: None,
+            signature: signature.into(),
+            body,
         }
     }
 
@@ -634,7 +670,17 @@ pub(crate) fn is_valid_object_path(path: &str) -> bool {
     true
 }
 
-#[cfg(all(unix, not(target_env = "ohos"), feature = "linux-atspi"))]
+#[cfg(any(
+    all(
+        unix,
+        not(target_env = "ohos"),
+        any(
+            feature = "linux-atspi",
+            all(target_os = "linux", feature = "linux-portal")
+        )
+    ),
+    test
+))]
 pub(crate) fn is_valid_bus_name(name: &str) -> bool {
     if name.is_empty() || name.len() > DBUS_MAX_BUS_NAME_BYTES || !name.contains('.') {
         return false;
@@ -1614,12 +1660,52 @@ pub(in crate::linux) mod transport {
         }
     }
 
+    fn clamp_timeout(
+        stream: &UnixStream,
+        deadline: Instant,
+        max_io: Duration,
+        is_write: bool,
+        ext: &'static str,
+    ) -> Result<(), FormaError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(capability_denied(ext, "D-Bus deadline expired"));
+        }
+        // Floor at 1us so Linux SO_{RCV,SND}TIMEO never receives {0, 0} (infinite block).
+        let timeout = remaining.min(max_io).max(Duration::from_micros(1));
+        if is_write {
+            stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|e| capability_denied(ext, format!("set_write_timeout failed: {e}")))
+        } else {
+            stream
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| capability_denied(ext, format!("set_read_timeout failed: {e}")))
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(in crate::linux) fn clamp_socket_timeouts(
+        stream: &UnixStream,
+        deadline: Instant,
+        max_io: Duration,
+        ext: &'static str,
+    ) -> Result<(), FormaError> {
+        clamp_timeout(stream, deadline, max_io, false, ext)?;
+        clamp_timeout(stream, deadline, max_io, true, ext)
+    }
+
     pub(in crate::linux) fn write_all_until(
         stream: &mut UnixStream,
         mut data: &[u8],
         deadline: Instant,
         ext: &'static str,
     ) -> Result<(), FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, true, ext)?;
         while !data.is_empty() {
             match stream.write(data) {
                 Ok(0) => {
@@ -1631,6 +1717,7 @@ pub(in crate::linux) mod transport {
                     if Instant::now() >= deadline {
                         return Err(capability_denied(ext, "D-Bus write timed out"));
                     }
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, true, ext)?;
                 }
                 Err(e) => {
                     return Err(capability_denied(ext, format!("D-Bus write failed: {e}")));
@@ -1645,6 +1732,7 @@ pub(in crate::linux) mod transport {
         deadline: Instant,
         ext: &'static str,
     ) -> Result<String, FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
         let mut line = Vec::with_capacity(64);
         // Read strictly one byte at a time so pipelined binary frame bytes after OK\r\n are never buffered away.
         let mut byte = [0u8; 1];
@@ -1673,6 +1761,7 @@ pub(in crate::linux) mod transport {
                     if Instant::now() >= deadline {
                         return Err(capability_denied(ext, "D-Bus SASL handshake timed out"));
                     }
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
                 }
                 Err(e) => {
                     return Err(capability_denied(
@@ -1757,6 +1846,7 @@ pub(in crate::linux) mod transport {
         deadline: Instant,
         ext: &'static str,
     ) -> Result<DbusMessage, FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
         loop {
             if Instant::now() >= deadline {
                 return Err(capability_denied(
@@ -1765,7 +1855,9 @@ pub(in crate::linux) mod transport {
                 ));
             }
             match reader.poll_frame(stream) {
-                Ok(None) => continue,
+                Ok(None) => {
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
+                }
                 Ok(Some(msg)) => {
                     if matches!(
                         msg.msg_type,
@@ -1792,7 +1884,17 @@ pub(in crate::linux) mod transport {
         }
     }
 
-    #[cfg_attr(not(feature = "linux-atspi"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "linux-atspi",
+            all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            )
+        )),
+        allow(dead_code)
+    )]
     pub(in crate::linux) fn write_frame_worker(stream: &mut UnixStream, bytes: &[u8]) -> bool {
         let mut remaining = bytes;
         let deadline = Instant::now() + WORKER_WRITE_TIMEOUT;
@@ -1810,5 +1912,38 @@ pub(in crate::linux) mod transport {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn dbus_signal_roundtrip_encodes_and_decodes() {
+        let msg = DbusMessage::signal(
+            7,
+            "/MenuBar",
+            "com.canonical.dbusmenu",
+            "LayoutUpdated",
+            "ui",
+            vec![DbusValue::Uint32(3), DbusValue::Int32(0)],
+        );
+        let bytes = msg.encode().unwrap();
+        let decoded = DbusMessage::decode(&bytes).unwrap();
+        assert_eq!(decoded.msg_type, DbusMessageType::Signal);
+        assert_eq!(decoded.serial, 7);
+        assert_eq!(decoded.path.as_deref(), Some("/MenuBar"));
+        assert_eq!(decoded.interface.as_deref(), Some("com.canonical.dbusmenu"));
+        assert_eq!(decoded.member.as_deref(), Some("LayoutUpdated"));
+        assert_eq!(decoded.reply_serial, None);
+        assert_eq!(decoded.destination, None);
+        assert_eq!(decoded.signature, "ui");
+        assert_eq!(
+            decoded.body,
+            vec![DbusValue::Uint32(3), DbusValue::Int32(0)]
+        );
     }
 }

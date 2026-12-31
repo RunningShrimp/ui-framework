@@ -27,8 +27,12 @@ pub use world::{
     LayoutDirection, StyleTable, add_root_inset_padding, run_layout, run_layout_with_direction,
     run_layout_with_text, run_layout_with_text_dpr, run_layout_with_text_dpr_dir,
 };
-// re-export 视口尺寸类型:运行时层(forma-runtime)不直依 taffy,经本 crate 取类型。
+// re-export 视口尺寸与网格布局类型:运行时层(forma-runtime)不直依 taffy,经本 crate 取类型。
+pub use taffy::style_helpers::{
+    FromFr, FromLength, FromPercent, TaffyAuto, TaffyMaxContent, TaffyMinContent,
+};
 pub use taffy::{
-    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, Layout,
-    LengthPercentage, LengthPercentageAuto, Overflow, Point, Position, Rect, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, GridAutoFlow, GridTemplateComponent,
+    JustifyContent, Layout, LengthPercentage, LengthPercentageAuto, Overflow, Point, Position,
+    Rect, Size, Style, TrackSizingFunction,
 };

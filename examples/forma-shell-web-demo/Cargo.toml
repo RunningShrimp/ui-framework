@@ -15,6 +15,12 @@ name = "explorer"
 crate-type = ["cdylib"]
 test = true
 
+[[example]]
+name = "web_slim_probe"
+path = "examples/web_slim_probe.rs"
+crate-type = ["cdylib"]
+required-features = ["web-slim-probe"]
+
 [dependencies]
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
@@ -23,11 +29,13 @@ forma-platform = { path = "../../crates/forma-platform", default-features = fals
 forma-render = { path = "../../crates/forma-render", default-features = false, features = ["vello-cpu"] }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
-forma-workbench = { path = "../forma-workbench", default-features = false }
+forma-workbench = { path = "../forma-workbench", default-features = false, optional = true }
 
 [features]
-default = []
-embedded-latin-font = ["forma-workbench/embedded-latin-font"]
+default = ["workbench"]
+workbench = ["dep:forma-workbench"]
+embedded-latin-font = ["forma-workbench?/embedded-latin-font"]
+web-slim-probe = ["forma-platform/web-slim", "forma-platform/cpu"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

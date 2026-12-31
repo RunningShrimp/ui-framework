@@ -1940,7 +1940,9 @@ pub(super) fn apply_mime_bytes_to_payload(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WaylandClipboardState {
     last_input_serial: u32,
+    last_drag_serial: Option<u32>,
     outgoing: Option<EncodedClipboard>,
+    outgoing_drag: Option<EncodedClipboard>,
     cached_payload: Option<forma_kernel::ClipboardPayload>,
 }
 
@@ -1953,7 +1955,9 @@ impl WaylandClipboardState {
     pub(super) const fn new() -> Self {
         Self {
             last_input_serial: 0,
+            last_drag_serial: None,
             outgoing: None,
+            outgoing_drag: None,
             cached_payload: None,
         }
     }
@@ -1965,6 +1969,24 @@ impl WaylandClipboardState {
 
     pub(super) fn set_last_input_serial(&mut self, serial: u32) {
         self.last_input_serial = serial;
+    }
+
+    #[must_use]
+    pub(super) const fn last_drag_serial(&self) -> Option<u32> {
+        self.last_drag_serial
+    }
+
+    pub(super) fn set_last_drag_serial(&mut self, serial: Option<u32>) {
+        self.last_drag_serial = serial;
+    }
+
+    #[must_use]
+    pub(super) fn outgoing_drag_encoded(&self) -> Option<&EncodedClipboard> {
+        self.outgoing_drag.as_ref()
+    }
+
+    pub(super) fn set_outgoing_drag_encoded(&mut self, encoded: Option<EncodedClipboard>) {
+        self.outgoing_drag = encoded;
     }
 
     #[must_use]

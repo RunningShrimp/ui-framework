@@ -14,13 +14,16 @@
 pub mod aria_mirror;
 pub mod clipboard_dnd;
 pub mod fuic_host;
-#[cfg(any(target_arch = "wasm32", test))]
 pub mod hybrid;
 pub mod mapping;
 pub mod navigation;
+pub mod scene_gpu;
 
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
+
+#[cfg(target_arch = "wasm32")]
+pub mod worker;
 
 #[cfg(target_arch = "wasm32")]
 pub mod web_surface;
@@ -28,10 +31,12 @@ pub mod web_surface;
 #[cfg(target_arch = "wasm32")]
 pub use canvas::{CanvasTarget, WebGpuCanvasTarget};
 
-#[cfg(target_arch = "wasm32")]
-pub use fuic_host::{drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host};
+#[cfg(all(target_arch = "wasm32", feature = "fuic-wasm-exports"))]
+pub use fuic_host::{
+    check_write_guard, drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host,
+};
 
-#[cfg(all(target_arch = "wasm32", feature = "cpu"))]
+#[cfg(all(target_arch = "wasm32", feature = "cpu", feature = "fuic-wasm-exports"))]
 pub use fuic_host::{
     attach_fuic_canvas, dispatch_fuic_key, dispatch_fuic_pointer, register_fuic_font,
     render_fuic_frame,
@@ -47,7 +52,127 @@ pub use navigation::{WebNavigationHost, normalize_route};
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；Binaryen `version_134.a` `wasm-opt -Oz` 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 实测 `opt_wasm + js` gzip-9 = `1,250,620 B`，`~1.19 MiB`）。
+/// Owned snapshot of all Web queues drained atomically for a single frame (`SPEC-V5-04-R3`, `IC-10`).
+#[derive(Clone, Debug, Default)]
+pub struct WebEventBatch {
+    /// Shell lifecycle/window/IME events.
+    pub shell_events: Vec<forma_runtime::ShellEvent>,
+    /// `matchMedia` environment preference change events.
+    pub env_events: Vec<WebEnvironmentEvent>,
+    /// Legacy engine inputs (pointer/key/wheel).
+    pub inputs: Vec<forma_runtime::EngineInput>,
+    /// Lossless extended engine inputs (pointercancel/touch/2D scroll/stylus).
+    pub extended_inputs: Vec<forma_runtime::ExtendedEngineInput>,
+    /// Per-event pointer button snapshots.
+    pub pointer_buttons: Vec<(
+        forma_kernel::EventType,
+        forma_kernel::PointerButton,
+        f64,
+        f64,
+    )>,
+    /// Per-event key modifier snapshots.
+    pub key_modifiers: Vec<(
+        forma_kernel::EventType,
+        Option<forma_kernel::Key>,
+        forma_kernel::KeyModifiers,
+    )>,
+    /// Multi-touch batches (up to 10 points).
+    pub touches: Vec<forma_kernel::TouchBatch>,
+    /// Cross-app drag-drop events.
+    pub drag_drop_events: Vec<forma_kernel::DragDropEvent>,
+}
+
+impl WebEventBatch {
+    /// Returns `true` iff every queue in this frame batch is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.shell_events.is_empty()
+            && self.env_events.is_empty()
+            && self.inputs.is_empty()
+            && self.extended_inputs.is_empty()
+            && self.pointer_buttons.is_empty()
+            && self.key_modifiers.is_empty()
+            && self.touches.is_empty()
+            && self.drag_drop_events.is_empty()
+    }
+}
+
+/// Shared Web event queues drained atomically via [`WebEventQueues::drain_all`].
+#[derive(Default)]
+pub struct WebEventQueues {
+    pub(crate) events: Vec<forma_runtime::ShellEvent>,
+    pub(crate) env_events: Vec<WebEnvironmentEvent>,
+    pub(crate) inputs: Vec<forma_runtime::EngineInput>,
+    pub(crate) extended_inputs: Vec<forma_runtime::ExtendedEngineInput>,
+    pub(crate) pointer_buttons: Vec<(
+        forma_kernel::EventType,
+        forma_kernel::PointerButton,
+        f64,
+        f64,
+    )>,
+    pub(crate) key_modifiers: Vec<(
+        forma_kernel::EventType,
+        Option<forma_kernel::Key>,
+        forma_kernel::KeyModifiers,
+    )>,
+    pub(crate) touches: Vec<forma_kernel::TouchBatch>,
+}
+
+impl WebEventQueues {
+    /// Atomically drains every queue using `std::mem::take`, preventing partial-drain loss.
+    pub fn drain_all(
+        &mut self,
+        drag_drop_events: Vec<forma_kernel::DragDropEvent>,
+    ) -> WebEventBatch {
+        WebEventBatch {
+            shell_events: std::mem::take(&mut self.events),
+            env_events: std::mem::take(&mut self.env_events),
+            inputs: std::mem::take(&mut self.inputs),
+            extended_inputs: std::mem::take(&mut self.extended_inputs),
+            pointer_buttons: std::mem::take(&mut self.pointer_buttons),
+            key_modifiers: std::mem::take(&mut self.key_modifiers),
+            touches: std::mem::take(&mut self.touches),
+            drag_drop_events,
+        }
+    }
+}
+
+/// Splits a drained [`WebEventBatch`] into legacy inputs (dropping `EventType::Wheel` so
+/// 2D `ExtendedEngineInput::Scroll` never double-scrolls vertically) and non-legacy-duplicated
+/// extended inputs for a single P0–P7 frame tick.
+#[must_use]
+pub fn filter_frame_inputs(
+    batch: &WebEventBatch,
+) -> (
+    Vec<forma_runtime::EngineInput>,
+    Vec<forma_runtime::ExtendedEngineInput>,
+) {
+    let legacy = batch
+        .inputs
+        .iter()
+        .copied()
+        .filter(|input| input.event_type != forma_kernel::EventType::Wheel)
+        .collect();
+    let extended = batch
+        .extended_inputs
+        .iter()
+        .filter(|input| {
+            matches!(
+                input,
+                forma_runtime::ExtendedEngineInput::CancelPointer { .. }
+                    | forma_runtime::ExtendedEngineInput::Touch(_)
+                    | forma_runtime::ExtendedEngineInput::Scroll { .. }
+                    | forma_runtime::ExtendedEngineInput::ImePreedit { .. }
+                    | forma_runtime::ExtendedEngineInput::ImeCommit { .. }
+                    | forma_runtime::ExtendedEngineInput::SemanticAction { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    (legacy, extended)
+}
+
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；分包与 `gzip-9` 预算见 `ADR-026`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
 /// Returns the desktop shell capabilities exposed by the Web backend (none of the native OS
@@ -633,5 +758,149 @@ mod tests {
             ],
         ));
         assert_eq!(provider.recompute_count(), 2);
+    }
+
+    #[test]
+    fn web_event_queues_drain_all_preserves_every_queue_without_loss() {
+        use forma_kernel::{
+            DragDropEvent, EventType, InputSource, Key, KeyModifiers, NodeId, PointerButton,
+            ScrollDelta, ScrollPhase, TouchBatch,
+        };
+        use forma_runtime::{EngineInput, ExtendedEngineInput, Point, ShellEvent, WindowId};
+
+        let mut queues = super::WebEventQueues::default();
+        queues
+            .events
+            .push(ShellEvent::RedrawRequested { id: WindowId(1) });
+        queues
+            .env_events
+            .push(super::WebEnvironmentEvent::ColorSchemeChanged(
+                forma_kernel::ColorScheme::Dark,
+            ));
+        queues.inputs.push(EngineInput {
+            event_type: EventType::PointerDown,
+            source: InputSource::Human,
+            at: Point { x: 10.0, y: 20.0 },
+            delta: 0.0,
+            key: None,
+            shift: false,
+        });
+        queues
+            .extended_inputs
+            .push(ExtendedEngineInput::CancelPointer { pointer_id: 7 });
+        queues
+            .pointer_buttons
+            .push((EventType::PointerDown, PointerButton::Primary, 10.0, 20.0));
+        queues.key_modifiers.push((
+            EventType::KeyDown,
+            Some(Key::Tab),
+            KeyModifiers(KeyModifiers::SHIFT),
+        ));
+        queues.touches.push(TouchBatch::new());
+        let dnd = vec![DragDropEvent::Leave];
+
+        let batch = queues.drain_all(dnd);
+        assert!(!batch.is_empty());
+        assert_eq!(batch.shell_events.len(), 1);
+        assert_eq!(batch.env_events.len(), 1);
+        assert_eq!(batch.inputs.len(), 1);
+        assert_eq!(batch.extended_inputs.len(), 1);
+        assert_eq!(batch.pointer_buttons.len(), 1);
+        assert_eq!(batch.key_modifiers.len(), 1);
+        assert_eq!(batch.touches.len(), 1);
+        assert_eq!(batch.drag_drop_events.len(), 1);
+
+        let empty = queues.drain_all(Vec::new());
+        assert!(empty.is_empty());
+
+        // Verify wheel dedup + 2D scroll preservation + non-legacy extended filtering.
+        let mut mixed = super::WebEventQueues::default();
+        mixed.inputs.push(EngineInput {
+            event_type: EventType::PointerUp,
+            source: InputSource::Human,
+            at: Point { x: 5.0, y: 6.0 },
+            delta: 0.0,
+            key: None,
+            shift: false,
+        });
+        mixed.inputs.push(EngineInput {
+            event_type: EventType::Wheel,
+            source: InputSource::Human,
+            at: Point { x: 12.0, y: 24.0 },
+            delta: 40.0,
+            key: None,
+            shift: false,
+        });
+        mixed.extended_inputs.push(ExtendedEngineInput::Scroll {
+            at: Point { x: 12.0, y: 24.0 },
+            delta: ScrollDelta {
+                dx: 16.0,
+                dy: 40.0,
+                phase: ScrollPhase::Update,
+            },
+            modifiers: forma_kernel::Modifiers::default(),
+            source: InputSource::Human,
+        });
+        mixed.extended_inputs.push(ExtendedEngineInput::Key {
+            key: Some(Key::Enter),
+            key_name: Some("Enter".to_owned()),
+            modifiers: KeyModifiers::default(),
+            pressed: true,
+            source: InputSource::Human,
+        });
+        mixed.extended_inputs.push(ExtendedEngineInput::Pointer {
+            event_type: EventType::PointerUp,
+            button: PointerButton::Primary,
+            at: Point { x: 5.0, y: 6.0 },
+            source: InputSource::Human,
+        });
+        mixed
+            .extended_inputs
+            .push(ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerUp,
+                sample: forma_kernel::PointerSample::default(),
+                modifiers: forma_kernel::Modifiers::default(),
+                source: InputSource::Human,
+            });
+        mixed
+            .extended_inputs
+            .push(ExtendedEngineInput::CancelPointer { pointer_id: 9 });
+        mixed
+            .extended_inputs
+            .push(ExtendedEngineInput::Touch(TouchBatch::new()));
+        mixed.extended_inputs.push(ExtendedEngineInput::ImePreedit {
+            text: "ni".to_owned(),
+            cursor_utf16: 2,
+        });
+        mixed.extended_inputs.push(ExtendedEngineInput::ImeCommit {
+            text: "你".to_owned(),
+        });
+        mixed
+            .extended_inputs
+            .push(ExtendedEngineInput::SemanticAction {
+                node_id: NodeId {
+                    index: 1,
+                    generation: 0,
+                },
+                action: forma_runtime::AxAction::Press,
+            });
+        let mixed_batch = mixed.drain_all(Vec::new());
+        let (legacy, extended) = super::filter_frame_inputs(&mixed_batch);
+        assert_eq!(
+            legacy.len(),
+            1,
+            "EventType::Wheel must be dropped from legacy"
+        );
+        assert_eq!(legacy[0].event_type, EventType::PointerUp);
+        assert_eq!(
+            extended.len(),
+            6,
+            "Scroll, CancelPointer, Touch, ImePreedit, ImeCommit, SemanticAction must be kept; Key/Pointer deduped"
+        );
+        assert!(matches!(
+            extended[0],
+            ExtendedEngineInput::Scroll { delta, .. }
+                if (delta.dx - 16.0).abs() <= f32::EPSILON && (delta.dy - 40.0).abs() <= f32::EPSILON
+        ));
     }
 }

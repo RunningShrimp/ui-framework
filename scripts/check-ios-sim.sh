@@ -9,7 +9,9 @@
 #   3. RUSTFLAGS='-D warnings' cargo check --target aarch64-apple-ios-sim -p forma-platform --features gpu
 #
 # Live simulator mode (--run-sim):
-#   Runs all default checks, optionally runs scripts/check-ios-rquickjs.sh,
+#   Runs all default checks, runs scripts/check-ios-rquickjs.sh (compile/bindgen check
+#   only; in-simulator JS eval and tests/goldens/sim/ + CaptureBackend::Sim are
+#   tracked follow-ups),
 #   builds forma-platform --lib unit tests for aarch64-apple-ios-sim, boots an
 #   available iPhone simulator if not already Booted (with EXIT-trap shutdown),
 #   executes the Rust test binary via `xcrun simctl spawn`, and compiles + runs
@@ -29,7 +31,6 @@ DEFAULT_DEVICE_NAME="iPhone 18 Pro"
 
 RUN_SIM=0
 DEVICE_SELECTOR=""
-SKIP_RQUICKJS=0
 BOOTED_UDID=""
 BOOTED_BY_SCRIPT=0
 TMP_JSON=""
@@ -57,7 +58,6 @@ Options:
   --device <name-or-udid>   Select simulator by exact UDID or exact device name
                             (requires --run-sim; defaults to "iPhone 18 Pro" or first
                             available iPhone simulator)
-  --skip-rquickjs           Skip scripts/check-ios-rquickjs.sh (requires --run-sim)
   -h, --help                Show this help message
 EOF
 }
@@ -97,10 +97,6 @@ while [[ $# -gt 0 ]]; do
       DEVICE_SELECTOR="$2"
       shift 2
       ;;
-    --skip-rquickjs)
-      SKIP_RQUICKJS=1
-      shift
-      ;;
     -h|--help)
       usage
       exit 0
@@ -113,8 +109,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$RUN_SIM" -eq 0 && ( -n "$DEVICE_SELECTOR" || "$SKIP_RQUICKJS" -eq 1 ) ]]; then
-  die "--device and --skip-rquickjs require --run-sim"
+if [[ "$RUN_SIM" -eq 0 && -n "$DEVICE_SELECTOR" ]]; then
+  die "--device requires --run-sim"
 fi
 
 for tool in cargo rustup swift xcrun xcodebuild; do
@@ -180,13 +176,9 @@ if [[ "$RUN_SIM" -eq 0 ]]; then
   exit 0
 fi
 
-# ── 4. rquickjs iOS Simulator check ──
-if [[ "$SKIP_RQUICKJS" -eq 1 ]]; then
-  step "5/${TOTAL_STEPS} skip scripts/check-ios-rquickjs.sh (--skip-rquickjs)"
-else
-  step "5/${TOTAL_STEPS} bash scripts/check-ios-rquickjs.sh"
-  bash "$SCRIPT_DIR/check-ios-rquickjs.sh"
-fi
+# ── 4. rquickjs iOS Simulator check (compile/bindgen check only) ──
+step "5/${TOTAL_STEPS} bash scripts/check-ios-rquickjs.sh"
+bash "$SCRIPT_DIR/check-ios-rquickjs.sh"
 
 # ── 5. Build forma-platform --lib unit test binary ──
 step "6/${TOTAL_STEPS} build forma-platform --lib unit test binary ($TARGET)"

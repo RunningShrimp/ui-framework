@@ -484,6 +484,7 @@ pub(super) struct DispatchState {
     active_dnd_offer: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
     pending_dnd_drop: Option<(wl_data_offer::WlDataOffer, WindowId, Vec<String>, f32, f32)>,
     active_data_source: Option<wl_data_source::WlDataSource>,
+    active_drag_source: Option<wl_data_source::WlDataSource>,
     inflight_clip_reads: Arc<AtomicUsize>,
     inflight_clip_writes: Arc<AtomicUsize>,
     outputs: BTreeMap<u32, wl_output::WlOutput>,
@@ -523,6 +524,7 @@ impl DispatchState {
             active_dnd_offer: None,
             pending_dnd_drop: None,
             active_data_source: None,
+            active_drag_source: None,
             inflight_clip_reads: Arc::new(AtomicUsize::new(0)),
             inflight_clip_writes: Arc::new(AtomicUsize::new(0)),
             outputs: BTreeMap::new(),
@@ -890,6 +892,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                state.clipboard_state.set_last_drag_serial(None);
                 if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
                     if state.last_pointer_window == Some(win_id) {
                         state.last_pointer_window = None;
@@ -916,6 +919,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                 state.clipboard_state.set_last_input_serial(serial);
                 let pressed = matches!(btn_state, wl_pointer::ButtonState::Pressed);
                 if pressed {
+                    state.clipboard_state.set_last_drag_serial(Some(serial));
                     state.last_grab_serial = serial;
                     state.last_grab =
                         state
@@ -926,11 +930,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for DispatchState {
                                 press_x: state.last_pointer_xy.0,
                                 press_y: state.last_pointer_xy.1,
                             });
-                } else if state.last_grab.is_some_and(|g| {
-                    state.last_pointer_window.is_none()
-                        || state.last_pointer_window == Some(g.window_id)
-                }) {
-                    state.last_grab = None;
+                } else {
+                    state.clipboard_state.set_last_drag_serial(None);
+                    if state.last_grab.is_some_and(|g| {
+                        state.last_pointer_window.is_none()
+                            || state.last_pointer_window == Some(g.window_id)
+                    }) {
+                        state.last_grab = None;
+                    }
                 }
                 if let Some(ev) = state
                     .seat_state
@@ -974,8 +981,15 @@ impl Dispatch<wl_touch::WlTouch, ()> for DispatchState {
     ) {
         match event {
             wl_touch::Event::Down {
-                surface, id, x, y, ..
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
             } => {
+                state.clipboard_state.set_last_input_serial(serial);
+                state.clipboard_state.set_last_drag_serial(Some(serial));
                 if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
                     let ev = state.seat_state.on_touch_down(win_id, id, x, y);
                     state.native_events.push(ev);
@@ -987,11 +1001,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for DispatchState {
                 }
             }
             wl_touch::Event::Up { id, .. } => {
+                state.clipboard_state.set_last_drag_serial(None);
                 if let Some(ev) = state.seat_state.on_touch_up(id) {
                     state.native_events.push(ev);
                 }
             }
             wl_touch::Event::Cancel => {
+                state.clipboard_state.set_last_drag_serial(None);
                 state
                     .native_events
                     .extend(state.seat_state.on_touch_cancel());
@@ -1241,8 +1257,22 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DispatchState {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if let Some(encoded) = state.clipboard_state.outgoing_encoded()
-                    && let Some(bytes) = encoded.bytes_for_mime(&mime_type)
+                let is_drag = state
+                    .active_drag_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == proxy.id());
+                let is_clip = state
+                    .active_data_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == proxy.id());
+                let encoded = if is_drag {
+                    state.clipboard_state.outgoing_drag_encoded()
+                } else if is_clip {
+                    state.clipboard_state.outgoing_encoded()
+                } else {
+                    None
+                };
+                if let Some(bytes) = encoded.and_then(|e| e.bytes_for_mime(&mime_type))
                     && let Some(guard) =
                         try_acquire_slot(&state.inflight_clip_writes, MAX_INFLIGHT_CLIPBOARD_WRITES)
                 {
@@ -1253,11 +1283,38 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DispatchState {
                             let mut file = File::from(fd);
                             let _ = file.write_all(&bytes);
                         });
+                } else {
+                    // Close fd immediately on MIME miss, stale source, or write-pool saturation.
+                    drop(File::from(fd));
+                }
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                // Keep active_drag_source alive here: Wayland delivers Send events after drop.
+            }
+            wl_data_source::Event::DndFinished => {
+                if state
+                    .active_drag_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == proxy.id())
+                {
+                    if let Some(src) = state.active_drag_source.take() {
+                        src.destroy();
+                    }
+                    state.clipboard_state.set_outgoing_drag_encoded(None);
                 }
             }
             wl_data_source::Event::Cancelled => {
-                // Guard against late Cancelled from a previously replaced data source.
+                // Guard against late Cancelled from a previously replaced source.
                 if state
+                    .active_drag_source
+                    .as_ref()
+                    .is_some_and(|active| active.id() == proxy.id())
+                {
+                    if let Some(src) = state.active_drag_source.take() {
+                        src.destroy();
+                    }
+                    state.clipboard_state.set_outgoing_drag_encoded(None);
+                } else if state
                     .active_data_source
                     .as_ref()
                     .is_some_and(|active| active.id() == proxy.id())
@@ -2323,6 +2380,59 @@ impl WaylandClient {
         self.write_clipboard_payload(&forma_kernel::ClipboardPayload::from_plain_text(text))
     }
 
+    pub(super) fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        if self.disconnected {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "Wayland connection disconnected",
+            ));
+        }
+        let Some(serial) = self.state.clipboard_state.last_drag_serial() else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "Wayland start_drag requires an active pointer-down or touch-down serial",
+            ));
+        };
+        let (Some(mgr), Some(data_device), Some(win)) = (
+            self.data_device_manager.as_ref(),
+            self.data_device.as_ref(),
+            self.state.windows.get(&window.0),
+        ) else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "wl_data_device or target window unavailable for start_drag",
+            ));
+        };
+        let encoded = super::state::EncodedClipboard::encode(payload)?;
+        let source = mgr.create_data_source(&self.qh, ());
+        for mime in encoded.offered_mimes() {
+            source.offer(mime.to_owned());
+        }
+        if source.version() >= 3 {
+            source.set_actions(wayland_client::protocol::wl_data_device_manager::DndAction::Copy);
+        }
+        if let Some(prev) = self.state.active_drag_source.replace(source.clone()) {
+            prev.destroy();
+        }
+        self.state
+            .clipboard_state
+            .set_outgoing_drag_encoded(Some(encoded));
+        data_device.start_drag(Some(&source), &win.wl_surface, None, serial);
+        if self.conn.flush().is_err() {
+            self.disconnected = true;
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "Wayland flush failed during start_drag",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) const fn is_disconnected(&self) -> bool {
         self.disconnected
     }
@@ -2652,6 +2762,9 @@ impl Drop for WaylandClient {
         }
         if let Some(source) = self.state.active_data_source.take() {
             source.destroy();
+        }
+        if let Some(drag_src) = self.state.active_drag_source.take() {
+            drag_src.destroy();
         }
         if let Some(data_device) = self.data_device.take()
             && data_device.version() >= 2

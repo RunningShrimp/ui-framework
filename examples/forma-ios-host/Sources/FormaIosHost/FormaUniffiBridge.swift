@@ -29,8 +29,8 @@ public final class FormaUniffiBridge: Sendable {
     }
 
     /// Forwards unswapped physical safe-area insets (dp) into the live Rust session
-    /// and best-effort into `iosSurface` (`safeAreaInsets` excludes the UIKit software keyboard,
-    /// which remains deferred under `PENDING-HARDWARE-IOS`).
+    /// and best-effort into `iosSurface` (`FormaMetalView` merges `keyboardInsetBottom`
+    /// from UIKit keyboard frame notifications into the physical bottom inset).
     public func setSafeArea(top: Double, right: Double, bottom: Double, left: Double) throws {
         let insets = FfiEdgeInsets(
             top: Float(top),

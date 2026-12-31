@@ -29,32 +29,74 @@ constexpr uint64_t kMaxSurfaceDim = 8192;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
 constexpr size_t kMaxTextInputLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
+constexpr size_t kMaxAxSnapshotBytes = 1024 * 1024;
 constexpr int kFenceTimeoutMs = 1000;
-// Disjoint from Rust C-ABI error codes (-1..-7) so callers can distinguish JS glue failures.
+constexpr int32_t kErrAbiMismatch = -10;
+// Disjoint from Rust C-ABI error codes (-1..-10) so callers can distinguish JS glue failures.
 constexpr int32_t kErrJsInvalidArg = -101;
 constexpr int32_t kErrJsUnavailable = -102;
 
 #define FORMA_LOGW(...) ((void)OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, __VA_ARGS__))
 #define FORMA_LOGE(...) ((void)OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, __VA_ARGS__))
 
+struct FormaOhosAppearance {
+    uint32_t form_factor;
+    uint32_t dark;
+    uint32_t contrast_mode;
+    uint32_t reduced_motion;
+};
+static_assert(sizeof(FormaOhosAppearance) == 16, "FormaOhosAppearance size mismatch");
+static_assert(alignof(FormaOhosAppearance) == 4, "FormaOhosAppearance align mismatch");
+
+using FormaOhosNodeContentMountFn = int32_t (*)(uint64_t content_handle,
+                                                uint64_t window_id,
+                                                uint64_t view_id,
+                                                float x,
+                                                float y,
+                                                float width,
+                                                float height,
+                                                float clip_radius,
+                                                int32_t z_order,
+                                                uint8_t hidden);
+using FormaOhosNodeContentSyncFn = FormaOhosNodeContentMountFn;
+using FormaOhosNodeContentUnmountFn = int32_t (*)(uint64_t content_handle,
+                                                  uint64_t window_id,
+                                                  uint64_t view_id);
+
+struct FormaOhosNodeContentHooks {
+    FormaOhosNodeContentMountFn mount;
+    FormaOhosNodeContentSyncFn sync;
+    FormaOhosNodeContentUnmountFn unmount;
+};
+static_assert(sizeof(FormaOhosNodeContentHooks) == 3 * sizeof(void*),
+              "FormaOhosNodeContentHooks size mismatch");
+
 struct RustOhosApi {
     uint32_t (*abi_version)(void) = nullptr;
+    int32_t (*abi_handshake)(uint32_t expected_version) = nullptr;
     int32_t (*create)(uint32_t width, uint32_t height, uint64_t surface_ptr) = nullptr;
     int32_t (*close)(uint32_t session_id) = nullptr;
     int32_t (*resize)(uint32_t session_id, uint32_t width, uint32_t height) = nullptr;
     int32_t (*pointer)(uint32_t session_id, uint8_t kind, float x, float y, uint8_t button) = nullptr;
     int64_t (*tick)(uint32_t session_id) = nullptr;
     int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
+    int32_t (*set_appearance)(uint32_t session_id, const FormaOhosAppearance* appearance) = nullptr;
     int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
     int32_t (*on_fold_posture)(uint32_t session_id, uint8_t is_foldable, uint8_t state, float x, float y, float width, float height) = nullptr;
     int32_t (*on_key)(uint32_t session_id, int32_t keycode, uint32_t modifiers, uint8_t pressed) = nullptr;
     int32_t (*on_composition)(uint32_t session_id, uint8_t phase, const uint8_t* text_ptr, size_t text_len) = nullptr;
     int32_t (*on_text_input)(uint32_t session_id, const uint8_t* text_ptr, size_t text_len) = nullptr;
+    int32_t (*ime_commit_v3)(uint32_t session_id, const uint8_t* utf8_ptr, size_t utf8_len, int32_t cursor, int32_t composing_start, int32_t composing_end) = nullptr;
     int32_t (*mount_demo)(uint32_t session_id, uint8_t dark) = nullptr;
     int64_t (*render_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
     int64_t (*export_fhmc)(uint32_t session_id, uint8_t* out_buf, size_t out_cap) = nullptr;
     int32_t (*restore_fhmc)(uint32_t session_id, const uint8_t* data_ptr, size_t data_len) = nullptr;
     int64_t (*ax_count)(uint32_t session_id) = nullptr;
+    int32_t (*get_ax_snapshot_v3)(uint32_t session_id, uint8_t* out_ptr, size_t out_len) = nullptr;
+    int32_t (*node_content_register)(const FormaOhosNodeContentHooks* hooks) = nullptr;
+    int32_t (*node_content_mount)(uint64_t content_handle, uint64_t window_id, uint64_t view_id, float x, float y, float width, float height, float clip_radius, int32_t z_order, uint8_t hidden) = nullptr;
+    int32_t (*node_content_sync)(uint64_t content_handle, uint64_t window_id, uint64_t view_id, float x, float y, float width, float height, float clip_radius, int32_t z_order, uint8_t hidden) = nullptr;
+    int32_t (*node_content_unmount)(uint64_t content_handle, uint64_t window_id, uint64_t view_id) = nullptr;
 };
 
 class MutexGuard {
@@ -118,9 +160,11 @@ struct HostState {
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     bool dark_mode = false;
-    bool applied_dark_mode = false;
-    bool has_applied_dark_mode = false;
     bool is_pc_form_factor = false;
+    uint32_t contrast_mode = 0;
+    bool reduced_motion = false;
+    FormaOhosAppearance applied_appearance = {};
+    bool has_applied_appearance = false;
     bool rust_so_loaded = false;
     uint32_t modifier_state = 0;
     uint64_t frames_presented = 0;
@@ -173,7 +217,7 @@ bool LoadSym(void* handle, const char* name, Fn* out) {
 }
 
 static void InitRustApiOnce() {
-    constexpr uint32_t kExpectedRustAbiVersion = 2;
+    constexpr uint32_t kExpectedRustAbiVersion = 3;
     dlerror();
     void* handle = dlopen("libforma_ohos_napi.so", RTLD_LAZY);
     if (handle == nullptr) {
@@ -183,36 +227,59 @@ static void InitRustApiOnce() {
         return;
     }
     RustOhosApi api = {};
+    // Probe version before loading v3-only symbols so v2 .so binaries fail with a clear mismatch log.
+    if (!LoadSym(handle, "forma_ohos_abi_version", &api.abi_version)) {
+        (void)dlclose(handle);
+        FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=0");
+        return;
+    }
+    const uint32_t abi_ver = api.abi_version();
+    if (abi_ver != kExpectedRustAbiVersion) {
+        FORMA_LOGE("forma_ohos_abi_version mismatch rc=%{public}d got=%{public}u expected=%{public}u",
+                   kErrAbiMismatch,
+                   abi_ver,
+                   kExpectedRustAbiVersion);
+        (void)dlclose(handle);
+        FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=0");
+        return;
+    }
     const bool syms_ok =
-        LoadSym(handle, "forma_ohos_abi_version", &api.abi_version) &&
+        LoadSym(handle, "forma_ohos_abi_handshake", &api.abi_handshake) &&
         LoadSym(handle, "forma_ohos_session_create", &api.create) &&
         LoadSym(handle, "forma_ohos_session_close", &api.close) &&
         LoadSym(handle, "forma_ohos_session_resize", &api.resize) &&
         LoadSym(handle, "forma_ohos_session_pointer", &api.pointer) &&
         LoadSym(handle, "forma_ohos_session_tick", &api.tick) &&
         LoadSym(handle, "forma_ohos_session_set_dark_mode", &api.set_dark_mode) &&
+        LoadSym(handle, "forma_ohos_session_set_appearance", &api.set_appearance) &&
         LoadSym(handle, "forma_ohos_session_on_avoid_area", &api.on_avoid_area) &&
         LoadSym(handle, "forma_ohos_session_on_fold_posture", &api.on_fold_posture) &&
         LoadSym(handle, "forma_ohos_session_on_key", &api.on_key) &&
         LoadSym(handle, "forma_ohos_session_on_composition", &api.on_composition) &&
         LoadSym(handle, "forma_ohos_session_on_text_input", &api.on_text_input) &&
+        LoadSym(handle, "forma_ohos_session_ime_commit_v3", &api.ime_commit_v3) &&
         LoadSym(handle, "forma_ohos_session_mount_demo", &api.mount_demo) &&
         LoadSym(handle, "forma_ohos_session_render_rgba", &api.render_rgba) &&
         LoadSym(handle, "forma_ohos_session_export_fhmc", &api.export_fhmc) &&
         LoadSym(handle, "forma_ohos_session_restore_fhmc", &api.restore_fhmc) &&
-        LoadSym(handle, "forma_ohos_session_ax_count", &api.ax_count);
+        LoadSym(handle, "forma_ohos_session_ax_count", &api.ax_count) &&
+        LoadSym(handle, "forma_ohos_session_get_ax_snapshot_v3", &api.get_ax_snapshot_v3) &&
+        LoadSym(handle, "forma_ohos_node_content_register", &api.node_content_register) &&
+        LoadSym(handle, "forma_ohos_node_content_mount", &api.node_content_mount) &&
+        LoadSym(handle, "forma_ohos_node_content_sync", &api.node_content_sync) &&
+        LoadSym(handle, "forma_ohos_node_content_unmount", &api.node_content_unmount);
     bool ok = false;
     if (syms_ok) {
-        const uint32_t abi_ver = api.abi_version();
-        if (abi_ver == kExpectedRustAbiVersion) {
+        const int32_t hs = api.abi_handshake(kExpectedRustAbiVersion);
+        if (hs == 0) {
             ok = true;
             g_rust_api = api;
             g_rust_api_ready = true;
             MutexGuard lock(g_mutex);
             g_state.rust_so_loaded = true;
         } else {
-            FORMA_LOGE("forma_ohos_abi_version mismatch: got=%{public}u expected=%{public}u",
-                       abi_ver,
+            FORMA_LOGE("forma_ohos_abi_handshake failed rc=%{public}d expected=%{public}u",
+                       hs,
                        kExpectedRustAbiVersion);
         }
     }
@@ -220,6 +287,23 @@ static void InitRustApiOnce() {
         (void)dlclose(handle);
     }
     FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=%{public}d", ok ? 1 : 0);
+}
+
+bool AppearanceEqual(const FormaOhosAppearance& a, const FormaOhosAppearance& b) {
+    return a.form_factor == b.form_factor &&
+           a.dark == b.dark &&
+           a.contrast_mode == b.contrast_mode &&
+           a.reduced_motion == b.reduced_motion;
+}
+
+FormaOhosAppearance CurrentAppearanceLocked() {
+    // Caller must hold g_mutex.
+    FormaOhosAppearance app = {};
+    app.form_factor = g_state.is_pc_form_factor ? 1u : 0u;
+    app.dark = g_state.dark_mode ? 1u : 0u;
+    app.contrast_mode = g_state.contrast_mode;
+    app.reduced_motion = g_state.reduced_motion ? 1u : 0u;
+    return app;
 }
 
 const RustOhosApi* EnsureRustApiLoaded() {
@@ -509,6 +593,60 @@ bool PresentRustFrame(OHNativeWindow* window,
     return true;
 }
 
+bool ApplyAppearanceLocked(const RustOhosApi* api, const FormaOhosAppearance& desired) {
+    // Caller must hold g_draw_mutex (and NOT g_mutex).
+    OHNativeWindow* target = nullptr;
+    uint32_t sid = 0;
+    uint64_t width = 0;
+    uint64_t height = 0;
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    bool needs_present = false;
+    {
+        MutexGuard lock(g_mutex);
+        target = g_state.window;
+        sid = g_state.session_id;
+        width = g_state.width;
+        height = g_state.height;
+        rw = g_state.render_w;
+        rh = g_state.render_h;
+        if (api == nullptr || sid == 0) {
+            // Queue desired appearance for session creation without marking it applied.
+            g_state.is_pc_form_factor = (desired.form_factor != 0);
+            g_state.dark_mode = (desired.dark != 0);
+            g_state.contrast_mode = desired.contrast_mode;
+            g_state.reduced_motion = (desired.reduced_motion != 0);
+            return true;
+        }
+        const bool changed =
+            !g_state.has_applied_appearance || !AppearanceEqual(g_state.applied_appearance, desired);
+        needs_present = changed || (g_state.frames_presented == 0);
+    }
+    if (!needs_present) {
+        return true;
+    }
+    if (api->set_appearance(sid, &desired) != 0) {
+        return false;
+    }
+    {
+        MutexGuard lock(g_mutex);
+        g_state.is_pc_form_factor = (desired.form_factor != 0);
+        g_state.dark_mode = (desired.dark != 0);
+        g_state.contrast_mode = desired.contrast_mode;
+        g_state.reduced_motion = (desired.reduced_motion != 0);
+        g_state.applied_appearance = desired;
+        g_state.has_applied_appearance = true;
+    }
+    int64_t ax_count = 0;
+    if (target != nullptr && width > 0 && height > 0 &&
+        PresentRustFrame(target, width, height, sid, rw, rh, desired.dark != 0, &ax_count)) {
+        MutexGuard lock(g_mutex);
+        g_state.frames_presented += 1;
+        g_state.last_ax_count = ax_count;
+    }
+    return true;
+}
+
 uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
                                     OHNativeWindow* window,
                                     uint64_t width,
@@ -616,6 +754,17 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         (void)api->close(sid);
         return 0;
     }
+    FormaOhosAppearance desired_app = {};
+    {
+        MutexGuard lock(g_mutex);
+        desired_app = CurrentAppearanceLocked();
+        desired_app.dark = dark_mode ? 1u : 0u;
+    }
+    const int32_t app_rc = api->set_appearance(sid, &desired_app);
+    const bool applied_ok = (app_rc == 0);
+    if (!applied_ok) {
+        FORMA_LOGW("replaying appearance returned %{public}d", app_rc);
+    }
     if (pending_fhmc_len > 0) {
         const int32_t restore_rc = api->restore_fhmc(sid, pending_fhmc.data(), pending_fhmc_len);
         if (restore_rc == 0) {
@@ -663,8 +812,12 @@ uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
         g_state.surface_attached = true;
         g_state.render_w = rw;
         g_state.render_h = rh;
-        g_state.applied_dark_mode = dark_mode;
-        g_state.has_applied_dark_mode = true;
+        if (applied_ok) {
+            g_state.applied_appearance = desired_app;
+            g_state.has_applied_appearance = true;
+        } else {
+            g_state.has_applied_appearance = false;
+        }
         if (pending_buf_ok && pending_avoid_len > 0 && g_state.pending_avoid_seq == copied_avoid_seq) {
             g_state.pending_avoid_area[0] = '\0';
             g_state.pending_avoid_len = 0;
@@ -1447,10 +1600,167 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
     return MakeBool(env, true);
 }
 
+bool ParseExactInt32(napi_env env, napi_value value, int32_t* out) {
+    napi_valuetype type = napi_undefined;
+    if (napi_typeof(env, value, &type) != napi_ok || type != napi_number) {
+        return false;
+    }
+    double raw = 0.0;
+    if (napi_get_value_double(env, value, &raw) != napi_ok ||
+        !isfinite(raw) || raw < static_cast<double>(INT32_MIN) ||
+        raw > static_cast<double>(INT32_MAX) ||
+        static_cast<double>(static_cast<int32_t>(raw)) != raw) {
+        return false;
+    }
+    *out = static_cast<int32_t>(raw);
+    return true;
+}
+
+napi_value JsOnImeCommitV3(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 4) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    napi_valuetype text_type = napi_undefined;
+    if (napi_typeof(env, args[0], &text_type) != napi_ok || text_type != napi_string) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    int32_t cursor = 0;
+    int32_t composing_start = 0;
+    int32_t composing_end = 0;
+    if (!ParseExactInt32(env, args[1], &cursor) ||
+        !ParseExactInt32(env, args[2], &composing_start) ||
+        !ParseExactInt32(env, args[3], &composing_end)) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
+        len > kMaxTextInputLen) {
+        return MakeInt32(env, kErrJsInvalidArg);
+    }
+    OwnedArray<char> buf;
+    const uint8_t* utf8_ptr = nullptr;
+    size_t utf8_len = 0;
+    if (len > 0) {
+        if (!buf.alloc(len + 1)) {
+            return MakeInt32(env, kErrJsUnavailable);
+        }
+        size_t written = 0;
+        if (napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &written) != napi_ok ||
+            written == 0 || written > kMaxTextInputLen) {
+            return MakeInt32(env, kErrJsInvalidArg);
+        }
+        buf.data()[written] = '\0';
+        utf8_ptr = reinterpret_cast<const uint8_t*>(buf.data());
+        utf8_len = written;
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    {
+        MutexGuard lock(g_mutex);
+        sid = g_state.session_id;
+    }
+    if (api == nullptr || sid == 0) {
+        return MakeInt32(env, kErrJsUnavailable);
+    }
+    const int32_t rc =
+        api->ime_commit_v3(sid, utf8_ptr, utf8_len, cursor, composing_start, composing_end);
+    return MakeInt32(env, rc);
+}
+
+napi_value JsGetAxSnapshotV3(napi_env env, napi_callback_info info) {
+    (void)info;
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    OwnedArray<char> buf;
+    int32_t written = 0;
+    bool has_data = false;
+    {
+        MutexGuard draw_lock(g_draw_mutex);
+        uint32_t sid = 0;
+        {
+            MutexGuard lock(g_mutex);
+            sid = g_state.session_id;
+        }
+        if (api != nullptr && sid != 0) {
+            const int32_t req = api->get_ax_snapshot_v3(sid, nullptr, 0);
+            if (req >= 0 && static_cast<size_t>(req) <= kMaxAxSnapshotBytes) {
+                if (req == 0) {
+                    has_data = true;
+                    written = 0;
+                } else if (buf.alloc(static_cast<size_t>(req))) {
+                    written = api->get_ax_snapshot_v3(
+                        sid, reinterpret_cast<uint8_t*>(buf.data()), buf.size());
+                    if (written >= 0 && static_cast<size_t>(written) <= buf.size()) {
+                        has_data = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!has_data) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    napi_value out = nullptr;
+    const char* str_ptr = (written == 0) ? "" : buf.data();
+    if (napi_create_string_utf8(env, str_ptr, static_cast<size_t>(written), &out) != napi_ok) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    return out;
+}
+
+napi_value JsSetAppearance(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 4) {
+        return MakeBool(env, false);
+    }
+    napi_valuetype t0 = napi_undefined;
+    napi_valuetype t1 = napi_undefined;
+    napi_valuetype t3 = napi_undefined;
+    if (napi_typeof(env, args[0], &t0) != napi_ok || t0 != napi_boolean ||
+        napi_typeof(env, args[1], &t1) != napi_ok || t1 != napi_boolean ||
+        napi_typeof(env, args[3], &t3) != napi_ok || t3 != napi_boolean) {
+        return MakeBool(env, false);
+    }
+    bool is_pc = false;
+    bool dark = false;
+    int32_t contrast_mode = 0;
+    bool reduced_motion = false;
+    if (napi_get_value_bool(env, args[0], &is_pc) != napi_ok ||
+        napi_get_value_bool(env, args[1], &dark) != napi_ok ||
+        !ParseExactInt32(env, args[2], &contrast_mode) ||
+        napi_get_value_bool(env, args[3], &reduced_motion) != napi_ok) {
+        return MakeBool(env, false);
+    }
+    if (contrast_mode < 0 || contrast_mode > 2) {
+        return MakeBool(env, false);
+    }
+    FormaOhosAppearance desired = {};
+    desired.form_factor = is_pc ? 1u : 0u;
+    desired.dark = dark ? 1u : 0u;
+    desired.contrast_mode = static_cast<uint32_t>(contrast_mode);
+    desired.reduced_motion = reduced_motion ? 1u : 0u;
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    return MakeBool(env, ApplyAppearanceLocked(api, desired));
+}
+
 napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
+        return MakeBool(env, false);
+    }
+    napi_valuetype value_type = napi_undefined;
+    if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_boolean) {
         return MakeBool(env, false);
     }
     bool dark = false;
@@ -1460,48 +1770,13 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
 
     const RustOhosApi* api = EnsureRustApiLoaded();
     MutexGuard draw_lock(g_draw_mutex);
-    OHNativeWindow* target = nullptr;
-    uint32_t sid = 0;
-    uint64_t width = 0;
-    uint64_t height = 0;
-    uint32_t rw = 0;
-    uint32_t rh = 0;
-    bool needs_present = false;
+    FormaOhosAppearance desired = {};
     {
         MutexGuard lock(g_mutex);
-        target = g_state.window;
-        sid = g_state.session_id;
-        width = g_state.width;
-        height = g_state.height;
-        rw = g_state.render_w;
-        rh = g_state.render_h;
-        if (api == nullptr || sid == 0) {
-            // Queue desired dark mode for session creation without marking it applied.
-            g_state.dark_mode = dark;
-        } else {
-            const bool changed = !g_state.has_applied_dark_mode || (g_state.applied_dark_mode != dark);
-            needs_present = changed || (g_state.frames_presented == 0);
-        }
+        desired = CurrentAppearanceLocked();
     }
-    if (needs_present && api != nullptr && sid != 0) {
-        if (api->set_dark_mode(sid, dark ? 1 : 0) != 0) {
-            return MakeBool(env, false);
-        }
-        {
-            MutexGuard lock(g_mutex);
-            g_state.dark_mode = dark;
-            g_state.applied_dark_mode = dark;
-            g_state.has_applied_dark_mode = true;
-        }
-        int64_t ax_count = 0;
-        if (target != nullptr && width > 0 && height > 0 &&
-            PresentRustFrame(target, width, height, sid, rw, rh, dark, &ax_count)) {
-            MutexGuard lock(g_mutex);
-            g_state.frames_presented += 1;
-            g_state.last_ax_count = ax_count;
-        }
-    }
-    return MakeBool(env, true);
+    desired.dark = dark ? 1u : 0u;
+    return MakeBool(env, ApplyAppearanceLocked(api, desired));
 }
 
 napi_value JsExportContinuity(napi_env env, napi_callback_info info) {
@@ -1580,16 +1855,27 @@ napi_value JsSetFormFactor(napi_env env, napi_callback_info info) {
     if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1) {
         return MakeBool(env, false);
     }
+    napi_valuetype value_type = napi_undefined;
+    if (napi_typeof(env, args[0], &value_type) != napi_ok || value_type != napi_boolean) {
+        return MakeBool(env, false);
+    }
     bool is_pc = false;
     if (napi_get_value_bool(env, args[0], &is_pc) != napi_ok) {
         return MakeBool(env, false);
     }
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    MutexGuard draw_lock(g_draw_mutex);
+    FormaOhosAppearance desired = {};
     {
         MutexGuard lock(g_mutex);
-        g_state.is_pc_form_factor = is_pc;
+        desired = CurrentAppearanceLocked();
     }
-    FORMA_LOGW("FORMA_OHOS_FORM_FACTOR pc=%{public}d", is_pc ? 1 : 0);
-    return MakeBool(env, true);
+    desired.form_factor = is_pc ? 1u : 0u;
+    const bool ok = ApplyAppearanceLocked(api, desired);
+    if (ok) {
+        FORMA_LOGW("FORMA_OHOS_FORM_FACTOR pc=%{public}d", is_pc ? 1 : 0);
+    }
+    return MakeBool(env, ok);
 }
 
 napi_value JsGetStatus(napi_env env, napi_callback_info info) {
@@ -1626,11 +1912,14 @@ napi_value Init(napi_env env, napi_value exports) {
         {"onKey", nullptr, JsOnKey, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onComposition", nullptr, JsOnComposition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onTextInput", nullptr, JsOnTextInput, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"onImeCommitV3", nullptr, JsOnImeCommitV3, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onWindowResize", nullptr, JsOnWindowResize, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setAppearance", nullptr, JsSetAppearance, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDarkMode", nullptr, JsSetDarkMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setFormFactor", nullptr, JsSetFormFactor, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"exportContinuity", nullptr, JsExportContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"restoreContinuity", nullptr, JsRestoreContinuity, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getAxSnapshotV3", nullptr, JsGetAxSnapshotV3, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getStatus", nullptr, JsGetStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     const napi_status def_rc =

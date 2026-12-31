@@ -12,6 +12,7 @@ use parley::{
 
 use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
 use crate::editing::{clamp_char_boundary, grapheme_boundaries, next_grapheme_boundary};
+use crate::font_pack::{FontPackKind, FontPackLoadReport, SCRIPT_PROBES, validate_font_pack_bytes};
 use crate::outline::FontFaceMeta;
 use crate::spec::{
     FontFamily, MAX_SHAPE_CACHE_ENTRIES, TextAlign, TextCacheKey, TextDirection, TextOverflow,
@@ -30,6 +31,33 @@ pub struct ShapedGlyphRun {
     pub bounds: forma_kernel::Rect,
     /// 可选富文本前景色覆盖（`None` = 渲染期取节点默认墨色）。
     pub color_override: Option<[u8; 4]>,
+}
+
+/// Visual caret affinity matching `parley::Affinity` (`SPEC-V5-06-R4`).
+///
+/// Disambiguates BiDi run boundaries where two visual cursor stops share a logical byte offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaretAffinity {
+    /// Bound to the preceding logical character (visually right edge in LTR, left edge in RTL).
+    Upstream,
+    /// Bound to the following logical character (visually left edge in LTR, right edge in RTL).
+    #[default]
+    Downstream,
+}
+
+/// Visual left-to-right cursor stop on a single laid-out line (`SPEC-V5-06-R4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VisualCursorStop {
+    /// Line-local X position in logical dp.
+    pub x_dp: f32,
+    /// Safe UTF-8 byte offset snapped to a UAX #29 grapheme cluster boundary in source `text`.
+    pub byte_offset: usize,
+    /// Primary affinity disambiguating BiDi boundary positions sharing a byte offset.
+    pub affinity: CaretAffinity,
+    /// Secondary `(byte_offset, affinity)` sharing this visual boundary across a BiDi edge.
+    pub alt_offset: Option<(usize, CaretAffinity)>,
+    /// `true` if this cluster edge belongs to an RTL run.
+    pub is_rtl: bool,
 }
 
 /// 多 Span 富文本字形运行输出（SPEC-V3-01-R2）。
@@ -215,6 +243,7 @@ pub struct TextEngine {
     font_blobs: HashMap<u64, Arc<[u8]>>,
     font_blob_order: VecDeque<u64>,
     embedded_noto_registered: bool,
+    loaded_packs: Vec<FontPackKind>,
 }
 
 impl Default for TextEngine {
@@ -243,6 +272,7 @@ impl TextEngine {
             font_blobs: HashMap::new(),
             font_blob_order: VecDeque::new(),
             embedded_noto_registered: false,
+            loaded_packs: Vec::new(),
         }
     }
 
@@ -324,45 +354,17 @@ impl TextEngine {
 
     /// 校验并按需挂载可选脚本/彩色表情字体包（`SPEC-V4-04-R4`）。
     ///
-    /// 拒绝空载荷、过短切片、非法 SFNT/TTC 魔数或无法解析的字体容器。
-    /// 注册成功时按每张字面的 `FontInfo::index()` 探测彩色表与代表性码位，
-    /// 并追加到 `GenericFamily::Emoji` 与对应脚本回退链（`Hani`/`Hira`/`Kana`/`Hang`/`Arab`/`Hebr`/`Deva`/`Thai`）。
+    /// 拒绝空载荷、过短切片、超限载荷、非法 SFNT/TTC 魔数或无法解析的字体容器。
     ///
     /// # Errors
-    /// 输入为空、魔数非法或 `ttf_parser` 校验失败时返回 [`forma_kernel::FormaError::InvalidOperation`]。
+    /// 输入为空、超限、魔数非法或 `ttf_parser` 校验失败时返回 [`forma_kernel::FormaError::InvalidOperation`]。
     pub fn register_optional_font_pack(
         &mut self,
         bytes: &[u8],
     ) -> Result<usize, forma_kernel::FormaError> {
-        if bytes.len() < 4 {
-            return Err(forma_kernel::FormaError::InvalidOperation {
-                reason: "optional font pack is empty or truncated".to_owned(),
-            });
-        }
-        let magic = &bytes[..4];
-        let valid_magic = matches!(
-            magic,
-            [0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"ttcf" | b"typ1"
-        );
-        if !valid_magic {
-            return Err(forma_kernel::FormaError::InvalidOperation {
-                reason: "optional font pack has invalid SFNT/TTC magic".to_owned(),
-            });
-        }
-        if magic == b"ttcf" {
-            if !ttf_parser::fonts_in_collection(bytes).is_some_and(|n| n > 0) {
-                return Err(forma_kernel::FormaError::InvalidOperation {
-                    reason: "optional TTC font pack contains zero faces".to_owned(),
-                });
-            }
-        } else if ttf_parser::Face::parse(bytes, 0).is_err() {
-            return Err(forma_kernel::FormaError::InvalidOperation {
-                reason: "optional font pack failed SFNT header validation".to_owned(),
-            });
-        }
-
+        let _ = validate_font_pack_bytes(bytes)?;
         let owned: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec().into_boxed_slice());
-        let registered = self.register_font_bytes_internal(owned);
+        let (registered, _, _) = self.register_font_bytes_internal(owned);
         if registered == 0 {
             return Err(forma_kernel::FormaError::InvalidOperation {
                 reason: "optional font pack registered zero faces".to_owned(),
@@ -371,22 +373,91 @@ impl TextEngine {
         Ok(registered)
     }
 
-    fn register_font_bytes_internal(&mut self, data: Arc<dyn AsRef<[u8]> + Send + Sync>) -> usize {
-        const SCRIPT_PROBES: [([u8; 4], &[char]); 8] = [
-            (*b"Hani", &['中', '布']),
-            (*b"Hira", &['あ']),
-            (*b"Kana", &['ア']),
-            (*b"Hang", &['한']),
-            (*b"Arab", &['م', 'ا']),
-            (*b"Hebr", &['ש', 'א']),
-            (*b"Deva", &['अ']),
-            (*b"Thai", &['ก']),
-        ];
+    /// Return deduplicated [`FontPackKind`] categories mounted via [`Self::register_font_pack`].
+    #[must_use]
+    pub fn loaded_font_packs(&self) -> &[FontPackKind] {
+        &self.loaded_packs
+    }
 
+    /// Validate and mount a packable SFNT/TTC font pack (`SPEC-V5-06-R4`).
+    ///
+    /// # Errors
+    /// Returns [`forma_kernel::FormaError::InvalidOperation`] for empty, oversized
+    /// (`> MAX_FONT_PACK_BYTES`), or invalid SFNT/TTC payloads.
+    pub fn register_font_pack(
+        &mut self,
+        kind: FontPackKind,
+        bytes: Arc<[u8]>,
+    ) -> Result<FontPackLoadReport, forma_kernel::FormaError> {
+        let _ = validate_font_pack_bytes(&bytes)?;
+        let owned: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes);
+        let (faces_registered, has_color_emoji, matched_scripts) =
+            self.register_font_bytes_internal(owned);
+        if faces_registered == 0 {
+            return Err(forma_kernel::FormaError::InvalidOperation {
+                reason: "font pack registered zero faces".to_owned(),
+            });
+        }
+        if !self.loaded_packs.contains(&kind) {
+            self.loaded_packs.push(kind);
+        }
+        Ok(FontPackLoadReport {
+            kind,
+            faces_registered,
+            has_color_emoji,
+            matched_scripts,
+        })
+    }
+
+    /// Check whether any currently loaded font family can map `ch` to a non-`.notdef` glyph.
+    #[must_use]
+    pub fn has_glyph_for_char(&mut self, ch: char) -> bool {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let spec = TextSpec::body().with_embedded_noto(false);
+        self.missing_glyph_count(s, &spec) == 0
+    }
+
+    /// Count non-control, non-whitespace scalar values in `text` that shape to `.notdef` (`glyph_id == 0`).
+    #[must_use]
+    pub fn missing_glyph_count(&mut self, text: &str, spec: &TextSpec) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        let (effective_text, layout, _) = self.cached_layout(text, spec, &[], None);
+        let mut missing = 0usize;
+        for line in layout.lines() {
+            for run in line.runs() {
+                for cluster in run.clusters() {
+                    let slice = effective_text.get(cluster.text_range()).unwrap_or("");
+                    let visible = slice
+                        .chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace())
+                        .count();
+                    if visible == 0 {
+                        continue;
+                    }
+                    let has_missing =
+                        cluster.glyphs().next().is_none() || cluster.glyphs().any(|g| g.id == 0);
+                    if has_missing {
+                        missing = missing.saturating_add(visible);
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    fn register_font_bytes_internal(
+        &mut self,
+        data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> (usize, bool, [bool; 8]) {
         let blob = Blob::new(Arc::clone(&data));
         let registered = self.font_ctx.collection.register_fonts(blob, None);
         let raw_bytes = (*data).as_ref();
         let mut total_faces = 0usize;
+        let mut any_emoji = false;
+        let mut any_scripts = [false; 8];
 
         for (family, fonts) in registered {
             if fonts.is_empty() {
@@ -420,12 +491,14 @@ impl TextEngine {
                 }
             }
             if has_emoji {
+                any_emoji = true;
                 self.font_ctx
                     .collection
                     .append_generic_families(GenericFamily::Emoji, core::iter::once(family));
             }
             for (slot, (tag, _)) in SCRIPT_PROBES.iter().enumerate() {
                 if script_seen[slot] {
+                    any_scripts[slot] = true;
                     let key = FallbackKey::new(Script::from_bytes(*tag), None);
                     let _ = self
                         .font_ctx
@@ -439,7 +512,7 @@ impl TextEngine {
             // Evict stale pre-font entries; preserves capacity while staying within `engine.rs`.
             self.cache = ShapeCache::new(self.cache_capacity);
         }
-        total_faces
+        (total_faces, any_emoji, any_scripts)
     }
 
     /// 缓存命中统计只读快照。
@@ -1180,19 +1253,14 @@ impl TextEngine {
         available_width: Option<f32>,
         byte_index: usize,
     ) -> Option<forma_kernel::Rect> {
-        if text.is_empty() {
-            return None;
-        }
-        let (effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
-        let index = clamp_char_boundary(&effective_text, byte_index);
-        let cursor = parley::Cursor::from_byte_index(&layout, index, parley::Affinity::Downstream);
-        let b = cursor.geometry(&layout, 2.0 * spec.effective_scale());
-        Some(forma_kernel::Rect {
-            x: b.x0 as f32,
-            y: b.y0 as f32,
-            width: (b.x1 - b.x0) as f32,
-            height: (b.y1 - b.y0) as f32,
-        })
+        self.caret_rect_spec_with_affinity(
+            text,
+            spec,
+            spans,
+            available_width,
+            byte_index,
+            CaretAffinity::Downstream,
+        )
     }
 
     /// 空输入框光标矩形(始终非空,`height > 0.0`, `width > 0.0`)。
@@ -1305,6 +1373,260 @@ impl TextEngine {
         }
         out
     }
+
+    /// Return visual left-to-right grapheme-safe cursor stops for each laid-out line (`SPEC-V5-06-R4`).
+    pub fn visual_cursor_lines(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+    ) -> Vec<Vec<VisualCursorStop>> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let dpr = spec.effective_scale();
+        let (_effective_text, layout, truncated_prefix_len) =
+            self.cached_layout(text, spec, spans, available_width);
+        let bounds = grapheme_boundaries(text);
+        let snap_down = |raw: usize| -> usize {
+            let clamped = raw.min(text.len());
+            bounds
+                .iter()
+                .copied()
+                .take_while(|&b| b <= clamped)
+                .last()
+                .unwrap_or(0)
+        };
+        let snap_up = |raw: usize| -> usize {
+            let clamped = raw.min(text.len());
+            bounds
+                .iter()
+                .copied()
+                .find(|&b| b >= clamped)
+                .unwrap_or(text.len())
+        };
+        let map_range = |start: usize, end: usize| -> (usize, usize) {
+            if let Some(prefix_len) = truncated_prefix_len {
+                if start >= prefix_len {
+                    return (snap_down(prefix_len), text.len());
+                }
+                let lo = snap_down(start);
+                let hi = if end > prefix_len {
+                    text.len()
+                } else {
+                    snap_up(end)
+                };
+                (lo, hi.max(lo))
+            } else {
+                let lo = snap_down(start);
+                let hi = snap_up(end);
+                (lo, hi.max(lo))
+            }
+        };
+
+        let mut out = Vec::with_capacity(layout.len());
+        for line in layout.lines() {
+            let lm = line.metrics();
+            let mut x = (lm.offset + lm.inline_min_coord) / dpr;
+            let mut clusters: Vec<(f32, f32, usize, usize, bool)> = Vec::new();
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let r = cluster.text_range();
+                    let (lo, hi) = map_range(r.start, r.end);
+                    let adv = cluster.advance() / dpr;
+                    let x_left = x;
+                    let x_right = x + adv;
+                    x = x_right;
+                    let is_rtl = cluster.is_rtl();
+                    if lo == hi {
+                        continue;
+                    }
+                    // Collapse split sub-clusters belonging to the same UAX #29 grapheme cluster
+                    // (e.g., ZWJ emoji sequences split by fallback fonts).
+                    if let Some(last) = clusters.last_mut()
+                        && last.2 == lo
+                        && last.3 == hi
+                    {
+                        last.1 = last.1.max(x_right);
+                        continue;
+                    }
+                    clusters.push((x_left, x_right, lo, hi, is_rtl));
+                }
+            }
+            if clusters.is_empty() {
+                let line_start = map_range(line.text_range().start, line.text_range().start).0;
+                out.push(vec![VisualCursorStop {
+                    x_dp: x,
+                    byte_offset: line_start,
+                    affinity: CaretAffinity::Downstream,
+                    alt_offset: None,
+                    is_rtl: false,
+                }]);
+                continue;
+            }
+            let edge_pair = |lo: usize, hi: usize, is_rtl: bool| {
+                if is_rtl {
+                    (
+                        (hi, CaretAffinity::Upstream),
+                        (lo, CaretAffinity::Downstream),
+                    )
+                } else {
+                    (
+                        (lo, CaretAffinity::Downstream),
+                        (hi, CaretAffinity::Upstream),
+                    )
+                }
+            };
+            let mut stops = Vec::with_capacity(clusters.len() + 1);
+            let (first_left, _) = edge_pair(clusters[0].2, clusters[0].3, clusters[0].4);
+            let mut prev_x = clusters[0].0;
+            stops.push(VisualCursorStop {
+                x_dp: prev_x,
+                byte_offset: first_left.0,
+                affinity: first_left.1,
+                alt_offset: None,
+                is_rtl: clusters[0].4,
+            });
+            for idx in 0..clusters.len() {
+                let (_, right_pos) = edge_pair(clusters[idx].2, clusters[idx].3, clusters[idx].4);
+                let next_left = clusters.get(idx + 1).map(|c| edge_pair(c.2, c.3, c.4).0);
+                let alt_offset = next_left.filter(|&nl| nl != right_pos);
+                let stop_x = clusters[idx].1.max(prev_x);
+                prev_x = stop_x;
+                stops.push(VisualCursorStop {
+                    x_dp: stop_x,
+                    byte_offset: right_pos.0,
+                    affinity: right_pos.1,
+                    alt_offset,
+                    is_rtl: clusters[idx].4,
+                });
+            }
+            out.push(stops);
+        }
+        out
+    }
+
+    /// Step the caret visually left (`move_right = false`) or right (`move_right = true`)
+    /// using [`CaretAffinity`] to prevent BiDi boundary oscillation (`SPEC-V5-06-R4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_visual_cursor_with_affinity(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        current_byte: usize,
+        current_affinity: CaretAffinity,
+        move_right: bool,
+    ) -> (usize, CaretAffinity) {
+        if text.is_empty() {
+            return (0, CaretAffinity::Downstream);
+        }
+        let lines = self.visual_cursor_lines(text, spec, spans, available_width);
+        if lines.is_empty() {
+            let next = if move_right {
+                next_grapheme_boundary(text, current_byte)
+            } else {
+                crate::editing::prev_grapheme_boundary(text, current_byte)
+            };
+            return (next, CaretAffinity::Downstream);
+        }
+        let find_stop = |needle_byte: usize, exact_affinity: Option<CaretAffinity>| {
+            for (li, stops) in lines.iter().enumerate() {
+                for (si, s) in stops.iter().enumerate() {
+                    let hit = match exact_affinity {
+                        Some(aff) => {
+                            (s.byte_offset == needle_byte && s.affinity == aff)
+                                || s.alt_offset == Some((needle_byte, aff))
+                        }
+                        None => {
+                            s.byte_offset == needle_byte
+                                || s.alt_offset.is_some_and(|(b, _)| b == needle_byte)
+                        }
+                    };
+                    if hit {
+                        return Some((li, si));
+                    }
+                }
+            }
+            None
+        };
+        let snapped = crate::editing::prev_grapheme_boundary(
+            text,
+            clamp_char_boundary(text, current_byte).min(text.len()),
+        );
+        let found = find_stop(current_byte, Some(current_affinity))
+            .or_else(|| find_stop(current_byte, None))
+            .or_else(|| find_stop(snapped, None))
+            .unwrap_or_else(|| {
+                let mut best = (0usize, 0usize, usize::MAX);
+                for (li, stops) in lines.iter().enumerate() {
+                    for (si, s) in stops.iter().enumerate() {
+                        let d = s.byte_offset.abs_diff(current_byte);
+                        if d < best.2 {
+                            best = (li, si, d);
+                        }
+                    }
+                }
+                (best.0, best.1)
+            });
+
+        let (li, si) = found;
+        let line = &lines[li];
+        if move_right {
+            if si + 1 < line.len() {
+                let s = line[si + 1];
+                (s.byte_offset, s.affinity)
+            } else if li + 1 < lines.len()
+                && let Some(s) = lines[li + 1].first()
+            {
+                (s.byte_offset, s.affinity)
+            } else {
+                let s = line[si];
+                (s.byte_offset, s.affinity)
+            }
+        } else if si > 0 {
+            let s = line[si - 1];
+            (s.byte_offset, s.affinity)
+        } else if li > 0
+            && let Some(s) = lines[li - 1].last()
+        {
+            (s.byte_offset, s.affinity)
+        } else {
+            let s = line[si];
+            (s.byte_offset, s.affinity)
+        }
+    }
+
+    /// Compute a caret rectangle in physical layout px respecting [`CaretAffinity`] at BiDi edges.
+    pub fn caret_rect_spec_with_affinity(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        byte_index: usize,
+        affinity: CaretAffinity,
+    ) -> Option<forma_kernel::Rect> {
+        if text.is_empty() {
+            return None;
+        }
+        let (effective_text, layout, _) = self.cached_layout(text, spec, spans, available_width);
+        let index = clamp_char_boundary(&effective_text, byte_index);
+        let p_affinity = match affinity {
+            CaretAffinity::Upstream => parley::Affinity::Upstream,
+            CaretAffinity::Downstream => parley::Affinity::Downstream,
+        };
+        let cursor = parley::Cursor::from_byte_index(&layout, index, p_affinity);
+        let b = cursor.geometry(&layout, 2.0 * spec.effective_scale());
+        Some(forma_kernel::Rect {
+            x: b.x0 as f32,
+            y: b.y0 as f32,
+            width: (b.x1 - b.x0) as f32,
+            height: (b.y1 - b.y0) as f32,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1319,6 +1641,126 @@ mod tests {
         let mut e = TextEngine::new();
         e.register_embedded_noto_sans();
         e
+    }
+
+    #[test]
+    fn visual_bidi_cursor_traverses_ltr_rtl_and_zwj_without_splitting_clusters() {
+        let mut e = engine();
+        let spec = TextSpec::body().with_available_width(Some(600.0));
+
+        // Mixed LTR + RTL + ZWJ family + flag + combining accent + trailing LTR.
+        let mixed = "ab مرحبا 👨‍👩‍👧‍👦 🇨🇳 e\u{0301} cd";
+        let valid_bounds = grapheme_boundaries(mixed);
+        let lines = e.visual_cursor_lines(mixed, &spec, &[], Some(600.0));
+        assert_eq!(lines.len(), 1, "expected single line for mixed sample");
+        let stops = &lines[0];
+        assert!(stops.len() > 2, "expected multiple visual stops");
+        for stop in stops {
+            assert!(
+                valid_bounds.contains(&stop.byte_offset),
+                "stop {} landed inside grapheme cluster",
+                stop.byte_offset
+            );
+        }
+        for pair in stops.windows(2) {
+            assert!(
+                pair[1].x_dp >= pair[0].x_dp,
+                "visual stops must be monotonic left-to-right"
+            );
+        }
+
+        // Forward traversal visits every stop strictly without oscillating across BiDi edges.
+        let mut pos = (stops[0].byte_offset, stops[0].affinity);
+        let mut visited_fwd = vec![pos];
+        for _ in 0..(stops.len() * 2) {
+            let next = e.move_visual_cursor_with_affinity(
+                mixed,
+                &spec,
+                &[],
+                Some(600.0),
+                pos.0,
+                pos.1,
+                true,
+            );
+            assert!(
+                valid_bounds.contains(&next.0),
+                "forward step landed mid-cluster at {}",
+                next.0
+            );
+            if next == pos {
+                break;
+            }
+            pos = next;
+            visited_fwd.push(pos);
+        }
+        assert_eq!(
+            visited_fwd.len(),
+            stops.len(),
+            "forward traversal must hit every visual stop once (no oscillation)"
+        );
+
+        // Reverse traversal returns all the way back to the leftmost stop.
+        let mut visited_rev = vec![pos];
+        for _ in 0..(stops.len() * 2) {
+            let prev = e.move_visual_cursor_with_affinity(
+                mixed,
+                &spec,
+                &[],
+                Some(600.0),
+                pos.0,
+                pos.1,
+                false,
+            );
+            assert!(valid_bounds.contains(&prev.0));
+            if prev == pos {
+                break;
+            }
+            pos = prev;
+            visited_rev.push(pos);
+        }
+        assert_eq!(visited_rev.len(), stops.len());
+        assert_eq!(pos.0, stops[0].byte_offset);
+
+        // Pure RTL: visual left edge is byte `len`, visual right edge is byte `0`.
+        let rtl = "مرحبا";
+        let rtl_lines = e.visual_cursor_lines(rtl, &spec, &[], Some(600.0));
+        assert_eq!(rtl_lines.len(), 1);
+        let rstops = &rtl_lines[0];
+        assert_eq!(rstops[0].byte_offset, rtl.len());
+        assert_eq!(rstops.last().unwrap().byte_offset, 0);
+        let step_right = e.move_visual_cursor_with_affinity(
+            rtl,
+            &spec,
+            &[],
+            Some(600.0),
+            rstops[0].byte_offset,
+            rstops[0].affinity,
+            true,
+        );
+        assert!(
+            step_right.0 < rtl.len(),
+            "ArrowRight on pure RTL must decrease byte offset toward 0"
+        );
+        let step_left = e.move_visual_cursor_with_affinity(
+            rtl,
+            &spec,
+            &[],
+            Some(600.0),
+            step_right.0,
+            step_right.1,
+            false,
+        );
+        assert_eq!(step_left.0, rtl.len());
+
+        // Ellipsis truncation maps effective_text offsets back into source `text`.
+        let long = "abcdefghijklmno";
+        let ell_spec = TextSpec::body()
+            .with_overflow(TextOverflow::Ellipsis)
+            .with_max_lines(Some(1))
+            .with_available_width(Some(45.0));
+        let ell_lines = e.visual_cursor_lines(long, &ell_spec, &[], Some(45.0));
+        assert_eq!(ell_lines.len(), 1);
+        assert_eq!(ell_lines[0].last().unwrap().byte_offset, long.len());
     }
 
     #[test]

@@ -20,9 +20,11 @@ use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::{
     AccessKitTreeUpdate, ColorScheme, ContrastMode, FoldPosture, FormaError, NodeId, TreeUpdate,
 };
+use forma_platform::android::hybrid::AndroidHybridSurfaceHost;
 use forma_platform::android::{
-    AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface, LifecycleAction,
-    WindowLifecycleState, apply_android_environment_events, window_handle_from_raw,
+    AndroidEditorBuffer, AndroidEnvironmentEvent, AndroidSafeInsets, AndroidSurface,
+    LifecycleAction, WindowLifecycleState, apply_android_environment_events,
+    window_handle_from_raw,
 };
 use forma_platform::{SessionEvent, SessionSnapshotSlot, SessionStateSnapshot};
 use forma_runtime::native::{NativeEvent, input_event};
@@ -33,9 +35,10 @@ use forma_runtime::{
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 use crate::{
-    HostPayload, MAX_PENDING_SESSION_EVENTS, RouteStack, ViewportMetrics, apply_session_event,
-    fold_posture_from_jni, pack_node_id, rebuild_app_for_route, safe_area_from_android,
-    sanitize_dpr, theme_mode_from_appearance,
+    HostClipboardQueueBridge, HostHybridQueueBridge, HostPayload, MAX_PENDING_SESSION_EVENTS,
+    RouteStack, ViewportMetrics, apply_session_event, fold_posture_from_jni, pack_node_id,
+    rebuild_app_for_route, safe_area_from_android, sanitize_dpr, theme_mode_from_appearance,
+    validate_android_clipboard_payload,
 };
 
 /// Automatic finish timeout (leaves plenty of time for multi-tab adb captures).
@@ -152,7 +155,9 @@ mod jni {
     const IDX_GET_STRING_LENGTH: usize = 164;
     const IDX_GET_STRING_CHARS: usize = 165;
     const IDX_RELEASE_STRING_CHARS: usize = 166;
+    const IDX_GET_ARRAY_LENGTH: usize = 171;
     const IDX_NEW_OBJECT_ARRAY: usize = 172;
+    const IDX_GET_OBJECT_ARRAY_ELEMENT: usize = 173;
     const IDX_SET_OBJECT_ARRAY_ELEMENT: usize = 174;
     const IDX_EXCEPTION_CHECK: usize = 228;
 
@@ -204,12 +209,28 @@ mod jni {
         }
     }
 
-    /// Read a Java `String` using UTF-16 (`GetStringChars`) to avoid Modified-UTF-8 aborts.
+    const DEFAULT_MAX_JNI_UTF16_LEN: i32 = 1024 * 1024;
+
+    /// Read a Java `String` using UTF-16 (`GetStringChars`) with the default 1M UTF-16 cap.
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
     pub unsafe fn read_jstring(env: *mut JNIEnv, js: JString) -> Option<String> {
-        if env.is_null() || js.is_null() {
+        // SAFETY: caller guarantees `env` and `js` are valid JNI handles for this call frame.
+        unsafe { read_jstring_with_limit(env, js, DEFAULT_MAX_JNI_UTF16_LEN) }
+    }
+
+    /// Read a Java `String` using UTF-16 (`GetStringChars`) enforcing `max_utf16_len`
+    /// (avoids Modified-UTF-8 aborts while supporting 4 MiB clipboard payloads).
+    ///
+    /// # Safety
+    /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    pub unsafe fn read_jstring_with_limit(
+        env: *mut JNIEnv,
+        js: JString,
+        max_utf16_len: i32,
+    ) -> Option<String> {
+        if env.is_null() || js.is_null() || max_utf16_len < 0 {
             return None;
         }
         type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JString) -> JSize;
@@ -226,9 +247,8 @@ mod jni {
         let get_chars: GetCharsFn = unsafe { core::mem::transmute(get_fp) };
         let release_chars: ReleaseCharsFn = unsafe { core::mem::transmute(rel_fp) };
 
-        const MAX_JNI_UTF16_LEN: i32 = 1024 * 1024;
         let len = unsafe { get_len(env, js) };
-        if !(0..=MAX_JNI_UTF16_LEN).contains(&len) {
+        if !(0..=max_utf16_len).contains(&len) {
             return None;
         }
         if len == 0 {
@@ -246,6 +266,70 @@ mod jni {
         let value = String::from_utf16_lossy(utf16);
         unsafe { release_chars(env, js, ptr) };
         Some(value)
+    }
+
+    /// Read a Java `String[]` capped strictly at `MAX_CLIPBOARD_FILE_URIS` (rejecting overflow,
+    /// checking exceptions after `GetArrayLength` and `GetObjectArrayElement`, and releasing
+    /// every non-null element local ref unconditionally).
+    ///
+    /// # Safety
+    /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    pub unsafe fn read_string_array(env: *mut JNIEnv, arr: JObjectArray) -> Option<Vec<String>> {
+        if env.is_null() || arr.is_null() {
+            return None;
+        }
+        type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JObjectArray) -> JSize;
+        type GetElemFn = unsafe extern "system" fn(*mut JNIEnv, JObjectArray, JSize) -> JObject;
+        // SAFETY: `env` is valid and slot indices match NDK 27.2 `jni.h`.
+        let (Some(len_fp), Some(elem_fp)) = (unsafe {
+            (
+                slot(env, IDX_GET_ARRAY_LENGTH),
+                slot(env, IDX_GET_OBJECT_ARRAY_ELEMENT),
+            )
+        }) else {
+            return None;
+        };
+        // SAFETY: slot 171 matches `jsize (*GetArrayLength)(JNIEnv*, jarray)`.
+        let get_len: GetLenFn = unsafe { core::mem::transmute(len_fp) };
+        // SAFETY: slot 173 matches `jobject (*GetObjectArrayElement)(JNIEnv*, jobjectArray, jsize)`.
+        let get_elem: GetElemFn = unsafe { core::mem::transmute(elem_fp) };
+
+        // SAFETY: `env` and `arr` are non-null JNI handles for this frame.
+        let len = unsafe { get_len(env, arr) };
+        // SAFETY: immediate exception check per JNI contract.
+        if unsafe { exception_check(env) } {
+            // SAFETY: clears pending exception raised by `GetArrayLength`.
+            unsafe { exception_clear(env) };
+            return None;
+        }
+        if len < 0 || (len as usize) > forma_kernel::MAX_CLIPBOARD_FILE_URIS {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            // SAFETY: `0 <= i < len` verified above.
+            let elem = unsafe { get_elem(env, arr, i) };
+            // SAFETY: immediate exception check per JNI contract.
+            if unsafe { exception_check(env) } {
+                // SAFETY: clears pending exception raised by `GetObjectArrayElement`.
+                unsafe { exception_clear(env) };
+                if !elem.is_null() {
+                    // SAFETY: releases element local ref before returning error.
+                    unsafe { delete_local_ref(env, elem) };
+                }
+                return None;
+            }
+            if !elem.is_null() {
+                // SAFETY: `elem` is a non-null `jstring` element owned as a local ref for this frame.
+                let parsed = unsafe { read_jstring(env, elem) };
+                // SAFETY: unconditionally delete local ref even if `read_jstring` returned `None`.
+                unsafe { delete_local_ref(env, elem) };
+                if let Some(s) = parsed {
+                    out.push(s);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Allocate a Java `String[]` via UTF-16 `NewString` (immune to Modified-UTF-8 CheckJNI).
@@ -358,6 +442,7 @@ impl StateSignature {
 /// Active rendering session bound to a live `ANativeWindow`.
 struct HostState {
     surface: AndroidSurface,
+    hybrid_host: AndroidHybridSurfaceHost,
     window_id: WindowId,
     session_id: u64,
     app: WorkbenchApp,
@@ -369,7 +454,9 @@ struct HostState {
     scroll_offsets: Vec<(u64, i32)>,
     last_signature: StateSignature,
     prev_ax_nodes: BTreeSet<NodeId>,
+    editor: AndroidEditorBuffer,
     search_query: String,
+    search_query_dirty: bool,
     started: Instant,
     last_present: Instant,
 }
@@ -378,6 +465,9 @@ struct HostState {
 struct HostRuntime {
     lifecycle: WindowLifecycleState,
     host: Option<HostState>,
+    hybrid_bridge_attached: bool,
+    hybrid_bridge: Arc<HostHybridQueueBridge>,
+    clipboard_bridge: Arc<HostClipboardQueueBridge>,
     next_session_id: u64,
     snapshot_slot: SessionSnapshotSlot,
     display_dpr: f32,
@@ -395,6 +485,9 @@ impl HostRuntime {
         Self {
             lifecycle: WindowLifecycleState::new(),
             host: None,
+            hybrid_bridge_attached: false,
+            hybrid_bridge: Arc::new(HostHybridQueueBridge::new()),
+            clipboard_bridge: Arc::new(HostClipboardQueueBridge::new()),
             next_session_id: 1,
             snapshot_slot: SessionSnapshotSlot::new(),
             display_dpr: 1.0,
@@ -560,6 +653,9 @@ fn boot(
         }
     })?;
     surface.attach_window(handle)?;
+    let clipboard_bridge: Arc<dyn forma_platform::android::AndroidClipboardBridge> =
+        Arc::clone(&rt.clipboard_bridge) as _;
+    surface.set_clipboard_bridge(Some(clipboard_bridge));
     if let Some(insets) = rt.pending_safe_area {
         surface.set_safe_area(insets);
     }
@@ -651,8 +747,17 @@ fn boot(
 
     let now = Instant::now();
     let placeholder_sig = StateSignature::from_app(&app);
+    let mut hybrid_host = AndroidHybridSurfaceHost::new();
+    if rt.hybrid_bridge_attached {
+        let hybrid_bridge: Arc<dyn forma_platform::android::hybrid::AndroidHybridJniBridge> =
+            Arc::clone(&rt.hybrid_bridge) as _;
+        hybrid_host.attach_jni_bridge(hybrid_bridge);
+    }
+    let mut editor = AndroidEditorBuffer::new();
+    editor.replace_all(&search_query);
     let mut host = HostState {
         surface,
+        hybrid_host,
         window_id,
         session_id,
         app,
@@ -663,7 +768,9 @@ fn boot(
         scroll_offsets,
         last_signature: placeholder_sig,
         prev_ax_nodes: BTreeSet::new(),
+        editor,
         search_query,
+        search_query_dirty: false,
         started: now,
         last_present: now,
     };
@@ -998,21 +1105,15 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
             // `pending_events` before appending, so pending events always precede surface events.
             let mut drained = std::mem::take(&mut rt.pending_events);
             drained.extend(host.surface.take_native_events());
-            // Drain IME and environment FIFOs every frame so neither 256-entry queue backs up.
-            let mut search_changed = false;
-            for event in host.surface.take_ime_events() {
-                if let ImeEvent::Commit(text) = event {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !filtered.is_empty() {
-                        host.search_query.push_str(&filtered);
-                        search_changed = true;
-                        e2e_log(&format!(
-                            "e2e_ime len={} query={}",
-                            filtered.len(),
-                            host.search_query
-                        ));
-                    }
-                }
+            // Drain IME and drag-drop FIFOs every frame in strict arrival order.
+            let mut search_changed = flush_ime_events(host);
+            if host.search_query_dirty {
+                host.search_query_dirty = false;
+                search_changed = true;
+            }
+            for drag in host.surface.drain_drag_drop_events() {
+                e2e_log(&format!("e2e_drag_drop {drag:?}"));
+                rt.dirty = true;
             }
             let env_events = host.surface.take_environment_events();
             let mut env_changed = false;
@@ -1139,6 +1240,15 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnKey(
                 .push_key_event(host.window_id, keycode, shift != 0, pressed != 0);
             let after = host.surface.take_native_events();
             let pushed = !after.is_empty();
+            // Keep `host.editor` and `host.search_query` synced on hardware/IME backspace.
+            if pressed != 0 && keycode == 67 {
+                let _ = flush_ime_events(host);
+                if host.editor.delete_backward() {
+                    host.search_query = host.editor.text().to_owned();
+                    host.search_query_dirty = true;
+                    rt.dirty = true;
+                }
+            }
             rt.pending_events.extend(before);
             rt.pending_events.extend(after);
             if pushed {
@@ -1439,6 +1549,298 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativePerformAxA
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeSetHybridBridgeAttached(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    attached: jni::JBoolean,
+) {
+    catch_jni(c"e2e_panic nativeSetHybridBridgeAttached", (), || {
+        let is_attached = attached != 0;
+        let _ = with_runtime(|rt| {
+            rt.hybrid_bridge_attached = is_attached;
+            if let Some(host) = rt.host.as_mut() {
+                if is_attached {
+                    let hybrid_bridge: Arc<
+                        dyn forma_platform::android::hybrid::AndroidHybridJniBridge,
+                    > = Arc::clone(&rt.hybrid_bridge) as _;
+                    host.hybrid_host.attach_jni_bridge(hybrid_bridge);
+                } else {
+                    host.hybrid_host.detach_jni_bridge();
+                }
+            }
+        });
+    });
+}
+
+fn flush_ime_events(host: &mut HostState) -> bool {
+    let mut changed = false;
+    for event in host.surface.take_ime_events() {
+        match event {
+            ImeEvent::Begin => {}
+            ImeEvent::Preedit(text) => {
+                host.editor.set_composing_text(&text, 1);
+            }
+            ImeEvent::Commit(text) => {
+                let prev = host.editor.text().to_owned();
+                host.editor.commit_text(&text, 1);
+                if host.editor.text() != prev {
+                    host.search_query = host.editor.text().to_owned();
+                    changed = true;
+                    e2e_log(&format!(
+                        "e2e_ime len={} query={}",
+                        text.len(),
+                        host.search_query
+                    ));
+                }
+            }
+            ImeEvent::Cancel => {
+                host.editor.cancel_composing_text();
+            }
+        }
+    }
+    changed
+}
+
+/// Every UTF-16 unit encodes to >= 1 UTF-8 byte, so `MAX_CLIPBOARD_BYTES` UTF-16 units is
+/// an exact upper bound for valid 4 MiB clipboard strings before UTF-8 byte validation runs.
+const MAX_CLIPBOARD_JNI_UTF16_LEN: i32 = forma_kernel::MAX_CLIPBOARD_BYTES as i32;
+
+unsafe fn read_optional_clipboard_payload(
+    env: *mut jni::JNIEnv,
+    plain_text: jni::JString,
+    html: jni::JString,
+    uris: jni::JObjectArray,
+) -> Option<forma_kernel::ClipboardPayload> {
+    let plain = if plain_text.is_null() {
+        None
+    } else {
+        // SAFETY: `env` and non-null `plain_text` are valid JNI handles for this call.
+        Some(unsafe { jni::read_jstring_with_limit(env, plain_text, MAX_CLIPBOARD_JNI_UTF16_LEN) }?)
+    };
+    let html_val = if html.is_null() {
+        None
+    } else {
+        // SAFETY: `env` and non-null `html` are valid JNI handles for this call.
+        Some(unsafe { jni::read_jstring_with_limit(env, html, MAX_CLIPBOARD_JNI_UTF16_LEN) }?)
+    };
+    let file_uris = if uris.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: `env` and non-null `uris` are valid JNI handles for this call.
+        unsafe { jni::read_string_array(env, uris) }?
+    };
+    let payload = forma_kernel::ClipboardPayload {
+        plain_text: plain,
+        html: html_val,
+        image_rgba: None,
+        file_uris,
+    };
+    validate_android_clipboard_payload(&payload).ok()?;
+    Some(payload)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnClipboardSnapshot(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    plain_text: jni::JString,
+    html: jni::JString,
+    uris: jni::JObjectArray,
+) {
+    catch_jni(c"e2e_panic nativeOnClipboardSnapshot", (), || {
+        // SAFETY: `env` and JNI arguments are live for this call frame.
+        let Some(payload) =
+            (unsafe { read_optional_clipboard_payload(env, plain_text, html, uris) })
+        else {
+            return;
+        };
+        let _ = with_runtime(|rt| {
+            let _ = rt.clipboard_bridge.update_snapshot(payload);
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeDrainClipboardOps(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+) -> jni::JObjectArray {
+    catch_jni(
+        c"e2e_panic nativeDrainClipboardOps",
+        ptr::null_mut(),
+        || {
+            let rows = with_runtime(|rt| rt.clipboard_bridge.drain_formatted()).unwrap_or_default();
+            // SAFETY: `env` is valid for the active JNI call and reuses verified `jni::build_string_array`.
+            unsafe { jni::build_string_array(env, &rows) }
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnDragDrop(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    kind: i32,
+    raw_x: f32,
+    raw_y: f32,
+    plain_text: jni::JString,
+    html: jni::JString,
+    uris: jni::JObjectArray,
+) {
+    catch_jni(c"e2e_panic nativeOnDragDrop", (), || {
+        if !raw_x.is_finite() || !raw_y.is_finite() || !(0..=3).contains(&kind) {
+            return;
+        }
+        let enter_items = if kind == 0 {
+            if uris.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: `env` and non-null `uris` are live JNI handles for this call frame.
+                let Some(items) = (unsafe { jni::read_string_array(env, uris) }) else {
+                    return;
+                };
+                items
+            }
+        } else {
+            Vec::new()
+        };
+        let drop_payload = if kind == 2 {
+            // SAFETY: `env` and JNI handles are live for this call frame.
+            let Some(p) = (unsafe { read_optional_clipboard_payload(env, plain_text, html, uris) })
+            else {
+                return;
+            };
+            p
+        } else {
+            forma_kernel::ClipboardPayload::default()
+        };
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            let (x, y) = host.metrics.screen_to_logical(raw_x, raw_y);
+            let ev = match kind {
+                0 => forma_kernel::DragDropEvent::Enter(enter_items, x, y),
+                1 => forma_kernel::DragDropEvent::Over(x, y),
+                2 => forma_kernel::DragDropEvent::Drop(drop_payload, x, y),
+                3 => forma_kernel::DragDropEvent::Leave,
+                _ => return,
+            };
+            if host.surface.push_drag_drop_event(ev).is_ok() {
+                rt.dirty = true;
+            }
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSetComposingRegion(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    start_utf16: i32,
+    end_utf16: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnSetComposingRegion", (), || {
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            if flush_ime_events(host) {
+                host.search_query_dirty = true;
+                rt.dirty = true;
+            }
+            host.editor.set_composing_region(start_utf16, end_utf16);
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnDeleteSurrounding(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    before_utf16: i32,
+    after_utf16: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnDeleteSurrounding", (), || {
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            let flushed = flush_ime_events(host);
+            let (del_b, del_a) = host
+                .editor
+                .delete_surrounding_utf16(before_utf16.max(0), after_utf16.max(0));
+            if flushed || del_b > 0 || del_a > 0 {
+                host.search_query = host.editor.text().to_owned();
+                host.search_query_dirty = true;
+                rt.dirty = true;
+            }
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSetSelection(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    start_utf16: i32,
+    end_utf16: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnSetSelection", (), || {
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            if flush_ime_events(host) {
+                host.search_query_dirty = true;
+                rt.dirty = true;
+            }
+            host.editor.set_selection(start_utf16, end_utf16);
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnEditorAction(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    action_id: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnEditorAction", (), || {
+        // IME_ACTION_GO = 2, IME_ACTION_SEARCH = 3, IME_ACTION_DONE = 6.
+        if !matches!(action_id, 2 | 3 | 6) {
+            return;
+        }
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            let before = host.surface.take_native_events();
+            // AKEYCODE_ENTER = 66.
+            host.surface.push_key_event(host.window_id, 66, false, true);
+            host.surface
+                .push_key_event(host.window_id, 66, false, false);
+            let after = host.surface.take_native_events();
+            rt.pending_events.extend(before);
+            rt.pending_events.extend(after);
+            rt.dirty = true;
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeDrainHybridOps(
+    env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+) -> jni::JObjectArray {
+    catch_jni(c"e2e_panic nativeDrainHybridOps", ptr::null_mut(), || {
+        let rows = with_runtime(|rt| rt.hybrid_bridge.drain_formatted()).unwrap_or_default();
+        // SAFETY: `env` is valid for the active JNI call and reuses verified `jni::build_string_array` slots.
+        unsafe { jni::build_string_array(env, &rows) }
+    })
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeShutdown(
     _env: *mut jni::JNIEnv,
     _cls: jni::JClass,
@@ -1449,6 +1851,13 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeShutdown(
                 && let Some(mut rt) = guard.take()
             {
                 let _ = rt.lifecycle.on_destroy();
+                rt.hybrid_bridge_attached = false;
+                if let Some(host) = rt.host.as_mut() {
+                    host.hybrid_host.detach_jni_bridge();
+                    host.surface.set_clipboard_bridge(None);
+                }
+                rt.hybrid_bridge.clear();
+                rt.clipboard_bridge.clear();
                 drop(rt.host.take());
             }
         });

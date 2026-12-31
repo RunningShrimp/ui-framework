@@ -17,21 +17,24 @@ use forma_kernel::{
     validate_native_view_slot,
 };
 use forma_layout::{
-    AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, Overflow, Point, Rect as LayoutRect, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, FromFr, FromLength, FromPercent,
+    GridAutoFlow, GridTemplateComponent, JustifyContent, LengthPercentage, LengthPercentageAuto,
+    Overflow, Point, Rect as LayoutRect, Size, Style, TaffyAuto, TaffyMaxContent, TaffyMinContent,
 };
 
 use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
 use crate::input::{Edge, Gesture, GestureAxis, GestureBinding, GestureOutcome, GesturePhase};
 use crate::ir_schema::{
     CommandNodeId, FUEV_FLAGS_DEFAULT, FUEV_MAGIC, FUEV_VERSION, FUIC_FLAGS_DEFAULT,
-    FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, LayoutAlign, LayoutDirection, LayoutJustify,
-    MAX_WHEN_STATE_DEPTH, NodeKind, TEXT_ROLE_DISCRIMINANTS, decode_action_intent,
-    decode_ax_states, decode_color_role, decode_key, decode_layout_align, decode_layout_direction,
+    FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, GridAutoFlowMode, GridSpec, GridTrack, LayoutAlign,
+    LayoutDirection, LayoutJustify, MAX_GRID_TRACKS, MAX_WHEN_STATE_DEPTH, NodeKind,
+    TEXT_ROLE_DISCRIMINANTS, decode_action_intent, decode_ax_states, decode_color_role,
+    decode_grid_auto_flow, decode_key, decode_layout_align, decode_layout_direction,
     decode_layout_justify, decode_node_kind, decode_overlay_kind, decode_risk_tier, decode_role,
-    decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role, encode_key,
-    encode_layout_align, encode_layout_direction, encode_layout_justify, encode_node_kind,
-    encode_overlay_kind, encode_risk_tier, encode_role, encode_surface_role,
+    decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role,
+    encode_grid_auto_flow, encode_key, encode_layout_align, encode_layout_direction,
+    encode_layout_justify, encode_node_kind, encode_overlay_kind, encode_risk_tier, encode_role,
+    encode_surface_role,
 };
 use crate::modifier::{
     BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpec, CursorKind, CustomPaintSpec,
@@ -74,6 +77,7 @@ const OP_ALIGN: u8 = 0x0B;
 const OP_SCROLL: u8 = 0x0C;
 const OP_Z_INDEX: u8 = 0x0D;
 const OP_CONTENT_CLAMP: u8 = 0x0E;
+const OP_GRID: u8 = 0x0F;
 const OP_BACKGROUND: u8 = 0x10;
 const OP_FOREGROUND: u8 = 0x11;
 const OP_SURFACE: u8 = 0x12;
@@ -1039,6 +1043,27 @@ fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaEr
             encode_rect(w, *bounds)?;
             w.opt(*clip, encode_rect)?;
         }
+        SceneItem::WideRect {
+            rect,
+            radii,
+            color,
+            clip,
+        } => {
+            w.u8(10);
+            encode_rect(w, *rect)?;
+            encode_radii(w, *radii)?;
+            w.u8(match color.space {
+                forma_kernel::ColorSpace::Srgb => 0,
+                forma_kernel::ColorSpace::SrgbLinear => 1,
+                forma_kernel::ColorSpace::DisplayP3 => 2,
+                forma_kernel::ColorSpace::ExtendedLinear => 3,
+            });
+            w.finite_f32(color.r, "wide_color.r")?;
+            w.finite_f32(color.g, "wide_color.g")?;
+            w.finite_f32(color.b, "wide_color.b")?;
+            w.finite_f32(color.alpha, "wide_color.alpha")?;
+            w.opt(*clip, encode_rect)?;
+        }
         SceneItem::NativeViewSlot(slot) => {
             validate_native_view_slot(slot).map_err(|e| invalid_ir(format!("native_view: {e}")))?;
             w.u8(9);
@@ -1297,6 +1322,31 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                 .map_err(|e| invalid_ir(format!("native_view: {e}")))?;
             Ok(SceneItem::NativeViewSlot(slot))
         }
+        10 => {
+            let rect = decode_rect(r)?;
+            let radii = decode_radii(r)?;
+            let space = match r.u8()? {
+                0 => forma_kernel::ColorSpace::Srgb,
+                1 => forma_kernel::ColorSpace::SrgbLinear,
+                2 => forma_kernel::ColorSpace::DisplayP3,
+                3 => forma_kernel::ColorSpace::ExtendedLinear,
+                b => return Err(invalid_ir(format!("invalid ColorSpace tag {b}"))),
+            };
+            let color = forma_kernel::WideColor {
+                space,
+                r: r.finite_f32("wide_color.r")?,
+                g: r.finite_f32("wide_color.g")?,
+                b: r.finite_f32("wide_color.b")?,
+                alpha: r.finite_f32("wide_color.alpha")?,
+            };
+            let clip = r.opt(decode_rect)?;
+            Ok(SceneItem::WideRect {
+                rect,
+                radii,
+                color,
+                clip,
+            })
+        }
         b => Err(invalid_ir(format!("invalid SceneItem tag {b}"))),
     }
 }
@@ -1387,6 +1437,10 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
         ModifierOp::ContentClamp { max_ch } => {
             w.u8(OP_CONTENT_CLAMP);
             w.u16(*max_ch);
+        }
+        ModifierOp::Grid(spec) => {
+            w.u8(OP_GRID);
+            encode_grid_spec(w, spec)?;
         }
         ModifierOp::Background(color) => {
             w.u8(OP_BACKGROUND);
@@ -1598,6 +1652,93 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
     Ok(())
 }
 
+fn encode_grid_tracks(
+    w: &mut WireWriter,
+    tracks: &[GridTrack],
+    label: &str,
+) -> Result<(), FormaError> {
+    if tracks.len() > MAX_GRID_TRACKS {
+        return Err(invalid_ir(format!(
+            "{label} len {} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})",
+            tracks.len()
+        )));
+    }
+    let count = u16::try_from(tracks.len())
+        .map_err(|_| invalid_ir(format!("{label} len exceeds u16::MAX")))?;
+    w.u16(count);
+    for track in tracks {
+        match *track {
+            GridTrack::Px(v) => {
+                w.u8(0);
+                w.non_neg_f32(v, "grid.track.px")?;
+            }
+            GridTrack::Percent(v) => {
+                w.u8(1);
+                w.non_neg_f32(v, "grid.track.percent")?;
+            }
+            GridTrack::Fr(v) => {
+                w.u8(2);
+                w.non_neg_f32(v, "grid.track.fr")?;
+            }
+            GridTrack::Auto => w.u8(3),
+            GridTrack::MinContent => w.u8(4),
+            GridTrack::MaxContent => w.u8(5),
+        }
+    }
+    Ok(())
+}
+
+fn encode_grid_spec(w: &mut WireWriter, spec: &GridSpec) -> Result<(), FormaError> {
+    w.u8(encode_grid_auto_flow(spec.auto_flow));
+    encode_grid_tracks(w, &spec.columns, "grid.columns")?;
+    encode_grid_tracks(w, &spec.rows, "grid.rows")
+}
+
+fn decode_grid_tracks(r: &mut WireReader<'_>, label: &str) -> Result<Vec<GridTrack>, FormaError> {
+    let len = usize::from(r.u16()?);
+    if len > MAX_GRID_TRACKS {
+        return Err(invalid_ir(format!(
+            "{label} len {len} exceeds MAX_GRID_TRACKS ({MAX_GRID_TRACKS})"
+        )));
+    }
+    let mut out = Vec::with_capacity(len.min(MAX_INITIAL_DECODE_CAP));
+    for _ in 0..len {
+        let track = match r.u8()? {
+            0 => GridTrack::Px(r.non_neg_f32("grid.track.px")?),
+            1 => GridTrack::Percent(r.non_neg_f32("grid.track.percent")?),
+            2 => GridTrack::Fr(r.non_neg_f32("grid.track.fr")?),
+            3 => GridTrack::Auto,
+            4 => GridTrack::MinContent,
+            5 => GridTrack::MaxContent,
+            tag => return Err(invalid_ir(format!("invalid GridTrack tag {tag}"))),
+        };
+        out.push(track);
+    }
+    Ok(out)
+}
+
+fn decode_grid_spec(r: &mut WireReader<'_>) -> Result<GridSpec, FormaError> {
+    let auto_flow = decode_grid_auto_flow(r.u8()?)?;
+    let columns = decode_grid_tracks(r, "grid.columns")?;
+    let rows = decode_grid_tracks(r, "grid.rows")?;
+    Ok(GridSpec {
+        columns,
+        rows,
+        auto_flow,
+    })
+}
+
+fn grid_track_to_taffy(track: &GridTrack) -> GridTemplateComponent<String> {
+    match *track {
+        GridTrack::Px(v) => GridTemplateComponent::from_length(v),
+        GridTrack::Percent(v) => GridTemplateComponent::from_percent(v),
+        GridTrack::Fr(v) => GridTemplateComponent::from_fr(v),
+        GridTrack::Auto => GridTemplateComponent::AUTO,
+        GridTrack::MinContent => GridTemplateComponent::MIN_CONTENT,
+        GridTrack::MaxContent => GridTemplateComponent::MAX_CONTENT,
+    }
+}
+
 fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp, FormaError> {
     match r.u8()? {
         OP_WIDTH => Ok(ModifierOp::Width(decode_size_spec(r)?)),
@@ -1632,6 +1773,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
         }),
         OP_Z_INDEX => Ok(ModifierOp::ZIndex(r.i16()?)),
         OP_CONTENT_CLAMP => Ok(ModifierOp::ContentClamp { max_ch: r.u16()? }),
+        OP_GRID => Ok(ModifierOp::Grid(decode_grid_spec(r)?)),
         OP_BACKGROUND => Ok(ModifierOp::Background(decode_color(r)?)),
         OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color(r)?)),
         OP_SURFACE => Ok(ModifierOp::Surface(decode_surface_role(r.u8()?)?)),
@@ -2172,6 +2314,22 @@ enum GestureDispatchEntry {
     },
 }
 
+fn snapshot_node_table<T: Clone>(table: &NodeTable<T>) -> Vec<(NodeId, T)> {
+    let mut out = Vec::new();
+    table.for_each(|node, val| {
+        out.push((node, val.clone()));
+    });
+    out
+}
+
+fn restore_node_table<T>(entries: Vec<(NodeId, T)>) -> NodeTable<T> {
+    let mut table = NodeTable::new();
+    for (node, val) in entries {
+        table.insert(node, val);
+    }
+    table
+}
+
 fn gesture_phase_byte(phase: GesturePhase) -> u8 {
     match phase {
         GesturePhase::Began => 0,
@@ -2179,6 +2337,36 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
         GesturePhase::Ended => 2,
         GesturePhase::Cancelled => 3,
     }
+}
+
+enum DeferredCommitOp {
+    RemoveSubtree(NodeId),
+    RemoveListener(ListenerId),
+    CancelPointer(u32),
+    DragFeed {
+        pointer_id: u32,
+        event_type: EventType,
+        node: NodeId,
+        at: Point<f32>,
+        now_ns: u64,
+    },
+}
+
+#[derive(Default)]
+struct RollbackLog {
+    deferred_ops: Vec<DeferredCommitOp>,
+    added_listeners: Vec<ListenerId>,
+}
+
+/// Result summary returned by [`UiCommandExecutor::apply_bytes_rollback_safe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuicReloadReport {
+    /// Committed root command node ID.
+    pub root: CommandNodeId,
+    /// Number of commands decoded and committed in this `.fuic` batch.
+    pub commands_applied: usize,
+    /// Active node count tracked by the executor after commit.
+    pub node_count: usize,
 }
 
 /// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
@@ -2496,6 +2684,402 @@ impl UiCommandExecutor {
         self.apply_batch(engine, &cmds)
     }
 
+    /// Atomically decode and apply a `.fuic` v2 batch while rolling back executor and engine
+    /// mutations on any decode, validation, or post-validation mid-commit failure (`SPEC-V5-06-R4`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] after restoring the pre-reload state on failure.
+    pub fn apply_bytes_rollback_safe(
+        &mut self,
+        engine: &mut FrameEngine,
+        bytes: &[u8],
+    ) -> Result<FuicReloadReport, FormaError> {
+        self.apply_bytes_rollback_safe_inner(engine, bytes, None)
+    }
+
+    fn apply_bytes_rollback_safe_inner(
+        &mut self,
+        engine: &mut FrameEngine,
+        bytes: &[u8],
+        fail_after_cmd: Option<usize>,
+    ) -> Result<FuicReloadReport, FormaError> {
+        let cmds = decode_batch(bytes)?;
+        let validated = self.validate_and_fold_batch(engine, &cmds)?;
+        let engine_checkpoint = engine.capture_rollback_checkpoint();
+        let prev_id_to_node = self.id_to_node.clone();
+        let prev_node_to_id = snapshot_node_table(&self.node_to_id);
+        let prev_node_kinds = self.node_kinds.clone();
+        let prev_active_drags = self.active_drags.clone();
+        let prev_last_root = self.last_root;
+        let prev_next_drag_ns = self.next_drag_ns;
+        let prev_pending_events = self.pending_events.borrow().clone();
+        let prev_hit_slop = snapshot_node_table(&self.hit_slop);
+        let prev_unapplied = snapshot_node_table(&self.unapplied_modifiers);
+        let prev_env_scopes = snapshot_node_table(&self.env_scopes);
+        let prev_command_bindings = snapshot_node_table(&self.command_bindings);
+        let prev_gesture_dispatch = snapshot_node_table(&self.gesture_dispatch);
+        let prev_listeners = snapshot_node_table(&self.listeners);
+
+        let mut created_nodes: Vec<NodeId> = Vec::new();
+        let mut node_snapshots: BTreeMap<NodeId, crate::engine::NodeUndoSnapshot> = BTreeMap::new();
+        let mut original_children: NodeTable<Vec<NodeId>> = NodeTable::new();
+        let mut rollback_log = RollbackLog::default();
+        let record_parent_children =
+            |engine: &FrameEngine,
+             parent: NodeId,
+             created: &[NodeId],
+             table: &mut NodeTable<Vec<NodeId>>| {
+                if !created.contains(&parent)
+                    && table.get(parent).is_none()
+                    && let Ok(children) = engine.tree().children(parent)
+                {
+                    table.insert(parent, children);
+                }
+            };
+        let capture =
+            |engine: &FrameEngine,
+             id: CommandNodeId,
+             id_map: &BTreeMap<CommandNodeId, NodeId>,
+             created: &[NodeId],
+             snaps: &mut BTreeMap<NodeId, crate::engine::NodeUndoSnapshot>| {
+                if let Some(&node) = id_map.get(&id)
+                    && !created.contains(&node)
+                    && !snaps.contains_key(&node)
+                    && let Some(snap) = engine.snapshot_node_for_rollback(node)
+                {
+                    snaps.insert(node, snap);
+                }
+            };
+
+        let fallback_root = self.last_root;
+        let mut committed_root: Option<CommandNodeId> = None;
+        let commands_applied = validated.len();
+
+        let commit_res: Result<CommandNodeId, FormaError> = (|| {
+            for (idx, cmd) in validated.into_iter().enumerate() {
+                if fail_after_cmd == Some(idx) {
+                    return Err(invalid_ir("injected post-validation failure"));
+                }
+                match cmd {
+                    ValidatedCommand::CreateNode { id, kind } => {
+                        let node = engine.try_create_node()?;
+                        created_nodes.push(node);
+                        self.id_to_node.insert(id, node);
+                        self.node_to_id.insert(node, id);
+                        self.node_kinds.insert(id, kind);
+                    }
+                    ValidatedCommand::SetModifiers {
+                        id,
+                        mode,
+                        folded,
+                        opacity_explicit,
+                        existed_before,
+                    } => {
+                        capture(
+                            engine,
+                            id,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        let node = self.require_node(id)?;
+                        self.apply_folded_modifiers(
+                            engine,
+                            node,
+                            mode,
+                            *folded,
+                            opacity_explicit,
+                            existed_before,
+                            Some(&mut rollback_log),
+                        )?;
+                    }
+                    ValidatedCommand::SetText {
+                        id,
+                        text,
+                        font_size,
+                        weight,
+                        multiline,
+                    } => {
+                        capture(
+                            engine,
+                            id,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        let node = self.require_node(id)?;
+                        engine.set_leaf_text(node, text, font_size, weight, None);
+                        engine.set_leaf_multiline(node, multiline);
+                    }
+                    ValidatedCommand::InsertChild { parent, child, pos } => {
+                        let parent_node = self.require_node(parent)?;
+                        let child_node = self.require_node(child)?;
+                        if let Ok(Some(old_parent)) = engine.tree().parent(child_node) {
+                            record_parent_children(
+                                engine,
+                                old_parent,
+                                &created_nodes,
+                                &mut original_children,
+                            );
+                        }
+                        record_parent_children(
+                            engine,
+                            parent_node,
+                            &created_nodes,
+                            &mut original_children,
+                        );
+                        capture(
+                            engine,
+                            child,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        engine.insert_child(parent_node, child_node, pos)?;
+                    }
+                    ValidatedCommand::RemoveSubtree { id } => {
+                        let node = self.require_node(id)?;
+                        if let Ok(Some(old_parent)) = engine.tree().parent(node) {
+                            record_parent_children(
+                                engine,
+                                old_parent,
+                                &created_nodes,
+                                &mut original_children,
+                            );
+                        }
+                        // Detach now and unmount only on commit so rollback restores live subtrees intact.
+                        engine.detach_node(node)?;
+                        self.remove_subtree_state(engine, node, Some(&mut rollback_log))?;
+                        rollback_log
+                            .deferred_ops
+                            .push(DeferredCommitOp::RemoveSubtree(node));
+                    }
+                    ValidatedCommand::OverlayOp { id, op } => {
+                        let node = self.require_node(id)?;
+                        match op {
+                            OverlayCommand::Open {
+                                kind,
+                                anchor,
+                                dismiss_on_outside,
+                                modal_scrim,
+                            } => {
+                                let anchor_node = match anchor {
+                                    Some(a) => Some(self.require_node(a)?),
+                                    None => None,
+                                };
+                                engine.push_overlay(OverlayEntry {
+                                    node,
+                                    kind,
+                                    anchor: anchor_node,
+                                    dismiss_on_outside,
+                                    modal_scrim,
+                                })?;
+                            }
+                            OverlayCommand::Close => {
+                                if self.close_overlay_node(engine, node)? {
+                                    self.pending_events
+                                        .borrow_mut()
+                                        .push(UiEvent::OverlayClosed(id));
+                                }
+                            }
+                        }
+                    }
+                    ValidatedCommand::DragOp { id, op } => {
+                        let node = self.require_node(id)?;
+                        let now_ns = self.next_drag_ns;
+                        self.next_drag_ns = self.next_drag_ns.saturating_add(DRAG_NS_STEP);
+                        match op {
+                            DragCommand::Begin {
+                                pointer_x,
+                                pointer_y,
+                            } => {
+                                self.active_drags
+                                    .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerDown,
+                                    node,
+                                    at: Point {
+                                        x: pointer_x,
+                                        y: pointer_y,
+                                    },
+                                    now_ns,
+                                });
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 0,
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                            DragCommand::Update { dx, dy } => {
+                                let entry = self.active_drags.get_mut(&id).ok_or_else(|| {
+                                    invalid_ir("DragOp::Update without active Begin")
+                                })?;
+                                entry.2 = dx;
+                                entry.3 = dy;
+                                let (start_x, start_y) = (entry.0, entry.1);
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerMove,
+                                    node,
+                                    at: Point {
+                                        x: start_x + dx,
+                                        y: start_y + dy,
+                                    },
+                                    now_ns,
+                                });
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 1,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                            DragCommand::End => {
+                                let (start_x, start_y, last_dx, last_dy) =
+                                    self.active_drags.remove(&id).ok_or_else(|| {
+                                        invalid_ir("DragOp::End without active Begin")
+                                    })?;
+                                rollback_log.deferred_ops.push(DeferredCommitOp::DragFeed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerUp,
+                                    node,
+                                    at: Point {
+                                        x: start_x + last_dx,
+                                        y: start_y + last_dy,
+                                    },
+                                    now_ns,
+                                });
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 2,
+                                    dx: last_dx,
+                                    dy: last_dy,
+                                });
+                            }
+                            DragCommand::Cancel => {
+                                self.active_drags.remove(&id);
+                                rollback_log
+                                    .deferred_ops
+                                    .push(DeferredCommitOp::CancelPointer(id.0));
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 3,
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                        }
+                    }
+                    ValidatedCommand::SetEnv { id, overrides } => {
+                        let node = self.require_node(id)?;
+                        self.env_scopes.insert(node, overrides.to_vec());
+                    }
+                    ValidatedCommand::BindCommand { id, command, event } => {
+                        let node = self.require_node(id)?;
+                        engine.bind_command_handler(node, command)?;
+                        self.attach_command_listener(
+                            engine,
+                            node,
+                            command,
+                            event,
+                            Some(&mut rollback_log),
+                        )?;
+                    }
+                    ValidatedCommand::Commit { root } => {
+                        engine.normalize_selections()?;
+                        self.last_root = Some(root);
+                        committed_root = Some(root);
+                    }
+                }
+            }
+            committed_root
+                .or(self.last_root)
+                .or(fallback_root)
+                .ok_or_else(|| invalid_ir("FUIC v2 batch missing Commit command"))
+        })();
+
+        match commit_res {
+            Ok(root) => {
+                // Execute all deferred commit side effects in exact chronological command order.
+                for op in rollback_log.deferred_ops {
+                    match op {
+                        DeferredCommitOp::RemoveSubtree(node) => {
+                            let _ = engine.unmount_subtree(node);
+                        }
+                        DeferredCommitOp::RemoveListener(lid) => {
+                            engine.remove_listener(lid);
+                        }
+                        DeferredCommitOp::CancelPointer(pointer_id) => {
+                            engine.cancel_pointer_event(pointer_id);
+                        }
+                        DeferredCommitOp::DragFeed {
+                            pointer_id,
+                            event_type,
+                            node,
+                            at,
+                            now_ns,
+                        } => {
+                            let _ = engine.feed_targeted_pointer_event(
+                                pointer_id,
+                                event_type,
+                                Some(node),
+                                at,
+                                now_ns,
+                            );
+                        }
+                    }
+                }
+                Ok(FuicReloadReport {
+                    root,
+                    commands_applied,
+                    node_count: self.id_to_node.len(),
+                })
+            }
+            Err(err) => {
+                // Detach reparented pre-existing children before unmounting created nodes so
+                // live pre-reload subtrees are never recursively destroyed.
+                engine.detach_non_created_children_before_unmount(&created_nodes);
+                for node in created_nodes.into_iter().rev() {
+                    let _ = engine.unmount_subtree(node);
+                }
+                // Restore per-node fields (and detach previously unparented nodes).
+                for (node, snap) in node_snapshots {
+                    engine.restore_node_from_rollback(node, snap);
+                }
+                // Restore exact pre-batch child ordering for every mutated pre-existing parent.
+                let mut orig_parents: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+                original_children.for_each(|parent, kids| {
+                    orig_parents.push((parent, kids.clone()));
+                });
+                for (parent, orig_kids) in orig_parents {
+                    for (idx, child) in orig_kids.into_iter().enumerate() {
+                        engine.reinsert_node(child, Some((parent, idx)));
+                    }
+                }
+                engine.restore_rollback_checkpoint(engine_checkpoint);
+                for lid in rollback_log.added_listeners {
+                    engine.remove_listener(lid);
+                }
+                self.id_to_node = prev_id_to_node;
+                self.node_to_id = restore_node_table(prev_node_to_id);
+                self.node_kinds = prev_node_kinds;
+                self.active_drags = prev_active_drags;
+                self.last_root = prev_last_root;
+                self.next_drag_ns = prev_next_drag_ns;
+                *self.pending_events.borrow_mut() = prev_pending_events;
+                self.hit_slop = restore_node_table(prev_hit_slop);
+                self.unapplied_modifiers = restore_node_table(prev_unapplied);
+                self.env_scopes = restore_node_table(prev_env_scopes);
+                self.command_bindings = restore_node_table(prev_command_bindings);
+                self.gesture_dispatch = restore_node_table(prev_gesture_dispatch);
+                self.listeners = restore_node_table(prev_listeners);
+                Err(err)
+            }
+        }
+    }
+
     /// 在任何引擎变更前单趟预检并折算全部命令为 `Vec<ValidatedCommand>`,全部通过后执行。
     pub fn apply_batch(
         &mut self,
@@ -2529,6 +3113,7 @@ impl UiCommandExecutor {
                         *folded,
                         opacity_explicit,
                         existed_before,
+                        None,
                     )?;
                 }
                 ValidatedCommand::SetText {
@@ -2549,7 +3134,7 @@ impl UiCommandExecutor {
                 }
                 ValidatedCommand::RemoveSubtree { id } => {
                     let node = self.require_node(id)?;
-                    self.remove_subtree_state(engine, node)?;
+                    self.remove_subtree_state(engine, node, None)?;
                     engine.unmount_subtree(node)?;
                 }
                 ValidatedCommand::OverlayOp { id, op } => {
@@ -2676,7 +3261,7 @@ impl UiCommandExecutor {
                 ValidatedCommand::BindCommand { id, command, event } => {
                     let node = self.require_node(id)?;
                     engine.bind_command_handler(node, command)?;
-                    self.attach_command_listener(engine, node, command, event)?;
+                    self.attach_command_listener(engine, node, command, event, None)?;
                 }
                 ValidatedCommand::Commit { root } => {
                     engine.normalize_selections()?;
@@ -2782,6 +3367,15 @@ impl UiCommandExecutor {
                             None
                         }
                     });
+                    if effective_role.is_none() && folded.ax_name.is_some() {
+                        return Err(invalid_ir("AxName requires a registered Role"));
+                    }
+                    if effective_role.is_none()
+                        && (folded.ax_states_set != AxStates::default()
+                            || folded.ax_states_clear != AxStates::default())
+                    {
+                        return Err(invalid_ir("AxStates requires a registered Role"));
+                    }
                     // Check EI-08 whenever this op sets/replaces role or name, skipping pure style Replace ops that leave AX untouched.
                     if (folded.ax_role.is_some() || folded.ax_name.is_some())
                         && effective_role.is_some_and(Role::is_interactive)
@@ -3042,6 +3636,7 @@ impl UiCommandExecutor {
             .ok_or_else(|| invalid_ir(format!("unknown CommandNodeId {}", id.0)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_folded_modifiers(
         &mut self,
         engine: &mut FrameEngine,
@@ -3050,9 +3645,10 @@ impl UiCommandExecutor {
         folded: FoldedNode,
         opacity_explicit: bool,
         existed_before: bool,
+        mut rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
-            self.clear_executor_listeners(engine, node);
+            self.clear_executor_listeners(engine, node, rollback.as_deref_mut());
             engine.clear_gestures(node);
             engine.clear_color(node);
             engine.bind_color_role(node, None);
@@ -3131,6 +3727,17 @@ impl UiCommandExecutor {
             style.flex_direction = match dir {
                 LayoutDirection::Row => FlexDirection::Row,
                 LayoutDirection::Column => FlexDirection::Column,
+            };
+        }
+        if let Some(ref grid) = folded.grid {
+            style.display = Display::Grid;
+            style.grid_template_columns = grid.columns.iter().map(grid_track_to_taffy).collect();
+            style.grid_template_rows = grid.rows.iter().map(grid_track_to_taffy).collect();
+            style.grid_auto_flow = match grid.auto_flow {
+                GridAutoFlowMode::Row => GridAutoFlow::Row,
+                GridAutoFlowMode::Column => GridAutoFlow::Column,
+                GridAutoFlowMode::RowDense => GridAutoFlow::RowDense,
+                GridAutoFlowMode::ColumnDense => GridAutoFlow::ColumnDense,
             };
         }
         if let Some(grow) = folded.flex_grow {
@@ -3342,11 +3949,17 @@ impl UiCommandExecutor {
 
         for command in folded.commands {
             engine.bind_command_handler(node, command)?;
-            self.attach_command_listener(engine, node, command, CallbackEvent::Click)?;
+            self.attach_command_listener(
+                engine,
+                node,
+                command,
+                CallbackEvent::Click,
+                rollback.as_deref_mut(),
+            )?;
         }
 
         for (event, cb_id) in folded.callbacks {
-            self.attach_callback_listener(engine, node, cb_id, event)?;
+            self.attach_callback_listener(engine, node, cb_id, event, rollback.as_deref_mut())?;
         }
 
         for (axis, threshold_dp, command, callback) in folded.drags {
@@ -3496,10 +4109,20 @@ impl UiCommandExecutor {
         Ok(())
     }
 
-    fn clear_executor_listeners(&mut self, engine: &mut FrameEngine, node: NodeId) {
+    fn clear_executor_listeners(
+        &mut self,
+        engine: &mut FrameEngine,
+        node: NodeId,
+        rollback: Option<&mut RollbackLog>,
+    ) {
         if let Some(ids) = self.listeners.remove(node) {
-            for listener in ids {
-                engine.remove_listener(listener);
+            if let Some(log) = rollback {
+                log.deferred_ops
+                    .extend(ids.into_iter().map(DeferredCommitOp::RemoveListener));
+            } else {
+                for listener in ids {
+                    engine.remove_listener(listener);
+                }
             }
         }
         self.command_bindings.remove(node);
@@ -3512,12 +4135,16 @@ impl UiCommandExecutor {
         node: NodeId,
         command: CommandId,
         event: CallbackEvent,
+        rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
                 events.borrow_mut().push(UiEvent::Command(command));
             })?;
+            if let Some(log) = rollback {
+                log.added_listeners.push(listener);
+            }
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
             } else {
@@ -3538,12 +4165,16 @@ impl UiCommandExecutor {
         node: NodeId,
         cb_id: CallbackId,
         event: CallbackEvent,
+        rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
                 events.borrow_mut().push(UiEvent::Callback(cb_id));
             })?;
+            if let Some(log) = rollback {
+                log.added_listeners.push(listener);
+            }
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
             } else {
@@ -3577,6 +4208,7 @@ impl UiCommandExecutor {
         &mut self,
         engine: &mut FrameEngine,
         root: NodeId,
+        mut rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -3592,7 +4224,12 @@ impl UiCommandExecutor {
                     self.last_root = None;
                 }
                 if self.active_drags.remove(&cmd_id).is_some() {
-                    engine.cancel_pointer_event(cmd_id.0);
+                    if let Some(log) = rollback.as_deref_mut() {
+                        log.deferred_ops
+                            .push(DeferredCommitOp::CancelPointer(cmd_id.0));
+                    } else {
+                        engine.cancel_pointer_event(cmd_id.0);
+                    }
                 }
             }
             self.listeners.remove(node);
@@ -5752,6 +6389,7 @@ mod tests {
     #[test]
     fn frame_engine_consumes_opacity_z_index_clamp_cursor_focus_transitions_and_when_state() {
         let mut engine = test_engine();
+        engine.set_locale("en-US");
         let graph = ReactiveGraph::new();
         let mut exec = UiCommandExecutor::new();
 
@@ -6220,5 +6858,683 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn wide_rect_ir_roundtrip_and_validation() {
+        use forma_kernel::{ColorSpace, WideColor};
+
+        for space in [
+            ColorSpace::Srgb,
+            ColorSpace::SrgbLinear,
+            ColorSpace::DisplayP3,
+            ColorSpace::ExtendedLinear,
+        ] {
+            let item = SceneItem::WideRect {
+                rect: Rect {
+                    x: 4.0,
+                    y: 8.0,
+                    width: 32.0,
+                    height: 16.0,
+                },
+                radii: [2.0, 3.0, 4.0, 5.0],
+                color: WideColor {
+                    space,
+                    r: 2.25,
+                    g: -0.1,
+                    b: 0.5,
+                    alpha: 0.75,
+                },
+                clip: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                }),
+            };
+            let mut w = WireWriter { buf: Vec::new() };
+            encode_scene_item(&mut w, &item).expect("encode wide rect");
+            assert_eq!(w.buf[0], 10);
+            let mut r = WireReader {
+                bytes: &w.buf,
+                pos: 0,
+            };
+            assert_eq!(decode_scene_item(&mut r).expect("decode wide rect"), item);
+
+            // Corrupt color_space byte -> reject cleanly.
+            let mut bad_bytes = w.buf.clone();
+            bad_bytes[1 + 16 + 16] = 99;
+            let mut r_bad = WireReader {
+                bytes: &bad_bytes,
+                pos: 0,
+            };
+            assert!(decode_scene_item(&mut r_bad).is_err());
+        }
+
+        // Non-finite component rejected on both encode and decode.
+        let nan_item = SceneItem::WideRect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            radii: [0.0; 4],
+            color: WideColor {
+                space: ColorSpace::ExtendedLinear,
+                r: f32::NAN,
+                g: 0.0,
+                b: 0.0,
+                alpha: 1.0,
+            },
+            clip: None,
+        };
+        assert!(encode_scene_item(&mut WireWriter { buf: Vec::new() }, &nan_item).is_err());
+    }
+
+    #[test]
+    fn grid_modifier_op_roundtrips_and_rejects_invalid_tracks() {
+        use crate::ir_schema::{GridAutoFlowMode, GridSpec, GridTrack, MAX_GRID_TRACKS};
+
+        for flow in [
+            GridAutoFlowMode::Row,
+            GridAutoFlowMode::Column,
+            GridAutoFlowMode::RowDense,
+            GridAutoFlowMode::ColumnDense,
+        ] {
+            let spec = GridSpec {
+                columns: vec![
+                    GridTrack::Px(100.0),
+                    GridTrack::Percent(0.25),
+                    GridTrack::Fr(1.0),
+                    GridTrack::Auto,
+                    GridTrack::MinContent,
+                    GridTrack::MaxContent,
+                ],
+                rows: vec![GridTrack::Px(40.0), GridTrack::Fr(2.0)],
+                auto_flow: flow,
+            };
+            let batch = vec![UiCommand::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Grid(spec.clone())],
+            }];
+            let bytes = encode_batch(&batch).unwrap();
+            let decoded = decode_batch(&bytes).unwrap();
+            assert_eq!(decoded, batch);
+        }
+
+        // Encode rejects > MAX_GRID_TRACKS.
+        let too_many = GridSpec {
+            columns: vec![GridTrack::Fr(1.0); MAX_GRID_TRACKS + 1],
+            rows: vec![],
+            auto_flow: GridAutoFlowMode::Row,
+        };
+        assert!(
+            encode_batch(&[UiCommand::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Grid(too_many)],
+            }])
+            .is_err()
+        );
+
+        // Encode rejects negative and NaN tracks.
+        for bad_track in [
+            GridTrack::Px(-1.0),
+            GridTrack::Percent(f32::NAN),
+            GridTrack::Fr(f32::INFINITY),
+        ] {
+            assert!(
+                encode_batch(&[UiCommand::SetModifiers {
+                    id: CommandNodeId(1),
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::Grid(GridSpec {
+                        columns: vec![bad_track],
+                        rows: vec![],
+                        auto_flow: GridAutoFlowMode::Row,
+                    })],
+                }])
+                .is_err()
+            );
+        }
+
+        // Decode rejects > MAX_GRID_TRACKS and invalid track tag.
+        let mut raw_too_many = Vec::from(*FUIC_MAGIC);
+        raw_too_many.push(FUIC_VERSION);
+        raw_too_many.push(FUIC_FLAGS_DEFAULT);
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // 1 cmd
+        raw_too_many.push(CMD_SET_MODIFIERS);
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // node id
+        raw_too_many.push(0); // Replace
+        raw_too_many.extend_from_slice(&1u32.to_le_bytes()); // 1 op
+        raw_too_many.push(OP_GRID);
+        raw_too_many.push(0); // Row
+        raw_too_many.extend_from_slice(&((MAX_GRID_TRACKS + 1) as u16).to_le_bytes());
+        raw_too_many.extend(std::iter::repeat_n(3u8, MAX_GRID_TRACKS + 1)); // Auto
+        raw_too_many.extend_from_slice(&0u16.to_le_bytes());
+        assert!(decode_batch(&raw_too_many).is_err());
+
+        let mut raw_bad_tag = Vec::from(*FUIC_MAGIC);
+        raw_bad_tag.push(FUIC_VERSION);
+        raw_bad_tag.push(FUIC_FLAGS_DEFAULT);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(CMD_SET_MODIFIERS);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(0);
+        raw_bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_tag.push(OP_GRID);
+        raw_bad_tag.push(0);
+        raw_bad_tag.extend_from_slice(&1u16.to_le_bytes());
+        raw_bad_tag.push(9); // invalid track tag
+        raw_bad_tag.extend_from_slice(&0u16.to_le_bytes());
+        assert!(decode_batch(&raw_bad_tag).is_err());
+    }
+
+    #[test]
+    fn apply_bytes_rollback_safe_preserves_tree_on_malformed_or_mid_commit_error() {
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+
+        let initial = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "v1-stable".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let report = exec
+            .apply_bytes_rollback_safe(&mut engine, &initial)
+            .unwrap();
+        assert_eq!(report.root, CommandNodeId(1));
+        assert_eq!(report.commands_applied, 5);
+        assert_eq!(report.node_count, 2);
+
+        let text_node = exec.node_id(CommandNodeId(2)).unwrap();
+        let assert_stable = |exec: &UiCommandExecutor, engine: &FrameEngine| {
+            assert_eq!(exec.root_command_id(), Some(CommandNodeId(1)));
+            assert_eq!(exec.node_count(), 2);
+            assert_eq!(exec.node_id(CommandNodeId(2)), Some(text_node));
+            assert_eq!(engine.leaf_text(text_node).unwrap().content, "v1-stable");
+            assert!(exec.node_id(CommandNodeId(99)).is_none());
+        };
+
+        // 1. Truncated mid-edit header.
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &initial[..5])
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 2. Bad magic / v1 version.
+        let mut bad_ver = initial.clone();
+        bad_ver[4] = 1;
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_ver)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 3. Trailing garbage byte.
+        let mut trailing = initial.clone();
+        trailing.push(0xAA);
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &trailing)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 4. Oversized command count (u32::MAX).
+        let mut huge_cnt = Vec::from(*FUIC_MAGIC);
+        huge_cnt.push(FUIC_VERSION);
+        huge_cnt.push(FUIC_FLAGS_DEFAULT);
+        huge_cnt.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &huge_cnt)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 5. DragOp::Update without Begin.
+        let bad_drag = encode_batch(&[
+            UiCommand::DragOp {
+                id: CommandNodeId(1),
+                op: DragCommand::Update { dx: 10.0, dy: 5.0 },
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_drag)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 6. Pre-validation rejects SetModifiers(AxName) without a registered Role cleanly.
+        let bad_ax_name = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "corrupted".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan-no-role".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_ax_name)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 6b. Injected post-validation failure mid-commit on a valid batch after CreateNode(99)
+        //     + SetText(2, "corrupted") mutated both executor and engine; rollback must restore both.
+        let valid_mid_edit = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "corrupted".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &valid_mid_edit, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 6c. Regression: reparenting live pre-existing child 2 under newly created node 99 then
+        //     failing must detach node 2 before unmounting 99 so node 2 survives under root.
+        let reparent_invalid = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &reparent_invalid)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        let reparent_valid = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &reparent_valid, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+        let root_node = exec.node_id(CommandNodeId(1)).unwrap();
+        assert_eq!(engine.tree().parent(text_node).unwrap(), Some(root_node));
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![text_node]);
+
+        // 6d. Regression: RemoveSubtree(2) followed by CreateNode(99) and a failure must keep
+        //     node 2 mounted under root with its original text and executor mappings intact.
+        let remove_invalid = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &remove_invalid)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        let remove_valid = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &remove_valid, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+        assert_eq!(engine.tree().parent(text_node).unwrap(), Some(root_node));
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![text_node]);
+
+        // 6e. Regression: ModifierMode::Replace listener & AX rollback preserves old CommandId(10)
+        //     and old AX name while dropping newly added CommandId(99).
+        let old_cmd = CommandId(10);
+        let new_cmd = CommandId(99);
+        let setup_btn = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(3),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("old-btn".to_owned()),
+                    ModifierOp::Command(old_cmd),
+                ],
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(3),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &setup_btn)
+            .unwrap();
+        let btn_node = exec.node_id(CommandNodeId(3)).unwrap();
+        let replace_btn = encode_batch(&[
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("new-btn".to_owned()),
+                    ModifierOp::Command(new_cmd),
+                ],
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &replace_btn, Some(1))
+                .is_err()
+        );
+        assert!(exec.node_id(CommandNodeId(99)).is_none());
+        assert_eq!(engine.ax().name(btn_node).unwrap(), "old-btn");
+        let _ = exec.drain_events();
+        engine
+            .dispatch_event(EventType::Click, forma_kernel::InputSource::Human, btn_node)
+            .unwrap();
+        let events = exec.drain_events();
+        assert!(
+            events.contains(&UiEvent::Command(old_cmd)),
+            "old command listener must still fire after rollback, got {events:?}"
+        );
+        assert!(
+            !events.contains(&UiEvent::Command(new_cmd)),
+            "new command listener must not fire after rollback, got {events:?}"
+        );
+
+        // 7. Subsequent valid update commits cleanly.
+        let v2 = encode_batch(&[
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "v2-updated".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let report_v2 = exec.apply_bytes_rollback_safe(&mut engine, &v2).unwrap();
+        assert_eq!(report_v2.commands_applied, 2);
+        assert_eq!(engine.leaf_text(text_node).unwrap().content, "v2-updated");
+    }
+
+    #[test]
+    fn apply_bytes_rollback_safe_preserves_sibling_order_and_chronological_drag_remove() {
+        let mut engine = FrameEngine::new(Size {
+            width: 800.0,
+            height: 600.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+        let init = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "first".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(3),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("second".to_owned()),
+                ],
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(3),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &init).unwrap();
+        let root_node = exec.node_id(CommandNodeId(1)).unwrap();
+        let node_2 = exec.node_id(CommandNodeId(2)).unwrap();
+        let node_3 = exec.node_id(CommandNodeId(3)).unwrap();
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+
+        // 1. [RemoveSubtree(2), SetModifiers(3, ...), <fail>] must restore exact [node_2, node_3].
+        let remove_then_modify = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("mutated-second".to_owned()),
+                ],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &remove_then_modify, Some(2))
+                .is_err()
+        );
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+        assert_eq!(engine.ax().name(node_3).unwrap(), "second");
+        assert_eq!(engine.leaf_text(node_2).unwrap().content, "first");
+
+        // 2. [CreateNode(99), InsertChild(99, 2), SetModifiers(3, ...), <fail>] must restore [node_2, node_3].
+        let reparent_then_modify = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("mutated-second".to_owned()),
+                ],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &reparent_then_modify, Some(3))
+                .is_err()
+        );
+        assert!(exec.node_id(CommandNodeId(99)).is_none());
+        assert_eq!(
+            engine.tree().children(root_node).unwrap(),
+            vec![node_2, node_3]
+        );
+        assert_eq!(engine.ax().name(node_3).unwrap(), "second");
+        assert_eq!(engine.leaf_text(node_2).unwrap().content, "first");
+
+        // 3. [DragOp::Begin(2), RemoveSubtree(2), Commit(1)] executes chronologically so pointer 2
+        //    is canceled and node 2 is unmounted without leaving a stale active pointer.
+        let drag_then_remove = encode_batch(&[
+            UiCommand::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::Begin {
+                    pointer_x: 10.0,
+                    pointer_y: 20.0,
+                },
+            },
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &drag_then_remove)
+            .unwrap();
+        assert!(exec.node_id(CommandNodeId(2)).is_none());
+        assert!(engine.tree().flags(node_2).is_err());
+        assert!(
+            !engine.cancel_pointer(2),
+            "pointer 2 must not remain active after DragOp::Begin followed by RemoveSubtree"
+        );
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![node_3]);
     }
 }

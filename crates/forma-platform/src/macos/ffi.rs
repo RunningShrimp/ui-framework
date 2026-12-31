@@ -23,19 +23,21 @@ use objc2::ClassType;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
     NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor,
-    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage,
-    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
-    NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
-    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
+    NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel, NSPasteboard,
+    NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
     NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -43,7 +45,7 @@ use objc2_foundation::{
     NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
     NSUInteger, NSURL,
 };
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CALayer, CAMetalLayer};
 
 use crate::ImeBridgeState;
 
@@ -1355,11 +1357,9 @@ fn encode_image_to_png_data(img: &ImageBuffer) -> Result<Retained<NSData>, Forma
     Ok(data)
 }
 
-fn write_pasteboard_payload_to(
-    pb: &NSPasteboard,
+fn build_pasteboard_items(
     payload: &ClipboardPayload,
-) -> Result<(), FormaError> {
-    crate::guard_clipboard_payload_write(true, payload)?;
+) -> Result<Vec<Retained<NSPasteboardItem>>, FormaError> {
     let png_data = match payload.image_rgba.as_ref() {
         Some(img) => Some(encode_image_to_png_data(img)?),
         None => None,
@@ -1393,7 +1393,7 @@ fn write_pasteboard_payload_to(
             NSPasteboardTypeFileURL,
         )
     };
-    let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+    let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
     let has_primary = payload.plain_text.is_some()
         || payload.html.is_some()
         || png_data.is_some()
@@ -1428,7 +1428,7 @@ fn write_pasteboard_payload_to(
                 reason: "NSPasteboardItem setString (file_url) failed".to_owned(),
             });
         }
-        items.push(ProtocolObject::from_retained(primary));
+        items.push(primary);
     }
     for extra_url in file_url_strings.iter().skip(1) {
         let item = NSPasteboardItem::new();
@@ -1437,8 +1437,21 @@ fn write_pasteboard_payload_to(
                 reason: "NSPasteboardItem setString (extra file_url) failed".to_owned(),
             });
         }
-        items.push(ProtocolObject::from_retained(item));
+        items.push(item);
     }
+    Ok(items)
+}
+
+fn write_pasteboard_payload_to(
+    pb: &NSPasteboard,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(true, payload)?;
+    let built = build_pasteboard_items(payload)?;
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = built
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
 
     let _ = pb.clearContents();
     if items.is_empty() {
@@ -1454,6 +1467,122 @@ fn write_pasteboard_payload_to(
             reason: "NSPasteboard writeObjects failed".to_owned(),
         })
     }
+}
+
+pub(crate) struct FormaDragSourceIvars {
+    ended: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSObject subclass with no extra drop side effects.
+    // - MainThreadOnly matches AppKit NSDraggingSource requirement.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaDragSourceIvars]
+    pub(crate) struct FormaDragSource;
+
+    unsafe impl NSObjectProtocol for FormaDragSource {}
+
+    unsafe impl NSDraggingSource for FormaDragSource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_session_source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dragging_session_ended(
+            &self,
+            _session: &NSDraggingSession,
+            _screen_point: NSPoint,
+            _operation: NSDragOperation,
+        ) {
+            self.ivars().ended.set(true);
+        }
+    }
+);
+
+impl FormaDragSource {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(FormaDragSourceIvars {
+            ended: Cell::new(false),
+        });
+        // SAFETY: NSObject designated init on main thread after ivar initialization.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ivars().ended.get()
+    }
+}
+
+/// Start a real AppKit outbound dragging session on `view`, returning a `FormaDragSource`
+/// that the caller MUST retain until `is_ended()` is `true` or the owning window closes.
+pub(crate) fn start_dragging_session(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    event: &NSEvent,
+    payload: &ClipboardPayload,
+) -> Result<Retained<FormaDragSource>, FormaError> {
+    crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+    let pb_items = build_pasteboard_items(payload)?;
+    let loc = view.convertPoint_fromView(event.locationInWindow(), None);
+    let drag_img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
+    let mut drag_items: Vec<Retained<NSDraggingItem>> = Vec::with_capacity(pb_items.len());
+    for item in pb_items {
+        let writer = ProtocolObject::from_retained(item);
+        let d_item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
+        let frame = NSRect::new(loc, NSSize::new(1.0, 1.0));
+        // SAFETY: `drag_img` is a valid 1x1 `NSImage` kept alive across this call; AppKit retains it.
+        unsafe {
+            d_item.setDraggingFrame_contents(frame, Some(drag_img.as_ref()));
+        }
+        drag_items.push(d_item);
+    }
+    let refs: Vec<&NSDraggingItem> = drag_items.iter().map(|i| i.as_ref()).collect();
+    let arr = NSArray::from_slice(&refs);
+    let source = FormaDragSource::new(mtm);
+    let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
+    let _session = view.beginDraggingSessionWithItems_event_source(&arr, event, source_proto);
+    Ok(source)
+}
+
+/// Main-thread probe exercising outbound `NSDraggingItem` / `NSDraggingSource` creation and
+/// `beginDraggingSessionWithItems:event:source:` (`SPEC-V5-06-R4`).
+#[doc(hidden)]
+pub fn dnd_probe_start_drag(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    window: &NSWindow,
+    payload: &ClipboardPayload,
+) -> Result<bool, FormaError> {
+    let cls = NSEvent::class();
+    let null_ctx: *const AnyObject = core::ptr::null();
+    // SAFETY: `+[NSEvent mouseEventWithType:...]` accepts a nil `NSGraphicsContext*` and returns
+    // an autoreleased `NSEvent*` or nil on the main thread.
+    let event: Option<Retained<NSEvent>> = unsafe {
+        msg_send![
+            cls,
+            mouseEventWithType: NSEventType::LeftMouseDown,
+            location: NSPoint::new(12.0, 12.0),
+            modifierFlags: NSEventModifierFlags::empty(),
+            timestamp: 0.0f64,
+            windowNumber: window.windowNumber(),
+            context: null_ctx,
+            eventNumber: 1isize,
+            clickCount: 1isize,
+            pressure: 1.0f32
+        ]
+    };
+    let event = event.ok_or_else(|| FormaError::InvalidOperation {
+        reason: "failed to construct synthetic LeftMouseDown NSEvent".to_owned(),
+    })?;
+    let _source = start_dragging_session(mtm, view, &event, payload)?;
+    Ok(true)
 }
 
 /// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`，仅限主线程）。
@@ -1639,6 +1768,9 @@ define_class!(
 impl FormaMenuTarget {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc::<Self>();
+        // SAFETY: `this` is freshly allocated by `mtm.alloc::<FormaMenuTarget>()` on the main
+        // thread; `FormaMenuTarget` subclasses `NSObject` whose `init` returns ObjC `Self *`
+        // bridged to `Retained<Self>` by `msg_send!`.
         unsafe { msg_send![this, init] }
     }
 }
@@ -1830,6 +1962,550 @@ pub(crate) fn remove_status_item(_mtm: MainThreadMarker, item: &NSStatusItem) {
     bar.removeStatusItem(item);
 }
 
+// ---------------------------------------------------------------------------
+// Global Hotkeys (Carbon HIToolbox) — `SPEC-V5-05-R2`, `PC-05`
+// ---------------------------------------------------------------------------
+
+const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"FRMA");
+const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+const CMD_KEY: u32 = 1 << 8;
+const SHIFT_KEY: u32 = 1 << 9;
+const OPTION_KEY: u32 = 1 << 11;
+const CONTROL_KEY: u32 = 1 << 12;
+const MAX_MAC_HOTKEY_EVENTS: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventTypeSpec {
+    event_class: u32,
+    event_kind: u32,
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(
+        in_target: *mut c_void,
+        in_handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+        in_num_types: usize,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut c_void,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn GetEventParameter(
+        in_event: *mut c_void,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: usize,
+        out_actual_size: *mut usize,
+        out_data: *mut c_void,
+    ) -> i32;
+    fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: *mut c_void,
+        in_options: u32,
+        out_ref: *mut *mut c_void,
+    ) -> i32;
+    fn UnregisterEventHotKey(in_hot_key: *mut c_void) -> i32;
+}
+
+static MAC_HOTKEY_EVENTS: OnceLock<Mutex<VecDeque<u32>>> = OnceLock::new();
+static MAC_HOTKEY_HANDLER_ONCE: std::sync::Once = std::sync::Once::new();
+static MAC_HOTKEY_HANDLER_STATUS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+fn mac_hotkey_queue() -> &'static Mutex<VecDeque<u32>> {
+    MAC_HOTKEY_EVENTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+unsafe extern "C" fn hotkey_event_handler(
+    _next_handler: *mut c_void,
+    in_event: *mut c_void,
+    _user_data: *mut c_void,
+) -> i32 {
+    let res = std::panic::catch_unwind(|| {
+        if in_event.is_null() {
+            return -50; // paramErr
+        }
+        let mut hk_id = EventHotKeyID {
+            signature: 0,
+            id: 0,
+        };
+        let mut actual_size = 0usize;
+        // SAFETY: `in_event` is checked non-null; `hk_id` is initialized stack storage sized to `EventHotKeyID`.
+        let status = unsafe {
+            GetEventParameter(
+                in_event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                std::ptr::null_mut(),
+                core::mem::size_of::<EventHotKeyID>(),
+                &mut actual_size,
+                (&mut hk_id as *mut EventHotKeyID).cast::<c_void>(),
+            )
+        };
+        if status == 0 && hk_id.signature == HOTKEY_SIGNATURE {
+            let mut q = mac_hotkey_queue()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.len() >= MAX_MAC_HOTKEY_EVENTS {
+                let _ = q.pop_front();
+            }
+            q.push_back(hk_id.id);
+        }
+        status
+    });
+    res.unwrap_or(-1)
+}
+
+fn ensure_hotkey_handler_installed() -> Result<(), FormaError> {
+    MAC_HOTKEY_HANDLER_ONCE.call_once(|| {
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut out_ref: *mut c_void = std::ptr::null_mut();
+        // SAFETY: Called on main thread via `MainThreadMarker`; `spec` is valid for the synchronous call.
+        let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            MAC_HOTKEY_HANDLER_STATUS.store(-1, Ordering::Release);
+            return;
+        }
+        // SAFETY: `target` is non-null, `hotkey_event_handler` has exact Carbon C ABI and catches panics.
+        let status = unsafe {
+            InstallEventHandler(
+                target,
+                hotkey_event_handler,
+                1,
+                &spec,
+                std::ptr::null_mut(),
+                &mut out_ref,
+            )
+        };
+        MAC_HOTKEY_HANDLER_STATUS.store(status, Ordering::Release);
+    });
+    let status = MAC_HOTKEY_HANDLER_STATUS.load(Ordering::Acquire);
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: format!("InstallEventHandler failed (OSStatus={status})"),
+        })
+    }
+}
+
+/// Parses a shortcut descriptor into `(carbon_modifiers, kVK_keycode)`.
+#[must_use]
+pub(crate) fn parse_mac_hotkey(shortcut: &str) -> Option<(u32, u32)> {
+    let parts: Vec<&str> = shortcut
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = 0u32;
+    for m in &parts[..parts.len() - 1] {
+        match m.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => mods |= CMD_KEY,
+            "shift" => mods |= SHIFT_KEY,
+            "alt" | "option" | "opt" => mods |= OPTION_KEY,
+            "ctrl" | "control" => mods |= CONTROL_KEY,
+            _ => return None,
+        }
+    }
+    let raw_key = parts[parts.len() - 1];
+    let keycode = match raw_key.to_ascii_uppercase().as_str() {
+        "A" => 0x00,
+        "S" => 0x01,
+        "D" => 0x02,
+        "F" => 0x03,
+        "H" => 0x04,
+        "G" => 0x05,
+        "Z" => 0x06,
+        "X" => 0x07,
+        "C" => 0x08,
+        "V" => 0x09,
+        "B" => 0x0B,
+        "Q" => 0x0C,
+        "W" => 0x0D,
+        "E" => 0x0E,
+        "R" => 0x0F,
+        "Y" => 0x10,
+        "T" => 0x11,
+        "1" => 0x12,
+        "2" => 0x13,
+        "3" => 0x14,
+        "4" => 0x15,
+        "6" => 0x16,
+        "5" => 0x17,
+        "9" => 0x19,
+        "7" => 0x1A,
+        "8" => 0x1C,
+        "0" => 0x1D,
+        "O" => 0x1F,
+        "U" => 0x20,
+        "I" => 0x22,
+        "P" => 0x23,
+        "RETURN" | "ENTER" => 0x24,
+        "L" => 0x25,
+        "J" => 0x26,
+        "K" => 0x28,
+        "N" => 0x2D,
+        "M" => 0x2E,
+        "TAB" => 0x30,
+        "SPACE" => 0x31,
+        "ESCAPE" | "ESC" => 0x35,
+        "F5" => 0x60,
+        "F6" => 0x61,
+        "F7" => 0x62,
+        "F3" => 0x63,
+        "F8" => 0x64,
+        "F9" => 0x65,
+        "F11" => 0x67,
+        "F10" => 0x6D,
+        "F12" => 0x6F,
+        "F4" => 0x76,
+        "F2" => 0x78,
+        "F1" => 0x7A,
+        _ => return None,
+    };
+    Some((mods, keycode))
+}
+
+/// Registers a global hotkey on the main thread via Carbon `RegisterEventHotKey`.
+/// Returns an opaque `usize` wrapping `EventHotKeyRef` (zero raw pointers escape `ffi.rs`).
+pub(crate) fn register_global_hotkey(
+    _mtm: MainThreadMarker,
+    carbon_id: u32,
+    shortcut: &str,
+) -> Result<usize, FormaError> {
+    let Some((mods, keycode)) = parse_mac_hotkey(shortcut) else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported macOS global hotkey `{shortcut}`"),
+        });
+    };
+    ensure_hotkey_handler_installed()?;
+    // SAFETY: Main thread guaranteed by `_mtm`; returns the application event target.
+    let target = unsafe { GetApplicationEventTarget() };
+    if target.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "GetApplicationEventTarget returned null (OSStatus=-1)".to_owned(),
+        });
+    }
+    let hk_id = EventHotKeyID {
+        signature: HOTKEY_SIGNATURE,
+        id: carbon_id,
+    };
+    let mut hk_ref: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `target` is non-null, `hk_id` is copy POD, `out_ref` is a valid stack slot.
+    let status = unsafe { RegisterEventHotKey(keycode, mods, hk_id, target, 0, &mut hk_ref) };
+    if status != 0 || hk_ref.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("RegisterEventHotKey failed (OSStatus={status})"),
+        });
+    }
+    Ok(hk_ref as usize)
+}
+
+/// Unregisters a previously registered Carbon hotkey (caller MUST hold `MainThreadMarker`).
+pub(crate) fn unregister_global_hotkey(_mtm: MainThreadMarker, handle: usize) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: `handle` came from a successful `RegisterEventHotKey` and caller holds `MainThreadMarker`.
+    unsafe {
+        let _ = UnregisterEventHotKey(handle as *mut c_void);
+    }
+}
+
+/// Drains Carbon `EventHotKeyID.id` values queued by `hotkey_event_handler`.
+pub(crate) fn drain_hotkey_events() -> Vec<u32> {
+    mac_hotkey_queue()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drain(..)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// UNUserNotificationCenter with strict unbundled .app crash guard (`SPEC-V5-05-R2`)
+// ---------------------------------------------------------------------------
+
+static MAC_NOTIF_FRAMEWORK_LOADED: OnceLock<bool> = OnceLock::new();
+static MAC_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_valid_notification_bundle(bundle_id: Option<&str>, path_ext: Option<&str>) -> bool {
+    let has_id = bundle_id.is_some_and(|s| !s.trim().is_empty());
+    let is_app = path_ext.is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    has_id && is_app
+}
+
+fn has_app_bundle_for_notifications() -> bool {
+    let Some(ns_bundle_cls) = AnyClass::get(c"NSBundle") else {
+        return false;
+    };
+    // SAFETY: `+[NSBundle mainBundle]` is a standard Foundation class method returning nullable `NSBundle*`.
+    let main_bundle: *mut AnyObject = unsafe { msg_send![ns_bundle_cls, mainBundle] };
+    if main_bundle.is_null() {
+        return false;
+    }
+    // SAFETY: `main_bundle` is verified non-null; `bundleIdentifier` returns nullable `NSString*`.
+    let bundle_id_obj: *mut NSString = unsafe { msg_send![main_bundle, bundleIdentifier] };
+    let bundle_id = if bundle_id_obj.is_null() {
+        None
+    } else {
+        // SAFETY: `bundle_id_obj` is a valid non-null `NSString*`.
+        Some(unsafe { (*bundle_id_obj).to_string() })
+    };
+    // SAFETY: `main_bundle` is verified non-null; `bundleURL` returns nullable `NSURL*`.
+    let bundle_url: *mut NSURL = unsafe { msg_send![main_bundle, bundleURL] };
+    let path_ext = if bundle_url.is_null() {
+        None
+    } else {
+        // SAFETY: `bundle_url` is a valid non-null `NSURL*`; `pathExtension` returns nullable `NSString*`.
+        let ext_obj: *mut NSString = unsafe { msg_send![bundle_url, pathExtension] };
+        if ext_obj.is_null() {
+            None
+        } else {
+            // SAFETY: `ext_obj` is a valid non-null `NSString*`.
+            Some(unsafe { (*ext_obj).to_string() })
+        }
+    };
+    is_valid_notification_bundle(bundle_id.as_deref(), path_ext.as_deref())
+}
+
+/// Returns `true` only when running inside a real `.app` bundle with non-empty `CFBundleIdentifier`
+/// AND `UserNotifications.framework` classes are loaded.
+pub(crate) fn notifications_available() -> bool {
+    if !has_app_bundle_for_notifications() {
+        return false;
+    }
+    *MAC_NOTIF_FRAMEWORK_LOADED.get_or_init(|| {
+        // SAFETY: Static NUL-terminated system framework path with valid `RTLD_LAZY` flag.
+        let handle = unsafe {
+            dlopen(
+                c"/System/Library/Frameworks/UserNotifications.framework/UserNotifications"
+                    .as_ptr(),
+                RTLD_LAZY,
+            )
+        };
+        if handle.is_null() {
+            return false;
+        }
+        AnyClass::get(c"UNUserNotificationCenter").is_some()
+            && AnyClass::get(c"UNMutableNotificationContent").is_some()
+            && AnyClass::get(c"UNNotificationRequest").is_some()
+    })
+}
+
+fn current_notification_center() -> Result<*mut AnyObject, FormaError> {
+    if !notifications_available() {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNUserNotificationCenter requires a bundled .app with CFBundleIdentifier",
+        ));
+    }
+    let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNUserNotificationCenter class unavailable",
+        ));
+    };
+    // SAFETY: Strict `.app` + `CFBundleIdentifier` guard passed above so ObjC will not throw.
+    let center: *mut AnyObject = unsafe { msg_send![center_cls, currentNotificationCenter] };
+    if center.is_null() {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "currentNotificationCenter returned null",
+        ));
+    }
+    Ok(center)
+}
+
+// Objective-C global block descriptor (`BLOCK_IS_GLOBAL = 1 << 28`, Apple Block ABI).
+// Used for `requestAuthorizationWithOptions:completionHandler:`, whose handler is non-null
+// under `NS_ASSUME_NONNULL_BEGIN..END` in `UNUserNotificationCenter.h`.
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+#[repr(C)]
+struct ObjCBlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct ObjCGlobalBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*const ObjCGlobalBlock, objc2::runtime::Bool, *mut AnyObject),
+    descriptor: *const ObjCBlockDescriptor,
+}
+
+// SAFETY: `_NSConcreteGlobalBlock` is immutable process-lifetime storage from `libSystem`;
+// `ObjCGlobalBlock` contains only static pointers and integer metadata and is never mutated.
+unsafe impl Sync for ObjCGlobalBlock {}
+// SAFETY: same immutability invariant as `Sync` above.
+unsafe impl Send for ObjCGlobalBlock {}
+
+unsafe extern "C" {
+    static _NSConcreteGlobalBlock: c_void;
+}
+
+static NOTIF_AUTH_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
+    reserved: 0,
+    size: core::mem::size_of::<ObjCGlobalBlock>(),
+};
+
+static NOTIF_AUTH_GLOBAL_BLOCK: OnceLock<&'static ObjCGlobalBlock> = OnceLock::new();
+
+unsafe extern "C" fn noop_notification_auth_completion(
+    _block: *const ObjCGlobalBlock,
+    _granted: objc2::runtime::Bool,
+    _error: *mut AnyObject,
+) {
+}
+
+fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
+    NOTIF_AUTH_GLOBAL_BLOCK.get_or_init(|| {
+        let isa: *const c_void = &raw const _NSConcreteGlobalBlock;
+        Box::leak(Box::new(ObjCGlobalBlock {
+            isa,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: noop_notification_auth_completion,
+            descriptor: &raw const NOTIF_AUTH_BLOCK_DESCRIPTOR,
+        }))
+    })
+}
+
+/// Requests macOS notification authorization asynchronously with a static global no-op block.
+/// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
+pub(crate) fn request_notification_permission(
+    _mtm: MainThreadMarker,
+) -> Result<crate::shell::PermissionStatus, FormaError> {
+    let center = current_notification_center()?;
+    // UNAuthorizationOptionBadge (1<<0) | Sound (1<<1) | Alert (1<<2) = 0x7.
+    let options: usize = 0x7;
+    let completion: *const c_void = (static_notif_auth_block() as *const ObjCGlobalBlock).cast();
+    // SAFETY: `center` is verified non-null; `UNUserNotificationCenter.h:53` requires a non-null
+    // `(BOOL, NSError * _Nullable) -> void` block, satisfied by the `'static` `_NSConcreteGlobalBlock`.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            requestAuthorizationWithOptions: options,
+            completionHandler: completion
+        ]
+    };
+    // `PermissionStatus` has no `NotDetermined` variant in `shell.rs`; `PromptRequired`
+    // honestly represents an unresolved async prompt (never fake `Granted`).
+    Ok(crate::shell::PermissionStatus::PromptRequired)
+}
+
+/// Enqueues a notification via `UNUserNotificationCenter` (strictly guarded against unbundled abort).
+pub(crate) fn send_notification(
+    _mtm: MainThreadMarker,
+    spec: &crate::shell::NotificationSpec,
+) -> Result<(), FormaError> {
+    spec.validate()?;
+    let center = current_notification_center()?;
+    let Some(content_cls) = AnyClass::get(c"UNMutableNotificationContent") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNMutableNotificationContent unavailable",
+        ));
+    };
+    let Some(req_cls) = AnyClass::get(c"UNNotificationRequest") else {
+        return Err(forma_runtime::capability_denied(
+            "notifications",
+            "UNNotificationRequest unavailable",
+        ));
+    };
+    // SAFETY: Alloc/init returns a retained `UNMutableNotificationContent` wrapped immediately in `Retained`.
+    let content: Option<Retained<AnyObject>> = unsafe {
+        let raw: *mut AnyObject = msg_send![content_cls, new];
+        Retained::from_raw(raw)
+    };
+    let Some(content) = content else {
+        return Err(FormaError::InvalidOperation {
+            reason: "failed to allocate UNMutableNotificationContent".to_owned(),
+        });
+    };
+    let ns_title = NSString::from_str(&spec.title);
+    let ns_body = NSString::from_str(&spec.body);
+    // SAFETY: Standard `UNMutableNotificationContent` setters with live `NSString` references.
+    unsafe {
+        let _: () = msg_send![&*content, setTitle: &*ns_title];
+        let _: () = msg_send![&*content, setBody: &*ns_body];
+    }
+    if let Some(sub) = spec.subtitle.as_deref() {
+        let ns_sub = NSString::from_str(sub);
+        // SAFETY: Standard `setSubtitle:` setter with live `NSString` reference.
+        unsafe {
+            let _: () = msg_send![&*content, setSubtitle: &*ns_sub];
+        }
+    }
+    if !spec.silent
+        && let Some(sound_cls) = AnyClass::get(c"UNNotificationSound")
+    {
+        // SAFETY: `+[UNNotificationSound defaultSound]` returns a nullable autoreleased sound object.
+        let sound: *mut AnyObject = unsafe { msg_send![sound_cls, defaultSound] };
+        if !sound.is_null() {
+            // SAFETY: `sound` is checked non-null and matches `setSound:` contract.
+            unsafe {
+                let _: () = msg_send![&*content, setSound: sound];
+            }
+        }
+    }
+    let req_id = if spec.id.trim().is_empty() {
+        let seq = MAC_NOTIF_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("formaui-notif-{seq}")
+    } else {
+        spec.id.clone()
+    };
+    let ns_id = NSString::from_str(&req_id);
+    let nil_trigger: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: `requestWithIdentifier:content:trigger:` accepts nullable trigger for immediate delivery.
+    let request: *mut AnyObject = unsafe {
+        msg_send![
+            req_cls,
+            requestWithIdentifier: &*ns_id,
+            content: &*content,
+            trigger: nil_trigger
+        ]
+    };
+    if request.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "UNNotificationRequest creation returned null".to_owned(),
+        });
+    }
+    let nil_handler: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `center` and `request` are verified non-null; completion handler is nullable per SDK.
+    let _: () = unsafe {
+        msg_send![
+            center,
+            addNotificationRequest: request,
+            withCompletionHandler: nil_handler
+        ]
+    };
+    Ok(())
+}
+
 /// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为
 /// `(键等价字符, NSEventModifierFlags)`。
 ///
@@ -1893,7 +2569,9 @@ fn build_items_into(
         return;
     }
     for item in items {
-        // # Safety:sel!(formaCommand:) 是编译期常量选择器,与 FormaMenuTarget 匹配。
+        // SAFETY: `NSMenuItem::alloc(mtm)` is allocated on the main thread,
+        // `sel!(formaCommand:)` matches `FormaMenuTarget`, and both `NSString` args stay live
+        // across init.
         let mi = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -2077,18 +2755,59 @@ pub(crate) fn layer_ptr(layer: &CAMetalLayer) -> u64 {
     ptr.cast::<core::ffi::c_void>() as u64
 }
 
+/// Probes the window's active `NSScreen` for DisplayP3 gamut and EDR headroom, returning a
+/// [`forma_render::GpuWindowConfig`] honoring `FORMA_COLOR_SPACE` overrides (`SPEC-V5-04-R3`, `IC-07`).
+#[cfg(feature = "gpu")]
+pub(crate) fn window_gpu_config(window: &NSWindow) -> forma_render::GpuWindowConfig {
+    // Verified in macOS SDK `NSGraphics.h`: `NSDisplayGamutP3 = 2` (`NSInteger` -> `isize`).
+    const NS_DISPLAY_GAMUT_P3: isize = 2;
+
+    // SAFETY: Caller runs on the main thread with a live `NSWindow`; `screen` is explicitly
+    // checked for `nil` before messaging; `respondsToSelector:` guards macOS 10.12+/10.15+
+    // selectors; non-variadic ObjC signatures match `canRepresentDisplayGamut:(isize)->bool`
+    // and `maximumPotentialExtendedDynamicRangeColorComponentValue()->f64` (`CGFloat` on 64-bit).
+    let (supports_p3, supports_edr) = unsafe {
+        let screen: Option<Retained<AnyObject>> = msg_send![window, screen];
+        let Some(screen) = screen else {
+            return crate::common::resolve_apple_gpu_window_config(false, false);
+        };
+        let can_gamut: bool =
+            msg_send![&*screen, respondsToSelector: sel!(canRepresentDisplayGamut:)];
+        let p3 = if can_gamut {
+            msg_send![&*screen, canRepresentDisplayGamut: NS_DISPLAY_GAMUT_P3]
+        } else {
+            false
+        };
+        let can_edr: bool = msg_send![
+            &*screen,
+            respondsToSelector: sel!(maximumPotentialExtendedDynamicRangeColorComponentValue)
+        ];
+        let max_edr: f64 = if can_edr {
+            msg_send![
+                &*screen,
+                maximumPotentialExtendedDynamicRangeColorComponentValue
+            ]
+        } else {
+            1.0
+        };
+        (p3, max_edr.is_finite() && max_edr > 1.0)
+    };
+    crate::common::resolve_apple_gpu_window_config(supports_p3, supports_edr)
+}
+
 /// 将 `MacWindow` 持有的 `CAMetalLayer` 安全挂接到 `GpuWindowBackend`。
 #[cfg(feature = "gpu")]
 pub(crate) fn attach_gpu_window(
     layer: &Retained<CAMetalLayer>,
     width: u16,
     height: u16,
+    config: forma_render::GpuWindowConfig,
 ) -> Result<forma_render::GpuWindowBackend, FormaError> {
     let source = forma_render::GpuSurfaceSource::from_apple_calayer(layer_ptr(layer));
     // SAFETY: `layer` 是 `MacWindow` 持有的存活 `Retained<CAMetalLayer>`;
     // `MacWindow` 将 `gpu_backend` 声明在 `gpu_layer` 之前,且 `close()` 先清空 `gpu_backend`,
     // 确保层寿命严格覆盖 `wgpu::Surface`。
-    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+    unsafe { forma_render::GpuWindowBackend::attach_with_config(source, width, height, config) }
 }
 
 #[cfg(all(feature = "gpu", target_os = "macos"))]
@@ -2745,6 +3464,133 @@ pub(crate) fn set_accessibility_children(
     unsafe { container.setAccessibilityChildren(Some(array.deref())) };
 }
 
+/// Owned snapshot of one live AppKit `NSAccessibilityElement` child on an owned `NSView`
+/// (`SPEC-V5-05-R4`). Flat API with zero borrowed lifetimes and zero raw pointers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacAxNodeSnapshot {
+    /// AppKit `accessibilityIdentifier` (e.g. `"forma-ax-<packed_id>"`).
+    pub identifier: String,
+    /// AppKit `accessibilityRole` string (e.g. `"AXButton"`, `"AXCheckBox"`).
+    pub role: String,
+    /// AppKit `accessibilityLabel` readable name.
+    pub label: String,
+    /// Whether `isAccessibilityEnabled` reports `true`.
+    pub enabled: bool,
+    /// Whether `isAccessibilityFocused` reports `true`.
+    pub focused: bool,
+    /// Whether `isAccessibilitySelected` reports `true`.
+    pub selected: bool,
+    /// Whether `accessibilityParent` points to the owning container `NSView`.
+    pub parent_matches_container: bool,
+    /// Optional string representation of `accessibilityValue`.
+    pub value: Option<String>,
+}
+
+/// Queries live `container.accessibilityChildren()` via AppKit `NSAccessibility` getters.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if any child is not an `NSAccessibilityElement`.
+pub(crate) fn snapshot_ax_children(
+    container: &NSView,
+) -> Result<Vec<MacAxNodeSnapshot>, FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(children.len());
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let el =
+            obj.downcast::<NSAccessibilityElement>()
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: format!("accessibility child {idx} is not an NSAccessibilityElement"),
+                })?;
+        let identifier = el
+            .accessibilityIdentifier()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let role = el
+            .accessibilityRole()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let label = el
+            .accessibilityLabel()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let parent_matches_container = el.accessibilityParent().is_some_and(|parent| {
+            core::ptr::eq(
+                Retained::as_ptr(&parent).cast::<NSView>(),
+                core::ptr::from_ref(container),
+            )
+        });
+        let value = el
+            .accessibilityValue()
+            .and_then(|v| v.downcast::<NSString>().ok())
+            .map(|s| s.to_string());
+        out.push(MacAxNodeSnapshot {
+            identifier,
+            role,
+            label,
+            enabled: el.isAccessibilityEnabled(),
+            focused: el.isAccessibilityFocused(),
+            selected: el.isAccessibilitySelected(),
+            parent_matches_container,
+            value,
+        });
+    }
+    Ok(out)
+}
+
+/// Invokes `accessibilityPerformPress` selector on the live [`FormaAxElement`] matching
+/// `identifier` attached to `container`.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if no matching element exists, the matched child is
+/// not a `FormaAxElement`, or `accessibilityPerformPress` returns `false`.
+pub(crate) fn perform_ax_press_by_identifier(
+    container: &NSView,
+    identifier: &str,
+) -> Result<(), FormaError> {
+    use objc2_app_kit::NSAccessibility;
+
+    let Some(children) = container.accessibilityChildren() else {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("no NSAccessibility children attached for '{identifier}'"),
+        });
+    };
+    for idx in 0..children.len() {
+        let obj = children.objectAtIndex(idx);
+        let Some(el_ref) = obj.downcast_ref::<NSAccessibilityElement>() else {
+            continue;
+        };
+        let matches = el_ref
+            .accessibilityIdentifier()
+            .is_some_and(|id| id.to_string() == identifier);
+        if !matches {
+            continue;
+        }
+        let forma_el =
+            obj.downcast::<FormaAxElement>()
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: format!("AX child '{identifier}' is not a FormaAxElement"),
+                })?;
+        // SAFETY: `forma_el` has been checked via Objective-C class downcast to be a
+        // `FormaAxElement`, matching its registered `#[unsafe(method(accessibilityPerformPress))]`
+        // returning `bool` on the main thread.
+        let pressed: bool = unsafe { msg_send![&forma_el, accessibilityPerformPress] };
+        if !pressed {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("accessibilityPerformPress returned false for '{identifier}'"),
+            });
+        }
+        return Ok(());
+    }
+    Err(FormaError::InvalidOperation {
+        reason: format!("AX child '{identifier}' not found on container"),
+    })
+}
+
 pub(crate) fn window_close(window: &NSWindow) {
     window.close();
 }
@@ -3265,23 +4111,66 @@ pub(crate) fn mac_hybrid_frameworks_available() -> bool {
     ensure_mac_hybrid_frameworks().is_some()
 }
 
-/// Owned Objective-C container & content layer references (no raw leaked pointers).
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+// SAFETY: Matches CoreGraphics' opaque `struct CGColor` (`^{CGColor=}`) so `objc2`
+// runtime signature verification succeeds for `-[CALayer setBackgroundColor:]`.
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorCreateGenericRGB(
+        red: objc2_core_foundation::CGFloat,
+        green: objc2_core_foundation::CGFloat,
+        blue: objc2_core_foundation::CGFloat,
+        alpha: objc2_core_foundation::CGFloat,
+    ) -> *mut CGColor;
+    fn CGColorRelease(color: *mut CGColor);
+}
+
+#[derive(Debug)]
+pub(crate) enum MacHybridParent {
+    Unbound,
+    Attached(objc2::rc::Weak<NSView>),
+    OwnedRoot(Retained<NSView>),
+}
+
+/// Owned AppKit container/content `NSView` pair and optional rounded `CALayer` mask.
 #[derive(Debug)]
 pub(crate) struct MacHybridLayer {
-    container_layer: Retained<AnyObject>,
-    content_layer: Retained<AnyObject>,
+    container_view: Retained<NSView>,
+    content_view: Retained<NSView>,
+    mask_layer: Option<Retained<CALayer>>,
+    pub(crate) z_order: i32,
+    mount_seq: u64,
+    detached: bool,
 }
 
 impl Drop for MacHybridLayer {
     fn drop(&mut self) {
-        if MainThreadMarker::new().is_some() {
-            // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
-            unsafe {
-                let _: () = msg_send![&*self.content_layer, removeFromSuperlayer];
-                let _: () = msg_send![&*self.container_layer, removeFromSuperlayer];
+        if !self.detached && MainThreadMarker::new().is_some() {
+            if let Some(container_layer) = self.container_view.layer() {
+                // SAFETY: Main thread verified; clears `CALayer.mask` before releasing the mask layer.
+                unsafe { container_layer.setMask(None) };
             }
+            self.content_view.removeFromSuperview();
+            self.container_view.removeFromSuperview();
+            self.detached = true;
         }
     }
+}
+
+pub(crate) fn layer_has_background_color(layer: &CALayer) -> bool {
+    // SAFETY: `layer` is a live `CALayer` reference; `backgroundColor` returns a nullable
+    // borrowed `CGColorRef` whose encoding matches `^{CGColor=}`.
+    let color: *mut CGColor = unsafe { msg_send![layer, backgroundColor] };
+    !color.is_null()
 }
 
 fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
@@ -3291,43 +4180,150 @@ fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
     )
 }
 
+fn apply_mac_hybrid_geometry(
+    layer: &mut MacHybridLayer,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
+) {
+    let visible = ns_rect_from_forma(geom.visible_frame);
+    let content = ns_rect_from_forma(geom.content_frame);
+    layer.container_view.setFrame(visible);
+    layer.container_view.setHidden(geom.hidden);
+    layer.content_view.setFrame(content);
+    if let Some(content_layer) = layer.content_view.layer() {
+        content_layer.setCornerRadius(f64::from(geom.corner_radius));
+        content_layer.setMasksToBounds(geom.corner_radius > 0.0);
+    }
+    if let Some(container_layer) = layer.container_view.layer() {
+        container_layer.setMasksToBounds(true);
+        container_layer.setZPosition(f64::from(z_order));
+        if geom.corner_radius > 0.0 && !geom.hidden {
+            let mask = if let Some(existing) = layer.mask_layer.clone() {
+                existing
+            } else {
+                let created = CALayer::new();
+                // SAFETY: Finite RGBA floats; returns an owned `CGColorRef` or null.
+                let cg = unsafe { CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0) };
+                if !cg.is_null() {
+                    // SAFETY: `created` is a live `CALayer` on the main thread; QuartzCore retains
+                    // `cg` on `setBackgroundColor:`, so releasing our owned reference once is sound.
+                    unsafe {
+                        let _: () = msg_send![&*created, setBackgroundColor: cg];
+                        CGColorRelease(cg);
+                    }
+                }
+                layer.mask_layer = Some(created.clone());
+                created
+            };
+            mask.setFrame(content);
+            mask.setCornerRadius(f64::from(geom.corner_radius));
+            mask.setMasksToBounds(true);
+            // SAFETY: Main thread verified; `mask` is retained by `layer.mask_layer` and cleared
+            // before drop.
+            unsafe { container_layer.setMask(Some(&mask)) };
+        } else {
+            // SAFETY: Main thread verified; `None` detaches any existing `CALayer.mask`.
+            unsafe { container_layer.setMask(None) };
+            layer.mask_layer = None;
+        }
+    }
+    layer.z_order = z_order;
+}
+
 pub(crate) fn mac_hybrid_mount(
-    _geom: &crate::macos::hybrid::MacHybridGeometry,
+    parent: &NSView,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
+    mount_seq: u64,
+    kind: crate::macos::hybrid::MacHybridViewKind,
 ) -> Result<MacHybridLayer, FormaError> {
-    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+    let mtm = MainThreadMarker::new().ok_or_else(|| {
         forma_runtime::capability_denied(
             "hybrid.macos",
             "WKWebView/CALayer mount requires AppKit main thread",
         )
     })?;
-    if ensure_mac_hybrid_frameworks().is_none() {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.macos",
-            "WebKit.framework or IOSurface.framework unavailable",
-        ));
-    }
     if objc2::runtime::AnyClass::get(c"CALayer").is_none() {
         return Err(forma_runtime::capability_denied(
             "hybrid.macos",
             "CALayer class unavailable",
         ));
     }
-    if objc2::runtime::AnyClass::get(c"WKWebView").is_none() {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.macos",
-            "WKWebView class unavailable",
-        ));
-    }
-    // Fail closed honestly until a real parent NSView/CALayer attachment and WKWebView/IOSurface backing are wired.
-    Err(forma_runtime::capability_denied(
-        "hybrid.macos",
-        "PENDING-HARDWARE-MACOS-WEBKIT: attaching live WKWebView/IOSurface to parent NSView layer not yet wired",
-    ))
+    let content_frame = ns_rect_from_forma(geom.content_frame);
+    let content_view = match kind {
+        crate::macos::hybrid::MacHybridViewKind::ContainerView => NSView::new(mtm),
+        crate::macos::hybrid::MacHybridViewKind::WebView => {
+            if ensure_mac_hybrid_frameworks().is_none() {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WebKit.framework or IOSurface.framework unavailable",
+                ));
+            }
+            let Some(config_cls) = objc2::runtime::AnyClass::get(c"WKWebViewConfiguration") else {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WKWebViewConfiguration class unavailable",
+                ));
+            };
+            let Some(wv_cls) = objc2::runtime::AnyClass::get(c"WKWebView") else {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WKWebView class unavailable",
+                ));
+            };
+            // SAFETY: `WebKit.framework` was loaded above on the main thread; both class pointers
+            // are valid, returned instances are null-checked before `Retained::from_raw`, and
+            // `isKindOfClass:[NSView class]` is asserted before casting to `NSView`.
+            unsafe {
+                let config_raw: *mut AnyObject = msg_send![config_cls, alloc];
+                let config_raw: *mut AnyObject = msg_send![config_raw, init];
+                let Some(config) = Retained::from_raw(config_raw) else {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebViewConfiguration allocation failed",
+                    ));
+                };
+                let wv_raw: *mut AnyObject = msg_send![wv_cls, alloc];
+                let wv_raw: *mut AnyObject =
+                    msg_send![wv_raw, initWithFrame: content_frame, configuration: &*config];
+                let Some(wv) = Retained::from_raw(wv_raw) else {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebView allocation failed",
+                    ));
+                };
+                let is_view: bool = msg_send![&*wv, isKindOfClass: NSView::class()];
+                if !is_view {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebView instance is not an NSView subclass",
+                    ));
+                }
+                Retained::cast_unchecked::<NSView>(wv)
+            }
+        }
+    };
+    let container_view = NSView::new(mtm);
+    container_view.setWantsLayer(true);
+    content_view.setWantsLayer(true);
+    container_view.addSubview(&content_view);
+    let mut layer = MacHybridLayer {
+        container_view,
+        content_view,
+        mask_layer: None,
+        z_order,
+        mount_seq,
+        detached: false,
+    };
+    apply_mac_hybrid_geometry(&mut layer, geom, z_order);
+    parent.addSubview(&layer.container_view);
+    Ok(layer)
 }
 
 pub(crate) fn mac_hybrid_sync(
     layer: &mut MacHybridLayer,
     geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
 ) -> Result<(), FormaError> {
     let _mtm = MainThreadMarker::new().ok_or_else(|| {
         forma_runtime::capability_denied(
@@ -3335,23 +4331,28 @@ pub(crate) fn mac_hybrid_sync(
             "WKWebView/CALayer sync requires AppKit main thread",
         )
     })?;
-    let visible = ns_rect_from_forma(geom.visible_frame);
-    let content = ns_rect_from_forma(geom.content_frame);
-    // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
-    unsafe {
-        let _: () = msg_send![&*layer.container_layer, setFrame: visible];
-        let _: () = msg_send![&*layer.container_layer, setZPosition: f64::from(geom.z_position)];
-        let _: () = msg_send![&*layer.container_layer, setHidden: geom.hidden];
-        let _: () = msg_send![&*layer.content_layer, setFrame: content];
-        let _: () =
-            msg_send![&*layer.content_layer, setCornerRadius: f64::from(geom.corner_radius)];
-        let _: () = msg_send![&*layer.content_layer, setMasksToBounds: geom.corner_radius > 0.0];
-    }
+    apply_mac_hybrid_geometry(layer, geom, z_order);
     Ok(())
 }
 
+pub(crate) fn mac_hybrid_restack(
+    parent: &NSView,
+    layers: &BTreeMap<forma_kernel::NativeViewId, MacHybridLayer>,
+) {
+    let mut sorted: Vec<&MacHybridLayer> = layers.values().collect();
+    sorted.sort_by_key(|layer| (layer.z_order, layer.mount_seq));
+    for (idx, layer) in sorted.iter().enumerate() {
+        let rel = idx.checked_sub(1).map(|i| &*sorted[i].container_view);
+        parent.addSubview_positioned_relativeTo(
+            &layer.container_view,
+            NSWindowOrderingMode::Above,
+            rel,
+        );
+    }
+}
+
 pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
-    // `MacHybridLayer::drop` detaches both layers on the main thread before releasing.
+    // `MacHybridLayer::drop` clears mask and removes content/container views on the main thread.
     drop(layer);
 }
 
@@ -3359,13 +4360,15 @@ pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers, MAC_IME_DEFAULT_RECT,
-        MacImeDispatch, NSEventModifierFlags, alloc_window_id, clamp_utf16_cursor,
+        BLOCK_IS_GLOBAL, CMD_KEY, CONTROL_KEY, CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE,
+        KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch, NSEventModifierFlags, OPTION_KEY,
+        ObjCGlobalBlock, SHIFT_KEY, alloc_window_id, clamp_utf16_cursor,
         clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
         handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
         ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
-        parse_shortcut, resolve_scale_factor, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
-        should_route_keydown_to_ime, take_ime_events, take_mac_ime_dispatches, utf16_len,
+        is_valid_notification_bundle, parse_mac_hotkey, parse_shortcut, resolve_scale_factor,
+        set_ime_cursor_rect, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
+        static_notif_auth_block, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
     use forma_runtime::ImeEvent;
     use objc2_foundation::NSNotFound;
@@ -3741,6 +4744,64 @@ mod tests {
             },
         ] {
             assert_eq!(cv_time_period_ns(bad), None);
+        }
+    }
+
+    #[test]
+    fn parse_mac_hotkey_maps_modifiers_and_verified_keycodes() {
+        assert_eq!(
+            parse_mac_hotkey("Cmd+Shift+K"),
+            Some((CMD_KEY | SHIFT_KEY, 0x28))
+        );
+        assert_eq!(parse_mac_hotkey("Ctrl+F5"), Some((CONTROL_KEY, 0x60)));
+        assert_eq!(parse_mac_hotkey("Alt+0"), Some((OPTION_KEY, 0x1D)));
+        assert_eq!(parse_mac_hotkey("Alt+1"), Some((OPTION_KEY, 0x12)));
+        assert_eq!(parse_mac_hotkey("Alt+5"), Some((OPTION_KEY, 0x17)));
+        assert_eq!(parse_mac_hotkey("Alt+6"), Some((OPTION_KEY, 0x16)));
+        assert_eq!(parse_mac_hotkey("Alt+9"), Some((OPTION_KEY, 0x19)));
+        assert_eq!(parse_mac_hotkey("Cmd+Escape"), Some((CMD_KEY, 0x35)));
+        assert_eq!(parse_mac_hotkey(""), None);
+        assert_eq!(parse_mac_hotkey("K"), None);
+        assert_eq!(parse_mac_hotkey("Cmd+Unknown"), None);
+    }
+
+    #[test]
+    fn unbundled_notification_guard_rejects_without_app_bundle() {
+        assert!(!is_valid_notification_bundle(None, None));
+        assert!(!is_valid_notification_bundle(Some(""), Some("app")));
+        assert!(!is_valid_notification_bundle(Some("   "), Some("app")));
+        assert!(!is_valid_notification_bundle(
+            Some("com.forma.test"),
+            Some("xctest")
+        ));
+        assert!(!is_valid_notification_bundle(Some("com.forma.test"), None));
+        assert!(is_valid_notification_bundle(
+            Some("com.forma.app"),
+            Some("app")
+        ));
+        assert!(is_valid_notification_bundle(
+            Some("com.forma.app"),
+            Some("APP")
+        ));
+    }
+
+    #[test]
+    fn static_notif_auth_block_has_valid_global_layout_and_invokes_safely() {
+        let block = static_notif_auth_block();
+        let block2 = static_notif_auth_block();
+        assert!(
+            std::ptr::eq(block, block2),
+            "global block must be singleton"
+        );
+        assert!(!block.isa.is_null(), "block isa must be non-null");
+        assert_eq!(block.flags, BLOCK_IS_GLOBAL);
+        assert_eq!(block.reserved, 0);
+        // SAFETY: descriptor points to static `NOTIF_AUTH_BLOCK_DESCRIPTOR`.
+        let size = unsafe { (*block.descriptor).size };
+        assert_eq!(size, core::mem::size_of::<ObjCGlobalBlock>());
+        // SAFETY: invoke points to `noop_notification_auth_completion` matching `(block, BOOL, NSError*)`.
+        unsafe {
+            (block.invoke)(block, objc2::runtime::Bool::NO, std::ptr::null_mut());
         }
     }
 }

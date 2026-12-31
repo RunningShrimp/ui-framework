@@ -235,8 +235,8 @@ SECTIONS {
 EOF
 
 echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
-# PENDING-HARDWARE-OHOS: LLD discards unwind sections for release-small (panic = "abort");
-# verify on-device HarmonyOS dlopen smoke alongside Task 4's BufferQueue check.
+# LLD discards unwind sections for release-small (panic = "abort") to stay <= 2,500,000 B;
+# capi.rs maps recoverable errors via explicit Result -> i32/i64 codes with zero catch_unwind.
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
 cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
   --profile release-small --lib --crate-type cdylib \
@@ -266,12 +266,27 @@ echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue)
 echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
 cat > "$WORK_DIR/EntryAbility.js" <<EOF
 import UIAbility from '@ohos:app.ability.UIAbility';
+import deviceInfo from '@ohos:deviceInfo';
 import display from '@ohos:display';
 import hilog from '@ohos:hilog';
 import window from '@ohos:window';
 
 const LOG_DOMAIN = 0xF026;
 const LOG_TAG = 'FORMA_OHOS';
+const MAX_PC_WINDOWS = 32;
+const MAX_WINDOW_NAME_LEN = 128;
+const MAX_WINDOW_TITLE_LEN = 256;
+const MAX_PC_WINDOW_DIM = 8192;
+
+function hasControlChar(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function loadFormaHost() {
   try {
@@ -302,6 +317,12 @@ function avoidAreaTypeName(areaType) {
   return 'system';
 }
 
+function isPcDeviceType(raw) {
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '2in1' || normalized === 'pc';
+}
+
 function foldStateCode(status) {
   if (display && display.FoldStatus) {
     if (status === display.FoldStatus.FOLD_STATUS_EXPANDED) return 1;
@@ -314,7 +335,36 @@ function foldStateCode(status) {
 export default class EntryAbility extends UIAbility {
   onCreate(want, launchParam) {
     this.formaHost = loadFormaHost();
-    hilog.warn(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate reason=%{public}d', launchParam ? launchParam.launchReason : -1);
+    let rawDeviceType = '';
+    try {
+      rawDeviceType = (deviceInfo && typeof deviceInfo.deviceType === 'string')
+        ? deviceInfo.deviceType
+        : '';
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'deviceInfo.deviceType failed: %{public}s', String(err));
+    }
+    this.isPcFormFactor = isPcDeviceType(rawDeviceType);
+    this.contentLoaded = false;
+    this.pcDecorConfigured = false;
+    this.childWindows = new Map();
+    this.pendingChildWindows = new Set();
+    this.windowStageEpoch = 0;
+    const isDark = Boolean(this.context && this.context.config && this.context.config.colorMode === 0);
+    this.syncAppearance(isDark);
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'FORMA_OHOS_FORM_FACTOR pc=%{public}d',
+      this.isPcFormFactor ? 1 : 0
+    );
+    hilog.warn(
+      LOG_DOMAIN,
+      LOG_TAG,
+      'EntryAbility onCreate reason=%{public}d deviceType=%{public}s pc=%{public}s',
+      launchParam ? launchParam.launchReason : -1,
+      rawDeviceType,
+      String(this.isPcFormFactor)
+    );
     if (this.formaHost && want && want.parameters && want.parameters.fhmc instanceof ArrayBuffer) {
       const ok = this.formaHost.restoreContinuity(want.parameters.fhmc);
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FHMC restore ok=%{public}s', String(ok));
@@ -334,15 +384,32 @@ export default class EntryAbility extends UIAbility {
     return 1;
   }
 
+  // DevEco SDK @ohos.app.ability.Configuration exposes colorMode only (no contrastMode or
+  // reducedMotion getters/observers), so contrastMode=0 (Standard) and reducedMotion=false
+  // are passed honestly until OHOS exposes OS getters.
+  syncAppearance(dark) {
+    if (!this.formaHost) return;
+    if (typeof this.formaHost.setAppearance === 'function') {
+      this.formaHost.setAppearance(this.isPcFormFactor, dark, 0, false);
+      return;
+    }
+    if (typeof this.formaHost.setFormFactor === 'function') {
+      this.formaHost.setFormFactor(this.isPcFormFactor);
+    }
+    if (typeof this.formaHost.setDarkMode === 'function') {
+      this.formaHost.setDarkMode(dark);
+    }
+  }
+
   onConfigurationUpdate(newConfig) {
     if (!this.formaHost || !newConfig) return;
     const isDark = newConfig.colorMode === 0;
-    this.formaHost.setDarkMode(isDark);
+    this.syncAppearance(isDark);
   }
 
   onWindowStageCreate(windowStage) {
     if (this.formaHost && this.context && this.context.config) {
-      this.formaHost.setDarkMode(this.context.config.colorMode === 0);
+      this.syncAppearance(this.context.config.colorMode === 0);
     }
     try {
       windowStage.getMainWindow((err, win) => {
@@ -411,6 +478,7 @@ export default class EntryAbility extends UIAbility {
         } catch (err2) {
           hilog.error(LOG_DOMAIN, LOG_TAG, 'window listener setup failed: %{public}s', String(err2));
         }
+        this.applyPcWindowChrome();
       });
     } catch (err) {
       hilog.error(LOG_DOMAIN, LOG_TAG, 'getMainWindow threw: %{public}s', String(err));
@@ -421,11 +489,32 @@ export default class EntryAbility extends UIAbility {
         hilog.error(LOG_DOMAIN, LOG_TAG, 'loadContent failed code=%{public}d', err.code);
         return;
       }
+      this.contentLoaded = true;
+      this.applyPcWindowChrome();
       hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
     });
   }
 
   onWindowStageDestroy() {
+    this.windowStageEpoch = (this.windowStageEpoch || 0) + 1;
+    this.contentLoaded = false;
+    this.pcDecorConfigured = false;
+    if (this.childWindows) {
+      const children = Array.from(this.childWindows.entries());
+      this.childWindows.clear();
+      children.forEach((entry) => {
+        const childName = entry[0];
+        const child = entry[1];
+        if (child && typeof child.destroyWindow === 'function') {
+          child.destroyWindow().catch((err) => {
+            hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow failed name=%{public}s err=%{public}s', childName, String(err));
+          });
+        }
+      });
+    }
+    if (this.pendingChildWindows) {
+      this.pendingChildWindows.clear();
+    }
     if (this.foldListenerRegistered) {
       try {
         display.off('foldStatusChange');
@@ -438,6 +527,208 @@ export default class EntryAbility extends UIAbility {
         this.mainWindow.off('windowSizeChange');
       } catch (_) {}
       this.mainWindow = undefined;
+    }
+  }
+
+  async createPcWindow(name, options) {
+    if (!this.isPcFormFactor) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_REJECTED formFactor=mobile name=%{public}s', String(name));
+      return undefined;
+    }
+    if (typeof name !== 'string') {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid name type');
+      return undefined;
+    }
+    const trimmed = name.trim();
+    if (trimmed.length === 0 || trimmed !== name || trimmed.length > MAX_WINDOW_NAME_LEN || hasControlChar(trimmed)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid name=%{public}s', name);
+      return undefined;
+    }
+    const opts = options || {};
+    const hasWidth = opts.width !== undefined;
+    const hasHeight = opts.height !== undefined;
+    if (hasWidth !== hasHeight) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow requires both width and height name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (hasWidth && (typeof opts.width !== 'number' || typeof opts.height !== 'number' ||
+        !Number.isFinite(opts.width) || !Number.isFinite(opts.height) ||
+        opts.width <= 0 || opts.height <= 0 ||
+        opts.width > MAX_PC_WINDOW_DIM || opts.height > MAX_PC_WINDOW_DIM)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid size name=%{public}s', trimmed);
+      return undefined;
+    }
+    const hasX = opts.x !== undefined;
+    const hasY = opts.y !== undefined;
+    if (hasX !== hasY) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow requires both x and y name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (hasX && (typeof opts.x !== 'number' || typeof opts.y !== 'number' ||
+        !Number.isFinite(opts.x) || !Number.isFinite(opts.y))) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid position name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (opts.decorEnabled !== undefined && typeof opts.decorEnabled !== 'boolean') {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid decorEnabled name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (opts.title !== undefined && (typeof opts.title !== 'string' ||
+        opts.title.length > MAX_WINDOW_TITLE_LEN || hasControlChar(opts.title))) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid title name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (opts.displayId !== undefined && (typeof opts.displayId !== 'number' ||
+        !Number.isFinite(opts.displayId) || opts.displayId < 0)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid displayId name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (!this.childWindows) this.childWindows = new Map();
+    if (!this.pendingChildWindows) this.pendingChildWindows = new Set();
+    if (this.childWindows.has(trimmed) || this.pendingChildWindows.has(trimmed)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow duplicate name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (this.childWindows.size + this.pendingChildWindows.size >= MAX_PC_WINDOWS) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow cap reached max=%{public}d', MAX_PC_WINDOWS);
+      return undefined;
+    }
+    if (!this.mainWindow) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow missing mainWindow name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (!window || typeof window.createWindow !== 'function') {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'window.createWindow unavailable name=%{public}s', trimmed);
+      return undefined;
+    }
+    const epoch = this.windowStageEpoch || 0;
+    let parentId = undefined;
+    try {
+      if (typeof this.mainWindow.getWindowProperties === 'function') {
+        const props = this.mainWindow.getWindowProperties();
+        if (props && typeof props.id === 'number') {
+          parentId = props.id;
+        }
+      }
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties failed name=%{public}s err=%{public}s', trimmed, String(err));
+    }
+    // Note: title is ignored by OHOS when decorEnabled is false (@ohos.window.d.ts:1466-1472).
+    // Both window.createWindow overloads list SYSTEM_FLOAT_WINDOW in SDK docs (d.ts:1921-1925,1954-1958);
+    // TYPE_DIALOG without that permission is tracked as PENDING-HARDWARE-OHOS.
+    const config = {
+      name: trimmed,
+      windowType: (window.WindowType && typeof window.WindowType.TYPE_DIALOG === 'number')
+        ? window.WindowType.TYPE_DIALOG
+        : 16,
+      ctx: this.context,
+      decorEnabled: opts.decorEnabled === true
+    };
+    if (parentId !== undefined) config.parentId = parentId;
+    if (opts.displayId !== undefined) config.displayId = opts.displayId;
+    if (opts.title !== undefined) config.title = opts.title;
+
+    this.pendingChildWindows.add(trimmed);
+    try {
+      const child = await window.createWindow(config);
+      if (!this.mainWindow || (this.windowStageEpoch || 0) !== epoch) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow after teardown failed name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        return undefined;
+      }
+      try {
+        // PENDING-HARDWARE-OHOS: forma_xcomponent_napi.cpp:156 holds a single global HostState g_state;
+        // secondary window XComponent surface routing is deferred beyond Wave 43 Task 4.
+        if (typeof child.setUIContent === 'function') {
+          await child.setUIContent('pages/Index');
+        } else if (typeof child.loadContent === 'function') {
+          await child.loadContent('pages/Index');
+        } else {
+          throw new Error('child window lacks setUIContent/loadContent');
+        }
+        if (hasWidth && hasHeight) {
+          await child.resize(opts.width, opts.height);
+        }
+        if (hasX && hasY) {
+          await child.moveWindowTo(opts.x, opts.y);
+        }
+        await child.showWindow();
+      } catch (setupErr) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow after setup failure name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        throw setupErr;
+      }
+      if (!this.mainWindow || (this.windowStageEpoch || 0) !== epoch) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow before register failed name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        return undefined;
+      }
+      this.childWindows.set(trimmed, child);
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_CREATED name=%{public}s count=%{public}d', trimmed, this.childWindows.size);
+      return child;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow failed name=%{public}s err=%{public}s', trimmed, String(err));
+      return undefined;
+    } finally {
+      if ((this.windowStageEpoch || 0) === epoch && this.pendingChildWindows) {
+        this.pendingChildWindows.delete(trimmed);
+      }
+    }
+  }
+
+  async closePcWindow(name) {
+    if (!this.isPcFormFactor) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_REJECTED formFactor=mobile name=%{public}s', String(name));
+      return false;
+    }
+    if (!this.childWindows) return false;
+    const child = this.childWindows.get(name);
+    if (!child) return false;
+    try {
+      await child.destroyWindow();
+      if (this.childWindows.get(name) === child) {
+        this.childWindows.delete(name);
+      }
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_CLOSED name=%{public}s count=%{public}d', name, this.childWindows.size);
+      return true;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'closePcWindow failed name=%{public}s err=%{public}s', name, String(err));
+      return false;
+    }
+  }
+
+  applyPcWindowChrome() {
+    if (!this.isPcFormFactor || !this.mainWindow || !this.contentLoaded || this.pcDecorConfigured) {
+      return;
+    }
+    this.pcDecorConfigured = true;
+    try {
+      if (typeof this.mainWindow.setWindowDecorVisible === 'function') {
+        this.mainWindow.setWindowDecorVisible(false);
+      }
+      if (typeof this.mainWindow.setWindowTitleButtonVisible === 'function') {
+        this.mainWindow.setWindowTitleButtonVisible(true, true, true);
+      }
+      // Note: WindowLimits defaults to px (@ohos.window.d.ts; pixelUnit is API 22+).
+      if (typeof this.mainWindow.setWindowLimits === 'function') {
+        this.mainWindow.setWindowLimits({
+          minWidth: 640,
+          minHeight: 480
+        }).catch((err) => {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'setWindowLimits failed: %{public}s', String(err));
+        });
+      }
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'PC window chrome setup failed: %{public}s', String(err));
     }
   }
 }

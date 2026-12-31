@@ -558,13 +558,45 @@ function decodeFuicModifierOps(buffer) {
       case IR.MODIFIER_OP.Cursor:
       case IR.MODIFIER_OP.AxLive:
       case IR.MODIFIER_OP.Surface: return { tag, value: u8() };
-      case IR.MODIFIER_OP.Flex:
-        opt(() => { pos += 4; }); opt(() => { pos += 4; }); opt(skipSize); opt(() => { pos += 1; });
-        return { tag };
+      case IR.MODIFIER_OP.Flex: {
+        opt(() => { pos += 4; }); opt(() => { pos += 4; }); opt(skipSize);
+        let wrap = null;
+        if (u8() !== 0) wrap = u8() !== 0;
+        return { tag, wrap };
+      }
       case IR.MODIFIER_OP.Align: opt(u8); opt(u8); opt(u8); return { tag };
-      case IR.MODIFIER_OP.Scroll: u8(); opt(() => { pos += 4; }); return { tag };
+      case IR.MODIFIER_OP.Scroll: {
+        const axis = u8();
+        let offset = null;
+        opt(() => {
+          offset = view.getFloat32(pos, true);
+          pos += 4;
+        });
+        return { tag, axis, offset };
+      }
       case IR.MODIFIER_OP.ZIndex: pos += 4; return { tag };
       case IR.MODIFIER_OP.ContentClamp: pos += 2; return { tag };
+      case IR.MODIFIER_OP.Grid: {
+        const autoFlow = u8();
+        const readTracks = () => {
+          const n = u16();
+          const out = [];
+          for (let i = 0; i < n; i += 1) {
+            const k = u8();
+            if (k <= 2) {
+              const v = view.getFloat32(pos, true);
+              pos += 4;
+              out.push({ kind: k, value: v });
+            } else {
+              out.push({ kind: k });
+            }
+          }
+          return out;
+        };
+        const columns = readTracks();
+        const rows = readTracks();
+        return { tag, autoFlow, columns, rows };
+      }
       case IR.MODIFIER_OP.Background:
       case IR.MODIFIER_OP.Foreground: skipColor(); return { tag };
       case IR.MODIFIER_OP.Border: pos += 4; skipColor(); return { tag };
@@ -575,7 +607,7 @@ function decodeFuicModifierOps(buffer) {
       }
       case IR.MODIFIER_OP.Shadow: pos += 20; return { tag };
       case IR.MODIFIER_OP.Command: pos += 8; return { tag };
-      case IR.MODIFIER_OP.BindCallback: u8(); u32(); return { tag };
+      case IR.MODIFIER_OP.BindCallback: return { tag, event: u8(), id: u32() };
       case IR.MODIFIER_OP.Drag: u8(); pos += 4; opt(() => { pos += 8; }); opt(u32); return { tag };
       case IR.MODIFIER_OP.Shortcut: pos += 12; return { tag };
       case IR.MODIFIER_OP.AxRole: return { tag, value: u8() };
@@ -614,7 +646,11 @@ function decodeFuicModifierOps(buffer) {
       for (let j = 0; j < opCount; j += 1) ops.push(readOp());
       if (nodes.has(id)) nodes.get(id).ops = ops;
     } else if (cmd === IR.CMD_TAG.SetText) {
-      u32(); str(); u16(); u8();
+      const id = u32();
+      const value = str();
+      const role = u16();
+      const multiline = u8() !== 0;
+      if (nodes.has(id)) nodes.get(id).text = { value, role, multiline };
     } else if (cmd === IR.CMD_TAG.InsertChild) {
       u32(); u32(); opt(u32);
     } else if (cmd === IR.CMD_TAG.RemoveSubtree) {
@@ -985,4 +1021,531 @@ test("widgets_bind_onTrigger_once_and_adaptive_shell_honors_explicit_direction",
   const colDir = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Direction);
   assert.equal(colDir.value, IR.LAYOUT_DIRECTION.Column);
   assert.equal(FormaTS.AdaptiveShell({ name: "Shell", compact: true, direction: "row" }).props.direction, "row");
+});
+
+test("grid builder and Modifier.grid encode OP_GRID and reject invalid tracks", () => {
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+
+  const vnode = FormaTS.grid(
+    {
+      columns: [{ kind: "Px", value: 120 }, "1fr", "auto", "25%", "min-content", "max-content"],
+      rows: [{ kind: "Px", value: 48 }],
+      autoFlow: "RowDense",
+      gap: 8,
+    },
+    text("Cell A"),
+    text("Cell B"),
+  );
+  mount(vnode);
+  assert.equal(batches.length, 1);
+  const nodes = decodeFuicModifierOps(batches[0]);
+  const gridOp = nodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Grid);
+  assert.ok(gridOp, "expected OP_GRID in FUIC v2 batch");
+  assert.equal(gridOp.autoFlow, IR.GRID_AUTO_FLOW.RowDense);
+  assert.equal(gridOp.columns.length, 6);
+  assert.equal(gridOp.rows.length, 1);
+  assert.equal(gridOp.columns[0].kind, 0);
+  assert.equal(gridOp.columns[0].value, 120);
+  assert.equal(gridOp.columns[1].kind, 2);
+  assert.equal(gridOp.columns[1].value, 1);
+
+  batches.length = 0;
+  const modNode = column(
+    { modifier: FormaTS.Modifier.new().grid({ columns: ["1fr", "2fr"], autoFlow: "Column" }) },
+    text("X"),
+  );
+  mount(modNode);
+  const modGrid = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Grid);
+  assert.ok(modGrid);
+  assert.equal(modGrid.autoFlow, IR.GRID_AUTO_FLOW.Column);
+  assert.equal(modGrid.columns.length, 2);
+
+  assert.throws(
+    () => mount(FormaTS.grid({ columns: Array.from({ length: 65 }, () => "1fr") })),
+    RangeError,
+  );
+  assert.throws(
+    () => mount(FormaTS.grid({ columns: [{ kind: "Px", value: -1 }] })),
+    RangeError,
+  );
+});
+
+function findVNode(root, pred) {
+  if (!root || typeof root !== "object") return null;
+  if (pred(root)) return root;
+  const kids = Array.isArray(root.children) ? root.children : [];
+  for (const child of kids) {
+    const found = findVNode(child, pred);
+    if (found) return found;
+  }
+  return null;
+}
+
+function collectVNodes(root, pred, out = []) {
+  if (!root || typeof root !== "object") return out;
+  if (pred(root)) out.push(root);
+  const kids = Array.isArray(root.children) ? root.children : [];
+  for (const child of kids) collectVNodes(child, pred, out);
+  return out;
+}
+
+test("data_table_supports_sort_selection_sticky_virtual_window_and_events", () => {
+  const batches = [];
+  let pendingEvents = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+    drain_events() {
+      const out = pendingEvents.length ? encodeFuevFrame(pendingEvents) : new ArrayBuffer(0);
+      pendingEvents = [];
+      return out;
+    },
+  });
+
+  const sorted = [];
+  const clicked = [];
+  const toggled = [];
+  const rows = Array.from({ length: 50 }, (_, i) => [`User ${i}`, String(i)]);
+  const table = FormaTS.DataTable({
+    name: "Users",
+    columns: ["Name", "Age"],
+    rows,
+    compact: true,
+    sortCol: [0, true],
+    selectedRows: new Set([1]),
+    stickyHeader: true,
+    viewportHeight: 84,
+    scrollOffset: 280,
+    overscan: 0,
+    onSort: (ci) => sorted.push(ci),
+    onRowClick: (ri) => clicked.push(ri),
+    onRowSelect: (ri) => toggled.push(ri),
+  });
+
+  assert.equal(table.props.role, "Grid");
+  assert.ok((table.props.axStates & IR.AX_STATE.MULTISELECTABLE) !== 0);
+  assert.equal(table.props.border.width, 1);
+  assert.ok(findVNode(table, (n) => n.props && n.props.key === "__spacer_top"));
+  assert.ok(findVNode(table, (n) => n.props && n.props.key === "__spacer_bottom"));
+  assert.ok(findVNode(table, (n) => n.props && n.props.name === "Name ↑"));
+  const hdr = findVNode(table, (n) => n.props && n.props.key === "header");
+  assert.equal(hdr.props.surface, "elevated");
+
+  // Trigger wired sort callback via FUEV v2 Callback event and verify Scroll stays on dt-rows only.
+  mount(table);
+  const nodes = decodeFuicModifierOps(batches[0]);
+  const outerGrid = nodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === IR.ROLE.Grid));
+  assert.ok(outerGrid);
+  assert.equal(outerGrid.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll), false, "DataTable outer Grid must not carry Scroll op");
+  const dtScrollNodes = nodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll));
+  assert.equal(dtScrollNodes.length, 1, "DataTable must emit exactly one Scroll op on inner rows container");
+  assert.equal(dtScrollNodes[0].key, "dt-rows");
+  assert.equal(dtScrollNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Scroll).offset, 280);
+  const sortNode = nodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxName && o.value === "Name ↑"));
+  const sortBind = sortNode.ops.find((o) => o.tag === IR.MODIFIER_OP.BindCallback);
+  assert.ok(sortBind);
+  pendingEvents = [{ tag: "Callback", callback: sortBind.id, node: sortNode.id }];
+  assert.equal(dispatchEvents(), 1);
+  assert.deepEqual(sorted, [0]);
+
+  // Empty state and direct row click/select callbacks.
+  const empty = FormaTS.DataTable({ name: "Empty", columns: ["Name"], rows: [] });
+  assert.ok(findVNode(empty, (n) => n.props && n.props.text === "No rows"));
+  const small = FormaTS.DataTable({
+    name: "Small",
+    columns: ["Name"],
+    rows: [["Ada"], ["Grace"]],
+    selectedRows: [1],
+    onRowClick: (ri) => clicked.push(ri),
+    onRowSelect: (ri) => toggled.push(ri),
+  });
+  const selRow = findVNode(small, (n) => n.props && n.props.key === "r-1");
+  assert.equal(selRow.props.role, "ListItem");
+  assert.equal(selRow.props.selected, true);
+  selRow.props.onTrigger();
+  findVNode(small, (n) => n.props && n.props.key === "sel-1").props.onTrigger();
+  assert.deepEqual(clicked, [1]);
+  assert.deepEqual(toggled, [1]);
+
+  // Negative & past-end scroll clamping produce valid spacers.
+  const clamped = FormaTS.DataTable({ name: "Clamp", columns: ["A"], rows, viewportHeight: 100, scrollOffset: -50, overscan: 0 });
+  assert.equal(findVNode(clamped, (n) => n.props && n.props.key === "__spacer_top"), null);
+  const pastEnd = FormaTS.DataTable({ name: "End", columns: ["A"], rows, viewportHeight: 100, scrollOffset: 99999, overscan: 0 });
+  assert.equal(findVNode(pastEnd, (n) => n.props && n.props.key === "__spacer_bottom"), null);
+});
+
+test("date_picker_and_calendar_render_7col_grid_leap_year_range_and_pick", () => {
+  const picked = [];
+  const calDays = [];
+  let prevCount = 0;
+  let nextCount = 0;
+
+  // Leap year checks: 2024=29, 2026=28, 1900=28, 2000=29.
+  for (const [year, expectedDays] of [[2024, 29], [2026, 28], [1900, 28], [2000, 29]]) {
+    const dp = FormaTS.DatePicker({ name: `DP-${year}`, year, month: 2 });
+    assert.equal(dp.props.role, "Grid");
+    const dayButtons = collectVNodes(dp, (n) => n.props && n.props.role === "Button" && /^\d{8}$/.test(String(n.props.key)));
+    assert.equal(dayButtons.length, expectedDays, `year ${year} Feb day count`);
+  }
+
+  // Month clamping + reversed start > end normalization + range selection + onPick.
+  const rangeDp = FormaTS.DatePicker({
+    name: "RangeDP",
+    year: 2026,
+    month: 13,
+    start: 20261215,
+    end: 20261210,
+    onPick: (ymd) => picked.push(ymd),
+  });
+  const d10 = findVNode(rangeDp, (n) => n.props && n.props.key === "20261210");
+  const d12 = findVNode(rangeDp, (n) => n.props && n.props.key === "20261212");
+  const d15 = findVNode(rangeDp, (n) => n.props && n.props.key === "20261215");
+  assert.equal(d10.props.selected, true);
+  assert.equal(d12.props.selected, true);
+  assert.equal(d15.props.selected, true);
+  assert.equal(d10.props.background, "Accent");
+  assert.equal(d12.props.background, "Info");
+  d12.props.onTrigger();
+  assert.deepEqual(picked, [20261212]);
+
+  const cal = FormaTS.CalendarView({
+    name: "Cal",
+    year: 2026,
+    month: 0,
+    selectedDay: 5,
+    events: [{ day: 5, title: "Launch", tone: "Danger" }, { day: 5, title: "Sync", tone: "Success" }],
+    onSelectDay: (d) => calDays.push(d),
+    onPrevMonth: () => { prevCount += 1; },
+    onNextMonth: () => { nextCount += 1; },
+  });
+  assert.equal(cal.props.role, "Grid");
+  assert.ok(findVNode(cal, (n) => n.props && n.props.key === "day-5" && n.props.selected === true));
+  findVNode(cal, (n) => n.props && n.props.key === "cal-prev").props.onTrigger();
+  findVNode(cal, (n) => n.props && n.props.key === "cal-next").props.onTrigger();
+  findVNode(cal, (n) => n.props && n.props.key === "day-5").props.onTrigger();
+  assert.equal(prevCount, 1);
+  assert.equal(nextCount, 1);
+  assert.deepEqual(calDays, [5]);
+});
+
+test("log_viewer_filters_level_query_windows_and_jumps_to_latest", () => {
+  let jumped = 0;
+  const entries = Array.from({ length: 40 }, (_, i) => ({
+    id: `e-${i}`,
+    timestamp: `12:00:${String(i).padStart(2, "0")}`,
+    level: i % 5 === 0 ? "ERROR" : "INFO",
+    source: "core",
+    message: i % 2 === 0 ? `needle-${i}` : `other-${i}`,
+  }));
+
+  const viewer = FormaTS.LogViewer({
+    name: "Logs",
+    entries,
+    minLevel: "WARN",
+    query: "NEEDLE",
+    viewportHeight: 48,
+    rowHeight: 24,
+    scrollOffset: 0,
+    overscan: 0,
+    stickyBottom: true,
+    onJumpLatest: () => { jumped += 1; },
+  });
+  const list = findVNode(viewer, (n) => n.props && n.props.role === "List");
+  assert.ok(list);
+  assert.ok(findVNode(viewer, (n) => n.props && n.props.label === "PAUSED"));
+  assert.equal(findVNode(list, (n) => n.props && n.props.key === "__spacer_bottom").props.height, 48);
+  const jumpBtn = findVNode(viewer, (n) => n.props && n.props.name === "Jump to latest");
+  jumpBtn.props.onTrigger();
+  assert.equal(jumped, 1);
+
+  const empty = FormaTS.LogViewer({ name: "EmptyLogs", entries, query: "no-such-match" });
+  assert.ok(findVNode(empty, (n) => n.props && n.props.text === "No matching log lines"));
+
+  const tail = FormaTS.LogViewer({ name: "Tail", entries: ["boot"], stickyBottom: true });
+  assert.ok(findVNode(tail, (n) => n.props && n.props.label === "TAIL"));
+
+  // Wire check: Scroll and Height stay strictly on lv-list (with clamped effectiveOffset), never outer wrapper.
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+  mount(FormaTS.LogViewer({
+    name: "Logs",
+    entries,
+    minLevel: "WARN",
+    query: "NEEDLE",
+    viewportHeight: 48,
+    height: 48,
+    rowHeight: 24,
+    scrollOffset: 99999,
+    scrollAxis: "Vertical",
+    overscan: 0,
+    stickyBottom: false,
+  }));
+  const lvNodes = decodeFuicModifierOps(batches[0]);
+  const lvOuter = lvNodes[0];
+  assert.equal(lvOuter.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll), false, "LogViewer outer wrapper must not carry Scroll op");
+  assert.equal(lvOuter.ops.some((o) => o.tag === IR.MODIFIER_OP.Height), false, "LogViewer outer wrapper must not carry Height op");
+  const lvScrollNodes = lvNodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll));
+  assert.equal(lvScrollNodes.length, 1, "LogViewer must emit exactly one Scroll op on lv-list");
+  assert.equal(lvScrollNodes[0].key, "lv-list");
+  assert.equal(lvScrollNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Scroll).offset, 48);
+});
+
+test("input_progress_slider_and_range_widgets_render_tracks_and_clamp_events", () => {
+  const batches = [];
+  let pendingEvents = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+    drain_events() {
+      const out = pendingEvents.length ? encodeFuevFrame(pendingEvents) : new ArrayBuffer(0);
+      pendingEvents = [];
+      return out;
+    },
+  });
+
+  // ProgressBar NaN guard + fill width.
+  const nanPb = FormaTS.ProgressBar({ name: "Sync", ratio: Number.NaN, width: 200 });
+  assert.equal(findVNode(nanPb, (n) => n.props && n.props.key === "fill").props.width, 0);
+  const halfPb = FormaTS.ProgressBar({ name: "Sync", ratio: 0.5, width: 200, showLabel: true });
+  assert.equal(findVNode(halfPb, (n) => n.props && n.props.key === "fill").props.width, 100);
+
+  // NumberInput string value + invalid value + precision clamp (0..=20) + steppers.
+  const numChanges = [];
+  const strNum = FormaTS.NumberInput({
+    name: "Qty",
+    value: "1",
+    min: 0,
+    max: 3,
+    step: 0.5,
+    precision: 99,
+    prefix: "$",
+    suffix: "x",
+    onChange: (v) => numChanges.push(v),
+  });
+  const readoutInput = findVNode(strNum, (n) => n.kind === "input");
+  assert.ok(readoutInput.props.value.startsWith("$1."));
+  assert.ok(readoutInput.props.value.endsWith("x"));
+  findVNode(strNum, (n) => n.props && n.props.name === "Increase").props.onTrigger();
+  findVNode(strNum, (n) => n.props && n.props.name === "Decrease").props.onTrigger();
+  assert.deepEqual(numChanges, [1.5, 0.5]);
+  // Invalid string value does not throw TypeError/RangeError.
+  const badNum = FormaTS.NumberInput({ name: "Bad", value: "abc", precision: -5 });
+  assert.equal(findVNode(badNum, (n) => n.kind === "input").props.value, "abc");
+
+  // OtpInput digits clamping + FocusRing + CALLBACK_EVENT.Input wire binding.
+  const otpChanges = [];
+  const otp = FormaTS.OtpInput({ name: "OTP", value: "12", digits: 99, onChange: (ev) => otpChanges.push(ev.tag) });
+  const otpCells = collectVNodes(otp, (n) => n.props && String(n.props.key).startsWith("otp-"));
+  assert.equal(otpCells.length, 12);
+  assert.equal(otpCells[2].props.border.color, "FocusRing");
+  batches.length = 0;
+  mount(otp);
+  const otpNodes = decodeFuicModifierOps(batches[0]);
+  const otpInputBind = otpNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.BindCallback && o.event === IR.CALLBACK_EVENT.Input);
+  assert.ok(otpInputBind, "OtpInput must bind CALLBACK_EVENT.Input for onChange");
+  pendingEvents = [{ tag: "Callback", callback: otpInputBind.id, node: otpNodes[0].id }];
+  assert.equal(dispatchEvents(), 1);
+  assert.deepEqual(otpChanges, ["Callback"]);
+
+  // RichEditor aligns with primitives.rs (Text child multiline=true) + default height 96 + Input binding.
+  const edChanges = [];
+  const ed = FormaTS.RichEditor({ name: "Bio", value: "Line1\nLine2", onChange: (ev) => edChanges.push(ev.tag) });
+  assert.equal(ed.props.role, "TextInput");
+  assert.equal(ed.props.height, 96);
+  assert.equal(ed.props.clip, true);
+  batches.length = 0;
+  mount(ed);
+  const edNodes = decodeFuicModifierOps(batches[0]);
+  const edBind = edNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.BindCallback && o.event === IR.CALLBACK_EVENT.Input);
+  assert.ok(edBind, "RichEditor must bind CALLBACK_EVENT.Input for onChange");
+  const edText = edNodes.find((n) => n.text && n.text.value === "Line1\nLine2");
+  assert.ok(edText && edText.text.multiline === true, "RichEditor Text child must emit multiline=true");
+  pendingEvents = [{ tag: "Callback", callback: edBind.id, node: edNodes[0].id }];
+  assert.equal(dispatchEvents(), 1);
+  assert.deepEqual(edChanges, ["Callback"]);
+
+  // Slider + RangeSlider minGap + SeekBar durationSecs=0 guard.
+  const sliderChanges = [];
+  const sl = FormaTS.Slider({ name: "Vol", value: 90, min: 0, max: 100, step: 20, onChange: (v) => sliderChanges.push(v) });
+  findVNode(sl, (n) => n.props && n.props.name === "Increase").props.onTrigger();
+  assert.deepEqual(sliderChanges, [100]);
+
+  const rsChanges = [];
+  const rs = FormaTS.RangeSlider({ name: "Price", low: 40, high: 45, min: 0, max: 100, step: 10, minGap: 20, onChange: (v) => rsChanges.push(v) });
+  const loInc = findVNode(rs, (n) => n.props && n.props.name === "Increase low");
+  assert.equal(loInc.props.disabled, true);
+  findVNode(rs, (n) => n.props && n.props.name === "Increase high").props.onTrigger();
+  assert.deepEqual(rsChanges, [[40, 70]]);
+
+  const sbChanges = [];
+  const sb = FormaTS.SeekBar({ name: "Seek", currentSecs: 5, bufferedSecs: 20, durationSecs: 0, chapters: [0.5], onChange: (v) => sbChanges.push(v) });
+  assert.ok(findVNode(sb, (n) => n.props && n.props.key === "ch-0"));
+  assert.ok(findVNode(sb, (n) => n.props && n.props.text === "00:01"));
+
+  // Toggle 36x20 track + circular thumb, ShortcutRecorder states.
+  const tg = FormaTS.Toggle({ label: "Dark", checked: true });
+  const track = findVNode(tg, (n) => n.props && n.props.key === "track");
+  assert.equal(track.props.width, 36);
+  assert.equal(track.props.height, 20);
+  assert.equal(track.children[0].props.width, 16);
+
+  // Wire check: Slider / RangeSlider / SeekBar bind Drag strictly once on inner Slider track
+  // and strip width/height from outer Generic wrappers.
+  for (const [label, build] of [
+    ["Slider", () => FormaTS.Slider({ name: "Vol", value: 50, width: 160, height: 24, onChange: () => {}, onDrag: () => {}, onTrigger: () => {} })],
+    ["RangeSlider", () => FormaTS.RangeSlider({ name: "Price", low: 20, high: 80, width: 180, height: 12, onChange: () => {}, onDrag: () => {} })],
+    ["SeekBar", () => FormaTS.SeekBar({ name: "Seek", currentSecs: 10, durationSecs: 60, width: 280, height: 20, onChange: () => {}, onDrag: () => {} })],
+  ]) {
+    batches.length = 0;
+    mount(build());
+    const wNodes = decodeFuicModifierOps(batches[0]);
+    const outer = wNodes[0];
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Drag), false, `${label}: outer wrapper must not carry Drag op`);
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Width), false, `${label}: outer wrapper must not carry Width op`);
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Height), false, `${label}: outer wrapper must not carry Height op`);
+    const dragNodes = wNodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Drag));
+    assert.equal(dragNodes.length, 1, `${label}: expected exactly one Drag op on inner Slider track`);
+    assert.ok(
+      dragNodes[0].ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === IR.ROLE.Slider),
+      `${label}: Drag op must reside on Role::Slider node`,
+    );
+    if (label === "Slider") {
+      assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.BindCallback), false, "Slider outer wrapper must not bind onTrigger");
+      assert.equal(
+        dragNodes[0].ops.filter((o) => o.tag === IR.MODIFIER_OP.BindCallback).length,
+        1,
+        "Slider track must bind onTrigger exactly once",
+      );
+    }
+  }
+
+  let toggledRec = 0;
+  let clearedRec = 0;
+  const srRec = FormaTS.ShortcutRecorder({ name: "Save", recording: true, onToggle: () => { toggledRec += 1; }, onClear: () => { clearedRec += 1; } });
+  assert.ok(findVNode(srRec, (n) => n.props && n.props.label === "Press keys…"));
+  findVNode(srRec, (n) => n.props && n.props.key === "toggle").props.onTrigger();
+  findVNode(srRec, (n) => n.props && n.props.key === "clear").props.onTrigger();
+  assert.equal(toggledRec, 1);
+  assert.equal(clearedRec, 1);
+  const srEmpty = FormaTS.ShortcutRecorder({ name: "Save", combo: "" });
+  assert.ok(findVNode(srEmpty, (n) => n.props && n.props.label === "Unbound"));
+});
+
+test("layout_nav_and_tree_widgets_cover_structure_recursion_and_guards", () => {
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+
+  // TreeView recursion + cycle guard + string selected NOT leaking onto Tree container.
+  const cyclic = { id: "root", label: "Root", children: [] };
+  cyclic.children.push(cyclic);
+  const treeSel = [];
+  const treeTog = [];
+  const tv = FormaTS.TreeView({
+    name: "Files",
+    roots: [
+      { id: "src", label: "src", children: [{ id: "main", label: "main.rs" }] },
+      cyclic,
+    ],
+    expanded: ["src", "root"],
+    selected: "main",
+    onSelect: (id) => treeSel.push(id),
+    onToggle: (id) => treeTog.push(id),
+  });
+  mount(tv);
+  const tvNodes = decodeFuicModifierOps(batches[0]);
+  const treeRoot = tvNodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === IR.ROLE.Tree));
+  const rootAx = treeRoot.ops.find((o) => o.tag === IR.MODIFIER_OP.AxStates);
+  assert.equal(rootAx ? (rootAx.set & IR.AX_STATE.SELECTED) : 0, 0, "TreeView must not leak string selected onto Tree root");
+  assert.ok(findVNode(tv, (n) => n.props && n.props.name === "main.rs"));
+  findVNode(tv, (n) => n.props && n.props.name === "Toggle src").props.onTrigger();
+  findVNode(tv, (n) => n.props && n.props.key === "lbl-main").props.onTrigger();
+  assert.deepEqual(treeTog, ["src"]);
+  assert.deepEqual(treeSel, ["main"]);
+
+  // SplitPane sash + ratio clamp + vertical/horizontal.
+  const spVert = FormaTS.SplitPane({ name: "S", orientation: "vertical", ratio: 5, leading: text("L"), trailing: text("R"), onDrag: () => {} });
+  assert.equal(spVert.props.direction, "column");
+  assert.equal(findVNode(spVert, (n) => n.props && n.props.key === "leading").props.flexGrow, 0.9);
+  assert.ok(findVNode(spVert, (n) => n.props && n.props.name === "Resize S"));
+
+  // Carousel empty / single / multi + clamp.
+  assert.ok(findVNode(FormaTS.Carousel({ name: "Empty", items: [] }), (n) => n.props && n.props.text === "No slides"));
+  assert.equal(findVNode(FormaTS.Carousel({ name: "One", items: ["Only"] }), (n) => n.props && n.props.key === "carousel-controls"), null);
+  const carSel = [];
+  const multi = FormaTS.Carousel({ name: "Slides", items: ["A", "B", "C"], active: 99, onSelect: (i) => carSel.push(i) });
+  findVNode(multi, (n) => n.props && n.props.key === "next").props.onTrigger();
+  assert.deepEqual(carSel, [0]);
+
+  // AdaptiveShell navItems (Sidebar Navigation + Detail vs Rail TabList) + flexWrap wire op.
+  const sidebar = FormaTS.AdaptiveShell({
+    name: "Shell",
+    widthDp: 1024,
+    navItems: ["Home", "Logs"],
+    active: 1,
+    header: text("Top"),
+    detailPane: text("Inspector"),
+    onSelect: () => {},
+  }, text("Body"));
+  assert.ok(findVNode(sidebar, (n) => n.props && n.props.role === "Navigation"));
+  assert.ok(findVNode(sidebar, (n) => n.props && n.props.name === "Detail"));
+  const rail = FormaTS.AdaptiveShell({ name: "Shell", widthDp: 700, navItems: ["Home", "Logs"], active: 0 });
+  assert.ok(findVNode(rail, (n) => n.props && n.props.role === "TabList"));
+
+  // CodeView gutter/scroll/active/diagnostics.
+  const cv = FormaTS.CodeView({
+    name: "Src",
+    code: "l1\nl2\nl3",
+    lineNumbers: true,
+    scrollLine: 1,
+    viewportLines: 2,
+    activeLine: 2,
+    lineDiagnostics: [[2, "Warning"], [2, "Danger"]],
+  });
+  assert.equal(findVNode(cv, (n) => n.props && n.props.key === "line-1"), null);
+  assert.equal(findVNode(cv, (n) => n.props && n.props.key === "diag-2").props.background, "Danger");
+
+  // ContainerQueryBox size classes + builder.
+  const cqb = FormaTS.ContainerQueryBox({ name: "CQB", width: 900 }, (sc, w) => text(`${sc}:${w}`));
+  assert.equal(findVNode(cqb, (n) => n.kind === "text").props.text, "expanded:900");
+  assert.equal(FormaTS.ContainerQueryBox({ name: "CQB", width: Number.NaN }).props.sizeClass, "compact");
+
+  // ResponsiveGrid chunking + spacer padding + columns=0 clamp.
+  const rg = FormaTS.ResponsiveGrid({ name: "RG", columns: 3, gap: 6 }, text("1"), text("2"), text("3"), text("4"));
+  assert.equal(rg.children.length, 2);
+  assert.equal(rg.children[1].children.length, 3);
+  assert.equal(FormaTS.ResponsiveGrid({ name: "RG0", columns: 0 }, text("A")).children.length, 1);
+
+  // PullToRefresh banner + BUSY + onRefresh + flexWrap wire op check.
+  let refreshed = 0;
+  const ptr = FormaTS.PullToRefresh({ name: "Feed", pullRatio: 1, onRefresh: () => { refreshed += 1; } }, text("Body"));
+  assert.ok(findVNode(ptr, (n) => n.props && n.props.role === "Status" && n.props.name === "Release to refresh"));
+  findVNode(ptr, (n) => n.props && n.props.name === "Refresh").props.onTrigger();
+  assert.equal(refreshed, 1);
+  const ptrBusy = FormaTS.PullToRefresh({ name: "Feed", refreshing: true });
+  assert.ok((ptrBusy.props.axStates & IR.AX_STATE.BUSY) !== 0);
+
+  batches.length = 0;
+  mount(column({ flexWrap: true }, text("Wrapped")));
+  const flexOp = decodeFuicModifierOps(batches[0])[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Flex);
+  assert.equal(flexOp.wrap, true);
 });

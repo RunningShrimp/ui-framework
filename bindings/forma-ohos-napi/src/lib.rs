@@ -18,15 +18,21 @@ use forma_kernel::{
     InputSource, KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect, Role,
 };
 use forma_platform::harmonyos::{
-    CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
-    HarmonySurfaceAdapter, keymap::map_harmonyos_key,
+    CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonyFormFactor,
+    HarmonySafeInsets, HarmonySurfaceAdapter, keymap::map_harmonyos_key, validate_ime_commit_v3,
 };
 use forma_render::CpuBackend;
 use forma_runtime::{
     BorderSpec, CallbackEvent, ColorSpec, CommandNodeId, ExtendedEngineInput, FrameEngine, Insets,
     LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Platform, Point,
-    RadiusSpec, SafeAreaInsets, Size, SizeSpec, ThemeProvider, UiCommand, UiCommandExecutor,
-    decode_batch, encode_batch, encode_events, ir_schema::NodeKind,
+    RadiusSpec, SafeAreaInsets, Size, SizeSpec, ThemeAppearance, ThemeProvider, UiCommand,
+    UiCommandExecutor, decode_batch, encode_batch, encode_events, ir_schema::NodeKind,
+};
+
+pub use capi::{
+    FORMA_OHOS_ABI_VERSION, FORMA_OHOS_ERR_ABI_MISMATCH, FormaOhosAppearance, FormaOhosFormFactor,
+    FormaOhosNodeContentHooks, FormaOhosNodeContentMountFn, FormaOhosNodeContentSyncFn,
+    FormaOhosNodeContentUnmountFn,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -40,6 +46,7 @@ pub struct OhosNapiSession {
     last_route: String,
     last_state_json: Vec<u8>,
     needs_tick: bool,
+    form_factor: HarmonyFormFactor,
     dark_mode: bool,
     theme_provider: ThemeProvider,
     demo_root: Option<CommandNodeId>,
@@ -128,6 +135,7 @@ impl OhosNapiHost {
                 last_route: "/".to_owned(),
                 last_state_json: b"{}".to_vec(),
                 needs_tick: true,
+                form_factor: HarmonyFormFactor::Mobile,
                 dark_mode: false,
                 theme_provider,
                 demo_root: None,
@@ -344,10 +352,113 @@ impl OhosNapiHost {
         Ok(())
     }
 
-    /// Switch the session between HarmonyOS mobile light and dark themes idempotently.
+    /// Dispatch an ABI v3 IME commit or composing update using validated UTF-8 byte offsets.
     ///
-    /// Live ArkTS `Pc2In1` / `ContrastMode::High` forwarding requires new C-ABI symbols
-    /// (`NEEDS-ABI-V3`); `FORMA_OHOS_ABI_VERSION` remains frozen at `2`.
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or offsets fail
+    /// [`validate_ime_commit_v3`].
+    pub fn dispatch_ime_commit_v3(
+        &mut self,
+        session_id: u32,
+        text: &str,
+        cursor: i32,
+        composing_start: i32,
+        composing_end: i32,
+    ) -> Result<bool, FormaError> {
+        let v = validate_ime_commit_v3(text, cursor, composing_start, composing_end)?;
+        let session = self.session_mut(session_id)?;
+        let changed = if let Some((s, e)) = v.composing {
+            let updated = session.engine.update_composition_to_focus(&v.text);
+            if updated {
+                if let Some(g) = session.engine.focused_text_geometry() {
+                    let leaf_start = g
+                        .caret_byte
+                        .unwrap_or(g.text.len())
+                        .saturating_sub(v.text.len());
+                    session
+                        .engine
+                        .set_text_caret(g.node, leaf_start.saturating_add(v.cursor_byte));
+                    session.engine.set_text_selection(
+                        g.node,
+                        leaf_start.saturating_add(s),
+                        leaf_start.saturating_add(e),
+                    );
+                }
+                mark_focus_text_dirty(session);
+            }
+            updated
+        } else {
+            let mut committed = session.engine.commit_composition_to_focus(&v.text);
+            if !committed && !v.text.is_empty() {
+                committed = session.engine.insert_text_to_focus(&v.text);
+            }
+            if committed {
+                if v.cursor_byte < v.text.len()
+                    && let Some(g) = session.engine.focused_text_geometry()
+                {
+                    let leaf_start = g
+                        .caret_byte
+                        .unwrap_or(g.text.len())
+                        .saturating_sub(v.text.len());
+                    session
+                        .engine
+                        .set_text_caret(g.node, leaf_start.saturating_add(v.cursor_byte));
+                }
+                mark_focus_text_dirty(session);
+            }
+            committed
+        };
+        Ok(changed)
+    }
+
+    /// Apply form factor and full theme appearance atomically and idempotently (`SPEC-V5-02-R1`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown.
+    pub fn set_appearance(
+        &mut self,
+        session_id: u32,
+        form_factor: HarmonyFormFactor,
+        appearance: ThemeAppearance,
+    ) -> Result<(), FormaError> {
+        let session = self.session_mut(session_id)?;
+        let platform = match form_factor {
+            HarmonyFormFactor::Mobile => Platform::HarmonyMobile,
+            HarmonyFormFactor::Pc2In1 => Platform::HarmonyPc,
+        };
+        // Both calls must run unconditionally so neither platform nor appearance update is skipped.
+        let plat_changed = session.theme_provider.set_platform(platform);
+        let app_changed = session.theme_provider.update(appearance);
+        session.form_factor = form_factor;
+        session.dark_mode = appearance.scheme == ColorScheme::Dark;
+        if plat_changed || app_changed {
+            let theme = session.theme_provider.resolved_theme();
+            session.engine.set_theme(Arc::new(theme));
+            session.needs_tick = true;
+        }
+        Ok(())
+    }
+
+    /// Return the session's active [`HarmonyFormFactor`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn form_factor(&self, session_id: u32) -> Result<HarmonyFormFactor, FormaError> {
+        Ok(self.session_ref(session_id)?.form_factor)
+    }
+
+    /// Return the session's active [`ThemeAppearance`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn theme_appearance(&self, session_id: u32) -> Result<ThemeAppearance, FormaError> {
+        Ok(self.session_ref(session_id)?.theme_provider.appearance())
+    }
+
+    /// Switch the session between light and dark themes idempotently.
+    ///
+    /// Preserves the current `form_factor`, `contrast_mode`, and `reduced_motion` updated by
+    /// [`Self::set_appearance`].
     ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown.
@@ -368,7 +479,10 @@ impl OhosNapiHost {
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
     pub fn theme_recompute_count(&self, session_id: u32) -> Result<u64, FormaError> {
-        Ok(self.session_ref(session_id)?.theme_provider.recompute_count())
+        Ok(self
+            .session_ref(session_id)?
+            .theme_provider
+            .recompute_count())
     }
 
     /// Query whether dark mode is currently enabled on the session.
@@ -387,14 +501,14 @@ impl OhosNapiHost {
         Ok(self.session_ref(session_id)?.engine.ax().len())
     }
 
-    /// Export a compact JSON summary of the session's accessibility tree.
+    /// Export the ABI v3 accessibility snapshot JSON (strict superset of v2 summary keys).
     ///
     /// # Errors
     /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
-    pub fn accessibility_summary(&self, session_id: u32) -> Result<String, FormaError> {
+    pub fn accessibility_snapshot_v3(&self, session_id: u32) -> Result<String, FormaError> {
         let session = self.session_ref(session_id)?;
         let ax = session.engine.ax();
-        let mut out = String::from("{\"count\":");
+        let mut out = String::from("{\"version\":3,\"count\":");
         let _ = write!(out, "{}", ax.len());
         out.push_str(",\"focus\":");
         match ax.focus() {
@@ -414,7 +528,9 @@ impl OhosNapiHost {
             push_json_escaped(&mut out, &format!("{:?}", entry.role));
             out.push_str("\",\"name\":\"");
             push_json_escaped(&mut out, &entry.name);
-            out.push_str("\",\"focused\":");
+            out.push_str("\",\"states\":");
+            let _ = write!(out, "{}", entry.states.bits());
+            out.push_str(",\"focused\":");
             out.push_str(if entry.states.intersects(AxStates::FOCUSED) {
                 "true"
             } else {
@@ -428,10 +544,47 @@ impl OhosNapiHost {
             });
             out.push_str(",\"rect\":");
             push_ax_rect_json(&mut out, session.engine.world_rect(node).or(entry.rect));
-            out.push('}');
+            out.push_str(",\"live_region\":");
+            let _ = write!(out, "{}", ax.live_region(node).as_u8());
+            out.push_str(",\"relations\":[");
+            for (ridx, (rel, target)) in ax.relations_of(node).into_iter().enumerate() {
+                if ridx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"rel\":{},\"target\":{}}}",
+                    rel.as_u8(),
+                    pack_node_id(target)
+                );
+            }
+            out.push_str("],\"agent_actions\":[");
+            for (aidx, act) in ax.agent_actions(node).into_iter().enumerate() {
+                if aidx > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":\"");
+                push_json_escaped(&mut out, &act.name);
+                out.push_str("\",\"description\":\"");
+                push_json_escaped(&mut out, &act.description);
+                out.push_str("\",\"risk\":");
+                let _ = write!(out, "{}", act.risk.as_u8());
+                out.push('}');
+            }
+            out.push_str("]}");
         }
         out.push_str("]}");
         Ok(out)
+    }
+
+    /// Export a compact JSON summary of the session's accessibility tree.
+    ///
+    /// Delegates to [`Self::accessibility_snapshot_v3`], which is a strict superset of v2 keys.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn accessibility_summary(&self, session_id: u32) -> Result<String, FormaError> {
+        self.accessibility_snapshot_v3(session_id)
     }
 
     /// Render the session via `forma_render::CpuBackend` and return straight RGBA8 pixels.
@@ -964,6 +1117,64 @@ pub fn dispatch_composition_cancelled(session_id: u32) -> Result<bool, FormaErro
     })
 }
 
+/// Dispatch an ABI v3 IME commit/composing update (`imeCommitV3`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid byte offsets.
+pub fn dispatch_ime_commit_v3(
+    session_id: u32,
+    text: &str,
+    cursor: i32,
+    composing_start: i32,
+    composing_end: i32,
+) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_ime_commit_v3(session_id, text, cursor, composing_start, composing_end)
+    })
+}
+
+/// Apply form factor and full theme appearance on a live session (`setAppearance`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn set_appearance(
+    session_id: u32,
+    form_factor: HarmonyFormFactor,
+    appearance: ThemeAppearance,
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .set_appearance(session_id, form_factor, appearance)
+    })
+}
+
+/// Query the active [`HarmonyFormFactor`] on a live session (`formFactor`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn form_factor(session_id: u32) -> Result<HarmonyFormFactor, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .form_factor(session_id)
+    })
+}
+
+/// Query the active [`ThemeAppearance`] on a live session (`themeAppearance`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn theme_appearance(session_id: u32) -> Result<ThemeAppearance, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .theme_appearance(session_id)
+    })
+}
+
 /// Toggle HarmonyOS dark mode theme on a live session (`setDarkMode`).
 ///
 /// # Errors
@@ -1000,6 +1211,18 @@ pub fn accessibility_node_count(session_id: u32) -> Result<usize, FormaError> {
     })
 }
 
+/// Export the ABI v3 accessibility tree JSON snapshot (`accessibilitySnapshotV3`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn accessibility_snapshot_v3(session_id: u32) -> Result<String, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .accessibility_snapshot_v3(session_id)
+    })
+}
+
 /// Export the accessibility tree JSON summary for a live session (`accessibilitySummary`).
 ///
 /// # Errors
@@ -1009,6 +1232,29 @@ pub fn accessibility_summary(session_id: u32) -> Result<String, FormaError> {
         host.try_borrow()
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .accessibility_summary(session_id)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn theme_recompute_count(session_id: u32) -> Result<u64, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .theme_recompute_count(session_id)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_session_engine_mut<R>(
+    session_id: u32,
+    f: impl FnOnce(&mut FrameEngine) -> R,
+) -> Result<R, FormaError> {
+    HOST.with(|host| {
+        let mut borrowed = host
+            .try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?;
+        let session = borrowed.session_mut(session_id)?;
+        Ok(f(&mut session.engine))
     })
 }
 
@@ -2376,7 +2622,7 @@ mod tests {
 
     #[test]
     fn ohos_set_dark_mode_deduplicates_identical_events() {
-        assert_eq!(capi::forma_ohos_abi_version(), 2);
+        assert_eq!(capi::forma_ohos_abi_version(), 3);
         let mut host = OhosNapiHost::new();
         let sid = host.create_session(390, 844, 0xBEEF).unwrap();
         assert_eq!(host.theme_recompute_count(sid).unwrap(), 1);

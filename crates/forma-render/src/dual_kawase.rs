@@ -30,8 +30,27 @@ pub(crate) struct BlurOp {
     pub(crate) depth: u32,
 }
 
-/// Ordered GPU composite op executed inside the single Forma `CommandEncoder`.
+/// Ordered external-texture composite descriptor consumed by [`DualKawasePipelines::encode_all`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExternalTextureOp {
+    pub(crate) view_id: forma_kernel::NativeViewId,
+    pub(crate) rect: forma_kernel::Rect,
+    pub(crate) clip_rect: forma_kernel::Rect,
+    pub(crate) clip_radius: f32,
+    pub(crate) occluding_rects: Vec<forma_kernel::Rect>,
+}
+
+/// Ordered wide-gamut / HDR rounded rectangle descriptor for `Rgba16Float` targets.
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WideRectOp {
+    pub(crate) rect: forma_kernel::Rect,
+    pub(crate) radii: [f32; 4],
+    pub(crate) color: forma_kernel::WideColor,
+    pub(crate) clip: forma_kernel::Rect,
+}
+
+/// Ordered GPU composite op executed inside the single Forma `CommandEncoder`.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FrameCompositeOp {
     /// Base vector segment (`seg0`): replaces target (`blend: None`, optional dirty scissor).
     BlitOpaque {
@@ -45,6 +64,10 @@ pub(crate) enum FrameCompositeOp {
     },
     /// Dual-Kawase backdrop blur sampling the composited target at this point in draw order.
     Blur(BlurOp),
+    /// Direct zero-copy external GPU texture composite (`SPEC-V5-06-R2`).
+    ExternalTexture(ExternalTextureOp),
+    /// Coalesced batch of adjacent `SceneItem::WideRect` draws on `Rgba16Float` targets.
+    WideRectBatch { start: usize, len: usize },
 }
 
 /// 将 `blur_sigma` 映射为 Dual-Kawase 降/升采样迭代级数（夹取 `1..=5`；SPEC-V3-01-R4）。
@@ -137,6 +160,12 @@ fn fs_upsample(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
     return textureSample(src_tex, src_samp, in.uv);
+}
+
+@fragment
+fn fs_blit_srgb_to_linear_p3(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    return vec4<f32>(linear_srgb_to_linear_p3(srgb_to_linear3(c.rgb)), c.a);
 }
 
 struct CompositeParams {
@@ -245,6 +274,7 @@ fn uv_bounds_for_rect(rect: (u32, u32, u32, u32), w: u32, h: u32) -> [f32; 4] {
 
 /// 可复用的 Dual-Kawase 模糊与分段合成管线集合。
 pub(crate) struct DualKawasePipelines {
+    target_format: wgpu::TextureFormat,
     sampler: wgpu::Sampler,
     blur_bgl: wgpu::BindGroupLayout,
     comp_bgl: wgpu::BindGroupLayout,
@@ -256,6 +286,7 @@ pub(crate) struct DualKawasePipelines {
     /// Two-level ping-pong LRU mip pool keyed by `(width, height, level, bank)`.
     pool: ByteBudgetLru<(u32, u32, u32, u8), wgpu::Texture>,
     /// Bounded vector overlay textures rendered by `vello` before Forma's single encoder.
+    /// Always `Rgba8Unorm | STORAGE_BINDING` because `vello 0.9.0` cannot render `Rgba16Float`.
     pub(crate) overlay_pool: Vec<wgpu::Texture>,
     /// Pre-blur target snapshots for bank `0` (top-level/even) and bank `1` (nested/odd).
     orig_tex: [Option<wgpu::Texture>; 2],
@@ -268,11 +299,20 @@ pub(crate) struct DualKawasePipelines {
 }
 
 impl DualKawasePipelines {
-    /// 构建 Dual-Kawase 管线。
+    /// 构建针对 `Rgba8Unorm` 目标的 Dual-Kawase 管线。
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self::new_for_format(device, wgpu::TextureFormat::Rgba8Unorm)
+    }
+
+    /// 构建针对指定目标格式（`Rgba8Unorm` 或 `Rgba16Float`）的 Dual-Kawase 管线。
+    pub(crate) fn new_for_format(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let source = format!("{}\n{}", crate::common::COLOR_MATH_WGSL, DUAL_KAWASE_WGSL);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forma-dual-kawase-shader"),
-            source: wgpu::ShaderSource::Wgsl(DUAL_KAWASE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("forma-dual-kawase-sampler"),
@@ -379,7 +419,7 @@ impl DualKawasePipelines {
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format: target_format,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -391,16 +431,21 @@ impl DualKawasePipelines {
                 cache: None,
             })
         };
+        let blit_entry = if target_format == wgpu::TextureFormat::Rgba16Float {
+            "fs_blit_srgb_to_linear_p3"
+        } else {
+            "fs_blit"
+        };
         let downsample = make_pipe("forma-dk-down", &blur_bgl, "fs_downsample", None);
         let upsample = make_pipe("forma-dk-up", &blur_bgl, "fs_upsample", None);
-        let blit_opaque = make_pipe("forma-dk-blit-opaque", &blur_bgl, "fs_blit", None);
+        let blit_opaque = make_pipe("forma-dk-blit-opaque", &blur_bgl, blit_entry, None);
         // `vello 0.9.0` unpremultiplies before storing to `Rgba8Unorm`
         // (`vello_shaders-0.9.0/shader/fine.wgsl:1393-1395`), so overlay segments hold
         // straight RGBA over an opaque base (`dst.a == 1.0`).
         let blit_over = make_pipe(
             "forma-dk-blit-over",
             &blur_bgl,
-            "fs_blit",
+            blit_entry,
             Some(wgpu::BlendState::ALPHA_BLENDING),
         );
         let composite = make_pipe("forma-dk-comp", &comp_bgl, "fs_composite", None);
@@ -411,6 +456,7 @@ impl DualKawasePipelines {
             mapped_at_creation: false,
         });
         Self {
+            target_format,
             sampler,
             blur_bgl,
             comp_bgl,
@@ -478,7 +524,11 @@ impl DualKawasePipelines {
             total = total.saturating_add(rgba8_texture_bytes(t.width(), t.height()) as u64);
         }
         for t in self.orig_tex.iter().flatten() {
-            total = total.saturating_add(rgba8_texture_bytes(t.width(), t.height()) as u64);
+            total = total.saturating_add(crate::common::texture_bytes(
+                t.width(),
+                t.height(),
+                self.target_format,
+            ) as u64);
         }
         for buf in &self.blur_uniforms {
             total = total.saturating_add(buf.size());
@@ -512,7 +562,7 @@ impl DualKawasePipelines {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -520,9 +570,11 @@ impl DualKawasePipelines {
             view_formats: &[],
         });
         clear_texture_once(encoder, &tex);
-        let _ = self
-            .pool
-            .insert_with_bytes(key, tex.clone(), rgba8_texture_bytes(key.0, key.1));
+        let _ = self.pool.insert_with_bytes(
+            key,
+            tex.clone(),
+            crate::common::texture_bytes(key.0, key.1, self.target_format),
+        );
         tex
     }
 
@@ -550,7 +602,7 @@ impl DualKawasePipelines {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: self.target_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -960,12 +1012,21 @@ impl DualKawasePipelines {
             );
         }
 
-        let tint_f = [
-            f32::from(op.tint[0]) / 255.0,
-            f32::from(op.tint[1]) / 255.0,
-            f32::from(op.tint[2]) / 255.0,
-            f32::from(op.tint[3]) / 255.0,
-        ];
+        let tint_f = if self.target_format == wgpu::TextureFormat::Rgba16Float {
+            let lin = forma_kernel::color::linear_srgb_to_linear_p3(
+                forma_kernel::color::srgb_to_linear(f32::from(op.tint[0]) / 255.0),
+                forma_kernel::color::srgb_to_linear(f32::from(op.tint[1]) / 255.0),
+                forma_kernel::color::srgb_to_linear(f32::from(op.tint[2]) / 255.0),
+            );
+            [lin[0], lin[1], lin[2], f32::from(op.tint[3]) / 255.0]
+        } else {
+            [
+                f32::from(op.tint[0]) / 255.0,
+                f32::from(op.tint[1]) / 255.0,
+                f32::from(op.tint[2]) / 255.0,
+                f32::from(op.tint[3]) / 255.0,
+            ]
+        };
         let comp_ubo = self.ensure_comp_uniform(
             device,
             queue,
@@ -1045,8 +1106,9 @@ impl DualKawasePipelines {
         true
     }
 
-    /// Encodes all interleaved segment blits and Dual-Kawase blur ops into the caller's single
-    /// `CommandEncoder`, preserving exact painter's order (`SPEC-V4-06-R2`, `AC4`).
+    /// Encodes all interleaved segment blits, Dual-Kawase blur ops, external textures, and
+    /// `WideRect` batches into the caller's single `CommandEncoder`, preserving painter's order
+    /// with zero `overlay_pool.clone()` (`SPEC-V4-06-R2`, `SPEC-V5-06-R2`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_all(
         &mut self,
@@ -1054,23 +1116,29 @@ impl DualKawasePipelines {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
-        overlay_textures: &[wgpu::Texture],
         ops: &[FrameCompositeOp],
         dirty_rect: Option<forma_kernel::Rect>,
         blur_slot_cursor: &mut usize,
         comp_slot_cursor: &mut usize,
+        mut ext: Option<(
+            &mut crate::gpu::ExternalTexturePipeline,
+            &crate::gpu::ExternalTextureTable,
+        )>,
+        mut wide: Option<(&mut crate::gpu::WideColorPipeline, &[WideRectOp])>,
     ) -> u32 {
         let mut encoded_blurs = 0u32;
+        let mut ext_slot_cursor = 0usize;
+        let mut wide_slot_cursor = 0usize;
         for op in ops {
-            match *op {
+            match op {
                 FrameCompositeOp::BlitOpaque { seg_idx, scissor } => {
-                    if let Some(src) = overlay_textures.get(seg_idx) {
-                        self.encode_blit(device, encoder, src, target, scissor, true);
+                    if let Some(src) = self.overlay_pool.get(*seg_idx) {
+                        self.encode_blit(device, encoder, src, target, *scissor, true);
                     }
                 }
                 FrameCompositeOp::BlitOver { seg_idx, scissor } => {
-                    if let Some(src) = overlay_textures.get(seg_idx) {
-                        self.encode_blit(device, encoder, src, target, scissor, false);
+                    if let Some(src) = self.overlay_pool.get(*seg_idx) {
+                        self.encode_blit(device, encoder, src, target, *scissor, false);
                     }
                 }
                 FrameCompositeOp::Blur(blur_op) => {
@@ -1079,12 +1147,43 @@ impl DualKawasePipelines {
                         queue,
                         encoder,
                         target,
-                        blur_op,
+                        *blur_op,
                         dirty_rect,
                         blur_slot_cursor,
                         comp_slot_cursor,
                     ) {
                         encoded_blurs = encoded_blurs.saturating_add(1);
+                    }
+                }
+                FrameCompositeOp::ExternalTexture(ext_op) => {
+                    if let Some((pipe, table)) = ext.as_mut() {
+                        pipe.encode_op(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            self.target_format,
+                            table,
+                            ext_op,
+                            dirty_rect,
+                            &mut ext_slot_cursor,
+                        );
+                    }
+                }
+                FrameCompositeOp::WideRectBatch { start, len } => {
+                    if let Some((pipe, batch_ops)) = wide.as_mut()
+                        && let Some(slice) = batch_ops.get(*start..start.saturating_add(*len))
+                    {
+                        pipe.encode_batch(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            self.target_format,
+                            slice,
+                            dirty_rect,
+                            &mut wide_slot_cursor,
+                        );
                     }
                 }
             }

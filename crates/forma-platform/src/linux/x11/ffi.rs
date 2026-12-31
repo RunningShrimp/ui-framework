@@ -3,13 +3,34 @@
 //! exact-ABI `VkSurfaceKHR` trial probe (avoiding `wgpu-hal`'s `.expect()` panic when a driver
 //! rejects `vkCreateXcbSurfaceKHR`), and RAII SysV `MIT-SHM` segment management.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 
 use forma_kernel::FormaError;
 use forma_runtime::capability_denied;
 
 use super::wire::{EXT, invalid_op};
+
+const RTLD_LAZY: c_int = 1;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `handle` is a valid non-null dlopen handle and `name` is NUL-terminated.
+    let sym = unsafe { dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `size_of::<T>() == size_of::<*mut c_void>()` was verified above; on Linux ELF targets
+    // data and function pointers share width and alignment, and `sym` is non-null.
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
+}
 
 const IPC_PRIVATE: c_int = 0;
 const IPC_CREAT: c_int = 0o1000;
@@ -100,8 +121,10 @@ impl Drop for ShmSegment {
     }
 }
 
+pub(super) use xim_x11::xim_ffi;
+
 #[cfg(feature = "gpu")]
-pub(super) use vk_xcb::{X11GpuBridge, probe_vulkan_xcb_available};
+pub(super) use vk_xcb::{GpuAttachError, X11GpuBridge, probe_vulkan_xcb_available};
 
 #[cfg(feature = "gpu")]
 mod vk_xcb {
@@ -113,8 +136,22 @@ mod vk_xcb {
     use forma_runtime::capability_denied;
 
     use super::super::wire::{EXT, invalid_op};
+    use super::{RTLD_LAZY, dlopen, load_sym};
 
-    const RTLD_LAZY: c_int = 1;
+    /// Classifies Vulkan-XCB attach failures so transient errors remain retryable.
+    pub(in super::super) enum GpuAttachError {
+        Permanent(FormaError),
+        Transient(FormaError),
+    }
+
+    impl GpuAttachError {
+        pub(in super::super) fn into_parts(self) -> (FormaError, bool) {
+            match self {
+                Self::Permanent(err) => (err, true),
+                Self::Transient(err) => (err, false),
+            }
+        }
+    }
 
     const VK_SUCCESS: i32 = 0;
     const VK_INCOMPLETE: i32 = 5;
@@ -155,25 +192,6 @@ mod vk_xcb {
     type PfnVkDestroySurfaceKHR = unsafe extern "C" fn(VkInstance, VkSurfaceKHR, *const c_void);
     type PfnVkGetPhysicalDeviceXcbPresentationSupportKHR =
         unsafe extern "C" fn(VkPhysicalDevice, u32, *mut c_void, u32) -> u32;
-
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
-        if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
-            return None;
-        }
-        // SAFETY: Caller guarantees `handle` is a valid non-null dlopen handle and `name` is NUL-terminated.
-        let sym = unsafe { dlsym(handle, name.as_ptr()) };
-        if sym.is_null() {
-            return None;
-        }
-        // SAFETY: `size_of::<T>() == size_of::<*mut c_void>()` was verified above; on Linux ELF targets
-        // data and function pointers share width and alignment, and `sym` is non-null.
-        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -281,15 +299,17 @@ mod vk_xcb {
     unsafe impl Send for XcbNativeConnection {}
 
     impl XcbNativeConnection {
-        pub(super) fn connect(display: Option<&str>) -> Result<Self, FormaError> {
+        pub(super) fn connect(display: Option<&str>) -> Result<Self, GpuAttachError> {
             let table = ffi_table().ok_or_else(|| {
-                capability_denied(EXT, "libxcb.so.1 or libvulkan.so.1 unavailable")
+                GpuAttachError::Permanent(capability_denied(
+                    EXT,
+                    "libxcb.so.1 or libvulkan.so.1 unavailable",
+                ))
             })?;
             let display_c = match display {
-                Some(d) => Some(
-                    CString::new(d)
-                        .map_err(|_| invalid_op("X11 display string contains NUL byte"))?,
-                ),
+                Some(d) => Some(CString::new(d).map_err(|_| {
+                    GpuAttachError::Permanent(invalid_op("X11 display string contains NUL byte"))
+                })?),
                 None => None,
             };
             let ptr_arg = display_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
@@ -297,7 +317,10 @@ mod vk_xcb {
             // SAFETY: `ptr_arg` is either NULL or a live NUL-terminated C string; `screen` is a valid out-param.
             let raw = unsafe { (table.xcb_connect)(ptr_arg, &mut screen) };
             if raw.is_null() {
-                return Err(capability_denied(EXT, "xcb_connect returned null"));
+                return Err(GpuAttachError::Transient(capability_denied(
+                    EXT,
+                    "xcb_connect returned null",
+                )));
             }
             // Wrap BEFORE checking error so Drop always calls `xcb_disconnect` on error connections.
             let conn = Self {
@@ -308,18 +331,22 @@ mod vk_xcb {
             // SAFETY: `conn.ptr` is a valid non-null pointer from `xcb_connect`.
             let err = unsafe { (table.xcb_connection_has_error)(conn.ptr) };
             if err != 0 {
-                return Err(capability_denied(
+                return Err(GpuAttachError::Transient(capability_denied(
                     EXT,
                     format!("xcb_connect failed with error {err}"),
-                ));
+                )));
             }
-            if conn.screen != 0 {
-                return Err(capability_denied(
+            if conn.screen < 0 {
+                return Err(GpuAttachError::Permanent(capability_denied(
                     EXT,
-                    format!("Vulkan XCB bridge requires screen 0 (got {})", conn.screen),
-                ));
+                    format!("xcb_connect returned negative screen {}", conn.screen),
+                )));
             }
             Ok(conn)
+        }
+
+        pub(super) fn screen(&self) -> c_int {
+            self.screen
         }
 
         pub(super) fn as_raw_u64(&self) -> u64 {
@@ -352,8 +379,8 @@ mod vk_xcb {
         }
     }
 
-    /// Checks whether `VK_KHR_surface` + `VK_KHR_xcb_surface` exist and `xcb_connect` reaches screen `0`.
-    /// Called once during `X11Surface::connect()` to populate the cached `vulkan_xcb_probe` flag.
+    /// Checks whether `VK_KHR_surface` + `VK_KHR_xcb_surface` exist and `xcb_connect` succeeds.
+    /// Called once during `X11Surface::connect()` to populate initial probe availability.
     pub(in super::super) fn probe_vulkan_xcb_available(display: Option<&str>) -> bool {
         let Some(table) = ffi_table() else {
             return false;
@@ -429,14 +456,18 @@ mod vk_xcb {
         conn: &XcbNativeConnection,
         window_id: u32,
         visual_id: u32,
-    ) -> Result<(), FormaError> {
-        let table = ffi_table()
-            .ok_or_else(|| capability_denied(EXT, "libxcb.so.1 or libvulkan.so.1 unavailable"))?;
+    ) -> Result<(), GpuAttachError> {
+        let table = ffi_table().ok_or_else(|| {
+            GpuAttachError::Permanent(capability_denied(
+                EXT,
+                "libxcb.so.1 or libvulkan.so.1 unavailable",
+            ))
+        })?;
         if !has_required_vk_extensions(table) {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Permanent(capability_denied(
                 EXT,
                 "Vulkan instance missing VK_KHR_surface or VK_KHR_xcb_surface",
-            ));
+            )));
         }
         let ext_ptrs = [VK_KHR_SURFACE_EXT.as_ptr(), VK_KHR_XCB_SURFACE_EXT.as_ptr()];
         let app_info = VkApplicationInfo {
@@ -462,10 +493,10 @@ mod vk_xcb {
         // SAFETY: All pointers in `create_info` and `app_info` remain live for the duration of the call.
         let rc = unsafe { (table.vk_create_instance)(&create_info, ptr::null(), &mut inst) };
         if rc != VK_SUCCESS || inst.is_null() {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Transient(capability_denied(
                 EXT,
                 format!("vkCreateInstance for XCB probe failed rc={rc}"),
-            ));
+            )));
         }
         let inst_guard = VkInstanceGuard {
             inst,
@@ -479,20 +510,32 @@ mod vk_xcb {
             PfnVkGetPhysicalDeviceXcbPresentationSupportKHR,
         ) = unsafe {
             (
-                load_instance_fn(table, inst_guard.inst, c"vkCreateXcbSurfaceKHR")
-                    .ok_or_else(|| capability_denied(EXT, "vkCreateXcbSurfaceKHR unavailable"))?,
-                load_instance_fn(table, inst_guard.inst, c"vkDestroySurfaceKHR")
-                    .ok_or_else(|| capability_denied(EXT, "vkDestroySurfaceKHR unavailable"))?,
+                load_instance_fn(table, inst_guard.inst, c"vkCreateXcbSurfaceKHR").ok_or_else(
+                    || {
+                        GpuAttachError::Permanent(capability_denied(
+                            EXT,
+                            "vkCreateXcbSurfaceKHR unavailable",
+                        ))
+                    },
+                )?,
+                load_instance_fn(table, inst_guard.inst, c"vkDestroySurfaceKHR").ok_or_else(
+                    || {
+                        GpuAttachError::Permanent(capability_denied(
+                            EXT,
+                            "vkDestroySurfaceKHR unavailable",
+                        ))
+                    },
+                )?,
                 load_instance_fn(
                     table,
                     inst_guard.inst,
                     c"vkGetPhysicalDeviceXcbPresentationSupportKHR",
                 )
                 .ok_or_else(|| {
-                    capability_denied(
+                    GpuAttachError::Permanent(capability_denied(
                         EXT,
                         "vkGetPhysicalDeviceXcbPresentationSupportKHR unavailable",
-                    )
+                    ))
                 })?,
             )
         };
@@ -503,10 +546,10 @@ mod vk_xcb {
             (table.vk_enumerate_physical_devices)(inst_guard.inst, &mut pd_count, ptr::null_mut())
         };
         if pd_rc != VK_SUCCESS || pd_count == 0 {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Permanent(capability_denied(
                 EXT,
                 "no Vulkan physical devices available for XCB presentation",
-            ));
+            )));
         }
         let mut pds = vec![ptr::null_mut(); pd_count as usize];
         // SAFETY: `pds` holds `pd_count` writable slots.
@@ -514,10 +557,10 @@ mod vk_xcb {
             (table.vk_enumerate_physical_devices)(inst_guard.inst, &mut pd_count, pds.as_mut_ptr())
         };
         if pd_fill != VK_SUCCESS && pd_fill != VK_INCOMPLETE {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Transient(capability_denied(
                 EXT,
                 format!("vkEnumeratePhysicalDevices failed rc={pd_fill}"),
-            ));
+            )));
         }
         let mut supported = false;
         for &pd in pds.iter().take(pd_count as usize) {
@@ -536,10 +579,10 @@ mod vk_xcb {
             }
         }
         if !supported {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Permanent(capability_denied(
                 EXT,
                 "no Vulkan queue family supports XCB presentation on this visual",
-            ));
+            )));
         }
 
         let surf_info = VkXcbSurfaceCreateInfoKHR {
@@ -553,10 +596,10 @@ mod vk_xcb {
         // SAFETY: `inst_guard.inst`, `conn.ptr`, and `window_id` are valid and alive.
         let s_rc = unsafe { create_xcb(inst_guard.inst, &surf_info, ptr::null(), &mut trial_surf) };
         if s_rc != VK_SUCCESS || trial_surf == 0 {
-            return Err(capability_denied(
+            return Err(GpuAttachError::Transient(capability_denied(
                 EXT,
                 format!("vkCreateXcbSurfaceKHR trial probe failed rc={s_rc}"),
-            ));
+            )));
         }
         // SAFETY: `trial_surf` was created on `inst_guard.inst` and is destroyed before `inst_guard` drops.
         unsafe { destroy_surface(inst_guard.inst, trial_surf, ptr::null()) };
@@ -577,21 +620,585 @@ mod vk_xcb {
             visual_id: u32,
             width: u16,
             height: u16,
-        ) -> Result<Self, FormaError> {
+        ) -> Result<Self, GpuAttachError> {
             let conn = XcbNativeConnection::connect(display)?;
             probe_vulkan_xcb_window(&conn, window_id, visual_id)?;
             let source = forma_render::GpuSurfaceSource::X11Window {
                 display_ptr: conn.as_raw_u64(),
                 window_id: u64::from(window_id),
+                screen: conn.screen(),
             };
             // SAFETY: `conn` is stored inside `X11GpuBridge` strictly after `backend`, guaranteeing
             // `vkDestroySurfaceKHR` executes before `xcb_disconnect`. `window_id` lives in `X11WindowEntry`,
             // and `X11Surface::close()` / `Drop` drop `X11GpuBridge` strictly before sending `DestroyWindow`.
-            let backend = unsafe { forma_render::GpuWindowBackend::attach(source, width, height)? };
+            let backend = unsafe {
+                forma_render::GpuWindowBackend::attach(source, width, height)
+                    .map_err(GpuAttachError::Transient)?
+            };
             Ok(Self {
                 backend,
                 _conn: conn,
             })
+        }
+    }
+}
+
+mod xim_x11 {
+    use std::collections::BTreeMap;
+    use std::ffi::{CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    use super::super::input::XimFfi;
+    use super::super::wire::EV_KEY_PRESS;
+    use super::{RTLD_LAZY, dlopen, load_sym};
+
+    const XIM_PREEDIT_POSITION: c_ulong = 0x0004;
+    const XIM_PREEDIT_NOTHING: c_ulong = 0x0008;
+    const XIM_STATUS_NOTHING: c_ulong = 0x0400;
+
+    const X_BUFFER_OVERFLOW: c_int = -1;
+    const X_LOOKUP_CHARS: c_int = 2;
+    const X_LOOKUP_KEYSYM: c_int = 3;
+    const X_LOOKUP_BOTH: c_int = 4;
+    const MAX_XIM_LOOKUP_BYTES: usize = 4096;
+
+    type PfnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type PfnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type PfnXSupportsLocale = unsafe extern "C" fn() -> c_int;
+    type PfnXSetLocaleModifiers = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+    type PfnXOpenIM =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_char, *mut c_char) -> *mut c_void;
+    type PfnXCloseIM = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type PfnXCreateIC = unsafe extern "C" fn(*mut c_void, ...) -> *mut c_void;
+    type PfnXDestroyIC = unsafe extern "C" fn(*mut c_void);
+    type PfnXSetICFocus = unsafe extern "C" fn(*mut c_void);
+    type PfnXUnsetICFocus = unsafe extern "C" fn(*mut c_void);
+    type PfnXSetICValues = unsafe extern "C" fn(*mut c_void, ...) -> *mut c_char;
+    type PfnXVaCreateNestedList = unsafe extern "C" fn(c_int, ...) -> *mut c_void;
+    type PfnXFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type PfnXFilterEvent = unsafe extern "C" fn(*mut XEventBuffer, c_ulong) -> c_int;
+    type PfnXutf8LookupString = unsafe extern "C" fn(
+        *mut c_void,
+        *mut XKeyEvent,
+        *mut c_char,
+        c_int,
+        *mut c_ulong,
+        *mut c_int,
+    ) -> c_int;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XPoint {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XKeyEvent {
+        type_: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut c_void,
+        window: c_ulong,
+        root: c_ulong,
+        subwindow: c_ulong,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        keycode: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    union XEventBuffer {
+        key: XKeyEvent,
+        pad: [c_long; 24],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<XKeyEvent>() == 96);
+    const _: () = assert!(std::mem::size_of::<XEventBuffer>() >= 192);
+
+    struct XlibXimTable {
+        open_display: PfnXOpenDisplay,
+        close_display: PfnXCloseDisplay,
+        supports_locale: PfnXSupportsLocale,
+        set_locale_modifiers: PfnXSetLocaleModifiers,
+        open_im: PfnXOpenIM,
+        close_im: PfnXCloseIM,
+        create_ic: PfnXCreateIC,
+        destroy_ic: PfnXDestroyIC,
+        set_ic_focus: PfnXSetICFocus,
+        unset_ic_focus: PfnXUnsetICFocus,
+        set_ic_values: PfnXSetICValues,
+        va_create_nested_list: PfnXVaCreateNestedList,
+        xfree: PfnXFree,
+        filter_event: PfnXFilterEvent,
+        utf8_lookup_string: PfnXutf8LookupString,
+    }
+
+    // SAFETY: Function pointers from permanently mapped `libX11.so.6` are immutable and thread-safe.
+    unsafe impl Send for XlibXimTable {}
+    // SAFETY: Same as Send; library handle is intentionally never `dlclose`d.
+    unsafe impl Sync for XlibXimTable {}
+
+    static XIM_TABLE: OnceLock<Option<XlibXimTable>> = OnceLock::new();
+
+    fn xim_table() -> Option<&'static XlibXimTable> {
+        XIM_TABLE
+            .get_or_init(|| {
+                // SAFETY: Static NUL-terminated library name with RTLD_LAZY; never dlclosed so Xlib
+                // exit handlers stay valid for process lifetime.
+                let lib = unsafe { dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY) };
+                if lib.is_null() {
+                    return None;
+                }
+                // SAFETY: `lib` is non-null from `dlopen`; all symbol names are static C strings.
+                unsafe {
+                    Some(XlibXimTable {
+                        open_display: load_sym(lib, c"XOpenDisplay")?,
+                        close_display: load_sym(lib, c"XCloseDisplay")?,
+                        supports_locale: load_sym(lib, c"XSupportsLocale")?,
+                        set_locale_modifiers: load_sym(lib, c"XSetLocaleModifiers")?,
+                        open_im: load_sym(lib, c"XOpenIM")?,
+                        close_im: load_sym(lib, c"XCloseIM")?,
+                        create_ic: load_sym(lib, c"XCreateIC")?,
+                        destroy_ic: load_sym(lib, c"XDestroyIC")?,
+                        set_ic_focus: load_sym(lib, c"XSetICFocus")?,
+                        unset_ic_focus: load_sym(lib, c"XUnsetICFocus")?,
+                        set_ic_values: load_sym(lib, c"XSetICValues")?,
+                        va_create_nested_list: load_sym(lib, c"XVaCreateNestedList")?,
+                        xfree: load_sym(lib, c"XFree")?,
+                        filter_event: load_sym(lib, c"XFilterEvent")?,
+                        utf8_lookup_string: load_sym(lib, c"Xutf8LookupString")?,
+                    })
+                }
+            })
+            .as_ref()
+    }
+
+    struct XimNativeHandle {
+        // Maps window XID -> (XIC pointer, preedit_position_supported).
+        ics: BTreeMap<u32, (*mut c_void, bool)>,
+        xim: *mut c_void,
+        display: *mut c_void,
+    }
+
+    // SAFETY: `XimNativeHandle` exclusively owns its dedicated `Display*`, `XIM`, and child `XIC`s;
+    // all accesses are serialized behind the registry `Mutex`.
+    unsafe impl Send for XimNativeHandle {}
+
+    impl Drop for XimNativeHandle {
+        fn drop(&mut self) {
+            let Some(tbl) = xim_table() else {
+                return;
+            };
+            // Strict teardown order: XDestroyIC -> XCloseIM -> XCloseDisplay.
+            for (_, (xic, _)) in std::mem::take(&mut self.ics) {
+                if !xic.is_null() {
+                    // SAFETY: `xic` is live on `self.xim` and destroyed before `XCloseIM`.
+                    unsafe { (tbl.destroy_ic)(xic) };
+                }
+            }
+            if !self.xim.is_null() {
+                // SAFETY: All child `XIC`s were destroyed above; `self.xim` closes before `self.display`.
+                unsafe { (tbl.close_im)(self.xim) };
+                self.xim = ptr::null_mut();
+            }
+            if !self.display.is_null() {
+                // SAFETY: `self.xim` was closed above; `self.display` is exclusively owned.
+                unsafe { (tbl.close_display)(self.display) };
+                self.display = ptr::null_mut();
+            }
+        }
+    }
+
+    static NEXT_XIM_TOKEN: AtomicU64 = AtomicU64::new(1);
+    static XIM_REGISTRY: OnceLock<Mutex<BTreeMap<u64, XimNativeHandle>>> = OnceLock::new();
+
+    fn registry() -> &'static Mutex<BTreeMap<u64, XimNativeHandle>> {
+        XIM_REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn build_x_event_buffer(
+        display: *mut c_void,
+        window_xid: u32,
+        root_xid: u32,
+        pkt: &[u8; 32],
+    ) -> XEventBuffer {
+        let mut ev = XEventBuffer { pad: [0; 24] };
+        ev.key = XKeyEvent {
+            type_: c_int::from(pkt[0] & 0x7F),
+            serial: c_ulong::from(u16::from_le_bytes([pkt[2], pkt[3]])),
+            send_event: c_int::from((pkt[0] & 0x80) != 0),
+            display,
+            window: c_ulong::from(window_xid),
+            root: c_ulong::from(root_xid),
+            subwindow: c_ulong::from(u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]])),
+            time: c_ulong::from(u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]])),
+            x: c_int::from(i16::from_le_bytes([pkt[24], pkt[25]])),
+            y: c_int::from(i16::from_le_bytes([pkt[26], pkt[27]])),
+            x_root: c_int::from(i16::from_le_bytes([pkt[20], pkt[21]])),
+            y_root: c_int::from(i16::from_le_bytes([pkt[22], pkt[23]])),
+            state: c_uint::from(u16::from_le_bytes([pkt[28], pkt[29]])),
+            keycode: c_uint::from(pkt[1]),
+            same_screen: c_int::from(pkt[30] != 0),
+        };
+        ev
+    }
+
+    fn xim_open_im(display: Option<&str>) -> u64 {
+        let Some(tbl) = xim_table() else {
+            return 0;
+        };
+        let disp_c = match display {
+            Some(d) => match CString::new(d.trim_start()) {
+                Ok(c) => Some(c),
+                Err(_) => return 0,
+            },
+            None => None,
+        };
+        let disp_ptr = disp_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        // SAFETY: `disp_ptr` is NULL or a live NUL-terminated C string.
+        let display_raw = unsafe { (tbl.open_display)(disp_ptr) };
+        if display_raw.is_null() {
+            return 0;
+        }
+        // SAFETY: Locale helper calls take no invalid pointers; empty modifier uses environment default.
+        unsafe {
+            if (tbl.supports_locale)() != 0 {
+                let _ = (tbl.set_locale_modifiers)(c"".as_ptr());
+            }
+        }
+        // SAFETY: `display_raw` is a live `Display*` opened above.
+        let xim = unsafe {
+            (tbl.open_im)(
+                display_raw,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if xim.is_null() {
+            // SAFETY: Close `display_raw` immediately when `XOpenIM` fails so no connection leaks.
+            unsafe { (tbl.close_display)(display_raw) };
+            return 0;
+        }
+        let token = NEXT_XIM_TOKEN.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = registry().lock() {
+            map.insert(
+                token,
+                XimNativeHandle {
+                    ics: BTreeMap::new(),
+                    xim,
+                    display: display_raw,
+                },
+            );
+            token
+        } else {
+            // SAFETY: Lock poisoned before storing handle; tear down in reverse creation order.
+            unsafe {
+                let _ = (tbl.close_im)(xim);
+                let _ = (tbl.close_display)(display_raw);
+            }
+            0
+        }
+    }
+
+    fn xim_close_im(handle: u64) {
+        if handle == 0 {
+            return;
+        }
+        if let Ok(mut map) = registry().lock() {
+            let _ = map.remove(&handle);
+        }
+    }
+
+    fn xim_create_ic(handle: u64, window_xid: u32) -> bool {
+        let Some(tbl) = xim_table() else {
+            return false;
+        };
+        let Ok(mut map) = registry().lock() else {
+            return false;
+        };
+        let Some(entry) = map.get_mut(&handle) else {
+            return false;
+        };
+        let wid_ul = c_ulong::from(window_xid);
+        let style_pos: c_ulong = XIM_PREEDIT_POSITION | XIM_STATUS_NOTHING;
+        let spot = XPoint { x: 0, y: 0 };
+        // SAFETY: All attribute names are static NUL-terminated strings; `spot` lives across call;
+        // variadic sentinel is `ptr::null::<c_void>()` and `nested` is freed via `XFree`.
+        let (xic_pos, nested) = unsafe {
+            let nested = (tbl.va_create_nested_list)(
+                0,
+                c"spotLocation".as_ptr(),
+                &spot as *const XPoint,
+                ptr::null::<c_void>(),
+            );
+            let xic = if !nested.is_null() {
+                (tbl.create_ic)(
+                    entry.xim,
+                    c"inputStyle".as_ptr(),
+                    style_pos,
+                    c"clientWindow".as_ptr(),
+                    wid_ul,
+                    c"focusWindow".as_ptr(),
+                    wid_ul,
+                    c"preeditAttributes".as_ptr(),
+                    nested,
+                    ptr::null::<c_void>(),
+                )
+            } else {
+                ptr::null_mut()
+            };
+            (xic, nested)
+        };
+        if !nested.is_null() {
+            // SAFETY: `nested` was allocated by `XVaCreateNestedList` above and must be freed via `XFree`.
+            unsafe { (tbl.xfree)(nested) };
+        }
+        let (xic, preedit_pos) = if !xic_pos.is_null() {
+            (xic_pos, true)
+        } else {
+            let style_nothing: c_ulong = XIM_PREEDIT_NOTHING | XIM_STATUS_NOTHING;
+            // SAFETY: Fallback root/nothing style using `c_ulong` width and `ptr::null::<c_void>()` sentinel.
+            let xic_fb = unsafe {
+                (tbl.create_ic)(
+                    entry.xim,
+                    c"inputStyle".as_ptr(),
+                    style_nothing,
+                    c"clientWindow".as_ptr(),
+                    wid_ul,
+                    c"focusWindow".as_ptr(),
+                    wid_ul,
+                    ptr::null::<c_void>(),
+                )
+            };
+            (xic_fb, false)
+        };
+        if xic.is_null() {
+            return false;
+        }
+        if let Some((old, _)) = entry.ics.insert(window_xid, (xic, preedit_pos))
+            && !old.is_null()
+        {
+            // SAFETY: Replace any prior IC for the same XID by destroying it cleanly.
+            unsafe { (tbl.destroy_ic)(old) };
+        }
+        true
+    }
+
+    fn xim_destroy_ic(handle: u64, window_xid: u32) {
+        let Some(tbl) = xim_table() else {
+            return;
+        };
+        let Ok(mut map) = registry().lock() else {
+            return;
+        };
+        if let Some(entry) = map.get_mut(&handle)
+            && let Some((xic, _)) = entry.ics.remove(&window_xid)
+            && !xic.is_null()
+        {
+            // SAFETY: `xic` is owned by `entry` and removed from the map before destruction.
+            unsafe { (tbl.destroy_ic)(xic) };
+        }
+    }
+
+    fn xim_set_ic_focus(handle: u64, window_xid: u32) {
+        let Some(tbl) = xim_table() else {
+            return;
+        };
+        let Ok(map) = registry().lock() else {
+            return;
+        };
+        if let Some(entry) = map.get(&handle)
+            && let Some(&(xic, _)) = entry.ics.get(&window_xid)
+            && !xic.is_null()
+        {
+            // SAFETY: `xic` is live while `map` mutex is held.
+            unsafe { (tbl.set_ic_focus)(xic) };
+        }
+    }
+
+    fn xim_unset_ic_focus(handle: u64, window_xid: u32) {
+        let Some(tbl) = xim_table() else {
+            return;
+        };
+        let Ok(map) = registry().lock() else {
+            return;
+        };
+        if let Some(entry) = map.get(&handle)
+            && let Some(&(xic, _)) = entry.ics.get(&window_xid)
+            && !xic.is_null()
+        {
+            // SAFETY: `xic` is live while `map` mutex is held.
+            unsafe { (tbl.unset_ic_focus)(xic) };
+        }
+    }
+
+    fn xim_set_ic_spot(handle: u64, window_xid: u32, x: i16, y: i16) -> bool {
+        let Some(tbl) = xim_table() else {
+            return false;
+        };
+        let Ok(map) = registry().lock() else {
+            return false;
+        };
+        let Some(entry) = map.get(&handle) else {
+            return false;
+        };
+        let Some(&(xic, true)) = entry.ics.get(&window_xid) else {
+            return false;
+        };
+        if xic.is_null() {
+            return false;
+        }
+        let spot = XPoint { x, y };
+        // SAFETY: `nested` is freed via `XFree` below, any non-null failed-arg string returned by
+        // `XSetICValues` is freed via `XFree`, and all variadic lists terminate with `ptr::null::<c_void>()`.
+        unsafe {
+            let nested = (tbl.va_create_nested_list)(
+                0,
+                c"spotLocation".as_ptr(),
+                &spot as *const XPoint,
+                ptr::null::<c_void>(),
+            );
+            if nested.is_null() {
+                return false;
+            }
+            let err = (tbl.set_ic_values)(
+                xic,
+                c"preeditAttributes".as_ptr(),
+                nested,
+                ptr::null::<c_void>(),
+            );
+            (tbl.xfree)(nested);
+            if !err.is_null() {
+                (tbl.xfree)(err.cast());
+                return false;
+            }
+        }
+        true
+    }
+
+    fn xim_filter_event(handle: u64, window_xid: u32, root_xid: u32, pkt: &[u8; 32]) -> bool {
+        let Some(tbl) = xim_table() else {
+            return false;
+        };
+        let Ok(map) = registry().lock() else {
+            return false;
+        };
+        let Some(entry) = map.get(&handle) else {
+            return false;
+        };
+        if !entry.ics.contains_key(&window_xid) {
+            return false;
+        }
+        let mut ev = build_x_event_buffer(entry.display, window_xid, root_xid, pkt);
+        // SAFETY: `ev` is a zero-padded 192-byte `XEventBuffer` union with populated `XKeyEvent`
+        // (`display`, `type_`, `same_screen`); `XFilterEvent` reads within union bounds.
+        unsafe { (tbl.filter_event)(&mut ev, c_ulong::from(window_xid)) != 0 }
+    }
+
+    fn xim_lookup_utf8(
+        handle: u64,
+        window_xid: u32,
+        root_xid: u32,
+        pkt: &[u8; 32],
+    ) -> Option<(Option<u32>, Option<String>)> {
+        if (pkt[0] & 0x7F) != EV_KEY_PRESS {
+            return None;
+        }
+        let tbl = xim_table()?;
+        let map = registry().lock().ok()?;
+        let entry = map.get(&handle)?;
+        let &(xic, _) = entry.ics.get(&window_xid)?;
+        if xic.is_null() {
+            return None;
+        }
+        let mut ev = build_x_event_buffer(entry.display, window_xid, root_xid, pkt);
+        let mut stack_buf = [0u8; 256];
+        let mut keysym: c_ulong = 0;
+        let mut status: c_int = 0;
+        // SAFETY: `ev.key` is fully populated (`display`, `type_`, `same_screen`), `stack_buf` is
+        // 256 writable bytes, and out-params `keysym`/`status` are valid stack slots.
+        let len = unsafe {
+            (tbl.utf8_lookup_string)(
+                xic,
+                &mut ev.key,
+                stack_buf.as_mut_ptr().cast(),
+                stack_buf.len() as c_int,
+                &mut keysym,
+                &mut status,
+            )
+        };
+        let mut owned_buf: Option<Vec<u8>> = None;
+        let (final_len, final_status, final_ks) = if status == X_BUFFER_OVERFLOW {
+            let need = usize::try_from(len).ok()?;
+            if need == 0 || need > MAX_XIM_LOOKUP_BYTES {
+                return None;
+            }
+            let mut heap_buf = vec![0u8; need];
+            let mut ks2: c_ulong = 0;
+            let mut st2: c_int = 0;
+            // SAFETY: `heap_buf` holds exact `need <= MAX_XIM_LOOKUP_BYTES` writable bytes.
+            let len2 = unsafe {
+                (tbl.utf8_lookup_string)(
+                    xic,
+                    &mut ev.key,
+                    heap_buf.as_mut_ptr().cast(),
+                    heap_buf.len() as c_int,
+                    &mut ks2,
+                    &mut st2,
+                )
+            };
+            owned_buf = Some(heap_buf);
+            (len2, st2, ks2)
+        } else {
+            (len, status, keysym)
+        };
+        let ks_out = if (final_status == X_LOOKUP_KEYSYM || final_status == X_LOOKUP_BOTH)
+            && final_ks != 0
+        {
+            u32::try_from(final_ks).ok()
+        } else {
+            None
+        };
+        let text_out =
+            if (final_status == X_LOOKUP_CHARS || final_status == X_LOOKUP_BOTH) && final_len > 0 {
+                let slice = owned_buf.as_deref().unwrap_or(&stack_buf);
+                let n = usize::try_from(final_len).ok()?;
+                if n <= slice.len() {
+                    std::str::from_utf8(&slice[..n])
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        Some((ks_out, text_out))
+    }
+
+    pub(in super::super) fn xim_ffi() -> XimFfi {
+        XimFfi {
+            open_im: xim_open_im,
+            close_im: xim_close_im,
+            create_ic: xim_create_ic,
+            destroy_ic: xim_destroy_ic,
+            set_ic_focus: xim_set_ic_focus,
+            unset_ic_focus: xim_unset_ic_focus,
+            set_ic_spot: xim_set_ic_spot,
+            filter_event: xim_filter_event,
+            lookup_utf8: xim_lookup_utf8,
         }
     }
 }

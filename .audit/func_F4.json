@@ -1,857 +1,653 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "track": "functional",
   "domain_id": "F4_window_os_ux",
-  "summary": "FormaUI delivers real, working top-level window lifecycle, menu bars, compositor backdrops, and HiDPI/scale handling primarily on Windows (Win32) and macOS (AppKit), reaching L2 across those capabilities, yet still falls well short of Qt, Flutter, and Tauri on everyday window UX. Across the codebase, the Surface trait and WindowChromeSpec (title only) omit window positioning/sizing, minimize/maximize/fullscreen controls, frameless/custom-titlebar fusion, drag regions, resize handles, OS popups/tooltips/transient windows, system trays, context menus, global hotkeys, taskbar/dock badges, and foldable/posture APIs. Platform parity breaks down sharply outside Win32/AppKit: Linux has a real pure-Rust Wayland backend (multi-window xdg_toplevel, wl_shm double buffering, integer wl_output scale, SSD request with CSD fallback) plus an optional untested GTK4 FFI backend and embedded fbdev, but zero X11 support, no wp_fractional_scale_v1 fractional DPI, no xdg_popup, no CSD drag/caption buttons, and no Wayland GPU path. HarmonyOS-PC and HarmonyOS-Mobile are NOT split in code: both share the same target, single EntryAbility, touch-only XComponent callbacks, and identical PlatformCapabilities::PRESENT_PIXELS, while desktop_2in1.rs is purely Rust DTO/state-machine validation with zero PC native window APIs. On mobile (Android, iOS, HarmonyOS-Mobile), native inset listeners exist, yet live insets are not wired into Rust engine layout (Android host hardcodes SafeAreaInsets::for_platform, OHOS NAPI on_avoid_area is write-only, iOS FormaSceneRegistry is unbridged), Android/OHOS hosts downscale/halve rendering instead of native DPR and destroy app/session state on surface loss, and all three plus HarmonyOS-PC are build-only in GitHub Actions CI. Web is single-window Canvas2D with DPR tracking but lacks visibilitychange/pagehide/context-loss recovery, safe-area/keyboard insets, and shell APIs. WindowEvent::Suspended and Resumed are dead enum variants discarded in host.rs and never emitted by any backend. Zero items reach L3 or L4.",
+  "head_sha": "91798d6",
+  "summary": "At HEAD 91798d6, FormaUI's F4 window and OS UX layer shows genuine native depth on macOS, Windows, and Linux Wayland (and a solid iOS SwiftUIKit host shell), while remaining partial or stubbed across desktop shell integration, compositor blur, HarmonyOS PC/Mobile runtime parity, Web, and Android. Zero items across all 8 platforms earn L3 or L4: even the strongest L2 desktop implementations have material feature gaps (no macOS global hotkey or frameless traffic-light removal; no Win32 DwmExtendFrameIntoClientArea, tray hIcon/click menu, or Toast notifications; no Linux blur/backdrop, tray, native menu, or global hotkey; default-off untested linux-portal) or lack live end-to-end CI coverage for those UX paths. Crucially, HarmonyOS-PC and HarmonyOS-Mobile diverge sharply in code yet remain runner-pending (exit 2) in CI, with scripts/build-ohos-host.sh omitting EntryAbility.ets PC chrome/setFormFactor calls and JsSetFormFactor stopping at a C++ boolean due to FORMA_OHOS_ABI_VERSION=2 (NEEDS-ABI-V3).",
   "benchmark_gaps": {
-    "vs_qt": [
-      "Missing top-level window geometry & state APIs equivalent to QWindow/QWidget (setPosition, setMinimum/MaximumSize, minimize/maximize/restore/fullscreen, always-on-top, window state change events).",
-      "Missing OS-level transient/popup/dialog/tooltip window types (Qt::Popup, Qt::ToolTip, Qt::Dialog, QWindow::setTransientParent); only single-surface in-canvas OverlayKind::Modal focus traps exist.",
-      "Missing Linux X11 (XCB) backend entirely and missing Wayland fractional scaling (wp_fractional_scale_v1 + wp_viewporter), xdg_popup, and compositor blur.",
-      "Missing system tray (QSystemTrayIcon), native context menus (QMenu::exec), global/window shortcuts on Linux/mobile/Win32 accelerators (Win32 only appends tab text), and taskbar/dock badges.",
-      "Missing frameless/custom-titlebar fusion (Qt::FramelessWindowHint + startSystemMove/startSystemResize) and per-region rounded clipping/DWM glass parity.",
-      "Missing real mobile lifecycle suspension/resume events (Qt::ApplicationState), foldable posture/hinge geometry, soft-keyboard inset animations, and native HarmonyOS-PC multi-window/keyboard/mouse/axis parity."
-    ],
-    "vs_flutter": [
-      "Missing desktop multi-window stability and official window/plugin ecosystem parity for frameless titlebars, window drag regions, tray icons, global hotkeys, and native context menus.",
-      "Missing live end-to-end mobile safe-area & soft-keyboard inset propagation (MediaQuery.viewInsets / viewPadding): Android host hardcodes SafeAreaInsets::for_platform, OHOS NAPI on_avoid_area is never read by layout/render, and iOS FormaSceneRegistry is unbridged to Rust IosSurface.",
-      "Missing foldable/hinge posture APIs (DisplayFeature / Jetpack WindowManager FoldingFeature / OHOS display.isFoldable & getFoldStatus) and orientation lock/rotation callbacks.",
-      "Missing crisp native-DPR rendering on Android (TARGET_RENDER_WIDTH=540 cap) and HarmonyOS (kHalfScaleThreshold=1024 CPU nearest-neighbor halving), plus fractional scaling on Wayland.",
-      "Missing app lifecycle state preservation (AppLifecycleState.paused/resumed): WindowEvent::Suspended/Resumed are never emitted and Android/OHOS hosts drop in-memory app/session state on surfaceDestroyed.",
-      "Missing X11 desktop support and real emulator/device CI verification (Android, iOS, HarmonyOS-Mobile, HarmonyOS-PC are cargo-check only in GitHub Actions; Web lacks ResizeObserver and context-loss handling)."
-    ],
-    "vs_tauri": [
-      "Missing Tauri's core frameless window & custom titlebar ergonomics (decorations: false, data-tauri-drag-region, window controls, titleBarStyle Overlay/Transparent, NSWindowStyleMask::FullSizeContentView, Win32 WM_NCHITTEST + DwmExtendFrameIntoClientArea).",
-      "Missing comprehensive multi-window & window-state API (position, size, min/max bounds, center, minimize, maximize, fullscreen, alwaysOnTop, skipTaskbar, focus/unfocus, shadow).",
-      "Missing system tray (TrayIconBuilder), native popup/context menus across desktop platforms, and global hotkey plugin (RegisterHotKey / RegisterEventHotKey / GlobalShortcuts portal).",
-      "Missing Wayland fractional scaling, X11 fallback for older/remote/enterprise Linux desktops, and cross-platform vibrancy/blur APIs (Linux, Web, mobile lack any compositor backdrop).",
-      "Missing OS taskbar/dock badges and progress indicators (setBadgeCount / ITaskbarList3 / NSApp.dockTile.badgeLabel).",
-      "Missing Web/PWA shell integration (visibilitychange, pagehide, Window Controls Overlay, Badging API, visualViewport keyboard insets)."
-    ]
+    "vs_qt": "Qt (QWindow/QWidget/QScreen/QSystemTrayIcon/QMenu/QFileDialog) provides mature cross-platform multi-window management, live per-screen DPI notifications across X11/Wayland/Win32/macOS, full system tray icons with native context menus, rich desktop menus, modern native file dialogs, and unified OS shell APIs with hardware/VM test coverage. FormaUI trails significantly on X11 dynamic DPI (connect-time RANDR only), Linux tray/menu/hotkey (all absent), macOS global hotkeys, Win32 tray icons/menus/Toast/IFileSaveDialog, Wayland/X11 compositor blur, HarmonyOS PC multi-window creation (window.createWindow absent) and DPI, and live CI verification of OsShell flows.",
+    "vs_flutter": "Flutter delivers first-party multi-view/windowing expansion, production Android/iOS keyboard-inclusive viewInsets/safeArea handling, built-in AndroidX WindowInfoTracker/FoldingFeature media queries, mature Web CanvasKit/Skwasm ResizeObserver + dynamic DPR tracking, and verified emulator/simulator CI matrices. FormaUI matches or nears basic safe-area/foldable plumbing via HarmonyOS EntryAbility.ets, Android FormaActivity.java, and iOS FormaMetalView.safeAreaInsetsDidChange(), but lags on iOS keyboard inset forwarding (PENDING-HARDWARE-IOS), built-in Android FoldingFeature listener (host must call dispatchFoldPosture manually), Web ResizeObserver/dppx-change listeners, Android SAFE_AREA capability bit honesty, HarmonyOS densityDPI handling, and missing Android/HarmonyOS CI execution.",
+    "vs_tauri": "Tauri ships turnkey cross-platform frameless chrome with shadow preservation, global-shortcut, system-tray with icon+menu+events, native OS notifications, modern rfd/dialog pickers, single/multi-window builders, and IPC-guarded permissions across macOS/Windows/Linux. FormaUI has a clean sound OsShell trait and cross-thread RAII drop-queue handles (TrayHandle/GlobalHotkeyHandle), real Win32 WM_NCHITTEST/DWM backdrop/RegisterHotKey, real macOS NSVisualEffectView/NSPanel/NSStatusItem, and real Wayland xdg_popup/zxdg_toplevel_decoration_v1, but lags on macOS global hotkeys & notifications, Windows Toast/IFileSaveDialog/tray icon+menu/DwmExtendFrameIntoClientArea, Linux StatusNotifierItem/dbusmenu/global shortcuts/untested default-off linux-portal, Web Notification/File Picker, and HarmonyOS PC native window creation/ABI-v3 wiring."
   },
   "domain_platform_ratings": {
     "Windows": "L2",
-    "Linux": "L1",
+    "Linux": "L2",
     "macOS": "L2",
     "HarmonyOS-PC": "L1",
     "HarmonyOS-Mobile": "L1",
     "Web": "L1",
     "Android": "L1",
-    "iOS": "L1"
+    "iOS": "L2"
   },
   "items": [
     {
-      "item_id": "F4-01",
-      "title": "Multi-Window Top-Level Management & Window Controls (Position/Size/Min/Max/Fullscreen)",
+      "item_id": "multi_window_lifecycle",
+      "title": "Multi-Window Lifecycle & Independent Surfaces",
       "cross_ref_tags": ["multi_window_lifecycle"],
-      "description": "Ability for users and applications to open, close, focus, and title multiple independent top-level windows with isolated state/render targets, plus standard window geometry and state controls (set position/size, minimize, maximize, restore, fullscreen, always-on-top, state-change events). The core Surface trait only exposes open, poll, close, set_title, request_redraw, size, scale_factor, is_open, and capabilities.",
+      "description": "Creation, independent surfaces/swapchains, focus tracking, owned popup cascade teardown, and close lifecycle across all 8 canonical platforms.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/surface.rs:131-160",
-            "crates/forma-platform/src/win32/surface.rs:40-47",
-            "crates/forma-platform/src/win32/surface.rs:567-649",
-            "crates/forma-platform/src/win32/surface.rs:1418-1427",
-            "crates/forma-platform/src/win32/ffi.rs:837-855",
-            "crates/forma-platform/src/win32/ffi.rs:1628-1673"
+            "crates/forma-platform/src/win32/ffi.rs:3897 — real CreateWindowExW window creation (WS_OVERLAPPEDWINDOW | WS_VISIBLE)",
+            "crates/forma-platform/src/win32/surface.rs:43 — per-window BTreeMap<u64, GpuWindowBackend> declared before open_windows for safe Drop ordering",
+            "crates/forma-platform/src/win32/surface.rs:140 — Drop clears gpu_backends before DestroyWindow",
+            "crates/forma-platform/src/win32/surface.rs:770 — close() removes GPU backend before ffi::destroy and cleans up shell items",
+            "crates/forma-platform/src/win32/surface.rs:820 — Win32Surface::capabilities() advertises MULTI_WINDOW via win32_shell_capabilities (crates/forma-platform/src/win32/decode.rs:626)",
+            "crates/forma-platform/src/win32/ffi.rs:2221 — create_popup_window spawns owned WS_POPUP | WS_VISIBLE with WS_EX_TOOLWINDOW | WS_EX_TOPMOST",
+            "crates/forma-platform/src/win32/ffi.rs:2606 — WM_CLOSE / WM_DESTROY handling"
           ],
-          "implementation_depth": "Real multi-window Win32 HWND table with per-window GPU backends, WM_SETFOCUS/WM_KILLFOCUS/WM_CLOSE deferral, independent titles, and MULTI_WINDOW capability flag; opens two real HWNDs in CI test.",
-          "test_verification": "real-test",
-          "gap_notes": "No APIs for set_position, set_size, min/max size constraints, minimize, maximize, restore, fullscreen, always-on-top, or querying window maximized/minimized state. CreateWindowExW hardcodes CW_USEDEFAULT placement."
+          "gaps": [
+            "Win32Surface::close() does not prune owned popup entries from core/open_windows immediately (waits for WM_DESTROY pump).",
+            "win32/surface.rs tests lack a live multi-window open/focus-switch/popup-cascade integration test in windows-latest CI."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:703-795",
-            "crates/forma-platform/src/linux/wayland/mod.rs:804-816",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1124-1148",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1299-1365",
-            "crates/forma-platform/src/linux/surface.rs:240-291"
+            "crates/forma-platform/src/linux/wayland/mod.rs:1232 — WaylandWindowSurface advertises MULTI_WINDOW and NATIVE_POPUP when compositor connected",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1713 — real xdg_surface.get_toplevel creation",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1844 — real xdg_popup creation with optional grab before initial commit (line 1860)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:2544 — destroy_window with LIFO popup teardown (tested at crates/forma-platform/src/linux/wayland/tests.rs:1716)",
+            "crates/forma-platform/src/linux/x11/surface.rs:1160 — X11Surface advertises MULTI_WINDOW",
+            "crates/forma-platform/src/linux/x11/wire.rs:731 — pure-Rust X11 wire create_window and destroy_window (line 800)",
+            "crates/forma-platform/src/linux/x11/surface.rs:1012 — sets WM_DELETE_WINDOW, _NET_WM_NAME, _MOTIF_WM_HINTS on open",
+            "crates/forma-platform/src/linux/surface.rs:293 — legacy GTK LinuxSurface advertises MULTI_WINDOW"
           ],
-          "implementation_depth": "Real pure-Rust Wayland xdg_toplevel multi-window management (open/close/title/configure) and optional GTK4 SurfaceCore multi-window wrapper; both advertise MULTI_WINDOW when active.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Creates multiple xdg_toplevel windows with independent wl_surface/wl_shm pools and advertises MULTI_WINDOW when connected. Dispatch<XdgToplevel>::Configure ignores states (line 1134), and a single shared protocol struct is overwritten by the latest window's size/scale (mod.rs:733-736). No set_maximized, set_fullscreen, set_minimized, or min/max size hints. No live compositor E2E test in CI.",
-            "X11": "Completely absent. No X11/Xlib/XCB backend, dependencies, or window management APIs exist anywhere in the repo."
-          },
-          "gap_notes": "Missing maximize/minimize/fullscreen/position/size APIs, Wayland toplevel state tracking, X11 support entirely, and live compositor multi-window CI tests. Embedded fbdev backend is single-framebuffer only."
+          "gaps": [
+            "X11Surface lacks NATIVE_POPUP (xdg_popup equivalent) and returns CapabilityDenied via default OsShell.",
+            "CI Weston/Xvfb smokes exercise single-window paths rather than multi-window focus switch and popup cascade live."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:64-73",
-            "crates/forma-platform/src/macos/surface.rs:635-680",
-            "crates/forma-platform/src/macos/surface.rs:747-824",
-            "crates/forma-platform/src/macos/surface.rs:877-904",
-            "crates/forma-platform/src/macos/ffi.rs:1002-1048"
+            "crates/forma-platform/src/macos/surface.rs:64 — MacSurface holds BTreeMap<u64, MacWindow> with independent NSWindow, CAMetalLayer, and GpuWindowBackend (line 38)",
+            "crates/forma-platform/src/macos/ffi.rs:1977 — real NSWindow initWithContentRect_styleMask_backing_defer with setReleasedWhenClosed(false) (line 2005)",
+            "crates/forma-platform/src/macos/surface.rs:902 — detect_window_changes() tracks visibility/miniaturized/app-hidden, isKeyWindow, and per-window backingScaleFactor",
+            "crates/forma-platform/src/macos/surface.rs:1290 — close() LIFO cascade-closes child NSPanel popups",
+            "crates/forma-platform/src/macos/surface.rs:1386 — MacSurface::capabilities() advertises MULTI_WINDOW and NATIVE_POPUP",
+            "crates/forma-platform/tests/macos_main_thread.rs:513 — live macOS test verifies per-window DnD isolation across 2 open NSWindows and popup cascade close (lines 673-690)"
           ],
-          "implementation_depth": "Real AppKit NSWindow BTreeMap supporting multiple independent top-level windows with per-window CAMetalLayer/gpu_backend, key-window focus tracking, miniaturized/hidden detection, and MULTI_WINDOW capability.",
-          "test_verification": "unit-only",
-          "gap_notes": "No set_position, set_size, min/max size, miniaturize, zoom, toggleFullScreen, or window-level APIs. Every window opens at hardcoded origin (120, 120) in make_window (ffi.rs:1003). apply_backdrop applies globally to all windows instead of targeting a WindowId (surface.rs:360-393). macOS surface unit tests silently skip when not on main thread (surface.rs:1558)."
+          "gaps": [
+            "make_window hardcodes window origin (120.0, 120.0) (crates/forma-platform/src/macos/ffi.rs:1989) with no placement/positioning API.",
+            "Lifecycle/focus/close/scale changes rely on polling detect_window_changes() rather than NSWindowDelegate callbacks."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:48-55",
-            "crates/forma-platform/src/harmonyos/surface.rs:451-492",
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23",
-            "examples/forma-ohos-host/entry/src/main/module.json5:7-11",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:24-63"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:41 — HarmonyFormFactor::Pc2In1 advertises MULTI_WINDOW",
+            "crates/forma-platform/src/harmonyos/surface.rs:51 — HarmonyosSurface maintains per-window BTreeMap<u64, HarmonySurfaceAdapter>",
+            "crates/forma-platform/src/harmonyos/surface.rs:618 — open() requires caller to pre-attach OpaqueWindowHandle via attach_window",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1577 — JsSetFormFactor only toggles g_state.is_pc_form_factor bool and logs; never calls Rust (FORMA_OHOS_ABI_VERSION=2)"
           ],
-          "implementation_depth": "HarmonyosSurface stores per-window adapters map, yet Pc2In1 reports identical single-window PRESENT_PIXELS capabilities and shares one single-mainWindow EntryAbility with Mobile.",
-          "test_verification": "build-only",
-          "gap_notes": "No window.createWindow, OH_WindowManager, maximize/minimize/fullscreen, setWindowLimits, or PC freeform multi-window APIs. attach_window accepts only one pending_window slot, and set_title only mutates Rust memory without updating OS window title. GitHub CI is cargo check only."
+          "gaps": [
+            "window.createWindow and display.getAllDisplays do not exist anywhere in the repository; the OHOS host creates only a single XComponent main window.",
+            "scripts/build-ohos-host.sh inline EntryAbility.js (lines 267-435) omits setFormFactor and applyPcWindowChrome(), diverging from EntryAbility.ets.",
+            "platform-matrix.yml harmonyos-pc job is runner-pending (exit 2); no OHOS PC runtime test executes in CI."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:451-492",
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:24-75"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:38 — HarmonyFormFactor::Mobile intentionally omits MULTI_WINDOW (single main window)",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:90 — attaches single windowStage.getMainWindow"
           ],
-          "implementation_depth": "Single-mainWindow Stage-model EntryAbility over OH_NativeWindow; capabilities() honestly excludes MULTI_WINDOW and set_title only mutates internal Rust table.",
-          "test_verification": "build-only",
-          "gap_notes": "No split-screen/floating/multi-ability window APIs or window state controls; GitHub CI is cargo check only (local HAP selftest script is not wired into CI)."
+          "gaps": [
+            "No secondary/sub-window API on mobile; HarmonyosSurface::open requires external attach_window.",
+            "platform-matrix.yml harmonyos-mobile job is runner-pending (exit 2); no live OHOS phone HAP test executes in CI."
+          ]
         },
         "Web": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:34-35",
-            "crates/forma-platform/src/web/web_surface.rs:607-630",
-            "crates/forma-platform/src/web/web_surface.rs:675-683"
+            "crates/forma-platform/src/web/web_surface.rs:980 — WebSurface::open rejects a second window with CapabilityDenied",
+            "crates/forma-platform/src/web/web_surface.rs:1054 — MULTI_WINDOW unset"
           ],
-          "implementation_depth": "Single-window WebSurface pinned to WindowId(1); rejects a second open() call with CapabilityDenied, close() only flips a boolean flag, and set_title updates document.title.",
-          "test_verification": "none",
-          "gap_notes": "No window.open multi-window coordination, Document Picture-in-Picture, or Fullscreen API integration; Chrome CDP E2E (e2e-cron.yml) runs on daily schedule only, not push/PR."
+          "gaps": [
+            "Single-canvas single-window only; no window.open, BroadcastChannel multi-tab sync, or popout window surface support."
+          ]
         },
         "Android": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/android/surface.rs:293-331",
-            "crates/forma-platform/src/android/surface.rs:352-360",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:21-44"
+            "crates/forma-platform/src/android/surface.rs:378 — open() requires caller attach_window(OpaqueWindowHandle)",
+            "crates/forma-platform/src/android/surface.rs:436 — MULTI_WINDOW unset"
           ],
-          "implementation_depth": "Single-SurfaceView Activity host wrapped by AndroidSurface; capabilities() excludes MULTI_WINDOW, set_title is Rust-table-only no-op on OS, and open() consumes one pending_window.",
-          "test_verification": "build-only",
-          "gap_notes": "No multi-window/freeform/PiP/fullscreen toggle or window metrics listener APIs. GitHub Actions CI is cargo check only."
+          "gaps": [
+            "No multi-Activity / split-screen / desktop-windowing / PiP multi-surface lifecycle.",
+            "platform-matrix.yml android-emulator job is runner-pending (exit 2)."
+          ]
         },
         "iOS": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:370-434",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:590-652"
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:715 — real FormaSceneDelegate (UIWindowSceneDelegate) allocates isolated FormaHostSession per scene via FormaSceneRegistry (lines 732-777)",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:817 — thread-safe multi-scene FormaSceneRegistry",
+            "examples/forma-ios-host/Tests/FormaUIKitSimProbe/main.swift:154 — simulator probe tests FormaSceneRegistry createScene and destroyScene (line 443)",
+            "crates/forma-platform/src/ios/surface.rs:502 — note Rust IosSurface itself explicitly rejects a second window and omits MULTI_WINDOW (line 558)"
           ],
-          "implementation_depth": "Rust IosSurface rejects a second window with CapabilityDenied and omits MULTI_WINDOW; Swift FormaSceneDelegate models multi-window UIScene sessions separately without bridging to IosSurface.",
-          "test_verification": "build-only",
-          "gap_notes": "Swift FormaSceneRegistry multi-window scene support is disconnected from Rust IosSurface. No iPadOS Split View / Stage Manager size constraints or fullscreen APIs. CI runs cargo check + macOS-host swift test only."
+          "gaps": [
+            "Multi-window lives only in the Swift FormaSceneDelegate/FormaSceneRegistry layer; Rust IosSurface remains strictly single-window.",
+            "FormaUIKitSimProbe does not instantiate two concurrent UIWindowScenes or verify simultaneous dual-scene rendering in ios-simulator CI."
+          ]
         }
       }
     },
     {
-      "item_id": "F4-02",
-      "title": "OS-Level Popups, Modals, Tooltips & Transient Child Windows",
-      "cross_ref_tags": ["multi_window_lifecycle"],
-      "description": "True OS-level transient windows (owned dialogs/sheets, anchored popups that can overflow parent window bounds, native tooltips, cross-window modal z-order/parenting). Note: forma-runtime implements single-surface in-canvas OverlayKind::Modal focus traps (host.rs:1039-1054, ir.rs:128,3695), which cannot extend outside top-level window bounds or integrate with OS window parenting.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-runtime/src/surface.rs:14-35",
-            "crates/forma-platform/src/win32/ffi.rs:1632-1664"
-          ],
-          "implementation_depth": "Absent for OS transient/popup/tooltip windows; CreateWindowExW always creates unowned WS_OVERLAPPEDWINDOW top-level windows with null hwndParent.",
-          "test_verification": "none",
-          "gap_notes": "WindowSpec has no parent/owner, modality, popup/tooltip kind, or anchor rect. Only in-canvas OverlayKind::Modal focus trap exists inside a single window."
-        },
-        "Linux": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:31-33",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1311-1318"
-          ],
-          "implementation_depth": "Absent for OS transient/popup/tooltip windows; Wayland only creates xdg_toplevel windows with no xdg_popup or xdg_positioner bindings, and GTK4 uses gtk_window_new only.",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "Zero bindings or dispatches for xdg_popup, xdg_positioner, or xdg_toplevel.set_parent.",
-            "X11": "Completely absent (no X11 backend, override-redirect popups, or WM_TRANSIENT_FOR)."
-          },
-          "gap_notes": "No anchored overflow popups, native tooltips, or transient modal dialogs; only in-canvas single-surface OverlayKind::Modal exists."
-        },
-        "macOS": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/macos/ffi.rs:1011-1048"
-          ],
-          "implementation_depth": "Absent for general OS popup/sheet/tooltip/transient child windows; NSOpenPanel::runModal exists solely for file selection, not application UI windows.",
-          "test_verification": "none",
-          "gap_notes": "No NSPanel, NSPopover, NSWindow child/sheet attachment (beginSheet), or native tooltip window support. Only in-canvas OverlayKind::Modal exists."
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/surface.rs:451-472",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:58-75"
-          ],
-          "implementation_depth": "Absent; no OHOS sub-window, popup, sheet, or tooltip window creation API exists in Rust or ArkTS host.",
-          "test_verification": "none",
-          "gap_notes": "No windowStage.createSubWindow or OH_WindowManager child-window API for desktop popups/modals/tooltips."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:58-75"
-          ],
-          "implementation_depth": "Absent; no OHOS native modal sheet, dialog window, or sub-window API exists.",
-          "test_verification": "none",
-          "gap_notes": "Relies solely on in-canvas overlays within the single XComponent surface."
-        },
-        "Web": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:607-613"
-          ],
-          "implementation_depth": "Absent; WebSurface pins to a single <canvas> with no Popover API, <dialog> top-layer bridge, or external popup window support.",
-          "test_verification": "none",
-          "gap_notes": "Cannot render popups/tooltips outside the <canvas> viewport bounds."
-        },
-        "Android": {
-          "level": "L0",
-          "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:27-44"
-          ],
-          "implementation_depth": "Absent; no Android PopupWindow, Dialog, or BottomSheetDialog native window bridge exists.",
-          "test_verification": "none",
-          "gap_notes": "Single SurfaceView only; all modals/popups/tooltips are restricted to in-canvas rendering."
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:370-389",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:628-641"
-          ],
-          "implementation_depth": "Absent; no UIPopoverPresentationController, UISheetPresentationController, or secondary UIWindow modal bridge exists.",
-          "test_verification": "none",
-          "gap_notes": "Single root UIViewController with FormaMetalView; no native modal sheets or popovers."
-        }
-      }
-    },
-    {
-      "item_id": "F4-03",
-      "title": "Frameless Windows, Custom Titlebar Fusion, Drag Regions & Resize Handles",
+      "item_id": "frameless_titlebar_backdrop",
+      "title": "Frameless Windows, Custom Titlebar & Backdrop Blur/Vibrancy",
       "cross_ref_tags": ["frameless_titlebar_backdrop"],
-      "description": "Borderless/frameless window chrome, extending app content into the titlebar area, native window drag regions, custom/fused caption buttons (min/max/close/traffic lights), rounded window corners, and custom edge resize handles. WindowChromeSpec in forma-kernel only carries a single `title: String` field.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-kernel/src/extension.rs:448-452",
-            "crates/forma-platform/src/win32/ffi.rs:1632",
-            "crates/forma-platform/src/win32/ffi.rs:1750-1788"
-          ],
-          "implementation_depth": "Absent for frameless/custom titlebar fusion; CreateWindowExW hardcodes WS_OVERLAPPEDWINDOW | WS_VISIBLE with standard OS frame and no custom hit-testing.",
-          "test_verification": "none",
-          "gap_notes": "No WS_POPUP/borderless mode, DwmExtendFrameIntoClientArea, WM_NCCALCSIZE, WM_NCHITTEST drag regions or resize handles, DWMWA_WINDOW_CORNER_PREFERENCE, or caption buttons. Only DWMWA_USE_IMMERSIVE_DARK_MODE (20) dark titlebar is wired."
-        },
-        "Linux": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:1314-1320",
-            "crates/forma-platform/src/linux/wayland/wire.rs:698-721",
-            "crates/forma-platform/src/linux/wayland/state.rs:943-996",
-            "crates/forma-platform/src/linux/ffi.rs:456-484"
-          ],
-          "implementation_depth": "Wayland negotiates zxdg_toplevel_decoration_v1 requesting ServerSide with a CSD fallback state flag, but implements zero CSD chrome drawing, drag regions, resize handles, or caption buttons.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Requests zxdg_toplevel_decoration_v1 Mode::ServerSide and tracks ClientSide fallback in WaylandDecorationState, but never draws CSD borders/titlebar/buttons and never calls xdg_toplevel.move or xdg_toplevel.resize for interactive drag/resize handles.",
-            "X11": "Completely absent (no _MOTIF_WM_HINTS borderless support or _NET_WM_MOVERESIZE)."
-          },
-          "gap_notes": "On compositors without SSD (e.g., GNOME Mutter), windows fall back to ClientSide mode with no titlebar, drag region, caption buttons, or resize borders. GTK4 has no GtkHeaderBar/decorated=false API."
-        },
-        "macOS": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-kernel/src/extension.rs:448-452",
-            "crates/forma-platform/src/macos/ffi.rs:1011-1048"
-          ],
-          "implementation_depth": "Absent; make_window hardcodes NSWindowStyleMask::Titled | Closable | Miniaturizable | Resizable with standard opaque titlebar.",
-          "test_verification": "none",
-          "gap_notes": "No NSWindowStyleMaskFullSizeContentView, titlebarAppearsTransparent, titleVisibility hidden, borderless style, traffic-light inset positioning, or performWindowDrag drag region support."
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-235",
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:321-365",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:1-114"
-          ],
-          "implementation_depth": "Pure-Rust ImmersiveTitlebarChain 5-step validation state machine DTO only; zero FFI or ArkTS calls to setWindowDecorVisible, setWindowDecorHeight, setWindowTitleButtonVisible, or OH_WindowManager.",
-          "test_verification": "unit-only",
-          "gap_notes": "Documentation comments name OHOS PC APIs (setWindowDecorVisible/setWindowDecorHeight), but actual code is strictly pure-Rust geometry validation with zero OS binding. EntryAbility.ets has zero 2in1 decor branching."
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:54-84"
-          ],
-          "implementation_depth": "Absent; mobile form factor uses standard full-window EntryAbility without custom desktop titlebar or decor fusion.",
-          "test_verification": "none",
-          "gap_notes": "No custom system-bar immersion control (setWindowLayoutFullScreen / setWindowSystemBarProperties) wired in EntryAbility.ets."
-        },
-        "Web": {
-          "level": "L0",
-          "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:632-642"
-          ],
-          "implementation_depth": "Absent; WebSurface cannot control browser window chrome or PWA titlebar fusion beyond setting document.title.",
-          "test_verification": "none",
-          "gap_notes": "No Window Controls Overlay API (navigator.windowControlsOverlay) or CSS titlebar-area-inset support."
-        },
-        "Android": {
-          "level": "L0",
-          "evidence": [
-            "scripts/android/AndroidManifest.xml:19",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:27-44"
-          ],
-          "implementation_depth": "Absent as dynamic frameless/caption fusion API; AndroidManifest statically applies Theme.DeviceDefault.NoActionBar.Fullscreen.",
-          "test_verification": "none",
-          "gap_notes": "No runtime enableEdgeToEdge / WindowCompat.setDecorFitsSystemWindows or Android desktop/ChromeOS caption bar customization API."
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:628-641"
-          ],
-          "implementation_depth": "Absent; no custom window chrome, Mac Catalyst titlebar fusion, or iPadOS windowing bar controls.",
-          "test_verification": "none",
-          "gap_notes": "UIKit root controller uses default system chrome without prefersStatusBarHidden or UINavigationBar/titlebar APIs."
-        }
-      }
-    },
-    {
-      "item_id": "F4-04",
-      "title": "Translucent Compositor Backdrop Effects (Mica / Acrylic / Vibrancy / Blur)",
-      "cross_ref_tags": ["frameless_titlebar_backdrop"],
-      "description": "Native OS compositor backdrop materials (Mica, Acrylic, macOS vibrancy) rendered behind windows or rounded sub-regions via OsShellBridge::attach_compositor_backdrop.",
+      "description": "Undecorated/frameless chrome, transparent titlebars with interactive hit-zone drag suppression, and OS compositor Mica/Acrylic/blur backdrop integration.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:1750-1788",
-            "crates/forma-platform/src/win32/surface.rs:179-197",
-            "crates/forma-platform/src/win32/bridge.rs:152-154",
-            "crates/forma-platform/src/win32/decode.rs:395-400",
-            "crates/forma-platform/src/win32/decode.rs:659-663"
+            "crates/forma-platform/src/win32/ffi.rs:2464 — real WM_NCCALCSIZE handling maximized border padding via GetSystemMetricsForDpi(SM_CXFRAME|SM_CXPADDEDBORDER)",
+            "crates/forma-platform/src/win32/ffi.rs:2492 — real WM_NCHITTEST using ScreenToClient, GetClientRect, GetDpiForWindow, and classify_win32_nchittest",
+            "crates/forma-platform/src/win32/decode.rs:571 — classify_win32_nchittest returns DefWindowProc/Client/Caption/Resize(edge) honoring interactive_rects (unit tests at lines 1708-1832)",
+            "crates/forma-platform/src/win32/ffi.rs:4044 — real set_backdrop via DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE=38) mapping None=1, Mica=2, Acrylic=3 (crates/forma-platform/src/win32/decode.rs:761)",
+            "crates/forma-platform/src/win32/surface.rs:835 — OsShell::apply_window_chrome and set_chrome_interactive_rects (line 848)"
           ],
-          "implementation_depth": "Real Windows 11 DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE=38) mapping None/Mica/Acrylic to DWMSBT constants plus immersive dark titlebar attribute 20.",
-          "test_verification": "unit-only",
-          "gap_notes": "Win32ShellBridge::drain_into discards _region and _radius (bridge.rs:152-154), so backdrop is whole-window only with no sub-region blur or corner rounding. No DwmExtendFrameIntoClientArea transparency, no Windows 10 fallback, and no live HWND backdrop test (only enum constant assertion in decode.rs:659-663)."
+          "gaps": [
+            "DwmExtendFrameIntoClientArea is absent from win32/ffi.rs (no frameless drop-shadow/sheet glass extension or DWMWA_WINDOW_CORNER_PREFERENCE).",
+            "apply_window_chrome swallows set_backdrop errors with `let _ =` (crates/forma-platform/src/win32/surface.rs:844), hiding failures on Windows 10 < 22621.",
+            "Zero live Windows CI tests invoke apply_window_chrome or set_backdrop on an actual HWND."
+          ]
         },
         "Linux": {
-          "level": "L0",
+          "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/wire.rs:1200-1260",
-            "crates/forma-platform/src/linux/ffi.rs:456-490"
+            "crates/forma-platform/src/linux/wayland/wire.rs:1718 — real zxdg_toplevel_decoration_v1 ServerSide/ClientSide negotiation (also set_window_decorations at line 1939)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:1997 — real xdg_toplevel._move and resize (line 2041) for CSD dragging/resizing",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1316 — set_frameless and OsShell::apply_window_chrome (line 1325) + set_chrome_interactive_rects",
+            "crates/forma-platform/src/linux/wayland/tests.rs:740 — SSD/CSD negotiation tests (plus interactive move 2x scale test at line 1975 and set_frameless title test at line 2059)",
+            "crates/forma-platform/src/linux/x11/surface.rs:351 — real _MOTIF_WM_HINTS decoration toggle, _NET_WM_STATE (line 367), and _NET_WM_MOVERESIZE (line 400)",
+            "crates/forma-platform/src/linux/x11/tests.rs:1846 — mock-server test verifies apply_window_chrome and interactive-rect drag block"
           ],
-          "implementation_depth": "Absent; neither Wayland nor GTK4 binds any compositor blur or backdrop effect protocol.",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "No org_kde_kwin_blur_manager, ext_background_effect_v1, or alpha-channel translucent surface setup.",
-            "X11": "Completely absent (no _KDE_NET_WM_BLUR_BEHIND_REGION or ARGB visual setup)."
-          },
-          "gap_notes": "Zero native compositor backdrop blur or vibrancy support on Linux desktop."
+          "gaps": [
+            "Zero compositor blur/vibrancy backdrop on either Wayland or X11 (ext_background_effect_v1, org_kde_kwin_blur_manager, _KDE_NET_WM_BLUR_BEHIND_REGION absent); spec.backdrop is ignored in both backends.",
+            "Chrome/CSD/drag behaviors are verified against state machines and MockX11Server, not live Weston/Xvfb window managers."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:360-393",
-            "crates/forma-platform/src/macos/ffi.rs:1052-1071",
-            "crates/forma-platform/tests/backdrop.rs:24-95"
+            "crates/forma-platform/src/macos/ffi.rs:1733 — apply_window_chrome_flags toggles NSWindowStyleMask::FullSizeContentView, titlebarAppearsTransparent, titleVisibility, and disables isMovableByWindowBackground",
+            "crates/forma-platform/src/macos/ffi.rs:1755 — real performWindowDragWithEvent triggered only on ChromeHitZone::Drag outside interactive_rects (crates/forma-platform/src/macos/surface.rs:801-813)",
+            "crates/forma-platform/src/macos/ffi.rs:2037 — real NSVisualEffectView (BehindWindow, Active) mapping Acrylic->UnderWindowBackground and Mica->Sidebar plus CALayer cornerRadius (line 2049)",
+            "crates/forma-platform/tests/backdrop.rs:25 — live macOS test installs and removes NSVisualEffectView",
+            "crates/forma-platform/tests/macos_main_thread.rs:557 — live macOS test verifies chrome toggle, button click vs drag suppression (line 654), and backdrop wiring via OsShell::apply_window_chrome"
           ],
-          "implementation_depth": "Real AppKit NSVisualEffectView sub-region backdrop with BehindWindow blending, Active state, rounded CALayer cornerRadius, Acrylic->UnderWindowBackground and Mica->Sidebar mapping, and main-thread AppKit test.",
-          "test_verification": "real-test",
-          "gap_notes": "Single effect slot per window overwrites prior region instead of supporting multiple simultaneous backdrop regions; applies globally to all open windows ignoring WindowId; does not automatically honor reduce_transparency at apply time; tests/backdrop.rs checks Acrylic and None only (no Mica or compositor pixel verification)."
+          "gaps": [
+            "When `!spec.decorations`, apply_window_chrome_flags does not strip Titled|Closable|Miniaturizable|Resizable, so macOS traffic lights remain visible rather than producing a truly borderless window.",
+            "OsShell::apply_window_chrome passes hardcoded radius 0.0 to apply_backdrop_to_window (crates/forma-platform/src/macos/surface.rs:1435-1443)."
+          ]
         },
         "HarmonyOS-PC": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23",
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-403"
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:141 — applyPcWindowChrome() calls setWindowDecorVisible(false), setWindowTitleButtonVisible(true, true, true), and setWindowLimits({ minWidth: 640, minHeight: 480 })",
+            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:43 — 5-step pure-Rust ImmersiveTitlebarChain enforcing decor-hide, height, avoid rect, drag region, and safe padding",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:124 — lazy dlopen wrapper for OH_WindowManager_GetWindowProperties (crates/forma-platform/src/harmonyos/ffi.rs:1277)",
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:169 — set_window_decor_visible unconditionally returns CapabilityDenied on all targets"
           ],
-          "implementation_depth": "Absent; no OHOS backgroundBlurStyle, OH_Drawing blur, or window backdrop material API exists.",
-          "test_verification": "none",
-          "gap_notes": "No native Mica/acrylic/glass backdrop effect integration on HarmonyOS-PC."
+          "gaps": [
+            "scripts/build-ohos-host.sh inline EntryAbility.js (lines 267-435) completely omits setFormFactor and applyPcWindowChrome().",
+            "WINDOW_CHROME is unset and impl OsShell for HarmonyosSurface {} is empty (crates/forma-platform/src/harmonyos/surface.rs:616).",
+            "JsSetFormFactor never forwards Pc2In1 state to Rust (NEEDS-ABI-V3, FORMA_OHOS_ABI_VERSION frozen at 2).",
+            "No native blur/vibrancy backdrop implementation; harmonyos-pc CI is runner-pending (exit 2)."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:38 — Mobile omits WINDOW_CHROME and WINDOW_DECOR",
+            "crates/forma-platform/src/harmonyos/surface.rs:616 — empty impl OsShell for HarmonyosSurface",
+            "crates/forma-design/src/platform.rs:107 — NativeBackdrop::Acrylic is design-token profile metadata only, with no native compositor backdrop code"
           ],
-          "implementation_depth": "Absent; no ArkUI or NativeWindow compositor blur/material backdrop API exists.",
-          "test_verification": "none",
-          "gap_notes": "Only opaque CPU pixel presentation into OH_NativeWindow is implemented."
+          "gaps": [
+            "No frameless/titlebar chrome or native blur/backdrop surface API."
+          ]
         },
         "Web": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/web/canvas.rs:140-156"
+            "crates/forma-platform/src/web/web_surface.rs:977 — empty impl OsShell for WebSurface",
+            "crates/forma-platform/src/web/web_surface.rs:1054 — WINDOW_CHROME unset"
           ],
-          "implementation_depth": "Absent; Web renders RGBA pixels directly via Canvas2D putImageData with no CSS backdrop-filter overlay bridge.",
-          "test_verification": "none",
-          "gap_notes": "No OS/browser compositor backdrop blur integration for sub-regions."
+          "gaps": [
+            "No Window Controls Overlay, custom titlebar chrome, or native window backdrop blur integration."
+          ]
         },
         "Android": {
           "level": "L0",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:27-44"
+            "crates/forma-platform/src/android/surface.rs:374 — empty impl OsShell for AndroidSurface",
+            "crates/forma-platform/src/android/surface.rs:436 — WINDOW_CHROME unset"
           ],
-          "implementation_depth": "Absent; no Android 12+ RenderEffect, Window.setBackgroundBlurRadius, or cross-window blur integration.",
-          "test_verification": "none",
-          "gap_notes": "No native compositor blur backdrop support on Android."
+          "gaps": [
+            "No desktop/freeform window chrome or RenderEffect/window blur-behind JNI API."
+          ]
         },
         "iOS": {
           "level": "L0",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:628-641"
+            "crates/forma-platform/src/ios/surface.rs:499 — empty impl OsShell for IosSurface",
+            "crates/forma-platform/src/ios/surface.rs:558 — WINDOW_CHROME unset",
+            "crates/forma-design/src/platform.rs:96 — NativeBackdrop::Acrylic is design-token metadata only"
           ],
-          "implementation_depth": "Absent; no UIVisualEffectView / UIBlurEffect vibrancy backing view integration.",
-          "test_verification": "none",
-          "gap_notes": "Single CAMetalLayer view with no UIKit compositor vibrancy/blur material bridge."
+          "gaps": [
+            "No UIVisualEffectView backdrop bridge or custom window chrome controls."
+          ]
         }
       }
     },
     {
-      "item_id": "F4-05",
-      "title": "Heterogeneous Multi-Monitor & Fractional DPI Scaling / Dynamic Resize",
+      "item_id": "heterogeneous_dpi_scaling",
+      "title": "Per-Monitor / Fractional Heterogeneous DPI Scaling & Dynamic Resize",
       "cross_ref_tags": ["heterogeneous_dpi_scaling"],
-      "description": "Crisp rendering and dynamic resize without flicker or blur when windows move between displays of different DPIs (1x, 1.25x, 1.5x, 2x, 3x) or resize interactively.",
+      "description": "Dynamic DPI/scale queries, fractional scaling, per-monitor transitions, and backing drawable/swapchain resizing.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:794-836",
-            "crates/forma-platform/src/win32/ffi.rs:1600-1604",
-            "crates/forma-platform/src/win32/ffi.rs:1628-1647",
-            "crates/forma-platform/src/win32/surface.rs:339-371",
-            "crates/forma-platform/src/win32/surface.rs:768-776"
+            "crates/forma-platform/src/win32/ffi.rs:3871 — SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)",
+            "crates/forma-platform/src/win32/ffi.rs:2569 — WM_DPICHANGED repositions window with suggested RECT via SetWindowPos and emits RawKind::Dpi",
+            "crates/forma-platform/src/win32/ffi.rs:2556 — WM_SIZE reads GetDpiForWindow; create_popup_window also scales anchor/size by parent GetDpiForWindow (line 2231)",
+            "crates/forma-platform/src/win32/surface.rs:549 — RawKind::Resize converts physical to logical dimensions and resizes gpu_backends"
           ],
-          "implementation_depth": "Real Per-Monitor V2 DPI awareness (SetProcessDpiAwarenessContext), AdjustWindowRectExForDpi, GetDpiForWindow on WM_SIZE, WM_DPICHANGED SetWindowPos handling, and minimized 0x0 resize guard.",
-          "test_verification": "unit-only",
-          "gap_notes": "RawKind::Dpi (surface.rs:365-371) emits ScaleChanged without resizing gpu_backends directly if SetWindowPos leaves physical size unchanged. CPU StretchDIBits path ignores damage and blits full-frame with COLORONCOLOR scaling if frame size lags. No automated multi-monitor 1x/1.25x/1.5x/2x DPI transition test."
+          "gaps": [
+            "RawKind::Dpi (crates/forma-platform/src/win32/surface.rs:582-588) updates scale_factor and emits ScaleChanged without directly notifying gpu_backends if SetWindowPos leaves client pixel dimensions unchanged.",
+            "No live multi-monitor heterogeneous DPI CI test on windows-latest."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/state.rs:911-941",
-            "crates/forma-platform/src/linux/wayland/state.rs:1011-1143",
-            "crates/forma-platform/src/linux/wayland/wire.rs:619-684",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1322",
-            "crates/forma-platform/src/linux/wayland/mod.rs:448-462",
-            "crates/forma-platform/src/linux/surface.rs:282-284"
+            "crates/forma-platform/src/linux/wayland/wire.rs:1487 — real wp_fractional_scale_manager_v1 / wp_fractional_scale_v1::PreferredScale handler (lines 1499-1536) with integer fallback",
+            "crates/forma-platform/src/linux/wayland/wire.rs:2104 — real wp_viewporter::set_destination paired with wl_surface.set_buffer_scale (line 2091, also line 2486/2495)",
+            "crates/forma-platform/src/linux/wayland/wire.rs:698 — wl_output::Scale handler and output_tracker.effective_scale",
+            "crates/forma-platform/src/linux/wayland/tests.rs:786 — unit tests for HiDPI wl_output scale, hotplug/unplug (line 924), and missing fractional scale fallback (line 1624)",
+            "crates/forma-platform/src/linux/x11/wire.rs:1142 — real RANDR DPI discovery (GetScreenResourcesCurrent -> GetScreenResources fallback -> GetOutputInfo -> GetCrtcInfo -> screen mm fallback)"
           ],
-          "implementation_depth": "Wayland tracks wl_output.Scale and wl_surface Enter/Leave with max-scale selection, hot-unplug handling, transient leave-to-1x anti-thrash, and protocol-safe integer set_buffer_scale selection.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "Supports integer wl_output.scale only (round().max(1.0) as u32 in mod.rs:448 and wire.rs:1322). NO wp_fractional_scale_v1 and NO wp_viewporter, so 1.25x/1.5x/1.75x displays are rendered blurry/mis-scaled. No live multi-monitor Wayland test in CI.",
-            "X11": "Completely absent (no XRandR, XSETTINGS Xft.dpi, or GDK_SCALE support)."
-          },
-          "gap_notes": "Missing Wayland fractional scaling (wp_fractional_scale_v1 + wp_viewporter), missing X11 DPI support, and GTK4 backend never queries gtk_widget_get_scale_factor (surface.rs:282 only returns cached WindowSpec value)."
+          "gaps": [
+            "X11 queries RANDR scale only once at connect time (crates/forma-platform/src/linux/x11/surface.rs:147); no RRScreenChangeNotify listener or per-monitor/per-window DPI transition when dragging between displays.",
+            "No live dual-DPI monitor test in CI on either Weston or Xvfb."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/ffi.rs:1141-1168",
-            "crates/forma-platform/src/macos/ffi.rs:1318-1324",
-            "crates/forma-platform/src/macos/surface.rs:677-722"
+            "crates/forma-platform/src/macos/ffi.rs:2360 — real NSWindow::backingScaleFactor() query with finite/positive fallback (line 2350)",
+            "crates/forma-platform/src/macos/surface.rs:942 — detect_window_changes() polls per-window scale, recomputes physical_dims, updates CAMetalLayer drawableSize + contentsScale, resizes gpu_backend, and emits ScaleChanged/Resized"
           ],
-          "implementation_depth": "Reads NSWindow::backingScaleFactor, updates CAMetalLayer drawableSize/contentsScale and gpu_backend.resize on scale/size change, and uses Manhattan-distance density heuristic image_size_points to avoid 1x/2x resize flicker.",
-          "test_verification": "unit-only",
-          "gap_notes": "Relies on polling detect_window_changes rather than NSWindowDelegate::windowDidChangeBackingProperties/windowDidResize (can lag a pump cycle). CPU path reallocates NSBitmapImageRep every frame. No automated cross-monitor 1x<->2x Retina test."
+          "gaps": [
+            "Polling-only; does not subscribe to NSWindowDidChangeBackingPropertiesNotification.",
+            "open_popup captures parent_win.scale statically (crates/forma-platform/src/macos/surface.rs:1482).",
+            "No live 1x/2x cross-display CI test."
+          ]
         },
         "HarmonyOS-PC": {
-          "level": "L1",
+          "level": "L0",
           "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:28",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:199-208",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:250-275"
+            "crates/forma-platform/src/harmonyos/surface.rs:669 — scale_factor returns only the static WindowSpec value",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:104 — listens to windowSizeChange only; zero matches for density/scale/dpr across EntryAbility.ets and forma_xcomponent_napi.cpp"
           ],
-          "implementation_depth": "Shared XComponent host halves render resolution whenever max(width, height) > 1024px (kHalfScaleThreshold) and performs CPU nearest-neighbor BlitRgbaScaled upscaling.",
-          "test_verification": "build-only",
-          "gap_notes": "Zero display.densityPixels or per-monitor DPI query; PC 2in1 1.25x/1.5x/2x displays render visibly pixelated/blurry due to 1024px half-res nearest-neighbor scaling. No OHOS dynamic DPI test."
+          "gaps": [
+            "No display.getAllDisplays, densityDPI query, or per-monitor DPI change callback."
+          ]
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
+          "level": "L0",
           "evidence": [
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:28",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:199-208",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:250-275"
+            "crates/forma-platform/src/harmonyos/surface.rs:669 — scale_factor returns static WindowSpec value only",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:104 — no display.densityDPI / vp2px / density change listener"
           ],
-          "implementation_depth": "Same shared XComponent host caps render size by halving dimensions above 1024px with CPU nearest-neighbor BlitRgbaScaled, ignoring actual device DPI.",
-          "test_verification": "build-only",
-          "gap_notes": "No display.densityPixels query or crisp native-DPR rendering on high-DPI phones/tablets."
+          "gaps": [
+            "No runtime DPI/density forwarding from ArkTS to Rust."
+          ]
         },
         "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/web/mod.rs:200-217",
-            "crates/forma-platform/src/web/web_surface.rs:152",
-            "crates/forma-platform/src/web/web_surface.rs:390-410",
-            "crates/forma-platform/src/web/web_surface.rs:691-696",
-            "examples/forma-shell-web-demo/src/web.rs:228-232"
+            "crates/forma-platform/src/web/web_surface.rs:166 — reads window.device_pixel_ratio() via sanitize_dpr on attach",
+            "crates/forma-platform/src/web/web_surface.rs:560 — window resize listener refreshes width, height, and device_pixel_ratio and emits ShellEvent::Resized",
+            "crates/forma-platform/src/web/mod.rs:410 — backing_size() scales logical dims by clamped DPR [1.0, 4.0] (unit tested at lines 432-445)",
+            "examples/forma-shell-web-demo/src/web.rs:352 — applies backing_size to WebGpuCanvasTarget; CI web-cdp-smoke runs DPR1 and DPR2 passes"
           ],
-          "implementation_depth": "Reads window.device_pixel_ratio(), clamps to [1.0, 4.0] via backing_size/sanitize_scale, and emits ShellEvent::Resized with updated scale_factor on window resize events.",
-          "test_verification": "unit-only",
-          "gap_notes": "No matchMedia('(resolution: ...dppx)') listener for cross-monitor drag without window resize, and no ResizeObserver for container-level resizes. forma-shell-web-demo reads DPR once at startup (web.rs:228-232) without resizing stage_canvas on DPR changes."
+          "gaps": [
+            "No ResizeObserver for container-driven resizes (zero matches in crates/forma-platform/src/web/).",
+            "No matchMedia('(resolution: ...dppx)') listener for DPR changes without a window resize event.",
+            "sanitize_dpr clamps fractional DPR < 1.0 (e.g. 75% browser zoom) up to 1.0."
+          ]
         },
         "Android": {
-          "level": "L1",
+          "level": "L2",
           "evidence": [
-            "examples/android-e2e/src/host.rs:36",
-            "examples/android-e2e/src/host.rs:342-353",
-            "crates/forma-platform/src/android/surface.rs:141-147",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:114"
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:116 — reads getResources().getDisplayMetrics().density in onCreate (line 31) and onConfigurationChanged (line 80)",
+            "examples/android-e2e/src/host.rs:926 — JNI handler sanitizes density via sanitize_display_density (crates/forma-platform/src/android/lifecycle.rs:29, tested at line 732)"
           ],
-          "implementation_depth": "AndroidSurface::resize updates buffer geometry and clears GPU backends, while the E2E host caps render width at TARGET_RENDER_WIDTH=540 regardless of device DisplayMetrics.density.",
-          "test_verification": "build-only",
-          "gap_notes": "DisplayMetrics.density is only read in FormaActivity.java for WindowInsets conversion, never propagated as scale_factor to AndroidSurface or FrameEngine; high-DPI phones render upscaled 540px wide."
+          "gaps": [
+            "Single-display density only; no DisplayManager multi-display DPI tracking.",
+            "platform-matrix.yml android-emulator job is runner-pending (exit 2), so live density changes are unverified in CI."
+          ]
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:238-245",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:614",
-            "crates/forma-platform/src/ios/surface.rs:195-212",
-            "crates/forma-platform/src/ios/surface.rs:312-329"
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:189 — sets contentScaleFactor = window.screen.scale and metalLayer?.contentsScale (also syncViewportAndDrawable at lines 289-296)",
+            "crates/forma-platform/src/ios/surface.rs:327 — IosSurface::set_scale_factor validates scale, emits ScaleChanged, and calls sync_gpu_size"
           ],
-          "implementation_depth": "Swift FormaMetalView reads windowScene.screen.scale and contentScaleFactor, syncing CAMetalLayer.contentsScale and drawableSize on layoutSubviews; Rust IosSurface::set_scale_factor validates scale, emits ScaleChanged, and resizes GPU backend.",
-          "test_verification": "build-only",
-          "gap_notes": "Swift host is not bridged to Rust IosSurface; no trait-collection displayScale change observer for external display/Stage Manager moves; GitHub CI runs cargo check + macOS-host swift test only."
+          "gaps": [
+            "registerForTraitChanges registers only UITraitUserInterfaceStyle and UITraitAccessibilityContrast (examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:230-235), omitting UITraitDisplayScale for external-display/Stage Manager moves.",
+            "FormaUIKitSimProbe does not assert live scale updates."
+          ]
         }
       }
     },
     {
-      "item_id": "F4-06",
-      "title": "OS Shell Integration (System Tray, Native Menu Bars, Context Menus, Global Hotkeys, Taskbar/Dock Badges)",
+      "item_id": "os_shell_tray_menu_hotkey",
+      "title": "System Tray, Native Menus, Global Hotkeys, Popups & File Dialogs",
       "cross_ref_tags": ["os_shell_tray_menu_hotkey"],
-      "description": "Integration with OS shell affordances: system tray / status bar icons and menus, native application menu bars with accelerators, native popup/context menus, system-wide global hotkeys, and taskbar/dock unread badges or progress indicators.",
+      "description": "OsShell trait integration, sound cross-thread RAII handles (TrayHandle/GlobalHotkeyHandle), native menu bars, system tray items, global hotkeys, popups, notifications, and save-file dialogs.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/win32/ffi.rs:680-693",
-            "crates/forma-platform/src/win32/ffi.rs:868-882",
-            "crates/forma-platform/src/win32/ffi.rs:1252-1350",
-            "crates/forma-platform/src/win32/decode.rs:337-342",
-            "crates/forma-platform/src/win32/surface.rs:146-156"
+            "crates/forma-platform/src/shell.rs:48 — TrayHandle and GlobalHotkeyHandle (line 129) use sound u64 IDs + Arc<Mutex<Vec<u64>>> cross-thread deferred drop queues",
+            "crates/forma-platform/src/win32/ffi.rs:3115 — real native menu bar via set_menu + WM_COMMAND draining (crates/forma-platform/src/win32/surface.rs:257)",
+            "crates/forma-platform/src/win32/ffi.rs:2347 — real Shell_NotifyIconW(NIM_ADD/NIM_DELETE) tray icon create/remove (crates/forma-platform/src/win32/surface.rs:884, 905)",
+            "crates/forma-platform/src/win32/ffi.rs:2411 — real RegisterHotKey/UnregisterHotKey + WM_HOTKEY (line 2542, crates/forma-platform/src/win32/surface.rs:914, 935)",
+            "crates/forma-platform/src/win32/ffi.rs:2381 — balloon notification via Shell_NotifyIconW(NIM_MODIFY, NIF_INFO); NOTIFICATIONS bit dynamically gated on active tray (crates/forma-platform/src/win32/decode.rs:626)",
+            "crates/forma-platform/src/win32/ffi.rs:2280 — GetSaveFileNameW save dialog; create_popup_window (line 2221)"
           ],
-          "implementation_depth": "Real Win32 native menu bar (CreateMenu/CreatePopupMenu submenus/AppendMenuW/SetMenu/DrawMenuBar/WM_COMMAND dispatch) with RAII MenuHandle cleanup, MAX_MENU_DEPTH guard, and NATIVE_MENU capability flag.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing system tray (Shell_NotifyIconW), standalone native context menu (TrackPopupMenu), global hotkeys (RegisterHotKey), taskbar badges/progress (ITaskbarList3), and real keyboard accelerator table (format_menu_label only appends tab-separated text). No live HWND menu-click test in CI."
+          "gaps": [
+            "Tray icon sets only NIF_TIP: no hIcon (NIF_ICON) and no callback message (NIF_MESSAGE) for click/context-menu events.",
+            "Uses legacy balloon tips instead of Windows Toast notifications, and legacy GetSaveFileNameW instead of IFileSaveDialog.",
+            "open_popup ignores spec.kind/spec.grab and lacks screen-bounds clamping; PERMISSIONS is unimplemented (CapabilityDenied).",
+            "Zero live Win32 CI tests invoke create_tray, register_global_hotkey, open_popup, save_file_dialog, or send_notification."
+          ]
         },
         "Linux": {
-          "level": "L0",
+          "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:804-816",
-            "crates/forma-platform/src/linux/surface.rs:290-292"
+            "crates/forma-platform/src/linux/wayland/mod.rs:1228 — Wayland advertises NATIVE_POPUP (xdg_popup with grab at crates/forma-platform/src/linux/wayland/wire.rs:1860); NO SYSTEM_TRAY, NATIVE_MENU, GLOBAL_HOTKEY, or PERMISSIONS",
+            "crates/forma-platform/src/linux/x11/surface.rs:1157 — X11 lacks NATIVE_POPUP, SYSTEM_TRAY, NATIVE_MENU, GLOBAL_HOTKEY, and PERMISSIONS",
+            "crates/forma-platform/src/linux/mod.rs:65 — portal_shell_caps() gates FILE_DIALOG | NOTIFICATIONS behind default-off `linux-portal` feature and live DBus session socket",
+            "crates/forma-platform/src/linux/portal.rs:773 — D-Bus portal save_file_chooser and add_notification (line 801)",
+            "crates/forma-platform/src/linux/surface.rs:244 — legacy GTK LinuxSurface has empty impl OsShell"
           ],
-          "implementation_depth": "Absent; neither Wayland nor GTK4 advertises NATIVE_MENU or binds any tray, menu, global hotkey, or launcher badge API.",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "Zero org.kde.StatusNotifierItem, com.canonical.dbusmenu, org.freedesktop.portal.GlobalShortcuts, xdg_popup context menu, or launcher badge support.",
-            "X11": "Completely absent (no XEmbed system tray, XGrabKey global hotkeys, or native menu bar)."
-          },
-          "gap_notes": "Complete lack of OS shell tray/menu/hotkey/badge integration on Linux."
+          "gaps": [
+            "System tray (org.kde.StatusNotifierItem / com.canonical.dbusmenu), native menu bar, global hotkeys, and permissions are completely absent on Wayland, X11, and GTK.",
+            "`linux-portal` is default-off and never compiled or tested in ci.yml or platform-matrix.yml."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/ffi.rs:853-975",
-            "crates/forma-platform/src/macos/surface.rs:396-403",
-            "crates/forma-platform/src/macos/surface.rs:825-840",
-            "crates/forma-platform/src/macos/surface.rs:889-898"
+            "crates/forma-platform/src/macos/ffi.rs:1942 — real NSMenu + FormaMenuTarget with MAX_MENU_DEPTH guard and parse_shortcut (crates/forma-platform/src/macos/surface.rs:523)",
+            "crates/forma-platform/src/macos/ffi.rs:1808 — real NSStatusBar::systemStatusBar() NSStatusItem create/remove with cross-thread TrayHandle drop queue (crates/forma-platform/src/macos/surface.rs:1180, 1521)",
+            "crates/forma-platform/src/macos/ffi.rs:1760 — real floating non-activating NSPanel popup with LIFO cascade close (crates/forma-platform/src/macos/surface.rs:1290, tested at crates/forma-platform/tests/macos_main_thread.rs:673)",
+            "crates/forma-platform/src/macos/ffi.rs:1705 — real modal NSSavePanel save_file_dialog (crates/forma-platform/src/macos/surface.rs:1544)"
           ],
-          "implementation_depth": "Real AppKit NSMenu main menu bar with recursive submenus capped at MAX_MENU_DEPTH, FormaMenuTarget selectors, parse_shortcut Cmd/Shift/Ctrl/Alt keyEquivalent mapping, cleanup on close/Drop, and NATIVE_MENU flag.",
-          "test_verification": "unit-only",
-          "gap_notes": "Missing NSStatusBar menu bar tray icon, standalone native context menu (popUpMenuPositioningItem), global hotkey (RegisterEventHotKey/CGEventTap), and Dock badge (dockTile.badgeLabel). Only parse_shortcut is unit-tested; no live NSMenu invocation test."
+          "gaps": [
+            "GLOBAL_HOTKEY (RegisterEventHotKey), NOTIFICATIONS (UNUserNotificationCenter), and PERMISSIONS are unimplemented and return CapabilityDenied (crates/forma-platform/src/macos/surface.rs:1386-1404; asserted in crates/forma-platform/tests/macos_main_thread.rs:568).",
+            "TraySpec lacks icon and context-menu binding; create_tray/remove_tray and save_file_dialog have no live CI tests in macos_main_thread.rs.",
+            "open_popup ignores spec.kind and spec.grab (crates/forma-platform/src/macos/surface.rs:1472-1519); save_file_dialog ignores overwrite_prompt."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23",
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:1-403"
+            "crates/forma-platform/src/harmonyos/surface.rs:616 — empty impl crate::shell::OsShell for HarmonyosSurface",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:41 — Pc2In1 omits SYSTEM_TRAY, NATIVE_MENU, GLOBAL_HOTKEY, NATIVE_POPUP, FILE_DIALOG, NOTIFICATIONS, PERMISSIONS"
           ],
-          "implementation_depth": "Absent; no HarmonyOS PC tray, native menu bar, context menu, global shortcut, or dock badge APIs exist.",
-          "test_verification": "none",
-          "gap_notes": "Pc2In1 reports PRESENT_PIXELS only; desktop shell integration is completely missing."
+          "gaps": [
+            "All OsShell desktop integration APIs return CapabilityDenied; no tray, desktop menu bar, global shortcut, popup, picker, or notification bindings."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23"
+            "crates/forma-platform/src/harmonyos/surface.rs:616 — empty impl crate::shell::OsShell for HarmonyosSurface",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:38 — Mobile omits all OsShell capability bits"
           ],
-          "implementation_depth": "Absent; no app badge, quick-action shortcut, or native popup menu shell integration exists.",
-          "test_verification": "none",
-          "gap_notes": "Zero mobile OS shell badge/menu/shortcut APIs wired."
+          "gaps": [
+            "No notification, file picker, or permission OsShell integration (tray/hotkey are desktop-only)."
+          ]
         },
         "Web": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:675-683"
+            "crates/forma-platform/src/web/web_surface.rs:977 — empty impl crate::shell::OsShell for WebSurface",
+            "crates/forma-platform/src/web/web_surface.rs:1054 — omits SYSTEM_TRAY, NATIVE_MENU, GLOBAL_HOTKEY, NATIVE_POPUP, FILE_DIALOG, NOTIFICATIONS, PERMISSIONS",
+            "crates/forma-platform/src/web/navigation.rs:216 — note adjacent browser UX WebNavigationHost genuinely binds window.history, popstate, and hashchange with Drop cleanup (attached at examples/forma-shell-web-demo/src/web.rs:357)"
           ],
-          "implementation_depth": "Absent; no Web App Badging API, native context menu bridge, or global hotkey integration exists.",
-          "test_verification": "none",
-          "gap_notes": "Shortcuts are restricted to focused canvas/page events only."
+          "gaps": [
+            "No browser Notification API, showOpenFilePicker/showSaveFilePicker, or menu/hotkey OsShell integration."
+          ]
         },
         "Android": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/android/surface.rs:352-360"
+            "crates/forma-platform/src/android/surface.rs:374 — empty impl crate::shell::OsShell for AndroidSurface",
+            "crates/forma-platform/src/android/surface.rs:436 — omits all OsShell capability bits"
           ],
-          "implementation_depth": "Absent; no Android launcher shortcuts, notification badges, or native PopupMenu shell integration exists.",
-          "test_verification": "none",
-          "gap_notes": "AndroidSurface exposes PRESENT_PIXELS (+ optional GPU_SURFACE) only."
+          "gaps": [
+            "No NotificationManager, SAF file picker, or runtime permission OsShell bridge."
+          ]
         },
         "iOS": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:426-434"
+            "crates/forma-platform/src/ios/surface.rs:499 — empty impl crate::shell::OsShell for IosSurface",
+            "crates/forma-platform/src/ios/surface.rs:558 — omits all OsShell capability bits"
           ],
-          "implementation_depth": "Absent; no iOS UIMenu/UIMenuBuilder (iPadOS), UIApplicationShortcutItem, or applicationIconBadgeNumber APIs exist.",
-          "test_verification": "none",
-          "gap_notes": "IosSurface explicitly excludes NATIVE_MENU and provides no shell badge/menu/hotkey hooks."
+          "gaps": [
+            "No UNUserNotificationCenter, UIDocumentPickerViewController, or permission OsShell bridge."
+          ]
         }
       }
     },
     {
-      "item_id": "F4-07",
-      "title": "Mobile Safe Areas, Cutouts, Soft Keyboard Insets, Foldable Postures & Orientation Rotation",
+      "item_id": "mobile_safe_area_foldable",
+      "title": "Mobile Safe Area Insets, Cutouts, Back Gesture & Foldable Hinge Posture",
       "cross_ref_tags": ["mobile_safe_area_foldable"],
-      "description": "Handling status bars, display cutouts/notches/Dynamic Island, home indicators, soft keyboard (IME) avoidance insets, foldable hinge/posture changes, and screen orientation rotation end-to-end into UI layout.",
+      "description": "System-bar/cutout/IME safe-area insets, predictive back gestures, foldable crease/hinge posture propagation, and root layout avoidance.",
       "platform_matrix": {
         "Windows": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/win32/surface.rs:636-649"
+            "crates/forma-platform/src/win32/decode.rs:626 — SAFE_AREA unset",
+            "crates/forma-design/src/environment.rs:185 — SafeAreaInsets::for_platform(Platform::Windows) == zero()"
           ],
-          "implementation_depth": "Absent; Win32 desktop backend excludes SAFE_AREA and has no touch-keyboard occlusion or tablet/foldable posture API.",
-          "test_verification": "none",
-          "gap_notes": "No InputPane soft-keyboard inset or Windows foldable/hinge posture handling for 2-in-1/tablet devices."
+          "gaps": [
+            "Desktop OS; no foldable posture or safe-area API wired."
+          ]
         },
         "Linux": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/mod.rs:804-816",
-            "crates/forma-platform/src/linux/surface.rs:290-292"
+            "crates/forma-platform/src/linux/wayland/mod.rs:1228 — SAFE_AREA unset (also crates/forma-platform/src/linux/x11/surface.rs:1157, crates/forma-platform/src/linux/surface.rs:292, crates/forma-platform/src/linux/fbdev.rs:394)",
+            "crates/forma-design/src/environment.rs:185 — SafeAreaInsets::for_platform(Platform::LinuxGnome) == zero()"
           ],
-          "implementation_depth": "Absent; neither Wayland nor GTK4 advertises SAFE_AREA or handles mobile notches/cutouts, on-screen keyboard insets, or foldable posture.",
-          "test_verification": "none",
-          "sub_protocol_notes": {
-            "Wayland": "No mobile-shell safe area, zwlr_layer_shell exclusion, or virtual-keyboard inset protocol.",
-            "X11": "Completely absent."
-          },
-          "gap_notes": "No mobile/tablet Linux (Phosh/Plasma Mobile) safe-area or OSK inset support."
+          "gaps": [
+            "Desktop OS; no safe-area or foldable posture API wired."
+          ]
         },
         "macOS": {
           "level": "L0",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:889-898"
+            "crates/forma-platform/src/macos/surface.rs:1386 — SAFE_AREA unset",
+            "crates/forma-design/src/environment.rs:185 — SafeAreaInsets::for_platform(Platform::MacOS) == zero()"
           ],
-          "implementation_depth": "Absent; MacSurface omits SAFE_AREA and does not query NSScreen::safeAreaInsets for notched MacBook Pro camera housings.",
-          "test_verification": "none",
-          "gap_notes": "No fullscreen notch safe-area exposure for MacBook displays."
+          "gaps": [
+            "No MacBook camera-housing/safeAreaInsets query exposed on MacSurface."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:38-235",
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:64-71"
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:141 — lazy dlopen wrapper for OH_WindowManager_GetWindowAvoidArea (crates/forma-platform/src/harmonyos/ffi.rs:1280)",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:41 — HarmonyFormFactor::Pc2In1 omits SAFE_AREA",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:96 — queries getWindowAvoidArea and listens to foldStatusChange (shared EntryAbility)"
           ],
-          "implementation_depth": "Shares EntryAbility getWindowAvoidArea listener with Mobile and adds pure-Rust TitlebarAvoidRect DTO in desktop_2in1.rs; reports no SAFE_AREA capability and zero foldable/posture APIs.",
-          "test_verification": "build-only",
-          "gap_notes": "No PC 2in1 hinge/foldable mode transition (isFoldable/getFoldStatus), no live titlebar avoid-rect from OS, and NAPI on_avoid_area is not consumed by layout/render. Build-only CI."
+          "gaps": [
+            "Pc2In1 capability flags omit SAFE_AREA despite pc_ffi::query_window_avoid_area existing.",
+            "scripts/build-ohos-host.sh inline EntryAbility.js omits setFormFactor/applyPcWindowChrome; harmonyos-pc CI is runner-pending (exit 2)."
+          ]
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
           "evidence": [
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:9-22",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:64-71",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:95-113",
-            "crates/forma-platform/src/harmonyos/stage.rs:342-430",
-            "bindings/forma-ohos-napi/src/lib.rs:519-522",
-            "bindings/forma-ohos-napi/src/lib.rs:589",
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:17-23"
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:38 — HarmonyFormFactor::Mobile advertises SAFE_AREA",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:96 — queries all 4 AvoidAreaType values (TYPE_SYSTEM, TYPE_CUTOUT, TYPE_KEYBOARD, TYPE_NAVIGATION_INDICATOR) + win.on('avoidAreaChange') (line 101)",
+            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:170 — calls display.isFoldable(), display.getFoldStatus(), display.on('foldStatusChange'), and display.getCurrentFoldCreaseRegion()",
+            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:1157 — forwards onAvoidArea and onFoldPosture (line 1220) to C-ABI forma_ohos_session_on_avoid_area (bindings/forma-ohos-napi/src/capi.rs:189) and forma_ohos_session_on_fold_posture (bindings/forma-ohos-napi/src/capi.rs:300)",
+            "bindings/forma-ohos-napi/src/lib.rs:540 — applies on_avoid_area and on_fold_posture (line 556) to live engine (unit tested at line 2239)",
+            "scripts/build-ohos-host.sh:365 — inline EntryAbility.js preserves both getWindowAvoidArea/avoidAreaChange and isFoldable/foldStatusChange (lines 385-412)"
           ],
-          "implementation_depth": "Real ArkTS getWindowAvoidArea and avoidAreaChange listener covering TYPE_SYSTEM, TYPE_CUTOUT, TYPE_KEYBOARD, and TYPE_NAVIGATION_INDICATOR, forwarded over NAPI into HarmonyAvoidArea storage.",
-          "test_verification": "build-only",
-          "gap_notes": "Write-only sink in bindings/forma-ohos-napi/src/lib.rs: nothing in render_session_rgba, tick_session, or resize_session reads avoid_area() or merged_safe_insets() to adjust engine layout. HarmonyFormFactor::Mobile omits SAFE_AREA. Zero foldable APIs (display.isFoldable/getFoldStatus/foldStatusChange) and no orientation rotation listener/lock. Build-only CI."
+          "gaps": [
+            "platform-matrix.yml harmonyos-mobile job is runner-pending (exit 2); zero live HarmonyOS phone/foldable device execution in CI."
+          ]
         },
         "Web": {
           "level": "L0",
           "evidence": [
-            "examples/forma-shell-web-demo/src/web.rs:104",
-            "examples/forma-shell-web-demo/src/web.rs:248"
+            "crates/forma-platform/src/web/web_surface.rs:1054 — SAFE_AREA unset"
           ],
-          "implementation_depth": "Absent; web demo forces SafeAreaInsets::zero() with no CSS env(safe-area-inset-*), viewport-fit=cover, visualViewport keyboard inset, or screen.orientation bridge.",
-          "test_verification": "none",
-          "gap_notes": "Mobile browsers (iOS Safari notch/home bar, Android Chrome soft keyboard) and foldable Viewport Segments API are completely unsupported."
+          "gaps": [
+            "No CSS env(safe-area-inset-*), visualViewport software-keyboard inset tracking, or Viewport Segments foldable API."
+          ]
         },
         "Android": {
           "level": "L2",
           "evidence": [
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:31-37",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:110-140",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:191-200",
-            "scripts/android/AndroidManifest.xml:18",
-            "crates/forma-platform/src/android/surface.rs:206-214",
-            "crates/forma-platform/src/android/surface.rs:352-360",
-            "examples/android-e2e/src/host.rs:519-543",
-            "examples/android-e2e/src/host.rs:981-1002"
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:32 — WindowInsets listener merging statusBars|navigationBars|displayCutout|ime (Api30Insets at lines 217-227) with px->dp conversion (line 120) and legacy API < 30 fallback",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:236 — API 33+ OnBackInvokedCallback forwarding to nativeOnBackInvoked (examples/android-e2e/src/host.rs:1271; manifest flag scripts/android/AndroidManifest.xml:13)",
+            "crates/forma-kernel/src/extension.rs:68 — FoldState/FoldPosture canonicalization and validation (tested in crates/forma-runtime/src/engine_tests.rs:7895 and crates/forma-platform/src/android/lifecycle.rs:555)",
+            "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:358 — pure-SDK dispatchFoldPosture JNI entry forwarding to examples/android-e2e/src/host.rs:1243"
           ],
-          "implementation_depth": "Real OnApplyWindowInsetsListener using API 30+ WindowInsets.Type.{statusBars,navigationBars,displayCutout,ime} with API 24-29 fallback, density conversion, JNI forwarding to AndroidSurface::set_safe_area, and manifest configChanges handling rotation.",
-          "test_verification": "build-only",
-          "gap_notes": "examples/android-e2e/src/host.rs:536 hardcodes SafeAreaInsets::for_platform(Platform::Android) when constructing WorkbenchApp instead of applying live pending_safe_area/surface.safe_area(). AndroidSurface::capabilities() omits SAFE_AREA. Zero foldable/hinge APIs (FoldingFeature / Jetpack WindowManager), no animated IME inset curve, and GitHub CI is build-only."
+          "gaps": [
+            "AndroidSurface::capabilities() omits SAFE_AREA (crates/forma-platform/src/android/surface.rs:436-443) despite real WindowInsets plumbing.",
+            "No built-in AndroidX WindowInfoTracker/FoldingFeature listener; host app must manually call dispatchFoldPosture.",
+            "platform-matrix.yml android-emulator job is runner-pending (exit 2)."
+          ]
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:173-176",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:247-257",
-            "crates/forma-platform/src/ios/surface.rs:182-193",
-            "crates/forma-platform/src/ios/surface.rs:426-434",
-            "crates/forma-platform/src/ios/mod.rs:45-81"
+            "crates/forma-platform/src/ios/surface.rs:558 — IosSurface advertises SAFE_AREA",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:213 — safeAreaInsetsDidChange() invokes syncSafeArea() (lines 298-315) forwarding unswapped physical edges to prevent RTL double-swap",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:34 — bridges setSafeArea to Rust session and IosSurface (and setFoldPosture at line 46 -> bindings/forma-uniffi/src/session.rs:599)"
           ],
-          "implementation_depth": "Real UIKit safeAreaInsetsDidChange() reading safeAreaInsets with RTL leading/trailing mapping into FormaSceneRegistry; Rust IosSurface validates IosSafeInsets and advertises PlatformCapabilities::SAFE_AREA.",
-          "test_verification": "build-only",
-          "gap_notes": "Swift FormaSceneRegistry is unbridged to Rust IosSurface. Zero soft-keyboard avoidance (no keyboardWillShowNotification or keyboardLayoutGuide), no orientation lock/override API, and no live iOS Simulator/device CI test (macOS-host swift test + cargo check only)."
+          "gaps": [
+            "safeAreaInsets excludes the UIKit software keyboard inset (explicitly deferred under PENDING-HARDWARE-IOS at examples/forma-ios-host/Sources/FormaIosHost/FormaUniffiBridge.swift:32-33).",
+            "FormaUIKitSimProbe does not verify live safeAreaInsets updates in ios-simulator CI.",
+            "Foldable posture is UniFFI-only (iOS has no foldable hardware)."
+          ]
         }
       }
     },
     {
-      "item_id": "F4-08",
-      "title": "Platform Lifecycle, Background/Foreground Resume, Surface Loss Recovery & Protocol Parity",
+      "item_id": "surface_loss_hal_ffi",
+      "title": "Surface/Context Loss Recovery, Drop Ordering & HAL Honesty",
       "cross_ref_tags": ["surface_loss_hal_ffi"],
-      "description": "Background/foreground resume without blank screens or lost UI state, GPU/swapchain surface-loss recovery, wiring of WindowEvent::Suspended/Resumed, Wayland vs X11 parity, and HarmonyOS-PC vs HarmonyOS-Mobile split authenticity. Note: WindowEvent::Suspended/Resumed (platform.rs:183-185) are never emitted by any backend and are discarded as no-ops in host.rs:339.",
+      "description": "Safe GPU/window teardown order, GPU-to-CPU recovery fallback, fatal disconnect detection, idempotent session snapshots across surface destroy/recreate, and honest capability gating.",
       "platform_matrix": {
         "Windows": {
           "level": "L2",
           "evidence": [
-            "crates/forma-runtime/src/platform.rs:183-185",
-            "crates/forma-runtime/src/host.rs:339",
-            "crates/forma-render/src/gpu_window.rs:754-782",
-            "crates/forma-render/src/gpu_window.rs:1112-1126",
-            "crates/forma-platform/src/win32/surface.rs:341-344",
-            "crates/forma-platform/src/win32/surface.rs:596-607",
-            "crates/forma-platform/src/win32/surface.rs:741-743",
-            "crates/forma-platform/src/win32/ffi.rs:849-855",
-            "crates/forma-platform/src/win32/ffi.rs:1718-1748"
+            "crates/forma-platform/src/win32/surface.rs:43 — gpu_backends dropped before open_windows/DestroyWindow (lines 140-147, 770-791)",
+            "crates/forma-platform/src/win32/surface.rs:1079 — record_gpu_surface_failure circuit-breaker fallback to CPU (helper at crates/forma-platform/src/common/mod.rs:140)",
+            "crates/forma-platform/src/win32/surface.rs:70 — PhantomData<*const ()> enforces !Send + !Sync for thread-bound HWND"
           ],
-          "implementation_depth": "Safe Win32 HWND teardown ordering (drops GPU backend before DestroyWindow), minimized 0x0 resize guard, deferred WM_CLOSE, ownership-checked destroy, Outdated/Lost swapchain retry, and lazy GPU re-attach on error.",
-          "test_verification": "unit-only",
-          "gap_notes": "WindowEvent::Suspended/Resumed never emitted and no-op in host.rs:339; no wgpu device_lost callback or simulated DX12 device-removal recovery test; no sleep/wake/session-lock handling."
+          "gaps": [
+            "apply_window_chrome discards set_backdrop errors (crates/forma-platform/src/win32/surface.rs:844).",
+            "No live DX12 device-lost fault-injection test in CI."
+          ]
         },
         "Linux": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/linux/wayland/state.rs:886",
-            "crates/forma-platform/src/linux/wayland/state.rs:1146-1198",
-            "crates/forma-platform/src/linux/wayland/mod.rs:424-428",
-            "crates/forma-platform/src/linux/wayland/mod.rs:476-478",
-            "crates/forma-platform/src/linux/wayland/mod.rs:832-839",
-            "crates/forma-platform/src/linux/wayland/wire.rs:1079-1089",
-            "crates/forma-render/src/gpu_window.rs:47-51",
-            "crates/forma-render/src/gpu_window.rs:526-532"
+            "crates/forma-platform/src/linux/wayland/wire.rs:84 — is_fatal_wayland_error marks disconnected state across flush/move/resize/commit paths (lines 1947, 1999, 2043, 2109, 2534; tested at crates/forma-platform/src/linux/wayland/tests.rs:596-635)",
+            "crates/forma-platform/src/linux/wayland/mod.rs:1602 — record_gpu_surface_failure GPU-to-CPU fallback (also line 1649)",
+            "crates/forma-platform/src/linux/x11/wire.rs:731 — pure-Rust X11 wire client avoids unsafe Xlib FFI"
           ],
-          "implementation_depth": "Wayland handles wl_buffer.Release retired pool tracking, 100ms wl_surface.frame pacing fallback preventing occluded/minimized deadlock, xdg_wm_base Ping/Pong, and clean disconnect_wire() teardown.",
-          "test_verification": "unit-only",
-          "sub_protocol_notes": {
-            "Wayland": "No reconnect/surface-restore after disconnect_wire() (session dies permanently until host rebuilds); PresentFrame::SceneDirect explicitly returns CapabilityDenied because pure-Rust wayland-client lacks raw pointers for unsafe GpuWindowBackend::attach (mod.rs:832-839). No live compositor CI test.",
-            "X11": "Completely absent. GpuSurfaceSource::X11Window is an unhandled enum variant falling through to Err(CapabilityDenied) (gpu_window.rs:47-51,526-532)."
-          },
-          "gap_notes": "Severe protocol parity gap: X11 absent, Wayland lacks GPU surface & compositor reconnect, GTK4 is optional CPU-only with no CI tests, and Suspended/Resumed are never emitted."
+          "gaps": [
+            "No live compositor-kill or Vulkan device-lost recovery test on Weston/Xvfb.",
+            "`linux-portal` feature is default-off and unexercised in CI."
+          ]
         },
         "macOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/macos/surface.rs:640-662",
-            "crates/forma-platform/src/macos/surface.rs:796-805",
-            "crates/forma-platform/src/macos/surface.rs:1091-1093",
-            "crates/forma-platform/src/macos/surface.rs:1126-1127",
-            "crates/forma-render/src/gpu_window.rs:754-782"
+            "crates/forma-platform/src/macos/surface.rs:38 — gpu_backend ordered before gpu_layer/view/container/window for safe Drop",
+            "crates/forma-platform/src/macos/ffi.rs:1787 — setReleasedWhenClosed(false) prevents double-free with Retained<NSWindow> (also line 2005)",
+            "crates/forma-platform/src/macos/surface.rs:1100 — tracks gpu_recovery_gen to re-apply CAMetalLayer color space after recovery (also line 1660) and falls back via record_gpu_surface_failure (lines 1146, 1643, 1699)"
           ],
-          "implementation_depth": "Drops gpu_backend before closing NSWindow/CAMetalLayer, distinguishes miniaturized/app-hidden from close via should_treat_as_closed, tracks Occluded/Timeout skipped presents, and clears gpu_backend on error for next-frame re-attach.",
-          "test_verification": "unit-only",
-          "gap_notes": "No WindowEvent::Suspended/Resumed or NSWorkspace sleep/wake notification observers; no device_lost callback or automated GPU surface-loss recovery test."
+          "gaps": [
+            "No live Metal device-lost fault-injection test in CI."
+          ]
         },
         "HarmonyOS-PC": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/harmonyos/mod.rs:24-27",
-            "crates/forma-platform/src/harmonyos/framebuffer.rs:8-23",
-            "crates/forma-platform/src/harmonyos/desktop_2in1.rs:38-318",
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
-            "examples/forma-ohos-host/entry/src/main/module.json5:7-11",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:734-737"
+            "crates/forma-platform/src/harmonyos/pc_ffi.rs:4 — safe lazy dlopen/dlsym avoids hard API 13+/15+ DT_NEEDED deps under COMPAT_API=12",
+            "crates/forma-platform/src/harmonyos/surface.rs:647 — calls adapter.on_surface_destroyed() on close (crates/forma-platform/src/harmonyos/stage.rs:563)",
+            "bindings/forma-ohos-napi/src/capi.rs:26 — FORMA_OHOS_ABI_VERSION remains frozen at 2 (NEEDS-ABI-V3)"
           ],
-          "implementation_depth": "NO genuine HarmonyOS-PC/Mobile split: shares identical cfg(target_os=linux, target_env=ohos), single EntryAbility, touch-only XComponent callbacks (zero key/mouse/axis callbacks), and PRESENT_PIXELS capabilities.",
-          "test_verification": "build-only",
-          "gap_notes": "desktop_2in1.rs is pure-Rust DTO validation only, probe_vulkan_ohos_surface unconditionally returns Err, no deviceInfo.deviceType branching exists, and no dedicated PC 2in1 CI or emulator script exists."
+          "gaps": [
+            "JsSetFormFactor stops at a C++ boolean without crossing into Rust due to ABI v2 freeze.",
+            "scripts/build-ohos-host.sh inline EntryAbility.js diverges from EntryAbility.ets by dropping PC chrome/form factor.",
+            "harmonyos-pc CI is runner-pending (exit 2)."
+          ]
         },
         "HarmonyOS-Mobile": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-platform/src/harmonyos/stage.rs:46-210",
-            "crates/forma-platform/src/harmonyos/ffi.rs:272-283",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:488-524",
-            "examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:529-659",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:38-46"
-          ],
-          "implementation_depth": "HarmonySurfaceHolder tracks Detached/Created/Shown/Hidden/Destroyed states, XComponent wires surface created/changed/destroyed callbacks, and EntryAbility supports onContinue FHMC continuity packets.",
-          "test_verification": "build-only",
-          "gap_notes": "OnSurfaceDestroyedCB (forma_xcomponent_napi.cpp:638-659) calls api->close(sid), destroying session state on background/surface loss; EnsureSessionCreatedLocked recreates a fresh demo scene instead of restoring UI state. probe_vulkan_ohos_surface always returns Err (no Vulkan GPU path). GitHub CI is build-only."
-        },
-        "Web": {
           "level": "L1",
           "evidence": [
-            "crates/forma-platform/src/web/web_surface.rs:94-103",
-            "crates/forma-platform/src/web/web_surface.rs:411-443",
-            "crates/forma-platform/src/web/canvas.rs:240-294",
-            "crates/forma-render/src/gpu_window.rs:53-56",
-            "crates/forma-render/src/gpu_window.rs:526-532"
+            "crates/forma-platform/src/harmonyos/stage.rs:44 — HarmonySurfaceHolder lifecycle state machine and on_surface_destroyed() (line 563)",
+            "crates/forma-platform/src/lib.rs:582 — SessionSnapshotSlot idempotently preserves session snapshot on duplicate destroy",
+            "crates/forma-platform/src/harmonyos/surface.rs:731 — VulkanDirect unconditionally falls back to NativeWindowCpu because forma-render lacks an OhosNativeWindow wgpu swapchain"
           ],
-          "implementation_depth": "Listens to focus/blur/beforeunload/resize and deterministically unbinds DOM listeners in Drop; WebGpuCanvasTarget only probes navigator.gpu and always presents via Canvas2D.",
-          "test_verification": "none",
-          "gap_notes": "No visibilitychange, pagehide/pageshow (bfcache resume), webglcontextlost/webglcontextrestored, or WebGPU device-lost handling; GpuSurfaceSource::WebCanvas returns CapabilityDenied."
+          "gaps": [
+            "No native OhosNativeWindow wgpu swapchain; CpuPixels always falls back to CPU path.",
+            "harmonyos-mobile CI is runner-pending (exit 2); no real surface destroy/recreate test runs on OHOS."
+          ]
         },
-        "Android": {
+        "Web": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/android/lifecycle.rs:251-294",
-            "crates/forma-platform/src/android/surface.rs:83-89",
-            "crates/forma-platform/src/android/surface.rs:141-147",
-            "crates/forma-platform/src/android/surface.rs:264-280",
-            "crates/forma-platform/src/android/surface.rs:472-474",
-            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:47-59",
-            "examples/android-e2e/src/host.rs:774-785"
+            "crates/forma-platform/src/web/canvas.rs:116 — registers webglcontextlost (calling prevent_default()) and webglcontextrestored listeners with loss-state tracking (lines 467-506)",
+            "crates/forma-platform/src/web/navigation.rs:229 — WebNavigationHost removes popstate/hashchange DOM listeners on Drop"
           ],
-          "implementation_depth": "WindowLifecycleState guards TERM_WINDOW -> INIT_WINDOW against stale ANativeWindow UAF, ANativeWindow acquire/release is paired, GPU backends clear on resize/error, and FormaActivity pauses/resumes Choreographer.",
-          "test_verification": "build-only",
-          "gap_notes": "nativeOnSurfaceDestroyed (host.rs:774-785) calls drop(rt.host.take()), wiping in-memory app state (navigation/search) on backgrounding or rotation instead of re-attaching a new surface to retained state. Suspended/Resumed never emitted. GitHub CI is build-only."
+          "gaps": [
+            "WebSurface itself does not surface GPU_SURFACE or propagate context loss into FrameEngine.",
+            "web-cdp-smoke CI does not assert a live WEBGL_lose_context recovery sequence."
+          ]
+        },
+        "Android": {
+          "level": "L1",
+          "evidence": [
+            "crates/forma-platform/src/android/surface.rs:344 — Drop clears gpu_backends before ANativeWindow_release (also close() at line 396)",
+            "crates/forma-platform/src/lib.rs:582 — SessionSnapshotSlot prevents duplicate onSurfaceDestroyed from clobbering snapshot"
+          ],
+          "gaps": [
+            "AndroidSurface::capabilities() omits SAFE_AREA despite live WindowInsets forwarding.",
+            "android-emulator CI is runner-pending (exit 2); no live ANativeWindow destroy/recreate or Vulkan loss test runs in CI."
+          ]
         },
         "iOS": {
           "level": "L2",
           "evidence": [
-            "crates/forma-platform/src/ios/surface.rs:300-306",
-            "crates/forma-platform/src/ios/surface.rs:492-496",
-            "crates/forma-platform/src/ios/surface.rs:527-531",
-            "crates/forma-platform/src/ios/ffi.rs:33-42",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:161-187",
-            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:590-652"
+            "crates/forma-platform/src/ios/surface.rs:422 — releases gpu_backend before closing window / releasing CVPixelBuffer (also line 520) and uses record_gpu_surface_failure (lines 648, 699)",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:219 — teardown() stops CADisplayLink and removes NotificationCenter and trait observers"
           ],
-          "implementation_depth": "RAII OwnedPixelBuffer pairs CVPixelBufferRelease, IosSurface drops gpu_backend on error/close/zero-size for next-frame re-attach, and FormaMetalView stops CADisplayLink and observers on teardown/sceneDidDisconnect.",
-          "test_verification": "build-only",
-          "gap_notes": "FormaSceneDelegate lacks sceneDidEnterBackground, sceneWillEnterForeground, and sceneDidBecomeActive handlers to pause Metal GPU submission in background (risking iOS GPU termination). GitHub CI runs cargo check and macOS-host swift test only."
+          "gaps": [
+            "platform-matrix.yml ios-simulator omits rquickjs (--skip-rquickjs) and does not inject CAMetalLayer loss or background-recreate recovery."
+          ]
         }
       }
     }

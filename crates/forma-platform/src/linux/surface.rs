@@ -45,6 +45,7 @@ impl LinuxSurface {
     /// 构造表面;可通过 [`Self::attach_window`] 挂接已有窗口,或直接 [`Surface::open`] 创建 GTK4 窗口。
     #[must_use]
     pub fn new() -> Self {
+        crate::install_system_locale_provider();
         Self {
             core: SurfaceCore::new(),
             last_pointer: (0.0, 0.0),

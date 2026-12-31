@@ -13,6 +13,8 @@
 pub mod cache;
 pub mod editing;
 pub mod engine;
+pub mod font_pack;
+pub mod intl;
 pub mod outline;
 pub mod spec;
 
@@ -20,7 +22,14 @@ pub use cache::{CacheStats, TextMeasurement};
 pub use editing::{
     next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary, prev_word_boundary,
 };
-pub use engine::{ImeHitTestLine, ShapedGlyphRun, ShapedGlyphRuns, TextEngine};
+pub use engine::{
+    CaretAffinity, ImeHitTestLine, ShapedGlyphRun, ShapedGlyphRuns, TextEngine, VisualCursorStop,
+};
+pub use font_pack::{FontPackDescriptor, FontPackKind, FontPackLoadReport, MAX_FONT_PACK_BYTES};
+pub use intl::{
+    CivilDate, CldrPluralCategory, DateStyle, FormatLocale, NumberFormatOptions,
+    cldr_plural_category, format_date, format_number, format_percent, format_plural_message,
+};
 pub use outline::FontFaceMeta;
 pub use spec::{
     FontFamily, FontStack, GlyphRenderConfig, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign,

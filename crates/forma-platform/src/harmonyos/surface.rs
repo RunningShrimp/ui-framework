@@ -42,6 +42,76 @@ fn push_bounded<T>(queue: &mut Vec<T>, item: T) {
     queue.push(item);
 }
 
+#[cfg(test)]
+type VulkanProbeFn = std::sync::Arc<dyn Fn(u64) -> Result<(), FormaError> + Send + Sync>;
+#[cfg(test)]
+type SceneDirectPresentFn = std::sync::Arc<
+    dyn Fn(
+            OpaqueWindowHandle,
+            &forma_kernel::RecordedSceneFrame,
+            &PresentDecision,
+            (u32, u32),
+            f32,
+        ) -> Result<PresentOutcome, FormaError>
+        + Send
+        + Sync,
+>;
+
+fn checked_scene_direct_size(
+    viewport: Size<f32>,
+    scale_factor: f32,
+) -> Result<(u32, u32), FormaError> {
+    if !viewport.width.is_finite()
+        || !viewport.height.is_finite()
+        || viewport.width <= 0.0
+        || viewport.height <= 0.0
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "SceneDirect viewport/scale_factor 非法({}x{} @ {scale_factor})",
+                viewport.width, viewport.height
+            ),
+        });
+    }
+    let pw_f = (f64::from(viewport.width) * f64::from(scale_factor)).round();
+    let ph_f = (f64::from(viewport.height) * f64::from(scale_factor)).round();
+    if !pw_f.is_finite()
+        || !ph_f.is_finite()
+        || pw_f < 1.0
+        || ph_f < 1.0
+        || pw_f > f64::from(u32::MAX)
+        || ph_f > f64::from(u32::MAX)
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("SceneDirect 物理尺寸越界({pw_f}x{ph_f})"),
+        });
+    }
+    Ok((pw_f as u32, ph_f as u32))
+}
+
+fn sanitize_damage_pair(
+    damage: &[forma_kernel::Rect],
+    width: u32,
+    height: u32,
+) -> (Vec<forma_kernel::Rect>, Vec<NativeRegionRect>) {
+    if damage.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let sanitized = sanitize_damage_region(damage, width, height);
+    let logical = sanitized
+        .iter()
+        .map(|r| forma_kernel::Rect {
+            x: r.x as f32,
+            y: r.y as f32,
+            width: r.w as f32,
+            height: r.h as f32,
+        })
+        .collect();
+    (logical, sanitized)
+}
+
 /// 鸿蒙平台表面(`Surface` + `PresentTarget` 的 ArkUI SurfaceHolder / NativeWindow 实现)。
 ///
 /// 每个窗口拥有独立的 [`HarmonySurfaceAdapter`],避免 PC `2in1` 多窗场景下关闭或缩放
@@ -54,6 +124,7 @@ pub struct HarmonyosSurface {
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
     vsync: crate::harmonyos::OhosVsyncDriver,
+    last_vsync_ns: Option<u64>,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
@@ -61,6 +132,12 @@ pub struct HarmonyosSurface {
     pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
     ax_bridge: OhosAccessibilityBridge,
     pending_a11y_actions: VecDeque<(u64, AxAction)>,
+    clipboard_bridge:
+        crate::common::stub::BridgeSlot<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>,
+    #[cfg(test)]
+    vulkan_probe_override: Option<VulkanProbeFn>,
+    #[cfg(test)]
+    scene_direct_override: Option<SceneDirectPresentFn>,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -83,6 +160,7 @@ impl HarmonyosSurface {
     /// 以指定设备形态(`Mobile` 或 `Pc2In1`)构造表面。
     #[must_use]
     pub fn with_form_factor(form_factor: HarmonyFormFactor) -> Self {
+        crate::install_system_locale_provider();
         Self {
             core: SurfaceCore::new(),
             adapters: BTreeMap::new(),
@@ -91,6 +169,7 @@ impl HarmonyosSurface {
             pending_window: None,
             form_factor,
             vsync: crate::harmonyos::OhosVsyncDriver::new(),
+            last_vsync_ns: None,
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
             pending_pointer_buttons: Vec::new(),
@@ -98,7 +177,30 @@ impl HarmonyosSurface {
             pending_wheel_2d: Vec::new(),
             ax_bridge: OhosAccessibilityBridge::new(),
             pending_a11y_actions: VecDeque::new(),
+            clipboard_bridge: crate::common::stub::BridgeSlot::default(),
+            #[cfg(test)]
+            vulkan_probe_override: None,
+            #[cfg(test)]
+            scene_direct_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn set_vulkan_hooks(
+        &mut self,
+        probe: Option<VulkanProbeFn>,
+        presenter: Option<SceneDirectPresentFn>,
+    ) {
+        self.vulkan_probe_override = probe;
+        self.scene_direct_override = presenter;
+    }
+
+    fn scene_direct_backend_ready(&self) -> bool {
+        #[cfg(test)]
+        if self.scene_direct_override.is_some() {
+            return true;
+        }
+        ffi::vulkan_scene_direct_ready()
     }
 
     /// 返回当前设备形态。
@@ -118,6 +220,12 @@ impl HarmonyosSurface {
         &mut self.vsync
     }
 
+    /// Most recent monotonic VSync timestamp observed during `poll()`.
+    #[must_use]
+    pub const fn last_vsync_ns(&self) -> Option<u64> {
+        self.last_vsync_ns
+    }
+
     /// 返回最近活跃窗口的表面适配器(无打开窗口时返回默认适配器)。
     #[must_use]
     pub fn adapter(&self) -> &HarmonySurfaceAdapter {
@@ -132,7 +240,9 @@ impl HarmonyosSurface {
         self.adapters.get(&window.0)
     }
 
-    /// 返回最近活跃窗口的呈现路径(`VulkanDirect` 或回退 `NativeWindowCpu`)。
+    /// 返回最近活跃窗口锁存的 Vulkan 探测资格状态(`VulkanDirect` 或回退 `NativeWindowCpu`)。
+    ///
+    /// 该值反映表面锁存的 `OH_Vulkan` 探测可用性,而非最近一次 `CpuPixels` 传输方式。
     #[must_use]
     pub fn present_path(&self) -> Option<OhosPresentPath> {
         self.adapter().active_present_path()
@@ -177,23 +287,38 @@ impl HarmonyosSurface {
         Ok(())
     }
 
-    /// 读取 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::read_pasteboard_payload`，未就绪诚实拒绝）。
-    ///
-    /// # Errors
-    /// 目标或符号不可用时返回 [`FormaError::CapabilityDenied`]。
-    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
-        crate::harmonyos::pc_ffi::read_pasteboard_payload(self.form_factor)
+    /// Install or clear an optional host/test `OH_Pasteboard` bridge.
+    pub fn set_clipboard_bridge(
+        &mut self,
+        bridge: Option<std::sync::Arc<dyn crate::harmonyos::pc_ffi::OhosClipboardBridge>>,
+    ) {
+        self.clipboard_bridge.set(bridge);
     }
 
-    /// 写入 HarmonyOS 剪贴板富载荷（委托 `pc_ffi::write_pasteboard_payload`，未就绪诚实拒绝）。
+    /// 读取 HarmonyOS 剪贴板富载荷（优先委托已挂接桥，否则经 `dlopen("libpasteboard.so")`）。
     ///
     /// # Errors
-    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪返回 [`FormaError::CapabilityDenied`]。
+    /// 目标、权限或符号不可用时返回 [`FormaError::CapabilityDenied`]。
+    pub fn read_clipboard_payload(&self) -> Result<forma_kernel::ClipboardPayload, FormaError> {
+        crate::harmonyos::pc_ffi::read_pasteboard_payload_with(
+            self.form_factor,
+            self.clipboard_bridge.as_deref(),
+        )
+    }
+
+    /// 写入 HarmonyOS 剪贴板富载荷（优先委托已挂接桥，否则经 `dlopen("libpasteboard.so")`）。
+    ///
+    /// # Errors
+    /// 载荷非法返回 [`FormaError::InvalidOperation`]；未就绪或 `image_rgba` 返回 [`FormaError::CapabilityDenied`]。
     pub fn write_clipboard_payload(
         &mut self,
         payload: &forma_kernel::ClipboardPayload,
     ) -> Result<(), FormaError> {
-        crate::harmonyos::pc_ffi::write_pasteboard_payload(self.form_factor, payload)
+        crate::harmonyos::pc_ffi::write_pasteboard_payload_with(
+            self.form_factor,
+            payload,
+            self.clipboard_bridge.as_deref(),
+        )
     }
 
     /// 排空待消费跨窗口拖放事件（非 `Pc2In1` 形态恒空；`PENDING-HARDWARE-OHOS`）。
@@ -628,7 +753,13 @@ impl Surface for HarmonyosSurface {
             spec.width,
             spec.height,
             pending.addr() as u64,
-            ffi::probe_vulkan_ohos_surface,
+            |ptr| {
+                #[cfg(test)]
+                if let Some(f) = &self.vulkan_probe_override {
+                    return f(ptr);
+                }
+                ffi::probe_vulkan_ohos_surface(ptr)
+            },
         )?;
         adapter.on_surface_shown()?;
         let id = self.core.insert_window(pending, spec, true);
@@ -638,6 +769,13 @@ impl Surface for HarmonyosSurface {
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
+        use crate::VsyncDriver;
+
+        if let Some(ts) = self.vsync_driver_mut().poll_tick_ns() {
+            self.last_vsync_ns = Some(ts);
+        }
+        // Async and guarded by `request_in_flight` in `OhosVsyncDriver`.
+        self.vsync_driver_mut().request_next_tick();
         self.core.drain_events()
     }
 
@@ -684,43 +822,90 @@ impl PresentTarget for HarmonyosSurface {
         self.core.size(window)
     }
 
+    fn supports_scene_direct(&self) -> bool {
+        if !self.scene_direct_backend_ready() {
+            return false;
+        }
+        let mut saw_open = false;
+        let all_vulkan = self.adapters.iter().all(|(id, adapter)| {
+            if !self.core.is_open(WindowId(*id)) {
+                return true;
+            }
+            saw_open = true;
+            adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
+        });
+        saw_open && all_vulkan
+    }
+
     fn present_frame(
         &mut self,
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
-        let (pixels, damage) = match frame {
-            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
-            PresentFrame::SceneDirect { .. } => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: "platform.harmonyos".to_owned(),
-                    reason: "HarmonyosSurface does not support SceneDirect".to_owned(),
-                });
-            }
-        };
         let native_window = self.core.open_handle(window, "鸿蒙")?;
+        #[cfg(test)]
+        let probe_override = self.vulkan_probe_override.as_ref();
+        #[cfg(test)]
+        let present_override = self.scene_direct_override.as_ref();
         let adapter =
             self.adapters
                 .get_mut(&window.0)
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: format!("鸿蒙 窗口 {window:?} 缺少表面适配器"),
                 })?;
-        let (plan_damage, clamped): (Vec<forma_kernel::Rect>, Vec<NativeRegionRect>) =
-            if damage.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let sanitized = sanitize_damage_region(&damage, pixels.width, pixels.height);
-                let logical = sanitized
-                    .iter()
-                    .map(|r| forma_kernel::Rect {
-                        x: r.x as f32,
-                        y: r.y as f32,
-                        width: r.w as f32,
-                        height: r.h as f32,
-                    })
-                    .collect();
-                (logical, sanitized)
-            };
+        let probe_fn = |ptr: u64| {
+            #[cfg(test)]
+            if let Some(f) = probe_override {
+                return f(ptr);
+            }
+            ffi::probe_vulkan_ohos_surface(ptr)
+        };
+        let (pixels, damage) = match frame {
+            PresentFrame::SceneDirect {
+                scene,
+                damage,
+                viewport,
+                scale_factor,
+            } => {
+                let (phys_w, phys_h) = checked_scene_direct_size(viewport, scale_factor)?;
+                let (plan_damage, _) = sanitize_damage_pair(&damage, phys_w, phys_h);
+                let present_fn = |ptr: u64, decision: &PresentDecision| {
+                    #[cfg(test)]
+                    if let Some(f) = present_override {
+                        return f(
+                            native_window,
+                            &scene,
+                            decision,
+                            (phys_w, phys_h),
+                            scale_factor,
+                        );
+                    }
+                    let _ = ptr;
+                    ffi::present_vulkan_scene_direct(
+                        native_window,
+                        &scene,
+                        decision,
+                        (phys_w, phys_h),
+                        scale_factor,
+                    )
+                };
+                return adapter.dispatch_scene_direct_with(
+                    native_window.addr() as u64,
+                    (phys_w, phys_h),
+                    &plan_damage,
+                    probe_fn,
+                    present_fn,
+                );
+            }
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+        };
+        if adapter.holder().can_present()
+            && adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
+            && let Err(err) = probe_fn(native_window.addr() as u64)
+        {
+            adapter.fallback_to_cpu(err.to_string());
+        }
+        let (plan_damage, clamped) = sanitize_damage_pair(&damage, pixels.width, pixels.height);
         let decision = adapter.plan_present((pixels.width, pixels.height), &plan_damage);
         let flush_damage = match decision {
             PresentDecision::Skip => return Ok(PresentOutcome::SkippedStatic),
@@ -732,13 +917,6 @@ impl PresentTarget for HarmonyosSurface {
                 Some(clamped.as_slice())
             }
         };
-        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect) {
-            let reason = match ffi::probe_vulkan_ohos_surface(native_window.addr() as u64) {
-                Err(err) => err.to_string(),
-                Ok(()) => "forma-render lacks OhosNativeWindow wgpu swapchain; CpuPixels present uses NativeWindowCpu".to_owned(),
-            };
-            adapter.fallback_to_cpu(reason);
-        }
         let stats = ffi::flush_frame(native_window, &pixels, flush_damage, FENCE_WAIT_TIMEOUT_MS)?;
         if stats.skipped {
             Ok(PresentOutcome::SkippedStatic)
@@ -889,6 +1067,11 @@ mod tests {
             ),
             Err(FormaError::CapabilityDenied { .. })
         ));
+        assert_eq!(
+            surface.present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert!(surface.adapter().last_vulkan_error().is_some());
 
         surface.resize(800, 400);
         assert!(matches!(
@@ -1284,5 +1467,202 @@ mod tests {
                 Err(FormaError::CapabilityDenied { ref extension, .. }) if extension == "cursor"
             ));
         }
+    }
+
+    fn test_scene_direct_frame(viewport: Size<f32>, scale_factor: f32) -> PresentFrame {
+        PresentFrame::SceneDirect {
+            scene: Arc::new(RecordedSceneFrame {
+                frame_index: 0,
+                items: Vec::new(),
+            }),
+            damage: Vec::new(),
+            viewport,
+            scale_factor,
+        }
+    }
+
+    #[test]
+    fn harmonyos_surface_scene_direct_ok_with_injected_vulkan_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let present_calls = Arc::new(AtomicUsize::new(0));
+        let probe_counter = Arc::clone(&probe_calls);
+        let present_counter = Arc::clone(&present_calls);
+
+        let mut surface = HarmonyosSurface::new();
+        surface.set_vulkan_hooks(
+            Some(Arc::new(move |_| {
+                probe_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            Some(Arc::new(move |_, _, _, _, _| {
+                present_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(PresentOutcome::PresentedFull)
+            })),
+        );
+        surface.attach_window(dummy_window()).unwrap();
+        let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert!(surface.supports_scene_direct());
+
+        let outcome = surface
+            .present_frame(
+                id,
+                test_scene_direct_frame(
+                    Size {
+                        width: 400.0,
+                        height: 800.0,
+                    },
+                    1.0,
+                ),
+            )
+            .unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(present_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(surface.present_path(), Some(OhosPresentPath::VulkanDirect));
+    }
+
+    #[test]
+    fn harmonyos_surface_scene_direct_unavailable_and_context_loss_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let present_calls = Arc::new(AtomicUsize::new(0));
+        let present_counter = Arc::clone(&present_calls);
+
+        let mut unavailable = HarmonyosSurface::new();
+        unavailable.set_vulkan_hooks(
+            Some(Arc::new(|_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "VK_OHOS_surface missing".to_owned(),
+                })
+            })),
+            Some(Arc::new(move |_, _, _, _, _| {
+                present_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(PresentOutcome::PresentedFull)
+            })),
+        );
+        unavailable.attach_window(dummy_window()).unwrap();
+        let id = unavailable
+            .open(&WindowSpec::new("ohos", 400, 800))
+            .unwrap();
+        assert_eq!(
+            unavailable.present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert!(!unavailable.supports_scene_direct());
+        let err = unavailable
+            .present_frame(
+                id,
+                test_scene_direct_frame(
+                    Size {
+                        width: 400.0,
+                        height: 800.0,
+                    },
+                    1.0,
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied { ref reason, .. } if reason.contains("VK_OHOS_surface missing")
+        ));
+        assert_eq!(present_calls.load(Ordering::SeqCst), 0);
+
+        let mut lost = HarmonyosSurface::new();
+        lost.set_vulkan_hooks(
+            Some(Arc::new(|_| Ok(()))),
+            Some(Arc::new(|_, _, _, _, _| {
+                Err(FormaError::InvalidOperation {
+                    reason: "VK_ERROR_DEVICE_LOST".to_owned(),
+                })
+            })),
+        );
+        lost.attach_window(dummy_window()).unwrap();
+        let lost_id = lost.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
+        assert!(lost.supports_scene_direct());
+        let err = lost
+            .present_frame(
+                lost_id,
+                test_scene_direct_frame(
+                    Size {
+                        width: 400.0,
+                        height: 800.0,
+                    },
+                    1.0,
+                ),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::CapabilityDenied { ref reason, .. } if reason.contains("VK_ERROR_DEVICE_LOST")
+        ));
+        assert_eq!(lost.present_path(), Some(OhosPresentPath::NativeWindowCpu));
+        assert!(!lost.supports_scene_direct());
+    }
+
+    #[test]
+    fn harmonyos_surface_scene_direct_rejects_bad_viewport_and_closed_window() {
+        let mut surface = HarmonyosSurface::new();
+        surface.set_vulkan_hooks(
+            Some(Arc::new(|_| Ok(()))),
+            Some(Arc::new(|_, _, _, _, _| Ok(PresentOutcome::PresentedFull))),
+        );
+        surface.attach_window(dummy_window()).unwrap();
+        let id = surface.open(&WindowSpec::new("ohos", 400, 800)).unwrap();
+
+        for (viewport, scale_factor) in [
+            (
+                Size {
+                    width: f32::NAN,
+                    height: 800.0,
+                },
+                1.0,
+            ),
+            (
+                Size {
+                    width: 0.1,
+                    height: 800.0,
+                },
+                1.0,
+            ),
+            (
+                Size {
+                    width: 400.0,
+                    height: 800.0,
+                },
+                0.0,
+            ),
+        ] {
+            assert!(matches!(
+                surface.present_frame(id, test_scene_direct_frame(viewport, scale_factor)),
+                Err(FormaError::InvalidOperation { .. })
+            ));
+        }
+        assert_eq!(surface.present_path(), Some(OhosPresentPath::VulkanDirect));
+
+        surface.close(id).unwrap();
+        assert!(matches!(
+            surface.present_frame(
+                id,
+                test_scene_direct_frame(
+                    Size {
+                        width: 400.0,
+                        height: 800.0,
+                    },
+                    1.0,
+                ),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn surface_poll_drives_vsync_driver_mut_without_blocking() {
+        let mut surface = HarmonyosSurface::new();
+        let _ = surface.poll();
+        let ts = surface.last_vsync_ns();
+        assert!(ts.is_none_or(|v| v > 0));
     }
 }

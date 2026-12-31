@@ -41,16 +41,18 @@ pub use command::{
     CommandContext, CommandHandler, CommandOutcome, CommandRegistry, CommandSpec, PayloadValue,
 };
 pub use compute::{
-    CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
-    TaskPriority,
+    CancellationToken, CommitReport, ComputeBridge, ComputeCapabilityStatus, ComputeEvent,
+    ComputePool, JobHandle, JobId, JobStatus, TaskPriority, WebComputeCapabilities,
+    WorkerComputePool, WorkerTaskRequest, WorkerTaskResponse, WorkerTransport,
+    check_shared_memory_ready,
 };
 #[cfg(target_arch = "wasm32")]
 pub use engine::set_monotonic_clock_ns;
 pub use engine::{
     AxAction, EngineInput, ExtendedEngineInput, FocusedTextGeometry, FrameEngine, HostDiagnostics,
     ImeCursorRect, ImeHitTestSnapshot, MemoryWatermark, OverlayEntry, OverlayKind,
-    PointerHitTarget, TableCounts, TelemetryClock, TickReport, parse_key_name,
-    resolve_effective_root_insets,
+    PointerHitTarget, TableCounts, TelemetryClock, TickReport, parse_key_name, query_system_locale,
+    register_system_locale_provider, resolve_effective_root_insets,
 };
 pub use forma_design::{
     BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, Platform,
@@ -73,14 +75,15 @@ pub use input::{
     GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
 };
 pub use ir::{
-    DragCommand, ModifierMode, OverlayCommand, UiCommand, UiCommandExecutor, UiEvent, decode_batch,
-    decode_events, encode_batch, encode_events,
+    DragCommand, FuicReloadReport, ModifierMode, OverlayCommand, UiCommand, UiCommandExecutor,
+    UiEvent, decode_batch, decode_events, encode_batch, encode_events,
 };
 pub use ir_schema::{
-    CommandNodeId, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS,
-    LAYOUT_JUSTIFY_DISCRIMINANTS, LayoutAlign, LayoutDirection, LayoutJustify, decode_layout_align,
-    decode_layout_direction, decode_layout_justify, encode_layout_align, encode_layout_direction,
-    encode_layout_justify,
+    CommandNodeId, GRID_AUTO_FLOW_DISCRIMINANTS, GridAutoFlowMode, GridSpec, GridTrack,
+    LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS,
+    LayoutAlign, LayoutDirection, LayoutJustify, MAX_GRID_TRACKS, decode_grid_auto_flow,
+    decode_layout_align, decode_layout_direction, decode_layout_justify, encode_grid_auto_flow,
+    encode_layout_align, encode_layout_direction, encode_layout_justify,
 };
 pub use modifier::{
     BorderSpec, CallbackEvent, CallbackId, ColorSpec, EnvOverride, FoldedNode, Insets, Modifier,

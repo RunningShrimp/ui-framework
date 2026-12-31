@@ -99,6 +99,86 @@ pub enum OhosImeAction {
     UpdateCursorRect(ImeCursorRect),
 }
 
+/// Validated ABI v3 IME commit/composing payload (UTF-8 byte offsets, `SPEC-V5-02-R1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OhosImeCommitV3 {
+    /// Valid UTF-8 text (empty allowed for clearing composing state).
+    pub text: String,
+    /// Caret UTF-8 byte offset within `text` (`-1` normalizes to `text.len()`).
+    pub cursor_byte: usize,
+    /// Optional composing byte interval `[start, end)` (`(-1, -1)` normalizes to `None`).
+    pub composing: Option<(usize, usize)>,
+}
+
+/// Validates cursor and composing byte offsets against `text` UTF-8 char boundaries.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `cursor < -1`, `cursor > text.len()`,
+/// non-char-boundary offset, mixed `-1` sentinel on composing range, `start > end`,
+/// or `end > text.len()`.
+pub fn validate_ime_commit_v3(
+    text: &str,
+    cursor: i32,
+    composing_start: i32,
+    composing_end: i32,
+) -> Result<OhosImeCommitV3, FormaError> {
+    let len = text.len();
+    let cursor_byte = if cursor == -1 {
+        len
+    } else if cursor < -1 {
+        return Err(invalid_ime_a11y(format!(
+            "IME commit v3 cursor={cursor} must be >= -1"
+        )));
+    } else {
+        let offset = usize::try_from(cursor)
+            .map_err(|_| invalid_ime_a11y(format!("IME commit v3 cursor={cursor} overflow")))?;
+        if offset > len || !text.is_char_boundary(offset) {
+            return Err(invalid_ime_a11y(format!(
+                "IME commit v3 cursor={offset} is out of range or not a UTF-8 char boundary (len={len})"
+            )));
+        }
+        offset
+    };
+
+    let composing = match (composing_start, composing_end) {
+        (-1, -1) => None,
+        (-1, _) | (_, -1) => {
+            return Err(invalid_ime_a11y(
+                "IME commit v3 composing sentinels must both be -1",
+            ));
+        }
+        (s, e) if s < -1 || e < -1 => {
+            return Err(invalid_ime_a11y(format!(
+                "IME commit v3 composing range ({s}, {e}) must be >= -1"
+            )));
+        }
+        (s, e) => {
+            let start = usize::try_from(s).map_err(|_| {
+                invalid_ime_a11y(format!("IME commit v3 composing_start={s} overflow"))
+            })?;
+            let end = usize::try_from(e).map_err(|_| {
+                invalid_ime_a11y(format!("IME commit v3 composing_end={e} overflow"))
+            })?;
+            if start > end
+                || end > len
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+            {
+                return Err(invalid_ime_a11y(format!(
+                    "IME commit v3 composing range ({start}, {end}) is invalid for len={len}"
+                )));
+            }
+            Some((start, end))
+        }
+    };
+
+    Ok(OhosImeCommitV3 {
+        text: text.to_owned(),
+        cursor_byte,
+        composing,
+    })
+}
+
 /// 将 `OH_InputMethod` 事件映射为平台无关动作。
 ///
 /// # Errors
@@ -348,9 +428,8 @@ pub fn map_ohos_a11y_action(
 /// 投射给 `ArkUI_AccessibilityElementInfo` 的无障碍节点快照。
 ///
 /// NOTE: `harmonyos/ffi.rs` currently writes the 6 existing `libace_ndk.z.so` API 26 setters;
-/// `live_region`, `relations`, `agent_actions`, and extended state bits (`0..=13`) are retained
-/// here in Rust and flagged `NEEDS-ABI-V3` for future ArkTS push/callback C-ABI exports
-/// (`FORMA_OHOS_ABI_VERSION` remains frozen at `2`).
+/// C-ABI v3 exports `live_region`, `relations`, `agent_actions`, and state bits `0..=13` via
+/// `forma_ohos_session_get_ax_snapshot_v3` while API 26 native setters stay scoped to `libace_ndk.z.so`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OhosA11yElement {
     /// 与 AccessKit v4 一致的打包节点 ID(`index << 32 | generation`)。
@@ -788,5 +867,51 @@ mod tests {
         assert!(scale_a11y_rect_to_px([0.0, 0.0, -1.0, 10.0], 2.0).is_err());
         assert!(scale_a11y_rect_to_px([f32::NAN, 0.0, 10.0, 10.0], 2.0).is_err());
         assert!(scale_a11y_rect_to_px([1e12, 0.0, 10.0, 10.0], 2.0).is_err());
+    }
+
+    #[test]
+    fn ime_commit_v3_validates_byte_boundaries_and_sentinels() {
+        let ok_default = validate_ime_commit_v3("你好", -1, -1, -1).unwrap();
+        assert_eq!(
+            ok_default,
+            OhosImeCommitV3 {
+                text: "你好".to_owned(),
+                cursor_byte: 6,
+                composing: None,
+            }
+        );
+
+        let ok_empty_clear = validate_ime_commit_v3("", 0, 0, 0).unwrap();
+        assert_eq!(
+            ok_empty_clear,
+            OhosImeCommitV3 {
+                text: String::new(),
+                cursor_byte: 0,
+                composing: Some((0, 0)),
+            }
+        );
+
+        for valid_byte in [0, 3, 6] {
+            let parsed = validate_ime_commit_v3("你好", valid_byte, 0, valid_byte).unwrap();
+            assert_eq!(parsed.cursor_byte, valid_byte as usize);
+            assert_eq!(parsed.composing, Some((0, valid_byte as usize)));
+        }
+
+        // Reject mid-character CJK byte offsets.
+        for mid in [1, 2, 4, 5] {
+            assert!(validate_ime_commit_v3("你好", mid, -1, -1).is_err());
+            assert!(validate_ime_commit_v3("你好", 0, mid, 6).is_err());
+            assert!(validate_ime_commit_v3("你好", 0, 0, mid).is_err());
+        }
+
+        // Reject mixed -1 sentinels, reversed ranges, and out-of-bounds offsets.
+        assert!(validate_ime_commit_v3("你好", 0, -1, 0).is_err());
+        assert!(validate_ime_commit_v3("你好", 0, 0, -1).is_err());
+        assert!(validate_ime_commit_v3("你好", 0, 6, 3).is_err());
+        assert!(validate_ime_commit_v3("你好", -2, -1, -1).is_err());
+        assert!(validate_ime_commit_v3("你好", 7, -1, -1).is_err());
+        assert!(validate_ime_commit_v3("你好", 0, -2, 0).is_err());
+        assert!(validate_ime_commit_v3("你好", 0, 0, -2).is_err());
+        assert!(validate_ime_commit_v3("你好", 0, 0, 7).is_err());
     }
 }

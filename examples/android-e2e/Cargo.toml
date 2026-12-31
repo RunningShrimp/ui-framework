@@ -27,7 +27,7 @@ forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-platform = { path = "../../crates/forma-platform", default-features = false, features = ["cpu", "system-fonts"] }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false, features = ["system-fonts"] }
-forma-workbench = { path = "../forma-workbench", default-features = false, features = ["embedded-latin-font", "system-fonts", "full-showcase"] }
+forma-workbench = { path = "../forma-workbench", default-features = false, features = ["embedded-latin-font", "system-fonts", "full-showcase", "json-export"] }
 
 [lints]
 workspace = true

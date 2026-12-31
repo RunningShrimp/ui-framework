@@ -32,6 +32,7 @@
     FUEV_HEADER_LEN,
     ALL_AX_STATES_MASK,
     MAX_WHEN_STATE_DEPTH,
+    MAX_GRID_TRACKS,
     MIN_EVT_BYTES,
     CMD_TAG,
     EVENT_TAG,
@@ -403,6 +404,52 @@
     }
   }
 
+  function encodeGridTracks(w, tracks, label) {
+    if (!Array.isArray(tracks)) {
+      throw new TypeError(label + " must be an array");
+    }
+    if (tracks.length > MAX_GRID_TRACKS) {
+      throw new RangeError(
+        label + " len " + tracks.length + " exceeds MAX_GRID_TRACKS (" + MAX_GRID_TRACKS + ")"
+      );
+    }
+    w.u16(tracks.length);
+    for (let i = 0; i < tracks.length; i += 1) {
+      const t = tracks[i];
+      if (!t || typeof t !== "object" || typeof t.kind !== "string") {
+        throw new TypeError(label + "[" + i + "] must be a GridTrack object");
+      }
+      if (t.kind === "Px") {
+        w.u8(0);
+        w.f32(requireNonNegFinite(t.value, "grid.track.px"));
+      } else if (t.kind === "Percent") {
+        w.u8(1);
+        w.f32(requireNonNegFinite(t.value, "grid.track.percent"));
+      } else if (t.kind === "Fr") {
+        w.u8(2);
+        w.f32(requireNonNegFinite(t.value, "grid.track.fr"));
+      } else if (t.kind === "Auto") {
+        w.u8(3);
+      } else if (t.kind === "MinContent") {
+        w.u8(4);
+      } else if (t.kind === "MaxContent") {
+        w.u8(5);
+      } else {
+        throw new RangeError("invalid GridTrack kind '" + t.kind + "'");
+      }
+    }
+  }
+
+  function encodeGridSpec(w, op) {
+    const autoFlow = requireU8(op.autoFlow == null ? 0 : op.autoFlow, "grid.autoFlow");
+    if (autoFlow > 3) {
+      throw new RangeError("invalid GridAutoFlow discriminant " + autoFlow);
+    }
+    w.u8(autoFlow);
+    encodeGridTracks(w, op.columns || [], "grid.columns");
+    encodeGridTracks(w, op.rows || [], "grid.rows");
+  }
+
   function encodeModifierOp(w, op, depth) {
     if (!op || typeof op !== "object") {
       throw new TypeError("ModifierOp must be an object");
@@ -485,6 +532,10 @@
       case "ContentClamp":
         w.u8(MODIFIER_OP.ContentClamp);
         w.u16(requireU16(op.maxCh, "content_clamp.max_ch"));
+        break;
+      case "Grid":
+        w.u8(MODIFIER_OP.Grid);
+        encodeGridSpec(w, op);
         break;
       case "Background":
         w.u8(MODIFIER_OP.Background);

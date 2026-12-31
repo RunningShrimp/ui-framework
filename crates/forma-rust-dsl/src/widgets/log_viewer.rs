@@ -1,7 +1,9 @@
 //! 虚拟化日志查看器(复用 [`VirtualList`] 持久化内核, `SPEC-V2-03-AC8`):
 //! `LogLevel`、`LogEntry`、`LogViewer`。
 
-use forma_design::{VirtualAnchor, VirtualWindowState};
+use std::sync::Arc;
+
+use forma_design::{RecycledSlot, VirtualAnchor, VirtualWindowState};
 use forma_kernel::{ColorRole, NodeId, Role};
 use forma_runtime::FrameEngine;
 
@@ -102,6 +104,8 @@ pub struct LogViewer {
     pub viewport_height: f32,
     /// 估算单行高度(dp)。
     pub row_height: f32,
+    /// 可选每条日志的实测高度(空切片保持等高快路径)。
+    pub entry_heights: Arc<[f32]>,
     /// 当前滚动偏移(dp;非贴底模式下生效)。
     pub scroll_offset: f32,
     /// 是否启用底部粘滞尾随模式。
@@ -121,15 +125,23 @@ impl LogViewer {
             search_query: String::new(),
             viewport_height: 180.0,
             row_height: 24.0,
+            entry_heights: Arc::from([]),
             scroll_offset: 0.0,
             sticky_bottom: true,
             jump_latest_action: None,
         }
     }
-    /// 设置滚动偏移(dp)。
+    /// 设置滚动偏移(dp;`NaN`/`-Inf`/`<0` 归零,`+Inf` 在高度同步后滚到底部)。
     #[must_use]
     pub fn scroll_offset(mut self, offset: f32) -> Self {
-        self.scroll_offset = offset.max(0.0);
+        self.scroll_offset = VirtualList::sanitize_initial_scroll(offset);
+        self
+    }
+    /// 设置变高日志条目的实测高度序列(空序列保持等高快路径)。
+    #[must_use]
+    pub fn entry_heights(mut self, heights: impl IntoIterator<Item = f32>) -> Self {
+        let collected: Vec<f32> = heights.into_iter().collect();
+        self.entry_heights = Arc::from(collected);
         self
     }
     /// 设置最小显示级别。
@@ -174,24 +186,73 @@ impl LogViewer {
     pub fn sync_count(engine: &mut FrameEngine, list_node: NodeId, count: usize) -> Option<bool> {
         VirtualList::set_item_count(engine, list_node, count)
     }
+    /// 更新指定日志条目实测高度并返回新的总高度(dp)。
+    pub fn record_entry_height(
+        engine: &mut FrameEngine,
+        list_node: NodeId,
+        index: usize,
+        height: f32,
+    ) -> Option<f32> {
+        VirtualList::record_height(engine, list_node, index, height)
+    }
+    /// 读取持久化钳制后的粘滞表头 Y 偏移(dp)。
+    pub fn sticky_header_offset(engine: &FrameEngine, list_node: NodeId) -> Option<f32> {
+        VirtualList::sticky_header_y(engine, list_node)
+    }
+    /// 清理已释放槽位并协调日志列表回收槽位。
+    pub fn reconcile_slots(
+        engine: &mut FrameEngine,
+        list_node: NodeId,
+        alloc_node: impl FnMut(usize) -> NodeId,
+    ) -> Option<Vec<RecycledSlot>> {
+        VirtualList::reconcile_slots_with(engine, list_node, alloc_node)
+    }
     /// 过滤后的条目列表。
     #[must_use]
     pub fn filtered_entries(&self) -> Vec<&LogEntry> {
+        self.filtered_with_heights().0
+    }
+    fn filtered_with_heights(&self) -> (Vec<&LogEntry>, Arc<[f32]>) {
         let q = self.search_query.trim().to_ascii_lowercase();
-        self.entries
-            .iter()
-            .filter(|e| e.level >= self.min_level)
-            .filter(|e| {
-                q.is_empty()
-                    || e.message.to_ascii_lowercase().contains(&q)
-                    || e.source.to_ascii_lowercase().contains(&q)
-            })
-            .collect()
+        let has_heights = !self.entry_heights.is_empty();
+        let mut out = Vec::new();
+        let mut heights = if has_heights {
+            Vec::with_capacity(self.entries.len())
+        } else {
+            Vec::new()
+        };
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.level < self.min_level {
+                continue;
+            }
+            if !(q.is_empty()
+                || e.message.to_ascii_lowercase().contains(&q)
+                || e.source.to_ascii_lowercase().contains(&q))
+            {
+                continue;
+            }
+            out.push(e);
+            if has_heights {
+                heights.push(
+                    self.entry_heights
+                        .get(idx)
+                        .copied()
+                        .filter(|h| h.is_finite() && *h > 0.0)
+                        .unwrap_or(self.row_height),
+                );
+            }
+        }
+        let heights_arc: Arc<[f32]> = if has_heights {
+            Arc::from(heights)
+        } else {
+            Arc::from([])
+        };
+        (out, heights_arc)
     }
     /// 展开为 `Role::List` 虚拟化日志容器(含 `top_spacer`/`bottom_spacer` 与 `"Jump to latest"` 按钮)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let filtered = self.filtered_entries();
+        let (filtered, filtered_heights) = self.filtered_with_heights();
         let anchor = if self.sticky_bottom {
             VirtualAnchor::BottomSticky
         } else {
@@ -201,8 +262,9 @@ impl LogViewer {
             VirtualWindowState::new(filtered.len(), self.row_height, self.viewport_height)
                 .with_anchor(anchor)
                 .with_overscan(1);
-        if !self.sticky_bottom && self.scroll_offset > 0.0 {
-            window.set_scroll_offset(self.scroll_offset);
+        VirtualList::sync_heights(&mut window, &filtered_heights);
+        if !self.sticky_bottom {
+            VirtualList::apply_initial_scroll(&mut window, self.scroll_offset);
         }
         let range = window.window();
         let (start, end, top_spacer, bottom_spacer) =
@@ -271,19 +333,31 @@ impl LogViewer {
             self.viewport_height,
             anchor,
             1,
+            if self.sticky_bottom {
+                f32::INFINITY
+            } else {
+                self.scroll_offset
+            },
+            filtered_heights,
+            Some(self.row_height),
         ));
         list = VirtualList::push_spacer(list, "top-spacer", "TopSpacer", top_spacer, true);
         let visible = filtered.get(start..end).unwrap_or(&[]);
         if visible.is_empty() {
-            list =
-                list.push(Text::caption("No matching log lines").color_role(ColorRole::TextMuted));
+            list = list.push(
+                Text::caption("No matching log lines")
+                    .color_role(ColorRole::TextMuted)
+                    .key("empty-state"),
+            );
         } else {
-            for entry in visible {
+            for (offset, entry) in visible.iter().enumerate() {
+                let row_idx = start + offset;
                 list = list.push(
                     Element::new(
                         Role::ListItem,
                         format!("{} {} {}", entry.level.label(), entry.source, entry.message),
                     )
+                    .key(format!("log-{row_idx}"))
                     .direction(Direction::Row)
                     .align(Align::Center)
                     .with_gap(8.0)
@@ -389,6 +463,106 @@ mod tests {
         assert_eq!(
             LogViewer::sync_count(&mut engine, list_node, 1150),
             Some(true)
+        );
+        unmount(&mut engine, mounted).unwrap();
+        assert_eq!(engine.table_counts().state_store_entries, 0);
+    }
+
+    #[test]
+    fn log_viewer_variable_heights_and_scroll_boundaries() {
+        use crate::widgets::VIRTUAL_WINDOW_STATE_KEY;
+
+        let entries: Vec<LogEntry> = (0..10)
+            .map(|i| LogEntry::new("12:00:00", LogLevel::Info, "core", format!("line #{i}")))
+            .collect();
+        let heights = vec![20.0, 60.0, 30.0, 80.0, 24.0, 50.0, 20.0, 40.0, 36.0, 40.0];
+        let total: f32 = heights.iter().sum();
+
+        for offset in [
+            -100.0,
+            999_999.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+        ] {
+            let mut engine = FrameEngine::new(Size {
+                width: 640.0,
+                height: 400.0,
+            });
+            let viewer = LogViewer::new("VarLogs", entries.clone())
+                .entry_heights(heights.clone())
+                .viewport_height(100.0)
+                .sticky_bottom(false)
+                .scroll_offset(offset);
+            let el = viewer.to_element();
+            let View::Element(ref list_el) = el.children[1] else {
+                panic!("expected list element");
+            };
+            assert!(
+                list_el.children.iter().all(|c| c.key_ref().is_some()),
+                "all LogViewer list children must be keyed"
+            );
+            let mounted = mount(&mut engine, None, &View::Element(el)).unwrap();
+            sync_semantics(&mut engine, &mounted.semantics).unwrap();
+            let list_node = mounted
+                .semantics
+                .iter()
+                .find(|s| s.role == Role::List)
+                .unwrap()
+                .node;
+            let st = engine
+                .state_store()
+                .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+                .unwrap();
+            assert!((st.total_height() - total).abs() < 0.01);
+            if offset == f32::INFINITY || offset > total {
+                assert!(
+                    (st.scroll_offset() - (total - 100.0)).abs() < 0.01,
+                    "offset={offset} expected max scroll {}, got {}",
+                    total - 100.0,
+                    st.scroll_offset()
+                );
+            } else {
+                assert_eq!(st.scroll_offset(), 0.0);
+            }
+            assert!(LogViewer::record_entry_height(&mut engine, list_node, 0, 44.0).is_some());
+            assert!(LogViewer::sticky_header_offset(&engine, list_node).is_some());
+            unmount(&mut engine, mounted).unwrap();
+            assert_eq!(engine.table_counts().state_store_entries, 0);
+        }
+
+        // Empty filtered set stays keyed and safe.
+        let mut engine = FrameEngine::new(Size {
+            width: 640.0,
+            height: 400.0,
+        });
+        let empty = LogViewer::new("EmptyLogs", entries)
+            .search("does-not-match")
+            .entry_heights(heights)
+            .viewport_height(100.0);
+        let el = empty.to_element();
+        let View::Element(ref list_el) = el.children[1] else {
+            panic!("expected list element");
+        };
+        assert!(
+            list_el
+                .children
+                .iter()
+                .any(|c| c.key_ref() == Some("empty-state"))
+        );
+        let mounted = mount(&mut engine, None, &View::Element(el)).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        let list_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::List)
+            .unwrap()
+            .node;
+        assert_eq!(LogViewer::sync_count(&mut engine, list_node, 0), Some(true));
+        assert!(
+            LogViewer::reconcile_slots(&mut engine, list_node, |_| list_node)
+                .unwrap()
+                .is_empty()
         );
         unmount(&mut engine, mounted).unwrap();
         assert_eq!(engine.table_counts().state_store_entries, 0);

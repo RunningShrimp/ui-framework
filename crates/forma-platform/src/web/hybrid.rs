@@ -4,9 +4,11 @@
 //! while preserving exact rounded corners on unclipped corners (avoiding `clip-path: inset(...) round ...`,
 //! which incorrectly rounds the clipped edge). Zero `unsafe`; inherits `#![deny(missing_docs)]`.
 
+#[cfg(any(target_arch = "wasm32", test))]
+use forma_kernel::NativeViewId;
+use forma_kernel::NativeViewSlot;
 #[cfg(target_arch = "wasm32")]
 use forma_kernel::{FormaError, HybridSurfaceHost, validate_native_view_slot};
-use forma_kernel::{NativeViewId, NativeViewSlot};
 
 use crate::hybrid::resolve_native_geometry;
 

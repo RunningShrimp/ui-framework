@@ -12,6 +12,7 @@ import type {
   AxStateName,
   ColorRoleName,
   FormaIRConstants,
+  GridAutoFlowName,
   IconIdName,
   KeyName,
   LayoutAlignName,
@@ -32,6 +33,7 @@ export type {
   AxStateName,
   ColorRoleName,
   FormaIRConstants,
+  GridAutoFlowName,
   IconIdName,
   KeyName,
   LayoutAlignName,
@@ -68,6 +70,14 @@ export type SizeSpec =
   | { readonly kind: "Fixed"; readonly value: number }
   | { readonly kind: "Percent"; readonly value: number }
   | { readonly kind: "Auto" };
+
+export type GridTrack =
+  | { readonly kind: "Px"; readonly value: number }
+  | { readonly kind: "Percent"; readonly value: number }
+  | { readonly kind: "Fr"; readonly value: number }
+  | { readonly kind: "Auto" }
+  | { readonly kind: "MinContent" }
+  | { readonly kind: "MaxContent" };
 
 export type ColorSpec =
   | { readonly kind: "Literal"; readonly rgba: Rgba8 }
@@ -191,6 +201,12 @@ export type ModifierOp =
   | { readonly op: "Scroll"; readonly axis: number; readonly offset?: number | null }
   | { readonly op: "ZIndex"; readonly value: number }
   | { readonly op: "ContentClamp"; readonly maxCh: number }
+  | {
+      readonly op: "Grid";
+      readonly columns: ReadonlyArray<GridTrack>;
+      readonly rows: ReadonlyArray<GridTrack>;
+      readonly autoFlow: number;
+    }
   | { readonly op: "Background"; readonly value: ColorSpec }
   | { readonly op: "Foreground"; readonly value: ColorSpec }
   | { readonly op: "Surface"; readonly value: number }
