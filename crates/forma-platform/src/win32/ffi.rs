@@ -21,12 +21,14 @@ use forma_kernel::{
 };
 use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
-    BOOL, CloseHandle, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
-    ERROR_BROKEN_PIPE, ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS,
-    FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE,
-    S_FALSE, S_OK, SetLastError, SysAllocString, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+    BOOL, CloseHandle, DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP,
+    DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+    E_OUTOFMEMORY, E_POINTER, ERROR_BROKEN_PIPE, ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED,
+    ERROR_SUCCESS, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, GlobalFree, HANDLE,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, LocalFree, OLE_E_ADVISENOTSUPPORTED, POINT,
+    POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetLastError, SysAllocString, VARIANT_FALSE,
+    VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -50,8 +52,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     WriteFile,
 };
 use windows_sys::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, STGMEDIUM,
-    STGMEDIUM_0, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT,
+    FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -62,8 +64,9 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{
-    CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT_COPY, OleInitialize, OleUninitialize, RegisterDragDrop,
-    ReleaseStgMedium, RevokeDragDrop, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement,
+    CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT_COPY, DoDragDrop, OleInitialize, OleUninitialize,
+    RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, SafeArrayCreateVector, SafeArrayDestroy,
+    SafeArrayPutElement,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
@@ -6758,76 +6761,32 @@ pub(crate) fn read_clipboard_payload(hwnd: isize) -> Option<ClipboardPayload> {
     }
 }
 
-/// 原子写入 Win32 富剪贴板载荷（所有 `HGLOBAL` 预分配成功后才调用 `OpenClipboard`/`EmptyClipboard`）。
-pub(crate) fn write_clipboard_payload(
-    hwnd: isize,
+fn encode_clipboard_payload_formats(
     payload: &ClipboardPayload,
-    authorized: bool,
-) -> Result<(), FormaError> {
-    crate::guard_clipboard_payload_write(authorized, payload)?;
-    let mut staged: Vec<(u32, *mut core::ffi::c_void)> = Vec::new();
-    let free_staged = |items: &mut Vec<(u32, *mut core::ffi::c_void)>| {
-        for (_, h) in items.drain(..) {
-            // SAFETY: only frees untransferred handles still owned by this function.
-            unsafe {
-                let _ = GlobalFree(h);
-            }
-        }
-    };
-
+) -> Result<Vec<(u32, Vec<u8>)>, FormaError> {
+    let mut formats: Vec<(u32, Vec<u8>)> = Vec::new();
     if let Some(text) = payload.plain_text.as_deref() {
         let units = wide(text);
         let mut bytes = Vec::with_capacity(units.len() * 2);
         for u in units {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
-        match alloc_hglobal(&bytes) {
-            Ok(h) => staged.push((CF_UNICODETEXT, h)),
-            Err(e) => {
-                free_staged(&mut staged);
-                return Err(e);
-            }
-        }
+        formats.push((CF_UNICODETEXT, bytes));
     }
     if let Some(html) = payload.html.as_deref() {
         let cf_html = register_html_format();
         if cf_html == 0 {
-            free_staged(&mut staged);
             return Err(FormaError::InvalidOperation {
                 reason: "RegisterClipboardFormatW(HTML Format) failed".to_owned(),
             });
         }
-        let mut bytes = match crate::common::clipboard_codec::encode_cf_html(html) {
-            Ok(b) => b,
-            Err(e) => {
-                free_staged(&mut staged);
-                return Err(e);
-            }
-        };
+        let mut bytes = crate::common::clipboard_codec::encode_cf_html(html)?;
         bytes.push(0);
-        match alloc_hglobal(&bytes) {
-            Ok(h) => staged.push((cf_html, h)),
-            Err(e) => {
-                free_staged(&mut staged);
-                return Err(e);
-            }
-        }
+        formats.push((cf_html, bytes));
     }
     if let Some(img) = payload.image_rgba.as_ref() {
-        let bytes = match crate::common::clipboard_codec::encode_dib_v5(img) {
-            Ok(b) => b,
-            Err(e) => {
-                free_staged(&mut staged);
-                return Err(e);
-            }
-        };
-        match alloc_hglobal(&bytes) {
-            Ok(h) => staged.push((u32::from(CF_DIBV5), h)),
-            Err(e) => {
-                free_staged(&mut staged);
-                return Err(e);
-            }
-        }
+        let bytes = crate::common::clipboard_codec::encode_dib_v5(img)?;
+        formats.push((u32::from(CF_DIBV5), bytes));
     }
     if !payload.file_uris.is_empty() {
         let hdr_len = core::mem::size_of::<DROPFILES>();
@@ -6849,7 +6808,6 @@ pub(crate) fn write_clipboard_payload(
         for uri in &payload.file_uris {
             let Some(path) = crate::common::clipboard_codec::file_uri_to_local_path(uri, true)
             else {
-                free_staged(&mut staged);
                 return Err(FormaError::InvalidOperation {
                     reason: format!("unsupported non-local URI for CF_HDROP: {uri}"),
                 });
@@ -6859,19 +6817,50 @@ pub(crate) fn write_clipboard_payload(
             }
         }
         bytes.extend_from_slice(&0u16.to_le_bytes()); // double-NUL terminator
+        formats.push((u32::from(CF_HDROP), bytes));
+    }
+    Ok(formats)
+}
+
+fn free_staged_hglobals(items: &mut Vec<(u32, *mut core::ffi::c_void)>) {
+    for (_, h) in items.drain(..) {
+        // SAFETY: only frees untransferred handles still owned by this staging buffer.
+        unsafe {
+            let _ = GlobalFree(h);
+        }
+    }
+}
+
+fn stage_clipboard_payload_hglobals(
+    payload: &ClipboardPayload,
+) -> Result<Vec<(u32, *mut core::ffi::c_void)>, FormaError> {
+    let encoded = encode_clipboard_payload_formats(payload)?;
+    let mut staged: Vec<(u32, *mut core::ffi::c_void)> = Vec::with_capacity(encoded.len());
+    for (fmt, bytes) in encoded {
         match alloc_hglobal(&bytes) {
-            Ok(h) => staged.push((u32::from(CF_HDROP), h)),
+            Ok(h) => staged.push((fmt, h)),
             Err(e) => {
-                free_staged(&mut staged);
+                free_staged_hglobals(&mut staged);
                 return Err(e);
             }
         }
     }
+    Ok(staged)
+}
+
+/// 原子写入 Win32 富剪贴板载荷（所有 `HGLOBAL` 预分配成功后才调用 `OpenClipboard`/`EmptyClipboard`）。
+pub(crate) fn write_clipboard_payload(
+    hwnd: isize,
+    payload: &ClipboardPayload,
+    authorized: bool,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(authorized, payload)?;
+    let mut staged = stage_clipboard_payload_hglobals(payload)?;
 
     // SAFETY: all handles are staged prior to OpenClipboard/EmptyClipboard.
     unsafe {
         if OpenClipboard(hwnd as HWND) == 0 {
-            free_staged(&mut staged);
+            free_staged_hglobals(&mut staged);
             return Err(FormaError::InvalidOperation {
                 reason: "OpenClipboard failed".to_owned(),
             });
@@ -6892,6 +6881,700 @@ pub(crate) fn write_clipboard_payload(
         }
     }
     Ok(())
+}
+
+const IID_IDATAOBJECT: GUID = GUID::from_u128(0x0000_010E_0000_0000_C000_0000_0000_0046);
+const IID_IDROPSOURCE: GUID = GUID::from_u128(0x0000_0121_0000_0000_C000_0000_0000_0046);
+const IID_IENUMFORMATETC: GUID = GUID::from_u128(0x0000_0103_0000_0000_C000_0000_0000_0046);
+const MK_LBUTTON_FLAG: u32 = 0x0001;
+
+#[repr(C)]
+struct IEnumFormatEtcVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut OutboundEnumFormatEtc,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut OutboundEnumFormatEtc) -> u32,
+    release: unsafe extern "system" fn(*mut OutboundEnumFormatEtc) -> u32,
+    next: unsafe extern "system" fn(
+        *mut OutboundEnumFormatEtc,
+        u32,
+        *mut FORMATETC,
+        *mut u32,
+    ) -> HRESULT,
+    skip: unsafe extern "system" fn(*mut OutboundEnumFormatEtc, u32) -> HRESULT,
+    reset: unsafe extern "system" fn(*mut OutboundEnumFormatEtc) -> HRESULT,
+    clone_enum: unsafe extern "system" fn(
+        *mut OutboundEnumFormatEtc,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct OutboundEnumFormatEtc {
+    vtbl: *const IEnumFormatEtcVtbl,
+    refs: AtomicU32,
+    formats: Vec<u32>,
+    cursor: Cell<usize>,
+}
+
+static OUTBOUND_ENUM_FORMATETC_VTBL: IEnumFormatEtcVtbl = IEnumFormatEtcVtbl {
+    query_interface: enum_fmt_query_interface,
+    add_ref: enum_fmt_add_ref,
+    release: enum_fmt_release,
+    next: enum_fmt_next,
+    skip: enum_fmt_skip,
+    reset: enum_fmt_reset,
+    clone_enum: enum_fmt_clone,
+};
+
+fn make_formatetc(cf: u32) -> FORMATETC {
+    FORMATETC {
+        cfFormat: cf as u16,
+        ptd: null_mut(),
+        dwAspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL as u32,
+    }
+}
+
+unsafe extern "system" fn enum_fmt_query_interface(
+    this: *mut OutboundEnumFormatEtc,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable per COM contract.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null per COM contract.
+    let iid = unsafe { *riid };
+    if guid_eq(&iid, &IID_IUNKNOWN) || guid_eq(&iid, &IID_IENUMFORMATETC) {
+        // SAFETY: `this` is valid and `ppv` is writable.
+        unsafe {
+            let _ = enum_fmt_add_ref(this);
+            *ppv = this.cast();
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn enum_fmt_add_ref(this: *mut OutboundEnumFormatEtc) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a live `Box<OutboundEnumFormatEtc>` COM object.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn enum_fmt_release(this: *mut OutboundEnumFormatEtc) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: matching refcount decrement with Acquire fence before reclaiming allocation.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: refcount reached 0; sole remaining owner drops the Box.
+        unsafe {
+            drop(Box::from_raw(this));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn enum_fmt_next(
+    this: *mut OutboundEnumFormatEtc,
+    celt: u32,
+    rgelt: *mut FORMATETC,
+    pcelt_fetched: *mut u32,
+) -> HRESULT {
+    if this.is_null() || (celt > 0 && rgelt.is_null()) || (celt > 1 && pcelt_fetched.is_null()) {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a valid live `OutboundEnumFormatEtc`.
+    let obj = unsafe { &*this };
+    let mut fetched = 0u32;
+    let mut idx = obj.cursor.get();
+    while fetched < celt && idx < obj.formats.len() {
+        // SAFETY: caller guarantees `rgelt` holds at least `celt` elements.
+        unsafe {
+            rgelt
+                .add(fetched as usize)
+                .write(make_formatetc(obj.formats[idx]));
+        }
+        idx += 1;
+        fetched += 1;
+    }
+    obj.cursor.set(idx);
+    if !pcelt_fetched.is_null() {
+        // SAFETY: caller provided writable `pcelt_fetched`.
+        unsafe { *pcelt_fetched = fetched };
+    }
+    if fetched == celt { S_OK } else { S_FALSE }
+}
+
+unsafe extern "system" fn enum_fmt_skip(this: *mut OutboundEnumFormatEtc, celt: u32) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a valid live `OutboundEnumFormatEtc`.
+    let obj = unsafe { &*this };
+    let next = obj.cursor.get().saturating_add(celt as usize);
+    if next <= obj.formats.len() {
+        obj.cursor.set(next);
+        S_OK
+    } else {
+        obj.cursor.set(obj.formats.len());
+        S_FALSE
+    }
+}
+
+unsafe extern "system" fn enum_fmt_reset(this: *mut OutboundEnumFormatEtc) -> HRESULT {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a valid live `OutboundEnumFormatEtc`.
+    unsafe { (*this).cursor.set(0) };
+    S_OK
+}
+
+unsafe extern "system" fn enum_fmt_clone(
+    this: *mut OutboundEnumFormatEtc,
+    ppenum: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppenum.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppenum` is non-null and writable.
+    unsafe { *ppenum = null_mut() };
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` is a valid live `OutboundEnumFormatEtc`.
+    let src = unsafe { &*this };
+    let cloned = Box::into_raw(Box::new(OutboundEnumFormatEtc {
+        vtbl: &OUTBOUND_ENUM_FORMATETC_VTBL,
+        refs: AtomicU32::new(1),
+        formats: src.formats.clone(),
+        cursor: Cell::new(src.cursor.get()),
+    }));
+    // SAFETY: `ppenum` is writable.
+    unsafe { *ppenum = cloned.cast() };
+    S_OK
+}
+
+/// Full 12-slot COM `IDataObject` vtable in exact `objidl.h` ABI order.
+#[repr(C)]
+struct OutboundDataObjectVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut OutboundDataObject) -> u32,
+    release: unsafe extern "system" fn(*mut OutboundDataObject) -> u32,
+    get_data: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const FORMATETC,
+        *mut STGMEDIUM,
+    ) -> HRESULT,
+    get_data_here: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const FORMATETC,
+        *mut STGMEDIUM,
+    ) -> HRESULT,
+    query_get_data: unsafe extern "system" fn(*mut OutboundDataObject, *const FORMATETC) -> HRESULT,
+    get_canonical_format_etc: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const FORMATETC,
+        *mut FORMATETC,
+    ) -> HRESULT,
+    set_data: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const FORMATETC,
+        *const STGMEDIUM,
+        BOOL,
+    ) -> HRESULT,
+    enum_format_etc: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        u32,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    d_advise: unsafe extern "system" fn(
+        *mut OutboundDataObject,
+        *const FORMATETC,
+        u32,
+        *mut core::ffi::c_void,
+        *mut u32,
+    ) -> HRESULT,
+    d_unadvise: unsafe extern "system" fn(*mut OutboundDataObject, u32) -> HRESULT,
+    enum_d_advise:
+        unsafe extern "system" fn(*mut OutboundDataObject, *mut *mut core::ffi::c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct OutboundDataObject {
+    vtbl: *const OutboundDataObjectVtbl,
+    refs: AtomicU32,
+    formats: Vec<(u32, Vec<u8>)>,
+}
+
+static OUTBOUND_DATA_OBJECT_VTBL: OutboundDataObjectVtbl = OutboundDataObjectVtbl {
+    query_interface: odo_query_interface,
+    add_ref: odo_add_ref,
+    release: odo_release,
+    get_data: odo_get_data,
+    get_data_here: odo_get_data_here,
+    query_get_data: odo_query_get_data,
+    get_canonical_format_etc: odo_get_canonical_format_etc,
+    set_data: odo_set_data,
+    enum_format_etc: odo_enum_format_etc,
+    d_advise: odo_d_advise,
+    d_unadvise: odo_d_unadvise,
+    enum_d_advise: odo_enum_d_advise,
+};
+
+unsafe extern "system" fn odo_query_interface(
+    this: *mut OutboundDataObject,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null per COM contract.
+    let iid = unsafe { *riid };
+    if guid_eq(&iid, &IID_IUNKNOWN) || guid_eq(&iid, &IID_IDATAOBJECT) {
+        // SAFETY: `this` is valid and `ppv` is writable.
+        unsafe {
+            let _ = odo_add_ref(this);
+            *ppv = this.cast();
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn odo_add_ref(this: *mut OutboundDataObject) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a valid live `OutboundDataObject`.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn odo_release(this: *mut OutboundDataObject) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: Release/Acquire fence synchronizes drop across threads per COM contract.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: refcount reached 0; sole owner reclaims allocation.
+        unsafe {
+            drop(Box::from_raw(this));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn odo_get_data(
+    this: *mut OutboundDataObject,
+    pformatetc: *const FORMATETC,
+    pmedium: *mut STGMEDIUM,
+) -> HRESULT {
+    if this.is_null() || pformatetc.is_null() || pmedium.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller provides writable `pmedium` and readable `pformatetc`.
+    unsafe {
+        *pmedium = STGMEDIUM {
+            tymed: 0,
+            u: STGMEDIUM_0 {
+                hGlobal: null_mut(),
+            },
+            pUnkForRelease: null_mut(),
+        };
+    }
+    // SAFETY: pointers checked non-null above.
+    let (obj, fe) = unsafe { (&*this, &*pformatetc) };
+    if fe.dwAspect != DVASPECT_CONTENT || (fe.tymed & (TYMED_HGLOBAL as u32)) == 0 {
+        return DV_E_FORMATETC;
+    }
+    let Some((_, bytes)) = obj
+        .formats
+        .iter()
+        .find(|(cf, _)| *cf == u32::from(fe.cfFormat))
+    else {
+        return DV_E_FORMATETC;
+    };
+    // Unconditional fresh HGLOBAL clone per GetData so pUnkForRelease=null never UAFs/double-frees.
+    let Ok(hglobal) = alloc_hglobal(bytes) else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: `pmedium` is non-null and writable; ownership transfers to caller with null punk.
+    unsafe {
+        *pmedium = STGMEDIUM {
+            tymed: TYMED_HGLOBAL as u32,
+            u: STGMEDIUM_0 { hGlobal: hglobal },
+            pUnkForRelease: null_mut(),
+        };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn odo_get_data_here(
+    _this: *mut OutboundDataObject,
+    _pformatetc: *const FORMATETC,
+    _pmedium: *mut STGMEDIUM,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn odo_query_get_data(
+    this: *mut OutboundDataObject,
+    pformatetc: *const FORMATETC,
+) -> HRESULT {
+    if this.is_null() || pformatetc.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: non-null pointers checked above.
+    let (obj, fe) = unsafe { (&*this, &*pformatetc) };
+    if fe.dwAspect != DVASPECT_CONTENT || (fe.tymed & (TYMED_HGLOBAL as u32)) == 0 {
+        return DV_E_FORMATETC;
+    }
+    if obj
+        .formats
+        .iter()
+        .any(|(cf, _)| *cf == u32::from(fe.cfFormat))
+    {
+        S_OK
+    } else {
+        DV_E_FORMATETC
+    }
+}
+
+unsafe extern "system" fn odo_get_canonical_format_etc(
+    _this: *mut OutboundDataObject,
+    pformatetc_in: *const FORMATETC,
+    pformatetc_out: *mut FORMATETC,
+) -> HRESULT {
+    if pformatetc_in.is_null() || pformatetc_out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: both pointers are non-null per check above.
+    unsafe {
+        *pformatetc_out = *pformatetc_in;
+        (*pformatetc_out).ptd = null_mut();
+    }
+    DATA_S_SAMEFORMATETC
+}
+
+unsafe extern "system" fn odo_set_data(
+    _this: *mut OutboundDataObject,
+    _pformatetc: *const FORMATETC,
+    _pmedium: *const STGMEDIUM,
+    _f_release: BOOL,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn odo_enum_format_etc(
+    this: *mut OutboundDataObject,
+    dw_direction: u32,
+    ppenum: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppenum.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppenum` is non-null and writable.
+    unsafe { *ppenum = null_mut() };
+    if this.is_null() {
+        return E_POINTER;
+    }
+    if dw_direction != DATADIR_GET as u32 {
+        return E_NOTIMPL;
+    }
+    // SAFETY: `this` is a valid live `OutboundDataObject`.
+    let obj = unsafe { &*this };
+    let formats: Vec<u32> = obj.formats.iter().map(|(cf, _)| *cf).collect();
+    let enumerator = Box::into_raw(Box::new(OutboundEnumFormatEtc {
+        vtbl: &OUTBOUND_ENUM_FORMATETC_VTBL,
+        refs: AtomicU32::new(1),
+        formats,
+        cursor: Cell::new(0),
+    }));
+    // SAFETY: `ppenum` is non-null and writable.
+    unsafe { *ppenum = enumerator.cast() };
+    S_OK
+}
+
+unsafe extern "system" fn odo_d_advise(
+    _this: *mut OutboundDataObject,
+    _pformatetc: *const FORMATETC,
+    _advf: u32,
+    _padv_sink: *mut core::ffi::c_void,
+    _pdw_connection: *mut u32,
+) -> HRESULT {
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+unsafe extern "system" fn odo_d_unadvise(_this: *mut OutboundDataObject, _dw_conn: u32) -> HRESULT {
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+unsafe extern "system" fn odo_enum_d_advise(
+    _this: *mut OutboundDataObject,
+    ppenum: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if !ppenum.is_null() {
+        // SAFETY: `ppenum` checked non-null.
+        unsafe { *ppenum = null_mut() };
+    }
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+/// Full 5-slot COM `IDropSource` vtable in exact `oleidl.h` ABI order.
+#[repr(C)]
+struct OutboundDropSourceVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut OutboundDropSource,
+        *const GUID,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut OutboundDropSource) -> u32,
+    release: unsafe extern "system" fn(*mut OutboundDropSource) -> u32,
+    query_continue_drag: unsafe extern "system" fn(*mut OutboundDropSource, BOOL, u32) -> HRESULT,
+    give_feedback: unsafe extern "system" fn(*mut OutboundDropSource, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct OutboundDropSource {
+    vtbl: *const OutboundDropSourceVtbl,
+    refs: AtomicU32,
+}
+
+static OUTBOUND_DROP_SOURCE_VTBL: OutboundDropSourceVtbl = OutboundDropSourceVtbl {
+    query_interface: ods_query_interface,
+    add_ref: ods_add_ref,
+    release: ods_release,
+    query_continue_drag: ods_query_continue_drag,
+    give_feedback: ods_give_feedback,
+};
+
+unsafe extern "system" fn ods_query_interface(
+    this: *mut OutboundDropSource,
+    riid: *const GUID,
+    ppv: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `ppv` is non-null and writable.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `riid` is non-null per COM contract.
+    let iid = unsafe { *riid };
+    if guid_eq(&iid, &IID_IUNKNOWN) || guid_eq(&iid, &IID_IDROPSOURCE) {
+        // SAFETY: `this` is valid and `ppv` is writable.
+        unsafe {
+            let _ = ods_add_ref(this);
+            *ppv = this.cast();
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn ods_add_ref(this: *mut OutboundDropSource) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a valid live `OutboundDropSource`.
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn ods_release(this: *mut OutboundDropSource) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: Release/Acquire fence synchronizes drop across threads per COM contract.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::Release) };
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        // SAFETY: refcount reached 0; sole owner reclaims allocation.
+        unsafe {
+            drop(Box::from_raw(this));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn ods_query_continue_drag(
+    _this: *mut OutboundDropSource,
+    f_escape_pressed: BOOL,
+    grf_key_state: u32,
+) -> HRESULT {
+    if f_escape_pressed != 0 {
+        DRAGDROP_S_CANCEL
+    } else if (grf_key_state & MK_LBUTTON_FLAG) == 0 {
+        DRAGDROP_S_DROP
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn ods_give_feedback(
+    _this: *mut OutboundDropSource,
+    _dw_effect: u32,
+) -> HRESULT {
+    DRAGDROP_S_USEDEFAULTCURSORS
+}
+
+/// Initiate a synchronous Win32 OLE `DoDragDrop` session carrying `payload` (`SPEC-V5-06-R4`).
+pub(crate) fn start_drag(payload: &ClipboardPayload) -> Result<(), FormaError> {
+    crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+    if !OleInitGuard::ensure_on_thread() {
+        return Err(forma_runtime::capability_denied(
+            "drag_drop",
+            "OLE STA apartment unavailable or RPC_E_CHANGED_MODE",
+        ));
+    }
+    let formats = encode_clipboard_payload_formats(payload)?;
+    let data_obj = Box::into_raw(Box::new(OutboundDataObject {
+        vtbl: &OUTBOUND_DATA_OBJECT_VTBL,
+        refs: AtomicU32::new(1),
+        formats,
+    }));
+    let drop_src = Box::into_raw(Box::new(OutboundDropSource {
+        vtbl: &OUTBOUND_DROP_SOURCE_VTBL,
+        refs: AtomicU32::new(1),
+    }));
+    let mut effect = 0u32;
+    // SAFETY: `data_obj` and `drop_src` are valid refcounted COM objects implementing full
+    // `IDataObject` (12 slots) and `IDropSource` (5 slots) vtables on an initialized STA thread.
+    let hr = unsafe {
+        DoDragDrop(
+            data_obj.cast(),
+            drop_src.cast(),
+            DROPEFFECT_COPY,
+            &mut effect,
+        )
+    };
+    // SAFETY: release our initial owning reference to both COM objects.
+    unsafe {
+        let _ = odo_release(data_obj);
+        let _ = ods_release(drop_src);
+    }
+    if hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: format!("DoDragDrop failed with HRESULT 0x{:08x}", hr as u32),
+        })
+    }
+}
+
+/// Non-blocking COM contract probe for `tests/win32_clipboard.rs` verifying fresh `HGLOBAL`
+/// clones on repeated `GetData`, `EnumFormatEtc::Next`, and `IDropSource::QueryContinueDrag`.
+#[doc(hidden)]
+pub fn probe_outbound_drag_object(payload: &ClipboardPayload) -> Result<bool, FormaError> {
+    crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+    let formats = encode_clipboard_payload_formats(payload)?;
+    let expected_count = formats.len();
+    let data_obj = Box::into_raw(Box::new(OutboundDataObject {
+        vtbl: &OUTBOUND_DATA_OBJECT_VTBL,
+        refs: AtomicU32::new(1),
+        formats,
+    }));
+    let drop_src = Box::into_raw(Box::new(OutboundDropSource {
+        vtbl: &OUTBOUND_DROP_SOURCE_VTBL,
+        refs: AtomicU32::new(1),
+    }));
+    let mut ok = true;
+    // SAFETY: both objects are newly created valid COM pointers owned by this probe.
+    unsafe {
+        let mut enum_ptr: *mut core::ffi::c_void = null_mut();
+        if odo_enum_format_etc(data_obj, DATADIR_GET as u32, &mut enum_ptr) != S_OK
+            || enum_ptr.is_null()
+        {
+            ok = false;
+        } else {
+            let enum_obj = enum_ptr.cast::<OutboundEnumFormatEtc>();
+            let mut fetched = 0u32;
+            let mut list = vec![make_formatetc(0); expected_count];
+            let hr = enum_fmt_next(
+                enum_obj,
+                expected_count as u32,
+                list.as_mut_ptr(),
+                &mut fetched,
+            );
+            if hr != S_OK || fetched as usize != expected_count {
+                ok = false;
+            }
+            if expected_count > 0 {
+                let mut m1 = STGMEDIUM {
+                    tymed: 0,
+                    u: STGMEDIUM_0 {
+                        hGlobal: null_mut(),
+                    },
+                    pUnkForRelease: null_mut(),
+                };
+                let mut m2 = STGMEDIUM {
+                    tymed: 0,
+                    u: STGMEDIUM_0 {
+                        hGlobal: null_mut(),
+                    },
+                    pUnkForRelease: null_mut(),
+                };
+                let h1 = odo_get_data(data_obj, &list[0], &mut m1);
+                let h2 = odo_get_data(data_obj, &list[0], &mut m2);
+                if h1 != S_OK || h2 != S_OK || m1.u.hGlobal == m2.u.hGlobal {
+                    ok = false;
+                }
+                if h1 == S_OK {
+                    let _ = StgMediumGuard(m1);
+                }
+                if h2 == S_OK {
+                    let _ = StgMediumGuard(m2);
+                }
+            }
+            let _ = enum_fmt_release(enum_obj);
+        }
+        if ods_query_continue_drag(drop_src, 1, MK_LBUTTON_FLAG) != DRAGDROP_S_CANCEL
+            || ods_query_continue_drag(drop_src, 0, 0) != DRAGDROP_S_DROP
+            || ods_query_continue_drag(drop_src, 0, MK_LBUTTON_FLAG) != S_OK
+        {
+            ok = false;
+        }
+        let _ = odo_release(data_obj);
+        let _ = ods_release(drop_src);
+    }
+    Ok(ok)
 }
 
 /// 仅供 `tests/win32_clipboard.rs` 验证 `IDropTarget` 虚表序列与 `pdwEffect` 空指针守卫。

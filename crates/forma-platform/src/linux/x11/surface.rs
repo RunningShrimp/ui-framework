@@ -20,7 +20,7 @@ use crate::common::blit::{checked_packed_rgba_frame, clamp_damage_rect};
 use crate::common::surface_core::SurfaceCore;
 
 use super::clipboard::{CLIPBOARD_REPLY_TIMEOUT, ClipboardAtoms, X11ClipboardState};
-use super::dnd::{XdndAtoms, XdndState};
+use super::dnd::{XdndAtoms, XdndSourceState, XdndState};
 use super::input::{
     DecodedXi2Event, Xi2Tracker, XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers,
 };
@@ -308,6 +308,8 @@ pub struct X11Surface {
     cursor_cache: BTreeMap<CursorIcon, u32>,
     clipboard: X11ClipboardState,
     xdnd: XdndState,
+    xdnd_source: XdndSourceState,
+    last_server_time: u32,
     xi2: Xi2Tracker,
     // Declared strictly after `windows` so `XIC`s / `XIM` outlive per-window resources on drop.
     xim: XimState,
@@ -429,6 +431,8 @@ impl X11Surface {
             cursor_cache: BTreeMap::new(),
             clipboard: X11ClipboardState::new(),
             xdnd: XdndState::new(),
+            xdnd_source: XdndSourceState::new(),
+            last_server_time: 0,
             xi2,
             xim,
             drop_events: Vec::new(),
@@ -1227,6 +1231,16 @@ impl X11Surface {
             EV_BUTTON_PRESS | EV_BUTTON_RELEASE => {
                 let detail = pkt[1];
                 let event_time = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                if event_time != 0 {
+                    self.last_server_time = event_time;
+                }
+                if code == EV_BUTTON_RELEASE && self.xdnd_source.is_active() {
+                    let _ = self.xdnd_source.on_button_release(
+                        &mut self.conn,
+                        self.xdnd_atoms,
+                        self.last_server_time,
+                    );
+                }
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
                 let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
@@ -1276,11 +1290,26 @@ impl X11Surface {
                 }
             }
             EV_MOTION_NOTIFY => {
+                let event_time = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                if event_time != 0 {
+                    self.last_server_time = event_time;
+                }
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
                 let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
                 let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
                 let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
+                if self.xdnd_source.is_active() {
+                    let root = self.conn.setup.root_window;
+                    let _ = self.xdnd_source.on_motion_notify(
+                        &mut self.conn,
+                        self.xdnd_atoms,
+                        root,
+                        rx,
+                        ry,
+                        self.last_server_time,
+                    );
+                }
                 let Some(id) = self.find_window_by_xid(wid) else {
                     return;
                 };
@@ -1326,10 +1355,22 @@ impl X11Surface {
                 let sel = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 self.clipboard.on_selection_clear(sel, self.clip_atoms);
             }
+            28 => {
+                // PropertyNotify (EV_PROPERTY_NOTIFY) drives outbound INCR chunks.
+                let _ = self.xdnd_source.on_property_delete(&mut self.conn, &pkt);
+            }
             EV_SELECTION_REQUEST => {
-                let _ =
-                    self.clipboard
-                        .handle_selection_request(&mut self.conn, self.clip_atoms, &pkt);
+                if !self
+                    .xdnd_source
+                    .handle_selection_request(&mut self.conn, self.xdnd_atoms, &pkt)
+                    .unwrap_or(false)
+                {
+                    let _ = self.clipboard.handle_selection_request(
+                        &mut self.conn,
+                        self.clip_atoms,
+                        &pkt,
+                    );
+                }
             }
             EV_SELECTION_NOTIFY => {
                 let lookup_map: Vec<(u32, WindowId)> = self
@@ -1365,6 +1406,9 @@ impl X11Surface {
                     if let Some(id) = self.find_window_by_xid(wid) {
                         self.core.push_event(ShellEvent::CloseRequested { id });
                     }
+                } else if self.xdnd_source.on_xdnd_status(self.xdnd_atoms, &pkt)
+                    || self.xdnd_source.on_xdnd_finished(self.xdnd_atoms, &pkt)
+                {
                 } else if let Some((target_wid, ev)) =
                     self.xdnd
                         .handle_client_message(&mut self.conn, self.xdnd_atoms, &pkt)
@@ -2052,6 +2096,52 @@ impl crate::shell::OsShell for X11Surface {
         }
         handle.mark_removed();
         Ok(())
+    }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        let time = self.last_server_time;
+        if time == 0 {
+            return Err(capability_denied(
+                "drag_drop",
+                "X11 start_drag requires a non-CurrentTime server timestamp from input",
+            ));
+        }
+        let source_wid = self.live_window_xid(window)?;
+        let root_xy = self
+            .windows
+            .get(&window)
+            .map_or((0, 0), |e| e.last_root_pointer);
+        let root_win = self.conn.setup.root_window;
+        let Some((target_wid, proxy_wid, target_ver)) = XdndSourceState::discover_target_window(
+            &mut self.conn,
+            self.xdnd_atoms,
+            root_win,
+            source_wid,
+            root_xy.0,
+            root_xy.1,
+        )?
+        else {
+            return Err(capability_denied(
+                "drag_drop",
+                "no XdndAware target window under pointer",
+            ));
+        };
+        self.xdnd_source.begin_drag(
+            &mut self.conn,
+            self.xdnd_atoms,
+            source_wid,
+            target_wid,
+            proxy_wid,
+            target_ver,
+            payload,
+            root_xy,
+            time,
+        )
     }
 }
 

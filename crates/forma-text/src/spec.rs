@@ -89,9 +89,9 @@ impl TextStyleSpec {
 /// DSL-facing glyph cache prewarm settings (`SPEC-V4-05-R1`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphRenderConfig {
-    /// Reserved no-op in the current CPU/shape-cache backend (kept for API stability).
+    /// Hinting preference for callers bridging to `forma-render` (`SubpixelOrder`).
     pub antialias: bool,
-    /// Reserved no-op in the current CPU/shape-cache backend (kept for API stability).
+    /// Horizontal subpixel positioning preference for callers bridging to `forma-render`.
     pub subpixel_positioning: bool,
     /// Prewarm printable ASCII (`0x20..=0x7E`) into the shape cache.
     pub prewarm_ascii: bool,

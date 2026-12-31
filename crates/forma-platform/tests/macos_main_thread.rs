@@ -15,8 +15,8 @@ mod imp {
     use forma_platform::macos::hybrid::{MacHybridSurfaceHost, hybrid_layer_has_background_color};
     use forma_platform::macos::{
         MacShellBridge, MacSurface, attach_layer, ax_probe_voiceover_and_parent_cycle,
-        dnd_probe_feed_sequence, make_metal_layer, pasteboard_probe_decode_bitmap_rep,
-        pasteboard_probe_roundtrip_unique,
+        dnd_probe_feed_sequence, dnd_probe_start_drag, make_metal_layer,
+        pasteboard_probe_decode_bitmap_rep, pasteboard_probe_roundtrip_unique,
     };
     use forma_runtime::{Surface, WindowId, WindowSpec};
     use objc2::MainThreadMarker;
@@ -511,6 +511,31 @@ mod imp {
         assert!(matches!(off_main, Err(FormaError::CapabilityDenied { .. })));
     }
 
+    fn macos_outbound_start_drag_validates_and_initiates_session(mtm: MainThreadMarker) {
+        use forma_platform::shell::OsShell;
+
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec::new("outbound-dnd", 200, 120))
+            .expect("open window");
+        // Empty payload rejected with InvalidOperation.
+        assert!(matches!(
+            surface.start_drag(id, &ClipboardPayload::default()),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        // Missing active LeftMouseDown NSEvent fails closed with CapabilityDenied.
+        let payload = ClipboardPayload::from_plain_text("hello-drag");
+        assert!(matches!(
+            surface.start_drag(id, &payload),
+            Err(forma_kernel::FormaError::CapabilityDenied { .. })
+        ));
+        // Main-thread AppKit probe verifies real NSDraggingItem/NSDraggingSource session creation.
+        let win_state = surface.window_state(id).expect("window state");
+        let started = dnd_probe_start_drag(mtm, &win_state.container, &win_state.window, &payload)
+            .expect("probe start drag");
+        assert!(started);
+    }
+
     fn macos_dragging_destination_event_sequence(mtm: MainThreadMarker) {
         let mut surface = MacSurface::new(mtm);
         let id1 = surface
@@ -992,6 +1017,9 @@ mod imp {
         passed += 1;
 
         mac_surface_registers_and_unregisters_global_hotkey_or_surfaces_osstatus(mtm);
+        passed += 1;
+
+        macos_outbound_start_drag_validates_and_initiates_session(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

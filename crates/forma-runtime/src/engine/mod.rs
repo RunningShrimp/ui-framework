@@ -637,6 +637,30 @@ pub struct HostDiagnostics {
     pub render_level: u8,
 }
 
+/// Per-node undo snapshot used by [`UiCommandExecutor::apply_bytes_rollback_safe`].
+pub(crate) struct NodeUndoSnapshot {
+    style: Option<Style>,
+    leaf_text: Option<LeafText>,
+    action_intent: Option<ActionIntent>,
+    z_index: Option<i16>,
+    content_clamp: Option<u16>,
+    color: Option<[u8; 4]>,
+    color_role: Option<ColorRole>,
+    ink_color: Option<[u8; 4]>,
+    ink_color_role: Option<ColorRole>,
+    surface_role: Option<SurfaceRole>,
+    border: Option<forma_kernel::Stroke>,
+    border_role: Option<ColorRole>,
+    corner_radii: Option<[f32; 4]>,
+    shadow: Option<forma_design::BoxShadowSpec>,
+    opacity: Option<f32>,
+    cursor: Option<CursorKind>,
+    focusable: Option<bool>,
+    focus_order: Option<i16>,
+    ax: Option<(forma_kernel::Role, String, forma_kernel::AxStates)>,
+    parent_pos: Option<(NodeId, usize)>,
+}
+
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
 pub struct FrameEngine {
     scene: SceneGraph,

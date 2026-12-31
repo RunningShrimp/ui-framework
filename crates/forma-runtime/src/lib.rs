@@ -75,8 +75,8 @@ pub use input::{
     GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
 };
 pub use ir::{
-    DragCommand, ModifierMode, OverlayCommand, UiCommand, UiCommandExecutor, UiEvent, decode_batch,
-    decode_events, encode_batch, encode_events,
+    DragCommand, FuicReloadReport, ModifierMode, OverlayCommand, UiCommand, UiCommandExecutor,
+    UiEvent, decode_batch, decode_events, encode_batch, encode_events,
 };
 pub use ir_schema::{
     CommandNodeId, GRID_AUTO_FLOW_DISCRIMINANTS, GridAutoFlowMode, GridSpec, GridTrack,

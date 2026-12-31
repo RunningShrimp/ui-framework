@@ -57,6 +57,8 @@ struct MockState {
     xdnd_status_accepted: Option<bool>,
     xdnd_finished_sent: bool,
     xdnd_finished_count: usize,
+    sent_xdnd_messages: Vec<String>,
+    selection_owner_time: u32,
     destroyed_windows: Vec<u32>,
     freed_gcs: Vec<u32>,
     randr_selected_masks: Vec<(u32, u16)>,
@@ -542,8 +544,11 @@ impl MockX11Server {
                         // SetSelectionOwner
                         let owner = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                         let sel = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                        let time = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                         let name = atom_names.get(&sel).cloned().unwrap_or_default();
-                        st.lock().unwrap().selection_owner = Some((owner, name));
+                        let mut guard = st.lock().unwrap();
+                        guard.selection_owner = Some((owner, name));
+                        guard.selection_owner_time = time;
                     }
                     24 => {
                         // ConvertSelection
@@ -595,6 +600,9 @@ impl MockX11Server {
                         } else if code == 33 {
                             let msg_type = u32::from_le_bytes(ev[8..12].try_into().unwrap());
                             let name = atom_names.get(&msg_type).cloned().unwrap_or_default();
+                            if name.starts_with("Xdnd") {
+                                st.lock().unwrap().sent_xdnd_messages.push(name.clone());
+                            }
                             if name == "XdndStatus" {
                                 let flags = u32::from_le_bytes(ev[16..20].try_into().unwrap());
                                 st.lock().unwrap().xdnd_status_accepted = Some((flags & 1) != 0);
@@ -3153,5 +3161,134 @@ fn x11_grab_key_rolls_back_earlier_masks_on_bad_access() {
         ungrabbed.len(),
         2,
         "earlier grabbed lock masks must be rolled back"
+    );
+}
+
+#[test]
+fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_leave() {
+    use super::dnd::{XdndAtoms, XdndSourceState};
+    use super::wire::{ATOM_NONE, EV_CLIENT_MESSAGE, EV_SELECTION_REQUEST, X11Connection};
+    use forma_kernel::ClipboardPayload;
+
+    let server = MockX11Server::start(default_mock_config());
+    let target = parse_display_target(&server.socket_path).unwrap();
+    let mut conn = X11Connection::connect(&target, Some(&server.xauth_path)).unwrap();
+    let incr = conn.intern_atom("INCR").unwrap();
+    let atoms = XdndAtoms::intern(&mut conn, incr).unwrap();
+    let src_wid = 0x1001u32;
+    let dst_wid = 0x2002u32;
+    let mut src = XdndSourceState::new();
+    let payload = ClipboardPayload::from_plain_text("hello-xdnd");
+
+    // Empty payload rejected with InvalidOperation.
+    assert!(matches!(
+        src.begin_drag(
+            &mut conn,
+            atoms,
+            src_wid,
+            dst_wid,
+            dst_wid,
+            5,
+            &ClipboardPayload::default(),
+            (10, 20),
+            1234,
+        ),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    // CurrentTime (0) timestamp rejected with CapabilityDenied.
+    assert!(matches!(
+        src.begin_drag(
+            &mut conn,
+            atoms,
+            src_wid,
+            dst_wid,
+            dst_wid,
+            5,
+            &payload,
+            (10, 20),
+            0,
+        ),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+
+    // Accept path: begin_drag -> XdndStatus(accept=1) -> release -> XdndDrop -> SelectionRequest -> XdndFinished.
+    src.begin_drag(
+        &mut conn,
+        atoms,
+        src_wid,
+        dst_wid,
+        dst_wid,
+        9, // clamped to Xdnd v5
+        &payload,
+        (10, 20),
+        1234,
+    )
+    .unwrap();
+    assert!(src.is_active());
+
+    let mut status = [0u8; 32];
+    status[0] = EV_CLIENT_MESSAGE;
+    status[1] = 32;
+    status[4..8].copy_from_slice(&src_wid.to_le_bytes());
+    status[8..12].copy_from_slice(&atoms.status.to_le_bytes());
+    status[12..16].copy_from_slice(&dst_wid.to_le_bytes());
+    status[16..20].copy_from_slice(&1u32.to_le_bytes()); // accept
+    assert!(src.on_xdnd_status(atoms, &status));
+    assert!(src.on_button_release(&mut conn, atoms, 1235).unwrap());
+
+    let mut sel_req = [0u8; 32];
+    sel_req[0] = EV_SELECTION_REQUEST;
+    sel_req[4..8].copy_from_slice(&1235u32.to_le_bytes());
+    sel_req[12..16].copy_from_slice(&dst_wid.to_le_bytes());
+    sel_req[16..20].copy_from_slice(&atoms.selection.to_le_bytes());
+    sel_req[20..24].copy_from_slice(&atoms.utf8_string.to_le_bytes());
+    sel_req[24..28].copy_from_slice(&ATOM_NONE.to_le_bytes());
+    assert!(
+        src.handle_selection_request(&mut conn, atoms, &sel_req)
+            .unwrap()
+    );
+
+    let mut finished = [0u8; 32];
+    finished[0] = EV_CLIENT_MESSAGE;
+    finished[1] = 32;
+    finished[4..8].copy_from_slice(&src_wid.to_le_bytes());
+    finished[8..12].copy_from_slice(&atoms.finished.to_le_bytes());
+    finished[12..16].copy_from_slice(&dst_wid.to_le_bytes());
+    assert!(src.on_xdnd_finished(atoms, &finished));
+    assert!(!src.is_active());
+
+    // Reject path: XdndStatus(accept=0) -> release sends XdndLeave and clears state.
+    src.begin_drag(
+        &mut conn,
+        atoms,
+        src_wid,
+        dst_wid,
+        dst_wid,
+        5,
+        &payload,
+        (10, 20),
+        2000,
+    )
+    .unwrap();
+    status[16..20].copy_from_slice(&0u32.to_le_bytes());
+    assert!(src.on_xdnd_status(atoms, &status));
+    assert!(src.on_button_release(&mut conn, atoms, 2001).unwrap());
+    assert!(!src.is_active());
+
+    // Verify SetSelectionOwner used non-zero timestamp and SendEvent delivered Enter, Position, Drop, SelectionNotify, Leave.
+    std::thread::sleep(Duration::from_millis(30));
+    let state = server.state.lock().unwrap();
+    for msg in ["XdndEnter", "XdndPosition", "XdndDrop", "XdndLeave"] {
+        assert!(
+            state.sent_xdnd_messages.iter().any(|m| m == msg),
+            "missing {msg} in {:?}",
+            state.sent_xdnd_messages
+        );
+    }
+    assert!(state.selection_notify_sent, "missing SelectionNotify");
+    assert_eq!(
+        state.selection_owner_time, 2000,
+        "SetSelectionOwner must pass non-CurrentTime timestamp"
     );
 }

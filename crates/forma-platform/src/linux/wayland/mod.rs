@@ -1819,6 +1819,29 @@ impl crate::shell::OsShell for WaylandWindowSurface {
             ))
         }
     }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            return wire.start_drag(window, payload);
+        }
+        let _ = window;
+        Err(forma_runtime::capability_denied(
+            "drag_drop",
+            "Wayland outbound drag requires target_os=linux and feature linux-wayland",
+        ))
+    }
 }
 
 impl WaylandWindowSurface {

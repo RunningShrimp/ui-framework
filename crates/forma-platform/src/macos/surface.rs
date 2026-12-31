@@ -99,6 +99,10 @@ pub struct MacSurface {
     pending_ime_events: Vec<ImeEvent>,
     /// 每窗口跨应用拖放状态机与事件队列。
     drag_trackers: BTreeMap<u64, crate::common::drag_drop::DragDropTracker>,
+    /// Recent left-mouse-down NSEvent paired with owning window (outbound `start_drag`).
+    last_mouse_down_event: Option<(WindowId, Retained<objc2_app_kit::NSEvent>)>,
+    /// Retained `NSDraggingSource` delegates alive until `endedAtPoint:operation:` or window close.
+    active_drag_sources: BTreeMap<u64, Vec<Retained<ffi::FormaDragSource>>>,
     /// 每窗口装饰规格与实时可交互命中矩形（逻辑 dp）。
     chrome_specs: BTreeMap<u64, (forma_kernel::WindowChromeSpec, Vec<forma_kernel::Rect>)>,
     /// 活跃系统菜单栏状态项。
@@ -359,6 +363,8 @@ impl MacSurface {
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
+            last_mouse_down_event: None,
+            active_drag_sources: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
             tray_items: BTreeMap::new(),
             popup_children: BTreeMap::new(),
@@ -893,6 +899,10 @@ impl MacSurface {
                     }
                 }
                 let button = ffi::event_button(event);
+                if ffi::event_type(event) == NSEventType::LeftMouseDown {
+                    use objc2::Message as _;
+                    self.last_mouse_down_event = Some((id, event.retain()));
+                }
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, true));
                 Some(NativeEvent::Pointer {
@@ -903,6 +913,9 @@ impl MacSurface {
                 })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+                if ffi::event_type(event) == NSEventType::LeftMouseUp {
+                    self.last_mouse_down_event = None;
+                }
                 let button = ffi::event_button(event);
                 self.last_pointer_button = Some(button);
                 self.pending_pointer_buttons.push((id, button, x, y, false));
@@ -1435,6 +1448,14 @@ impl Surface for MacSurface {
             ffi::clear_ime_state_for_window(id.0, !any_open);
             ffi::clear_drag_drop_events_for_window(id.0);
             self.drag_trackers.remove(&id.0);
+            self.active_drag_sources.remove(&id.0);
+            if self
+                .last_mouse_down_event
+                .as_ref()
+                .is_some_and(|(w, _)| *w == id)
+            {
+                self.last_mouse_down_event = None;
+            }
             self.chrome_specs.remove(&id.0);
         }
         if self.active == Some(id) {
@@ -1723,6 +1744,47 @@ impl crate::shell::OsShell for MacSurface {
                 format!("macOS permission request unsupported for {other:?}"),
             )),
         }
+    }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+        let Some(mac_win) = self.windows.get(&window.0) else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "macOS window not open for outbound drag",
+            ));
+        };
+        if !mac_win.open {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "macOS window closed for outbound drag",
+            ));
+        }
+        let Some((ev_win, event)) = self.last_mouse_down_event.as_ref() else {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "no active LeftMouseDown NSEvent for outbound drag",
+            ));
+        };
+        let win_matches = *ev_win == window
+            && event
+                .window(self.mtm)
+                .is_some_and(|ew| Retained::as_ptr(&ew) == Retained::as_ptr(&mac_win.window));
+        if !win_matches {
+            return Err(forma_runtime::capability_denied(
+                "drag_drop",
+                "active LeftMouseDown NSEvent does not belong to target window",
+            ));
+        }
+        let source = ffi::start_dragging_session(self.mtm, &mac_win.container, event, payload)?;
+        let bucket = self.active_drag_sources.entry(window.0).or_default();
+        bucket.retain(|s| !s.is_ended());
+        bucket.push(source);
+        Ok(())
     }
 }
 

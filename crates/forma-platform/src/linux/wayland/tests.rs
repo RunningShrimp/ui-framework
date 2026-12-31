@@ -2150,3 +2150,37 @@ fn wayland_appearance_listener_syncs_signals_and_falls_back_when_absent() {
         let _ = surf.poll();
     }
 }
+
+#[test]
+fn wayland_outbound_drag_state_isolates_clipboard_and_tracks_serial() {
+    use crate::shell::OsShell;
+
+    let mut clip = WaylandClipboardState::new();
+    assert!(clip.set_outgoing_text(Some("keep-clipboard".to_owned())));
+    let drag_payload = forma_kernel::ClipboardPayload::from_plain_text("drag-only");
+    let encoded_drag = EncodedClipboard::encode(&drag_payload).unwrap();
+    clip.set_outgoing_drag_encoded(Some(encoded_drag));
+    assert_eq!(clip.outgoing_text(), Some("keep-clipboard"));
+    assert_eq!(
+        clip.outgoing_drag_encoded()
+            .and_then(|e| e.payload.plain_text.as_deref()),
+        Some("drag-only")
+    );
+    clip.set_outgoing_drag_encoded(None);
+    assert_eq!(clip.outgoing_text(), Some("keep-clipboard"));
+
+    clip.set_last_drag_serial(Some(99));
+    assert_eq!(clip.last_drag_serial(), Some(99));
+    clip.set_last_drag_serial(None);
+    assert_eq!(clip.last_drag_serial(), None);
+
+    let mut surf = WaylandWindowSurface::new();
+    assert!(matches!(
+        surf.start_drag(WindowId(1), &forma_kernel::ClipboardPayload::default()),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        surf.start_drag(WindowId(1), &drag_payload),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+}

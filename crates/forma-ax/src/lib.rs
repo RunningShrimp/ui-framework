@@ -47,7 +47,10 @@ pub use journal::{
 };
 #[cfg(unix)]
 pub use live::validate_unix_socket_mode;
-pub use live::{LiveAxBridge, LiveAxConfig, SSE_MIN_INTERVAL_NS, SemanticsEvent};
+pub use live::{
+    LiveAxBridge, LiveAxConfig, MAX_RELOAD_FUIC_BASE64_CHARS, MAX_RELOAD_FUIC_BYTES,
+    SSE_MIN_INTERVAL_NS, SemanticsEvent, dispatch_fuic_reload_rpc,
+};
 pub use server::{
     AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec, AxServer, UiResourceSpec,
     require_hitl_approval,

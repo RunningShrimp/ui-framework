@@ -370,6 +370,8 @@ pub(crate) struct TextEditorService {
     pub(crate) selection_rects: NodeTable<Vec<Rect>>,
     /// 文本光标请求(节点 → 字节索引)。
     pub(crate) caret: NodeTable<usize>,
+    /// BiDi 边界光标亲和性(节点 → [`forma_text::CaretAffinity`])。
+    pub(crate) caret_affinity: NodeTable<forma_text::CaretAffinity>,
     /// 光标矩形缓存(节点 → 世界坐标)。
     pub(crate) caret_rects: NodeTable<Rect>,
     /// 文本编辑锚点(Shift 扩展选区的起点)。
@@ -428,6 +430,7 @@ impl TextEditorService {
         self.selection.remove(node);
         self.selection_rects.remove(node);
         self.caret.remove(node);
+        self.caret_affinity.remove(node);
         self.caret_rects.remove(node);
         self.text_edit_anchor.remove(node);
         self.preferred_caret_x.remove(node);
@@ -507,6 +510,7 @@ impl TextEditorService {
                 .floor_char_boundary(byte_index.min(leaf.content.len()))
         });
         self.caret.insert(node, byte_index);
+        self.caret_affinity.remove(node);
         self.text_edit_anchor.insert(node, byte_index);
         self.preferred_caret_x.remove(node);
         self.last_edit.remove(node);
@@ -515,6 +519,7 @@ impl TextEditorService {
     /// 清除节点文本光标。
     pub(crate) fn clear_caret(&mut self, node: NodeId) {
         self.caret.remove(node);
+        self.caret_affinity.remove(node);
         self.preferred_caret_x.remove(node);
     }
 
@@ -642,6 +647,7 @@ impl TextEditorService {
             self.text_edit_anchor.insert(node, next);
             self.selection.remove(node);
         }
+        self.caret_affinity.remove(node);
         if !preserve_preferred_x {
             self.preferred_caret_x.remove(node);
         }

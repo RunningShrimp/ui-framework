@@ -19,6 +19,8 @@ pub(crate) mod common;
 pub mod glyph_atlas;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
+#[cfg(all(feature = "vello-cpu", not(target_arch = "wasm32")))]
+pub mod subpixel;
 
 #[cfg(feature = "gpu")]
 pub(crate) mod dual_kawase;
@@ -168,6 +170,8 @@ mod cpu_backend {
         pixmap: Pixmap,
         scratch: Mutex<CpuScratch>,
         frames: u64,
+        #[cfg(not(target_arch = "wasm32"))]
+        subpixel_order: crate::subpixel::SubpixelOrder,
         texture_counters: forma_kernel::ExternalTextureCounters,
     }
 
@@ -202,8 +206,23 @@ mod cpu_backend {
                     ),
                 }),
                 frames: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                subpixel_order: crate::subpixel::SubpixelOrder::Grayscale,
                 texture_counters: forma_kernel::ExternalTextureCounters::new(),
             }
+        }
+
+        /// Set LCD subpixel antialiasing mode (`Grayscale` default preserves golden baselines).
+        #[cfg(not(target_arch = "wasm32"))]
+        pub fn set_subpixel_order(&mut self, order: crate::subpixel::SubpixelOrder) {
+            self.subpixel_order = order;
+        }
+
+        /// Current LCD subpixel antialiasing mode.
+        #[cfg(not(target_arch = "wasm32"))]
+        #[must_use]
+        pub fn subpixel_order(&self) -> crate::subpixel::SubpixelOrder {
+            self.subpixel_order
         }
 
         /// Enable or disable strictly history-independent glyph atlas packing (`SPEC-V4-06-R3`).
@@ -782,6 +801,50 @@ mod cpu_backend {
                         scratch.ctx.reset();
                         draw_calls = draw_calls.saturating_add(1);
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    SceneItem::GlyphRun { run, bounds, clip }
+                        if transform_stack.is_empty()
+                            && self.subpixel_order != crate::subpixel::SubpixelOrder::Grayscale
+                            && !run.is_color
+                            && run.rgba[3] > 0
+                            && common::is_valid_rect(*bounds) =>
+                    {
+                        let font_data = scratch.fonts.get(&run.font_id).and_then(|cached| {
+                            common::is_valid_font_bytes(&cached.bytes, run.font_index)
+                                .then(|| FontData::new(cached.blob.clone(), run.font_index))
+                        });
+                        if let Some(font) = font_data {
+                            // Flush pending draws before checking dst alpha < 255 in subpixel pass.
+                            Self::flush_segment(
+                                &mut self.pixmap,
+                                &mut scratch.ctx,
+                                &mut scratch.resources,
+                                &mut rendered_any,
+                            );
+                            scratch.ctx.reset();
+                            if crate::subpixel::rasterize_subpixel_glyph_run(
+                                &mut self.pixmap,
+                                &mut scratch.resources,
+                                &font,
+                                run,
+                                *bounds,
+                                *clip,
+                                self.subpixel_order,
+                            ) || Self::paint_item(
+                                &mut scratch.ctx,
+                                &mut scratch.resources,
+                                &mut scratch.image_cache,
+                                &mut scratch.fonts,
+                                &mut scratch.missing_font_count,
+                                item,
+                            ) {
+                                draw_calls = draw_calls.saturating_add(1);
+                            }
+                        } else {
+                            scratch.missing_font_count =
+                                scratch.missing_font_count.saturating_add(1);
+                        }
+                    }
                     other => {
                         if Self::paint_item(
                             &mut scratch.ctx,
@@ -818,6 +881,10 @@ mod cpu_backend {
         /// 仅当合成层或 `BackdropBlur` 的有效影响范围与任一脏区相交(或含无裁剪/
         /// 变换层)时才回退整帧重绘,其余情形保持局部光栅快路径。
         fn draw_damaged(&mut self, frame: &RecordedSceneFrame, damage: &[Rect]) -> u32 {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.subpixel_order != crate::subpixel::SubpixelOrder::Grayscale {
+                return self.draw(frame);
+            }
             let mut regions: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(damage.len());
             for r in damage {
                 let x0 = (r.x.max(0.0).floor() as usize).min(usize::from(self.width));
@@ -2460,6 +2527,8 @@ mod cpu_backend {
                     ),
                 }),
                 frames: 0,
+                #[cfg(not(target_arch = "wasm32"))]
+                subpixel_order: crate::subpixel::SubpixelOrder::Grayscale,
                 texture_counters: forma_kernel::ExternalTextureCounters::new(),
             };
             parallel.submit_frame(&frame).unwrap();

@@ -1411,24 +1411,31 @@ impl FrameEngine {
                     );
                 }
             }
-            if let Some(&index) = self.editor.caret.get(node)
-                && let Some(r) = self.text.caret_rect_spec(
+            if let Some(&index) = self.editor.caret.get(node) {
+                let affinity = self
+                    .editor
+                    .caret_affinity
+                    .get(node)
+                    .copied()
+                    .unwrap_or(forma_text::CaretAffinity::Downstream);
+                if let Some(r) = self.text.caret_rect_spec_with_affinity(
                     &leaf.content,
                     &spec,
                     &span_specs,
                     Some(available),
                     index,
-                )
-            {
-                self.editor.caret_rects.insert(
-                    node,
-                    Rect {
-                        x: x + r.x / dpr,
-                        y: y + r.y / dpr,
-                        width: r.width / dpr,
-                        height: r.height / dpr,
-                    },
-                );
+                    affinity,
+                ) {
+                    self.editor.caret_rects.insert(
+                        node,
+                        Rect {
+                            x: x + r.x / dpr,
+                            y: y + r.y / dpr,
+                            width: r.width / dpr,
+                            height: r.height / dpr,
+                        },
+                    );
+                }
             }
         }
     }
@@ -1458,6 +1465,226 @@ impl FrameEngine {
         self.editor.clear_selection(node);
         self.scene.mark_geometry_dirty();
     }
+    /// Capture a restorable per-node snapshot before a rollback-safe `.fuic` batch mutates `node`.
+    pub(crate) fn snapshot_node_for_rollback(
+        &self,
+        node: NodeId,
+    ) -> Option<super::NodeUndoSnapshot> {
+        self.scene.tree.flags(node).ok()?;
+        let parent_pos = self
+            .scene
+            .tree
+            .parent(node)
+            .ok()
+            .flatten()
+            .and_then(|parent| {
+                let children = self.scene.tree.children(parent).ok()?;
+                let idx = children.iter().position(|&c| c == node)?;
+                Some((parent, idx))
+            });
+        let ax = self.ax.role(node).ok().map(|role| {
+            (
+                role,
+                self.ax.name(node).unwrap_or_default(),
+                self.ax.states(node).unwrap_or_default(),
+            )
+        });
+        Some(super::NodeUndoSnapshot {
+            style: self.scene.styles.get(node).cloned(),
+            leaf_text: self.scene.leaf_texts.get(node).cloned(),
+            action_intent: self.scene.action_intents.get(node).copied(),
+            z_index: self.scene.z_indices.get(node).copied(),
+            content_clamp: self.scene.content_clamps.get(node).copied(),
+            color: self.visual.colors.get(node).copied(),
+            color_role: self.visual.color_roles.get(node).copied(),
+            ink_color: self.visual.ink_colors.get(node).copied(),
+            ink_color_role: self.visual.ink_color_roles.get(node).copied(),
+            surface_role: self.visual.surface_roles.get(node).copied(),
+            border: self.visual.borders.get(node).copied(),
+            border_role: self.visual.border_roles.get(node).copied(),
+            corner_radii: self.visual.corner_radii.get(node).copied(),
+            shadow: self.visual.shadows.get(node).copied(),
+            opacity: self.visual.opacity.get(node).copied(),
+            cursor: self.cursors.get(node).copied(),
+            focusable: self.focusables.get(node).copied(),
+            focus_order: self.focus_orders.get(node).copied(),
+            ax,
+            parent_pos,
+        })
+    }
+
+    /// Restore a previously captured [`NodeUndoSnapshot`] on transactional rollback.
+    pub(crate) fn restore_node_from_rollback(
+        &mut self,
+        node: NodeId,
+        snap: super::NodeUndoSnapshot,
+    ) {
+        if self.scene.tree.flags(node).is_err() {
+            return;
+        }
+        match snap.style {
+            Some(s) => {
+                self.scene.styles.insert(node, s);
+            }
+            None => {
+                self.scene.styles.remove(node);
+            }
+        }
+        match snap.leaf_text {
+            Some(t) => {
+                self.scene.leaf_texts.insert(node, t);
+            }
+            None => {
+                self.scene.leaf_texts.remove(node);
+            }
+        }
+        match snap.action_intent {
+            Some(v) => {
+                self.scene.action_intents.insert(node, v);
+            }
+            None => {
+                self.scene.action_intents.remove(node);
+            }
+        }
+        match snap.z_index {
+            Some(v) => {
+                self.scene.z_indices.insert(node, v);
+            }
+            None => {
+                self.scene.z_indices.remove(node);
+            }
+        }
+        match snap.content_clamp {
+            Some(v) => {
+                self.scene.content_clamps.insert(node, v);
+            }
+            None => {
+                self.scene.content_clamps.remove(node);
+            }
+        }
+        match snap.color {
+            Some(v) => {
+                self.visual.colors.insert(node, v);
+            }
+            None => {
+                self.visual.colors.remove(node);
+            }
+        }
+        match snap.color_role {
+            Some(v) => {
+                self.visual.color_roles.insert(node, v);
+            }
+            None => {
+                self.visual.color_roles.remove(node);
+            }
+        }
+        match snap.ink_color {
+            Some(v) => {
+                self.visual.ink_colors.insert(node, v);
+            }
+            None => {
+                self.visual.ink_colors.remove(node);
+            }
+        }
+        match snap.ink_color_role {
+            Some(v) => {
+                self.visual.ink_color_roles.insert(node, v);
+            }
+            None => {
+                self.visual.ink_color_roles.remove(node);
+            }
+        }
+        match snap.surface_role {
+            Some(v) => {
+                self.visual.surface_roles.insert(node, v);
+            }
+            None => {
+                self.visual.surface_roles.remove(node);
+            }
+        }
+        match snap.border {
+            Some(v) => {
+                self.visual.borders.insert(node, v);
+            }
+            None => {
+                self.visual.borders.remove(node);
+            }
+        }
+        match snap.border_role {
+            Some(v) => {
+                self.visual.border_roles.insert(node, v);
+            }
+            None => {
+                self.visual.border_roles.remove(node);
+            }
+        }
+        match snap.corner_radii {
+            Some(v) => {
+                self.visual.corner_radii.insert(node, v);
+            }
+            None => {
+                self.visual.corner_radii.remove(node);
+            }
+        }
+        match snap.shadow {
+            Some(v) => {
+                self.visual.shadows.insert(node, v);
+            }
+            None => {
+                self.visual.shadows.remove(node);
+            }
+        }
+        match snap.opacity {
+            Some(v) => {
+                self.visual.opacity.insert(node, v);
+            }
+            None => {
+                self.visual.opacity.remove(node);
+            }
+        }
+        match snap.cursor {
+            Some(v) => {
+                self.cursors.insert(node, v);
+            }
+            None => {
+                self.cursors.remove(node);
+            }
+        }
+        match snap.focusable {
+            Some(v) => {
+                self.focusables.insert(node, v);
+            }
+            None => {
+                self.focusables.remove(node);
+            }
+        }
+        match snap.focus_order {
+            Some(v) => {
+                self.focus_orders.insert(node, v);
+            }
+            None => {
+                self.focus_orders.remove(node);
+            }
+        }
+        match snap.ax {
+            Some((role, name, states)) => {
+                let _ = self.ax.register(node, role, name);
+                let _ = self.ax.update_states(node, states);
+            }
+            None => {
+                let _ = self.ax.unregister(node);
+            }
+        }
+        if let Some((parent, idx)) = snap.parent_pos {
+            let _ = self.scene.tree.insert_child(
+                parent,
+                node,
+                InsertPos::At(u32::try_from(idx).unwrap_or(u32::MAX)),
+            );
+        }
+        self.scene.mark_structure_dirty();
+    }
+
     /// 设置节点文本光标。
     pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
         self.editor.set_caret(&self.scene, node, byte_index);
@@ -1468,8 +1695,40 @@ impl FrameEngine {
         self.editor.clear_caret(node);
         self.scene.mark_geometry_dirty();
     }
-    /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x`)。
+    /// 处理文本编辑按键(含 `ArrowUp`/`ArrowDown` 保持 `preferred_caret_x` 与视觉 BiDi+ZWJ `ArrowLeft`/`ArrowRight`)。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(key, Key::ArrowLeft | Key::ArrowRight)
+            && let Some(leaf) = self.scene.leaf_texts.get(node).cloned()
+            && !leaf.content.is_empty()
+            && let Some(geom) = self.geometry.get(node)
+        {
+            let text_scale = self.visual.adaptive_env.text_scale;
+            let spec = text_spec_at_scale(&leaf, text_scale);
+            let span_specs = text_spans_at_scale(&leaf, text_scale);
+            let len = leaf.content.len();
+            let current = self.editor.caret.get(node).copied().unwrap_or(0).min(len);
+            let current_aff = self
+                .editor
+                .caret_affinity
+                .get(node)
+                .copied()
+                .unwrap_or(forma_text::CaretAffinity::Downstream);
+            let (next, next_aff) = self.text.move_visual_cursor_with_affinity(
+                &leaf.content,
+                &spec,
+                &span_specs,
+                Some(geom.content_width),
+                current,
+                current_aff,
+                matches!(key, Key::ArrowRight),
+            );
+            self.editor
+                .move_caret_to(node, len, current, next, shift, false);
+            self.editor.caret_affinity.insert(node, next_aff);
+            self.scene.mark_geometry_dirty();
+            return true;
+        }
         if matches!(key, Key::ArrowUp | Key::ArrowDown) {
             let Some(leaf) = self.scene.leaf_texts.get(node).cloned() else {
                 return false;

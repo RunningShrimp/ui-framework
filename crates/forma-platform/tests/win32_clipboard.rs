@@ -153,4 +153,26 @@ mod imp {
         assert!(matches!(&events[2], DragDropEvent::Drop(p, _, _) if p.file_uris == uris));
         surface.close(id).expect("close Win32 owner window");
     }
+
+    #[test]
+    fn win32_outbound_drag_object_clones_hglobals_and_handles_drop_source() {
+        use forma_kernel::ClipboardPayload;
+
+        let surface = Win32Surface::new().expect("init Win32Surface");
+        assert!(matches!(
+            surface.probe_outbound_drag_object(&ClipboardPayload::default()),
+            Err(forma_kernel::FormaError::InvalidOperation { .. })
+        ));
+        let payload = ClipboardPayload {
+            plain_text: Some(String::from("outbound-win32")),
+            html: Some(String::from("<b>drag</b>")),
+            file_uris: vec![String::from("file:///C:/Temp/out.txt")],
+            ..ClipboardPayload::default()
+        };
+        assert!(
+            surface
+                .probe_outbound_drag_object(&payload)
+                .expect("outbound COM DnD probe")
+        );
+    }
 }

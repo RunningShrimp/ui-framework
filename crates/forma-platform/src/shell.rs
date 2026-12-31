@@ -495,6 +495,24 @@ pub trait OsShell {
             "permission request not supported on this platform",
         ))
     }
+
+    /// Begin an OS outbound cross-application drag session carrying `payload` from `window`
+    /// (`SPEC-V5-06-R4`). Default returns [`FormaError::CapabilityDenied`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `payload` fails validation (empty, oversized,
+    /// or interior NUL bytes), or [`FormaError::CapabilityDenied`] if outbound drag is
+    /// unsupported or no active pointer gesture/window exists.
+    fn start_drag(
+        &mut self,
+        _window: WindowId,
+        _payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        Err(capability_denied(
+            "drag_drop",
+            "outbound drag-and-drop not supported on this platform",
+        ))
+    }
 }
 
 /// Shared test assertion verifying that every [`OsShell`] method on an unsupported surface
@@ -586,6 +604,13 @@ pub(crate) fn assert_all_os_shell_denied<S: OsShell + forma_runtime::Surface>(su
         ));
         assert!(matches!(
             surface.request_permission(PermissionKind::Notifications),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    if !caps.contains(PlatformCapabilities::UDMF_DRAG_DROP) {
+        let payload = forma_kernel::ClipboardPayload::from_plain_text("drag");
+        assert!(matches!(
+            surface.start_drag(WindowId(1), &payload),
             Err(FormaError::CapabilityDenied { .. })
         ));
     }

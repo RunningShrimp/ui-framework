@@ -30,6 +30,7 @@ pub(crate) const ATOM_NONE: u32 = 0;
 pub(crate) const ATOM_ATOM: u32 = 4;
 pub(crate) const ATOM_CARDINAL: u32 = 6;
 pub(crate) const ATOM_STRING: u32 = 31;
+pub(crate) const ATOM_WINDOW: u32 = 33;
 
 // X11 core event codes.
 pub(crate) const EV_KEY_PRESS: u8 = 2;
@@ -1352,6 +1353,62 @@ impl X11Connection {
         req.extend_from_slice(event);
         let _ = self.send_request(&req)?;
         Ok(())
+    }
+
+    /// X11 `TranslateCoordinates` (opcode 40): returns `(child, dst_x, dst_y)`.
+    pub(crate) fn translate_coordinates(
+        &mut self,
+        src_window: u32,
+        dst_window: u32,
+        src_x: i16,
+        src_y: i16,
+    ) -> Result<(u32, i16, i16), FormaError> {
+        let mut req = Vec::with_capacity(16);
+        req.extend_from_slice(&[40, 0]);
+        req.extend_from_slice(&4u16.to_le_bytes());
+        req.extend_from_slice(&src_window.to_le_bytes());
+        req.extend_from_slice(&dst_window.to_le_bytes());
+        req.extend_from_slice(&src_x.to_le_bytes());
+        req.extend_from_slice(&src_y.to_le_bytes());
+        let seq = self.send_request(&req)?;
+        let reply = self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)?;
+        if reply.len() < 20 {
+            return Err(invalid_op("short X11 TranslateCoordinates reply"));
+        }
+        let child = u32::from_le_bytes([reply[12], reply[13], reply[14], reply[15]]);
+        let dst_x = i16::from_le_bytes([reply[16], reply[17]]);
+        let dst_y = i16::from_le_bytes([reply[18], reply[19]]);
+        Ok((child, dst_x, dst_y))
+    }
+
+    /// X11 `QueryTree` (opcode 15): returns `(root, parent, children)`.
+    pub(crate) fn query_tree(&mut self, window: u32) -> Result<(u32, u32, Vec<u32>), FormaError> {
+        let mut req = Vec::with_capacity(8);
+        req.extend_from_slice(&[15, 0]);
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&window.to_le_bytes());
+        let seq = self.send_request(&req)?;
+        let reply = self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)?;
+        if reply.len() < 32 {
+            return Err(invalid_op("short X11 QueryTree reply"));
+        }
+        let root = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
+        let parent = u32::from_le_bytes([reply[12], reply[13], reply[14], reply[15]]);
+        let count = usize::from(u16::from_le_bytes([reply[16], reply[17]]));
+        let mut children = Vec::with_capacity(count.min(4096));
+        for i in 0..count {
+            let off = 32 + i * 4;
+            if off + 4 > reply.len() {
+                break;
+            }
+            children.push(u32::from_le_bytes([
+                reply[off],
+                reply[off + 1],
+                reply[off + 2],
+                reply[off + 3],
+            ]));
+        }
+        Ok((root, parent, children))
     }
 
     pub(crate) fn get_keyboard_mapping(&mut self) -> Result<BTreeMap<u8, u32>, FormaError> {

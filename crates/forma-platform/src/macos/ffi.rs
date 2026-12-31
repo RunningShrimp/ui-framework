@@ -28,11 +28,12 @@ use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
     NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSCursor,
-    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage,
-    NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel,
-    NSPasteboard, NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL,
-    NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSDeviceRGBColorSpace, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSEventType, NSImage, NSImageScaling,
+    NSImageView, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPanel, NSPasteboard,
+    NSPasteboardItem, NSPasteboardReadingOptionKey, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
+    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
     NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
@@ -1356,11 +1357,9 @@ fn encode_image_to_png_data(img: &ImageBuffer) -> Result<Retained<NSData>, Forma
     Ok(data)
 }
 
-fn write_pasteboard_payload_to(
-    pb: &NSPasteboard,
+fn build_pasteboard_items(
     payload: &ClipboardPayload,
-) -> Result<(), FormaError> {
-    crate::guard_clipboard_payload_write(true, payload)?;
+) -> Result<Vec<Retained<NSPasteboardItem>>, FormaError> {
     let png_data = match payload.image_rgba.as_ref() {
         Some(img) => Some(encode_image_to_png_data(img)?),
         None => None,
@@ -1394,7 +1393,7 @@ fn write_pasteboard_payload_to(
             NSPasteboardTypeFileURL,
         )
     };
-    let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+    let mut items: Vec<Retained<NSPasteboardItem>> = Vec::new();
     let has_primary = payload.plain_text.is_some()
         || payload.html.is_some()
         || png_data.is_some()
@@ -1429,7 +1428,7 @@ fn write_pasteboard_payload_to(
                 reason: "NSPasteboardItem setString (file_url) failed".to_owned(),
             });
         }
-        items.push(ProtocolObject::from_retained(primary));
+        items.push(primary);
     }
     for extra_url in file_url_strings.iter().skip(1) {
         let item = NSPasteboardItem::new();
@@ -1438,8 +1437,21 @@ fn write_pasteboard_payload_to(
                 reason: "NSPasteboardItem setString (extra file_url) failed".to_owned(),
             });
         }
-        items.push(ProtocolObject::from_retained(item));
+        items.push(item);
     }
+    Ok(items)
+}
+
+fn write_pasteboard_payload_to(
+    pb: &NSPasteboard,
+    payload: &ClipboardPayload,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_payload_write(true, payload)?;
+    let built = build_pasteboard_items(payload)?;
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = built
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
 
     let _ = pb.clearContents();
     if items.is_empty() {
@@ -1455,6 +1467,122 @@ fn write_pasteboard_payload_to(
             reason: "NSPasteboard writeObjects failed".to_owned(),
         })
     }
+}
+
+pub(crate) struct FormaDragSourceIvars {
+    ended: Cell<bool>,
+}
+
+define_class!(
+    // SAFETY:
+    // - NSObject subclass with no extra drop side effects.
+    // - MainThreadOnly matches AppKit NSDraggingSource requirement.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FormaDragSourceIvars]
+    pub(crate) struct FormaDragSource;
+
+    unsafe impl NSObjectProtocol for FormaDragSource {}
+
+    unsafe impl NSDraggingSource for FormaDragSource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_session_source_operation_mask(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn dragging_session_ended(
+            &self,
+            _session: &NSDraggingSession,
+            _screen_point: NSPoint,
+            _operation: NSDragOperation,
+        ) {
+            self.ivars().ended.set(true);
+        }
+    }
+);
+
+impl FormaDragSource {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(FormaDragSourceIvars {
+            ended: Cell::new(false),
+        });
+        // SAFETY: NSObject designated init on main thread after ivar initialization.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ivars().ended.get()
+    }
+}
+
+/// Start a real AppKit outbound dragging session on `view`, returning a `FormaDragSource`
+/// that the caller MUST retain until `is_ended()` is `true` or the owning window closes.
+pub(crate) fn start_dragging_session(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    event: &NSEvent,
+    payload: &ClipboardPayload,
+) -> Result<Retained<FormaDragSource>, FormaError> {
+    crate::common::drag_drop::validate_outbound_drag_payload(payload)?;
+    let pb_items = build_pasteboard_items(payload)?;
+    let loc = view.convertPoint_fromView(event.locationInWindow(), None);
+    let drag_img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
+    let mut drag_items: Vec<Retained<NSDraggingItem>> = Vec::with_capacity(pb_items.len());
+    for item in pb_items {
+        let writer = ProtocolObject::from_retained(item);
+        let d_item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
+        let frame = NSRect::new(loc, NSSize::new(1.0, 1.0));
+        // SAFETY: `drag_img` is a valid 1x1 `NSImage` kept alive across this call; AppKit retains it.
+        unsafe {
+            d_item.setDraggingFrame_contents(frame, Some(drag_img.as_ref()));
+        }
+        drag_items.push(d_item);
+    }
+    let refs: Vec<&NSDraggingItem> = drag_items.iter().map(|i| i.as_ref()).collect();
+    let arr = NSArray::from_slice(&refs);
+    let source = FormaDragSource::new(mtm);
+    let source_proto: &ProtocolObject<dyn NSDraggingSource> = ProtocolObject::from_ref(&*source);
+    let _session = view.beginDraggingSessionWithItems_event_source(&arr, event, source_proto);
+    Ok(source)
+}
+
+/// Main-thread probe exercising outbound `NSDraggingItem` / `NSDraggingSource` creation and
+/// `beginDraggingSessionWithItems:event:source:` (`SPEC-V5-06-R4`).
+#[doc(hidden)]
+pub fn dnd_probe_start_drag(
+    mtm: MainThreadMarker,
+    view: &NSView,
+    window: &NSWindow,
+    payload: &ClipboardPayload,
+) -> Result<bool, FormaError> {
+    let cls = NSEvent::class();
+    let null_ctx: *const AnyObject = core::ptr::null();
+    // SAFETY: `+[NSEvent mouseEventWithType:...]` accepts a nil `NSGraphicsContext*` and returns
+    // an autoreleased `NSEvent*` or nil on the main thread.
+    let event: Option<Retained<NSEvent>> = unsafe {
+        msg_send![
+            cls,
+            mouseEventWithType: NSEventType::LeftMouseDown,
+            location: NSPoint::new(12.0, 12.0),
+            modifierFlags: NSEventModifierFlags::empty(),
+            timestamp: 0.0f64,
+            windowNumber: window.windowNumber(),
+            context: null_ctx,
+            eventNumber: 1isize,
+            clickCount: 1isize,
+            pressure: 1.0f32
+        ]
+    };
+    let event = event.ok_or_else(|| FormaError::InvalidOperation {
+        reason: "failed to construct synthetic LeftMouseDown NSEvent".to_owned(),
+    })?;
+    let _source = start_dragging_session(mtm, view, &event, payload)?;
+    Ok(true)
 }
 
 /// 读取系统富剪贴板载荷（`NSPasteboard::generalPasteboard`，仅限主线程）。

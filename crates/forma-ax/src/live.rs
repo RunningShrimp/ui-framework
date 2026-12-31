@@ -55,6 +55,123 @@ const REPLY_POLL_SLICE: Duration = Duration::from_millis(50);
 const METHOD_DEV_RELOAD_SCRIPT: &str = "dev/reload_script";
 /// Bounded queue depth for pending hot-reload RPCs.
 const MAX_PENDING_DEV_RELOADS: usize = 4;
+/// Maximum raw `.fuic` v2 binary payload accepted per hot reload (512 KiB; `SPEC-V5-06-R4`).
+pub const MAX_RELOAD_FUIC_BYTES: usize = 512 * 1024;
+/// Maximum base64-encoded length for `MAX_RELOAD_FUIC_BYTES` (`ceil(512 KiB / 3) * 4`).
+pub const MAX_RELOAD_FUIC_BASE64_CHARS: usize = 699_052;
+
+/// Decode a `dev/reload_script` `fuic_base64` payload in L4 `forma-ax` and apply it atomically
+/// to `(executor, engine)` via [`forma_runtime::UiCommandExecutor::apply_bytes_rollback_safe`].
+///
+/// Keeps `serde_json` and `base64` decoding strictly inside L4 (`ADR-018`) while returning a
+/// `DevReloadOutcome`-compatible JSON object on both commit and rollback-safe rejection so the
+/// host PID stays alive across malformed mid-edit `.fuic` writes (`SPEC-V5-06-R4`).
+///
+/// # Errors
+/// Returns `(jsonrpc_code, message)` for invalid/missing/oversized protocol parameters.
+pub fn dispatch_fuic_reload_rpc(
+    executor: &mut forma_runtime::UiCommandExecutor,
+    engine: &mut forma_runtime::FrameEngine,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (i64, String)> {
+    use base64::Engine as _;
+
+    let obj = params.as_object().ok_or_else(|| {
+        (
+            -32602,
+            "dev/reload_script params must be an object".to_owned(),
+        )
+    })?;
+    if obj.contains_key("bundle") || obj.contains_key("dtcg_json") {
+        return Err((
+            -32602,
+            "fuic_base64 cannot be combined with bundle or dtcg_json".to_owned(),
+        ));
+    }
+    let Some(b64_val) = obj.get("fuic_base64") else {
+        return Err((-32602, "missing fuic_base64 parameter".to_owned()));
+    };
+    let Some(b64) = b64_val.as_str() else {
+        return Err((-32602, "fuic_base64 must be a string".to_owned()));
+    };
+    if b64.is_empty() {
+        return Err((-32602, "fuic_base64 must not be empty".to_owned()));
+    }
+    if b64.len() > MAX_RELOAD_FUIC_BASE64_CHARS {
+        return Err((
+            -32602,
+            format!("fuic_base64 exceeds {MAX_RELOAD_FUIC_BASE64_CHARS} char limit"),
+        ));
+    }
+
+    let started = std::time::Instant::now();
+    let pid = std::process::id();
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
+        Ok(b) => b,
+        Err(err) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(serde_json::json!({
+                "ok": false,
+                "pid": pid,
+                "elapsed_ms": elapsed_ms,
+                "commands_applied": 0,
+                "root_id": executor.root_command_id().map(|id| id.0),
+                "restored": 0,
+                "skipped": 0,
+                "tokens_applied": false,
+                "error": {
+                    "stage": "fuic_decode",
+                    "message": format!("invalid base64 payload: {err}"),
+                    "stack": "",
+                }
+            }));
+        }
+    };
+    if bytes.len() > MAX_RELOAD_FUIC_BYTES {
+        return Err((
+            -32602,
+            format!("decoded .fuic payload exceeds {MAX_RELOAD_FUIC_BYTES} byte limit"),
+        ));
+    }
+
+    let wire_ok = forma_runtime::decode_batch(&bytes).is_ok();
+    match executor.apply_bytes_rollback_safe(engine, &bytes) {
+        Ok(report) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(serde_json::json!({
+                "ok": true,
+                "pid": pid,
+                "elapsed_ms": elapsed_ms,
+                "commands_applied": report.commands_applied,
+                "root_id": report.root.0,
+                "node_count": report.node_count,
+                "restored": 0,
+                "skipped": 0,
+                "tokens_applied": false,
+                "error": serde_json::Value::Null,
+            }))
+        }
+        Err(err) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let stage = if wire_ok { "fuic_apply" } else { "fuic_decode" };
+            Ok(serde_json::json!({
+                "ok": false,
+                "pid": pid,
+                "elapsed_ms": elapsed_ms,
+                "commands_applied": 0,
+                "root_id": executor.root_command_id().map(|id| id.0),
+                "restored": 0,
+                "skipped": 0,
+                "tokens_applied": false,
+                "error": {
+                    "stage": stage,
+                    "message": err.to_string(),
+                    "stack": "",
+                }
+            }))
+        }
+    }
+}
 
 /// Configuration for [`LiveAxBridge::from_config`].
 #[derive(Clone, Debug)]
@@ -2473,5 +2590,82 @@ mod tests {
         assert!(woke_on_dev);
         assert_eq!(served, 2);
         assert_eq!(handler_calls, 1);
+    }
+
+    #[test]
+    fn dispatch_fuic_reload_rpc_validates_bounds_and_rolls_back_malformed_bytes() {
+        use base64::Engine as _;
+        use forma_layout::Size;
+        use forma_runtime::ir_schema::NodeKind;
+        use forma_runtime::{CommandNodeId, UiCommand, UiCommandExecutor, encode_batch};
+
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+
+        let valid = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(&valid);
+        let ok = dispatch_fuic_reload_rpc(
+            &mut exec,
+            &mut engine,
+            &serde_json::json!({ "fuic_base64": valid_b64 }),
+        )
+        .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["commands_applied"], 2);
+        assert_eq!(ok["root_id"], 1);
+
+        // Oversized base64 rejected pre-decode with -32602.
+        let huge = "A".repeat(MAX_RELOAD_FUIC_BASE64_CHARS + 1);
+        let err = dispatch_fuic_reload_rpc(
+            &mut exec,
+            &mut engine,
+            &serde_json::json!({ "fuic_base64": huge }),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, -32602);
+
+        // Mixing fuic_base64 with bundle rejected with -32602.
+        let mix_err = dispatch_fuic_reload_rpc(
+            &mut exec,
+            &mut engine,
+            &serde_json::json!({ "fuic_base64": valid_b64, "bundle": "1" }),
+        )
+        .unwrap_err();
+        assert_eq!(mix_err.0, -32602);
+
+        // Invalid base64 yields structured ok=false without crashing.
+        let bad_b64 = dispatch_fuic_reload_rpc(
+            &mut exec,
+            &mut engine,
+            &serde_json::json!({ "fuic_base64": "!!!not-base64!!!" }),
+        )
+        .unwrap();
+        assert_eq!(bad_b64["ok"], false);
+        assert_eq!(bad_b64["error"]["stage"], "fuic_decode");
+
+        // Truncated FUIC bytes yield stage="fuic_decode" and keep root 1 alive.
+        let trunc_b64 = base64::engine::general_purpose::STANDARD.encode(&valid[..4]);
+        let bad_wire = dispatch_fuic_reload_rpc(
+            &mut exec,
+            &mut engine,
+            &serde_json::json!({ "fuic_base64": trunc_b64 }),
+        )
+        .unwrap();
+        assert_eq!(bad_wire["ok"], false);
+        assert_eq!(bad_wire["error"]["stage"], "fuic_decode");
+        assert_eq!(exec.root_command_id(), Some(CommandNodeId(1)));
     }
 }

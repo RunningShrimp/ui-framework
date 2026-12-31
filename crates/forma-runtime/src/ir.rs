@@ -2314,6 +2314,22 @@ enum GestureDispatchEntry {
     },
 }
 
+fn snapshot_node_table<T: Clone>(table: &NodeTable<T>) -> Vec<(NodeId, T)> {
+    let mut out = Vec::new();
+    table.for_each(|node, val| {
+        out.push((node, val.clone()));
+    });
+    out
+}
+
+fn restore_node_table<T>(entries: Vec<(NodeId, T)>) -> NodeTable<T> {
+    let mut table = NodeTable::new();
+    for (node, val) in entries {
+        table.insert(node, val);
+    }
+    table
+}
+
 fn gesture_phase_byte(phase: GesturePhase) -> u8 {
     match phase {
         GesturePhase::Began => 0,
@@ -2321,6 +2337,17 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
         GesturePhase::Ended => 2,
         GesturePhase::Cancelled => 3,
     }
+}
+
+/// Result summary returned by [`UiCommandExecutor::apply_bytes_rollback_safe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuicReloadReport {
+    /// Committed root command node ID.
+    pub root: CommandNodeId,
+    /// Number of commands decoded and committed in this `.fuic` batch.
+    pub commands_applied: usize,
+    /// Active node count tracked by the executor after commit.
+    pub node_count: usize,
 }
 
 /// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
@@ -2636,6 +2663,306 @@ impl UiCommandExecutor {
     ) -> Result<CommandNodeId, FormaError> {
         let cmds = decode_batch(bytes)?;
         self.apply_batch(engine, &cmds)
+    }
+
+    /// Atomically decode and apply a `.fuic` v2 batch while rolling back executor and engine
+    /// mutations on any decode, validation, or post-validation mid-commit failure (`SPEC-V5-06-R4`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] after restoring the pre-reload state on failure.
+    pub fn apply_bytes_rollback_safe(
+        &mut self,
+        engine: &mut FrameEngine,
+        bytes: &[u8],
+    ) -> Result<FuicReloadReport, FormaError> {
+        self.apply_bytes_rollback_safe_inner(engine, bytes, None)
+    }
+
+    fn apply_bytes_rollback_safe_inner(
+        &mut self,
+        engine: &mut FrameEngine,
+        bytes: &[u8],
+        fail_after_cmd: Option<usize>,
+    ) -> Result<FuicReloadReport, FormaError> {
+        let cmds = decode_batch(bytes)?;
+        let validated = self.validate_and_fold_batch(engine, &cmds)?;
+        // Reject destructive RemoveSubtree + post-validation failures cleanly before Phase 3 where
+        // possible, and guard every non-RemoveSubtree mutation with a transactional undo log.
+        let prev_id_to_node = self.id_to_node.clone();
+        let prev_node_to_id = snapshot_node_table(&self.node_to_id);
+        let prev_node_kinds = self.node_kinds.clone();
+        let prev_active_drags = self.active_drags.clone();
+        let prev_last_root = self.last_root;
+        let prev_next_drag_ns = self.next_drag_ns;
+        let prev_pending_events = self.pending_events.borrow().clone();
+        let prev_hit_slop = snapshot_node_table(&self.hit_slop);
+        let prev_unapplied = snapshot_node_table(&self.unapplied_modifiers);
+        let prev_env_scopes = snapshot_node_table(&self.env_scopes);
+        let prev_command_bindings = snapshot_node_table(&self.command_bindings);
+        let prev_gesture_dispatch = snapshot_node_table(&self.gesture_dispatch);
+        let prev_listeners = snapshot_node_table(&self.listeners);
+
+        let mut created_nodes: Vec<NodeId> = Vec::new();
+        let mut node_snapshots: BTreeMap<NodeId, crate::engine::NodeUndoSnapshot> = BTreeMap::new();
+        let capture =
+            |engine: &FrameEngine,
+             id: CommandNodeId,
+             id_map: &BTreeMap<CommandNodeId, NodeId>,
+             created: &[NodeId],
+             snaps: &mut BTreeMap<NodeId, crate::engine::NodeUndoSnapshot>| {
+                if let Some(&node) = id_map.get(&id)
+                    && !created.contains(&node)
+                    && !snaps.contains_key(&node)
+                    && let Some(snap) = engine.snapshot_node_for_rollback(node)
+                {
+                    snaps.insert(node, snap);
+                }
+            };
+
+        let fallback_root = self.last_root;
+        let mut committed_root: Option<CommandNodeId> = None;
+        let commands_applied = validated.len();
+
+        let commit_res: Result<CommandNodeId, FormaError> = (|| {
+            for (idx, cmd) in validated.into_iter().enumerate() {
+                if fail_after_cmd == Some(idx) {
+                    return Err(invalid_ir("injected post-validation failure"));
+                }
+                match cmd {
+                    ValidatedCommand::CreateNode { id, kind } => {
+                        let node = engine.try_create_node()?;
+                        created_nodes.push(node);
+                        self.id_to_node.insert(id, node);
+                        self.node_to_id.insert(node, id);
+                        self.node_kinds.insert(id, kind);
+                    }
+                    ValidatedCommand::SetModifiers {
+                        id,
+                        mode,
+                        folded,
+                        opacity_explicit,
+                        existed_before,
+                    } => {
+                        capture(
+                            engine,
+                            id,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        let node = self.require_node(id)?;
+                        self.apply_folded_modifiers(
+                            engine,
+                            node,
+                            mode,
+                            *folded,
+                            opacity_explicit,
+                            existed_before,
+                        )?;
+                    }
+                    ValidatedCommand::SetText {
+                        id,
+                        text,
+                        font_size,
+                        weight,
+                        multiline,
+                    } => {
+                        capture(
+                            engine,
+                            id,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        let node = self.require_node(id)?;
+                        engine.set_leaf_text(node, text, font_size, weight, None);
+                        engine.set_leaf_multiline(node, multiline);
+                    }
+                    ValidatedCommand::InsertChild { parent, child, pos } => {
+                        capture(
+                            engine,
+                            child,
+                            &self.id_to_node,
+                            &created_nodes,
+                            &mut node_snapshots,
+                        );
+                        let parent_node = self.require_node(parent)?;
+                        let child_node = self.require_node(child)?;
+                        engine.insert_child(parent_node, child_node, pos)?;
+                    }
+                    ValidatedCommand::RemoveSubtree { id } => {
+                        let node = self.require_node(id)?;
+                        self.remove_subtree_state(engine, node)?;
+                        engine.unmount_subtree(node)?;
+                    }
+                    ValidatedCommand::OverlayOp { id, op } => {
+                        let node = self.require_node(id)?;
+                        match op {
+                            OverlayCommand::Open {
+                                kind,
+                                anchor,
+                                dismiss_on_outside,
+                                modal_scrim,
+                            } => {
+                                let anchor_node = match anchor {
+                                    Some(a) => Some(self.require_node(a)?),
+                                    None => None,
+                                };
+                                engine.push_overlay(OverlayEntry {
+                                    node,
+                                    kind,
+                                    anchor: anchor_node,
+                                    dismiss_on_outside,
+                                    modal_scrim,
+                                })?;
+                            }
+                            OverlayCommand::Close => {
+                                if self.close_overlay_node(engine, node)? {
+                                    self.pending_events
+                                        .borrow_mut()
+                                        .push(UiEvent::OverlayClosed(id));
+                                }
+                            }
+                        }
+                    }
+                    ValidatedCommand::DragOp { id, op } => {
+                        let node = self.require_node(id)?;
+                        let now_ns = self.next_drag_ns;
+                        self.next_drag_ns = self.next_drag_ns.saturating_add(DRAG_NS_STEP);
+                        match op {
+                            DragCommand::Begin {
+                                pointer_x,
+                                pointer_y,
+                            } => {
+                                self.active_drags
+                                    .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
+                                let _ = engine.feed_targeted_pointer_event(
+                                    id.0,
+                                    EventType::PointerDown,
+                                    Some(node),
+                                    Point {
+                                        x: pointer_x,
+                                        y: pointer_y,
+                                    },
+                                    now_ns,
+                                );
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 0,
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                            DragCommand::Update { dx, dy } => {
+                                let entry = self.active_drags.get_mut(&id).ok_or_else(|| {
+                                    invalid_ir("DragOp::Update without active Begin")
+                                })?;
+                                entry.2 = dx;
+                                entry.3 = dy;
+                                let (start_x, start_y) = (entry.0, entry.1);
+                                let _ = engine.feed_targeted_pointer_event(
+                                    id.0,
+                                    EventType::PointerMove,
+                                    Some(node),
+                                    Point {
+                                        x: start_x + dx,
+                                        y: start_y + dy,
+                                    },
+                                    now_ns,
+                                );
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 1,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                            DragCommand::End => {
+                                let (start_x, start_y, last_dx, last_dy) =
+                                    self.active_drags.remove(&id).ok_or_else(|| {
+                                        invalid_ir("DragOp::End without active Begin")
+                                    })?;
+                                let _ = engine.feed_targeted_pointer_event(
+                                    id.0,
+                                    EventType::PointerUp,
+                                    Some(node),
+                                    Point {
+                                        x: start_x + last_dx,
+                                        y: start_y + last_dy,
+                                    },
+                                    now_ns,
+                                );
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 2,
+                                    dx: last_dx,
+                                    dy: last_dy,
+                                });
+                            }
+                            DragCommand::Cancel => {
+                                self.active_drags.remove(&id);
+                                engine.cancel_pointer_event(id.0);
+                                self.pending_events.borrow_mut().push(UiEvent::Drag {
+                                    node: id,
+                                    phase: 3,
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                        }
+                    }
+                    ValidatedCommand::SetEnv { id, overrides } => {
+                        let node = self.require_node(id)?;
+                        self.env_scopes.insert(node, overrides.to_vec());
+                    }
+                    ValidatedCommand::BindCommand { id, command, event } => {
+                        let node = self.require_node(id)?;
+                        engine.bind_command_handler(node, command)?;
+                        self.attach_command_listener(engine, node, command, event)?;
+                    }
+                    ValidatedCommand::Commit { root } => {
+                        engine.normalize_selections()?;
+                        self.last_root = Some(root);
+                        committed_root = Some(root);
+                    }
+                }
+            }
+            committed_root
+                .or(self.last_root)
+                .or(fallback_root)
+                .ok_or_else(|| invalid_ir("FUIC v2 batch missing Commit command"))
+        })();
+
+        match commit_res {
+            Ok(root) => Ok(FuicReloadReport {
+                root,
+                commands_applied,
+                node_count: self.id_to_node.len(),
+            }),
+            Err(err) => {
+                // Unmount newly created nodes and restore every mutated pre-existing node.
+                for node in created_nodes.into_iter().rev() {
+                    let _ = engine.unmount_subtree(node);
+                }
+                for (node, snap) in node_snapshots {
+                    engine.restore_node_from_rollback(node, snap);
+                }
+                self.id_to_node = prev_id_to_node;
+                self.node_to_id = restore_node_table(prev_node_to_id);
+                self.node_kinds = prev_node_kinds;
+                self.active_drags = prev_active_drags;
+                self.last_root = prev_last_root;
+                self.next_drag_ns = prev_next_drag_ns;
+                *self.pending_events.borrow_mut() = prev_pending_events;
+                self.hit_slop = restore_node_table(prev_hit_slop);
+                self.unapplied_modifiers = restore_node_table(prev_unapplied);
+                self.env_scopes = restore_node_table(prev_env_scopes);
+                self.command_bindings = restore_node_table(prev_command_bindings);
+                self.gesture_dispatch = restore_node_table(prev_gesture_dispatch);
+                self.listeners = restore_node_table(prev_listeners);
+                Err(err)
+            }
+        }
     }
 
     /// 在任何引擎变更前单趟预检并折算全部命令为 `Vec<ValidatedCommand>`,全部通过后执行。
@@ -6545,5 +6872,165 @@ mod tests {
         raw_bad_tag.push(9); // invalid track tag
         raw_bad_tag.extend_from_slice(&0u16.to_le_bytes());
         assert!(decode_batch(&raw_bad_tag).is_err());
+    }
+
+    #[test]
+    fn apply_bytes_rollback_safe_preserves_tree_on_malformed_or_mid_commit_error() {
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+
+        let initial = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "v1-stable".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let report = exec
+            .apply_bytes_rollback_safe(&mut engine, &initial)
+            .unwrap();
+        assert_eq!(report.root, CommandNodeId(1));
+        assert_eq!(report.commands_applied, 5);
+        assert_eq!(report.node_count, 2);
+
+        let text_node = exec.node_id(CommandNodeId(2)).unwrap();
+        let assert_stable = |exec: &UiCommandExecutor, engine: &FrameEngine| {
+            assert_eq!(exec.root_command_id(), Some(CommandNodeId(1)));
+            assert_eq!(exec.node_count(), 2);
+            assert_eq!(exec.node_id(CommandNodeId(2)), Some(text_node));
+            assert_eq!(engine.leaf_text(text_node).unwrap().content, "v1-stable");
+            assert!(exec.node_id(CommandNodeId(99)).is_none());
+        };
+
+        // 1. Truncated mid-edit header.
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &initial[..5])
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 2. Bad magic / v1 version.
+        let mut bad_ver = initial.clone();
+        bad_ver[4] = 1;
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_ver)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 3. Trailing garbage byte.
+        let mut trailing = initial.clone();
+        trailing.push(0xAA);
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &trailing)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 4. Oversized command count (u32::MAX).
+        let mut huge_cnt = Vec::from(*FUIC_MAGIC);
+        huge_cnt.push(FUIC_VERSION);
+        huge_cnt.push(FUIC_FLAGS_DEFAULT);
+        huge_cnt.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &huge_cnt)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 5. DragOp::Update without Begin.
+        let bad_drag = encode_batch(&[
+            UiCommand::DragOp {
+                id: CommandNodeId(1),
+                op: DragCommand::Update { dx: 10.0, dy: 5.0 },
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_drag)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 6. Genuine post-validation failure vector: SetModifiers(AxName) on an unregistered node
+        //    after CreateNode(99) + SetText(2, "corrupted") in the same batch.
+        let bad_ax_name = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "corrupted".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan-no-role".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &bad_ax_name)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 6b. Injected post-validation failure mid-commit after CreateNode(99) + SetText(2, "corrupted")
+        //     already mutated both executor and engine; rollback must restore both cleanly.
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &bad_ax_name, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        // 7. Subsequent valid update commits cleanly.
+        let v2 = encode_batch(&[
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "v2-updated".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let report_v2 = exec.apply_bytes_rollback_safe(&mut engine, &v2).unwrap();
+        assert_eq!(report_v2.commands_applied, 2);
+        assert_eq!(engine.leaf_text(text_node).unwrap().content, "v2-updated");
     }
 }

@@ -8595,3 +8595,69 @@ fn frame_engine_locale_sets_layout_direction_and_query_system_locale_is_valid() 
         forma_layout::LayoutDirection::Ltr
     );
 }
+
+#[test]
+fn apply_text_key_arrow_left_right_uses_visual_bidi_order() {
+    let mut engine = FrameEngine::new(Size {
+        width: 600.0,
+        height: 120.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let node = engine.create_node();
+    engine.insert_child(root, node, InsertPos::Append).unwrap();
+    engine.set_leaf_text(node, "ab مرحبا 👨‍👩‍👧‍👦 cd", 16.0, 400, None);
+    engine
+        .register_ax(node, Role::TextInput, "bidi-input")
+        .unwrap();
+    let mut s = Style::default();
+    s.size.width = Dimension::length(560.0);
+    s.size.height = Dimension::length(40.0);
+    engine.set_style(node, s).unwrap();
+    let _ = engine.tick_with_inputs(&graph, root, &[]).unwrap();
+
+    // Pure RTL check: pressing ArrowRight from visual left edge (byte len) must decrease offset.
+    let rtl = "مرحبا";
+    engine.set_leaf_text(node, rtl, 16.0, 400, None);
+    let _ = engine.tick_with_inputs(&graph, root, &[]).unwrap();
+    engine.set_text_caret(node, rtl.len());
+    assert!(engine.apply_text_key(node, Key::ArrowRight, false));
+    assert!(
+        engine.caret(node).unwrap() < rtl.len(),
+        "ArrowRight on pure RTL must move visually right (decreasing byte offset), got {:?}",
+        engine.caret(node)
+    );
+    assert!(engine.apply_text_key(node, Key::ArrowLeft, false));
+    assert_eq!(engine.caret(node), Some(rtl.len()));
+
+    // Mixed BiDi + ZWJ check: stepping right from 0 must visit every visual stop without looping.
+    let mixed = "ab مرحبا 👨‍👩‍👧‍👦 cd";
+    engine.set_leaf_text(node, mixed, 16.0, 400, None);
+    let _ = engine.tick_with_inputs(&graph, root, &[]).unwrap();
+    engine.set_text_caret(node, 0);
+    let mut seen = vec![0usize];
+    for _ in 0..40 {
+        let before = engine.caret(node).unwrap();
+        assert!(engine.apply_text_key(node, Key::ArrowRight, false));
+        let after = engine.caret(node).unwrap();
+        if after == before {
+            break;
+        }
+        seen.push(after);
+    }
+    assert_eq!(
+        seen.last().copied(),
+        Some(mixed.len()),
+        "repeated ArrowRight must reach visual end without oscillating: {seen:?}"
+    );
+    // Walk back left all the way to byte 0.
+    for _ in 0..40 {
+        let before = engine.caret(node).unwrap();
+        assert!(engine.apply_text_key(node, Key::ArrowLeft, false));
+        let after = engine.caret(node).unwrap();
+        if after == before {
+            break;
+        }
+    }
+    assert_eq!(engine.caret(node), Some(0));
+}

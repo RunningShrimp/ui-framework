@@ -1007,9 +1007,26 @@ impl crate::shell::OsShell for Win32Surface {
             spec.silent,
         )
     }
+
+    fn start_drag(
+        &mut self,
+        window: WindowId,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<(), FormaError> {
+        let _hwnd = self.core.open_handle(window, "Win32")?;
+        ffi::start_drag(payload)
+    }
 }
 
 impl Win32Surface {
+    /// Non-blocking outbound COM DnD probe for `tests/win32_clipboard.rs` (`SPEC-V5-06-R4`).
+    #[doc(hidden)]
+    pub fn probe_outbound_drag_object(
+        &self,
+        payload: &forma_kernel::ClipboardPayload,
+    ) -> Result<bool, FormaError> {
+        ffi::probe_outbound_drag_object(payload)
+    }
     /// Register popup context menu items (`(command_id, label)`) for an active tray item.
     ///
     /// # Errors
