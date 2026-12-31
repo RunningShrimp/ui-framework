@@ -258,7 +258,8 @@ jobs:
           targets: x86_64-pc-windows-gnu aarch64-linux-android aarch64-apple-ios aarch64-unknown-linux-ohos
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
-      - run: bash scripts/cross-check.sh
+      # Linux gtk-ffi 已在 gates job (ci.yml:150-155) 原生测试;此处允许在无 podman runner 上显式跳过。
+      - run: bash scripts/cross-check.sh --allow-skip-podman
 
   standalone-workspaces:
     name: standalone workspaces (apps + ohos-napi + uniffi + embedded)
@@ -460,9 +461,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-10-15
           components: miri, rust-src
       - uses: Swatinem/rust-cache@v2
       - name: miri (forma-kernel)
@@ -476,8 +477,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # TODO(post-first-green): pin via dtolnay/rust-toolchain@master + toolchain: nightly-YYYY-MM-DD
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-15
       - uses: Swatinem/rust-cache@v2
       # Intentionally omits `--features gpu` to avoid false-positive LSan reports inside Mesa/Lavapipe C drivers.
       - name: asan/lsan (forma-render & forma-platform CPU)

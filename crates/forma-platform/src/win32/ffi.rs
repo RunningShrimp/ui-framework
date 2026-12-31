@@ -2063,6 +2063,8 @@ unsafe extern "system" fn dt_drop(
                     event: DragDropEvent::Leave,
                 },
             );
+            // SAFETY: `pdw_effect` was checked non-null on entry to `dt_drop` and points to
+            // writable COM out-storage for this synchronous call.
             unsafe { *pdw_effect = 0 };
         }
     }));
@@ -2456,6 +2458,8 @@ unsafe extern "system" fn wnd_proc(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let id = UI.with(|ui| ui.borrow().windows.get(&(hwnd as isize)).copied());
         let Some(id) = id else {
+            // SAFETY: invoked by the Win32 dispatcher on the window thread with valid message
+            // args; forwards unhandled/untracked messages (incl. pre-insert/post-destroy).
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
         // SAFETY: 回调只在消息泵线程执行,所有指针来自系统传入的合法消息参数。
@@ -3715,6 +3719,8 @@ pub(crate) fn probe_drop_target_sequence(
         ppv: *mut *mut core::ffi::c_void,
     ) -> HRESULT {
         if !ppv.is_null() {
+            // SAFETY: `ppv` was checked non-null on the line above and points to the COM
+            // out-pointer slot for this `QueryInterface` call.
             unsafe { *ppv = null_mut() };
         }
         E_NOINTERFACE
@@ -3742,6 +3748,8 @@ pub(crate) fn probe_drop_target_sequence(
         let Ok(h) = alloc_hglobal(&mock.bytes) else {
             return E_OUTOFMEMORY;
         };
+        // SAFETY: `med` was checked non-null at entry to `m_get_data` and receives ownership of
+        // freshly allocated `HGLOBAL` `h` on `S_OK`.
         unsafe {
             *med = STGMEDIUM {
                 tymed: TYMED_HGLOBAL as u32,
@@ -3875,6 +3883,8 @@ pub fn init() -> Result<(), String> {
     if hinstance.is_null() {
         return Err("GetModuleHandleW 失败".to_owned());
     }
+    // SAFETY: `WNDCLASSW` is a `#[repr(C)]` Win32 POD struct where all-zero is valid (null
+    // fn/ptr/handles); required fields are set before `RegisterClassW`.
     let mut class: WNDCLASSW = unsafe { std::mem::zeroed() };
     class.style = CS_HREDRAW | CS_VREDRAW;
     class.lpfnWndProc = Some(wnd_proc);
@@ -3897,6 +3907,8 @@ pub fn init() -> Result<(), String> {
 pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<isize, String> {
     let class_name = wide("FormaUIWin32Window");
     let window_name = wide(title);
+    // SAFETY: null `lpModuleName` queries the current process image handle with no pointer
+    // dereference; returned `HMODULE` stays valid for process lifetime.
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
     // SAFETY: 无指针参数的进程 DPI 查询。
@@ -3950,6 +3962,8 @@ pub fn show(hwnd: isize) {
 
 /// 泵消息(非阻塞);返回本批原始事件。
 pub fn pump() -> Vec<RawEvent> {
+    // SAFETY: `MSG` is a `#[repr(C)]` Win32 POD struct where all-zero is valid; populated by
+    // `PeekMessageW` before reading.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     // SAFETY: 标准 Win32 消息循环;PM_REMOVE 立即取走。
     unsafe {
@@ -4112,6 +4126,8 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
         .ok_or_else(|| "帧尺寸非法".to_owned())?;
     let _ = crate::common::blit::checked_packed_rgba_frame("Win32", width, height, bgra.len())
         .map_err(|err| err.to_string())?;
+    // SAFETY: `BITMAPINFO` is a `#[repr(C)]` Win32 POD struct where all-zero is valid;
+    // `bmiHeader` is immediately overwritten below.
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -4121,6 +4137,8 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
         biBitCount: 32,
         biCompression: BI_RGB,
         biSizeImage: 0,
+        // SAFETY: remaining `BITMAPINFOHEADER` integer fields are `#[repr(C)]` POD where zero
+        // is valid for `BI_RGB` (`biSize` set above).
         ..unsafe { std::mem::zeroed() }
     };
     // SAFETY: 所有指针指向本函数持有的切片/结构;DC 一取一还。
@@ -4244,6 +4262,8 @@ fn build_owner_only_sddl() -> Result<String, FormaError> {
         )
     };
     if ok == 0 {
+        // SAFETY: reads thread-local last-error immediately after `GetTokenInformation` returned
+        // `0`, with no intervening Win32 call.
         let err = unsafe { GetLastError() };
         return Err(FormaError::Platform {
             code: err,
@@ -4293,6 +4313,8 @@ fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> Result<NonZero
         )
     };
     if ok == 0 || sd_raw.is_null() {
+        // SAFETY: reads thread-local last-error immediately after
+        // `ConvertStringSecurityDescriptorToSecurityDescriptorW` returned `0` or null `sd_raw`.
         let err = unsafe { GetLastError() };
         return Err(FormaError::Platform {
             code: err,
@@ -4327,6 +4349,8 @@ fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> Result<NonZero
         )
     };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        // SAFETY: reads thread-local last-error immediately after `CreateNamedPipeW` returned
+        // null or `INVALID_HANDLE_VALUE`.
         let err = unsafe { GetLastError() };
         return Err(FormaError::Platform {
             code: err,
@@ -4519,6 +4543,8 @@ impl Read for NamedPipeStream {
                     )
                 };
                 if ok == 0 {
+                    // SAFETY: reads thread-local last-error immediately after `PeekNamedPipe`
+                    // returned `0`, with no intervening Win32 call.
                     let err = unsafe { GetLastError() };
                     return match err {
                         ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(0),
@@ -4577,6 +4603,8 @@ impl Read for NamedPipeStream {
                 std::thread::sleep(PIPE_POLL_SLICE);
                 continue;
             }
+            // SAFETY: reads thread-local last-error immediately after `ReadFile` returned `0`,
+            // with no intervening Win32 call.
             let err = unsafe { GetLastError() };
             match err {
                 ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => return Ok(0),
@@ -4631,6 +4659,8 @@ impl Write for NamedPipeStream {
                 std::thread::sleep(PIPE_POLL_SLICE);
                 continue;
             }
+            // SAFETY: reads thread-local last-error immediately after `WriteFile` returned `0`,
+            // with no intervening Win32 call.
             let err = unsafe { GetLastError() };
             match err {
                 ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
@@ -4704,6 +4734,8 @@ pub fn connect_named_pipe(
                 _not_sync: std::marker::PhantomData,
             });
         }
+        // SAFETY: reads thread-local last-error immediately after `CreateFileW` returned null
+        // or `INVALID_HANDLE_VALUE`.
         let err = unsafe { GetLastError() };
         if err == ERROR_PIPE_BUSY && Instant::now() < deadline {
             std::thread::sleep(PIPE_BUSY_RETRY_SLICE);

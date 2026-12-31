@@ -228,6 +228,8 @@ pub(crate) fn drain_input_queue(
             translate_events(event.cast_const(), id, map_key, &mut translated);
             let handled = i32::from(!translated.is_empty());
             out.extend(translated);
+            // SAFETY: `event` came from `AInputQueue_getEvent(q, ...)` above, was checked non-null,
+            // and `AInputQueue_preDispatchEvent` returned 0 (not consumed); finish it once.
             unsafe { AInputQueue_finishEvent(q, event, handled) };
         }
         event = ptr::null_mut();

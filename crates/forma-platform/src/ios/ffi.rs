@@ -85,12 +85,16 @@ impl OwnedPixelBuffer {
         width: u32,
         height: u32,
     ) -> Result<(), FormaError> {
+        // SAFETY: `self.0` is a live `CVPixelBuffer` uniquely owned by `OwnedPixelBuffer` until
+        // `Drop`; unlocked unconditionally on exit below.
         let status = unsafe { CVPixelBufferLockBaseAddress(self.0, K_CVPIXELBUFFER_LOCK_NONE) };
         if status != K_CVRETURN_SUCCESS {
             return Err(FormaError::InvalidOperation {
                 reason: format!("CVPixelBufferLockBaseAddress 失败({status})"),
             });
         }
+        // SAFETY: `CVPixelBufferLockBaseAddress(self.0, ...)` just returned `K_CVRETURN_SUCCESS`
+        // and stays locked until after the copy.
         let (base, stride_bytes, buf_height) = unsafe {
             (
                 CVPixelBufferGetBaseAddress(self.0),
@@ -255,6 +259,9 @@ pub(crate) fn configure_metal_layer_color_space(
 
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
+    // SAFETY: `empty` is null-checked below (`empty.is_null()`); CFType callbacks retain it so
+    // `CFRelease(empty)` won't leave dangling refs in `props`; `keys`/`values` live across
+    // `CFDictionaryCreate`; nullable `props` is checked and released by caller (`create`, `:52`).
     unsafe {
         // 必须传入 CFType 回调表以启用键/值引用计数;传 null 会在 CFRelease(empty) 后留下悬垂指针。
         let key_cb = &raw const kCFTypeDictionaryKeyCallBacks;

@@ -16,13 +16,31 @@
 # Linux 桌面的 gtk-ffi 类型检查需原生 Linux 环境(podman rust:trixie):
 # forma-runtime→forma-text→parley→fontique 在 linux-gnu 目标拉 fontconfig-sys,其
 # build.rs 拒绝 mac 宿主交叉编译(pkg-config 无 sysroot),只能在容器内跑;
-# podman 缺席时显式 SKIP 并告警。
+# podman 缺席时默认 fail-closed(exit 1);仅在传 --allow-skip-podman 或设
+# CROSS_CHECK_SKIP_PODMAN=1 时显式跳过。
+#
+# 可选参数:
+#   --allow-skip-podman       podman 不可用时显式跳过 Linux gtk-ffi 容器检查(默认关闭,缺失即 exit 1)
 #
 # 可选环境变量(未设置时与默认 CI 行为一致):
 #   CROSS_CHECK_OFFLINE=1     向宿主与容器 cargo check 透传 --offline(默认 0)
 #   CROSS_CHECK_JOBS=<n>      容器内 cargo check -j 并行度,须为正整数(默认空,沿用 Cargo 默认并行度)
 #   CROSS_CHECK_SKIP_PODMAN=1 显式跳过 Linux gtk-ffi 容器检查并打印 SKIP(默认 0)
 set -euo pipefail
+
+ALLOW_SKIP_PODMAN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --allow-skip-podman)
+      ALLOW_SKIP_PODMAN=1
+      shift
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1' (supported: --allow-skip-podman)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 CROSS_CHECK_OFFLINE="${CROSS_CHECK_OFFLINE:-0}"
 CROSS_CHECK_SKIP_PODMAN="${CROSS_CHECK_SKIP_PODMAN:-0}"
@@ -98,9 +116,12 @@ elif command -v podman >/dev/null 2>&1; then
     cargo check -q -p "${LINUX_EXTRA[0]}" --features gtk-ffi \
     ${PODMAN_CARGO_ARGS[@]+"${PODMAN_CARGO_ARGS[@]}"}
   SLOTS=$((SLOTS + ${#LINUX_EXTRA[@]}))
-else
-  echo "SKIP: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(M7.7 §4)" >&2
+elif [[ "$ALLOW_SKIP_PODMAN" == "1" ]]; then
+  echo "SKIP: podman 不可用(--allow-skip-podman);跳过 Linux gtk-ffi 容器类型检查" >&2
   SKIPPED_LINUX=1
+else
+  echo "ERROR: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(传 --allow-skip-podman 或设 CROSS_CHECK_SKIP_PODMAN=1 显式跳过)" >&2
+  exit 1
 fi
 
 if [[ "$SKIPPED_LINUX" == "1" ]]; then

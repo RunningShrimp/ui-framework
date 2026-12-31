@@ -148,12 +148,9 @@ pub(crate) fn flush_frame(
                     rect_number,
                 }
             };
-            // SAFETY: `flush_or_abort_buffer` checked `win != 0 && buf != 0` and forwards the
-            // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
-            // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
-            // `native_window` (valid while open) and the checked-out `buffer`; `local` lives
-            // on the stack across the synchronous `OH_NativeWindow_NativeWindowFlushBuffer`
-            // call per `external_window.h`.
+            // SAFETY: `flush_or_abort_buffer` verified `win != 0 && buf != 0` and preserves
+            // `(window_addr, buffer_addr)` provenance for live `native_window` and checked-out
+            // `buffer`; `local` lives on stack for the sync call per `external_window.h`.
             unsafe {
                 OH_NativeWindow_NativeWindowFlushBuffer(
                     win as *mut OHNativeWindow,
@@ -361,7 +358,7 @@ impl Drop for DlHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was returned by `dlopen` and no loaded function pointer
-            // escapes `run_vulkan_ohos_probe`.
+            // escapes the guard's scope.
             unsafe {
                 let _ = dlclose(self.0);
             }
@@ -680,17 +677,25 @@ pub unsafe fn write_ohos_a11y_element_scaled(
     check_rc("OH_ArkUI_AccessibilityElementInfoSetElementId", unsafe {
         OH_ArkUI_AccessibilityElementInfoSetElementId(target, element_id)
     })?;
+    // SAFETY: `target` is non-null and caller-kept-alive; `comp` is a NUL-terminated `CString`
+    // living across this synchronous call.
     check_rc(
         "OH_ArkUI_AccessibilityElementInfoSetComponentType",
         unsafe { OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr()) },
     )?;
+    // SAFETY: `target` is non-null and caller-kept-alive; `text` is a NUL-terminated `CString`
+    // living across this synchronous call.
     check_rc(
         "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText",
         unsafe { OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr()) },
     )?;
+    // SAFETY: `target` is non-null and caller-kept-alive for `write_ohos_a11y_element_scaled`;
+    // `el.focused` is a plain `bool`.
     check_rc("OH_ArkUI_AccessibilityElementInfoSetFocused", unsafe {
         OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused)
     })?;
+    // SAFETY: `target` is non-null and caller-kept-alive for `write_ohos_a11y_element_scaled`;
+    // `el.enabled` is a plain `bool`.
     check_rc("OH_ArkUI_AccessibilityElementInfoSetEnabled", unsafe {
         OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled)
     })?;
@@ -701,6 +706,8 @@ pub unsafe fn write_ohos_a11y_element_scaled(
             right_bottom_x,
             right_bottom_y,
         };
+        // SAFETY: `target` is non-null and caller-kept-alive; `rect` is an initialized stack
+        // `ArkUIA11yRect` borrowed mutably only for this synchronous call.
         check_rc("OH_ArkUI_AccessibilityElementInfoSetScreenRect", unsafe {
             OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &mut rect)
         })?;

@@ -195,6 +195,8 @@ mod gtk_ffi {
                     reason: "gtk_window_new 返回空指针".to_owned(),
                 });
             }
+            // SAFETY: `gtk_init` has run and this executes on the GTK main thread;
+            // `gtk_picture_new` takes no pointers and its null return is checked immediately.
             let picture = unsafe { gtk_picture_new() };
             if picture.is_null() {
                 if existing.is_none() {
@@ -287,8 +289,12 @@ mod gtk_ffi {
             }
 
             if let Ok(c_title) = CString::new(title) {
+                // SAFETY: `widget` is a non-null ref-counted `GtkWindow` on the GTK main thread;
+                // `c_title` is a NUL-terminated `CString` alive across this call.
                 unsafe { gtk_window_set_title(widget, c_title.as_ptr()) };
             }
+            // SAFETY: `widget` and `picture` are non-null ref-counted GTK4 objects owned by this
+            // constructor on the GTK main thread (both `g_object_ref`'d above).
             unsafe {
                 gtk_window_set_default_size(widget, width as i32, height as i32);
                 gtk_window_set_child(widget, picture);
@@ -345,6 +351,8 @@ mod gtk_ffi {
             if self.is_destroyed() || self.widget.is_null() {
                 return false;
             }
+            // SAFETY: guarded by `!self.is_destroyed() && !self.widget.is_null()`; `self` holds an
+            // independent `g_object_ref` on the GTK main thread.
             unsafe { gtk_widget_get_visible(self.widget) != 0 }
         }
 
@@ -353,6 +361,8 @@ mod gtk_ffi {
             if self.is_destroyed() || self.widget.is_null() {
                 return (0, 0);
             }
+            // SAFETY: guarded by `!self.is_destroyed() && !self.widget.is_null()`; `self` holds an
+            // independent `g_object_ref` on the GTK main thread.
             unsafe {
                 (
                     gtk_widget_get_width(self.widget),
@@ -367,6 +377,8 @@ mod gtk_ffi {
                 return;
             }
             if let Ok(c_title) = CString::new(title) {
+                // SAFETY: guarded by `!self.is_destroyed() && !self.widget.is_null()`; `c_title`
+                // is a NUL-terminated `CString` alive across this GTK main-thread call.
                 unsafe { gtk_window_set_title(self.widget, c_title.as_ptr()) };
             }
         }

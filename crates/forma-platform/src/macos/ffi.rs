@@ -1639,6 +1639,9 @@ define_class!(
 impl FormaMenuTarget {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc::<Self>();
+        // SAFETY: `this` is freshly allocated by `mtm.alloc::<FormaMenuTarget>()` on the main
+        // thread; `FormaMenuTarget` subclasses `NSObject` whose `init` returns ObjC `Self *`
+        // bridged to `Retained<Self>` by `msg_send!`.
         unsafe { msg_send![this, init] }
     }
 }
@@ -1893,7 +1896,9 @@ fn build_items_into(
         return;
     }
     for item in items {
-        // # Safety:sel!(formaCommand:) 是编译期常量选择器,与 FormaMenuTarget 匹配。
+        // SAFETY: `NSMenuItem::alloc(mtm)` is allocated on the main thread,
+        // `sel!(formaCommand:)` matches `FormaMenuTarget`, and both `NSString` args stay live
+        // across init.
         let mi = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),

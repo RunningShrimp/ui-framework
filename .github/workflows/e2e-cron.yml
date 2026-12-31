@@ -8,7 +8,7 @@
 #   5) 上屏规划器 full>=1 且 skipped>=1;6) Tab 键盘派发与队列排空;
 #   7) 画布呈现非空白不透明像素。
 # 环境假设:ubuntu-latest 预装 Chrome(headless=new 需 Chrome>=96);wasm-bindgen-cli 版本
-#   必须与 Cargo.lock 中 wasm-bindgen 精确一致(当前 0.2.130)。本地复现步骤见 tests/e2e/README.md。
+#   从 Cargo.lock 中 wasm-bindgen 条目动态解析。本地复现步骤见 tests/e2e/README.md。
 name: e2e-cron
 
 on:
@@ -46,9 +46,23 @@ jobs:
       - name: build wasm demo
         run: cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --profile release-small
 
-      - name: wasm-bindgen
+      - name: resolve wasm-bindgen version
+        id: wb
         run: |
-          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          set -euo pipefail
+          ver=$(awk '/^name = "wasm-bindgen"$/{f=1; next} /^[[:space:]]*$/{f=0} f && /^version = "/{gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          if [ -z "$ver" ]; then
+            echo "ERROR: could not resolve wasm-bindgen version from Cargo.lock" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "wasm-bindgen version from Cargo.lock: $ver"
+
+      - name: wasm-bindgen
+        env:
+          WB_VERSION: ${{ steps.wb.outputs.version }}
+        run: |
+          cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked
           wasm-bindgen \
             target/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm \
             --target web --out-dir examples/forma-shell-web-demo/pkg
