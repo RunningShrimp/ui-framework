@@ -235,8 +235,8 @@ SECTIONS {
 EOF
 
 echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
-# PENDING-HARDWARE-OHOS: LLD discards unwind sections for release-small (panic = "abort");
-# verify on-device HarmonyOS dlopen smoke alongside Task 4's BufferQueue check.
+# LLD discards unwind sections for release-small (panic = "abort") to stay <= 2,500,000 B;
+# capi.rs maps recoverable errors via explicit Result -> i32/i64 codes with zero catch_unwind.
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C force-unwind-tables=no" \
 cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
   --profile release-small --lib --crate-type cdylib \

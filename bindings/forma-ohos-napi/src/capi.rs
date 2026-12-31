@@ -1,15 +1,19 @@
 //! Sound C-ABI bridge over [`crate`] for HarmonyOS `OH_NativeXComponent`.
 //!
 //! Isolated in its own module so `src/lib.rs` remains strictly `#![deny(unsafe_code)]`.
-//! Every exported function wraps execution in [`std::panic::catch_unwind`] so panics map to
-//! `ERR_PANIC` (`-6`) in unwinding builds (`debug` / `cargo test`); `release` and `release-small`
-//! profiles enable `panic = "abort"` (matching the workspace root's release-small profile) and therefore abort on panic.
+//! `release` and `release-small` build with `panic = "abort"` and `discard-eh.lds` to stay within
+//! the `2,500,000 B` stripped `.so` budget (empirically, `panic = "unwind"` measured `2,961,960 B`
+//! in Wave 43). Zero unwind-catching wrappers exist here; all recoverable errors map via explicit
+//! `Result -> i32`/`i64` negative error codes (`-1..-5`, `-7`, `-10`), and code `-6` is retired
+//! (do not renumber `-7` or `-10`). `bindings/forma-ohos-napi` enforces `clippy::unwrap_used`,
+//! `clippy::expect_used`, and `clippy::panic` as `deny`; unexpected panics from transitive
+//! dependencies (`std` OOM, `parley`, `vello_cpu`) abort cleanly in `release`/`release-small`
+//! rather than unwinding across `extern "C"`.
 //! All functions check pointers, lengths, and integer conversions strictly, returning negative
 //! status codes on error.
 
 #![allow(unsafe_code)]
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
 use std::sync::{Mutex, PoisonError};
@@ -23,7 +27,7 @@ const ERR_INVALID_ARG: i32 = -2;
 const ERR_BUFFER_TOO_SMALL: i32 = -3;
 const ERR_RUNTIME: i32 = -4;
 const ERR_OVERFLOW: i32 = -5;
-const ERR_PANIC: i32 = -6;
+// Code -6 is retired (former panic status before Wave 43 Branch B); keep -7/-10 unchanged for ABI stability.
 const ERR_INVALID_UTF8: i32 = -7;
 
 /// Current `forma-ohos-napi` C-ABI version (`SPEC-V5-02-R1`).
@@ -101,14 +105,6 @@ const MAX_AVOID_AREA_JSON_LEN: usize = 4096;
 const MAX_TEXT_INPUT_LEN: usize = 4096;
 const ALLOWED_ROUTES: &[&str] = &["/", "/home", "/detail"];
 
-fn catch_i32<F: FnOnce() -> i32>(f: F) -> i32 {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(ERR_PANIC)
-}
-
-fn catch_i64<F: FnOnce() -> i64>(f: F) -> i64 {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| i64::from(ERR_PANIC))
-}
-
 fn decode_bool_flag(raw: u8) -> Option<bool> {
     match raw {
         0 => Some(false),
@@ -159,13 +155,11 @@ pub extern "C" fn forma_ohos_abi_version() -> u32 {
 /// Validate that the caller expects [`FORMA_OHOS_ABI_VERSION`] (`0` on match, `-10` otherwise).
 #[unsafe(no_mangle)]
 pub extern "C" fn forma_ohos_abi_handshake(expected_version: u32) -> i32 {
-    catch_i32(|| {
-        if expected_version == FORMA_OHOS_ABI_VERSION {
-            0
-        } else {
-            FORMA_OHOS_ERR_ABI_MISMATCH
-        }
-    })
+    if expected_version == FORMA_OHOS_ABI_VERSION {
+        0
+    } else {
+        FORMA_OHOS_ERR_ABI_MISMATCH
+    }
 }
 
 /// Create a new FormaUI HarmonyOS session and return its positive session ID (`< 0` on error).
@@ -178,10 +172,10 @@ pub unsafe extern "C" fn forma_ohos_session_create(
     height: u32,
     surface_ptr: u64,
 ) -> i32 {
-    catch_i32(|| match crate::create_session(width, height, surface_ptr) {
+    match crate::create_session(width, height, surface_ptr) {
         Ok(id) => i32::try_from(id).unwrap_or(ERR_OVERFLOW),
         Err(_) => ERR_RUNTIME,
-    })
+    }
 }
 
 /// Close a live FormaUI HarmonyOS session (`0` on success, `< 0` if missing or on error).
@@ -190,10 +184,10 @@ pub unsafe extern "C" fn forma_ohos_session_create(
 /// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forma_ohos_session_close(session_id: u32) -> i32 {
-    catch_i32(|| match crate::close_session(session_id) {
+    match crate::close_session(session_id) {
         Ok(true) => 0,
         Ok(false) | Err(_) => ERR_RUNTIME,
-    })
+    }
 }
 
 /// Resize a live FormaUI HarmonyOS session (`0` on success, `< 0` on error).
@@ -206,10 +200,10 @@ pub unsafe extern "C" fn forma_ohos_session_resize(
     width: u32,
     height: u32,
 ) -> i32 {
-    catch_i32(|| match crate::resize_session(session_id, width, height) {
+    match crate::resize_session(session_id, width, height) {
         Ok(()) => 0,
         Err(_) => ERR_RUNTIME,
-    })
+    }
 }
 
 /// Queue a pointer event for a live session (`0` on success, `< 0` on error).
@@ -227,12 +221,10 @@ pub unsafe extern "C" fn forma_ohos_session_pointer(
     y: f32,
     button: u8,
 ) -> i32 {
-    catch_i32(
-        || match crate::dispatch_pointer(session_id, kind, x, y, button) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        },
-    )
+    match crate::dispatch_pointer(session_id, kind, x, y, button) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Advance a live session by one P0–P7 frame and return its frame counter (`< 0` on error).
@@ -241,10 +233,10 @@ pub unsafe extern "C" fn forma_ohos_session_pointer(
 /// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forma_ohos_session_tick(session_id: u32) -> i64 {
-    catch_i64(|| match crate::tick_session(session_id) {
+    match crate::tick_session(session_id) {
         Ok(frame) => i64::try_from(frame).unwrap_or_else(|_| i64::from(ERR_OVERFLOW)),
         Err(_) => i64::from(ERR_RUNTIME),
-    })
+    }
 }
 
 /// Toggle HarmonyOS mobile light/dark theme (`dark`: `0` = light, `1` = dark).
@@ -253,15 +245,13 @@ pub unsafe extern "C" fn forma_ohos_session_tick(session_id: u32) -> i64 {
 /// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forma_ohos_session_set_dark_mode(session_id: u32, dark: u8) -> i32 {
-    catch_i32(|| {
-        let Some(is_dark) = decode_bool_flag(dark) else {
-            return ERR_INVALID_ARG;
-        };
-        match crate::set_dark_mode(session_id, is_dark) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let Some(is_dark) = decode_bool_flag(dark) else {
+        return ERR_INVALID_ARG;
+    };
+    match crate::set_dark_mode(session_id, is_dark) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Apply a UTF-8 `Window.AvoidArea` JSON object to a live session (`0` on success, `< 0` on error).
@@ -275,19 +265,17 @@ pub unsafe extern "C" fn forma_ohos_session_on_avoid_area(
     json_ptr: *const u8,
     json_len: usize,
 ) -> i32 {
-    catch_i32(|| {
-        let bytes = match validate_read_slice(json_ptr, json_len, MAX_AVOID_AREA_JSON_LEN) {
-            Ok(slice) => slice,
-            Err(code) => return code,
-        };
-        let Ok(json_str) = std::str::from_utf8(bytes) else {
-            return ERR_INVALID_UTF8;
-        };
-        match crate::on_avoid_area(session_id, json_str) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let bytes = match validate_read_slice(json_ptr, json_len, MAX_AVOID_AREA_JSON_LEN) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let Ok(json_str) = std::str::from_utf8(bytes) else {
+        return ERR_INVALID_UTF8;
+    };
+    match crate::on_avoid_area(session_id, json_str) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Forward an OHOS key event to a live session (`0` on success, `< 0` on error).
@@ -303,18 +291,16 @@ pub unsafe extern "C" fn forma_ohos_session_on_key(
     modifiers: u32,
     pressed: u8,
 ) -> i32 {
-    catch_i32(|| {
-        let Some(is_pressed) = decode_bool_flag(pressed) else {
-            return ERR_INVALID_ARG;
-        };
-        let Ok(mods) = u8::try_from(modifiers) else {
-            return ERR_INVALID_ARG;
-        };
-        match crate::dispatch_key(session_id, keycode, mods, is_pressed) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let Some(is_pressed) = decode_bool_flag(pressed) else {
+        return ERR_INVALID_ARG;
+    };
+    let Ok(mods) = u8::try_from(modifiers) else {
+        return ERR_INVALID_ARG;
+    };
+    match crate::dispatch_key(session_id, keycode, mods, is_pressed) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Forward a 4-phase IME composition event to the focused node in a live session.
@@ -334,43 +320,41 @@ pub unsafe extern "C" fn forma_ohos_session_on_composition(
     text_ptr: *const u8,
     text_len: usize,
 ) -> i32 {
-    catch_i32(|| {
-        let result = match phase {
-            0 => crate::dispatch_composition_began(session_id),
-            1 => {
-                let preedit = if text_len == 0 {
-                    ""
-                } else {
-                    let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
-                        Ok(slice) => slice,
-                        Err(code) => return code,
-                    };
-                    match std::str::from_utf8(bytes) {
-                        Ok(s) => s,
-                        Err(_) => return ERR_INVALID_UTF8,
-                    }
-                };
-                crate::dispatch_composition_updated(session_id, preedit)
-            }
-            2 => {
+    let result = match phase {
+        0 => crate::dispatch_composition_began(session_id),
+        1 => {
+            let preedit = if text_len == 0 {
+                ""
+            } else {
                 let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
                     Ok(slice) => slice,
                     Err(code) => return code,
                 };
-                let Ok(committed) = std::str::from_utf8(bytes) else {
-                    return ERR_INVALID_UTF8;
-                };
-                crate::dispatch_composition_ended(session_id, committed)
-            }
-            3 => crate::dispatch_composition_cancelled(session_id),
-            _ => return ERR_INVALID_ARG,
-        };
-        match result {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(_) => ERR_RUNTIME,
+                match std::str::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => return ERR_INVALID_UTF8,
+                }
+            };
+            crate::dispatch_composition_updated(session_id, preedit)
         }
-    })
+        2 => {
+            let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+                Ok(slice) => slice,
+                Err(code) => return code,
+            };
+            let Ok(committed) = std::str::from_utf8(bytes) else {
+                return ERR_INVALID_UTF8;
+            };
+            crate::dispatch_composition_ended(session_id, committed)
+        }
+        3 => crate::dispatch_composition_cancelled(session_id),
+        _ => return ERR_INVALID_ARG,
+    };
+    match result {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Update foldable display posture and optional hinge rect in logical coordinates.
@@ -390,41 +374,39 @@ pub unsafe extern "C" fn forma_ohos_session_on_fold_posture(
     width: f32,
     height: f32,
 ) -> i32 {
-    catch_i32(|| {
-        let Some(foldable) = decode_bool_flag(is_foldable) else {
-            return ERR_INVALID_ARG;
-        };
-        let fold_state = match state {
-            0 => forma_kernel::FoldState::Unknown,
-            1 => forma_kernel::FoldState::Flat,
-            2 => forma_kernel::FoldState::HalfOpened,
-            3 => forma_kernel::FoldState::Closed,
-            _ => return ERR_INVALID_ARG,
-        };
-        let finite = x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite();
-        if !finite || width < 0.0 || height < 0.0 {
-            return ERR_INVALID_ARG;
-        }
-        let hinge_rect = if width == 0.0 || height == 0.0 {
-            None
-        } else {
-            Some(forma_kernel::Rect {
-                x,
-                y,
-                width,
-                height,
-            })
-        };
-        let posture = forma_kernel::FoldPosture {
-            is_foldable: foldable,
-            state: fold_state,
-            hinge_rect,
-        };
-        match crate::on_fold_posture(session_id, posture) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let Some(foldable) = decode_bool_flag(is_foldable) else {
+        return ERR_INVALID_ARG;
+    };
+    let fold_state = match state {
+        0 => forma_kernel::FoldState::Unknown,
+        1 => forma_kernel::FoldState::Flat,
+        2 => forma_kernel::FoldState::HalfOpened,
+        3 => forma_kernel::FoldState::Closed,
+        _ => return ERR_INVALID_ARG,
+    };
+    let finite = x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite();
+    if !finite || width < 0.0 || height < 0.0 {
+        return ERR_INVALID_ARG;
+    }
+    let hinge_rect = if width == 0.0 || height == 0.0 {
+        None
+    } else {
+        Some(forma_kernel::Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    };
+    let posture = forma_kernel::FoldPosture {
+        is_foldable: foldable,
+        state: fold_state,
+        hinge_rect,
+    };
+    match crate::on_fold_posture(session_id, posture) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Forward committed UTF-8 text input to the focused node in a live session.
@@ -439,20 +421,18 @@ pub unsafe extern "C" fn forma_ohos_session_on_text_input(
     text_ptr: *const u8,
     text_len: usize,
 ) -> i32 {
-    catch_i32(|| {
-        let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
-            Ok(slice) => slice,
-            Err(code) => return code,
-        };
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return ERR_INVALID_UTF8;
-        };
-        match crate::dispatch_text_input(session_id, text) {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let bytes = match validate_read_slice(text_ptr, text_len, MAX_TEXT_INPUT_LEN) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return ERR_INVALID_UTF8;
+    };
+    match crate::dispatch_text_input(session_id, text) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Mount (or re-mount) the styled FormaUI `FUIC v2` demo scene on a live session.
@@ -461,15 +441,13 @@ pub unsafe extern "C" fn forma_ohos_session_on_text_input(
 /// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forma_ohos_session_mount_demo(session_id: u32, dark: u8) -> i32 {
-    catch_i32(|| {
-        let Some(is_dark) = decode_bool_flag(dark) else {
-            return ERR_INVALID_ARG;
-        };
-        match crate::mount_demo(session_id, is_dark) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let Some(is_dark) = decode_bool_flag(dark) else {
+        return ERR_INVALID_ARG;
+    };
+    match crate::mount_demo(session_id, is_dark) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Render a session via `CpuBackend` and copy straight RGBA8 bytes into `out_buf`.
@@ -489,29 +467,27 @@ pub unsafe extern "C" fn forma_ohos_session_render_rgba(
     out_w: *mut u32,
     out_h: *mut u32,
 ) -> i64 {
-    catch_i64(|| {
-        if out_buf.is_null() || out_w.is_null() || out_h.is_null() {
-            return i64::from(ERR_NULL_PTR);
-        }
-        if out_cap > isize::MAX as usize {
-            return i64::from(ERR_INVALID_ARG);
-        }
-        let pixels = match crate::render_session_rgba(session_id) {
-            Ok(buf) => buf,
-            Err(_) => return i64::from(ERR_RUNTIME),
-        };
-        let written = match copy_to_out_buf(&pixels.rgba, out_buf, out_cap) {
-            Ok(n) => n,
-            Err(code) => return i64::from(code),
-        };
-        // SAFETY: `out_w` and `out_h` were checked non-null and caller guarantees aligned,
-        // valid, non-overlapping writable pointers.
-        unsafe {
-            ptr::write(out_w, pixels.width);
-            ptr::write(out_h, pixels.height);
-        }
-        written
-    })
+    if out_buf.is_null() || out_w.is_null() || out_h.is_null() {
+        return i64::from(ERR_NULL_PTR);
+    }
+    if out_cap > isize::MAX as usize {
+        return i64::from(ERR_INVALID_ARG);
+    }
+    let pixels = match crate::render_session_rgba(session_id) {
+        Ok(buf) => buf,
+        Err(_) => return i64::from(ERR_RUNTIME),
+    };
+    let written = match copy_to_out_buf(&pixels.rgba, out_buf, out_cap) {
+        Ok(n) => n,
+        Err(code) => return i64::from(code),
+    };
+    // SAFETY: `out_w` and `out_h` were checked non-null and caller guarantees aligned,
+    // valid, non-overlapping writable pointers.
+    unsafe {
+        ptr::write(out_w, pixels.width);
+        ptr::write(out_h, pixels.height);
+    }
+    written
 }
 
 /// Export the session's `FHMC` continuity envelope (allowlisted routes `["/", "/home", "/detail"]`).
@@ -527,22 +503,20 @@ pub unsafe extern "C" fn forma_ohos_session_export_fhmc(
     out_buf: *mut u8,
     out_cap: usize,
 ) -> i64 {
-    catch_i64(|| {
-        if out_buf.is_null() {
-            return i64::from(ERR_NULL_PTR);
-        }
-        if out_cap > isize::MAX as usize {
-            return i64::from(ERR_INVALID_ARG);
-        }
-        let packet = match crate::export_continuity_fhmc(session_id, ALLOWED_ROUTES) {
-            Ok(bytes) => bytes,
-            Err(_) => return i64::from(ERR_RUNTIME),
-        };
-        match copy_to_out_buf(&packet, out_buf, out_cap) {
-            Ok(n) => n,
-            Err(code) => i64::from(code),
-        }
-    })
+    if out_buf.is_null() {
+        return i64::from(ERR_NULL_PTR);
+    }
+    if out_cap > isize::MAX as usize {
+        return i64::from(ERR_INVALID_ARG);
+    }
+    let packet = match crate::export_continuity_fhmc(session_id, ALLOWED_ROUTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return i64::from(ERR_RUNTIME),
+    };
+    match copy_to_out_buf(&packet, out_buf, out_cap) {
+        Ok(n) => n,
+        Err(code) => i64::from(code),
+    }
 }
 
 /// Validate and restore an `FHMC` continuity envelope (`0` on success, `< 0` on error).
@@ -556,16 +530,14 @@ pub unsafe extern "C" fn forma_ohos_session_restore_fhmc(
     data_ptr: *const u8,
     data_len: usize,
 ) -> i32 {
-    catch_i32(|| {
-        let bytes = match validate_read_slice(data_ptr, data_len, MAX_CONTINUITY_BYTES) {
-            Ok(slice) => slice,
-            Err(code) => return code,
-        };
-        match crate::restore_continuity_fhmc(session_id, bytes, ALLOWED_ROUTES) {
-            Ok(_) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    let bytes = match validate_read_slice(data_ptr, data_len, MAX_CONTINUITY_BYTES) {
+        Ok(slice) => slice,
+        Err(code) => return code,
+    };
+    match crate::restore_continuity_fhmc(session_id, bytes, ALLOWED_ROUTES) {
+        Ok(_) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Return the live accessibility node count for a session (`< 0` on error).
@@ -574,10 +546,10 @@ pub unsafe extern "C" fn forma_ohos_session_restore_fhmc(
 /// Must be called on the UI thread that owns the thread-local [`crate::OhosNapiHost`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn forma_ohos_session_ax_count(session_id: u32) -> i64 {
-    catch_i64(|| match crate::accessibility_node_count(session_id) {
+    match crate::accessibility_node_count(session_id) {
         Ok(count) => i64::try_from(count).unwrap_or_else(|_| i64::from(ERR_OVERFLOW)),
         Err(_) => i64::from(ERR_RUNTIME),
-    })
+    }
 }
 
 /// Apply form factor, dark mode, contrast mode, and reduced-motion appearance atomically.
@@ -590,54 +562,52 @@ pub unsafe extern "C" fn forma_ohos_session_set_appearance(
     session_id: u32,
     appearance: *const FormaOhosAppearance,
 ) -> i32 {
-    catch_i32(|| {
-        if appearance.is_null() {
-            return ERR_NULL_PTR;
-        }
-        if !appearance.is_aligned() {
-            return ERR_INVALID_ARG;
-        }
-        // SAFETY: `appearance` was checked non-null and aligned, and caller guarantees it points
-        // to an initialized `FormaOhosAppearance` with plain `u32` fields.
-        let raw = unsafe { ptr::read(appearance) };
-        let form_factor = match raw.form_factor {
-            0 => HarmonyFormFactor::Mobile,
-            1 => HarmonyFormFactor::Pc2In1,
-            _ => return ERR_INVALID_ARG,
-        };
-        let scheme = match raw.dark {
-            0 => ColorScheme::Light,
-            1 => ColorScheme::Dark,
-            _ => return ERR_INVALID_ARG,
-        };
-        let contrast = match raw.contrast_mode {
-            0 => ContrastMode::Standard,
-            1 => ContrastMode::High,
-            2 => ContrastMode::ForcedColors,
-            _ => return ERR_INVALID_ARG,
-        };
-        let reduced_motion = match raw.reduced_motion {
-            0 => false,
-            1 => true,
-            _ => return ERR_INVALID_ARG,
-        };
-        let next = ThemeAppearance {
-            scheme,
-            contrast,
-            reduced_motion,
-        };
-        match crate::set_appearance(session_id, form_factor, next) {
-            Ok(()) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    if appearance.is_null() {
+        return ERR_NULL_PTR;
+    }
+    if !appearance.is_aligned() {
+        return ERR_INVALID_ARG;
+    }
+    // SAFETY: `appearance` was checked non-null and aligned, and caller guarantees it points
+    // to an initialized `FormaOhosAppearance` with plain `u32` fields.
+    let raw = unsafe { ptr::read(appearance) };
+    let form_factor = match raw.form_factor {
+        0 => HarmonyFormFactor::Mobile,
+        1 => HarmonyFormFactor::Pc2In1,
+        _ => return ERR_INVALID_ARG,
+    };
+    let scheme = match raw.dark {
+        0 => ColorScheme::Light,
+        1 => ColorScheme::Dark,
+        _ => return ERR_INVALID_ARG,
+    };
+    let contrast = match raw.contrast_mode {
+        0 => ContrastMode::Standard,
+        1 => ContrastMode::High,
+        2 => ContrastMode::ForcedColors,
+        _ => return ERR_INVALID_ARG,
+    };
+    let reduced_motion = match raw.reduced_motion {
+        0 => false,
+        1 => true,
+        _ => return ERR_INVALID_ARG,
+    };
+    let next = ThemeAppearance {
+        scheme,
+        contrast,
+        reduced_motion,
+    };
+    match crate::set_appearance(session_id, form_factor, next) {
+        Ok(()) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Serialize the ABI v3 accessibility snapshot JSON into `out_ptr[..out_len]`.
 ///
 /// Pass `(null, 0)` to query the required byte length without writing. Returns `< 0` on error
 /// (`-1` null with non-zero length, `-2` length > `isize::MAX`, `-3` short buffer with zero writes,
-/// `-4` unknown session, `-5` payload > `i32::MAX`, `-6` panic).
+/// `-4` unknown session, `-5` payload > `i32::MAX`).
 ///
 /// # Safety
 /// When `out_ptr` is non-null, it must be writable for `out_len` bytes for this call.
@@ -648,30 +618,28 @@ pub unsafe extern "C" fn forma_ohos_session_get_ax_snapshot_v3(
     out_ptr: *mut u8,
     out_len: usize,
 ) -> i32 {
-    catch_i32(|| {
-        if out_ptr.is_null() && out_len > 0 {
-            return ERR_NULL_PTR;
-        }
-        if out_len > isize::MAX as usize {
-            return ERR_INVALID_ARG;
-        }
-        let json = match crate::accessibility_snapshot_v3(session_id) {
-            Ok(s) => s,
-            Err(_) => return ERR_RUNTIME,
-        };
-        // Check i32 overflow before copying so zero bytes are written on error.
-        let req = match i32::try_from(json.len()) {
-            Ok(n) => n,
-            Err(_) => return ERR_OVERFLOW,
-        };
-        if out_ptr.is_null() {
-            return req;
-        }
-        match copy_to_out_buf(json.as_bytes(), out_ptr, out_len) {
-            Ok(_) => req,
-            Err(code) => code,
-        }
-    })
+    if out_ptr.is_null() && out_len > 0 {
+        return ERR_NULL_PTR;
+    }
+    if out_len > isize::MAX as usize {
+        return ERR_INVALID_ARG;
+    }
+    let json = match crate::accessibility_snapshot_v3(session_id) {
+        Ok(s) => s,
+        Err(_) => return ERR_RUNTIME,
+    };
+    // Check i32 overflow before copying so zero bytes are written on error.
+    let req = match i32::try_from(json.len()) {
+        Ok(n) => n,
+        Err(_) => return ERR_OVERFLOW,
+    };
+    if out_ptr.is_null() {
+        return req;
+    }
+    match copy_to_out_buf(json.as_bytes(), out_ptr, out_len) {
+        Ok(_) => req,
+        Err(code) => code,
+    }
 }
 
 /// Dispatch an ABI v3 IME commit or composing update using UTF-8 byte offsets.
@@ -691,34 +659,26 @@ pub unsafe extern "C" fn forma_ohos_session_ime_commit_v3(
     composing_start: i32,
     composing_end: i32,
 ) -> i32 {
-    catch_i32(|| {
-        let text = if utf8_len == 0 {
-            ""
-        } else {
-            let bytes = match validate_read_slice(utf8_ptr, utf8_len, MAX_TEXT_INPUT_LEN) {
-                Ok(slice) => slice,
-                Err(code) => return code,
-            };
-            match std::str::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => return ERR_INVALID_UTF8,
-            }
+    let text = if utf8_len == 0 {
+        ""
+    } else {
+        let bytes = match validate_read_slice(utf8_ptr, utf8_len, MAX_TEXT_INPUT_LEN) {
+            Ok(slice) => slice,
+            Err(code) => return code,
         };
-        if validate_ime_commit_v3(text, cursor, composing_start, composing_end).is_err() {
-            return ERR_INVALID_ARG;
+        match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => return ERR_INVALID_UTF8,
         }
-        match crate::dispatch_ime_commit_v3(
-            session_id,
-            text,
-            cursor,
-            composing_start,
-            composing_end,
-        ) {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(_) => ERR_RUNTIME,
-        }
-    })
+    };
+    if validate_ime_commit_v3(text, cursor, composing_start, composing_end).is_err() {
+        return ERR_INVALID_ARG;
+    }
+    match crate::dispatch_ime_commit_v3(session_id, text, cursor, composing_start, composing_end) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => ERR_RUNTIME,
+    }
 }
 
 /// Register (or clear when `hooks` is null) the global `ArkUI_NodeContent` host hook table.
@@ -733,29 +693,27 @@ pub unsafe extern "C" fn forma_ohos_session_ime_commit_v3(
 pub unsafe extern "C" fn forma_ohos_node_content_register(
     hooks: *const FormaOhosNodeContentHooks,
 ) -> i32 {
-    catch_i32(|| {
-        if hooks.is_null() {
-            let mut guard = NODE_CONTENT_HOOKS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *guard = None;
-            return 0;
-        }
-        if !hooks.is_aligned() {
-            return ERR_INVALID_ARG;
-        }
-        // SAFETY: `hooks` was checked non-null and aligned, and caller guarantees it points to
-        // an initialized `FormaOhosNodeContentHooks`.
-        let table = unsafe { ptr::read(hooks) };
-        if table.mount.is_none() || table.sync.is_none() || table.unmount.is_none() {
-            return ERR_NULL_PTR;
-        }
+    if hooks.is_null() {
         let mut guard = NODE_CONTENT_HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *guard = Some(table);
-        0
-    })
+        *guard = None;
+        return 0;
+    }
+    if !hooks.is_aligned() {
+        return ERR_INVALID_ARG;
+    }
+    // SAFETY: `hooks` was checked non-null and aligned, and caller guarantees it points to
+    // an initialized `FormaOhosNodeContentHooks`.
+    let table = unsafe { ptr::read(hooks) };
+    if table.mount.is_none() || table.sync.is_none() || table.unmount.is_none() {
+        return ERR_NULL_PTR;
+    }
+    let mut guard = NODE_CONTENT_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(table);
+    0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -841,21 +799,19 @@ pub unsafe extern "C" fn forma_ohos_node_content_mount(
     z_order: i32,
     hidden: u8,
 ) -> i32 {
-    catch_i32(|| {
-        dispatch_node_content_geom(
-            NodeContentGeomSlot::Mount,
-            content_handle,
-            window_id,
-            view_id,
-            x,
-            y,
-            width,
-            height,
-            clip_radius,
-            z_order,
-            hidden,
-        )
-    })
+    dispatch_node_content_geom(
+        NodeContentGeomSlot::Mount,
+        content_handle,
+        window_id,
+        view_id,
+        x,
+        y,
+        width,
+        height,
+        clip_radius,
+        z_order,
+        hidden,
+    )
 }
 
 /// Forward a native `ArkUI_NodeContent` geometry sync request to the registered host hook.
@@ -877,21 +833,19 @@ pub unsafe extern "C" fn forma_ohos_node_content_sync(
     z_order: i32,
     hidden: u8,
 ) -> i32 {
-    catch_i32(|| {
-        dispatch_node_content_geom(
-            NodeContentGeomSlot::Sync,
-            content_handle,
-            window_id,
-            view_id,
-            x,
-            y,
-            width,
-            height,
-            clip_radius,
-            z_order,
-            hidden,
-        )
-    })
+    dispatch_node_content_geom(
+        NodeContentGeomSlot::Sync,
+        content_handle,
+        window_id,
+        view_id,
+        x,
+        y,
+        width,
+        height,
+        clip_radius,
+        z_order,
+        hidden,
+    )
 }
 
 /// Forward a native `ArkUI_NodeContent` unmount request to the registered host hook.
@@ -905,29 +859,27 @@ pub unsafe extern "C" fn forma_ohos_node_content_unmount(
     window_id: u64,
     view_id: u64,
 ) -> i32 {
-    catch_i32(|| {
-        if content_handle == 0 {
-            return ERR_NULL_PTR;
-        }
-        if view_id == 0 {
-            return ERR_INVALID_ARG;
-        }
-        let unmount_fn = {
-            let guard = NODE_CONTENT_HOOKS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Some(hooks) = *guard else {
-                return ERR_RUNTIME;
-            };
-            let Some(f) = hooks.unmount else {
-                return ERR_RUNTIME;
-            };
-            f
+    if content_handle == 0 {
+        return ERR_NULL_PTR;
+    }
+    if view_id == 0 {
+        return ERR_INVALID_ARG;
+    }
+    let unmount_fn = {
+        let guard = NODE_CONTENT_HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(hooks) = *guard else {
+            return ERR_RUNTIME;
         };
-        // SAFETY: Caller registered a valid C callback for this slot, and `NODE_CONTENT_HOOKS` is
-        // released above so re-entrant hook calls cannot deadlock.
-        unsafe { unmount_fn(content_handle, window_id, view_id) }
-    })
+        let Some(f) = hooks.unmount else {
+            return ERR_RUNTIME;
+        };
+        f
+    };
+    // SAFETY: Caller registered a valid C callback for this slot, and `NODE_CONTENT_HOOKS` is
+    // released above so re-entrant hook calls cannot deadlock.
+    unsafe { unmount_fn(content_handle, window_id, view_id) }
 }
 
 #[cfg(test)]
@@ -1906,6 +1858,46 @@ mod tests {
                 forma_ohos_session_on_fold_posture(sid, 1, 2, 190.0, 0.0, 10.0, 844.0),
                 0
             );
+            assert_eq!(forma_ohos_session_close(sid), 0);
+        }
+    }
+
+    #[test]
+    fn capi_error_contract_returns_negative_codes_without_retired_panic_code() {
+        const RETIRED_PANIC_CODE: i32 = -6;
+        assert_eq!(ERR_INVALID_UTF8, -7);
+        assert_eq!(FORMA_OHOS_ERR_ABI_MISMATCH, -10);
+        assert_eq!(forma_ohos_abi_handshake(2), FORMA_OHOS_ERR_ABI_MISMATCH);
+
+        // SAFETY: All pointers reference valid local buffers or explicit null guards.
+        unsafe {
+            let sid_raw = forma_ohos_session_create(320, 240, 0xD00D);
+            assert!(sid_raw > 0);
+            let sid = u32::try_from(sid_raw).unwrap();
+            assert_eq!(forma_ohos_session_mount_demo(sid, 0), 0);
+
+            let bad_utf8 = [0xFFu8, 0xFEu8];
+            let mut tiny = [0u8; 4];
+            let codes = [
+                forma_ohos_session_on_avoid_area(sid, ptr::null(), 4),
+                forma_ohos_session_set_dark_mode(sid, 2),
+                forma_ohos_session_on_text_input(sid, bad_utf8.as_ptr(), bad_utf8.len()),
+                forma_ohos_session_get_ax_snapshot_v3(sid, tiny.as_mut_ptr(), tiny.len()),
+                forma_ohos_session_close(u32::MAX),
+                forma_ohos_abi_handshake(0),
+            ];
+            assert_eq!(
+                codes,
+                [
+                    ERR_NULL_PTR,
+                    ERR_INVALID_ARG,
+                    ERR_INVALID_UTF8,
+                    ERR_BUFFER_TOO_SMALL,
+                    ERR_RUNTIME,
+                    FORMA_OHOS_ERR_ABI_MISMATCH,
+                ]
+            );
+            assert!(codes.iter().all(|&c| c != RETIRED_PANIC_CODE));
             assert_eq!(forma_ohos_session_close(sid), 0);
         }
     }
