@@ -1,1480 +1,1944 @@
 {
-  "schema_version": "2.0",
-  "head_sha": "91798d6",
-  "reconciliation_stats": {
-    "shared_tag_platform_pairs_checked": 208,
-    "fake_greens_count": 22,
-    "idle_capabilities_count": 12,
-    "platform_cliffs_count": 10,
-    "l3_l4_claims_checked": 26,
-    "l3_l4_upheld": 2,
-    "l3_l4_downgraded_l2": 24,
-    "l3_l4_downgraded_fakegreen": 0
+  "audit_round": "round3_post_sdd_v5",
+  "baseline_commit": "c6825fcf4e435f291164cc17e4366d6d9b98b169",
+  "summary": "Stage 3 Cross-RedTeam Verification (Round 3 post-SDD-v5, HEAD c6825fcf4e435f291164cc17e4366d6d9b98b169) reconciled all 10 Stage 2 reports across 26 cross_ref_tags x 8 platforms and independently audited all 6 overall L3 cells plus 112 item-level L3 claims against repository source, tests, and CI. ZERO overall L3 or L4 cells survived adversarial verification: all 6 overall L3 cells (T3 Win/Linux/macOS, T4 Linux, T5 Linux/macOS) were downgraded to L2, and 2 Func overall L2 cells (F1 HarmonyOS-PC/Mobile) were downgraded to L1-FakeGreen. Key verified defects include unwired ExternalTextureTable/WideColorPipeline in GpuWindowBackend (gpu_window.rs:1702-1731), Web SceneDirect BackdropBlur/WideRect/damage silent degradations (scene_gpu.rs:1216-1234,1425-1441; web/canvas.rs:2562-2566), macOS tray NSStatusItem lacking icon/menu/click (macos/ffi.rs:1940-1956), Win32 WebView2 probe-only DLL check (win32/ffi.rs:5788-5806), LiveAxBridge dev/reload_script bypassing GovernanceGate/AuditJournal (forma-ax/src/live.rs:610-619), JS echo-only Web Worker (web/worker.rs:19-20), 0/24 verified Linux goldens + 0/12 Windows goldens (PENDING-CI-REMOTE), 2 orphaned Linux compositor #[ignore] tests, razor-thin +2,510 B full_demo WASM headroom, and 28 unsafe blocks in examples/android-e2e/src/host.rs lacking nearby // SAFETY: comments (while crates/ and bindings/ have 0).",
+  "final_adjudicated_func_matrix": {
+    "F1_widgets_layout": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1-FakeGreen",
+      "HarmonyOS-Mobile": "L1-FakeGreen",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "F2_text_ime_i18n": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "F3_interaction_nav": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "F4_window_os_ux": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "F5_hybrid_a11y_sys": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    }
   },
-  "l3_l4_falsification_audit": [
-    {
-      "domain_id": "F1_widgets_layout",
-      "item_id": "F1-06",
-      "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-platform/src/linux/x11/surface.rs:1329-1375; crates/forma-render/src/gpu_window.rs:1050; crates/forma-render/src/gpu.rs:2613,2648,2740",
-      "code_snippet": "viewport: _, scale_factor: _ ... XcbDisplayHandle::new(Some(connection), 0) ... if !super::gpu_available() { return; }",
-      "reason": "Wayland headless Weston+Lavapipe zero-SHM smoke is real (ci.yml:115-140), but F1-06 claims dual Wayland+X11 L3: X11 ignores viewport/scale_factor, has zero register_font_bytes calls, hardcodes screen 0, permanently latches CPU fallback on first attach failure, skips --features gpu/goldens in linux-x11 CI, and gpu.rs:2613/2648/2740 retain early-return skips. Software Lavapipe only; T1-01 Linux is L2."
+  "final_adjudicated_tech_matrix": {
+    "T1_render_graphics": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
     },
+    "T2_core_engine_sched": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L2",
+      "HarmonyOS-Mobile": "L2",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "T3_platform_hal_ffi": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L2",
+      "HarmonyOS-Mobile": "L2",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "T4_perf_mem_binary": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L2",
+      "HarmonyOS-Mobile": "L2",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    },
+    "T5_devex_test_ci": {
+      "Windows": "L2",
+      "Linux": "L2",
+      "macOS": "L2",
+      "HarmonyOS-PC": "L1",
+      "HarmonyOS-Mobile": "L1",
+      "Web": "L2",
+      "Android": "L2",
+      "iOS": "L2"
+    }
+  },
+  "downgrades_applied": [
     {
-      "domain_id": "F3_interaction_nav",
-      "item_id": "F3.5",
+      "track": "Tech",
+      "domain": "T3_platform_hal_ffi",
       "platform": "Windows",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-runtime/src/compute.rs:402; crates/forma-kernel/src/reactive.rs:254",
-      "code_snippet": "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { (job.run)(&job.token); }));",
-      "reason": "Bundles reactive DAG (T2-01=L3) with ComputePool (T2-02=L2): worker panics are silently dropped with no error/cancellation signal, and ReactiveGraph::dep_depth is recursive without MAX_REACTIVE_DEPTH enforcement."
+      "from": "L3",
+      "to": "L2",
+      "reason": "WebView2 is probe-only (LoadLibraryW + immediate FreeLibrary, zero ICoreWebView2); open dialog uses legacy GetOpenFileNameW; zero DwmExtendFrameIntoClientArea, WM_POINTERDOWN/GetPointerPenInfo, or query_permission/request_permission overrides; zero live UIA probe in live_ax_attach_e2e.rs.",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:5785-5806"
     },
     {
-      "domain_id": "F3_interaction_nav",
-      "item_id": "F3.5",
+      "track": "Tech",
+      "domain": "T3_platform_hal_ffi",
       "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-runtime/src/compute.rs:402; crates/forma-kernel/src/reactive.rs:254; .github/workflows/ci.yml:464",
-      "code_snippet": "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { (job.run)(&job.token); }));",
-      "reason": "Same T2-02=L2 ComputePool silent panic swallowing and recursive dep_depth; Miri runs forma-kernel only on unpinned nightly (ci.yml:464)."
+      "from": "L3",
+      "to": "L2",
+      "reason": "Wayland hybrid.rs advertises wp_viewporter crop_rect/clip_radius without protocol binding or rounded visual clip; wayland/mod.rs:442 hardcodes VsyncScheduler::new(60) with no zwp_tablet_manager_v2; X11 clipboard.rs:552 rejects inbound INCR; portal.rs lacks reduced-motion; 2 real compositor #[ignore] tests are orphaned from CI.",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:36-40"
     },
     {
-      "domain_id": "F3_interaction_nav",
-      "item_id": "F3.5",
+      "track": "Tech",
+      "domain": "T3_platform_hal_ffi",
       "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-runtime/src/compute.rs:402; crates/forma-kernel/src/reactive.rs:254",
-      "code_snippet": "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { (job.run)(&job.token); }));",
-      "reason": "Same T2-02=L2 ComputePool silent panic swallowing and recursive dep_depth; no macOS Miri coverage."
+      "from": "L3",
+      "to": "L2",
+      "reason": "create_status_item sets ONLY title and toolTip (zero icon, zero NSMenu, zero click action/handler); NSVisualEffectView frame is never resized after apply_backdrop_to_window; frameless chrome does not hide traffic-light standardWindowButtons; request_permission handles Notifications only and query_permission is unimplemented.",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:1940-1956"
     },
     {
-      "domain_id": "F5_hybrid_a11y_sys",
-      "item_id": "F5-04",
-      "platform": "Windows",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "apps/forma-inspect/src/ui/overlay_pane.rs:152; apps/forma-inspect/tests/forma_inspect_e2e.rs:401; .github/workflows/platform-matrix.yml:75,78",
-      "code_snippet": "forma_ax::overlay::APCA_PASS_RGBA,",
-      "reason": "3-leg e2e-governance-smoke.sh and Windows live_ax_attach_e2e (platform-matrix.yml:75) are real, but F5-04 maps to devex_hotreload_inspector_ci where T5-04 Windows is L2: forma-inspect hardcodes APCA_PASS_RGBA, fails --no-default-features E2E (forma_inspect_e2e.rs:401), uses POSIX /tmp paths in smoke script, and lacks GUI hot-reload or Win32 UIA screen-reader attach tests."
-    },
-    {
-      "domain_id": "F5_hybrid_a11y_sys",
-      "item_id": "F5-04",
+      "track": "Tech",
+      "domain": "T4_perf_mem_binary",
       "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/platform-matrix.yml:172-180; apps/forma-inspect/src/ui/overlay_pane.rs:152; apps/forma-inspect/tests/forma_inspect_e2e.rs:401",
-      "code_snippet": "run: bash scripts/e2e-governance-smoke.sh",
-      "reason": "3-leg governance smoke is real, but live_ax_attach_e2e does NOT run on Linux (Windows-only at platform-matrix.yml:75); forma-inspect hardcodes APCA_PASS_RGBA and fails --no-default-features E2E; no live at-spi2-bus/Orca or Wayland/X11 GUI hot-reload test."
+      "from": "L3",
+      "to": "L2",
+      "reason": "T4-03 claimed L3 for ExternalTextureTable, yet GpuWindowBackend passes None for ext_table/ext_pipeline/wide_pipeline and tombstones never auto-evict (MAX_EXTERNAL_TEXTURE_SLOTS=1024); bench-gate --variable-height runs headless-state-machine only (ignores config.gpu); linux/x11/ffi.rs:268-272 leaks dlopen handles on OnceLock failure path; no LSan on live weston/xvfb binaries.",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:1702-1731"
     },
     {
-      "domain_id": "F5_hybrid_a11y_sys",
-      "item_id": "F5-04",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/platform-matrix.yml:290-297; apps/forma-inspect/src/ui/overlay_pane.rs:152; apps/forma-inspect/tests/forma_inspect_e2e.rs:401",
-      "code_snippet": "assertion failed: report.diagnostics.iter().any(|d| d.contains(\"TrustCatalog\"))",
-      "reason": "3-leg governance smoke is real, but live_ax_attach_e2e does NOT run on macOS; reproduced locally on macOS that forma-inspect --no-default-features fails forma_inspect_e2e.rs:401; APCA_PASS_RGBA is hardcoded; no VoiceOver or AppKit GUI hot-reload E2E."
-    },
-    {
-      "domain_id": "T1_render_graphics",
-      "item_id": "T1-01",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-render/src/gpu_window.rs:1283,1293; crates/forma-render/src/gpu.rs:2613,2648,2740",
-      "code_snippet": "unsafe { Self::attach_with_config(source, width, height, GpuWindowConfig::default()) }",
-      "reason": "Metal wgpu 29 + vello 0.9 SceneDirect and macos-latest goldens are genuine, but attach_with_config is unwired (always SdrSrgb), vello 0.9 submits private CommandEncoders (not single encoder), DeviceRecoveryController lacks live CAMetalLayer loss tests, and gpu.rs:2613/2648/2740 retain early-return skips. F1-06 macOS is L2."
-    },
-    {
-      "domain_id": "T2_core_engine_sched",
-      "item_id": "T2-01",
-      "platform": "Windows,Linux,macOS,Web",
-      "original_level": "L3",
-      "verdict": "UPHELD",
-      "file_line": "crates/forma-kernel/src/reactive.rs:254,905-940; .github/workflows/ci.yml:186,471",
-      "code_snippet": "run: cargo miri test -p forma-kernel",
-      "reason": "Zero-dep Push-Pull 3-state DAG with MAX_REACTIVE_DEPTH=64, flush_undo rollback, panic isolation, 100k chain tests, and Miri strict-provenance CI (ci.yml:471) genuinely meet L3 on desktop targets. Caveats tracked: dep_depth (reactive.rs:254) is recursive without depth limit, forma-kernel --no-default-features --lib tests fail compile (16 errors, accesskit.rs:1021-1023), and Web does not execute forma-kernel tests under wasm32."
-    },
-    {
-      "domain_id": "T2_core_engine_sched",
-      "item_id": "T2-05",
-      "platform": "Windows,macOS,Web,iOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-kernel/src/accesskit.rs:1021-1023; crates/forma-platform/src/macos/ffi.rs:3322; crates/forma-platform/src/win32/ffi.rs:3342; crates/forma-platform/src/ios/hybrid.rs:103",
-      "code_snippet": "Err(forma_runtime::capability_denied(\"hybrid.macos\", \"PENDING-HARDWARE-MACOS-WEBKIT: ...\"))",
-      "reason": "Bundles NativeViewArena with real OS native a11y: HybridSurfaceHost fails closed (or map-only on iOS) on 7 of 9 backends, T3 rates native a11y L2 on all four platforms (no live screen-reader E2E), and forma-kernel --no-default-features --lib fails compile at accesskit.rs:1021,1023 (16 errors reproduced)."
-    },
-    {
-      "domain_id": "T2_core_engine_sched",
-      "item_id": "T2-06",
-      "platform": "Windows,macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-cli/src/codegen_ir.rs:1716; packages/forma-ts/src/forma.js:2965-3145; crates/forma-design/src/state/collections.rs:1121",
-      "code_snippet": "pub fn check_widget_catalog(repo_root: &Path) ... let t0 = std::time::Instant::now();",
-      "reason": "codegen-ir --check-widget-catalog checks symbol-name parity only while Forma-TS DataTable/DatePicker/LogViewer/etc. are hollow wrappers (F1-02=L1); FenwickHeights/RecycledSlot/clamp_sticky_header_y are unwired in Rust widgets; forma-design --no-default-features --lib fails compile (collections.rs:1121)."
-    },
-    {
-      "domain_id": "T2_core_engine_sched",
-      "item_id": "T2-08",
-      "platform": "macOS,Web,iOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-design/src/color.rs:86; crates/forma-render/src/gpu_window.rs:1283,1293; crates/forma-design/src/state/collections.rs:1121",
-      "code_snippet": "unsafe { Self::attach_with_config(source, width, height, GpuWindowConfig::default()) }",
-      "reason": "Real dark-mode listeners exist (macos/ffi.rs:2609, web_surface.rs:621, FormaUIKitHost.swift:707), but WideColor has zero consumers outside forma-design, attach_with_config is unwired (Apple always SdrSrgb), F1-05 rates iOS L1 and macOS/Web L2, T3 rates all three L2, and forma-design --no-default-features --lib fails compile."
-    },
-    {
-      "domain_id": "T2_core_engine_sched",
-      "item_id": "T2-12",
-      "platform": "Windows,Linux,macOS,Web",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-runtime/src/router.rs:224,761",
-      "code_snippet": "pub struct Router { ... let mut router = Router::new(\"/\").unwrap();",
-      "reason": "Hardened Router (normalization, cycle guards, bounded root-preserving stack) has zero production callers outside router.rs unit tests (workbench uses a separate RouterState); F3.3 rates all four platforms L2."
-    },
-    {
-      "domain_id": "T3_platform_hal_ffi",
-      "item_id": "frameless_titlebar_backdrop",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-platform/tests/backdrop.rs:1-70",
-      "code_snippet": "assert_eq!(effect.material(), NSVisualEffectMaterial::UnderWindowBackground);",
-      "reason": "Real main-thread AppKit harness=false test verifies NSVisualEffectView material, Y-flipped frame, and removal, but asserts zero pixel/vibrancy rendering output on virtualized macos-latest; F4 and T1-08 both rate macOS L2."
-    },
-    {
-      "domain_id": "T3_platform_hal_ffi",
-      "item_id": "ime_composition_preedit",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-platform/tests/macos_ime.rs:1-70",
-      "code_snippet": "assert!(ime_probe_conforms_to_client(&container), ...);",
-      "reason": "Real FormaContentView NSTextInputClient conformance and main-thread harness=false roundtrip test exist, but invoke synthetic ime_probe_* ObjC selectors without an active OS CJK input method or candidate window E2E; F2.4 macOS is L2."
-    },
-    {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "virtual_scroll_large_list",
+      "track": "Tech",
+      "domain": "T5_devex_test_ci",
       "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-design/src/state/collections.rs:1121; .github/workflows/ci.yml:190,503",
-      "code_snippet": "error[E0433]: cannot find module or crate `std` in this scope -> collections.rs:1121:22: let t0 = std::time::Instant::now();",
-      "reason": "Claim explicitly cites forma-design --no-default-features --lib, which FAILS TO COMPILE at 91798d6 (reproduced!). ci.yml:503 bench-gate omits --variable-height so FenwickHeights is unbenchmarked in PR CI, and FenwickHeights/reconcile_slots_with/clamp_sticky_header_y have zero widget callers."
+      "from": "L3",
+      "to": "L2",
+      "reason": "LiveAxBridge::with_dev_reload explicitly bypasses GovernanceGate and AuditJournal; tests/goldens/manifest.json has 0/24 verified Linux goldens (linux-wayland 0/12 and linux-x11 0/12 PENDING-CI-REMOTE); 2 live compositor #[ignore] tests are orphaned from CI; ci.yml:276 allows --allow-skip-podman and ci.yml:475,494 use @master action ref.",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:608-620"
     },
     {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "virtual_scroll_large_list",
-      "platform": "Windows",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-design/src/state/collections.rs:29,289,724,1121",
-      "code_snippet": "let t0 = std::time::Instant::now();",
-      "reason": "FenwickHeights/RecycledSlot/clamp_sticky_header_y have zero callers in DataTable/LogViewer/mount.rs; forma-design --no-default-features --lib fails compile; bench-gate does not run on Windows; F1-04 and T2-07 rate Windows L2."
-    },
-    {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "virtual_scroll_large_list",
+      "track": "Tech",
+      "domain": "T5_devex_test_ci",
       "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-design/src/state/collections.rs:29,289,724,1121",
-      "code_snippet": "let t0 = std::time::Instant::now();",
-      "reason": "FenwickHeights/RecycledSlot/clamp_sticky_header_y have zero callers in DataTable/LogViewer/mount.rs; forma-design --no-default-features --lib fails compile; bench-gate does not run on macOS; F1-04 and T2-07 rate macOS L2."
+      "from": "L3",
+      "to": "L2",
+      "reason": "LiveAxBridge::with_dev_reload explicitly bypasses GovernanceGate and AuditJournal; bench resident_bytes/peak_resident_bytes return None on macOS with no bench-gate/Miri/ASan/LSan; dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state uses non-atomic fs::write retry loop without RAII cleanup.",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:608-620"
     },
     {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "gpu_backend_fallback_rendergraph",
-      "platform": "Windows",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-render/src/gpu.rs:1329-1348,2613,2648,2740",
-      "code_snippet": "self.texture_counters.record_gpu_import(); Ok(())",
-      "reason": "Software DX12 WARP only (no physical GPU CI), register_external_texture_import is counter-only (zero texture retention/bind/composite), vello 0.9 emits private CommandEncoder submits, and gpu.rs:2613/2648/2740 retain early-return skips. F1-06 and T1-01..04 Windows are L2/L1."
+      "track": "Func",
+      "domain": "F1_widgets_layout",
+      "platform": "HarmonyOS-PC",
+      "from": "L2",
+      "to": "L1-FakeGreen",
+      "reason": "EntryAbility.ets hardcodes contrastMode=0 and reducedMotion=false in setAppearance; ControlSkinSpec::for_platform collapses HarmonyPc | HarmonyMobile into HarmonyCapsule; OH_Vulkan SceneDirect unconditionally returns CapabilityDenied; CI has zero real OHOS SDK execution (harmonyos-pc matrix job exits 2).",
+      "evidence_file_line": "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:114-118"
     },
     {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "gpu_backend_fallback_rendergraph",
-      "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-platform/src/linux/x11/surface.rs:1332-1333,1365; crates/forma-render/src/gpu_window.rs:1050; crates/forma-render/src/gpu.rs:1329-1348",
-      "code_snippet": "viewport: _, scale_factor: _ ... self.vulkan_xcb_probe = false;",
-      "reason": "Wayland Weston+Lavapipe zero-SHM smoke is genuine, but X11 SceneDirect ignores viewport/scale_factor, has zero register_font_bytes calls, hardcodes screen 0, permanently latches CPU fallback, and skips GPU CI/goldens; register_external_texture_import is counter-only; gpu.rs:2613/2648/2740 retain early returns; software Lavapipe only."
-    },
-    {
-      "domain_id": "T4_perf_mem_binary",
-      "item_id": "gpu_backend_fallback_rendergraph",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": "crates/forma-render/src/gpu_window.rs:1283,1293; crates/forma-render/src/gpu.rs:1329-1348",
-      "code_snippet": "unsafe { Self::attach_with_config(source, width, height, GpuWindowConfig::default()) }",
-      "reason": "Claim specifically cites DisplayP3/HdrExtendedLinear negotiation, which is falsified: attach_with_config has zero callers outside attach() so macOS always uses SdrSrgb (wantsExtendedDynamicRangeContent=false). Also WideColor is unused outside forma-design, register_external_texture_import is counter-only, and gpu.rs:2613/2648/2740 retain early returns."
-    },
-    {
-      "domain_id": "T5_devex_test_ci",
-      "item_id": "T5-04",
-      "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/platform-matrix.yml:75,172-180,238; apps/forma-inspect/src/ui/overlay_pane.rs:152",
-      "code_snippet": "git grep live_ax_attach_e2e -> .github/workflows/platform-matrix.yml:75 (Windows only)",
-      "reason": "FALSE CITATION: claims live_ax_attach_e2e runs on Linux at platform-matrix.yml:172,180,238 and ci.yml:45,65,73, but git grep shows it exists ONLY at platform-matrix.yml:75 (Windows). Real 3-leg governance smoke supports L2, capped by forma-inspect hardcoded APCA_PASS_RGBA and failing --no-default-features E2E."
-    },
-    {
-      "domain_id": "T5_devex_test_ci",
-      "item_id": "T5-04",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/platform-matrix.yml:75,290-297; apps/forma-inspect/tests/forma_inspect_e2e.rs:401",
-      "code_snippet": "git grep live_ax_attach_e2e -> .github/workflows/platform-matrix.yml:75 (Windows only)",
-      "reason": "FALSE CITATION: claims live_ax_attach_e2e runs on macOS at platform-matrix.yml:290,297 (actually matrix-dlp and e2e-governance-smoke.sh). Directly reproduced forma-inspect --no-default-features test panic at forma_inspect_e2e.rs:401 on macOS; APCA_PASS_RGBA is hardcoded."
-    },
-    {
-      "domain_id": "T5_devex_test_ci",
-      "item_id": "T5-05",
-      "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/ci.yml:190,464,480; crates/forma-design/src/state/collections.rs:1121",
-      "code_snippet": "run: cargo test -p forma-design --no-default-features --lib  # FAILS E0433 std",
-      "reason": "Zero continue-on-error: true and honest exit-2 runner-pending (3 jobs) are verified, BUT Linux PR-blocking step ci.yml:190 (forma-design --no-default-features --lib) fails to compile at HEAD 91798d6; nightly is unpinned (ci.yml:464,480); linux-portal untested; cross-check.sh soft-skips podman when absent."
-    },
-    {
-      "domain_id": "T5_devex_test_ci",
-      "item_id": "T5-05",
-      "platform": "macOS",
-      "original_level": "L3",
-      "verdict": "UPHELD",
-      "file_line": ".github/workflows/ci.yml:62,74,186,210-217; .github/workflows/platform-matrix.yml:270-300",
-      "code_snippet": "run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu",
-      "reason": "Every CI step claimed for gates (macos-latest) and platform-matrix.yml macos is genuinely present and PR/matrix-blocking (ci.yml:188-194 no-default-features lib tests are Linux-only). Caveats: virtualized macos-latest runner only, standalone/miri/asan-lsan/bench-gate are Linux-only, and local forma-inspect --no-default-features fails forma_inspect_e2e.rs:401."
-    },
-    {
-      "domain_id": "T5_devex_test_ci",
-      "item_id": "T5-06",
-      "platform": "Linux",
-      "original_level": "L3",
-      "verdict": "DOWNGRADED_L2",
-      "file_line": ".github/workflows/ci.yml:190,464,480,503; crates/forma-cli/src/codegen_ir.rs:1716; crates/forma-render/src/gpu.rs:2613,2648,2740",
-      "code_snippet": "run: cargo test -p forma-design --no-default-features --lib  # FAILS E0433 std",
-      "reason": "ci.yml:190 fails to compile at 91798d6; codegen-ir --check-widget-catalog is symbol-only; gpu.rs:2613/2648/2740 retain early-return skips; miri/asan-lsan use unpinned nightly; asan-lsan skips --features gpu; bench-gate omits --variable-height; reproducible-build.sh covers forma-kernel only."
+      "track": "Func",
+      "domain": "F1_widgets_layout",
+      "platform": "HarmonyOS-Mobile",
+      "from": "L2",
+      "to": "L1-FakeGreen",
+      "reason": "EntryAbility.ets hardcodes contrastMode=0 and reducedMotion=false in setAppearance; ControlSkinSpec::for_platform collapses HarmonyPc | HarmonyMobile into HarmonyCapsule; OH_Vulkan SceneDirect unconditionally returns CapabilityDenied; CI has zero real OHOS SDK execution (harmonyos-mobile matrix job exits 2).",
+      "evidence_file_line": "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:114-118"
     }
   ],
   "fake_greens": [
     {
       "id": "FG-01",
-      "cross_ref_tag": "devex_hotreload_inspector_ci",
-      "platform": "Linux,macOS",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T5_devex_test_ci",
-      "func_level": "L3",
-      "tech_level": "L3",
-      "defect_type": "false_ci_citation",
       "severity": "high",
-      "file_line": ".github/workflows/platform-matrix.yml:75,172-180,238,290-297",
-      "code_snippet": "cargo test -p forma-cli --test live_ax_attach_e2e -- --nocapture",
-      "summary": "tech_T5.json T5-04 claims live_ax_attach_e2e runs on Linux and macOS, but git grep shows it exists ONLY in the Windows job (platform-matrix.yml:75)."
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS"
+      ],
+      "func_claim": "F1-06 / T4-03 / T1-09 claim real GPU window rendering with ExternalTextureTable zero-copy compositing and WideColor HDR support on desktop.",
+      "tech_finding": "GpuWindowBackend hardcodes Rgba8Unorm target format, passes None for ext_table to prepare_composite_plan, and passes None, None for ext_pipeline and wide_pipeline to blur.encode_all. Both ExternalTextureTable and WideColorPipeline are only wired in headless gpu.rs, completely bypassed in all real desktop windows.",
+      "downgraded_to": "L1-FakeGreen (window ExternalTextureTable & WideColor paths); T4-03 Linux L3 -> L1-FakeGreen, T4 Linux overall L3 -> L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:1702-1731",
+      "source_snippet": "            wgpu::TextureFormat::Rgba8Unorm,\n            None,\n            &mut self.fonts,\n            &mut self.image_cache,\n            &mut self.missing_font_count,\n            &frame.items,\n            dirty_scissor,\n            &mut counters,\n            \"render-gpu-window\",\n        )?;\n        ...\n        counters.encoded_blurs_per_frame = self.blur.encode_all(\n            &self.device,\n            &self.queue,\n            &mut encoder,\n            &texture,\n            &plan.ops,\n            dirty_rect,\n            &mut blur_slot,\n            &mut comp_slot,\n            None,\n            None,\n        );",
+      "fix_summary": "Attach ExternalTextureTable, ExternalTexturePipeline, and WideColorPipeline to GpuWindowBackend (selecting Rgba16Float when HDR/EDR is enabled) and add a live GpuWindowBackend test verifying external texture and WideRect presentation."
     },
     {
       "id": "FG-02",
-      "cross_ref_tag": "devex_hotreload_inspector_ci",
-      "platform": "Linux",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T4_perf_mem_binary,T5_devex_test_ci",
-      "func_level": "L3",
-      "tech_level": "L3",
-      "defect_type": "broken_ci_gate",
-      "severity": "critical",
-      "file_line": "crates/forma-design/src/state/collections.rs:1121; .github/workflows/ci.yml:190",
-      "code_snippet": "let t0 = std::time::Instant::now(); // error[E0433]: cannot find module or crate `std`",
-      "summary": "Reproduced compile failure: cargo test -p forma-design --no-default-features --lib --no-run fails at collections.rs:1121, breaking ci.yml:190 and T4's L3 proof for virtual_scroll_large_list."
+      "severity": "high",
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "Web"
+      ],
+      "func_claim": "F1-06 Web L2 and T4-02 Web L3 claim SceneDirect WebGPU/WebGL2 rendering parity with damage-rect culling, BackdropBlur, and WideColor support.",
+      "tech_finding": "Web SceneDirect silently degrades SceneItem::BackdropBlur into a flat tinted rounded rectangle with no blur kernel, silently clamps SceneItem::WideRect to 8-bit sRGB via to_srgb_rgba8(), and ignores the damage field via `..` struct destructuring in WebGpuCanvasTarget::present_frame.",
+      "downgraded_to": "L1-FakeGreen (Web BackdropBlur/WideRect/SceneDirect damage); T4-02 Web L3 -> L2",
+      "evidence_file_line": "crates/forma-platform/src/web/scene_gpu.rs:1216-1234",
+      "source_snippet": "            SceneItem::BackdropBlur {\n                rect,\n                radii,\n                tint,\n                clip,\n                ..\n            } => {\n                // Full Dual-Kawase BackdropBlur belongs to SPEC-V5-06-R2; encode as tinted translucent glass card.\n                push_solid_rrect(\n                    &mut scene,\n                    counters,\n                    current_layer,\n                    *rect,\n                    *radii,\n                    *tint,\n                    *clip,\n                )?;\n            }",
+      "fix_summary": "Implement WebGPU/WebGL2 Dual-Kawase blur and HDR/P3 canvas negotiation or emit explicit capability fallback telemetry, and honor damage rects on SceneDirect (see also scene_gpu.rs:1425-1441 and web/canvas.rs:2562-2566)."
     },
     {
       "id": "FG-03",
-      "cross_ref_tag": "devex_hotreload_inspector_ci",
-      "platform": "macOS",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T5_devex_test_ci",
-      "func_level": "L3",
-      "tech_level": "L2",
-      "defect_type": "failing_test",
       "severity": "high",
-      "file_line": "apps/forma-inspect/tests/forma_inspect_e2e.rs:401",
-      "code_snippet": "assertion failed: report.diagnostics.iter().any(|d| d.contains(\"TrustCatalog\"))",
-      "summary": "Reproduced runtime test failure: cargo test --manifest-path apps/forma-inspect/Cargo.toml --no-default-features panics at forma_inspect_e2e.rs:401."
+      "tag": "os_shell_tray_menu_hotkey",
+      "platforms": [
+        "macOS"
+      ],
+      "func_claim": "T3-10 macOS L3 claims production-grade OS Shell Integration covering system tray, native menus, and global hotkeys.",
+      "tech_finding": "ffi::create_status_item creates an NSStatusItem and sets ONLY button.setTitle and button.setToolTip. No icon/NSImage is set, no NSMenu is attached via setMenu, and no target/action click handler or tray event emission exists.",
+      "downgraded_to": "L1-FakeGreen (T3-10 macOS tray); T3 macOS overall L3 -> L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:1940-1956",
+      "source_snippet": "pub(crate) fn create_status_item(\n    mtm: MainThreadMarker,\n    spec: &crate::shell::TraySpec,\n) -> Result<Retained<NSStatusItem>, FormaError> {\n    const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;\n    let bar = NSStatusBar::systemStatusBar();\n    let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);\n    if let Some(button) = item.button(mtm) {\n        if let Some(title) = spec.title.as_deref() {\n            let as_button: &NSButton = &button;\n            as_button.setTitle(&NSString::from_str(title));\n        }\n        if !spec.tooltip.is_empty() {\n            button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));\n        }\n    }\n    Ok(item)\n}",
+      "fix_summary": "Decode spec.icon into NSImage, attach an NSMenu built from spec.menu items with target/action callbacks, and emit ShellEvent::TrayActivated / MenuItemTriggered on click."
     },
     {
       "id": "FG-04",
-      "cross_ref_tag": "a11y_semantic_tree_ai",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T5_devex_test_ci",
-      "func_level": "L3",
-      "tech_level": "L2",
-      "defect_type": "hardcoded_ui_status",
-      "severity": "medium",
-      "file_line": "apps/forma-inspect/src/ui/overlay_pane.rs:144-154",
-      "code_snippet": "if toggles.apca { for &[x, y, w, h] in hit_rects { forma_ax::overlay::stroke_rect(..., forma_ax::overlay::APCA_PASS_RGBA); } }",
-      "summary": "Inspector APCA overlay hardcodes green APCA_PASS_RGBA on every hit rect without computing actual APCA contrast."
+      "severity": "high",
+      "tag": "hybrid_native_view_embed",
+      "platforms": [
+        "Windows"
+      ],
+      "func_claim": "T3-12 Windows L3 claims production-grade hybrid native view embedding (including WebView2 awareness alongside child HWND/DComp).",
+      "tech_finding": "Win32 WebView2 support is strictly probe-only: ensure_win32_hybrid_libs loads WebView2Loader.dll, checks GetProcAddress(CreateCoreWebView2EnvironmentWithOptions), and immediately calls FreeLibrary without retaining any function pointer or implementing ICoreWebView2 embedding.",
+      "downgraded_to": "L1-FakeGreen (WebView2 embedding); T3-12 Windows L3 -> L2, T3 Windows overall L3 -> L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:5788-5806",
+      "source_snippet": "        let wv2_name = wide_nul(\"WebView2Loader.dll\");\n        // SAFETY: `wv2_name` is a NUL-terminated UTF-16 DLL name.\n        let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };\n        let webview2_available = if wv2.is_null() {\n            false\n        } else {\n            // SAFETY: `wv2` is a live module handle and symbol name is static NUL-terminated ASCII.\n            let found = unsafe {\n                GetProcAddress(\n                    wv2,\n                    c\"CreateCoreWebView2EnvironmentWithOptions\".as_ptr().cast(),\n                )\n            }\n            .is_some();\n            // Probe-only: release `WebView2Loader.dll` immediately since no WebView2 fn ptr is retained.\n            // SAFETY: `wv2` was loaded above and no pointer into it escapes this initializer.\n            unsafe {\n                let _ = FreeLibrary(wv2);\n            }\n            found\n        };",
+      "fix_summary": "Either implement a real ICoreWebView2Controller lifecycle wrapper bound to child HWNDs or scope T3-12/F5-01 explicitly to child HWND + DirectComposition without implying WebView2 embedding."
     },
     {
       "id": "FG-05",
-      "cross_ref_tag": "widget_catalog_state",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T2_core_engine_sched",
-      "func_level": "L1",
-      "tech_level": "L3",
-      "defect_type": "symbol_only_stub_gate",
       "severity": "high",
-      "file_line": "crates/forma-cli/src/codegen_ir.rs:1716; packages/forma-ts/src/forma.js:2965-3145",
-      "code_snippet": "function DatePicker(props) { const label = (p.year || 2026) + \"-\" + (p.month || 1); return widgetBox(\"Generic\", \"DatePicker\", ...); }",
-      "summary": "codegen-ir --check-widget-catalog validates symbol-name parity only while Forma-TS DataTable, DatePicker, LogViewer, and 12+ other widgets are thin/hollow wrappers."
+      "tag": "reactive_engine_threading_sync",
+      "platforms": [
+        "Web"
+      ],
+      "func_claim": "F3-09 Web L3 cites COOP/COEP Worker isolation alongside reactive input dispatch and cycle safety.",
+      "tech_finding": "DEFAULT_WORKER_JS is a minimal JS script supporting only echo, sum_u32, panic_test (JS throw Error, NOT a Rust WASM panic), and hang_test (setTimeout 60s). cancel() calls slot.terminate() to hard-kill/respawn workers, and JobOutcome::wait() silently degrades to non-blocking status() on wasm32 without atomics.",
+      "downgraded_to": "L1-FakeGreen (Web Worker multithreading claim); F3-09 Web L3 -> L2",
+      "evidence_file_line": "crates/forma-platform/src/web/worker.rs:19-20",
+      "source_snippet": "/// `\"panic_test\"` throws a JS `Error` to verify `onerror`/`messageerror` propagation.\nconst DEFAULT_WORKER_JS: &str = \"self.onmessage=function(e){var m=e&&e.data;if(!m||typeof m.op!=='string')return;var b={id:m.id>>>0,epoch:m.epoch>>>0,generation:m.generation>>>0};if(m.op==='echo'){self.postMessage({id:b.id,epoch:b.epoch,generation:b.generation,kind:'completed',payload:m.payload||[]});}else if(m.op==='sum_u32'){var a=new Uint8Array(m.payload||[]),v=new DataView(a.buffer,a.byteOffset,a.byteLength),s=0;for(var i=0;i+4<=a.byteLength;i+=4)s=(s+v.getUint32(i,true))>>>0;var o=new Uint8Array(4);new DataView(o.buffer).setUint32(0,s,true);self.postMessage({id:b.id,epoch:b.epoch,generation:b.generation,kind:'completed',payload:Array.from(o)});}else if(m.op==='panic_test'){throw new Error('worker panic_test');}else if(m.op==='hang_test'){setTimeout(function(){},60000);}else{self.postMessage({id:b.id,epoch:b.epoch,generation:b.generation,kind:'failed',error:'unknown op'});}};\";",
+      "fix_summary": "Compile a real Rust WASM worker module (with shared-memory atomics + Cooperative cancel or documented async completion) instead of an echo/sum_u32 JS stub, and keep F3-09 Web scoped to single-threaded EventBus/ReactiveGraph (see compute.rs:155-158)."
     },
     {
       "id": "FG-06",
-      "cross_ref_tag": "perf_memory_zerocopy_footprint",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics,T4_perf_mem_binary",
-      "func_level": "L2",
-      "tech_level": "L3",
-      "defect_type": "counter_only_implementation",
       "severity": "high",
-      "file_line": "crates/forma-render/src/gpu.rs:1329-1348",
-      "code_snippet": "self.texture_counters.record_gpu_import(); Ok(())",
-      "summary": "register_external_texture_import validates generation and TEXTURE_BINDING then only increments a counter without retaining, binding, or compositing the wgpu::Texture."
+      "tag": "devex_hotreload_inspector_ci",
+      "platforms": [
+        "Linux",
+        "macOS",
+        "Windows"
+      ],
+      "func_claim": "T5-01/T5-02/F5-08/F5-09 claim L3 production-grade hot reload and governed live MCP attach.",
+      "tech_finding": "LiveAxBridge::with_dev_reload explicitly bypasses GovernanceGate and AuditJournal, allowing any holder of FORMA_ATTACH_TOKEN to execute arbitrary QuickJS code inside TsRuntime with zero audit trail.",
+      "downgraded_to": "L2 (T5 Linux/macOS overall L3 -> L2; F5-08/F5-09 L3 -> L2)",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "source_snippet": "    /// # Security\n    ///\n    /// Dev-mode only: any caller holding `FORMA_ATTACH_TOKEN` (the bridge Bearer token) can\n    /// execute arbitrary QuickJS code inside the host's `TsRuntime` sandbox, and\n    /// `dev/reload_script` bypasses `GovernanceGate` and `AuditJournal`. Even when enabled,\n    /// bridges configured with [`SessionProfile::ReadOnly`] fail closed with `-32604`.\n    #[must_use]\n    pub fn with_dev_reload(self) -> Self {\n        self.dev_reload_enabled.store(true, Ordering::Release);\n        self\n    }",
+      "fix_summary": "Route dev/reload_script through AuditJournal (recording SHA-256 of reloaded bundle/DTCG/FUIC payloads) and require an explicit dev-mode profile check distinct from generic Bearer auth."
     },
     {
       "id": "FG-07",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics,T4_perf_mem_binary",
-      "func_level": "L2",
-      "tech_level": "L3",
-      "defect_type": "silent_test_skip",
       "severity": "medium",
-      "file_line": "crates/forma-render/src/gpu.rs:2613,2648,2740",
-      "code_snippet": "if !super::gpu_available() { return; }",
-      "summary": "Pre-W41 early-return skips remain in 3 GPU tests (line 2613 completely silent; lines 2648 and 2740 log PENDING-HARDWARE-GPU and return Ok)."
+      "tag": "frameless_titlebar_backdrop",
+      "platforms": [
+        "macOS"
+      ],
+      "func_claim": "T3-03 macOS L3 claims production-grade frameless titlebar, window chrome, and NSVisualEffectView backdrop compositing.",
+      "tech_finding": "effect.setFrame(appkit_rect(region, w.height)) is only called in apply_backdrop_to_window (macos/surface.rs:549) and never updated on window resize; apply_window_chrome_flags (!spec.decorations at macos/ffi.rs:1866-1872) sets FullSizeContentView and hides the title without hiding traffic-light standardWindowButtons.",
+      "downgraded_to": "L2 (T3-03 macOS L3 -> L2)",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:547-553",
+      "source_snippet": "        };\n        effect.setMaterial(ns_material);\n        effect.setFrame(appkit_rect(region, w.height));\n        if radius > 0.0 {\n            ffi::set_rounded(&effect, radius);\n        }\n        true",
+      "fix_summary": "Recompute NSVisualEffectView frame on window resize/scale change (or set autoresizingMask/Auto Layout constraints) and add explicit traffic-light button visibility control for frameless windows (macos/ffi.rs:1866-1872)."
     },
     {
       "id": "FG-08",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "Linux",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics,T4_perf_mem_binary",
-      "func_level": "L3",
-      "tech_level": "L2",
-      "defect_type": "partial_backend_regression",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/linux/x11/surface.rs:1332-1333,1365; crates/forma-render/src/gpu_window.rs:1050",
-      "code_snippet": "viewport: _, scale_factor: _ ... XcbDisplayHandle::new(Some(connection), 0) ... self.vulkan_xcb_probe = false;",
-      "summary": "X11 SceneDirect ignores viewport/scale_factor, has zero register_font_bytes calls (silent glyph drop), hardcodes screen 0, permanently latches CPU fallback, and lacks GPU/golden CI."
+      "severity": "medium",
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "func_claim": "F1_widgets_layout HarmonyOS-PC/Mobile L2 claims OS theme/dark-mode/accessibility adaptation and distinct PC vs Mobile DLP profiles.",
+      "tech_finding": "EntryAbility.ets hardcodes contrastMode=0 and reducedMotion=false in formaHost.setAppearance, while ControlSkinSpec::for_platform merges Platform::HarmonyPc | Platform::HarmonyMobile into a single ControlSkinSpec::HarmonyCapsule.",
+      "downgraded_to": "L1-FakeGreen (F1_widgets_layout HarmonyOS-PC & HarmonyOS-Mobile L2 -> L1-FakeGreen)",
+      "evidence_file_line": "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:114-118",
+      "source_snippet": "  // DevEco SDK @ohos.app.ability.Configuration exposes colorMode only (no contrastMode or\n  // reducedMotion getters/observers), so contrastMode=0 (Standard) and reducedMotion=false\n  // are passed explicitly rather than fabricating unbacked queries.\n    formaHost.setAppearance(this.isPcFormFactor, dark, 0, false);",
+      "fix_summary": "Split ControlSkinSpec for HarmonyPc (desktop density/metrics) vs HarmonyMobile (touch capsule) in crates/forma-design/src/theme.rs:77 and bind real OHOS high-contrast/reduced-motion APIs once available on SDK > 12."
     },
     {
       "id": "FG-09",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "macOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics,T4_perf_mem_binary",
-      "func_level": "L2",
-      "tech_level": "L3",
-      "defect_type": "unwired_config_overclaim",
       "severity": "medium",
-      "file_line": "crates/forma-render/src/gpu_window.rs:1283,1293",
-      "code_snippet": "unsafe { Self::attach_with_config(source, width, height, GpuWindowConfig::default()) }",
-      "summary": "T4 claims macOS DisplayP3/HdrExtendedLinear negotiation at L3, but attach_with_config has zero callers outside attach(), so macOS always negotiates SdrSrgb."
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "iOS"
+      ],
+      "func_claim": "UIKit host observes UITraitUserInterfaceStyle, UITraitAccessibilityContrast, and UIAccessibility.isReduceMotionEnabled for theme adaptation.",
+      "tech_finding": "Zero calls to setTheme exist anywhere in examples/forma-ios-host/Sources/ (trait updates never cross UniFFI into Rust), and bindings/forma-uniffi/src/session.rs:295-297 collapses FfiThemeMode to Light, Dark, or HighContrast (dropping Dark+HighContrast and reduced_motion).",
+      "downgraded_to": "L1-FakeGreen (F1-05 iOS already L1)",
+      "evidence_file_line": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:406-412",
+      "source_snippet": "    private func registerAppearanceTraits() {\n        traitChangeRegistration = registerForTraitChanges(\n            [UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]\n        ) { [weak self] (_: FormaMetalView, _: UITraitCollection) in\n            self?.syncEnvironment()\n        }\n    }",
+      "fix_summary": "Expand FfiThemeMode / setAppearance in bindings/forma-uniffi to carry (color_scheme, contrast_mode, reduced_motion) and invoke it inside FormaUIKitHost.syncEnvironment()."
     },
     {
       "id": "FG-10",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "platform": "Windows",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "unwired_capability_denied",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/win32/ffi.rs:3333-3346",
-      "code_snippet": "Err(forma_runtime::capability_denied(\"hybrid.win32\", \"PENDING-SDK-VERIFY-WIN32: ...\"))",
-      "summary": "win32_hybrid_mount always returns CapabilityDenied after DLL probe; zero live IDCompositionVisual/ICoreWebView2 mounting."
+      "severity": "medium",
+      "tag": "virtual_scroll_large_list",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "func_claim": "F1-03 claims variable-height virtualization and sticky headers across Rust DSL and Forma-TS DataTable/LogViewer.",
+      "tech_finding": "In Rust DSL, VIRTUAL_STICKY_HEADER_Y_KEY is stored in NodeStateStore (mount.rs:1153) and read by VirtualList::sticky_header_y (data.rs:90,487; log_viewer.rs:200), but zero layout or render code applies it. In Forma-TS, DataTable (forma.js:3617) and LogViewer (forma.js:3985) hardcode height: rowH even when rowHeights is supplied to computeVirtualWindow (which rebuilds an O(N) prefix array on every call).",
+      "downgraded_to": "L1-FakeGreen (sticky header & TS variable rowHeights rendering); F1-03 remains L2 for core Fenwick windowing",
+      "evidence_file_line": "crates/forma-rust-dsl/src/widgets/data.rs:89-95",
+      "source_snippet": "    /// 读取持久化的钳制粘滞表头内容空间 Y 偏移。\n    pub(crate) fn sticky_header_y(engine: &FrameEngine, node: NodeId) -> Option<f32> {\n        engine\n            .state_store()\n            .get(node, &VIRTUAL_STICKY_HEADER_Y_KEY)\n            .copied()\n    }",
+      "fix_summary": "Apply sticky_header_y as a layout/translation offset on header nodes during mount/layout, emit per-row rowHeights[r] in Forma-TS DataTable/LogViewer instead of hardcoded height: rowH, and cache prefix sums (or use Fenwick tree) in JS."
     },
     {
       "id": "FG-11",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "platform": "macOS",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "unwired_capability_denied",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/macos/ffi.rs:3294-3325",
-      "code_snippet": "Err(forma_runtime::capability_denied(\"hybrid.macos\", \"PENDING-HARDWARE-MACOS-WEBKIT: ...\"))",
-      "summary": "mac_hybrid_mount always returns CapabilityDenied after checking CALayer/WKWebView classes; zero parent NSView attachment."
+      "severity": "medium",
+      "tag": "virtual_scroll_large_list",
+      "platforms": [
+        "Linux"
+      ],
+      "func_claim": "T4-05 / T4-07 Linux L3 cite release forma bench --check --variable-height (100k items / 500 frames) as variable-height rendering benchmark proof.",
+      "tech_finding": "measure_variable_window_run in bench.rs ignores config.gpu and strictly benchmarks VirtualWindowState arithmetic, returning backend=\"headless-state-machine\" with zero layout, text shaping, or rendering.",
+      "downgraded_to": "L2 (T4-05 / T4-07 Linux L3 -> L2)",
+      "evidence_file_line": "crates/forma-cli/src/bench.rs:338-358",
+      "source_snippet": "        let frame_start = Instant::now();\n        vw.set_scroll_offset(offset);\n        let _win = vw.window();\n        let _slots = vw.reconcile_slots();\n        let _sticky = vw.sticky_header_y(0, next_section, 32.0);\n        let ms = frame_start.elapsed().as_secs_f64() * 1000.0;\n        samples.push(ms);\n        all_samples.push(ms);\n    }\n\n    (\n        BenchRun {\n            run_index,\n            ttff_ms,\n            p50_ms: percentile(&samples, 0.50).unwrap_or(0.0),\n            p95_ms: percentile(&samples, 0.95).unwrap_or(0.0),\n            p99_ms: percentile(&samples, 0.99).unwrap_or(0.0),\n            duration_ms: run_start.elapsed().as_secs_f64() * 1000.0,\n            window_rows: vw.active_slot_count(),\n        },\n        \"headless-state-machine\",\n    )",
+      "fix_summary": "Add a full layout+shaping+render 100k-item variable-height bench mode (CPU and GPU), tighten window_rows threshold to O(viewport/min_row_height + overscan), and gate steady-state rss_bytes."
     },
     {
       "id": "FG-12",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "unwired_capability_denied",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/harmonyos/ffi.rs:1866-1882",
-      "code_snippet": "Err(forma_runtime::capability_denied(ext, \"NEEDS-ABI-V3: live ArkUI_NodeContentHandle ...\"))",
-      "summary": "ohos_node_content_mount/sync unconditionally return CapabilityDenied due to ABI v2 freeze."
+      "severity": "medium",
+      "tag": "hybrid_native_view_embed",
+      "platforms": [
+        "Linux"
+      ],
+      "func_claim": "T3-12 Linux L3 claims production-grade Wayland subsurface embedding with cropping and rounded clipping.",
+      "tech_finding": "WaylandSubsurfacePlan documents crop_rect as an optional wp_viewporter crop rectangle and carries clip_radius: f32, yet wayland/hybrid.rs never binds wp_viewporter or performs rounded visual clipping on wl_subsurface (and its weston E2E test at hybrid.rs:1097 is orphaned #[ignore]).",
+      "downgraded_to": "L2 (T3-12 Linux L3 -> L2)",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:36-40",
+      "source_snippet": "    /// Optional `wp_viewporter` crop source rectangle in slot-local coordinates.\n    pub crop_rect: Option<Rect>,\n    /// Requested rounded clip radius.\n    pub clip_radius: f32,\n}",
+      "fix_summary": "Bind wp_viewporter for rectangular source cropping (and document/mask rounded clip limitation), and wire wayland_weston_subsurface_mount_position_z_order_destroy into CI."
     },
     {
       "id": "FG-13",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "platform": "Linux",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "unwired_capability_denied",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:190-204",
-      "code_snippet": "Err(capability_denied(EXT, \"PENDING-HARDWARE-WAYLAND-COMPOSITOR: ...\"))",
-      "summary": "Wayland HybridSurfaceHost::mount unconditionally returns CapabilityDenied; child wl_surface creation is unimplemented."
+      "severity": "medium",
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "Linux"
+      ],
+      "func_claim": "F1-04 Linux L3 claims full Workbench theme arbitration honoring explicit theme overrides and OS preferences.",
+      "tech_finding": "examples/forma-workbench/src/main.rs declares _explicit_theme: bool and ignores it across all 3 desktop run_native implementations (lines 714, 786, 853); XDG Portal (linux/portal.rs:47,422) queries color-scheme and contrast only, with zero reduced-motion key.",
+      "downgraded_to": "L2 (F1-04 Linux L3 -> L2)",
+      "evidence_file_line": "examples/forma-workbench/src/main.rs:710-715",
+      "source_snippet": "    fn run_native(\n        mut app: WorkbenchApp,\n        width: u32,\n        height: u32,\n        _explicit_theme: bool,\n    ) -> Result<(), FormaError> {",
+      "fix_summary": "Consume explicit_theme to prevent OS theme events from overwriting CLI/user theme selection, wire reduced-motion when portal schema exposes it, and handle ReducedMotionChanged/GlassOpacityChanged in Workbench."
     },
     {
       "id": "FG-14",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "platform": "Android,iOS",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "map_only_stub",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/android/hybrid.rs:78-89; crates/forma-platform/src/ios/hybrid.rs:100-111",
-      "code_snippet": "self.views.insert(slot.view_id, resolve_ios_hybrid_geometry(slot)); Ok(())",
-      "summary": "Android and iOS HybridSurfaceHost::mount return CapabilityDenied when detached, and even when attached only insert geometry into a Rust map without creating any native view."
+      "severity": "medium",
+      "tag": "devex_hotreload_inspector_ci",
+      "platforms": [
+        "Windows"
+      ],
+      "func_claim": "F5-09 / T5-01 claim cross-platform FUIC hot-reload rollback E2E coverage.",
+      "tech_finding": "dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state lacks #[cfg(unix)] yet unconditionally creates /tmp/ffu-{pid} and passes AttachTarget::UnixSocket (unsupported on Windows), leaving Windows without a NamedPipe FUIC rollback test.",
+      "downgraded_to": "L1-FakeGreen (Windows FUIC rollback test coverage); T5 Windows stays L2",
+      "evidence_file_line": "crates/forma-cli/tests/dev_reload_e2e.rs:928-931",
+      "source_snippet": "    let target = AttachTarget::UnixSocket {\n        path: sock_path,\n        token: Some(TOKEN.to_owned()),\n    };",
+      "fix_summary": "Use loopback TCP or NamedPipeStream on Windows (cfg(windows)) and add RAII Drop cleanup for spawned child processes and temp dirs plus atomic rename writes."
     },
     {
       "id": "FG-15",
-      "cross_ref_tag": "surface_loss_hal_ffi",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F4_window_os_ux",
-      "tech_domain": "T5_devex_test_ci",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "hardcoded_test_assertion",
       "severity": "medium",
-      "file_line": "scripts/test-ohos-hap.sh:1612",
-      "code_snippet": "if ! echo \"$HILOG_OUT\" | grep -q 'FORMA_TEST_RESULT passed=26 failed=0'; then",
-      "summary": "OHOS HAP verification script hardcodes exact count passed=26 failed=0 instead of parsing test counts; combined with panic=abort in forma-ohos-napi Cargo.toml neutralizing catch_unwind."
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "Android"
+      ],
+      "func_claim": "Android host reports DynamicAccentChanged (API 31+) and ReducedMotionChanged environment events.",
+      "tech_finding": "examples/android-e2e/src/host.rs stores DynamicAccentChanged(rgba) into last_dynamic_accent without ever recoloring the active Theme, and app.set_theme(theme_mode_from_appearance(...)) omits reduced_motion.",
+      "downgraded_to": "L1-FakeGreen (Android dynamic accent & reduced-motion application); F1 Android stays L2",
+      "evidence_file_line": "examples/android-e2e/src/host.rs:737-746",
+      "source_snippet": "    let mut last_dynamic_accent = None;\n    let boot_env_events = surface.take_environment_events();\n    for ev in &boot_env_events {\n        if let AndroidEnvironmentEvent::DynamicAccentChanged(rgba) = *ev {\n            last_dynamic_accent = Some(rgba);\n        }\n    }\n    let mut app = app;\n    if apply_android_environment_events(&mut theme_provider, &boot_env_events) {\n        app.set_theme(theme_mode_from_appearance(theme_provider.appearance()))?;\n    }",
+      "fix_summary": "Apply last_dynamic_accent to the active Theme primary/accent tokens and propagate reduced_motion into app theme/animation settings."
     },
     {
       "id": "FG-16",
-      "cross_ref_tag": "surface_loss_hal_ffi",
-      "platform": "HarmonyOS-PC",
-      "func_domain": "F4_window_os_ux",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L2",
-      "defect_type": "packaging_script_drift",
       "severity": "medium",
-      "file_line": "scripts/build-ohos-host.sh:267-435",
-      "code_snippet": "cat > \"$WORK_DIR/EntryAbility.js\" <<EOF",
-      "summary": "Inline EntryAbility.js generated by build-ohos-host.sh omits setFormFactor and applyPcWindowChrome, diverging from EntryAbility.ets."
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "func_claim": "GpuSurfaceSource::OhosNativeWindow exists in forma-render and harmonyos_surface_scene_direct_ok_with_injected_vulkan_hook asserts PresentOutcome::PresentedFull.",
+      "tech_finding": "map_surface_target rejects OhosNativeWindow with CapabilityDenied (gpu_window.rs:1055-1060), and real present_vulkan_scene_direct unconditionally returns Err(CapabilityDenied) (ffi.rs:481-492). The unit test passes only via a mocked closure returning Ok(PresentedFull). Note: ffi.rs itself is honest about PENDING-HARDWARE-OHOS.",
+      "downgraded_to": "L1-FakeGreen (mocked hook test only; real OH_Vulkan SceneDirect unavailable)",
+      "evidence_file_line": "crates/forma-platform/src/harmonyos/ffi.rs:481-492",
+      "source_snippet": "pub(crate) fn present_vulkan_scene_direct(\n    window: OpaqueWindowHandle,\n    _scene: &forma_kernel::RecordedSceneFrame,\n    _decision: &forma_runtime::PresentDecision,\n    _viewport: (u32, u32),\n    _scale_factor: f32,\n) -> Result<forma_runtime::PresentOutcome, FormaError> {\n    probe_vulkan_ohos_surface(window.addr() as u64)?;\n    Err(FormaError::CapabilityDenied {\n        extension: \"platform.harmonyos.vulkan\".to_owned(),\n        reason: \"OH_Vulkan VK_OHOS_surface probed ok, but forma-render lacks OhosNativeWindow wgpu swapchain; falling back to NativeWindowCpu (PENDING-HARDWARE-OHOS)\".to_owned(),\n    })\n}",
+      "fix_summary": "Implement OhosNativeWindow surface creation in crates/forma-render/src/gpu_window.rs (requires OHOS NDK/SDK + self-hosted runner) and keep mock-hook tests explicitly named as dispatch contract tests."
     },
     {
       "id": "FG-17",
-      "cross_ref_tag": "surface_loss_hal_ffi",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F4_window_os_ux",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L2",
-      "defect_type": "dlopen_leak_capability_denied",
-      "severity": "medium",
-      "file_line": "crates/forma-platform/src/harmonyos/ffi.rs:1778-1799",
-      "code_snippet": "let handle = unsafe { dlopen(c\"libpasteboard.so\".as_ptr(), RTLD_LAZY) }; !handle.is_null()",
-      "summary": "pasteboard_lib_available() leaks the dlopen handle without dlclose (unlike DlHandleGuard at harmonyos/ffi.rs:360) and ohos_read_pasteboard_payload still returns CapabilityDenied."
-    },
-    {
-      "id": "FG-18",
-      "cross_ref_tag": "system_dialogs_notif_perm_deeplink",
-      "platform": "Linux",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L2",
-      "tech_level": "L1",
-      "defect_type": "func_over_tech",
-      "severity": "medium",
-      "file_line": "crates/forma-platform/src/linux/wayland/mod.rs:917-923; crates/forma-platform/src/linux/portal.rs:381,423",
-      "code_snippet": "#[cfg(all(target_os = \"linux\", not(target_env = \"ohos\"), feature = \"linux-portal\"))]",
-      "summary": "F5-02 rates Linux L2 while T3 rates L1: linux-portal is default-off in Cargo.toml, untested in CI, and read_appearance_settings/parse_setting_changed_signal have zero production callers."
-    },
-    {
-      "id": "FG-19",
-      "cross_ref_tag": "heterogeneous_dpi_scaling",
-      "platform": "Android",
-      "func_domain": "F4_window_os_ux",
-      "tech_domain": "T1_render_graphics,T3_platform_hal_ffi",
-      "func_level": "L2",
-      "tech_level": "L1",
-      "defect_type": "func_over_tech",
-      "severity": "medium",
-      "file_line": ".github/workflows/platform-matrix.yml:565-566",
-      "code_snippet": "echo \"::error title=runner-pending::android-emulator ...\"; exit 2",
-      "summary": "F4 rates Android heterogeneous_dpi_scaling and mobile_safe_area_foldable L2 while T1-07 and T3 rate L1; android-emulator exits 2 (runner-pending) with zero runtime CI proof."
-    },
-    {
-      "id": "FG-20",
-      "cross_ref_tag": "devex_hotreload_inspector_ci",
-      "platform": "Web",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T4_perf_mem_binary,T5_devex_test_ci",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "defect_type": "ci_pin_and_stale_artifact",
       "severity": "low",
-      "file_line": ".github/workflows/e2e-cron.yml:51; examples/forma-shell-web-demo/pkg; examples/forma-shell-web-demo/pkg12",
-      "code_snippet": "cargo install wasm-bindgen-cli --version 0.2.130 --locked",
-      "summary": "e2e-cron.yml:51 hardcodes wasm-bindgen-cli 0.2.130 (currently matches Cargo.lock:3035, drift risk vs check-web-e2e.sh), and untracked local pkg/ (9.5 MB) and pkg12/ (3.5 MB) exceed the 1.2 MiB WASM budget."
-    },
-    {
-      "id": "FG-21",
-      "cross_ref_tag": "reactive_engine_threading_sync",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F3_interaction_nav",
-      "tech_domain": "T2_core_engine_sched",
-      "func_level": "L3",
-      "tech_level": "L2",
-      "defect_type": "swallowed_panic",
-      "severity": "medium",
-      "file_line": "crates/forma-runtime/src/compute.rs:402",
-      "code_snippet": "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { (job.run)(&job.token); }));",
-      "summary": "F3.5 claims L3 panic isolation for reactive DAG + ComputePool, yet ComputePool silently discards worker panics without notifying callers or failing the job handle."
-    },
-    {
-      "id": "FG-22",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics,T4_perf_mem_binary",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "defect_type": "unwired_gpu_probe",
-      "severity": "high",
-      "file_line": "crates/forma-platform/src/harmonyos/surface.rs:694-699,735-741",
-      "code_snippet": "PresentFrame::SceneDirect { .. } => Err(FormaError::CapabilityDenied { extension: \"platform.harmonyos\", reason: \"HarmonyosSurface does not support SceneDirect\" })",
-      "summary": "probe_vulkan_ohos_surface exists in harmonyos/ffi.rs, yet HarmonyosSurface::present_frame unconditionally rejects SceneDirect and forces NativeWindowCpu."
+      "tag": "rich_text_editing_selection",
+      "platforms": [
+        "Web"
+      ],
+      "func_claim": "Forma-TS exports RichEditor widget in widget catalog (parity check passes 79/79).",
+      "tech_finding": "RichEditor in packages/forma-ts/src/forma.js is a thin TextInput container holding a single unstyled text() child with zero rich-text spans, inline formatting, or toolbar logic. (Widget catalog parity checks symbol existence, not behavioral depth.)",
+      "downgraded_to": "L1-FakeGreen (Forma-TS RichEditor widget depth)",
+      "evidence_file_line": "packages/forma-ts/src/forma.js:4442-4465",
+      "source_snippet": "  function RichEditor(props) {\n    const p = props || {};\n    const name = nonEmptyName(p, \"RichEditor\");\n    const height = Number.isFinite(p.height) && p.height > 0 ? p.height : 96;\n    const val = p.value == null ? \"\" : String(p.value);\n    const kids = [\n      text(val, {\n        key: \"editor-text\",\n        color: p.disabled ? \"TextMuted\" : \"Text\",\n        multiline: true,\n      }),\n    ].concat(restArgs(arguments, 1));\n    return widgetBox(\n      \"TextInput\",\n      name,\n      Object.assign({}, p, {\n        height: height,\n        clip: true,\n        onChange: p.onChange,\n        onTrigger: p.onTrigger,\n      }),\n      { direction: \"column\", gap: 4, padding: 8 },\n      kids\n    );\n  }",
+      "fix_summary": "Wire RichEditor to multi-span rich-text buffer/selection/formatting commands in both Rust DSL and Forma-TS, and enhance codegen-ir --check-widget-catalog to reject thin alias stubs."
     }
   ],
   "idle_capabilities": [
     {
       "id": "IC-01",
-      "cross_ref_tag": "layout_solver_flex_grid",
-      "platform": "All",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T2_core_engine_sched",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-layout/src/world.rs:345,1794",
-      "missing_upper_layer": "DSL/widget Grid builder and app/example usage",
-      "estimated_effort": "S",
-      "summary": "Display::Grid solver path is implemented and unit-tested (world.rs:1794), but has zero callers in forma-rust-dsl, forma-ts, apps, or examples."
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS"
+      ],
+      "tech_evidence": "crates/forma-render/src/gpu.rs:1059,2357-2359,2900-2917 implements ExternalTextureTable, ExternalTexturePipeline, and WideColorPipeline with unit/offscreen tests.",
+      "missing_func_wiring": "crates/forma-render/src/gpu_window.rs:1702-1731 passes None for ext_table, None, None for ext_pipeline/wide_pipeline, and hardcodes TextureFormat::Rgba8Unorm, so no real desktop window uses them.",
+      "rework_cost": "low-medium (1-2 days: thread Arc/Mutex refs + HDR format negotiation into GpuWindowBackend)"
     },
     {
       "id": "IC-02",
-      "cross_ref_tag": "virtual_scroll_large_list",
-      "platform": "Windows,Linux,macOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T4_perf_mem_binary",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-design/src/state/collections.rs:29,289,724",
-      "missing_upper_layer": "Wiring FenwickHeights, clamp_sticky_header_y, and reconcile_slots_with into DataTable/LogViewer/mount.rs and PR bench-gate --variable-height",
-      "estimated_effort": "M",
-      "summary": "O(log N) FenwickHeights, slot recycling, and sticky-header clamping exist only in forma-design headless state and unit tests (zero widget callers)."
+      "tag": "glyph_atlas_subpixel_render",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "tech_evidence": "crates/forma-render/src/subpixel.rs:86,162,336-634 implements full linear-light RGB/BGR 3x supersampled 5-tap FIR subpixel glyph rasterization, and crates/forma-render/src/lib.rs:217 exposes CpuBackend::set_subpixel_order.",
+      "missing_func_wiring": "Repo-wide grep found ZERO production callers of set_subpixel_order outside crates/forma-render/src/subpixel.rs unit tests (defaults to Grayscale everywhere).",
+      "rework_cost": "low (0.5-1 day: query monitor pixel layout / config flag and call set_subpixel_order on CPU backends)"
     },
     {
       "id": "IC-03",
-      "cross_ref_tag": "i18n_l10n_locale",
-      "platform": "All",
-      "func_domain": "F2_text_ime_i18n",
-      "tech_domain": "T2_core_engine_sched",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-layout/src/world.rs:753; crates/forma-runtime/src/engine/mod.rs:1938",
-      "missing_upper_layer": "FrameEngine calling run_layout_with_text_dpr_dir with real DPR and resolved LayoutDirection",
-      "estimated_effort": "S",
-      "summary": "run_layout_with_text_dpr_dir supports DPR rounding and RTL mirroring, yet FrameEngine hardcodes run_layout_with_text (DPR 1.0, LTR)."
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "tech_evidence": "crates/forma-render/src/gpu_window.rs:384 defines GpuSurfaceSource::OhosNativeWindow and crates/forma-platform/src/harmonyos/ffi.rs:481 probes VK_OHOS_surface.",
+      "missing_func_wiring": "crates/forma-render/src/gpu_window.rs:1055-1060 rejects OhosNativeWindow with CapabilityDenied; forma-ohos-napi does not enable gpu feature.",
+      "rework_cost": "medium (requires OHOS NDK/SDK + OhosNativeWindow wgpu raw-window-handle bridge + self-hosted runner)"
     },
     {
       "id": "IC-04",
-      "cross_ref_tag": "i18n_l10n_locale",
-      "platform": "All",
-      "func_domain": "F2_text_ime_i18n",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-platform/src/lib.rs:134-161",
-      "missing_upper_layer": "Runtime/app startup invoking query_system_locale() to initialize Locale/LayoutDirection",
-      "estimated_effort": "S",
-      "summary": "query_system_locale() is implemented across 7 platform modules but has zero callers in forma-runtime, apps, or examples."
+      "tag": "gpu_backend_fallback_rendergraph",
+      "platforms": [
+        "Web"
+      ],
+      "tech_evidence": "crates/forma-render/src/gpu_window.rs:394 defines GpuSurfaceSource::WebCanvas; separately, crates/forma-platform/src/web/canvas.rs:2380 implements WebGpuCanvasTarget::negotiate_backend (WebGPU -> WebGL2 -> Canvas2d).",
+      "missing_func_wiring": "gpu_window.rs:1055-1060 rejects WebCanvas with CapabilityDenied (separate parallel path exists in web/canvas.rs). Also in web/canvas.rs:2531-2538, if a consumer submits CpuPixels without calling negotiate_backend() first, it silently locks to Canvas2d instead of negotiating WebGPU/WebGL2.",
+      "rework_cost": "low (0.5 day: remove/document WebCanvas variant or unify; ensure callers invoke negotiate_backend before first frame)"
     },
     {
       "id": "IC-05",
-      "cross_ref_tag": "animation_vsync_interrupt",
-      "platform": "Windows,macOS,HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F3_interaction_nav",
-      "tech_domain": "T2_core_engine_sched,T3_platform_hal_ffi",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-platform/src/macos/vsync.rs:24; crates/forma-platform/src/win32/decode.rs:939; crates/forma-platform/src/harmonyos/framebuffer.rs:409",
-      "missing_upper_layer": "Production frame loops polling vsync_driver() / vsync_driver_mut()",
-      "estimated_effort": "M",
-      "summary": "MacVsyncDriver, Win32VsyncDriver, and OhosVsyncDriver implement VsyncDriver but are never polled in any production frame loop; X11 has zero VSync driver."
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "iOS"
+      ],
+      "tech_evidence": "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:408,571,1056 observes UITraitUserInterfaceStyle, UITraitAccessibilityContrast, and UIAccessibility.isReduceMotionEnabled; bindings/forma-uniffi/src/session.rs:986 exposes set_theme(FfiThemeMode).",
+      "missing_func_wiring": "Zero callers invoke setTheme anywhere in examples/forma-ios-host/Sources/ — UIKit updates only Swift-side state.",
+      "rework_cost": "low (0.5 day: extend FfiThemeMode/setAppearance with contrast+reducedMotion and call from syncEnvironment)"
     },
     {
       "id": "IC-06",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "macOS,iOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-design/src/color.rs:86",
-      "missing_upper_layer": "Propagating WideColor through SceneItem, Forma shaders, and offscreen textures beyond Rgba8Unorm",
-      "estimated_effort": "L",
-      "summary": "WideColor and parse_dtcg_wide_color exist inside forma-design with zero consumers outside forma-design."
+      "tag": "theme_dark_mode_tokens",
+      "platforms": [
+        "Android"
+      ],
+      "tech_evidence": "examples/android-e2e/src/host.rs:1448,1451 receives AndroidEnvironmentEvent::ReducedMotionChanged and DynamicAccentChanged (API 31+).",
+      "missing_func_wiring": "last_dynamic_accent is stored (host.rs:739,1122) without updating Theme accent tokens, and app.set_theme omits reduced_motion.",
+      "rework_cost": "low (0.5 day: apply dynamic accent RGBA and reduced_motion flag to Theme/animation controller)"
     },
     {
       "id": "IC-07",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "platform": "macOS,iOS",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T1_render_graphics",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-render/src/gpu_window.rs:1283,1293",
-      "missing_upper_layer": "Platform surfaces passing DisplayP3/HdrExtendedLinear GpuWindowConfig into attach_with_config",
-      "estimated_effort": "S",
-      "summary": "GpuWindowBackend::attach_with_config has zero callers outside attach(), keeping Apple targets permanently on SdrSrgb."
+      "tag": "virtual_scroll_large_list",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "tech_evidence": "crates/forma-design/src/state/collections.rs:289,817 implements clamp_sticky_header_y and VirtualWindowState::sticky_header_y; mount.rs:1153 persists VIRTUAL_STICKY_HEADER_Y_KEY.",
+      "missing_func_wiring": "VirtualList::sticky_header_y (data.rs:90,487; log_viewer.rs:200) is never consumed by any layout or render pass.",
+      "rework_cost": "low (0.5 day: bind sticky_header_y to header node y-offset in mount/layout)"
     },
     {
       "id": "IC-08",
-      "cross_ref_tag": "focus_navigation_routing",
-      "platform": "Windows,Linux,macOS,Web",
-      "func_domain": "F3_interaction_nav",
-      "tech_domain": "T2_core_engine_sched",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-runtime/src/router.rs:224,761",
-      "missing_upper_layer": "Wiring forma_runtime::Router into apps/examples instead of ad-hoc RouterState",
-      "estimated_effort": "S",
-      "summary": "Hardened Router (normalization, cycle guards, root-preserving stack) has zero production callers outside router.rs unit tests."
+      "tag": "os_shell_tray_menu_hotkey",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS"
+      ],
+      "tech_evidence": "crates/forma-platform/src/linux/portal.rs:970-1160 implements PortalGlobalShortcutHandle (XDG GlobalShortcuts D-Bus) and Win32/macOS implement tray/hotkey backends.",
+      "missing_func_wiring": "XDG Portal GlobalShortcuts requires linux-portal feature + live session bus; Win32/Linux/macOS desktop apps (forma-workbench) do not wire OsShell deep-link/tray/hotkey lifecycle end-to-end.",
+      "rework_cost": "low-medium (1 day: wire OsShell lifecycle into WorkbenchApp)"
     },
     {
       "id": "IC-09",
-      "cross_ref_tag": "theme_dark_mode_tokens",
-      "platform": "Linux",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L1",
-      "tech_file_line": "crates/forma-platform/src/linux/portal.rs:381,423",
-      "missing_upper_layer": "Enabling linux-portal in CI and calling read_appearance_settings/parse_setting_changed_signal from Wayland/X11 surfaces",
-      "estimated_effort": "M",
-      "summary": "XDG Desktop Portal org.freedesktop.appearance codec exists behind default-off linux-portal with zero production callers and zero CI execution."
+      "tag": "surface_loss_hal_ffi",
+      "platforms": [
+        "Linux"
+      ],
+      "tech_evidence": "Two real live compositor integration tests already exist and pass under Weston/Xvfb: wayland_weston_subsurface_mount_position_z_order_destroy (wayland/hybrid.rs:1097) and x11_hybrid_shape_live_xvfb (x11/tests.rs:2286).",
+      "missing_func_wiring": "Both tests are marked #[ignore] and never invoked anywhere in .github/workflows/ci.yml or platform-matrix.yml (orphaned CI coverage).",
+      "rework_cost": "trivial (< 1 hour: add both test names to existing weston/xvfb CI steps)"
     },
     {
       "id": "IC-10",
-      "cross_ref_tag": "input_multimodal_pointer_key",
+      "tag": "system_dialogs_notif_perm_deeplink",
+      "platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "Web"
+      ],
+      "tech_evidence": "crates/forma-platform/src/shell.rs:478,489 defines OsShell::query_permission and request_permission; macos/surface.rs:1734 overrides request_permission (Notifications only).",
+      "missing_func_wiring": "Zero platforms implement query_permission; Windows, Linux, Web, Android, iOS, and HarmonyOS do not implement request_permission (all return CapabilityDenied).",
+      "rework_cost": "medium (2-4 days per platform family to wire OS permission APIs)"
+    }
+  ],
+  "platform_gaps": [
+    {
+      "id": "PG-01",
+      "tag": "theme_dark_mode_tokens",
+      "affected_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "uniform_api": "Platform::HarmonyPc vs Platform::HarmonyMobile (forma-design/src/platform.rs) & ControlSkinSpec::for_platform (theme.rs:77)",
+      "degraded_behavior": "HarmonyOS-PC (2-in-1 desktop) and HarmonyOS-Mobile collapse into the same ControlSkinSpec::HarmonyCapsule, and EntryAbility.ets:118 hardcodes contrastMode=0 and reducedMotion=false for both form factors; PC has createPcWindow/applyPcWindowChrome while Mobile has fold posture/avoid areas.",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:77"
+    },
+    {
+      "id": "PG-02",
+      "tag": "hybrid_native_view_embed",
+      "affected_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "uniform_api": "HybridSurfaceHost (OhosPcHybridSurfaceHost vs OhosMobileHybridSurfaceHost)",
+      "degraded_behavior": "Both hosts require an injected OhosNodeContentBridge override or OHOS dynamic C-ABI v3 hook; non-OHOS returns CapabilityDenied and live ArkUI_NodeContentHandle* registration remains PENDING-HARDWARE-OHOS (harmonyos/hybrid.rs:9).",
+      "evidence_file_line": "crates/forma-platform/src/harmonyos/hybrid.rs:1-9"
+    },
+    {
+      "id": "PG-03",
+      "tag": "gpu_backend_fallback_rendergraph",
+      "affected_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "uniform_api": "PresentFrame::SceneDirect & GpuSurfaceSource::OhosNativeWindow",
+      "degraded_behavior": "Desktop/Android/iOS/Web support GPU SceneDirect, whereas OHOS returns CapabilityDenied in present_vulkan_scene_direct and falls back to CPU NativeWindowCpu (PENDING-HARDWARE-OHOS).",
+      "evidence_file_line": "crates/forma-platform/src/harmonyos/ffi.rs:481-492"
+    },
+    {
+      "id": "PG-04",
+      "tag": "surface_loss_hal_ffi",
+      "affected_platforms": [
+        "Linux"
+      ],
+      "uniform_api": "Linux platform surface backends (Wayland vs X11 vs GTK4 vs fbdev)",
+      "degraded_behavior": "Sharp intra-Linux cliff: Wayland has wp_fractional_scale_v1 + wl_subsurface (no wp_viewporter/rounded clip, no zwp_tablet_manager_v2, hardcoded VsyncScheduler::new(60) fallback); X11 has XInput2 + outbound INCR + SHAPE (rejects inbound INCR clipboard, primary-screen RandR DPI only, no live VBlank FFI); GTK4 lacks appearance hooks; fbdev is single-surface CPU-only (linux/fbdev.rs:151).",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/clipboard.rs:550-555"
+    },
+    {
+      "id": "PG-05",
+      "tag": "gpu_backend_fallback_rendergraph",
+      "affected_platforms": [
+        "Web"
+      ],
+      "uniform_api": "PresentFrame::SceneDirect (BackdropBlur, WideRect, damage) & WebGpuCanvasTarget::negotiate_backend",
+      "degraded_behavior": "Web SceneDirect drops damage via `..`, renders BackdropBlur as a flat tinted rrect, and clamps WideRect HDR color to sRGB 8-bit; CpuPixels presented before negotiate_backend() silently locks to Canvas2d; Web Worker is JS echo/sum_u32 (no Rust WASM multithreading); full_demo gzip-9 headroom is only +2,510 B (1,255,781 B / 1,258,291 B).",
+      "evidence_file_line": "crates/forma-platform/src/web/canvas.rs:2562-2566"
+    },
+    {
+      "id": "PG-06",
+      "tag": "text_shaping_complex_scripts",
+      "affected_platforms": [
+        "Web"
+      ],
+      "uniform_api": "forma-text BiDi / Complex Script Shaping & Font Packs",
+      "degraded_behavior": "Web builds strip embedded-latin-font and embedded-cjk-font (ADR-026) and depend on runtime fetch of external fonts; BiDi cursor traversal tests run only on host desktop targets (zero direct wasm32 BiDi/font-pack shaping unit test in CI); web-slim excludes arabic/cjk/emoji blobs.",
+      "evidence_file_line": "crates/forma-text/src/font_pack.rs:3"
+    },
+    {
+      "id": "PG-07",
+      "tag": "heterogeneous_dpi_scaling",
+      "affected_platforms": [
+        "Web"
+      ],
+      "uniform_api": "Dynamic DPI / resize observation across platforms",
+      "degraded_behavior": "Web polls window.device_pixel_ratio() on window resize only; lacks ResizeObserver on the canvas element and matchMedia('(resolution: ...dppx)') listener for constant-size cross-monitor DPR shifts.",
+      "evidence_file_line": "crates/forma-platform/src/web/web_surface.rs:1"
+    },
+    {
+      "id": "PG-08",
+      "tag": "focus_navigation_routing",
+      "affected_platforms": [
+        "Web"
+      ],
+      "uniform_api": "WebNavigationHost::extract_route_from_parts (normalize_route parity)",
+      "degraded_behavior": "Root /?query#hash asymmetry: at '/', '/index.html', or '', a non-empty fragment drops the search query string completely, returning only '#hash'.",
+      "evidence_file_line": "crates/forma-platform/src/web/navigation.rs:62-80"
+    },
+    {
+      "id": "PG-09",
+      "tag": "a11y_semantic_tree_ai",
+      "affected_platforms": [
+        "Windows",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "uniform_api": "Live OS accessibility bridge verification (live_ax_attach_e2e.rs)",
+      "degraded_behavior": "Linux (AT-SPI2 D-Bus with FORMA_REQUIRE_LIVE_ATSPI=1) and macOS (main-thread NSAccessibility) run live native a11y tree probes in CI; Windows live_ax_attach_e2e.rs only tests NamedPipeStream attach (zero live UIA probe); OHOS/Web/Android/iOS have no LiveAxBridge/forma-inspect attach.",
+      "evidence_file_line": "crates/forma-cli/tests/live_ax_attach_e2e.rs:83,404"
+    },
+    {
+      "id": "PG-10",
+      "tag": "devex_hotreload_inspector_ci",
+      "affected_platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "uniform_api": "tests/goldens/manifest.json v2 pixel regression matrix & forma bench --check",
+      "degraded_behavior": "Only macos-aarch64 (12/12) and web-chromium (1/1) are verified in manifest.json. windows-x64 (0/12), linux-wayland (0/12), linux-x11 (0/12), android-emu (0/1), and ios-sim (0/1) are PENDING-CI-REMOTE; HarmonyOS-PC & Mobile are absent from manifest.json. bench RSS/VmHWM returns None outside Linux (bench.rs:208,233-239).",
+      "evidence_file_line": "tests/goldens/manifest.json:1"
+    },
+    {
+      "id": "PG-11",
+      "tag": "system_dialogs_notif_perm_deeplink",
+      "affected_platforms": [
+        "Windows",
+        "Linux",
+        "macOS",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile",
+        "Web",
+        "Android",
+        "iOS"
+      ],
+      "uniform_api": "OsShell file dialogs, notifications, permissions, and deep links",
+      "degraded_behavior": "Win32 uses legacy GetOpenFileNameW (no IFileOpenDialog) and zero permission overrides; macOS request_permission handles Notifications only (no query_permission); Linux requires linux-portal + session bus; desktop deep-link dispatchers (F5-05) are L0 on Win/Linux/macOS/OHOS/Android/iOS (Web L2 only); Android/iOS/OHOS lack OsShell file dialog/notification overrides.",
+      "evidence_file_line": "crates/forma-platform/src/shell.rs:478-489"
+    },
+    {
+      "id": "PG-12",
+      "tag": "input_multimodal_pointer_key",
+      "affected_platforms": [
+        "Windows",
+        "Linux",
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "uniform_api": "Multimodal input (stylus/pen, touch, mouse, keyboard)",
+      "degraded_behavior": "macOS reads NSEventType::TabletPoint pressure and Web reads PointerEvent pressure/tilt/twist; Windows has zero WM_POINTERDOWN/GetPointerPenInfo; Linux Wayland lacks zwp_tablet_manager_v2; OHOS desktop/mobile lack real hardware CI input runs.",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:3134-3154"
+    },
+    {
+      "id": "PG-13",
+      "tag": "devex_hotreload_inspector_ci",
+      "affected_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "uniform_api": "8-platform CI matrix (platform-matrix.yml)",
+      "degraded_behavior": "6 platforms execute real tests/emulators/browsers in CI; HarmonyOS-PC (port 10003) and HarmonyOS-Mobile (port 10002) remain hardware-gated-exit2 (unprovisioned self-hosted DevEco runners, exit 2) and ci.yml:308 lacks OHOS NDK/sysroot (PENDING-CI-OHOS-SDK).",
+      "evidence_file_line": ".github/workflows/platform-matrix.yml:897,998"
+    },
+    {
+      "id": "PG-14",
+      "tag": "perf_memory_zerocopy_footprint",
+      "affected_platforms": [
+        "Android"
+      ],
+      "uniform_api": "FFI unsafe // SAFETY: comment hygiene",
+      "degraded_behavior": "crates/ has 0 production unsafe blocks missing // SAFETY: (checked with 12-line lookback) and bindings/ has 0, while examples/android-e2e/src/host.rs has 28 unsafe blocks lacking a // SAFETY: comment within 4 preceding lines.",
+      "evidence_file_line": "examples/android-e2e/src/host.rs:183-260"
+    }
+  ],
+  "l3_l4_spot_checks": [
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "OVERALL:T3_platform_hal_ffi",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:5788-5806",
+      "notes": "Real Win32/COM/WinRT core exists, but WebView2 is probe-only (FreeLibrary immediately), open dialog uses legacy GetOpenFileNameW, zero DwmExtendFrameIntoClientArea/WM_POINTERDOWN/permission overrides, and zero live UIA probe in live_ax_attach_e2e.rs."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "OVERALL:T3_platform_hal_ffi",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:36-40",
+      "notes": "Strong dual-protocol Wayland+X11 stack, but wp_viewporter/rounded clip absent on subsurfaces, Wayland VsyncScheduler::new(60) hardcoded, no zwp_tablet_manager_v2, X11 rejects inbound INCR, portal lacks reduced-motion, and 2 compositor #[ignore] tests are orphaned from CI."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "OVERALL:T3_platform_hal_ffi",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:1940-1956",
+      "notes": "create_status_item sets title+tooltip only (zero icon/menu/click handler -> L1-FakeGreen); NSVisualEffectView frame never resizes; frameless leaves traffic lights visible; request_permission handles Notifications only."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "OVERALL:T4_perf_mem_binary",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:1702-1731",
+      "notes": "ExternalTextureTable & WideColorPipeline are unwired in GpuWindowBackend (passes None, None, None), tombstones never auto-evict, bench-gate --variable-height is headless-state-machine only, linux/x11/ffi.rs:268-272 leaks dlopen on failure path, and live weston/xvfb binaries lack LSan."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "OVERALL:T5_devex_test_ci",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "dev/reload_script bypasses GovernanceGate and AuditJournal; 0/24 verified Linux goldens in manifest.json (PENDING-CI-REMOTE); 2 compositor #[ignore] tests orphaned from CI; ci.yml:276 passes --allow-skip-podman and lines 475,494 use @master action ref."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "OVERALL:T5_devex_test_ci",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "12/12 macos-aarch64 goldens and live NSAccessibility E2E are real, but dev/reload_script bypasses GovernanceGate/AuditJournal, bench RSS/VmHWM returns None on macOS with no bench-gate/ASan/LSan/Miri, and dev_reload_e2e.rs uses non-atomic write retry loop without RAII cleanup."
+    },
+    {
+      "source_report": "func_F1.json",
+      "item_id": "F1-04",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:77",
+      "notes": "Core DTCG/APCA tokens are strong, but ControlSkinSpec collapses HarmonyPc|HarmonyMobile and Workbench ignores ReducedMotionChanged/GlassOpacityChanged."
+    },
+    {
+      "source_report": "func_F1.json",
+      "item_id": "F1-04",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "examples/forma-workbench/src/main.rs:710-715",
+      "notes": "_explicit_theme ignored across all 3 run_native paths; portal.rs lacks reduced-motion; ControlSkinSpec merges HarmonyPc/Mobile."
+    },
+    {
+      "source_report": "func_F1.json",
+      "item_id": "F1-04",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:77",
+      "notes": "Core DTCG/APCA tokens are strong, but ControlSkinSpec collapses HarmonyPc|HarmonyMobile and Workbench ignores ReducedMotionChanged/GlassOpacityChanged."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-05",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/input.rs:1104",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-05",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/input.rs:1104",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-05",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/input.rs:1104",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-05",
       "platform": "Web",
-      "func_domain": "F3_interaction_nav",
-      "tech_domain": "T3_platform_hal_ffi",
-      "func_level": "L2",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-platform/src/web/web_surface.rs:907; examples/forma-shell-web-demo/src/web.rs:273",
-      "missing_upper_layer": "Unified multimodal event drain in Web surface/demo instead of legacy take_inputs()",
-      "estimated_effort": "S",
-      "summary": "WebSurface::take_inputs() drains only queues.inputs, bypassing separate shell/matchMedia event queues unless callers drain them individually."
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-runtime/src/input.rs:1104",
+      "notes": "e2e.mjs does not assert live focus-trap Escape restoration in Chrome CDP; core input.rs lacks roving arrow-key tabindex."
     },
     {
-      "id": "IC-11",
-      "cross_ref_tag": "theme_dark_mode_tokens",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile",
-      "func_domain": "F1_widgets_layout",
-      "tech_domain": "T2_core_engine_sched,T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-design/src/theme.rs:159,1243; bindings/forma-ohos-napi/src/lib.rs:350",
-      "missing_upper_layer": "OHOS C-ABI v3 (NEEDS-ABI-V3) forwarding Pc2In1 and ContrastMode::High",
-      "estimated_effort": "M",
-      "summary": "Theme::wide_colors and ContrastMode::High are implemented in forma-design, while HarmonyOS ABI v2 freeze blocks live ArkTS forwarding."
+      "source_report": "func_F3.json",
+      "item_id": "F3-06",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/web/navigation.rs:62-80",
+      "notes": "Root /?query#hash asymmetry drops search query string when a non-empty hash is present at '/'."
     },
     {
-      "id": "IC-12",
-      "cross_ref_tag": "a11y_semantic_tree_ai",
-      "platform": "HarmonyOS-PC,HarmonyOS-Mobile,iOS,Web",
-      "func_domain": "F5_hybrid_a11y_sys",
-      "tech_domain": "T2_core_engine_sched,T3_platform_hal_ffi",
-      "func_level": "L1",
-      "tech_level": "L2",
-      "tech_file_line": "crates/forma-kernel/src/accesskit.rs; crates/forma-platform/src/harmonyos/ime_a11y.rs:352",
-      "missing_upper_layer": "OHOS ABI v3 rich a11y fields (live_region/relations/agent_actions) and real screen-reader E2E on iOS/Web/OHOS",
-      "estimated_effort": "L",
-      "summary": "Core AccessibilityTree (T2-05) outpaces upper-layer F5-03/F5-04 and T5-02/T5-04 because OHOS ABI v2 exposes count-only C-API and Web/iOS/OHOS lack screen-reader E2E."
+      "source_report": "func_F3.json",
+      "item_id": "F3-09",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/events.rs:470",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-09",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/events.rs:470",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-09",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/events.rs:470",
+      "notes": "Core focus/trap/reactive/EI-07 logic verified in workspace CI; input.rs lacks arrow-key roving tabindex and desktop window-loop stress tests are absent."
+    },
+    {
+      "source_report": "func_F3.json",
+      "item_id": "F3-09",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/web/worker.rs:19-20",
+      "notes": "DEFAULT_WORKER_JS is JS echo/sum_u32/JS-throw only; panic_test does not test Rust WASM panics and ComputePool::wait() degrades to status() (compute.rs:155-158)."
+    },
+    {
+      "source_report": "func_F4.json",
+      "item_id": "F4-01",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:1325-1384",
+      "notes": "Programmatic close() destroys immediately without pre-close veto while also emitting CloseRequested."
+    },
+    {
+      "source_report": "func_F4.json",
+      "item_id": "F4-07",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:1210-1244",
+      "notes": "No automated Metal GPU hang/reset fault-injection test in CI."
+    },
+    {
+      "source_report": "func_F4.json",
+      "item_id": "F4-07",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/web/canvas.rs:143-155",
+      "notes": "Registers webglcontextlost/restored cleanly, but zero forced WEBGL_lose_context test runs in Chrome CDP CI."
+    },
+    {
+      "source_report": "func_F5.json",
+      "item_id": "F5-08",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "func_F5.json",
+      "item_id": "F5-08",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "func_F5.json",
+      "item_id": "F5-08",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "func_F5.json",
+      "item_id": "F5-09",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "func_F5.json",
+      "item_id": "F5-09",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-04",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-text/Cargo.toml:14-31",
+      "notes": "Parley 0.14.0 shaping + LRU caches verified; note non-native shaper (no DirectWrite/CoreText) and zero wasm32 BiDi unit test."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-04",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-text/Cargo.toml:14-31",
+      "notes": "Parley 0.14.0 shaping + LRU caches verified; note non-native shaper (no DirectWrite/CoreText) and zero wasm32 BiDi unit test."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-04",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-text/Cargo.toml:14-31",
+      "notes": "Parley 0.14.0 shaping + LRU caches verified; note non-native shaper (no DirectWrite/CoreText) and zero wasm32 BiDi unit test."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-08",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/surface.rs:41-51",
+      "notes": "CI runners are single-display headless; heterogeneous dual-monitor DPI drag is not hardware-tested, and X11 uses primary RandR scale."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-08",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/mod.rs:331-342",
+      "notes": "CI runners are single-display headless; heterogeneous dual-monitor DPI drag is not hardware-tested, and X11 uses primary RandR scale."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-08",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:36-54",
+      "notes": "CI runners are single-display headless; heterogeneous dual-monitor DPI drag is not hardware-tested, and X11 uses primary RandR scale."
+    },
+    {
+      "source_report": "tech_T1.json",
+      "item_id": "T1-09",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:1702-1731",
+      "notes": "GpuWindowBackend omits ExternalTextureTable/WideColorPipeline, tombstones never auto-evict, and LSan GPU uses driver-only lsan-gpu.supp."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-01",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/Cargo.toml:1-23",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-01",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-kernel/Cargo.toml:1-23",
+      "notes": "forma-kernel is 11,693 LOC, zero-dep, no_std, 0 prod unsafe/unwrap/expect/todo!, verified with Miri -Zmiri-strict-provenance on Linux CI."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-01",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/Cargo.toml:1-23",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-02",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/reactive.rs:1-200",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-02",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-kernel/src/reactive.rs:334-385",
+      "notes": "forma-kernel is 11,693 LOC, zero-dep, no_std, 0 prod unsafe/unwrap/expect/todo!, verified with Miri -Zmiri-strict-provenance on Linux CI."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-02",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/reactive.rs:334-385",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-04",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-design/src/state/collections.rs:29-271",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-06",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/compute.rs:847-1085",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-06",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/compute.rs:847-1085",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-06",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/compute.rs:847-1085",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-10",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/state_store.rs:39-65",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-10",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/state_store.rs:39-65",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-10",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/state_store.rs:39-65",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-11",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:34-77",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-11",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:34-77",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-11",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-design/src/theme.rs:34-77",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-13",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/router.rs:224-265",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-13",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/router.rs:224-265",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-13",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-runtime/src/router.rs:224-265",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-14",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/accesskit.rs:389-435",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-14",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/accesskit.rs:389-435",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T2.json",
+      "item_id": "T2-14",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/accesskit.rs:389-435",
+      "notes": "Genuine core Rust implementation and workspace tests; note T2-04 bench-gate is headless-state-machine only, T2-11 ControlSkinSpec merges HarmonyPc/Mobile, and T2-01/02 Miri runs on Linux only."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-01",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/surface.rs:757",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-01",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/mod.rs:1301",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-01",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:1334",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-02",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:186",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-02",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:186",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-02",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:186",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-03",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:7950-7959",
+      "notes": "No DwmExtendFrameIntoClientArea call (relies solely on Win11 DWMWA_SYSTEMBACKDROP_TYPE)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-03",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/mod.rs:757",
+      "notes": "Insufficient end-to-end automated verification to sustain L3 under presumption of guilt."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-03",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/surface.rs:547-553",
+      "notes": "NSVisualEffectView frame is never updated on resize; frameless chrome leaves traffic lights visible (macos/ffi.rs:1866-1872)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-04",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:107",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-04",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/wire.rs:1556",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-04",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:3080",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-05",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:5012",
+      "notes": "Insufficient end-to-end automated verification to sustain L3 under presumption of guilt."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-05",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/portal.rs:422-433",
+      "notes": "Requires linux-portal feature + D-Bus session bus; lacks reduced-motion key; GTK4/fbdev have zero appearance hooks."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-05",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:3328",
+      "notes": "Insufficient end-to-end automated verification to sustain L3 under presumption of guilt."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-06",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:226",
+      "notes": "Genuine OS locale queries; static snapshots without dynamic locale-change notifications (Android ignores API 13+ per-app LocaleList)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-06",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:119",
+      "notes": "Genuine OS locale queries; static snapshots without dynamic locale-change notifications (Android ignores API 13+ per-app LocaleList)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-06",
+      "platform": "Android",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-platform/src/android/ffi.rs:30",
+      "notes": "Genuine OS locale queries; static snapshots without dynamic locale-change notifications (Android ignores API 13+ per-app LocaleList)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-06",
+      "platform": "iOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-platform/src/ios/ffi.rs:366",
+      "notes": "Genuine OS locale queries; static snapshots without dynamic locale-change notifications (Android ignores API 13+ per-app LocaleList)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-07",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:4075",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-07",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/wire.rs:1345",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-07",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:484",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-08",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:3134",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-09",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:1787",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-09",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/clipboard.rs:550-555",
+      "notes": "X11 inbound CLIPBOARD/Xdnd reject INCR transfers with CapabilityDenied."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-09",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:636",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-10",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:4576",
+      "notes": "Real Shell_NotifyIconW + HMENU + RegisterHotKey; note desktop workbench does not wire full lifecycle."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-10",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/tray.rs:26",
+      "notes": "Portal/StatusNotifierItem requires linux-portal feature and session bus; not wired in workbench end-to-end."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-10",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L1_FAKEGREEN",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:1940-1956",
+      "notes": "create_status_item sets title and toolTip only — zero NSImage icon, zero NSMenu, zero click action/event.",
+      "source_snippet": "pub(crate) fn create_status_item(\n    mtm: MainThreadMarker,\n    spec: &crate::shell::TraySpec,\n) -> Result<Retained<NSStatusItem>, FormaError> {\n    const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;\n    let bar = NSStatusBar::systemStatusBar();\n    let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);\n    if let Some(button) = item.button(mtm) {\n        if let Some(title) = spec.title.as_deref() {\n            let as_button: &NSButton = &button;\n            as_button.setTitle(&NSString::from_str(title));\n        }\n        if !spec.tooltip.is_empty() {\n            button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));\n        }\n    }\n    Ok(item)\n}",
+      "code_snippet": "pub(crate) fn create_status_item(\n    mtm: MainThreadMarker,\n    spec: &crate::shell::TraySpec,\n) -> Result<Retained<NSStatusItem>, FormaError> {\n    const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;\n    let bar = NSStatusBar::systemStatusBar();\n    let item = bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);\n    if let Some(button) = item.button(mtm) {\n        if let Some(title) = spec.title.as_deref() {\n            let as_button: &NSButton = &button;\n            as_button.setTitle(&NSString::from_str(title));\n        }\n        if !spec.tooltip.is_empty() {\n            button.setToolTip(Some(&NSString::from_str(&spec.tooltip)));\n        }\n    }\n    Ok(item)\n}"
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-12",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/win32/ffi.rs:5788-5806",
+      "notes": "WebView2 is probe-only (LoadLibraryW + immediate FreeLibrary); child HWND/DComp exists but ICoreWebView2 embedding is absent."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-12",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:36-40",
+      "notes": "wp_viewporter crop_rect/clip_radius fields lack protocol binding and rounded visual clip; weston hybrid test is orphaned #[ignore]."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-12",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:4262",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-14",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-cli/tests/live_ax_attach_e2e.rs:83,404",
+      "notes": "No live UIA automation tree probe executes in Windows CI (only NamedPipeStream attach)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-14",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/atspi_dbus.rs:29",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-14",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/macos/ffi.rs:180",
+      "notes": "Real native implementation present, but Stage 3 requires real-CI edge-case proof (no TDR/DEVICE_LOST/GPU reset injection, no dual-monitor DPI CI drag, Windows live DnD/IME untestable headless, macOS tilt/rotation not expanded)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-16",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/ffi.rs:506-511",
+      "notes": "0 production unsafe blocks missing // SAFETY: in crates/ (12-line lookback) and bindings/ (note: examples/android-e2e/src/host.rs has 28 unsafe blocks without // SAFETY: in 4-line lookback)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-16",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/ffi.rs:506-511",
+      "notes": "0 production unsafe blocks missing // SAFETY: in crates/ (12-line lookback) and bindings/ (note: examples/android-e2e/src/host.rs has 28 unsafe blocks without // SAFETY: in 4-line lookback)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-16",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/ffi.rs:506-511",
+      "notes": "0 production unsafe blocks missing // SAFETY: in crates/ (12-line lookback) and bindings/ (note: examples/android-e2e/src/host.rs has 28 unsafe blocks without // SAFETY: in 4-line lookback)."
+    },
+    {
+      "source_report": "tech_T3.json",
+      "item_id": "T3-16",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/ffi.rs:506-511",
+      "notes": "0 production unsafe blocks missing // SAFETY: in crates/ (12-line lookback) and bindings/ (note: examples/android-e2e/src/host.rs has 28 unsafe blocks without // SAFETY: in 4-line lookback)."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-01",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/reactive.rs:1105",
+      "notes": "Genuine LRU byte budgets and RAII hygiene; no ASan/LSan on Win/macOS and no OS memory-pressure eviction callback."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-01",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/x11/ffi.rs:268-272",
+      "notes": "ASan/LSan runs on lib tests only (not live weston/xvfb binaries) and OnceLock dlopen failure path leaks handles without dlclose."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-01",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-kernel/src/reactive.rs:1105",
+      "notes": "Genuine LRU byte budgets and RAII hygiene; no ASan/LSan on Win/macOS and no OS memory-pressure eviction callback."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-02",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:960-1047",
+      "notes": "Insufficient end-to-end automated verification to sustain L3 under presumption of guilt."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-02",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:927-939",
+      "notes": "Insufficient end-to-end automated verification to sustain L3 under presumption of guilt."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-02",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/web/scene_gpu.rs:1216-1234",
+      "notes": "SceneDirect silently replaces BackdropBlur with tinted rrect, clamps WideRect to sRGB8, and drops damage via `..` (canvas.rs:2562-2566)."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-03",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L1_FAKEGREEN",
+      "evidence_file_line": "crates/forma-render/src/gpu_window.rs:1702-1731",
+      "notes": "GpuWindowBackend passes None for ext_table/ext_pipeline; ExternalTextureTable only runs in headless gpu.rs and tombstones never auto-evict (gpu.rs:24,154-166).",
+      "source_snippet": "            wgpu::TextureFormat::Rgba8Unorm,\n            None,\n            &mut self.fonts,\n            &mut self.image_cache,\n            &mut self.missing_font_count,\n            &frame.items,\n            dirty_scissor,\n            &mut counters,\n            \"render-gpu-window\",\n        )?;\n        ...\n        counters.encoded_blurs_per_frame = self.blur.encode_all(\n            &self.device,\n            &self.queue,\n            &mut encoder,\n            &texture,\n            &plan.ops,\n            dirty_rect,\n            &mut blur_slot,\n            &mut comp_slot,\n            None,\n            None,\n        );",
+      "code_snippet": "            wgpu::TextureFormat::Rgba8Unorm,\n            None,\n            &mut self.fonts,\n            &mut self.image_cache,\n            &mut self.missing_font_count,\n            &frame.items,\n            dirty_scissor,\n            &mut counters,\n            \"render-gpu-window\",\n        )?;\n        ...\n        counters.encoded_blurs_per_frame = self.blur.encode_all(\n            &self.device,\n            &self.queue,\n            &mut encoder,\n            &texture,\n            &plan.ops,\n            dirty_rect,\n            &mut blur_slot,\n            &mut comp_slot,\n            None,\n            None,\n        );"
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-04",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-render/src/cache.rs:11-23",
+      "notes": "Genuine LRU byte budgets and RAII hygiene; no ASan/LSan on Win/macOS and no OS memory-pressure eviction callback."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-04",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-render/src/cache.rs:11-23",
+      "notes": "Genuine LRU byte budgets and RAII hygiene; no ASan/LSan on Win/macOS and no OS memory-pressure eviction callback."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-04",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-render/src/cache.rs:11-23",
+      "notes": "Genuine LRU byte budgets and RAII hygiene; no ASan/LSan on Win/macOS and no OS memory-pressure eviction callback."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-05",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-cli/src/bench.rs:338-358",
+      "notes": "100k variable-height bench-gate runs headless-state-machine only (no layout/shaping/render; ignores config.gpu) and window_rows check is loose."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-06",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "docs/adr/ADR-026-WEB-WASM-SLIM-RUNTIME-AND-FONT-PACK-BUDGET.md:27-28",
+      "notes": "Dual gzip-9 gates verified real (binaryen 134 SHA-256 pinned): web_slim_probe 410,350 B (headroom +782,405 B), full_demo 1,255,781 B vs 1,258,291 B ceiling (razor-thin +2,510 B headroom)."
+    },
+    {
+      "source_report": "tech_T4.json",
+      "item_id": "T4-07",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-cli/src/bench.rs:338-358",
+      "notes": "100k variable-height bench-gate runs headless-state-machine only (no layout/shaping/render; ignores config.gpu) and window_rows check is loose."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-01",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-01",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-02",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-02",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-ax/src/live.rs:610-619",
+      "notes": "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal; dev_reload_e2e.rs:928-931 uses UnixSocket unconditionally (fails on Windows); bench RSS is None outside Linux."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-03",
+      "platform": "Windows",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-cli/src/arch_lint.rs:11-69",
+      "notes": "arch-lint (11 crates), codegen-ir --check{,-widget-catalog} (79/79), and matrix-dlp run live; tests/parity itself is headless CpuBackend only."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-03",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-cli/src/arch_lint.rs:11-69",
+      "notes": "arch-lint (11 crates), codegen-ir --check{,-widget-catalog} (79/79), and matrix-dlp run live; tests/parity itself is headless CpuBackend only."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-03",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": "crates/forma-cli/src/arch_lint.rs:152-186",
+      "notes": "arch-lint (11 crates), codegen-ir --check{,-widget-catalog} (79/79), and matrix-dlp run live; tests/parity itself is headless CpuBackend only."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-04",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3",
+      "evidence_file_line": "tests/goldens/manifest.json:750-777",
+      "notes": "12/12 macos-aarch64 CPU+GPU Metal goldens verified on disk (fail-closed manifest v2). Note: Linux/Windows/Android/iOS goldens remain PENDING-CI-REMOTE."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-05",
+      "platform": "Linux",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:1097",
+      "notes": "2 real compositor #[ignore] tests are orphaned from CI; ci.yml:276 allows --allow-skip-podman; lines 475,494 use @master action ref."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-05",
+      "platform": "macOS",
+      "claimed_level": "L3",
+      "verdict": "VERIFIED_L3_WITH_CAVEAT",
+      "evidence_file_line": ".github/workflows/ci.yml:20-245",
+      "notes": "2 real-test jobs on macos-latest; no Miri/ASan/LSan/bench-gate on macOS."
+    },
+    {
+      "source_report": "tech_T5.json",
+      "item_id": "T5-05",
+      "platform": "Web",
+      "claimed_level": "L3",
+      "verdict": "DOWNGRADED_TO_L2",
+      "evidence_file_line": ".github/workflows/e2e-cron.yml:77",
+      "notes": "e2e-cron.yml launches Chrome with --disable-gpu, lacks trap cleanup, and uses if-no-files-found: ignore (line 95)."
     }
   ],
-  "platform_cliffs": [
-    {
-      "id": "PC-01",
-      "cross_ref_tag": "hybrid_native_view_embed",
-      "interface_or_trait": "HybridSurfaceHost::mount",
-      "strong_platforms": [
-        "Linux(X11-rect)",
-        "Web(DOM)"
-      ],
-      "shrunken_platforms": [
-        "Windows",
-        "macOS",
-        "Linux(Wayland)",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile",
-        "Android",
-        "iOS"
-      ],
-      "evidence": "win32/ffi.rs:3333; macos/ffi.rs:3294; harmonyos/ffi.rs:1866; wayland/hybrid.rs:190; android/hybrid.rs:78; ios/hybrid.rs:100; x11/hybrid.rs:170; web/hybrid.rs:175",
-      "summary": "Only X11 (rectangular ReparentWindow) and Web (DOM div) mount real native views; 5 backends unconditionally return CapabilityDenied and 2 (Android/iOS) are map-only even when attached."
-    },
-    {
-      "id": "PC-02",
-      "cross_ref_tag": "gpu_backend_fallback_rendergraph",
-      "interface_or_trait": "PresentTarget::present_frame (PresentFrame::SceneDirect)",
-      "strong_platforms": [
-        "Windows(WARP)",
-        "macOS(Metal)",
-        "Linux(Wayland-Lavapipe)"
-      ],
-      "shrunken_platforms": [
-        "Linux(X11)",
-        "Web",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile"
-      ],
-      "evidence": "x11/surface.rs:1332-1333,1365; web/canvas.rs:1406; harmonyos/surface.rs:694-699",
-      "summary": "Web and HarmonyOS unconditionally reject SceneDirect (CPU copy per frame); X11 lacks font registration, ignores viewport/scale_factor, hardcodes screen 0, and skips GPU CI."
-    },
-    {
-      "id": "PC-03",
-      "cross_ref_tag": "clipboard_drag_drop",
-      "interface_or_trait": "OsShellBridge clipboard & DnD",
-      "strong_platforms": [
-        "macOS",
-        "Windows",
-        "Linux(Wayland)",
-        "Linux(X11)"
-      ],
-      "shrunken_platforms": [
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile",
-        "Android",
-        "iOS"
-      ],
-      "evidence": "harmonyos/ffi.rs:1782-1799; android/mod.rs:106-138",
-      "summary": "Desktop backends implement clipboard/DnD, whereas HarmonyOS (libpasteboard.so probe returns CapabilityDenied) and Android (NDK lacks clipboard/DnD) fail closed."
-    },
-    {
-      "id": "PC-04",
-      "cross_ref_tag": "ime_composition_preedit",
-      "interface_or_trait": "IME preedit / candidate anchor",
-      "strong_platforms": [
-        "macOS",
-        "Windows",
-        "Linux(Wayland)"
-      ],
-      "shrunken_platforms": [
-        "Linux(X11)",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile"
-      ],
-      "evidence": "linux/x11/input.rs:128-141; harmonyos/ime_a11y.rs:352",
-      "summary": "X11 has only a pure-Rust ImeBridgeState caret wrapper (zero XOpenIM/XCreateIC); HarmonyOS IME/a11y extensions remain gated on NEEDS-ABI-V3."
-    },
-    {
-      "id": "PC-05",
-      "cross_ref_tag": "os_shell_tray_menu_hotkey",
-      "interface_or_trait": "OsShellBridge tray / native menu / global hotkey",
-      "strong_platforms": [
-        "macOS",
-        "Windows"
-      ],
-      "shrunken_platforms": [
-        "Linux(Wayland)",
-        "Linux(X11)",
-        "HarmonyOS-PC",
-        "Web",
-        "Android",
-        "iOS"
-      ],
-      "evidence": "git grep StatusNotifier/dbusmenu/RegisterHotKey in crates/forma-platform/src/linux -> 0 hits",
-      "summary": "Only macOS and Windows wire native tray/menu/hotkey APIs; Linux has zero StatusNotifierItem/dbusmenu support, and HarmonyOS-PC lacks native desktop shell FFI."
-    },
-    {
-      "id": "PC-06",
-      "cross_ref_tag": "mobile_safe_area_foldable",
-      "interface_or_trait": "SafeArea / AvoidArea / Foldable / PC decor",
-      "strong_platforms": [
-        "HarmonyOS-Mobile",
-        "iOS"
-      ],
-      "shrunken_platforms": [
-        "HarmonyOS-PC",
-        "Android"
-      ],
-      "evidence": "scripts/build-ohos-host.sh:267-435; bindings/forma-ohos-napi/src/lib.rs:350; platform-matrix.yml:566",
-      "summary": "HarmonyOS-PC suffers EntryAbility.js omission of setFormFactor/applyPcWindowChrome and ABI v2 freeze; Android lacks verified emulator CI (exit 2 runner-pending)."
-    },
-    {
-      "id": "PC-07",
-      "cross_ref_tag": "surface_loss_hal_ffi",
-      "interface_or_trait": "CI execution & golden pixel parity matrix",
-      "strong_platforms": [
-        "Windows",
-        "Linux(Wayland)",
-        "macOS",
-        "Web(CDP)"
-      ],
-      "shrunken_platforms": [
-        "Linux(X11)",
-        "iOS(Simulator)",
-        "Android",
-        "HarmonyOS-Mobile",
-        "HarmonyOS-PC"
-      ],
-      "evidence": "platform-matrix.yml:214-245,566,583,709,806; tests/goldens/manifest.json",
-      "summary": "Golden parity anchors solely to 7 macos-aarch64 baselines; X11/iOS run zero goldens (iOS skips rquickjs); Android/OHOS-Mobile/OHOS-PC exit 2 runner-pending."
-    },
-    {
-      "id": "PC-08",
-      "cross_ref_tag": "theme_dark_mode_tokens",
-      "interface_or_trait": "System dark mode / high-contrast listeners",
-      "strong_platforms": [
-        "macOS",
-        "Windows",
-        "Web",
-        "iOS"
-      ],
-      "shrunken_platforms": [
-        "Linux(Wayland)",
-        "Linux(X11)",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile"
-      ],
-      "evidence": "macos/ffi.rs:2609; win32/ffi.rs:2974; web_surface.rs:621; FormaUIKitHost.swift:707; linux/portal.rs:381,423",
-      "summary": "Four platforms wire live OS appearance listeners; Linux linux-portal is default-off and unwired, and HarmonyOS ContrastMode::High is frozen behind ABI v2."
-    },
-    {
-      "id": "PC-09",
-      "cross_ref_tag": "animation_vsync_interrupt",
-      "interface_or_trait": "VsyncDriver frame loop pacing",
-      "strong_platforms": [
-        "Web(rAF)",
-        "iOS(CADisplayLink-Swift)"
-      ],
-      "shrunken_platforms": [
-        "macOS",
-        "Windows",
-        "Linux(X11)",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile"
-      ],
-      "evidence": "macos/vsync.rs:24; win32/decode.rs:939; harmonyos/framebuffer.rs:409",
-      "summary": "MacVsyncDriver/Win32VsyncDriver/OhosVsyncDriver exist but are never polled in any production frame loop; Linux X11 has zero VSync driver."
-    },
-    {
-      "id": "PC-10",
-      "cross_ref_tag": "a11y_semantic_tree_ai",
-      "interface_or_trait": "Native A11y provider & attach verification",
-      "strong_platforms": [
-        "Windows(UIA+live_ax_attach_e2e)",
-        "macOS(NSAccessibility)"
-      ],
-      "shrunken_platforms": [
-        "Linux(atspi_dbus-unit-only)",
-        "HarmonyOS-PC",
-        "HarmonyOS-Mobile",
-        "Android"
-      ],
-      "evidence": "platform-matrix.yml:75; bindings/forma-ohos-napi/src/capi.rs:492; harmonyos/ime_a11y.rs:352",
-      "summary": "live_ax_attach_e2e runs Windows-only; Linux AT-SPI2 lacks live bus/Orca E2E; HarmonyOS C-API still exposes count-only forma_ohos_session_ax_count (NEEDS-ABI-V3)."
-    }
-  ],
-  "anti_cheat_findings": [
-    {
-      "category": "no_std_lib_test_compile_breakage",
-      "count": 3,
-      "examples": [
-        "forma-design (--no-default-features --lib --no-run): 1 error at crates/forma-design/src/state/collections.rs:1121 (std::time::Instant::now()) — breaks ci.yml:190!",
-        "forma-kernel (--no-default-features --lib --no-run): 16 errors incl. crates/forma-kernel/src/accesskit.rs:1021,1023 (.to_string() missing ToString import)",
-        "forma-layout (--no-default-features --lib --no-run): 6 errors incl. crates/forma-layout/src/world.rs:1109,1191 (.to_string() missing ToString import)"
-      ]
-    },
-    {
-      "category": "forma_inspect_no_default_features_failure",
-      "count": 1,
-      "examples": [
-        "cargo test --manifest-path apps/forma-inspect/Cargo.toml --no-default-features fails responsive_modes_a2ui_sandbox_and_sse_coalescer_work at tests/forma_inspect_e2e.rs:401 (TrustCatalog diagnostic missing)"
-      ]
-    },
-    {
-      "category": "gpu_available_early_return_skips",
-      "count": 3,
-      "examples": [
-        "crates/forma-render/src/gpu.rs:2613 gpu_backend_allocated_bytes_reports_live_vram (silent return; no log)",
-        "crates/forma-render/src/gpu.rs:2648 video_texture_zero_cpu_readback (PENDING-HARDWARE-GPU eprintln + return)",
-        "crates/forma-render/src/gpu.rs:2740 three_blurs_including_nested_encode_in_single_command_encoder (PENDING-HARDWARE-GPU eprintln + return)"
-      ]
-    },
-    {
-      "category": "dlopen_without_dlclose",
-      "count": 3,
-      "examples": [
-        "crates/forma-platform/src/harmonyos/ffi.rs:1782 dlopen(\"libpasteboard.so\") leaked in OnceLock<bool> (no dlclose; contrast DlHandleGuard at line 360)",
-        "crates/forma-platform/src/linux/x11/ffi.rs:250 dlopen(\"libxcb.so.1\") permanently mapped in OnceLock (intentional static table)",
-        "crates/forma-platform/src/linux/x11/ffi.rs:251 dlopen(\"libvulkan.so.1\") permanently mapped in OnceLock (intentional static table)"
-      ]
-    },
-    {
-      "category": "prod_unsafe_missing_safety_comment",
-      "count": 34,
-      "examples": [
-        "34 of 519 production `unsafe {` blocks lack `SAFETY:` within 5 lines above",
-        "crates/forma-platform/src/android/ffi.rs:231; crates/forma-platform/src/ios/ffi.rs:88,94,258",
-        "crates/forma-platform/src/harmonyos/ffi.rs:157,685,689,691,694,704",
-        "crates/forma-platform/src/linux/ffi.rs:198,290,292,348,356,370",
-        "crates/forma-platform/src/macos/ffi.rs:1642,1897",
-        "crates/forma-platform/src/win32/ffi.rs:2066,2459,3718,3745,3878,3900,3953,4115,4124,4247,4296,4330,4522,4580,4634,4707"
-      ]
-    },
-    {
-      "category": "continue_on_error_true_in_ci",
-      "count": 0,
-      "examples": [
-        "Zero occurrences across .github/workflows/ and .github/actions/"
-      ]
-    },
-    {
-      "category": "exit_0_silent_skips_in_ci",
-      "count": 0,
-      "examples": [
-        "0 exit 0 skips in .github/; 12 exit 0 lines in scripts/*.sh (CLI help/success exits); scripts/cross-check.sh:101-104 soft-skips podman linux-gnu gtk-ffi when podman absent"
-      ]
-    },
-    {
-      "category": "runner_pending_exit_2_jobs",
-      "count": 3,
-      "examples": [
-        ".github/workflows/platform-matrix.yml:566 android-emulator (exit 2)",
-        ".github/workflows/platform-matrix.yml:709 harmonyos-mobile (exit 2)",
-        ".github/workflows/platform-matrix.yml:806 harmonyos-pc (exit 2)"
-      ]
-    },
-    {
-      "category": "ignored_tests",
-      "count": 4,
-      "examples": [
-        "crates/forma-cli/tests/dev_reload_e2e.rs:80 (child host subprocess)",
-        "crates/forma-cli/tests/dev_reload_e2e.rs:607 (TCP watcher/inspect subprocess)",
-        "crates/forma-platform/src/linux/wayland/tests.rs:1519 (run in ci.yml weston step)",
-        "crates/forma-platform/src/linux/x11/tests.rs:1324 (run in ci.yml xvfb-run step)"
-      ]
-    },
-    {
-      "category": "mock_fake_identifiers_in_code",
-      "count": 0,
-      "examples": [
-        "0 word-boundary matches for mock/fake/Mock/Fake across crates/, apps/, bindings/, packages/ (baseline test_clipboard mock is completely removed)"
-      ]
-    },
-    {
-      "category": "todo_unimplemented_macros",
-      "count": 4,
-      "examples": [
-        "crates/forma-cli/src/codegen_ir.rs:2033,2037 (test string literal fixtures)",
-        "crates/forma-kernel/src/extension.rs:2317,2323 (test helper impl inside #[cfg(test)])"
-      ]
-    },
-    {
-      "category": "hardcoded_ui_and_test_assertions",
-      "count": 2,
-      "examples": [
-        "apps/forma-inspect/src/ui/overlay_pane.rs:152 hardcoded APCA_PASS_RGBA on all hit rects",
-        "scripts/test-ohos-hap.sh:1612 hardcoded `FORMA_TEST_RESULT passed=26 failed=0`"
-      ]
-    },
-    {
-      "category": "stale_local_pkg_artifacts",
-      "count": 2,
-      "examples": [
-        "examples/forma-shell-web-demo/pkg (untracked, 9,529,809 bytes > 1.2 MiB budget)",
-        "examples/forma-shell-web-demo/pkg12 (untracked, 3,555,552 bytes > 1.2 MiB budget)"
-      ]
-    },
-    {
-      "category": "ci_version_pin_and_nightly_drift",
-      "count": 3,
-      "examples": [
-        ".github/workflows/e2e-cron.yml:51 hardcoded wasm-bindgen-cli 0.2.130 (currently matches Cargo.lock:3035)",
-        ".github/workflows/ci.yml:464 miri uses unpinned dtolnay/rust-toolchain@nightly",
-        ".github/workflows/ci.yml:480 asan-lsan uses unpinned dtolnay/rust-toolchain@nightly"
-      ]
-    },
-    {
-      "category": "entryability_js_packaging_drift",
-      "count": 1,
-      "examples": [
-        "scripts/build-ohos-host.sh:267-435 generated EntryAbility.js omits setFormFactor and applyPcWindowChrome present in EntryAbility.ets"
-      ]
-    },
-    {
-      "category": "cross_target_hybrid_warnings",
-      "count": 0,
-      "examples": [
-        "0 compiler warnings on macOS for `cargo check -p forma-platform --no-default-features`; win32/hybrid.rs and harmonyos/hybrid.rs compile cleanly on macOS (non-macOS targets not built locally)"
-      ]
-    },
-    {
-      "category": "symbol_only_forma_ts_catalog_gate",
-      "count": 1,
-      "examples": [
-        "crates/forma-cli/src/codegen_ir.rs:1716 checks symbol names only while packages/forma-ts/src/forma.js:2965-3145 leaves DataTable/DatePicker/LogViewer/etc. as hollow wrappers"
-      ]
-    },
-    {
-      "category": "capability_denied_surface_count",
-      "count": 336,
-      "examples": [
-        "336 CapabilityDenied hits across crates/forma-platform/ (honest fail-closed guards incl. 5 unconditional HybridSurfaceHost::mount paths, HarmonyosSurface/WebGpuCanvasTarget SceneDirect, ohos pasteboard)"
-      ]
-    },
-    {
-      "category": "false_l3_ci_citation",
-      "count": 2,
-      "examples": [
-        "tech_T5.json T5-04 Linux cites live_ax_attach_e2e at platform-matrix.yml:172,180,238 (Windows-only at line 75)",
-        "tech_T5.json T5-04 macOS cites live_ax_attach_e2e at platform-matrix.yml:290,297 (Windows-only at line 75)"
-      ]
-    }
-  ],
-  "baseline_closure": {
-    "fg_summary": {
-      "CLOSED": 11,
-      "PARTIAL": 13,
-      "OPEN": 4
-    },
-    "ic_summary": {
-      "CLOSED": 45,
-      "PARTIAL": 1,
-      "OPEN": 8
-    },
-    "pc_summary": {
-      "CLOSED": 1,
-      "PARTIAL": 7,
-      "OPEN": 3
-    },
-    "fg_items": {
-      "FG-01": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/web/navigation.rs:347 adds History push_state_with_url, but Notification/showOpenFilePicker remain absent."
-      },
-      "FG-02": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/linux/atspi_dbus.rs (3256 LOC) adds D-Bus codec + unit tests, but platform-matrix.yml lacks live at-spi2-bus/Orca E2E."
-      },
-      "FG-03": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/src/win32/ffi.rs:1236-1255,5249 implements classify_uia_pattern_id for 4 UIA patterns with unit test."
-      },
-      "FG-04": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/Cargo.toml:146-154 & tests/{backdrop,macos_ime,macos_main_thread}.rs run harness=false on AppKit main thread."
-      },
-      "FG-05": {
-        "status": "OPEN",
-        "evidence": ".github/workflows/platform-matrix.yml:565-566 still exits 2 runner-pending for android-emulator (NDK build only)."
-      },
-      "FG-06": {
-        "status": "CLOSED",
-        "evidence": ".github/workflows/ci.yml runs PR-blocking web-cdp-smoke (scripts/check-web-e2e.sh) rather than cron-only e2e-cron.yml."
-      },
-      "FG-07": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/src/linux/wayland/mod.rs:1516 & .github/workflows/ci.yml:115-140 run PR-blocking weston+Lavapipe zero-SHM SceneDirect."
-      },
-      "FG-08": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/src/win32/surface.rs:994-996 derives supports_scene_direct from open windows + gpu_fallback_cpu; ci.yml runs DX12 WARP tests."
-      },
-      "FG-09": {
-        "status": "PARTIAL",
-        "evidence": "ci.yml:207-215 runs strict Metal tests, but gpu.rs:2613,2648,2740 still early-return when !gpu_available() and attach_with_config (gpu_window.rs:1293) is unwired."
-      },
-      "FG-10": {
-        "status": "OPEN",
-        "evidence": "crates/forma-platform/src/harmonyos/surface.rs:694-699 still rejects SceneDirect unconditionally and falls back to NativeWindowCpu."
-      },
-      "FG-11": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/android/surface.rs:452-457 removes hardcoded true (uses open window + gpu_fallback_cpu), but android-emulator CI still exits 2."
-      },
-      "FG-12": {
-        "status": "PARTIAL",
-        "evidence": "ci.yml:97-102 installs libgtk-4-dev and tests gtk-ffi/linux-wayland/linux-x11, but no compositor-disconnect/surface-loss hardware E2E exists."
-      },
-      "FG-13": {
-        "status": "CLOSED",
-        "evidence": "ci.yml:196-215 & platform-matrix.yml:60-70 run DX12 WARP gpu tests and capture --check --backends cpu,gpu on windows-latest."
-      },
-      "FG-14": {
-        "status": "PARTIAL",
-        "evidence": "platform-matrix.yml:583 runs scripts/check-ios-sim.sh --run-sim --skip-rquickjs (skips rquickjs and goldens; no physical GPU loss E2E)."
-      },
-      "FG-15": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/win32/decode.rs:939 adds Win32VsyncDriver, but it is never polled in any production frame loop."
-      },
-      "FG-16": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/macos/vsync.rs:24 adds MacVsyncDriver, but it is never polled in any production frame loop."
-      },
-      "FG-17": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/harmonyos/framebuffer.rs:409 adds OhosVsyncDriver, but it is never polled in any production frame loop."
-      },
-      "FG-18": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-platform/src/harmonyos/framebuffer.rs:409 adds OhosVsyncDriver, but it is never polled in any production frame loop."
-      },
-      "FG-19": {
-        "status": "PARTIAL",
-        "evidence": "crates/forma-runtime/src/host.rs:306-307 now tracks real elapsed_in_frame_ns, but wasm32 still has no Web Worker ComputePool."
-      },
-      "FG-20": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/src/linux/wayland/tests.rs:1520-1565 asserts shm_bytes_written()==0 on headless Weston+Lavapipe in ci.yml:115-140."
-      },
-      "FG-21": {
-        "status": "OPEN",
-        "evidence": "crates/forma-platform/src/web/canvas.rs:1406 still rejects SceneDirect and uploads CpuPixels via Canvas2D/WebGPU fullscreen blit."
-      },
-      "FG-22": {
-        "status": "OPEN",
-        "evidence": "crates/forma-platform/src/web/canvas.rs:1406 has no wasm32 GPU vector/glyph-atlas rasterizer (CpuPixels upload every frame)."
-      },
-      "FG-23": {
-        "status": "CLOSED",
-        "evidence": "git grep test_clipboard returns 0 hits; macOS NSPasteboard test_clipboard mock removed."
-      },
-      "FG-24": {
-        "status": "CLOSED",
-        "evidence": "git grep test_clipboard returns 0 hits; win32_clipboard integration test replaces mock."
-      },
-      "FG-25": {
-        "status": "CLOSED",
-        "evidence": "ci.yml:196-215 runs DX12 WARP GPU tests, matrix-dlp, and platform-matrix.yml:75 runs live_ax_attach_e2e on windows-latest."
-      },
-      "FG-26": {
-        "status": "PARTIAL",
-        "evidence": "ci.yml runs gtk-ffi/weston/xvfb, but gpu.rs:2613,2648,2740 still early-return when !gpu_available() and ci.yml:190 breaks on collections.rs:1121."
-      },
-      "FG-27": {
-        "status": "PARTIAL",
-        "evidence": "harness=false AppKit tests close silent returns and e2e-governance-smoke.sh mutates state (3 legs), but forma-inspect --no-default-features fails forma_inspect_e2e.rs:401."
-      },
-      "FG-28": {
-        "status": "CLOSED",
-        "evidence": "crates/forma-platform/src/win32/ffi.rs:2332,3830 checks CommDlgExtendedError() via win32/decode.rs:68,84."
+  "l3_l4_verdict_counts": {
+    "DOWNGRADED_TO_L2": 65,
+    "VERIFIED_L3_WITH_CAVEAT": 44,
+    "VERIFIED_L3": 7,
+    "DOWNGRADED_TO_L1_FAKEGREEN": 2
+  },
+  "anti_cheat_scan": {
+    "capability_denied": {
+      "crates_total": 367,
+      "crates_prod": 154,
+      "crates_test": 213,
+      "forma_platform_src_total": 211,
+      "forma_platform_src_prod": 59,
+      "forma_platform_src_test": 152,
+      "forma_platform_prod_by_dir": {
+        "crates/forma-platform/src": 12,
+        "crates/forma-platform/src/win32": 11,
+        "crates/forma-platform/src/macos": 10,
+        "crates/forma-platform/src/android": 6,
+        "crates/forma-platform/src/web": 6,
+        "crates/forma-platform/src/harmonyos": 5,
+        "crates/forma-platform/src/ios": 4,
+        "crates/forma-platform/src/linux": 2,
+        "crates/forma-platform/src/linux/x11": 2,
+        "crates/forma-platform/src/linux/wayland": 1
       }
     },
-    "ic_items": {
-      "IC-01": {
-        "status": "OPEN",
-        "evidence": "91798d6 a11y_semantic_tree_ai@HarmonyOS-Mobile: func=[F5-03=L1,F5-04=L1] vs tech=[T2-05=L2,T2-13=L2,a11y_semantic_tree_ai=L2,T5-02=L0,T5-04=L1] (base=crates/forma-kernel/src/accesskit.rs:332-415)"
-      },
-      "IC-02": {
-        "status": "OPEN",
-        "evidence": "91798d6 a11y_semantic_tree_ai@HarmonyOS-PC: func=[F5-03=L1,F5-04=L1] vs tech=[T2-05=L2,T2-13=L2,a11y_semantic_tree_ai=L2,T5-02=L0,T5-04=L1] (base=crates/forma-kernel/src/accesskit.rs:332-415)"
-      },
-      "IC-03": {
-        "status": "PARTIAL",
-        "evidence": "91798d6 a11y_semantic_tree_ai@iOS: func=[F5-03=L2,F5-04=L2] vs tech=[T2-05=L3,T2-13=L2,a11y_semantic_tree_ai=L2,T5-02=L0,T5-04=L1] (base=crates/forma-kernel/src/accesskit.rs:332-415)"
-      },
-      "IC-04": {
-        "status": "CLOSED",
-        "evidence": "91798d6 devex_hotreload_inspector_ci@Web: func=[F5-04=L2] vs tech=[T5-01=L0,T5-02=L0,T5-03=L2,T5-04=L2,T5-05=L2,T5-06=L2] (base=.github/workflows/ci.yml:56-59)"
-      },
-      "IC-05": {
-        "status": "CLOSED",
-        "evidence": "91798d6 focus_navigation_routing@HarmonyOS-Mobile: func=[F3.3=L2] vs tech=[T2-12=L2] (base=crates/forma-kernel/src/events.rs:412-490)"
-      },
-      "IC-06": {
-        "status": "CLOSED",
-        "evidence": "91798d6 focus_navigation_routing@iOS: func=[F3.3=L2] vs tech=[T2-12=L2] (base=crates/forma-kernel/src/events.rs:412-490)"
-      },
-      "IC-07": {
-        "status": "CLOSED",
-        "evidence": "91798d6 frameless_titlebar_backdrop@Linux: func=[frameless_titlebar_backdrop=L2] vs tech=[T1-08=L1,frameless_titlebar_backdrop=L2] (base=crates/forma-platform/src/linux/wayland/wire.rs:31)"
-      },
-      "IC-08": {
-        "status": "CLOSED",
-        "evidence": "91798d6 glyph_atlas_subpixel_render@Android: func=[F2.2=L2] vs tech=[T1-05=L2,glyph_atlas_subpixel_render=L2,T5-07=L0] (base=crates/forma-text/src/spec.rs:7)"
-      },
-      "IC-09": {
-        "status": "CLOSED",
-        "evidence": "91798d6 glyph_atlas_subpixel_render@HarmonyOS-Mobile: func=[F2.2=L2] vs tech=[T1-05=L2,glyph_atlas_subpixel_render=L2,T5-07=L0] (base=crates/forma-text/src/spec.rs:7)"
-      },
-      "IC-10": {
-        "status": "CLOSED",
-        "evidence": "91798d6 glyph_atlas_subpixel_render@HarmonyOS-PC: func=[F2.2=L2] vs tech=[T1-05=L2,glyph_atlas_subpixel_render=L2,T5-07=L0] (base=crates/forma-text/src/spec.rs:7)"
-      },
-      "IC-11": {
-        "status": "CLOSED",
-        "evidence": "91798d6 glyph_atlas_subpixel_render@iOS: func=[F2.2=L2] vs tech=[T1-05=L2,glyph_atlas_subpixel_render=L2,T5-07=L0] (base=crates/forma-text/src/spec.rs:7)"
-      },
-      "IC-12": {
-        "status": "CLOSED",
-        "evidence": "91798d6 gpu_backend_fallback_rendergraph@Android: func=[F1-06=L2] vs tech=[T1-01=L2,T1-02=L2,T1-03=L1,T1-04=L1,gpu_backend_fallback_rendergraph=L2,T5-03=L1,T5-06=L1,T5-07=L0] (base=crates/forma-render/src/gpu_window.rs:509-525)"
-      },
-      "IC-13": {
-        "status": "CLOSED",
-        "evidence": "91798d6 gpu_backend_fallback_rendergraph@HarmonyOS-Mobile: func=[F1-06=L1] vs tech=[T1-01=L1,T1-02=L1,T1-03=L1,T1-04=L1,gpu_backend_fallback_rendergraph=L1,T5-03=L0,T5-06=L1,T5-07=L0] (base=crates/forma-platform/src/harmonyos/framebuffer.rs:31-38)"
-      },
-      "IC-14": {
-        "status": "CLOSED",
-        "evidence": "91798d6 gpu_backend_fallback_rendergraph@Web: func=[F1-06=L2] vs tech=[T1-01=L2,T1-02=L1,T1-03=L1,T1-04=L2,gpu_backend_fallback_rendergraph=L2,T5-03=L2,T5-06=L2,T5-07=L1] (base=crates/forma-render/src/lib.rs:173)"
-      },
-      "IC-15": {
-        "status": "CLOSED",
-        "evidence": "91798d6 gpu_backend_fallback_rendergraph@iOS: func=[F1-06=L2] vs tech=[T1-01=L2,T1-02=L2,T1-03=L2,T1-04=L1,gpu_backend_fallback_rendergraph=L2,T5-03=L1,T5-06=L1,T5-07=L0] (base=crates/forma-render/src/gpu_window.rs:443-456)"
-      },
-      "IC-16": {
-        "status": "CLOSED",
-        "evidence": "91798d6 heterogeneous_dpi_scaling@Android: func=[heterogeneous_dpi_scaling=L2] vs tech=[T1-07=L1,heterogeneous_dpi_scaling=L1] (base=crates/forma-platform/src/android/surface.rs:270-285)"
-      },
-      "IC-17": {
-        "status": "CLOSED",
-        "evidence": "91798d6 ime_composition_preedit@Android: func=[F2.4=L1] vs tech=[ime_composition_preedit=L1] (base=examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:138-163)"
-      },
-      "IC-18": {
-        "status": "CLOSED",
-        "evidence": "91798d6 ime_composition_preedit@iOS: func=[F2.4=L2] vs tech=[ime_composition_preedit=L2] (base=examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:95)"
-      },
-      "IC-19": {
-        "status": "CLOSED",
-        "evidence": "91798d6 input_multimodal_pointer_key@HarmonyOS-Mobile: func=[F3.1=L2] vs tech=[input_multimodal_pointer_key=L2] (base=examples/forma-ohos-host/entry/src/main/cpp/forma_xcomponent_napi.cpp:662-738)"
-      },
-      "IC-20": {
-        "status": "CLOSED",
-        "evidence": "91798d6 input_multimodal_pointer_key@iOS: func=[F3.1=L2] vs tech=[input_multimodal_pointer_key=L2] (base=examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:267-310)"
-      },
-      "IC-21": {
-        "status": "CLOSED",
-        "evidence": "91798d6 layout_solver_flex_grid@Android: func=[F1-03=L2] vs tech=[T2-03=L2] (base=crates/forma-layout/src/world.rs:209-390)"
-      },
-      "IC-22": {
-        "status": "CLOSED",
-        "evidence": "91798d6 layout_solver_flex_grid@HarmonyOS-Mobile: func=[F1-03=L2] vs tech=[T2-03=L2] (base=crates/forma-layout/src/world.rs:209-390)"
-      },
-      "IC-23": {
-        "status": "CLOSED",
-        "evidence": "91798d6 layout_solver_flex_grid@HarmonyOS-PC: func=[F1-03=L2] vs tech=[T2-03=L2] (base=crates/forma-layout/src/world.rs:209-390)"
-      },
-      "IC-24": {
-        "status": "CLOSED",
-        "evidence": "91798d6 layout_solver_flex_grid@iOS: func=[F1-03=L2] vs tech=[T2-03=L2] (base=crates/forma-layout/src/world.rs:209-390)"
-      },
-      "IC-25": {
-        "status": "CLOSED",
-        "evidence": "91798d6 multi_window_lifecycle@Android: func=[multi_window_lifecycle=L1] vs tech=[T1-07=L1,multi_window_lifecycle=L1] (base=crates/forma-platform/src/android/surface.rs:270-285)"
-      },
-      "IC-26": {
-        "status": "CLOSED",
-        "evidence": "91798d6 multi_window_lifecycle@iOS: func=[multi_window_lifecycle=L2] vs tech=[T1-07=L2,multi_window_lifecycle=L1] (base=crates/forma-platform/src/ios/surface.rs:63-68)"
-      },
-      "IC-27": {
-        "status": "CLOSED",
-        "evidence": "91798d6 perf_memory_zerocopy_footprint@Android: func=[F1-07=L2] vs tech=[perf_memory_zerocopy_footprint=L2] (base=crates/forma-kernel/src/id.rs:8-14)"
-      },
-      "IC-28": {
-        "status": "OPEN",
-        "evidence": "91798d6 perf_memory_zerocopy_footprint@HarmonyOS-Mobile: func=[F1-07=L1] vs tech=[perf_memory_zerocopy_footprint=L2] (base=crates/forma-kernel/src/id.rs:8-14)"
-      },
-      "IC-29": {
-        "status": "OPEN",
-        "evidence": "91798d6 perf_memory_zerocopy_footprint@HarmonyOS-PC: func=[F1-07=L1] vs tech=[perf_memory_zerocopy_footprint=L2] (base=crates/forma-kernel/src/id.rs:8-14)"
-      },
-      "IC-30": {
-        "status": "CLOSED",
-        "evidence": "91798d6 perf_memory_zerocopy_footprint@Web: func=[F1-07=L2] vs tech=[perf_memory_zerocopy_footprint=L2] (base=crates/forma-kernel/src/id.rs:8-14)"
-      },
-      "IC-31": {
-        "status": "CLOSED",
-        "evidence": "91798d6 perf_memory_zerocopy_footprint@iOS: func=[F1-07=L2] vs tech=[perf_memory_zerocopy_footprint=L2] (base=crates/forma-kernel/src/id.rs:8-14)"
-      },
-      "IC-32": {
-        "status": "CLOSED",
-        "evidence": "91798d6 rich_text_editing_selection@Android: func=[F2.3=L2] vs tech=[T2-10=L2] (base=crates/forma-runtime/src/text_edit.rs:314-380)"
-      },
-      "IC-33": {
-        "status": "CLOSED",
-        "evidence": "91798d6 rich_text_editing_selection@HarmonyOS-Mobile: func=[F2.3=L2] vs tech=[T2-10=L2] (base=crates/forma-runtime/src/text_edit.rs:314-380)"
-      },
-      "IC-34": {
-        "status": "CLOSED",
-        "evidence": "91798d6 rich_text_editing_selection@HarmonyOS-PC: func=[F2.3=L2] vs tech=[T2-10=L2] (base=crates/forma-runtime/src/text_edit.rs:314-380)"
-      },
-      "IC-35": {
-        "status": "CLOSED",
-        "evidence": "91798d6 rich_text_editing_selection@iOS: func=[F2.3=L2] vs tech=[T2-10=L2] (base=crates/forma-runtime/src/text_edit.rs:314-380)"
-      },
-      "IC-36": {
-        "status": "CLOSED",
-        "evidence": "91798d6 surface_loss_hal_ffi@Web: func=[surface_loss_hal_ffi=L2] vs tech=[surface_loss_hal_ffi=L2,ffi_bindings_unsafe_lifecycle=L2,T5-05=L2] (base=crates/forma-platform/Cargo.toml:78-105)"
-      },
-      "IC-37": {
-        "status": "CLOSED",
-        "evidence": "91798d6 text_shaping_complex_scripts@Android: func=[F2.1=L2] vs tech=[T1-06=L2,T2-09=L2] (base=crates/forma-text/Cargo.toml:14-27)"
-      },
-      "IC-38": {
-        "status": "CLOSED",
-        "evidence": "91798d6 text_shaping_complex_scripts@HarmonyOS-Mobile: func=[F2.1=L2] vs tech=[T1-06=L2,T2-09=L2] (base=crates/forma-text/Cargo.toml:1-31)"
-      },
-      "IC-39": {
-        "status": "CLOSED",
-        "evidence": "91798d6 text_shaping_complex_scripts@HarmonyOS-PC: func=[F2.1=L2] vs tech=[T1-06=L2,T2-09=L2] (base=crates/forma-text/Cargo.toml:1-31)"
-      },
-      "IC-40": {
-        "status": "CLOSED",
-        "evidence": "91798d6 text_shaping_complex_scripts@iOS: func=[F2.1=L2] vs tech=[T1-06=L2,T2-09=L2] (base=crates/forma-text/Cargo.toml:14-27)"
-      },
-      "IC-41": {
-        "status": "CLOSED",
-        "evidence": "91798d6 theme_dark_mode_tokens@Android: func=[F1-05=L2] vs tech=[T2-08=L2,theme_dark_mode_tokens=L1] (base=examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:78-82)"
-      },
-      "IC-42": {
-        "status": "OPEN",
-        "evidence": "91798d6 theme_dark_mode_tokens@HarmonyOS-Mobile: func=[F1-05=L1] vs tech=[T2-08=L2,theme_dark_mode_tokens=L2] (base=crates/forma-design/src/theme.rs:65-80)"
-      },
-      "IC-43": {
-        "status": "OPEN",
-        "evidence": "91798d6 theme_dark_mode_tokens@HarmonyOS-PC: func=[F1-05=L1] vs tech=[T2-08=L2,theme_dark_mode_tokens=L2] (base=crates/forma-design/src/theme.rs:65-80)"
-      },
-      "IC-44": {
-        "status": "OPEN",
-        "evidence": "91798d6 theme_dark_mode_tokens@Linux: func=[F1-05=L1] vs tech=[T2-08=L2,theme_dark_mode_tokens=L1] (base=crates/forma-design/src/theme.rs:35-130)"
-      },
-      "IC-45": {
-        "status": "OPEN",
-        "evidence": "91798d6 theme_dark_mode_tokens@iOS: func=[F1-05=L1] vs tech=[T2-08=L3,theme_dark_mode_tokens=L2] (base=crates/forma-design/src/theme.rs:230-310)"
-      },
-      "IC-46": {
-        "status": "CLOSED",
-        "evidence": "91798d6 virtual_scroll_large_list@Android: func=[F1-04=L2] vs tech=[T2-07=L2,virtual_scroll_large_list=L2] (base=crates/forma-rust-dsl/src/primitives.rs:194-315)"
-      },
-      "IC-47": {
-        "status": "CLOSED",
-        "evidence": "91798d6 virtual_scroll_large_list@HarmonyOS-Mobile: func=[F1-04=L2] vs tech=[T2-07=L2,virtual_scroll_large_list=L2] (base=crates/forma-rust-dsl/src/primitives.rs:194-315)"
-      },
-      "IC-48": {
-        "status": "CLOSED",
-        "evidence": "91798d6 virtual_scroll_large_list@HarmonyOS-PC: func=[F1-04=L2] vs tech=[T2-07=L2,virtual_scroll_large_list=L2] (base=crates/forma-rust-dsl/src/primitives.rs:194-315)"
-      },
-      "IC-49": {
-        "status": "CLOSED",
-        "evidence": "91798d6 virtual_scroll_large_list@Web: func=[F1-04=L2] vs tech=[T2-07=L2,virtual_scroll_large_list=L2] (base=crates/forma-rust-dsl/src/primitives.rs:194-315)"
-      },
-      "IC-50": {
-        "status": "CLOSED",
-        "evidence": "91798d6 virtual_scroll_large_list@iOS: func=[F1-04=L2] vs tech=[T2-07=L2,virtual_scroll_large_list=L2] (base=crates/forma-rust-dsl/src/primitives.rs:194-315)"
-      },
-      "IC-51": {
-        "status": "CLOSED",
-        "evidence": "91798d6 widget_catalog_state@Android: func=[F1-01=L2,F1-02=L1] vs tech=[T2-06=L2] (base=crates/forma-rust-dsl/src/widgets/mod.rs:1-40)"
-      },
-      "IC-52": {
-        "status": "CLOSED",
-        "evidence": "91798d6 widget_catalog_state@HarmonyOS-Mobile: func=[F1-01=L2,F1-02=L1] vs tech=[T2-06=L2] (base=crates/forma-rust-dsl/src/widgets/mod.rs:1-40)"
-      },
-      "IC-53": {
-        "status": "CLOSED",
-        "evidence": "91798d6 widget_catalog_state@HarmonyOS-PC: func=[F1-01=L2,F1-02=L1] vs tech=[T2-06=L2] (base=crates/forma-rust-dsl/src/widgets/mod.rs:1-40)"
-      },
-      "IC-54": {
-        "status": "CLOSED",
-        "evidence": "91798d6 widget_catalog_state@iOS: func=[F1-01=L2,F1-02=L1] vs tech=[T2-06=L2] (base=crates/forma-rust-dsl/src/widgets/mod.rs:1-40)"
-      }
+    "todo_unimplemented_macros": {
+      "prod_count": 0,
+      "test_or_fixture_count": 4,
+      "samples": [
+        "crates/forma-cli/src/codegen_ir.rs:3169 (string literal fixture in unit test)",
+        "crates/forma-cli/src/codegen_ir.rs:3173 (string literal fixture in unit test)",
+        "crates/forma-kernel/src/extension.rs:2329 (mock impl inside #[cfg(test)])",
+        "crates/forma-kernel/src/extension.rs:2335 (mock impl inside #[cfg(test)])"
+      ]
     },
-    "pc_items": {
-      "PC-01": {
-        "status": "PARTIAL",
-        "evidence": "Wayland SceneDirect works in weston CI (wayland/mod.rs:1516), but X11 lacks fonts/viewport/GPU CI (x11/surface.rs:1332) and Web/OHOS reject SceneDirect."
+    "library_unwrap_expect": {
+      "pure_library_prod_count": 0,
+      "notes": "5 raw hits in crates/forma-platform/src/linux/portal.rs:1714-1902 were confirmed inside #[cfg(all(test, ...))] pub(crate) mod mock_bus (line 1641); workspace clippy denies unwrap_used and expect_used."
+    },
+    "unsafe_safety_hygiene": {
+      "crates_prod_unsafe_blocks": 789,
+      "crates_prod_missing_safety_within_12_lines": 0,
+      "bindings_prod_missing_safety_within_4_lines": 0,
+      "packages_prod_missing_safety_within_4_lines": 0,
+      "examples_prod_missing_safety_within_4_lines": 28,
+      "samples_missing_safety": [
+        "examples/android-e2e/src/host.rs:183",
+        "examples/android-e2e/src/host.rs:193",
+        "examples/android-e2e/src/host.rs:205",
+        "examples/android-e2e/src/host.rs:241-243",
+        "examples/android-e2e/src/host.rs:250",
+        "examples/android-e2e/src/host.rs:257-260",
+        "examples/android-e2e/src/host.rs:346",
+        "examples/android-e2e/src/host.rs:361-400"
+      ],
+      "notes": "Initial 4-line scan flagged 13 blocks in crates/forma-platform/src/*/ffi.rs (including linux/x11/ffi.rs:511); expanded 12-line lookback confirmed ALL 13 carry explicit // SAFETY: comments (e.g., x11/ffi.rs:506)."
+    },
+    "ignored_tests": {
+      "total": 7,
+      "ci_executed": 2,
+      "self_spawned_child_helpers": 3,
+      "orphaned_from_ci": 2,
+      "items": [
+        {
+          "file_line": "crates/forma-cli/tests/dev_reload_e2e.rs:80",
+          "status": "self-spawned helper"
+        },
+        {
+          "file_line": "crates/forma-cli/tests/dev_reload_e2e.rs:608",
+          "status": "self-spawned helper"
+        },
+        {
+          "file_line": "crates/forma-cli/tests/dev_reload_e2e.rs:734",
+          "status": "self-spawned helper"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/wayland/tests.rs:1525",
+          "status": "executed in ci.yml:139 & platform-matrix.yml:189"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/x11/tests.rs:1669",
+          "status": "executed in ci.yml:147 & platform-matrix.yml:304"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/wayland/hybrid.rs:1097",
+          "status": "ORPHANED (not run in CI)"
+        },
+        {
+          "file_line": "crates/forma-platform/src/linux/x11/tests.rs:2286",
+          "status": "ORPHANED (not run in CI)"
+        }
+      ]
+    },
+    "ci_anti_cheat_findings": {
+      "continue_on_error_count": 0,
+      "unmasked_exit_0_count": 0,
+      "hardware_gated_exit2_jobs": [
+        ".github/workflows/platform-matrix.yml:897 (harmonyos-mobile)",
+        ".github/workflows/platform-matrix.yml:998 (harmonyos-pc)"
+      ],
+      "nightly_toolchain_pin": "nightly-2026-10-15 (pinned version in ci.yml:480,496, but action ref is dtolnay/rust-toolchain@master at ci.yml:478,494)",
+      "lsan_gpu_supp_rules": 5,
+      "lsan_gpu_supp_file": "scripts/lsan-gpu.supp (driver-only: libvulkan_lvp.so, libvulkan.so, libLLVM, libmesa, libdrm)",
+      "allow_skip_podman": ".github/workflows/ci.yml:276",
+      "e2e_cron_weaknesses": ".github/workflows/e2e-cron.yml:77 (--disable-gpu, no EXIT trap cleanup), line 95 (if-no-files-found: ignore)",
+      "ohos_sdk_missing_in_ci": ".github/workflows/ci.yml:308 (PENDING-CI-OHOS-SDK; build-only)"
+    },
+    "dead_params_unused_modules_and_mocks": [
+      "examples/forma-workbench/src/main.rs:714,786,853 (_explicit_theme: bool ignored)",
+      "crates/forma-render/src/subpixel.rs (set_subpixel_order has 0 production callers)",
+      "crates/forma-render/src/gpu_window.rs:1702-1731 (ext_table/ext_pipeline/wide_pipeline passed as None)",
+      "crates/forma-rust-dsl/src/widgets/data.rs:90 (VIRTUAL_STICKY_HEADER_Y_KEY never applied in layout/render)",
+      "crates/forma-platform/src/harmonyos/surface.rs:1485-1505 (mocked Vulkan hook returns Ok(PresentedFull) while real ffi.rs:481 returns CapabilityDenied)",
+      "crates/forma-platform/src/web/worker.rs:20 (DEFAULT_WORKER_JS is echo/sum_u32/JS-throw stub)"
+    ],
+    "wasm_budget_headroom_adr026": {
+      "source": "docs/adr/ADR-026-WEB-WASM-SLIM-RUNTIME-AND-FONT-PACK-BUDGET.md:27-28 & scripts/check-web-e2e.sh:15-16",
+      "web_slim_probe_gz9_bytes": 410350,
+      "web_slim_probe_ceiling_bytes": 1192755,
+      "web_slim_probe_headroom_bytes": 782405,
+      "full_demo_gz9_bytes": 1255781,
+      "full_demo_ceiling_bytes": 1258291,
+      "full_demo_headroom_bytes": 2510,
+      "note": "Razor-thin +2,510 B headroom on full_demo under wasm-opt -O1 --converge + gzip-9."
+    },
+    "goldens_manifest_v2_honesty": {
+      "schema_version": 2,
+      "total_entries": 51,
+      "verified": {
+        "macos-aarch64": 12,
+        "web-chromium": 1
       },
-      "PC-02": {
-        "status": "PARTIAL",
-        "evidence": "linux/atspi_dbus.rs adds D-Bus codec+tests, but OHOS C-API remains count-only (capi.rs:492; NEEDS-ABI-V3) and Linux/macOS lack live screen-reader E2E."
+      "pending_ci_remote": {
+        "linux-wayland": 12,
+        "linux-x11": 12,
+        "windows-x64": 12,
+        "android-emu": 1,
+        "ios-sim": 1
       },
-      "PC-03": {
-        "status": "OPEN",
-        "evidence": "Linux has 0 hits for StatusNotifier/dbusmenu/RegisterHotKey; HarmonyOS-PC/Web/Android/iOS still lack native tray/menu/hotkey FFI."
-      },
-      "PC-04": {
-        "status": "PARTIAL",
-        "evidence": "macOS/Win32 test_clipboard mocks removed and x11 clipboard/dnd added, but HarmonyOS (ffi.rs:1782) & Android (mod.rs:106) still return CapabilityDenied."
-      },
-      "PC-05": {
-        "status": "PARTIAL",
-        "evidence": "Win32 checks CommDlgExtendedError (win32/ffi.rs:2332,3830) and Wayland adds default-off linux-portal (portal.rs:423), but portal is unwired/untested in CI."
-      },
-      "PC-06": {
-        "status": "PARTIAL",
-        "evidence": "harmonyos/pc_ffi.rs & desktop_2in1.rs split PC/Mobile, but build-ohos-host.sh EntryAbility.js omits setFormFactor/applyPcWindowChrome and ABI v2 stays frozen."
-      },
-      "PC-07": {
-        "status": "PARTIAL",
-        "evidence": "linux/portal.rs:381,423 implements org.freedesktop.appearance, but feature linux-portal is default-off with zero callers in wayland/x11; OHOS ContrastMode::High frozen."
-      },
-      "PC-08": {
-        "status": "OPEN",
-        "evidence": "linux/x11/input.rs:128-141 is pure-Rust ImeBridgeState only (zero XOpenIM/XCreateIC); OHOS IME fields flagged NEEDS-ABI-V3 (ime_a11y.rs:352)."
-      },
-      "PC-09": {
-        "status": "CLOSED",
-        "evidence": "linux/x11/input.rs adds real X11 keyboard/pointer decoding tested under xvfb-run in ci.yml:142-147; harmonyos/hybrid.rs splits PC/Mobile."
-      },
-      "PC-10": {
-        "status": "PARTIAL",
-        "evidence": "macOS backdrop.rs (harness=false) & Win32 work, Wayland keeps decoration negotiation, HarmonyOS-PC EntryAbility.js omits applyPcWindowChrome."
-      },
-      "PC-11": {
-        "status": "OPEN",
-        "evidence": "MacVsyncDriver (macos/vsync.rs:24), Win32VsyncDriver (win32/decode.rs:939), OhosVsyncDriver (framebuffer.rs:409) are never polled in production; X11 has zero VSync."
-      }
+      "absent_platforms": [
+        "HarmonyOS-PC",
+        "HarmonyOS-Mobile"
+      ],
+      "capture_sim_status": "crates/forma-cli/src/capture.rs:2102-2109 returns honest runner-pending"
     }
   }
 }

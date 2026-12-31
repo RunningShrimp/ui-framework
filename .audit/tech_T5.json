@@ -1,1090 +1,940 @@
 {
-  "schema_version": "2.0",
+  "domain": "T5_devex_test_ci",
   "track": "technical",
-  "domain_id": "T5_devex_test_ci",
-  "head_sha": "91798d6",
-  "summary": "FormaUI's DevEx, verification, and CI stack is unusually honest in anti-fake-green hygiene (0 continue-on-error: true, 0 silent exit-0 skips across all 5 workflows, 3 honest runner-pending exit-2 matrix jobs aggregated by an exit-1 summary gate, fork-PR runner isolation, and only 4 purposeful #[ignore] tests — all exercised either as subprocess entrypoints or under weston/xvfb in CI). Real implementations exist for stateful QuickJS hot reload (`forma dev` + `dev/reload_script`), `forma-inspect` (`SelfAxHost`, `profiler_snapshot`, `since_gen` delta), 3-leg MCP governance smoke (`e2e-governance-smoke.sh`), headless `matrix-dlp`, `arch-lint`, `codegen-ir`, Miri, ASan/LSan, and release `bench-gate`. However, critical technical gaps cap overall desktop/Web maturity at L2 and mobile/OHOS at L1: (1) `forma capture --check --backends cpu,gpu,web` does per-backend self-regression only (never compares cpu vs gpu vs web pixels) against macos-aarch64 Metal baselines without Metal-vs-WARP/Lavapipe AA tolerance; (2) `apps/forma-inspect/tests/forma_inspect_e2e.rs:396-412` breaks under `--no-default-features` because it lacks `#[cfg(feature = \"mcp\")]` while `log_pane.rs:55-64` stubs `validate_a2ui_jsonl`; (3) `overlay_pane.rs:141-151` paints the APCA overlay unconditionally green (`APCA_PASS_RGBA`) instead of computing APCA contrast; (4) `forma dev` / `TsRuntime` executes JS only (`.ts`/`.tsx` type stripping is absent outside unit tests, `.fuic` is skipped); (5) `e2e-cron.yml:51` hardcodes `wasm-bindgen-cli 0.2.130` and skips budget/Canvas2d/font hardening; (6) `scripts/e2e-governance-smoke.sh:16-17,30` hardcodes POSIX `/tmp/...` paths and omits `.exe` on Windows; (7) `platform-matrix.yml:583` runs iOS simulator with `--skip-rquickjs`; and (8) Android/HarmonyOS-PC/HarmonyOS-Mobile lack CI hardware runners, `scripts/check-android-run.sh` defaults to macOS `JAVA_HOME`/`shasum` and `arm64-v8a`, `scripts/test-ohos-hap.sh:1612` hardcodes `passed=26 failed=0` while `harmonyos::*` now has 42 `#[test]` functions, and `scripts/build-ohos-host.sh:267-435` inline `EntryAbility.js` omits `setFormFactor`/`applyPcWindowChrome`.",
-  "architectural_risks": [
-    {
-      "id": "T5-R1",
-      "severity": "high",
-      "title": "Golden matrix is per-backend self-regression anchored solely to macos-aarch64 Metal baselines",
-      "evidence": [
-        "crates/forma-cli/src/capture.rs:50-52",
-        "crates/forma-cli/src/capture.rs:1314-1373",
-        "tests/goldens/manifest.json:6,15,24,33,42,51,60",
-        ".github/workflows/platform-matrix.yml:69,177,294,417"
-      ],
-      "detail": "`forma capture --check --backends cpu,gpu,web` checks each backend strictly against its own saved PNG (`tests/goldens/<backend>/<scene>.png`) and never diffs `cpu` vs `gpu` vs `web` (`web` renders a different 1120x700 scene). All 7 committed baselines record `platform: macos-aarch64`, yet `platform-matrix.yml` verifies them on Windows DX12 WARP, Linux Lavapipe Vulkan, and Linux SwiftShader under strict `MAX_CHANNEL_DIFF_LIMIT = 2` and `MIN_SSIM_THRESHOLD = 0.995` with no cross-driver AA tolerance or per-platform baselines. `ci.yml` PR-blocking gates also omit `forma capture --check`, and `linux-x11` runs no golden check."
-    },
-    {
-      "id": "T5-R2",
-      "severity": "high",
-      "title": "forma-inspect --no-default-features test breakage and hardcoded APCA overlay shortcut",
-      "evidence": [
-        "apps/forma-inspect/src/ui/log_pane.rs:55-64",
-        "apps/forma-inspect/tests/forma_inspect_e2e.rs:378-412",
-        "apps/forma-inspect/src/ui/overlay_pane.rs:53-70,141-151",
-        "apps/forma-inspect/src/main.rs:635,904",
-        ".github/workflows/ci.yml:273"
-      ],
-      "detail": "Under `--no-default-features`, `validate_a2ui_jsonl` compiles to a stub emitting `\"A2UI sandbox validation requires mcp feature\"`, causing unguarded `responsive_modes_a2ui_sandbox_and_sse_coalescer_work` (`forma_inspect_e2e.rs:405,411`) to fail assertions for `TrustCatalog` and `DIAG_EI07_HITL_GATED`; CI only runs default features (`mcp` on). Separately, `render_overlay_buffer` (wired into `main.rs:904`) strokes every hit rect with hardcoded `APCA_PASS_RGBA` green rather than real luminance contrast computation (`crates/forma-ax/src/use_cases/capture.rs:175`)."
-    },
-    {
-      "id": "T5-R3",
-      "severity": "high",
-      "title": "HarmonyOS-PC/Mobile and Android CI blind spots plus script drift",
-      "evidence": [
-        ".github/workflows/platform-matrix.yml:457,566,621,709,714-718,806",
-        "scripts/test-ohos-hap.sh:1017-1047,1268-1270,1612",
-        "scripts/build-ohos-host.sh:249-254,267-435",
-        "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:25,51-52,109,141-147",
-        "scripts/check-android-run.sh:23,87-88,121,149,310"
-      ],
-      "detail": "All three mobile/OHOS device matrix jobs exit 2 (`runner-pending`) until self-hosted runners exist. Meanwhile `scripts/test-ohos-hap.sh:1017-1047,1612` hardcodes `passed=26 failed=0` (5 FFI + 21 pub) while `crates/forma-platform/src/harmonyos/` now contains 42 `#[test]` functions (16 excluded from the HAP selftest, including `hybrid.rs:279,305`). `scripts/build-ohos-host.sh:267-435` inline `EntryAbility.js` omits `isPcDeviceType`, `setFormFactor`, and `applyPcWindowChrome` present in `EntryAbility.ets`. `scripts/check-android-run.sh` hardcodes `arm64-v8a`, `pixel7_api35`, macOS DevEco Studio `JAVA_HOME` default, and `shasum -a 256`."
-    },
-    {
-      "id": "T5-R4",
-      "severity": "medium",
-      "title": "Hot reload JS-only runtime limit and .fuic skip despite .ts/.tsx watcher classification",
-      "evidence": [
-        "crates/forma-cli/src/dev.rs:5-7,171-185,656-660",
-        "crates/forma-runtime-ts/src/hot_reload.rs:28,119-125,185-187",
-        "crates/forma-runtime-ts/src/bridge.rs:1470-1502",
-        ".github/workflows/platform-matrix.yml:583"
-      ],
-      "detail": "`classify_change` watches `.ts`, `.tsx`, `.js`, `.mjs`, and `.fuic`, but production `TsRuntime` executes JS only (no TypeScript type-stripping outside `#[cfg(test)]` at `bridge.rs:1470-1502`), appending `TS_JS_ONLY_HINT` only on syntax failure, and `.fuic` IR changes are explicitly skipped. On iOS, `platform-matrix.yml:583` passes `--skip-rquickjs`, leaving QuickJS C/bindgen untested in CI."
-    },
-    {
-      "id": "T5-R5",
-      "severity": "medium",
-      "title": "Windows POSIX path brittleness in governance smoke and unpinned nightly/cron drift",
-      "evidence": [
-        "scripts/e2e-governance-smoke.sh:16-17,30",
-        ".github/workflows/ci.yml:73,184,219,464,480,482",
-        ".github/workflows/e2e-cron.yml:51",
-        "Cargo.lock",
-        "scripts/cross-check.sh:101-104"
-      ],
-      "detail": "`scripts/e2e-governance-smoke.sh` hardcodes POSIX `/tmp/forma-governance-*.XXXXXX` and omits `.exe` on `FORMA_BIN=\"$REPO_ROOT/target/debug/forma\"` while executed on `windows-latest` (`ci.yml:73`, `platform-matrix.yml:78`). `e2e-cron.yml:51` hardcodes `wasm-bindgen-cli --version 0.2.130 --locked` (currently matches `Cargo.lock` `0.2.130` but will drift on upgrade) and omits `wasm-opt`/1.2 MiB budget, font hardening, and Canvas2d DPR=2 checks. `ci.yml:464,480` use unpinned `dtolnay/rust-toolchain@nightly`, `asan-lsan` intentionally omits `--features gpu` (`ci.yml:482`), `miri` covers `forma-kernel` only, `bench-gate` is CPU-only Linux, and `linux-portal` is never enabled in CI."
-    },
-    {
-      "id": "T5-R6",
-      "severity": "medium",
-      "title": "Sparse glyph-atlas & subpixel test depth",
-      "evidence": [
-        "crates/forma-render/src/glyph_atlas.rs:475-620",
-        "crates/forma-cli/src/capture.rs:50,747-860",
-        "scripts/check-web-e2e.sh:389-390"
-      ],
-      "detail": "`glyph_atlas.rs` contains only a single unit test (`glyph_atlas_packing_is_independent_of_insertion_order`), and the `glyph-atlas` golden scene covers only ASCII `NotoSans-Regular.ttf` runs at `DPR=1`. There are no automated tests for LRU atlas eviction under pressure, CJK/RTL/Emoji/variable-font subpixel accuracy, fractional HiDPI golden diffs (`DPR=1.25/1.5/2.0`), or WebGPU `glyph-atlas` goldens."
-    }
-  ],
-  "domain_platform_ratings": {
+  "baseline_commit": "c6825fcf4e435f291164cc17e4366d6d9b98b169",
+  "summary": "Head-verified technical audit of DevEx, hot reload, Inspector/MCP/perf probes, parity & IR codegen gates, pixel regression golden infrastructure, and CI truthfulness across all 8 canonical platforms (baseline c6825fcf4e435f291164cc17e4366d6d9b98b169). Live local checks passed for arch-lint (11 crates, 0 violations), codegen-ir --check, codegen-ir --check-widget-catalog (79/79 aligned, 0 stubs), test --matrix-dlp (84 runs, 0 violations), dev_reload_e2e (3 passed, 3 self-spawned ignored helpers), macos-aarch64 cpu/gpu golden check (12/12 verified, 0 diff, SSIM 1.0), and manifest SHA-256 verification (13/13 disk PNGs match, 0 orphans, 38 PENDING-CI-REMOTE). Key defects/gaps discovered: (1) dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state (crates/forma-cli/tests/dev_reload_e2e.rs:864-995) lacks #[cfg(unix)] and unconditionally uses /tmp/ffu-{pid} + AttachTarget::UnixSocket (rejected on Windows at attach.rs:873-882), uses non-atomic fs::write retry polling (write_bytes, 50x15ms) prone to partial-write/duplicate events under 25ms polling, and omits an RAII Drop guard for child/dirs; (2) LiveAxBridge::with_dev_reload explicitly bypasses GovernanceGate and AuditJournal (crates/forma-ax/src/live.rs:613-615), and dev.rs:457-458 Unix dev/ino TOCTOU swap guard is absent on Windows; (3) live_ax_attach_e2e.rs probes live AT-SPI2 on Linux and live NSAccessibility on macOS, but Windows tests only pipe:// MCP attach with no live UIA probe; (4) tests/goldens/manifest.json v2 has 5 runnable targets across 4 OS families + 2 simulator slots (CaptureBackend::Sim returns runner-pending exit 1), only 13/51 verified (12 macos-aarch64 + 1 web-chromium captured on macos-aarch64), 38 PENDING-CI-REMOTE (failing closed on windows-x64, linux-wayland, linux-x11), HarmonyOS-PC/Mobile absent from KNOWN_PLATFORMS and manifest.json, android-emu manifest arch 'x86_64' disagrees with platform-matrix.yml 'arm64-v8a', and load_manifest_for_check accepts v1/missing manifest fallback without SHA-256 checks; (5) two real Linux compositor #[ignore] tests (wayland_weston_subsurface_mount_position_z_order_destroy and x11_hybrid_shape_live_xvfb) are orphaned from CI; (6) zero continue-on-error in .github/, nightly-2026-10-15 pinned via @master action ref, lsan-gpu.supp strictly driver-only (5 rules guarded in ci.yml), bench-gate VmHWM RSS Linux-only (None elsewhere), HarmonyOS-PC and HarmonyOS-Mobile remain separate build-only + hardware-gated-exit2 jobs with no OHOS SDK/runner on hosted CI.",
+  "platform_ratings": {
     "Windows": {
-      "level": "L2",
-      "rationale": "Real PR-blocking `gates (windows-latest)` + `platform-matrix.yml` `windows` with DX12 WARP GPU tests, `win32_clipboard`, named-pipe `live_ax_attach_e2e`, and TCP `dev_reload_e2e`; held at L2 by POSIX path fragility in `e2e-governance-smoke.sh`, missing `no_std`/`wasm32`/`miri`/`asan`/`bench-gate`/`forma-inspect` CI, `dev.rs` lacking Unix `dev`/`ino` swap check, and per-backend-only goldens anchored to macOS Metal."
+      "overall_level": "L2",
+      "rationale": "Real CI gates on windows-latest cover DX12 WARP GPU tests, win32_clipboard, pipe:// NamedPipeStream attach, governance smoke, arch-lint, codegen-ir, and matrix-dlp. Downgraded from L3 due to: dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state (dev_reload_e2e.rs:864-995) unconditionally using AttachTarget::UnixSocket (fails on Windows per attach.rs:873-882), missing Unix dev/ino TOCTOU swap guard in dev.rs:457-458, no live UIA probe in live_ax_attach_e2e.rs, 0/12 verified windows-x64 goldens (PENDING-CI-REMOTE), and Linux-only bench VmHWM RSS / bench-gate / ASan / Miri."
     },
     "Linux": {
-      "level": "L2",
-      "rationale": "Strongest T5 coverage (PR-blocking `weston`+Lavapipe, `xvfb-run`+X11, `gtk-ffi`, 3-leg governance smoke, `forma-inspect`, `miri`, `asan-lsan`, `bench-gate`, `embedded-bare-metal`, honest `#[ignore]` hygiene); held at overall L2 because hot reload is JS-only (`.fuic` skipped), `forma-inspect` fails `--no-default-features` and hardcodes `APCA_PASS_RGBA`, goldens are self-regression-only against macOS Metal baselines, `glyph-atlas` is ASCII DPR=1 only, nightly is unpinned, `asan-lsan` skips GPU, and `linux-portal` is untested in CI."
+      "overall_level": "L3",
+      "rationale": "Strongest T5 coverage: stateful JS/DTCG/FUIC hot reload with Unix socket + TCP + dev/ino TOCTOU check, live AT-SPI2 D-Bus E2E (FORMA_REQUIRE_LIVE_ATSPI=1 + orphan daemon check), forma-inspect, governance 3-leg smoke, bench-gate with real VmHWM peak RSS, Miri strict provenance (forma-kernel), unsuppressed CPU ASan/LSan + driver-only GPU ASan/LSan (lsan-gpu.supp, 5 rules), weston + xvfb-run + Lavapipe. Minor caveats: linux-wayland/linux-x11 goldens are 0/24 verified (PENDING-CI-REMOTE), 2 hybrid compositor #[ignore] tests are orphaned from CI, and dev/reload_script bypasses AuditJournal."
     },
     "macOS": {
-      "level": "L2",
-      "rationale": "PR-blocking `gates (macos-latest)` with Metal GPU tests, `matrix-dlp`, `e2e-governance-smoke`, `dev_reload_e2e`, `swift test`, and `macos-aarch64` golden origin; lacks `miri`/`asan-lsan`/`bench-gate`/`standalone-workspaces` CI and shares the JS-only `.ts`, inspector, golden self-regression, and glyph-atlas gaps."
+      "overall_level": "L3",
+      "rationale": "Stateful JS/DTCG/FUIC hot reload verified 3/3 locally (Unix socket + TCP) and workspace CI, live main-thread NSAccessibility E2E (harness = false), 12/12 verified macos-aarch64 CPU+GPU Metal goldens passing live (0 diff, SSIM 1.0), arch-lint/codegen-ir/matrix-dlp/governance smoke. Caveats: no Miri/ASan/LSan/bench-gate on macOS, bench RSS returns None, and dev/reload_script bypasses AuditJournal."
     },
     "HarmonyOS-PC": {
-      "level": "L1",
-      "rationale": "Only build-only `portable-cross-check` and host-only Python `tomllib` profile guard run in CI; `platform-matrix.yml:711-806` `harmonyos-pc` exits 2 (`runner-pending`), `build-ohos-host.sh` inline `EntryAbility.js` omits `setFormFactor`/`applyPcWindowChrome`, and `test-ohos-hap.sh:1612` hardcodes `passed=26` against 42 `harmonyos::*` unit tests."
+      "overall_level": "L1",
+      "rationale": "Distinct harmonyos-pc DLP/form-factor parity assertions (HarmonyFormFactor::Pc2In1), export-ohos-intents CLI, 2.5 MB stripped .so gate script (build-ohos-host.sh:249-253), and dedicated platform-matrix.yml job (port 10003, com.forma.ohoshost.pc). Hosted CI is strictly build-only (no OHOS SDK/sysroot; PENDING-CI-OHOS-SDK) + hardware-gated-exit2 when self-hosted runner unprovisioned. No hot reload, no MCP attach bridge, and absent from tests/goldens/manifest.json."
     },
     "HarmonyOS-Mobile": {
-      "level": "L1",
-      "rationale": "Only build-only `portable-cross-check` and host-only Python `tomllib` profile guard run in CI; `platform-matrix.yml:616-709` `harmonyos-mobile` exits 2 (`runner-pending`), `test-ohos-hap.sh:1612` checks only 26/42 `harmonyos::*` tests, and no OHOS NDK/SDK, golden, hot-reload, or inspector CI exists."
+      "overall_level": "L1",
+      "rationale": "Distinct harmonyos-mobile DLP/form-factor parity assertions (HarmonyFormFactor::Mobile), export-ohos-intents CLI, test-ohos-hap.sh dynamic HILOG parser (MIN_PASSED=26, DLSYM_SUMMARY ok=5/5), and dedicated platform-matrix.yml job (port 10002, com.forma.ohoshost.mobile). Hosted CI is strictly build-only (no OHOS SDK/sysroot) + hardware-gated-exit2 when unprovisioned. No hot reload, no MCP attach bridge, and absent from tests/goldens/manifest.json."
     },
     "Web": {
-      "level": "L2",
-      "rationale": "PR-blocking `ci.yml:382-455` `web-cdp-smoke` executes `scripts/check-web-e2e.sh` (Cargo.lock-pinned `wasm-bindgen`, SHA-256 `binaryen 134.a`, <=1.2 MiB gzip-9 budget, 2-pass WebGPU/WebGL2@DPR1 + Canvas2d@DPR2, `forma-ts` tests); capped at L2 due to `e2e-cron.yml:51` hardcoded `0.2.130` & skipped checks, self-regression-only `web/workbench-default` golden, no multi-browser CI, and no hot reload/inspector/glyph-atlas goldens."
+      "overall_level": "L2",
+      "rationale": "Strong real e2e-browser CI (ci.yml web-cdp-smoke, e2e-cron.yml, platform-matrix.yml web-cdp) with SHA-256 pinned binaryen version_134.a, dual gzip-9 WASM budgets (1,192,755 B / 1,258,291 B), mandatory COOP/COEP Worker Pass 1b, Canvas2d DPR=2 Pass 2, forma-ts node tests, and 1/1 verified WebGPU golden. Capped at L2 due to no stateful hot-reload watcher/RPC, no LiveAxBridge/forma-inspect attach, single Web golden captured on macos-aarch64 rather than ubuntu-latest, and e2e-cron.yml launching Chrome with --disable-gpu and no trap cleanup."
     },
     "Android": {
-      "level": "L1",
-      "rationale": "`ci.yml:233-248` `android-ndk-smoke` is build-only (`cargo check -p forma-runtime-ts`); `platform-matrix.yml:452-566` `android-emulator` exits 2 (`runner-pending`); `scripts/check-android-run.sh` hardcodes `arm64-v8a`, `pixel7_api35`, macOS `JAVA_HOME`, and `shasum`; no golden, sanitizer, or hot-reload CI exists."
+      "overall_level": "L2",
+      "rationale": "Real e2e-emulator CI (platform-matrix.yml android-emulator on hosted macos-latest ARM64 HVF, API 35 arm64-v8a pixel_7 swiftshader_indirect) runs NDK r27c rquickjs bindgen check, 16 KiB PT_LOAD and <7 MB APK gates, real taps, logcat FORMA_E2E markers, and ax-tree.json dump. Capped at L2 due to no on-device hot reload or LiveAxBridge attach, no in-emulator JS eval test, and CaptureBackend::Sim returning runner-pending (with manifest.json arch 'x86_64' drifting from CI 'arm64-v8a')."
     },
     "iOS": {
-      "level": "L1",
-      "rationale": "Real Xcode Simulator tests + `FormaUIKitSimProbe` run in `platform-matrix.yml:568-615`, earning L2 for the CI matrix item, but `platform-matrix.yml:583` passes `--skip-rquickjs` (skipping QuickJS C/bindgen check) and 5 of 7 T5 sub-capabilities (hot reload, inspector, goldens, perf/size gates, glyph atlas) are L0/L1, leaving overall T5 at L1."
+      "overall_level": "L2",
+      "rationale": "Real e2e-emulator CI (platform-matrix.yml ios-simulator via check-ios-sim.sh --run-sim) builds sim+macos XCFramework, runs swift test, Swift 6 typecheck, check-ios-rquickjs.sh (compile/bindgen only), boots iPhone simulator, and runs forma-platform --lib + FormaUIKitSimProbe via xcrun simctl spawn. Capped at L2 due to no on-device hot reload or LiveAxBridge attach, no in-sim JS eval test, CaptureBackend::Sim returning runner-pending, and ci.yml testing only the macOS host slice."
     }
   },
   "items": [
     {
       "id": "T5-01",
-      "title": "Stateful Hot Reload (forma dev, dev/reload_script, JS-only .ts/.tsx limit, .fuic skip)",
+      "title": "Stateful Hot Reload (.js/.ts/DTCG + .fuic rollback via UiCommandExecutor & L4 forma-ax)",
       "cross_ref_tags": ["devex_hotreload_inspector_ci"],
-      "summary": "Zero-dependency recursive mtime watcher (`forma dev`) dispatches `dev/reload_script` RPCs over loopback TCP or Unix socket to QuickJS (`TsRuntime::reload_script_detailed`), preserving OS PID and keyed `SignalSnapshot` state plus atomic DTCG JSON reload, guarded by symlink-cycle/depth limits and 512 KiB/128 KiB bounds. Production `TsRuntime` executes JS only (`.ts`/`.tsx` stripping exists only in `#[cfg(test)]`; syntax failures append `TS_JS_ONLY_HINT`), and `.fuic` IR changes are skipped.",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/dev.rs:171-185,224-241,376-468,445-450,485-545,656-660",
-            "crates/forma-runtime-ts/src/hot_reload.rs:28,119-125,132-204,185-187",
-            "crates/forma-cli/tests/dev_reload_e2e.rs:528,649",
-            ".github/workflows/ci.yml:45"
+          "evidence_file_lines": [
+            "crates/forma-runtime-ts/src/hot_reload.rs:130-198",
+            "crates/forma-runtime-ts/src/bridge.rs:697-870",
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-ax/src/live.rs:72-177",
+            "crates/forma-ax/src/live.rs:612-655",
+            "crates/forma-cli/src/dev.rs:399-475",
+            "crates/forma-cli/src/dev.rs:859-900",
+            "crates/forma-cli/src/attach.rs:873-882",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:864-995"
           ],
           "native_api_symbols": [
-            "std::fs::symlink_metadata",
-            "std::fs::canonicalize",
             "TsRuntime::reload_script_detailed",
-            "dispatch_dev_reload_rpc",
-            "dev/reload_script",
-            "cargo test --workspace"
-          ],
-          "gaps": [
-            "Windows lacks the Unix `dev`/`ino` post-open TOCTOU swap check (`dev.rs:445-450`).",
-            "`dev_reload_e2e.rs` tests TCP only on Windows (no Unix socket / named-pipe reload E2E).",
-            "Production `TsRuntime` executes JS only (no `.ts`/`.tsx` transpilation outside `bridge.rs:1470-1502` test); `.fuic` binary IR changes are skipped (`dev.rs:656-660`)."
-          ]
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/dev.rs:171-185,376-468,445-450,656-660",
-            "crates/forma-runtime-ts/src/hot_reload.rs:119-125,132-204",
-            "crates/forma-runtime-ts/src/bridge.rs:680,697,710,762,1470-1502",
-            "crates/forma-cli/tests/dev_reload_e2e.rs:80,528,607,649",
-            ".github/workflows/ci.yml:45"
-          ],
-          "native_api_symbols": [
-            "std::os::unix::fs::MetadataExt",
-            "LiveAxBridge::with_dev_reload",
+            "TsRuntime::reload_dtcg_json",
             "TsRuntime::reload_script_and_dtcg_detailed",
             "dispatch_dev_reload_rpc",
-            "dev/reload_script",
-            "cargo test --workspace"
+            "UiCommandExecutor::apply_bytes_rollback_safe",
+            "forma_ax::dispatch_fuic_reload_rpc",
+            "LiveAxBridge::with_dev_reload",
+            "LiveAxBridge::poll_dev_reload",
+            "run_dev_with_events",
+            "read_watched_bytes_bounded",
+            "AttachTarget::LoopbackTcp"
           ],
           "gaps": [
-            "No production TypeScript type-stripping/transpiler (`.ts`/`.tsx` with types fails syntax and emits `TS_JS_ONLY_HINT`).",
-            "Binary `.fuic` IR changes are classified as `TsScript` then skipped (`dev.rs:656-660`).",
-            "Uses `200 ms` polling rather than OS `inotify`."
-          ]
+            "dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state (dev_reload_e2e.rs:864-995) lacks #[cfg(unix)] and unconditionally uses /tmp/ffu-{pid} (:897) + AttachTarget::UnixSocket (:928-931), which fails on Windows per attach.rs:873-882 (EXIT_USAGE).",
+            "read_watched_bytes_bounded only performs dev/ino TOCTOU path-swap validation under #[cfg(unix)] (dev.rs:457-458); Windows relies on symlink_metadata + canonicalize + bounded read.",
+            "dev_reload_fuic test write_bytes (:934-945) uses non-atomic fs::write retry loop (50x15ms=750ms) and lacks RAII Drop cleanup for child/dirs.",
+            "LiveAxBridge::with_dev_reload explicitly bypasses GovernanceGate and AuditJournal (live.rs:613-615); production TsRuntime executes JS only (TS syntax errors emit hint)."
+          ],
+          "verdict_notes": "Real transactional JS/DTCG candidate-context swap and FUIC UndoSnapshot/RollbackLog rollback work in library code and TCP helper path, but Windows lacks Unix TOCTOU check and has an unguarded UnixSocket E2E test."
         },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/dev.rs:171-185,376-468,445-450,656-660",
-            "crates/forma-runtime-ts/src/hot_reload.rs:119-125,132-204",
-            "crates/forma-cli/tests/dev_reload_e2e.rs:528,649",
-            ".github/workflows/ci.yml:45"
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime-ts/src/hot_reload.rs:130-198",
+            "crates/forma-runtime-ts/src/bridge.rs:697-870",
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-ax/src/live.rs:72-177",
+            "crates/forma-ax/src/live.rs:213-238",
+            "crates/forma-ax/src/live.rs:612-655",
+            "crates/forma-cli/src/dev.rs:399-475",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:80-165",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:529-606",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:864-995",
+            ".github/workflows/ci.yml:45-46"
           ],
           "native_api_symbols": [
-            "std::os::unix::fs::MetadataExt",
-            "LiveAxBridge::with_dev_reload",
             "TsRuntime::reload_script_detailed",
+            "TsRuntime::reload_dtcg_json",
             "dispatch_dev_reload_rpc",
-            "dev/reload_script",
-            "cargo test --workspace"
+            "UiCommandExecutor::apply_bytes_rollback_safe",
+            "forma_ax::dispatch_fuic_reload_rpc",
+            "LiveAxBridge::with_dev_reload",
+            "LiveAxBridge::poll_dev_reload",
+            "validate_unix_socket_mode",
+            "std::os::unix::fs::MetadataExt",
+            "read_watched_bytes_bounded",
+            "ManagedChild"
           ],
           "gaps": [
-            "No production TypeScript type-stripping/transpiler (`.ts`/`.tsx` with types fails syntax and emits `TS_JS_ONLY_HINT`).",
-            "Binary `.fuic` IR changes are skipped (`dev.rs:656-660`).",
-            "Uses `200 ms` polling rather than OS `FSEvents`/`kqueue`."
-          ]
+            "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal (live.rs:613-615); any bearer token holder in Sandbox profile can eval arbitrary QuickJS.",
+            "dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state (:934-945) uses non-atomic fs::write retry loop (risk of partial read/duplicate events under 25ms polling) and no RAII Drop guard on spawned child or /tmp/ffu-{pid}.",
+            "Production TsRuntime executes JS only; .ts/.tsx types must be stripped externally."
+          ],
+          "verdict_notes": "Full end-to-end stateful hot reload over 0600 Unix socket and loopback TCP runs in ci.yml gates (ubuntu-latest); 3 #[ignore] items in dev_reload_e2e.rs (:80,:608,:734) are self-spawned subprocess entrypoints."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime-ts/src/hot_reload.rs:130-198",
+            "crates/forma-runtime-ts/src/bridge.rs:697-870",
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-ax/src/live.rs:72-177",
+            "crates/forma-ax/src/live.rs:213-238",
+            "crates/forma-ax/src/live.rs:612-655",
+            "crates/forma-cli/src/dev.rs:399-475",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:529-606",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:650-732",
+            "crates/forma-cli/tests/dev_reload_e2e.rs:864-995"
+          ],
+          "native_api_symbols": [
+            "TsRuntime::reload_script_detailed",
+            "TsRuntime::reload_dtcg_json",
+            "dispatch_dev_reload_rpc",
+            "UiCommandExecutor::apply_bytes_rollback_safe",
+            "forma_ax::dispatch_fuic_reload_rpc",
+            "LiveAxBridge::with_dev_reload",
+            "LiveAxBridge::poll_dev_reload",
+            "validate_unix_socket_mode",
+            "std::os::unix::fs::MetadataExt",
+            "ManagedChild"
+          ],
+          "gaps": [
+            "LiveAxBridge::with_dev_reload bypasses GovernanceGate and AuditJournal (live.rs:613-615).",
+            "dev_reload_fuic_rolls_back_malformed_mid_edit_and_keeps_state (:934-945) uses non-atomic fs::write retry loop (50x15ms) and lacks RAII Drop cleanup on panic.",
+            "Production TsRuntime executes JS only; .ts/.tsx requires external type stripping."
+          ],
+          "verdict_notes": "Verified live locally at HEAD: cargo test -p forma-cli --test dev_reload_e2e passed 3/3 (3 self-spawned ignored helpers) in 2.02s, preserving host PID and keyed signals across syntax/eval/truncated-FUIC errors."
         },
         "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [
-            ".github/workflows/platform-matrix.yml:711-806",
-            "scripts/build-ohos-host.sh:267-435"
+          "level": "L1",
+          "evidence_file_lines": [
+            "scripts/cross-check.sh:10",
+            "crates/forma-runtime/src/ir.rs:2692",
+            "crates/forma-cli/src/dev.rs:1-12"
           ],
-          "native_api_symbols": [],
+          "native_api_symbols": [
+            "UiCommandExecutor::apply_bytes_rollback_safe"
+          ],
           "gaps": [
-            "No `forma dev` / `dev/reload_script` QuickJS host wiring, E2E test, or HarmonyOS-PC CI runner."
-          ]
+            "forma-runtime-ts (rquickjs) is excluded from cross-check.sh:10 and has no OHOS CI build or runtime hot-reload test.",
+            "No OHOS-PC dev watcher or LiveAxBridge transport/attach loop wired in bindings/forma-ohos-napi or examples/forma-ohos-host."
+          ],
+          "verdict_notes": "Core rollback executor compiles transitively, but stateful hot reload is unavailable on HarmonyOS-PC."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [
-            ".github/workflows/platform-matrix.yml:616-709",
-            "scripts/build-ohos-host.sh:267-435"
+          "level": "L1",
+          "evidence_file_lines": [
+            "scripts/cross-check.sh:10",
+            "crates/forma-runtime/src/ir.rs:2692",
+            "crates/forma-cli/src/dev.rs:1-12"
           ],
-          "native_api_symbols": [],
+          "native_api_symbols": [
+            "UiCommandExecutor::apply_bytes_rollback_safe"
+          ],
           "gaps": [
-            "No `forma dev` / `dev/reload_script` QuickJS host wiring, E2E test, or HarmonyOS-Mobile CI runner."
-          ]
+            "forma-runtime-ts (rquickjs) is excluded from cross-check.sh:10 and has no OHOS CI build or runtime hot-reload test.",
+            "No OHOS-Mobile dev watcher or LiveAxBridge transport/attach loop wired in bindings/forma-ohos-napi or examples/forma-ohos-host."
+          ],
+          "verdict_notes": "Core rollback executor compiles transitively, but stateful hot reload is unavailable on HarmonyOS-Mobile."
         },
         "Web": {
-          "level": "L0",
-          "evidence": [
-            "scripts/check-web-e2e.sh:126-175",
-            ".github/workflows/ci.yml:382-455"
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/fuic_host.rs:4-20",
+            "crates/forma-runtime/src/ir.rs:2692"
           ],
-          "native_api_symbols": [],
+          "native_api_symbols": [
+            "UiCommandExecutor"
+          ],
           "gaps": [
-            "No stateful hot reload (`dev/reload_script` or Vite/HMR dev loop) for `wasm32-unknown-unknown`."
-          ]
+            "No WebSocket/CDP stateful hot-reload watcher or dev/reload_script RPC endpoint in web/fuic_host.rs or examples/forma-shell-web-demo.",
+            "forma-runtime-ts (QuickJS) does not target wasm32."
+          ],
+          "verdict_notes": "WASM host wraps UiCommandExecutor for frame dispatch only; no stateful hot-reload loop."
         },
         "Android": {
           "level": "L1",
-          "evidence": [
-            "scripts/check-android.sh:79",
-            ".github/workflows/ci.yml:233-248"
+          "evidence_file_lines": [
+            "scripts/check-android.sh:74-80",
+            ".github/workflows/ci.yml:247-263"
           ],
           "native_api_symbols": [
-            "cargo check -q -p forma-runtime-ts --target aarch64-linux-android"
+            "rquickjs-sys",
+            "cargo check -p forma-runtime-ts"
           ],
           "gaps": [
-            "NDK r27c CI check is compile-only (`cargo check`); no live hot-reload RPC host or emulator test."
-          ]
+            "check-android.sh performs compile/bindgen check only for forma-runtime-ts; no in-emulator JS eval or adb/port-forwarded hot-reload RPC.",
+            "examples/android-e2e does not wire LiveAxBridge::with_dev_reload."
+          ],
+          "verdict_notes": "Toolchain check only; no stateful hot-reload flow on Android."
         },
         "iOS": {
           "level": "L1",
-          "evidence": [
-            "scripts/check-ios-rquickjs.sh:66",
-            "scripts/check-ios-sim.sh:32,184-185",
-            ".github/workflows/platform-matrix.yml:583"
+          "evidence_file_lines": [
+            "scripts/check-ios-rquickjs.sh:64-66",
+            "scripts/check-ios-sim.sh:10-13"
           ],
           "native_api_symbols": [
-            "scripts/check-ios-rquickjs.sh",
-            "scripts/check-ios-sim.sh --run-sim --skip-rquickjs"
+            "rquickjs-sys",
+            "cargo check -p forma-runtime-ts"
           ],
           "gaps": [
-            "`platform-matrix.yml:583` passes `--skip-rquickjs`, skipping even compile-time QuickJS verification; no live hot-reload E2E on iOS."
-          ]
+            "check-ios-rquickjs.sh performs compile/bindgen check only (check-ios-sim.sh:11-12 explicitly notes in-simulator JS eval is a follow-up).",
+            "No LiveAxBridge::with_dev_reload or hot-reload transport in examples/forma-ios-host."
+          ],
+          "verdict_notes": "Toolchain check only; no stateful hot-reload flow on iOS."
         }
       }
     },
     {
       "id": "T5-02",
-      "title": "Forma-Inspect Debugger, Profiler, Diagnostic Overlays & since_gen Delta",
+      "title": "Inspector, MCP Live Attach, Governance Smoke, Perf Probes & Desktop A11y E2E",
       "cross_ref_tags": ["devex_hotreload_inspector_ci", "a11y_semantic_tree_ai"],
-      "summary": "Standalone desktop app `apps/forma-inspect` embeds `SelfAxHost` (`ReadOnly` `LiveAxBridge`), 5-layer `forma_ax::overlay` primitives, real `query_telemetry` profiler snapshots (`frame_ms`, `gpu_bytes`, `reactive_eval_count`, `render_batches`, `draw_calls`), real `since_gen` incremental delta with `reset_required`, bounded 10k log ring, <=2000-token diagnostic bundle, and <=30 Hz SSE coalescing. Contains a real `--no-default-features` test failure (`forma_inspect_e2e.rs:396-412`) and an APCA overlay shortcut (`overlay_pane.rs:141-151`).",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "apps/forma-inspect/src/self_ax.rs:45-120",
-            "apps/forma-inspect/src/ui/overlay_pane.rs:53-70,129-156",
-            "apps/forma-inspect/src/ui/log_pane.rs:55-64",
-            "apps/forma-inspect/tests/forma_inspect_e2e.rs:396-412,593-732,737-836",
-            "crates/forma-ax/src/use_cases/query.rs:40-140,564-575"
+          "evidence_file_lines": [
+            "crates/forma-ax/Cargo.toml:22-23",
+            "crates/forma-ax/src/lib.rs:32-33",
+            "crates/forma-ax/src/live.rs:240-290",
+            "crates/forma-platform/src/win32/ffi.rs:8248-8269",
+            "crates/forma-platform/src/win32/ffi.rs:8320-8365",
+            "crates/forma-platform/src/win32/ffi.rs:8615-8654",
+            "crates/forma-cli/tests/live_ax_attach_e2e.rs:82",
+            "crates/forma-cli/tests/live_ax_attach_e2e.rs:344-368",
+            "crates/forma-cli/src/bench.rs:149-182",
+            "crates/forma-cli/src/bench.rs:208-239",
+            ".github/workflows/platform-matrix.yml:94-101"
           ],
           "native_api_symbols": [
-            "SelfAxHost::start_loopback",
-            "FrameEngine::profiler_snapshot",
-            "AxServer::handle_line",
-            "forma/inspect_tree (since_gen)",
-            "forma/query_telemetry"
+            "CreateNamedPipeW",
+            "ConnectNamedPipe",
+            "DisconnectNamedPipe",
+            "CreateFileW",
+            "NamedPipeListener",
+            "NamedPipeStream",
+            "LiveAxBridge::from_config",
+            "AuditJournal",
+            "forma_cli::bench::check_thresholds"
           ],
           "gaps": [
-            "No CI job runs `apps/forma-inspect` tests or builds on `windows-latest` (`ci.yml:273` is Linux-only).",
-            "`forma_inspect_e2e.rs:396-412` fails under `--no-default-features` due to missing `#[cfg(feature = \"mcp\")]` guard against `log_pane.rs:55-64` stub.",
-            "`overlay_pane.rs:141-151` paints APCA overlay unconditionally with `APCA_PASS_RGBA` green; preview card (`:53-70`) renders caption text rather than an embedded frame bitmap."
-          ]
+            "live_ax_attach_e2e.rs probes pipe:// MCP attach on Windows, but lacks any live UI Automation (IRawElementProviderSimple / UiaReturnRawElementProvider) E2E test — asymmetric vs Linux AT-SPI2 and macOS NSAccessibility.",
+            "bench::resident_bytes and peak_resident_bytes return None on non-Linux (bench.rs:208,233-239), so peak RSS gates are unenforced on Windows.",
+            "measure_variable_window_run ignores config.gpu (bench.rs:310-358) and bench-gate runs only on ubuntu-latest."
+          ],
+          "verdict_notes": "Real Win32 named-pipe server/client + Bearer auth + governance smoke verified on windows-latest; lacks live UIA probe and RSS perf gating."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": [
-            "apps/forma-inspect/src/self_ax.rs:45-120",
-            "apps/forma-inspect/src/main.rs:632-641,904,1273",
-            "apps/forma-inspect/src/ui/overlay_pane.rs:53-70,129-156",
-            "apps/forma-inspect/src/ui/log_pane.rs:55-64",
-            "apps/forma-inspect/src/domain/session.rs:187,214",
-            "apps/forma-inspect/tests/forma_inspect_e2e.rs:86,378-418,593-732,737-836",
-            "crates/forma-ax/src/overlay.rs:10-165",
-            "crates/forma-ax/src/use_cases/capture.rs:175-195",
-            "crates/forma-ax/src/use_cases/query.rs:40-140,564-575",
-            ".github/workflows/ci.yml:273,290"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-ax/src/live.rs:213-238",
+            "crates/forma-ax/src/live.rs:35-55",
+            "crates/forma-cli/src/inspect.rs:204-320",
+            "crates/forma-cli/src/mcp_serve.rs:1-60",
+            "crates/forma-cli/src/bench.rs:149-239",
+            "crates/forma-cli/src/size_report.rs:1-60",
+            "crates/forma-cli/tests/live_ax_attach_e2e.rs:380-845",
+            "apps/forma-inspect/src/main.rs:1-60",
+            "scripts/e2e-governance-smoke.sh:1-40",
+            ".github/workflows/platform-matrix.yml:198-222",
+            ".github/workflows/ci.yml:544-585"
           ],
           "native_api_symbols": [
-            "SelfAxHost::start_loopback",
+            "AtSpiDbusBridge::connect_from_env",
+            "org.a11y.atspi.Accessible.GetChildren",
+            "org.a11y.atspi.Accessible.GetRole",
+            "org.a11y.atspi.Accessible.GetRelationSet",
+            "org.a11y.atspi.Action.DoAction",
+            "dbus-run-session",
             "LiveAxBridge::from_config",
-            "FrameEngine::profiler_snapshot",
-            "forma_ax::overlay::paint_voronoi_overlay",
-            "forma_ax::overlay::paint_focus_order_overlay",
-            "forma_ax::overlay::paint_ax_tags_overlay",
-            "forma/inspect_tree (since_gen)",
-            "forma/query_telemetry",
-            "cargo test --manifest-path apps/forma-inspect/Cargo.toml"
+            "validate_unix_socket_mode",
+            "AuditJournal",
+            "peak_resident_bytes"
           ],
           "gaps": [
-            "`forma_inspect_e2e.rs:396-412` breaks under `--no-default-features` because `log_pane.rs:55-64` stubs `validate_a2ui_jsonl`; `ci.yml:273` tests default features only.",
-            "`overlay_pane.rs:141-151` (`render_overlay_buffer`, called at `main.rs:904`) paints every hit rect with hardcoded `APCA_PASS_RGBA` instead of calling contrast sampling (`crates/forma-ax/src/use_cases/capture.rs:175`).",
-            "`Captured Frame Preview` card (`overlay_pane.rs:53-70`) renders summary caption text rather than an inline captured image buffer."
-          ]
+            "measure_variable_window_run ignores config.gpu and returns 'headless-state-machine' (bench.rs:310-358).",
+            "forma size-report only checks 3 default desktop binaries + 2 font files (size_report.rs:19-24); WASM and OHOS budgets live in separate shell scripts."
+          ],
+          "verdict_notes": "Most complete inspector/MCP/probe stack: live AT-SPI2 D-Bus action & relation E2E with orphan daemon check, Unix/TCP/SSE 30 Hz cap, governance 3-leg hash-chain smoke, standalone forma-inspect app, and release bench-gate asserting positive Linux VmHWM peak RSS."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": [
-            "apps/forma-inspect/src/self_ax.rs:45-120",
-            "apps/forma-inspect/src/ui/overlay_pane.rs:53-70,129-156",
-            "apps/forma-inspect/src/ui/log_pane.rs:55-64",
-            "apps/forma-inspect/tests/forma_inspect_e2e.rs:396-412,593-732,737-836",
-            "scripts/check-release.sh:423-425"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-ax/src/live.rs:213-238",
+            "crates/forma-cli/src/inspect.rs:204-320",
+            "crates/forma-cli/src/bench.rs:208-239",
+            "crates/forma-cli/tests/live_ax_attach_e2e.rs:846-949",
+            "scripts/e2e-governance-smoke.sh:1-40",
+            ".github/workflows/platform-matrix.yml:392-403"
           ],
           "native_api_symbols": [
-            "SelfAxHost::start_loopback",
-            "FrameEngine::profiler_snapshot",
-            "AxServer::handle_line",
-            "forma/inspect_tree (since_gen)",
-            "forma/query_telemetry"
+            "MainThreadMarker::new",
+            "MacSurface::query_ns_accessibility_tree",
+            "MacSurface::perform_ns_accessibility_press",
+            "ax_probe_voiceover_and_parent_cycle",
+            "LiveAxBridge::from_config",
+            "validate_unix_socket_mode",
+            "AuditJournal"
           ],
           "gaps": [
-            "No CI job executes `apps/forma-inspect` tests on `macos-latest` (`scripts/check-release.sh` is opt-in only).",
-            "Shares `--no-default-features` test failure (`forma_inspect_e2e.rs:396-412`), hardcoded `APCA_PASS_RGBA` overlay (`overlay_pane.rs:141-151`), and text-only preview card."
-          ]
+            "bench::resident_bytes and peak_resident_bytes return None on macOS (bench.rs:208,233-239); bench-gate runs only on ubuntu-latest.",
+            "No macOS GPU bench-gate."
+          ],
+          "verdict_notes": "Real main-thread (harness = false) NSAccessibility tree + press action + VoiceOver/parent-cycle probe plus TCP/Unix MCP attach and 3-leg governance smoke run on macos-latest."
         },
         "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
-          "native_api_symbols": [],
-          "gaps": ["No HarmonyOS-PC build, packaging, or CI test for `forma-inspect`."]
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/ohos_intents.rs:1-60",
+            "scripts/build-ohos-host.sh:249-255",
+            "scripts/test-ohos-hap.sh:1590-1648",
+            ".github/workflows/platform-matrix.yml:915-922"
+          ],
+          "native_api_symbols": [
+            "hilog",
+            "DLSYM_SUMMARY",
+            "FORMA_TEST_RESULT",
+            "export-ohos-intents"
+          ],
+          "gaps": [
+            "No LiveAxBridge attach or forma-inspect target endpoint for OHOS-PC.",
+            "build-ohos-host.sh (2.5 MB stripped .so gate) and test-ohos-hap.sh (MIN_PASSED=26, ok=5/5 dlsym) are unexecuted on hosted CI (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Static intent exporter and HILOG verification script exist, but zero live MCP/Inspector/perf probes run on HarmonyOS-PC in CI."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
-          "native_api_symbols": [],
-          "gaps": ["No HarmonyOS-Mobile build, packaging, or CI test for `forma-inspect`."]
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/ohos_intents.rs:1-60",
+            "scripts/build-ohos-host.sh:249-255",
+            "scripts/test-ohos-hap.sh:1590-1648",
+            ".github/workflows/platform-matrix.yml:814-821"
+          ],
+          "native_api_symbols": [
+            "hilog",
+            "DLSYM_SUMMARY",
+            "FORMA_TEST_RESULT",
+            "export-ohos-intents"
+          ],
+          "gaps": [
+            "No LiveAxBridge attach or forma-inspect target endpoint for OHOS-Mobile.",
+            "build-ohos-host.sh and test-ohos-hap.sh are unexecuted on hosted CI (hardware-gated-exit2)."
+          ],
+          "verdict_notes": "Same script-level probe design as PC under separate bundle com.forma.ohostest.mobile / port 10002; zero hosted CI execution."
         },
         "Web": {
-          "level": "L0",
-          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
-          "native_api_symbols": [],
-          "gaps": ["Native desktop binary only; no WASM/browser inspector build."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "scripts/check-web-e2e.sh:15-17",
+            "scripts/check-web-e2e.sh:475-599",
+            "tests/e2e/e2e.mjs:1-60",
+            ".github/workflows/ci.yml:395-470"
+          ],
+          "native_api_symbols": [
+            "window.__forma.debug_worker_status",
+            "window.__forma.debug_worker_smoke",
+            "window.__forma.debug_stats",
+            "window.__forma.debug_present_stats",
+            "window.formaLoadFont",
+            "Runtime.evaluate"
+          ],
+          "gaps": [
+            "No LiveAxBridge or forma-inspect MCP attach endpoint for live browser tabs.",
+            "No continuous frame-budget / memory heap probe in e2e.mjs (size report covers WASM bytes only)."
+          ],
+          "verdict_notes": "Real Chrome CDP probes verify worker COOP/COEP SharedArrayBuffer, font origin hardening, zero spurious rebuilds, console/page/HTTP cleanliness, and dual gzip-9 WASM size JSON budgets."
         },
         "Android": {
-          "level": "L0",
-          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
-          "native_api_symbols": [],
-          "gaps": ["No Android build or remote inspector test runner."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "scripts/check-android-run.sh:8-13",
+            "scripts/check-android-run.sh:91-141",
+            "scripts/check-android-run.sh:165-250",
+            ".github/workflows/platform-matrix.yml:685-693"
+          ],
+          "native_api_symbols": [
+            "adb shell input tap",
+            "adb logcat -d -s FORMA_E2E:I",
+            "adb exec-out screencap -p",
+            "llvm-readelf",
+            "zipalign -P 16"
+          ],
+          "gaps": [
+            "No LiveAxBridge / forma-inspect live MCP attach over adb forward.",
+            "No automated frame-latency/RSS perf gate on emulator (only APK < 7 MB and 16 KiB PT_LOAD checks)."
+          ],
+          "verdict_notes": "Emulator E2E produces ax-tree.json, logcat.txt, elf-pt-load.txt, taps.txt, screenshots, and enforces 16 KiB PT_LOAD + <7 MB APK budget."
         },
         "iOS": {
-          "level": "L0",
-          "evidence": ["apps/forma-inspect/Cargo.toml:1-46"],
-          "native_api_symbols": [],
-          "gaps": ["No iOS build or remote inspector test runner."]
+          "level": "L1",
+          "evidence_file_lines": [
+            "scripts/check-ios-sim.sh:293-331",
+            ".github/workflows/platform-matrix.yml:760-766"
+          ],
+          "native_api_symbols": [
+            "xcrun simctl spawn",
+            "FormaUIKitSimProbe",
+            "FORMA_IOS_UIKIT_SIM_PROBE PASS"
+          ],
+          "gaps": [
+            "No LiveAxBridge / forma-inspect attach endpoint, no ax-tree dump, no screenshot/screencap probe, and no RSS/frame-latency gate on Simulator."
+          ],
+          "verdict_notes": "Simulator probe verifies marker text via xcrun simctl spawn, but lacks structured accessibility, MCP, or perf probing."
         }
       }
     },
     {
       "id": "T5-03",
-      "title": "Golden Pixel Regression Matrix (forma capture --check --backends cpu,gpu,web & tests/goldens/)",
-      "cross_ref_tags": ["gpu_backend_fallback_rendergraph", "devex_hotreload_inspector_ci"],
-      "summary": "`forma capture` implements real PNG/RGBA metrics (`MAX_CHANNEL_DIFF_LIMIT = 2`, `MIN_SSIM_THRESHOLD = 0.995`), `vello_cpu`, `wgpu`/`vello` GPU readback, Chrome CDP Web capture, atomic `--update` refusal, and honest `sim` `runner-pending`. Crucially, it performs per-backend self-regression ONLY (never diffs `cpu` vs `gpu` vs `web` pixels), and all 7 baselines in `tests/goldens/manifest.json` originate from `macos-aarch64` with no per-platform baselines or Metal-vs-WARP/Lavapipe AA tolerance.",
-      "platform_matrix": {
+      "title": "Cross-Platform Parity Tests, arch-lint, codegen-ir --check{,-widget-catalog} & matrix-dlp",
+      "cross_ref_tags": ["devex_hotreload_inspector_ci"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:41,43,50,213-243,877-914,916-1028,1314-1373",
-            "tests/goldens/manifest.json:6,15,24,33,42,51,60",
-            ".github/workflows/platform-matrix.yml:69"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/arch_lint.rs:11-69",
+            "crates/forma-cli/src/arch_lint.rs:152-186",
+            "crates/forma-cli/src/codegen_ir.rs:254-305",
+            "crates/forma-cli/src/codegen_ir.rs:2820-2995",
+            "crates/forma-cli/src/test_cmd.rs:25-39",
+            "tests/parity/Cargo.toml:1-26",
+            "tests/parity/tests/parity.rs:1-40",
+            ".github/workflows/ci.yml:45-70"
           ],
           "native_api_symbols": [
-            "forma capture --check --backends cpu,gpu",
-            "CpuBackend",
-            "GpuBackend (DX12 WARP)",
-            "compute_pixel_metrics",
-            "d3d12.dll",
-            "d3d10warp.dll"
+            "run_arch_lint",
+            "run_codegen_ir",
+            "run_check_widget_catalog",
+            "forma_cli::test_cmd::run_test",
+            "cargo metadata --format-version 1 --no-deps"
           ],
           "gaps": [
-            "Per-backend self-regression only (`capture.rs:1314-1373`); `cpu` pixels are never compared against `gpu` pixels.",
-            "DX12 WARP output is compared against `macos-aarch64` Metal baselines (`manifest.json:33,42,51`) with strict diff<=2 / SSIM>=0.995 and no Metal-vs-WARP AA tolerance.",
-            "Not run in PR-blocking `ci.yml` gates (only `platform-matrix.yml` nightly/release PRs)."
-          ]
+            "tests/parity executes headless CpuBackend + unit state checks rather than native DX12/Win32 rendering parity."
+          ],
+          "verdict_notes": "All 4 conformance gates (tests/parity via cargo test --workspace, arch-lint, codegen-ir --check{,-widget-catalog}, test --matrix-dlp) run on windows-latest in ci.yml."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:41,43,50,213-243,877-914,916-1028,1314-1373",
-            "tests/goldens/manifest.json:6,15,24,33,42,51,60",
-            ".github/workflows/platform-matrix.yml:177,207-265"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/arch_lint.rs:11-69",
+            "crates/forma-cli/src/arch_lint.rs:152-186",
+            "crates/forma-cli/src/arch_lint.rs:512-526",
+            "crates/forma-cli/src/codegen_ir.rs:254-305",
+            "crates/forma-cli/src/codegen_ir.rs:2820-2995",
+            "crates/forma-cli/src/test_cmd.rs:25-39",
+            "tests/parity/tests/idle_harvest_matrix.rs:1-45",
+            ".github/workflows/ci.yml:45-96"
           ],
           "native_api_symbols": [
-            "forma capture --check --backends cpu,gpu",
-            "CpuBackend",
-            "GpuBackend (Vulkan Lavapipe)",
-            "compute_pixel_metrics",
-            "mesa-vulkan-drivers (lvp)"
+            "run_arch_lint",
+            "run_codegen_ir",
+            "run_check_widget_catalog",
+            "forma_cli::test_cmd::run_test",
+            "reproducible-build.sh"
           ],
           "gaps": [
-            "Per-backend self-regression only; never diffs `cpu` vs `gpu` pixels.",
-            "Lavapipe Vulkan output is compared against `macos-aarch64` Metal baselines with no Metal-vs-Lavapipe AA tolerance or per-platform baselines.",
-            "`linux-x11` job runs no golden check; `ci.yml` PR-blocking gates omit `forma capture --check`."
-          ]
+            "is_unsafe_exempt allows unsafe in <os>/ffi.rs, gpu_window.rs, examples/android-e2e/src/, and bindings/forma-ohos-napi/src/capi.rs (arch_lint.rs:512-518); tests/parity itself is headless host-only."
+          ],
+          "verdict_notes": "Runs full workspace parity, arch-lint (11 core + 9 outer + 6 standalone manifests), codegen-ir (79/79 widgets), matrix-dlp (84 runs), kernel LOC <= 15000, uniffi isolation, and double-run reproducible-build.sh on ubuntu-latest."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:41,43,50,213-243,877-914,916-1028,1181-1285,1314-1373",
-            "tests/goldens/manifest.json:6,15,24,33,42,51,60",
-            ".github/workflows/platform-matrix.yml:294"
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/arch_lint.rs:152-186",
+            "crates/forma-cli/src/codegen_ir.rs:740",
+            "crates/forma-cli/src/codegen_ir.rs:2966",
+            "crates/forma-cli/src/test_cmd.rs:25-39",
+            ".github/workflows/ci.yml:45-70",
+            ".github/workflows/platform-matrix.yml:389-390"
           ],
           "native_api_symbols": [
-            "forma capture --check --backends cpu,gpu",
-            "CpuBackend",
-            "GpuBackend (Metal)",
-            "compute_pixel_metrics",
-            "decode_png",
-            "encode_png"
+            "run_arch_lint",
+            "run_codegen_ir",
+            "run_check_widget_catalog",
+            "forma_cli::test_cmd::run_test"
           ],
           "gaps": [
-            "Per-backend self-regression only; `cpu` and `gpu` baselines are never cross-compared against each other.",
-            "Runs in `platform-matrix.yml` nightly/release PRs only, not PR-blocking `ci.yml` gates."
-          ]
+            "tests/parity executes headless CpuBackend rather than Metal GPU surface parity."
+          ],
+          "verdict_notes": "Verified live at HEAD on macOS: arch-lint clean (11 crates, 0 violations), codegen-ir --check OK, codegen-ir --check-widget-catalog OK (79/79 aligned, 0 stubs), test --matrix-dlp OK (84 runs across 7 DLPs, 0 violations)."
         },
         "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": ["crates/forma-cli/src/capture.rs:48,1240-1241"],
-          "native_api_symbols": [],
-          "gaps": ["No HarmonyOS-PC golden baseline, screenshot capture, or regression runner."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/test_cmd.rs:34-35",
+            "tests/parity/tests/idle_harvest_matrix.rs:161",
+            "crates/forma-cli/src/arch_lint.rs:119-126"
+          ],
+          "native_api_symbols": [
+            "HarmonyFormFactor::Pc2In1",
+            "classify_device_type",
+            "DEFAULT_MATRIX_DLPS"
+          ],
+          "gaps": [
+            "Parity and harmonyos-pc DLP tests run solely on host OSes (Linux/macOS/Windows), never inside an OHOS-PC HAP/ArkTS host.",
+            "bindings/forma-ohos-napi/src/capi.rs is explicitly exempted from unsafe ban (arch_lint.rs:518) and only host-tested in ci.yml."
+          ],
+          "verdict_notes": "Separate harmonyos-pc DLP and Pc2In1 form-factor conformance assertions pass on host CI; no on-target OHOS-PC execution."
         },
         "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": ["crates/forma-cli/src/capture.rs:48,1240-1241"],
-          "native_api_symbols": [],
-          "gaps": ["No HarmonyOS-Mobile golden baseline, screenshot capture, or regression runner."]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/test_cmd.rs:34-35",
+            "tests/parity/tests/idle_harvest_matrix.rs:155",
+            "crates/forma-cli/src/arch_lint.rs:119-126"
+          ],
+          "native_api_symbols": [
+            "HarmonyFormFactor::Mobile",
+            "classify_device_type",
+            "DEFAULT_MATRIX_DLPS"
+          ],
+          "gaps": [
+            "Parity and harmonyos-mobile DLP tests run solely on host OSes, never inside an OHOS-Mobile HAP/ArkTS host."
+          ],
+          "verdict_notes": "Separate harmonyos-mobile DLP and Mobile form-factor conformance assertions pass on host CI; no on-target OHOS-Mobile execution."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:52,1314-1373,2031-2315",
-            "tests/goldens/manifest.json:60",
-            ".github/workflows/platform-matrix.yml:417"
+          "evidence_file_lines": [
+            "packages/forma-ts/package.json:7-9",
+            "crates/forma-cli/src/codegen_ir.rs:29-33",
+            "crates/forma-cli/src/codegen_ir.rs:2820-2995",
+            ".github/workflows/ci.yml:189-191",
+            "scripts/check-web-e2e.sh:623"
           ],
           "native_api_symbols": [
-            "forma capture --check --backends cpu,gpu,web",
-            "Page.captureScreenshot (CDP)",
-            "Emulation.setDeviceMetricsOverride",
-            "SwiftShader WebGL2/WebGPU"
+            "run_codegen_ir",
+            "run_check_widget_catalog",
+            "node --test tests/*.test.mjs"
           ],
           "gaps": [
-            "`web/workbench-default` (1120x700) is a different scene from `cpu`/`gpu` (320x240) and is self-regressed only against a `macos-aarch64` baseline.",
-            "No Canvas2d fallback golden baseline and no WebGPU vs `vello_cpu`/`vello_gpu` cross-backend diff."
-          ]
+            "forma-ts parity tests execute in Node (ci.yml:189-191) and generated_ir.js is checked against Rust, but tests/parity Rust↔JS pixel parity runs on native QuickJS, not wasm32 Chrome.",
+            "web-adaptive DLP is opt-in (test_cmd.rs:51) rather than in DEFAULT_MATRIX_DLPS."
+          ],
+          "verdict_notes": "Single-source-of-truth IR/widget-catalog parity holds strictly (79/79), and node --test runs in CI; browser-level Rust↔TS parity is not executed."
         },
         "Android": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:1240-1241,2606-2628",
-            "scripts/check-android-run.sh:215-248"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/test_cmd.rs:33",
+            "tests/parity/tests/idle_harvest_matrix.rs:1-45",
+            "crates/forma-cli/src/arch_lint.rs:516"
           ],
           "native_api_symbols": [
-            "adb exec-out screencap -p",
-            "forma capture --backends sim (runner-pending)"
+            "AndroidEnvironmentEvent",
+            "DEFAULT_MATRIX_DLPS",
+            "forma_cli::test_cmd::run_test"
           ],
           "gaps": [
-            "`forma capture --backends sim` returns `runner-pending` (`EXIT_GATE`); `check-android-run.sh` saves screenshots without pixel diffing and has no CI runner."
-          ]
+            "tests/parity and android-m3-expressive matrix-dlp run on host OSes rather than inside Android emulator; examples/android-e2e/src/ is unsafe-exempt (arch_lint.rs:516)."
+          ],
+          "verdict_notes": "Host-side contract/DLP parity passes cleanly; no on-emulator parity suite."
         },
         "iOS": {
-          "level": "L1",
-          "evidence": [
-            "crates/forma-cli/src/capture.rs:1240-1241,2606-2628",
-            "scripts/check-ios-sim.sh:290-339"
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/test_cmd.rs:30",
+            "tests/parity/tests/idle_harvest_matrix.rs:1-45",
+            "examples/forma-ios-host/Package.swift:6-9",
+            "examples/forma-ios-host/Package.swift:38-41"
           ],
           "native_api_symbols": [
-            "forma capture --backends sim (runner-pending)"
+            "IosEnvironmentEvent",
+            "DEFAULT_MATRIX_DLPS",
+            "swift test"
           ],
           "gaps": [
-            "`forma capture --backends sim` returns `runner-pending`; `check-ios-sim.sh` captures and diffs no golden screenshots."
-          ]
+            "tests/parity and apple-hig-ios matrix-dlp run on host OSes rather than inside iOS Simulator."
+          ],
+          "verdict_notes": "Host-side contract/DLP parity passes cleanly; no on-simulator parity suite."
         }
       }
     },
     {
       "id": "T5-04",
-      "title": "3-Leg Governance Smoke (e2e-governance-smoke.sh), live_ax_attach_e2e & Semantic Tree AI Verification",
-      "cross_ref_tags": ["a11y_semantic_tree_ai", "devex_hotreload_inspector_ci"],
-      "summary": "Real 3-leg MCP governance smoke (`e2e-governance-smoke.sh`: Leg A stdio sandbox + hash chain, Leg B HTTP Bearer 401 + live SSE `semantics_diff` + hash chain, Leg C `governance_e2e` HITL single-use ticket/replay reject/A2UI sandbox/30 Hz SSE), `live_ax_attach_e2e` (TCP/Unix/Windows named pipe), and PR-blocking `forma test --matrix-dlp` (7 DLPs × 2 schemes × 3 scales × 2 viewports, EI-01..08 & APCA). Windows smoke relies on brittle POSIX `/tmp/...` paths and omits `.exe`.",
-      "platform_matrix": {
+      "title": "Pixel Regression Golden Infrastructure (manifest.json v2 fail-closed verifier, 5 runnable targets / 4 OS families)",
+      "cross_ref_tags": ["devex_hotreload_inspector_ci", "gpu_backend_fallback_rendergraph"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            "scripts/e2e-governance-smoke.sh:16-17,30,35-190,196-349,304,354",
-            "crates/forma-cli/tests/live_ax_attach_e2e.rs:82-84,180-431",
-            "crates/forma-ax/tests/governance_e2e.rs:64-287",
-            ".github/workflows/ci.yml:65,73",
-            ".github/workflows/platform-matrix.yml:75,78"
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:765-777",
+            "crates/forma-cli/src/capture.rs:64-72",
+            "crates/forma-cli/src/capture.rs:1446-1580",
+            "crates/forma-cli/src/capture.rs:1649-1675",
+            "crates/forma-cli/src/capture.rs:1875-1914",
+            "crates/forma-cli/src/capture.rs:2190-2314",
+            ".github/workflows/platform-matrix.yml:73-77"
           ],
           "native_api_symbols": [
-            "forma mcp serve --transport stdio|http",
-            "forma test --matrix-dlp",
-            "\\\\.\\pipe\\forma-ax-e2e-*",
-            "HitlLedger::confirm",
-            "AuditJournal::open",
-            "verify_dir"
+            "KNOWN_PLATFORMS",
+            "render_gpu_scenes",
+            "forma_render::gpu::GpuBackend",
+            "run_capture_backends",
+            "verify_frame_against_png",
+            "is_valid_sha256_hex"
           ],
           "gaps": [
-            "`scripts/e2e-governance-smoke.sh:16-17,30` hardcodes POSIX `/tmp/forma-governance-*.XXXXXX` and omits `.exe` suffix on `FORMA_BIN`, relying on MSYS2/Git Bash translation on `windows-latest`.",
-            "No live OS accessibility (`IRawElementProviderSimple` / Narrator) E2E test in CI."
-          ]
+            "0/12 windows-x64 golden baselines captured (all 12 PENDING-CI-REMOTE); verified live at HEAD that capture --check --backends cpu,gpu --platform windows-x64 fails closed with pending-ci-remote and exit code 1.",
+            "load_manifest_for_check (:1875-1913) still accepts schema_version 1 and missing manifest falls back to unhashed PNG comparison (:2306-2312).",
+            "write_file_atomic (:1649-1673) uses .tmp.{pid} (not thread-unique)."
+          ],
+          "verdict_notes": "Fail-closed v2 manifest verifier and DX12 WARP GPU capture pipeline are wired; awaits initial update_goldens baseline capture on windows-latest."
         },
         "Linux": {
-          "level": "L3",
-          "evidence": [
-            "scripts/e2e-governance-smoke.sh:35-190,196-349,354",
-            "crates/forma-ax/tests/governance_e2e.rs:64-287",
-            "crates/forma-cli/tests/live_ax_attach_e2e.rs:180-431",
-            "crates/forma-cli/src/test_cmd.rs:155-185",
-            "crates/forma-platform/src/linux/atspi_dbus.rs:45-47",
-            ".github/workflows/ci.yml:45,65,73",
-            ".github/workflows/platform-matrix.yml:172,180,238"
+          "level": "L2",
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:736-749",
+            "tests/goldens/manifest.json:773-777",
+            "crates/forma-cli/src/capture.rs:64-72",
+            "crates/forma-cli/src/capture.rs:1446-1580",
+            "crates/forma-cli/src/capture.rs:1916-2025",
+            "crates/forma-cli/src/capture.rs:2190-2314",
+            ".github/workflows/platform-matrix.yml:224-228",
+            ".github/workflows/platform-matrix.yml:306-310"
           ],
           "native_api_symbols": [
-            "forma mcp serve --transport stdio|http",
-            "forma test --matrix-dlp",
-            "LiveAxBridge::from_config",
-            "HitlLedger::confirm",
-            "A2uiCompiler::compile_jsonl_at",
-            "AuditJournal::open",
-            "org.a11y.atspi.Accessible",
-            "org.a11y.atspi.Action",
-            "org.a11y.atspi.Component"
+            "KNOWN_PLATFORMS",
+            "render_gpu_scenes",
+            "forma_render::gpu::GpuBackend",
+            "run_capture_backends",
+            "verify_frame_against_png",
+            "validate_relative_golden_path"
           ],
           "gaps": [
-            "MCP governance, HITL, A2UI, SSE, and `matrix-dlp` suites are genuine PR-blocking E2E tests, though `atspi_dbus` runs unit tests only (no live `at-spi2-bus`/Orca screen-reader daemon E2E in CI)."
-          ]
+            "0/12 linux-wayland and 0/12 linux-x11 baselines verified (all 24 PENDING-CI-REMOTE); platform-matrix.yml jobs fail closed until update_goldens is run on ubuntu-latest with Lavapipe.",
+            "load_manifest_for_check accepts schema_version 1 or absent manifest fallback (:2306-2312)."
+          ],
+          "verdict_notes": "Both Wayland and X11 targets are modeled separately in KNOWN_PLATFORMS and manifest.json v2 with fail-closed SHA-256 verification and Lavapipe GPU capture; zero verified baselines committed yet."
         },
         "macOS": {
           "level": "L3",
-          "evidence": [
-            "scripts/e2e-governance-smoke.sh:35-190,196-349,354",
-            "crates/forma-ax/tests/governance_e2e.rs:64-287",
-            "crates/forma-cli/tests/live_ax_attach_e2e.rs:180-431",
-            "crates/forma-cli/src/test_cmd.rs:155-185",
-            ".github/workflows/ci.yml:45,65,73",
-            ".github/workflows/platform-matrix.yml:290,297"
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:750-756",
+            "tests/goldens/manifest.json:773-777",
+            "crates/forma-cli/src/capture.rs:1446-1580",
+            "crates/forma-cli/src/capture.rs:1916-2025",
+            "crates/forma-cli/src/capture.rs:3548",
+            "crates/forma-cli/src/capture.rs:3626",
+            "crates/forma-cli/src/capture.rs:3851",
+            ".github/workflows/ci.yml:224-226",
+            ".github/workflows/platform-matrix.yml:395-399"
           ],
           "native_api_symbols": [
-            "forma mcp serve --transport stdio|http",
-            "forma test --matrix-dlp",
-            "LiveAxBridge::from_config",
-            "HitlLedger::confirm",
-            "A2uiCompiler::compile_jsonl_at",
-            "AuditJournal::open",
-            "verify_dir"
+            "forma_render::gpu::GpuBackend",
+            "run_capture_backends",
+            "verify_frame_against_png",
+            "is_valid_sha256_hex",
+            "validate_relative_golden_path",
+            "HdrExtendedLinear"
           ],
           "gaps": [
-            "MCP governance, HITL, A2UI, SSE, and `matrix-dlp` suites are genuine PR-blocking E2E tests; no live VoiceOver / `NSAccessibilityProtocol` E2E test runs in CI."
-          ]
+            "wide_color PNG golden stores 8-bit sRGB projection (FP16 headroom checked separately by GPU test).",
+            "load_manifest_for_check accepts schema_version 1 fallback (:1875-1913, :2306-2312)."
+          ],
+          "verdict_notes": "12/12 macos-aarch64 CPU+GPU Metal baselines verified on disk (all SHA-256 match, 0 orphans); live capture --check --backends cpu,gpu --platform macos-aarch64 returned overall_pass=true (max_channel_diff=0, ssim=1.0)."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            "scripts/test-ohos-hap.sh:1035,1042",
-            ".github/workflows/platform-matrix.yml:711-806"
+          "level": "L0",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/capture.rs:64-72",
+            "tests/goldens/manifest.json:721-772"
           ],
-          "native_api_symbols": [
-            "ime_a11y::tests::ohos_ime_and_a11y_abi_stubs_map_roundtrip",
-            "ime_a11y::tests::a11y_action_codes_match_ndk_api26_and_reject_old_bit_positions"
-          ],
+          "native_api_symbols": [],
           "gaps": [
-            "Only ABI stub/mapping unit tests exist in `PUB_TEST_NAMES`; no live `ArkUI_AccessibilityProvider` or MCP governance smoke, and no CI runner."
-          ]
+            "HarmonyOS-PC is completely absent from KNOWN_PLATFORMS and tests/goldens/manifest.json (not even declared as PENDING-CI-REMOTE).",
+            "No OHOS-PC golden capture or verification backend exists."
+          ],
+          "verdict_notes": "Missing pixel regression golden coverage on HarmonyOS-PC."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            "scripts/test-ohos-hap.sh:1035,1042",
-            ".github/workflows/platform-matrix.yml:616-709"
+          "level": "L0",
+          "evidence_file_lines": [
+            "crates/forma-cli/src/capture.rs:64-72",
+            "tests/goldens/manifest.json:721-772"
           ],
-          "native_api_symbols": [
-            "ime_a11y::tests::ohos_ime_and_a11y_abi_stubs_map_roundtrip",
-            "ime_a11y::tests::a11y_action_codes_match_ndk_api26_and_reject_old_bit_positions"
-          ],
+          "native_api_symbols": [],
           "gaps": [
-            "Only ABI stub/mapping unit tests exist in `PUB_TEST_NAMES`; no live `ArkUI_AccessibilityProvider` or MCP governance smoke, and no CI runner."
-          ]
+            "HarmonyOS-Mobile is completely absent from KNOWN_PLATFORMS and tests/goldens/manifest.json (not even declared as PENDING-CI-REMOTE).",
+            "No OHOS-Mobile golden capture or verification backend exists."
+          ],
+          "verdict_notes": "Missing pixel regression golden coverage on HarmonyOS-Mobile."
         },
         "Web": {
           "level": "L2",
-          "evidence": [
-            "scripts/check-web-e2e.sh:199-215,384-395",
-            "tests/e2e/e2e.mjs:1-160",
-            ".github/workflows/ci.yml:455"
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:757-764",
+            "crates/forma-cli/src/capture.rs:2951-3030",
+            ".github/workflows/platform-matrix.yml:524-528"
           ],
           "native_api_symbols": [
-            "window.__forma.debug_stats",
-            "window.__forma.debug_present_stats",
-            "Runtime.evaluate (CDP)"
+            "capture_web_scenes",
+            "CDP_CAPTURE_SCRIPT",
+            "webgpu",
+            "StaticServer::start"
           ],
           "gaps": [
-            "Checks AX snapshot and interactive state via CDP, but does not run MCP HTTP/SSE governance smoke or browser screen-reader ARIA testing."
-          ]
+            "Only 1 Web golden scene (workbench-default, 1120x700), and its capture_host is macos-aarch64 (manifest.json:759), NOT ubuntu-latest where platform-matrix.yml runs.",
+            "platform-matrix.yml:528 runs --backends cpu,gpu,web --platform linux-wayland, mixing 12 PENDING-CI-REMOTE Linux baselines with Web.",
+            "Linux Chrome CDP capture uses --disable-gpu + SwiftShader ANGLE (capture.rs:2994-2998)."
+          ],
+          "verdict_notes": "1/1 web-chromium/web/workbench-default PNG verified with matching SHA-256 on disk and real headless Chrome CDP capture."
         },
         "Android": {
           "level": "L1",
-          "evidence": [
-            "scripts/check-android-run.sh:262-295",
-            ".github/workflows/platform-matrix.yml:452-566"
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:722-728",
+            "crates/forma-cli/src/capture.rs:2102-2111",
+            ".github/workflows/platform-matrix.yml:669"
           ],
           "native_api_symbols": [
-            "adb logcat -d -s FORMA_E2E:I (e2e_ax_json)"
+            "CaptureBackend::Sim"
           ],
           "gaps": [
-            "Dumps internal `e2e_ax_json` over logcat rather than testing `AccessibilityNodeProvider`/TalkBack; no CI runner."
-          ]
+            "CaptureBackend::Sim always returns status='runner-pending' and fails with exit code 1 (capture.rs:2102-2111).",
+            "Manifest metadata drift: manifest.json:723 declares android-emu arch='x86_64' while platform-matrix.yml:669 runs arch='arm64-v8a'.",
+            "screencap PNGs in check-android-run.sh are archived as artifacts, not diffed against golden baselines."
+          ],
+          "verdict_notes": "Placeholder PENDING-CI-REMOTE slot only; no automated Android golden comparison."
         },
         "iOS": {
           "level": "L1",
-          "evidence": [
-            "examples/forma-ios-host/Tests/FormaUIKitSimProbe/main.swift:174,387,391",
-            ".github/workflows/platform-matrix.yml:583"
+          "evidence_file_lines": [
+            "tests/goldens/manifest.json:729-735",
+            "crates/forma-cli/src/capture.rs:2102-2111",
+            "scripts/check-ios-sim.sh:10-13"
           ],
           "native_api_symbols": [
-            "FormaUIKitSimProbe"
+            "CaptureBackend::Sim"
           ],
           "gaps": [
-            "No `UIAccessibilityElement`/VoiceOver or MCP governance smoke in `check-ios-sim.sh`."
-          ]
+            "CaptureBackend::Sim always returns status='runner-pending' and fails with exit code 1 (verified live: EXIT=1).",
+            "check-ios-sim.sh:11-12 explicitly notes tests/goldens/sim/ pixel goldens are tracked follow-ups."
+          ],
+          "verdict_notes": "Placeholder PENDING-CI-REMOTE slot only; no automated iOS golden comparison."
         }
       }
     },
     {
       "id": "T5-05",
-      "title": "CI Truthfulness, 8-Platform Matrix, Fork-PR Isolation & Platform Scripts",
+      "title": "CI Real Gates vs build-only vs hardware-gated-exit2 (lsan-gpu.supp, nightly pin, zero continue-on-error, #[ignore] audit)",
       "cross_ref_tags": ["devex_hotreload_inspector_ci", "surface_loss_hal_ffi"],
-      "summary": "Zero `continue-on-error: true` and zero silent `exit 0` skips across all 5 workflow files. `platform-matrix.yml` separates all 8 canonical platforms (9 jobs incl. `linux-wayland` + `linux-x11`, unmerged `harmonyos-mobile` + `harmonyos-pc`), isolates fork PRs off self-hosted hardware runners, exits 2 on unprovisioned runners, and fails `matrix-summary` with `sys.exit(1)`. Concrete gaps remain in `e2e-cron.yml:51` hardcoded `wasm-bindgen 0.2.130`, iOS `--skip-rquickjs`, Android `arm64-v8a`/macOS script defaults, OHOS `passed=26` vs 42 tests and `EntryAbility.js` drift, and untested `linux-portal`.",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": [
-            ".github/workflows/ci.yml:39,42,45,53,57,61,65,69,73,184,196,213,216,219",
-            ".github/workflows/platform-matrix.yml:33-90,69,74,75,78",
-            "crates/forma-platform/tests/win32_clipboard.rs:2,51-78"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:20-245",
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/platform-matrix.yml:42-142",
+            ".github/workflows/platform-matrix.yml:1000-1114"
           ],
           "native_api_symbols": [
-            "windows-latest",
             "d3d12.dll",
             "d3d10warp.dll",
-            "OpenClipboard",
-            "CF_UNICODETEXT",
-            "matrix-summary (sys.exit(1))"
+            "win32_clipboard",
+            "live_ax_attach_e2e",
+            "x86_64-pc-windows-gnu"
           ],
           "gaps": [
-            "`ci.yml:184,219` skips `no_std` and `wasm32` checks on Windows; `standalone-workspaces` runs Linux-only.",
-            "DX12 WARP VM only; no physical Windows GPU hardware CI.",
-            "`e2e-governance-smoke.sh:16-17,30` POSIX paths and missing `.exe` suffix."
-          ]
+            "2 real-test jobs + 1 build-only cross-check; no Miri, ASan/LSan, or bench-gate on Windows.",
+            "platform-matrix.yml windows golden check fails closed on 12 PENDING-CI-REMOTE entries; dev_reload_fuic test uses UnixSocket (incompatible with Windows)."
+          ],
+          "verdict_notes": "Zero continue-on-error; real DX12 WARP DLL check + GPU tests + clipboard + pipe:// attach + governance smoke run on windows-latest."
         },
         "Linux": {
           "level": "L3",
-          "evidence": [
-            ".github/workflows/ci.yml:39-221,116-156,262-380,458-503",
-            ".github/workflows/platform-matrix.yml:167,172,177,180,235,238,914",
-            ".github/workflows/branch-flow.yml:19-36",
-            "crates/forma-platform/src/linux/wayland/tests.rs:1519-1535",
-            "crates/forma-platform/src/linux/x11/tests.rs:1324-1340",
-            "scripts/cross-check.sh:85-106"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:20-245",
+            ".github/workflows/ci.yml:265-393",
+            ".github/workflows/ci.yml:472-585",
+            ".github/workflows/platform-matrix.yml:144-363",
+            "scripts/lsan-gpu.supp:1-7",
+            "crates/forma-platform/src/linux/wayland/hybrid.rs:1097",
+            "crates/forma-platform/src/linux/wayland/tests.rs:1525",
+            "crates/forma-platform/src/linux/x11/tests.rs:1669",
+            "crates/forma-platform/src/linux/x11/tests.rs:2286"
           ],
           "native_api_symbols": [
-            "weston --backend=headless-backend.so",
+            "nightly-2026-10-15",
+            "-Zmiri-strict-provenance",
+            "-Z sanitizer=address",
+            "lsan-gpu.supp",
             "wayland_scene_direct_accepts_surface_with_zero_shm_writes",
-            "xvfb-run -a",
             "x11_live_xvfb_smoke",
-            "libgtk-4-dev",
-            "mesa-vulkan-drivers (lvp)",
-            "matrix-summary (sys.exit(1))"
+            "weston",
+            "xvfb-run"
           ],
           "gaps": [
-            "`linux-portal` feature is default-off and never compiled/tested in `.github/` or `scripts/`.",
-            "`scripts/cross-check.sh:101-104` prints `SKIP` and exits 0 if `podman` is absent (mitigated by native `ci.yml:150-156`).",
-            "Software compositors/Lavapipe only; no physical GPU/fbdev hardware CI."
-          ]
+            "2 real compositor #[ignore] tests are orphaned (never invoked in CI or scripts): wayland_weston_subsurface_mount_position_z_order_destroy (wayland/hybrid.rs:1097) and x11_hybrid_shape_live_xvfb (x11/tests.rs:2286).",
+            "ci.yml:276 passes --allow-skip-podman to scripts/cross-check.sh; nightly jobs (:475,:494) reference dtolnay/rust-toolchain@master (toolchain pinned to nightly-2026-10-15, action ref not SHA-pinned).",
+            "Miri covers forma-kernel only; ASan/LSan covers forma-render & forma-platform only; linux-wayland/linux-x11 goldens remain PENDING-CI-REMOTE."
+          ],
+          "verdict_notes": "6 real-test + 1 asan-lsan + 2 build-only jobs, zero continue-on-error, lsan-gpu.supp strictly 5 driver-only rules enforced by ci.yml:509-524 (CPU ASan/LSan unsuppressed), bench-gate verifies p95 + ttff + Linux VmHWM RSS."
         },
         "macOS": {
           "level": "L3",
-          "evidence": [
-            ".github/workflows/ci.yml:39-80,184,213,216,219,225,229",
-            ".github/workflows/platform-matrix.yml:270-316,290,294,297,914",
-            "crates/forma-platform/tests/macos_ime.rs:2,53,238",
-            "crates/forma-platform/tests/macos_main_thread.rs:560,612,625"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:20-245",
+            ".github/workflows/platform-matrix.yml:365-439",
+            ".github/workflows/platform-matrix.yml:1000-1114"
           ],
           "native_api_symbols": [
-            "macos-latest",
-            "swift test --package-path examples/forma-ios-host",
-            "NSTextInputClient",
-            "NSWindowStyleMask::FullSizeContentView",
-            "build-ios-xcframework.sh --macos-only --debug --stage-ios-host"
+            "wgpu::Backends::METAL",
+            "live_ax_attach_e2e",
+            "swift test",
+            "build-ios-xcframework.sh"
           ],
           "gaps": [
-            "`standalone-workspaces`, `miri`, `asan-lsan`, and `bench-gate` are Linux-only; virtualized `macos-latest` runner only (no physical display rack)."
-          ]
+            "2 real-test jobs; no Miri, ASan/LSan, or bench-gate on macOS."
+          ],
+          "verdict_notes": "Zero continue-on-error; real Metal GPU tests, main-thread NSAccessibility, 12/12 verified goldens, matrix-dlp, and governance smoke run on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L1",
-          "evidence": [
-            ".github/workflows/platform-matrix.yml:711-806,714,718,760,768,806",
-            ".github/workflows/ci.yml:297-345,333",
-            "scripts/build-ohos-host.sh:249-254,267-435",
-            "scripts/test-ohos-hap.sh:1017-1047,1268-1270,1612",
-            "examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:25,51-52,109,141-147",
-            "crates/forma-platform/src/harmonyos/hybrid.rs:279-315"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/ci.yml:278-356",
+            ".github/workflows/platform-matrix.yml:899-998",
+            ".github/workflows/platform-matrix.yml:1000-1114"
           ],
           "native_api_symbols": [
+            "aarch64-unknown-linux-ohos",
             "HAS_OHOS_PC_RUNNER",
-            "runner-pending (exit 2)",
-            "build-ohos-host.sh",
-            "test-ohos-hap.sh",
-            "setFormFactor",
-            "applyPcWindowChrome"
+            "unprovisioned-self-hosted-runner",
+            "fork-pr-isolated"
           ],
           "gaps": [
-            "No OHOS SDK/PC runner in CI (`harmonyos-pc` exits 2 `runner-pending`; `ci.yml:333` only asserts script text & `Cargo.toml` profile statically).",
-            "`build-ohos-host.sh:267-435` inline `EntryAbility.js` omits `isPcDeviceType`, `setFormFactor`, and `applyPcWindowChrome` present in `EntryAbility.ets`.",
-            "`test-ohos-hap.sh:1017-1047,1612` hardcodes `passed=26 failed=0` while `crates/forma-platform/src/harmonyos/` has 42 `#[test]` functions (16 excluded, incl. `hybrid.rs:279`)."
-          ]
+            "0 real-test / 0 e2e jobs on hosted CI: 2 build-only (cross-check.sh lacks OHOS sysroot; standalone-workspaces has PENDING-CI-OHOS-SDK comment at ci.yml:308 and runs host tests + TOML/script guards only) + 1 hardware-gated-exit2 job (MateBook Pro / 2in1 port 10003).",
+            "matrix-summary exits 1 whenever harmonyos-pc emits exit 2 (honest fail-closed, never fakes green)."
+          ],
+          "verdict_notes": "Distinct CI job from HarmonyOS-Mobile with honest exit-2 unprovisioned/fork-isolated guard, but zero real target execution on hosted CI."
         },
         "HarmonyOS-Mobile": {
           "level": "L1",
-          "evidence": [
-            ".github/workflows/platform-matrix.yml:616-709,621,663,671,709",
-            ".github/workflows/ci.yml:297-345,333",
-            "scripts/build-ohos-host.sh:249-254",
-            "scripts/test-ohos-hap.sh:1017-1047,1268-1270,1612",
-            "crates/forma-platform/src/harmonyos/hybrid.rs:305-315"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/ci.yml:278-356",
+            ".github/workflows/platform-matrix.yml:798-897",
+            ".github/workflows/platform-matrix.yml:1000-1114"
           ],
           "native_api_symbols": [
+            "aarch64-unknown-linux-ohos",
             "HAS_OHOS_MOBILE_RUNNER",
-            "runner-pending (exit 2)",
-            "build-ohos-host.sh",
-            "test-ohos-hap.sh"
+            "unprovisioned-self-hosted-runner",
+            "fork-pr-isolated"
           ],
           "gaps": [
-            "No OHOS SDK/mobile runner in CI (`harmonyos-mobile` exits 2 `runner-pending`; `ci.yml:333` only checks `Cargo.toml`/script text statically).",
-            "`test-ohos-hap.sh:1017-1047,1612` hardcodes `passed=26 failed=0` while `crates/forma-platform/src/harmonyos/` has 42 `#[test]` functions (16 excluded, incl. `hybrid.rs:305`)."
-          ]
+            "0 real-test / 0 e2e jobs on hosted CI: 2 build-only (no OHOS SDK/sysroot; PENDING-CI-OHOS-SDK at ci.yml:308) + 1 hardware-gated-exit2 job (Mate 90 Pro port 10002).",
+            "matrix-summary exits 1 whenever harmonyos-mobile emits exit 2."
+          ],
+          "verdict_notes": "Distinct CI job from HarmonyOS-PC with honest exit-2 unprovisioned/fork-isolated guard, but zero real target execution on hosted CI."
         },
         "Web": {
-          "level": "L2",
-          "evidence": [
-            ".github/workflows/ci.yml:162,179,382-455,397,419,427,444,455",
-            ".github/workflows/platform-matrix.yml:352-417,413,417",
-            ".github/workflows/e2e-cron.yml:10,51",
-            "scripts/check-web-e2e.sh:12,126-175,389-390",
-            "Cargo.lock"
+          "level": "L3",
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:233-237",
+            ".github/workflows/ci.yml:395-470",
+            ".github/workflows/e2e-cron.yml:29-95",
+            ".github/workflows/platform-matrix.yml:441-575",
+            "scripts/check-web-e2e.sh:15-17"
           ],
           "native_api_symbols": [
-            "wasm-bindgen-cli (Cargo.lock 0.2.130)",
-            "binaryen version_134.a (SHA-256 verified)",
-            "wasm-opt -O1",
-            "google-chrome --headless=new",
-            "npm --prefix packages/forma-ts test"
+            "wasm-bindgen-cli",
+            "wasm-opt",
+            "binaryen version_134.a",
+            "COOP/COEP",
+            "SharedArrayBuffer",
+            "canvas2d"
           ],
           "gaps": [
-            "`e2e-cron.yml:51` hardcodes `wasm-bindgen-cli --version 0.2.130 --locked` (currently matches `Cargo.lock`, will drift on upgrade) and omits `wasm-opt`/1.2 MiB budget, `formaLoadFont` hardening, and Canvas2d DPR=2 pass.",
-            "Chrome/SwiftShader only; no Firefox or Safari CI."
-          ]
+            "e2e-cron.yml:77 uses --disable-gpu without EXIT trap cleanup for background Chrome/http.server; e2e-cron.yml:95 uses if-no-files-found: ignore for screenshot artifact.",
+            "platform-matrix.yml web-cdp job couples --platform linux-wayland goldens (PENDING-CI-REMOTE) to Web checks."
+          ],
+          "verdict_notes": "3 real e2e-browser jobs + 1 build-only, zero continue-on-error, SHA-256 verified binaryen, dual gzip-9 WASM budgets (1,192,755 B / 1,258,291 B), mandatory Worker COOP/COEP Pass 1b and DPR=2 Canvas2d Pass 2."
         },
         "Android": {
-          "level": "L1",
-          "evidence": [
-            ".github/workflows/ci.yml:233-248",
-            ".github/workflows/platform-matrix.yml:452-566,457,520,528,566",
-            "scripts/check-android.sh:79",
-            "scripts/check-android-run.sh:23,34,48,87-88,93,121,149,310"
+          "level": "L2",
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:247-276",
+            ".github/workflows/platform-matrix.yml:577-745",
+            "scripts/check-android.sh:74-80",
+            "scripts/check-android-run.sh:91-141"
           ],
           "native_api_symbols": [
-            "HAS_ANDROID_RUNNER",
-            "runner-pending (exit 2)",
-            "android-ndk r27c",
-            "pixel7_api35",
-            "arm64-v8a",
-            "zipalign -P 16"
+            "android-emulator-runner@v2",
+            "swiftshader_indirect",
+            "aarch64-linux-android",
+            "NDK r27c",
+            "check-android-run.sh"
           ],
           "gaps": [
-            "`android-ndk-smoke` is build-only; `android-emulator` exits 2 (`runner-pending`) without `HAS_ANDROID_RUNNER=true`.",
-            "`scripts/check-android-run.sh` builds only `arm64-v8a`, hardcodes `pixel7_api35`, defaults `JAVA_HOME` to macOS DevEco Studio JBR (`:23`), and calls macOS `shasum -a 256` (`:310`)."
-          ]
+            "ci.yml android-ndk-smoke (:247-263) and portable-cross-check (:265-276) are build-only; full emulator E2E runs only in platform-matrix.yml (nightly/release PR/dispatch).",
+            "platform-matrix.yml:693 uses if-no-files-found: warn on android evidence upload; fork PRs fall back safely to macos-latest ARM64 HVF."
+          ],
+          "verdict_notes": "1 real e2e-emulator job + 2 build-only, zero continue-on-error, with honest fork-PR isolation and real API 35 arm64-v8a APK execution."
         },
         "iOS": {
           "level": "L2",
-          "evidence": [
-            ".github/workflows/ci.yml:225,229",
-            ".github/workflows/platform-matrix.yml:568-615,583",
-            "scripts/check-ios-sim.sh:32,60,100-101,184-185,290-339",
-            "examples/forma-ios-host/Tests/FormaUIKitSimProbe/main.swift:174,387,391"
+          "evidence_file_lines": [
+            ".github/workflows/ci.yml:239-245",
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/platform-matrix.yml:747-796",
+            "scripts/check-ios-sim.sh:1-332",
+            "scripts/check-ios-rquickjs.sh:64-66"
           ],
           "native_api_symbols": [
+            "xcrun simctl boot",
             "xcrun simctl spawn",
             "aarch64-apple-ios-sim",
-            "CAMetalLayer",
-            "CADisplayLink",
+            "FormaUniffi.xcframework",
             "FormaUIKitSimProbe"
           ],
           "gaps": [
-            "`platform-matrix.yml:583` passes `--skip-rquickjs`, omitting `scripts/check-ios-rquickjs.sh` C/bindgen checks in CI.",
-            "Simulator only; no physical iOS device CI."
-          ]
+            "ci.yml (:239-245) builds/tests only the macOS host slice of FormaUniffi XCFramework (not iOS Simulator); portable-cross-check is build-only.",
+            "check-ios-rquickjs.sh is compile/bindgen-only without in-sim JS evaluation."
+          ],
+          "verdict_notes": "1 real e2e-emulator job (platform-matrix.yml) + 2 build-only, zero continue-on-error, booting real iOS Simulator and executing forma-platform --lib + FormaUIKitSimProbe."
         }
       }
-    },
-    {
-      "id": "T5-06",
-      "title": "Safety, Memory, Reproducibility, Perf Gates (arch-lint, Miri, ASan/LSan, bench-gate) & ignore Hygiene",
-      "cross_ref_tags": ["devex_hotreload_inspector_ci", "gpu_backend_fallback_rendergraph"],
-      "summary": "`arch-lint` enforces the 11-crate DAG, `DEPENDENCY-REGISTRY.md`, and `unsafe_code` exemptions; `codegen-ir` checks FUIC v2 and widget catalog parity; `uniffi` stays absent from root `Cargo.lock` (`count=0`). `miri` (`forma-kernel`), `asan-lsan` (CPU-only), `bench-gate` (release CPU p95<=50 ms), and `reproducible-build.sh` (`forma-kernel`) all run on Linux. Only 4 `#[ignore]` attributes exist repo-wide (2 subprocess helpers, 2 CI-executed display smokes) and 0 production `todo!`/`unimplemented!`.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": [
-            ".github/workflows/ci.yml:53,57,61,69,77",
-            "crates/forma-cli/src/arch_lint.rs:152-260,539,1069-1120",
-            "crates/forma-cli/src/bench.rs:163-171",
-            "scripts/reproducible-build.sh:1-64"
-          ],
-          "native_api_symbols": [
-            "forma arch-lint",
-            "forma codegen-ir --check",
-            "forma codegen-ir --check-widget-catalog",
-            "scripts/reproducible-build.sh forma-kernel"
-          ],
-          "gaps": [
-            "No `miri`, `asan-lsan`, or `bench-gate` runs on Windows; `resident_bytes()` returns `None` outside Linux (`bench.rs:163-171`)."
-          ]
-        },
-        "Linux": {
-          "level": "L3",
-          "evidence": [
-            ".github/workflows/ci.yml:53,57,61,69,77,81,89,458,464,468,474,480,482,483,495,502",
-            "crates/forma-cli/src/arch_lint.rs:11,152-375,539,1069-1120",
-            "crates/forma-cli/src/codegen_ir.rs:723,1716,1835,2033,2037",
-            "crates/forma-cli/src/bench.rs:23,125-146,163-171,206",
-            "crates/forma-cli/tests/dev_reload_e2e.rs:80,607",
-            "crates/forma-platform/src/linux/wayland/tests.rs:1519",
-            "crates/forma-platform/src/linux/x11/tests.rs:1324",
-            "scripts/reproducible-build.sh:1-64"
-          ],
-          "native_api_symbols": [
-            "forma arch-lint",
-            "cargo miri test -p forma-kernel",
-            "-Zmiri-strict-provenance",
-            "-Z sanitizer=address (ASAN_OPTIONS=detect_leaks=1)",
-            "forma bench --check --max-p95-ms 50.0",
-            "/proc/self/smaps_rollup",
-            "uniffi isolation check (Cargo.lock=0)"
-          ],
-          "gaps": [
-            "`ci.yml:464,480` use unpinned `dtolnay/rust-toolchain@nightly`.",
-            "`miri` covers `forma-kernel` only (no FFI/render/runtime); `asan-lsan` intentionally omits `--features gpu` (`ci.yml:482`); `bench-gate` is CPU-only; `reproducible-build.sh` checks `forma-kernel` only."
-          ]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            ".github/workflows/ci.yml:53,57,61,69,77",
-            "crates/forma-cli/src/bench.rs:163-171",
-            "scripts/reproducible-build.sh:1-64",
-            "scripts/check-release.sh:32,423-425"
-          ],
-          "native_api_symbols": [
-            "forma arch-lint",
-            "forma codegen-ir --check",
-            "forma codegen-ir --check-widget-catalog",
-            "scripts/reproducible-build.sh forma-kernel"
-          ],
-          "gaps": [
-            "No `miri`, `asan-lsan`, or `bench-gate` runs on macOS; `resident_bytes()` returns `None` outside Linux; `scripts/check-release.sh` is opt-in only."
-          ]
-        },
-        "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": [
-            ".github/workflows/ci.yml:297-345,333",
-            "scripts/build-ohos-host.sh:249-254"
-          ],
-          "native_api_symbols": ["MAX_OHOS_NAPI_SO_BYTES=2500000 (tomllib static check)"],
-          "gaps": [
-            "Host-only `tomllib` assertion on `Cargo.toml`/script text; real stripped `.so <= 2.5 MB` gate never runs in CI."
-          ]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": [
-            ".github/workflows/ci.yml:297-345,333",
-            "scripts/build-ohos-host.sh:249-254"
-          ],
-          "native_api_symbols": ["MAX_OHOS_NAPI_SO_BYTES=2500000 (tomllib static check)"],
-          "gaps": [
-            "Host-only `tomllib` assertion; real stripped `.so <= 2.5 MB` gate never runs in CI."
-          ]
-        },
-        "Web": {
-          "level": "L2",
-          "evidence": [
-            "scripts/check-web-e2e.sh:12,126-178",
-            ".github/workflows/ci.yml:455"
-          ],
-          "native_api_symbols": [
-            "cargo tree --locked -p forma-shell-web-demo",
-            "wasm-opt -O1",
-            "gzip -9 (MAX_GZ_BYTES=1258291)"
-          ],
-          "gaps": [
-            "Enforces bundle size and forbids `png`/`forma-syntax` in wasm32 graph, but has no WASM perf benchmark or memory-leak gate."
-          ]
-        },
-        "Android": {
-          "level": "L1",
-          "evidence": [
-            "scripts/check-android-run.sh:34,93,136",
-            ".github/workflows/platform-matrix.yml:452-566"
-          ],
-          "native_api_symbols": ["llvm-readelf -lW (16 KiB PT_LOAD)", "MAX_APK_BYTES=7340032"],
-          "gaps": [
-            "ELF 16 KiB alignment and `< 7 MB` APK gates never execute in CI (no self-hosted Android runner); no sanitizer or bench gate."
-          ]
-        },
-        "iOS": {
-          "level": "L1",
-          "evidence": [
-            ".github/workflows/platform-matrix.yml:568-615",
-            "scripts/check-ios-sim.sh:180-339"
-          ],
-          "native_api_symbols": ["scripts/check-ios-sim.sh"],
-          "gaps": [
-            "No iOS binary-size budget, sanitizer, or performance bench gate in CI."
-          ]
-        }
-      }
-    },
-    {
-      "id": "T5-07",
-      "title": "Glyph Atlas Determinism & Subpixel Rendering Verification Coverage",
-      "cross_ref_tags": ["glyph_atlas_subpixel_render", "gpu_backend_fallback_rendergraph"],
-      "summary": "CPU deterministic shelf-packing (`quantize_subpixel_x`, `SUBPIXEL_COLR`, uniform-scale `PushLayer`) is tested by 1 unit test in `glyph_atlas.rs:475-620`, GPU glyph-run encoding and stable font blob IDs are tested by 2 tests in `gpu.rs:2238,2429` across Metal/Lavapipe/WARP, and `capture.rs:50,747-860` checks an ASCII-only `DPR=1` `glyph-atlas` golden scene.",
-      "platform_matrix": {
-        "Windows": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/glyph_atlas.rs:15,90,475-620",
-            "crates/forma-render/src/gpu.rs:2238,2429",
-            "crates/forma-cli/src/capture.rs:50,747-860",
-            "tests/goldens/manifest.json:15,42",
-            ".github/workflows/ci.yml:213",
-            ".github/workflows/platform-matrix.yml:69"
-          ],
-          "native_api_symbols": [
-            "glyph_atlas_packing_is_independent_of_insertion_order",
-            "quantize_subpixel_x",
-            "gpu_backend_encodes_glyph_run_without_path_fallback",
-            "gpu_cached_font_preserves_stable_blob_id_for_atlas_cache",
-            "cargo test -p forma-render --features gpu"
-          ],
-          "gaps": [
-            "Only 1 unit test in `glyph_atlas.rs`; no LRU eviction recovery test, no CJK/RTL/Emoji/variable-font subpixel tests in `glyph-atlas` scene, no fractional HiDPI (`DPR=1.25/1.5/2.0`) golden diff.",
-            "DX12 WARP checked against `macos-aarch64` Metal `glyph-atlas` baseline (`manifest.json:42`) with self-regression only."
-          ]
-        },
-        "Linux": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/glyph_atlas.rs:15,90,475-620",
-            "crates/forma-render/src/gpu.rs:2238,2429",
-            "crates/forma-cli/src/capture.rs:50,747-860",
-            "tests/goldens/manifest.json:15,42",
-            ".github/workflows/ci.yml:213",
-            ".github/workflows/platform-matrix.yml:177"
-          ],
-          "native_api_symbols": [
-            "glyph_atlas_packing_is_independent_of_insertion_order",
-            "quantize_subpixel_x",
-            "gpu_backend_encodes_glyph_run_without_path_fallback",
-            "gpu_cached_font_preserves_stable_blob_id_for_atlas_cache",
-            "cargo test -p forma-render --features gpu"
-          ],
-          "gaps": [
-            "Only 1 unit test in `glyph_atlas.rs`; no LRU eviction, CJK/RTL/Emoji/variable-font, or HiDPI golden tests.",
-            "Lavapipe Vulkan checked against `macos-aarch64` Metal `glyph-atlas` baseline (`manifest.json:42`) with self-regression only."
-          ]
-        },
-        "macOS": {
-          "level": "L2",
-          "evidence": [
-            "crates/forma-render/src/glyph_atlas.rs:15,90,475-620",
-            "crates/forma-render/src/gpu.rs:2238,2429",
-            "crates/forma-cli/src/capture.rs:50,747-860",
-            "tests/goldens/manifest.json:15,42",
-            ".github/workflows/ci.yml:213",
-            ".github/workflows/platform-matrix.yml:294"
-          ],
-          "native_api_symbols": [
-            "glyph_atlas_packing_is_independent_of_insertion_order",
-            "quantize_subpixel_x",
-            "gpu_backend_encodes_glyph_run_without_path_fallback",
-            "gpu_cached_font_preserves_stable_blob_id_for_atlas_cache",
-            "cargo test -p forma-render --features gpu"
-          ],
-          "gaps": [
-            "Only 1 unit test in `glyph_atlas.rs`; `glyph-atlas` golden is ASCII-only `NotoSans-Regular.ttf` at `DPR=1` with no eviction, CJK/RTL/Emoji, or CPU-vs-GPU pixel comparison."
-          ]
-        },
-        "HarmonyOS-PC": {
-          "level": "L0",
-          "evidence": [".github/workflows/platform-matrix.yml:711-806"],
-          "native_api_symbols": [],
-          "gaps": ["No glyph-atlas or subpixel rendering verification test or CI runner."]
-        },
-        "HarmonyOS-Mobile": {
-          "level": "L0",
-          "evidence": [".github/workflows/platform-matrix.yml:616-709"],
-          "native_api_symbols": [],
-          "gaps": ["No glyph-atlas or subpixel rendering verification test or CI runner."]
-        },
-        "Web": {
-          "level": "L1",
-          "evidence": ["scripts/check-web-e2e.sh:389-390"],
-          "native_api_symbols": ["tests/e2e/e2e.mjs (E2E_DPR=2, canvas2d)"],
-          "gaps": ["No `glyph-atlas` golden scene, no WebGPU `subpixel_x` test, and no glyph eviction test."]
-        },
-        "Android": {
-          "level": "L0",
-          "evidence": [".github/workflows/platform-matrix.yml:452-566"],
-          "native_api_symbols": [],
-          "gaps": ["No glyph-atlas or GPU subpixel CI test; emulator runner pending."]
-        },
-        "iOS": {
-          "level": "L0",
-          "evidence": ["scripts/check-ios-sim.sh:290-339"],
-          "native_api_symbols": [],
-          "gaps": ["No glyph-atlas or GPU subpixel test inside `check-ios-sim.sh`."]
-        }
-      }
-    }
-  ],
-  "l3_l4_claims": [
-    {
-      "item_id": "T5-04",
-      "platform": "Linux",
-      "level": "L3",
-      "justification": "PR-blocking 3-leg `e2e-governance-smoke.sh` (stdio + HTTP Bearer 401/SSE + `governance_e2e`), `live_ax_attach_e2e` (TCP + Unix socket), and `matrix-dlp` sweep (`ci.yml:45,65,73`, `platform-matrix.yml:172,180,238`).",
-      "redteam_caveat": "Covers synthetic stories and MCP/AI semantic tree invariants only; `atspi_dbus` runs unit tests without a live `at-spi2-bus`/Orca screen reader."
-    },
-    {
-      "item_id": "T5-04",
-      "platform": "macOS",
-      "level": "L3",
-      "justification": "PR-blocking 3-leg `e2e-governance-smoke.sh`, `live_ax_attach_e2e` (TCP + Unix socket), and `matrix-dlp` sweep (`ci.yml:45,65,73`, `platform-matrix.yml:290,297`).",
-      "redteam_caveat": "No live VoiceOver / `NSAccessibilityProtocol` screen-reader E2E in CI."
-    },
-    {
-      "item_id": "T5-05",
-      "platform": "Linux",
-      "level": "L3",
-      "justification": "Zero `continue-on-error: true` / silent skips across all 5 workflows; honest exit-2 `runner-pending` + exit-1 `matrix-summary`; fork-PR hardware isolation; PR-blocking `weston`+Lavapipe, `xvfb-run`+X11, `gtk-ffi`, `gpu`, `standalone`, `embedded`, `web-cdp-smoke`, `miri`, `asan-lsan`, and `bench-gate`.",
-      "redteam_caveat": "`linux-portal` is untested in CI; `cross-check.sh` soft-skips podman when absent; no physical GPU/fbdev hardware CI."
-    },
-    {
-      "item_id": "T5-05",
-      "platform": "macOS",
-      "level": "L3",
-      "justification": "PR-blocking `gates (macos-latest)` executes full workspace, Metal `gpu`, `swift test`, `matrix-dlp`, `e2e-governance-smoke`, and `wasm32`; `platform-matrix.yml:270-316` adds goldens.",
-      "redteam_caveat": "Virtualized `macos-latest` runner only; `standalone-workspaces`, `miri`, `asan-lsan`, and `bench-gate` run Linux-only."
-    },
-    {
-      "item_id": "T5-06",
-      "platform": "Linux",
-      "level": "L3",
-      "justification": "Executes `arch-lint`, `codegen-ir --check{,-widget-catalog}`, `reproducible-build.sh forma-kernel`, `uniffi` isolation (`count=0`), `miri` (`-Zmiri-strict-provenance`), `asan-lsan` (CPU), release `bench-gate` (p95<=50 ms), and clean `#[ignore]` hygiene (4/4 accounted for).",
-      "redteam_caveat": "Nightly is unpinned (`ci.yml:464,480`); `miri` covers `forma-kernel` only; `asan-lsan` skips `--features gpu`; `bench-gate` is CPU-only; `reproducible-build.sh` checks `forma-kernel` only."
     }
   ]
 }

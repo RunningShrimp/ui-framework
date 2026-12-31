@@ -1,893 +1,1468 @@
 {
-  "schema_version": "2.0",
+  "domain": "T2_core_engine_sched",
   "track": "technical",
-  "domain_id": "T2_core_engine_sched",
-  "head_sha": "91798d6",
-  "summary": {
-    "overall_verdict": "Strong L0/L1 microkernel foundations (`forma-kernel` 11,010 LOC < 15,000 budget, zero external deps, `no_std + alloc`, `miri -Zmiri-strict-provenance` CI; iterative `mark_check_downstream`, idempotent `Owner::drop`, generational `NodeArena`/`NodeTable`/`NativeViewArena`, strict `AccessibilityTree` invariants, zero-copy Taffy 0.9 `LayoutWorld`, incremental `EditOp`/`SpanPatch` editor, `FenwickHeights` O(log N) virtual scroll), tempered by major end-to-end wiring, scheduling, and CI test gaps: (1) `VsyncDriver` (`MacVsyncDriver`/`Win32VsyncDriver`/`OhosVsyncDriver`) is constructed on surfaces but never polled in any production frame loop, Linux lacks `VsyncDriver`/`drmWaitVBlank` and X11 has zero VSync pacing; (2) `FrameEngine` hardcodes `run_layout_with_text` (DPR 1.0 + `LayoutDirection::Ltr`) so `run_layout_with_text_dpr_dir` RTL mirroring and `query_system_locale()` are dead outside tests/platform exports; (3) `ComputePool` uses a single global `Mutex<PoolQueues>` + `Condvar` with strict-priority starvation, no work-stealing, and silently swallowed worker panics that leak `JobHandle` entries in `ComputeBridge::active`; (4) `ReactiveGraph::dep_depth` is recursive and uncapped by `MAX_REACTIVE_DEPTH`; (5) `cargo test --no-default-features --lib --no-run` fails in `forma-kernel` (16 errors), `forma-layout` (6 errors), and `forma-design` (1 error at `crates/forma-design/src/state/collections.rs:1121`, despite `.github/workflows/ci.yml:190` running it on Linux); and (6) HarmonyOS-PC, HarmonyOS-Mobile, and Android platform execution CI jobs remain `runner-pending` (exit 2).",
-    "forma_kernel_loc": 11010,
-    "forma_kernel_loc_budget": 15000,
-    "forma_kernel_zero_deps": true,
-    "forma_kernel_no_std_lib_build": "pass",
-    "forma_kernel_no_std_lib_tests": "fail (16 compile errors: missing alloc::vec / ToString imports in tests)",
-    "forma_layout_no_std_lib_build": "pass",
-    "forma_layout_no_std_lib_tests": "fail (6 compile errors: missing alloc::borrow::ToOwned / alloc::string::ToString in tests)",
-    "forma_design_no_std_lib_build": "pass",
-    "forma_design_no_std_lib_tests": "fail (1 compile error at crates/forma-design/src/state/collections.rs:1121: unguarded std::time::Instant::now())",
-    "constants_verified": {
-      "MAX_REACTIVE_DEPTH": { "value": 64, "location": "crates/forma-kernel/src/lib.rs:76" },
-      "MAX_LAYOUT_PASSES": { "value": 4, "location": "crates/forma-kernel/src/lib.rs:79" },
-      "LAYOUT_HYSTERESIS_DP": { "value": 4.0, "location": "crates/forma-kernel/src/lib.rs:82" }
-    },
-    "l4_claim_count": 0,
-    "l3_claim_count": 17,
-    "l3_claim_item_groups": 5,
-    "level_distribution_summary": "Core L0/L1/L2 engine primitives are largely L2-L3 (no L4 claims); cross-OS wiring gaps, HarmonyOS ABI-v2 freeze (`NEEDS-ABI-V3`), unpolled `VsyncDriver`, un-wired RTL/locale/DPR, and `runner-pending` Android/HarmonyOS CI cap most platform cells at L2 (and HarmonyOS locale at L1)."
-  },
-  "architectural_risks": [
-    {
-      "id": "T2-RISK-01",
-      "severity": "high",
-      "title": "CI-declared `forma-design --no-default-features --lib` test fails to compile on HEAD",
-      "evidence": [
-        ".github/workflows/ci.yml:188-190",
-        "crates/forma-design/src/state/collections.rs:1039-1121",
-        "crates/forma-kernel/src/reactive.rs:1546-1945",
-        "crates/forma-kernel/src/tree.rs:461-755",
-        "crates/forma-kernel/src/accesskit.rs:1021-1023",
-        "crates/forma-layout/src/leaf.rs:276",
-        "crates/forma-layout/src/world.rs:924-1191"
-      ],
-      "impact": "`cargo test -p forma-design --no-default-features --lib --no-run` fails with E0433 (`std::time::Instant::now()` unguarded by `#[cfg(feature = \"std\")]` at `collections.rs:1121:22`). `forma-kernel` (16 errors) and `forma-layout` (6 errors) also fail `--no-default-features --lib --no-run` because CI only checks library builds (`ci.yml:186,358`).",
-      "recommendation": "Gate `Instant::now()` timing in `collections.rs:1121` with `#[cfg(feature = \"std\")]`, add `use alloc::vec;` / `use alloc::string::ToString;` / `use alloc::borrow::ToOwned;` to `no_std` unit tests in `forma-kernel` and `forma-layout`, and add `--no-default-features --lib` tests for both crates in CI."
-    },
-    {
-      "id": "T2-RISK-02",
-      "severity": "high",
-      "title": "`VsyncDriver` implementations are never polled in any production frame loop; Linux X11 has zero VSync pacing",
-      "evidence": [
-        "crates/forma-platform/src/lib.rs:448-457",
-        "crates/forma-platform/src/macos/surface.rs:366-371",
-        "crates/forma-platform/src/win32/surface.rs:213-218",
-        "crates/forma-platform/src/harmonyos/surface.rs:112-117",
-        "crates/forma-platform/src/win32/decode.rs:937-1045",
-        "crates/forma-platform/src/linux/x11/surface.rs:1285-1493"
-      ],
-      "impact": "`MacVsyncDriver`, `Win32VsyncDriver`, and `OhosVsyncDriver` are stored on surface structs, yet `vsync_driver()`/`vsync_driver_mut()` have zero production call sites across the workspace (only unit tests call `request_next_tick`/`poll_tick_ns`). `Win32VsyncDriver` blocks synchronously inside `DwmFlush()` with no DXGI `WaitForVBlank`; `MacVsyncDriver` uses deprecated `CVDisplayLinkCreateWithActiveCGDisplays` globally rather than per-display; Linux lacks `VsyncDriver` and `drmWaitVBlank`, and X11 has no frame pacing.",
-      "recommendation": "Wire `VsyncDriver` into `UnifiedHostLoop`/platform event loops (replacing blocking `DwmFlush()` with async DXGI/waitable swapchain or worker), add per-monitor refresh tracking (`CADisplayLink` on macOS 14+/iOS, `IDXGISwapChain3`/waitable object on Windows), and add X11 Present/Sync or monotonic frame pacing."
-    },
-    {
-      "id": "T2-RISK-03",
-      "severity": "high",
-      "title": "`FrameEngine` hardcodes `run_layout_with_text` (DPR 1.0 + `LayoutDirection::Ltr`) and never calls `query_system_locale()`",
-      "evidence": [
-        "crates/forma-runtime/src/engine/mod.rs:1938-1946",
-        "crates/forma-layout/src/world.rs:645-688",
-        "crates/forma-layout/src/world.rs:753-795",
-        "crates/forma-platform/src/lib.rs:134-174",
-        "crates/forma-platform/src/harmonyos/mod.rs:81-111"
-      ],
-      "impact": "RTL layout mirroring (`mirror_written_rtl`) and fractional DPR physical-pixel snapping (`round_layout_scaled`) exist and pass unit tests in `forma-layout`, but production `FrameEngine` never invokes `run_layout_with_text_dpr` or `run_layout_with_text_dpr_dir`. Similarly, `forma_platform::query_system_locale()` has zero call sites in `forma-runtime` or `examples/`, and HarmonyOS `set_system_locale_override()` is never invoked by `EntryAbility.ets` or `forma-ohos-napi`.",
-      "recommendation": "Route `FrameEngine` P3 through `run_layout_with_text_dpr_dir` with live surface scale factor and resolved locale direction, and wire `query_system_locale()` + ArkTS `i18n.System.getSystemLocale()` into environment bootstrap."
-    },
-    {
-      "id": "T2-RISK-04",
-      "severity": "medium",
-      "title": "`ComputePool` lock contention, priority starvation, no work-stealing, and swallowed worker panics",
-      "evidence": [
-        "crates/forma-runtime/src/compute.rs:163-201",
-        "crates/forma-runtime/src/compute.rs:334-361",
-        "crates/forma-runtime/src/compute.rs:395-406",
-        "crates/forma-runtime/src/compute.rs:532-575"
-      ],
-      "impact": "All task submissions and pops contend on a single `Mutex<PoolQueues>` + `Condvar` (no work-stealing deque). Strict `interactive -> normal -> background` ordering in `pop_highest()` can starve `Normal`/`Background` tasks indefinitely. `worker_loop` catches panics with `let _ = catch_unwind(...)` without emitting a failure/cancel event to `ComputeBridge`, leaving the `JobHandle` stuck in `active` until `advance_epoch()`. Also, concurrent completion of Job N+1 drops trailing `Progress` events from Job N.",
-      "recommendation": "Emit a `ComputeEvent::Failed`/`Cancelled` on worker panic (or run an `on_panic` hook), add weighted/aging fairness to prevent starvation, and consider per-worker work-stealing queues if contention exceeds frame budgets."
-    },
-    {
-      "id": "T2-RISK-05",
-      "severity": "medium",
-      "title": "Recursive `ReactiveGraph::dep_depth` bypasses `MAX_REACTIVE_DEPTH` and `rollback_flush` is quadratic",
-      "evidence": [
-        "crates/forma-kernel/src/reactive.rs:216-237",
-        "crates/forma-kernel/src/reactive.rs:259-260",
-        "crates/forma-kernel/src/reactive.rs:914-926",
-        "crates/forma-kernel/src/reactive.rs:2299-2320"
-      ],
-      "impact": "While `mark_check_downstream` (`reactive.rs:459`) is iterative with wrapping epoch dedup, `dep_depth` (`reactive.rs:216`) recurses along `deps` with no depth cap. Pull-forward chains longer than `MAX_REACTIVE_DEPTH` (such as the 100k test chain at `reactive.rs:2299`) can stack-overflow inside `flush()` when `candidates.len() > 1`. Separately, `rollback_flush` calls `dirty_effects.retain(|rid| !rolled_back.contains(rid))` (`O(|dirty| * |rolled_back|)`), and Signal rollback does not undo external side effects of earlier flush rounds.",
-      "recommendation": "Rewrite `dep_depth` iteratively with an explicit stack and convert `rolled_back` into an epoch/hash set lookup inside `rollback_flush`."
-    },
-    {
-      "id": "T2-RISK-06",
-      "severity": "medium",
-      "title": "HarmonyOS ABI-v2 freeze (`NEEDS-ABI-V3`), unverified `runner-pending` Android/OHOS CI, and default-off `linux-portal`",
-      "evidence": [
-        "crates/forma-platform/src/harmonyos/ime_a11y.rs:352",
-        "crates/forma-platform/src/linux/portal.rs:39-41",
-        ".github/workflows/platform-matrix.yml:566",
-        ".github/workflows/platform-matrix.yml:709",
-        ".github/workflows/platform-matrix.yml:806"
-      ],
-      "impact": "HarmonyOS extended a11y (`live_region`, `relations`, `agent_actions`, `AxStates` bits `0..=13`) and high-contrast forwarding remain deferred behind `NEEDS-ABI-V3`. Both `harmonyos-pc`, `harmonyos-mobile`, and `android-emulator` matrix jobs exit 2 (`runner-pending`) without live device/emulator runners. On Linux, `linux-portal` (`org.freedesktop.portal.Settings` dark mode/contrast) is default-off and not enabled in CI.",
-      "recommendation": "Provision self-hosted OHOS PC/Mobile and Android emulator runners, advance OHOS ABI to v3 for extended a11y/contrast/locale push, and add a CI check running `cargo test -p forma-platform --features linux-portal --lib`."
-    }
-  ],
-  "domain_platform_ratings": {
+  "baseline_commit": "c6825fcf4e435f291164cc17e4366d6d9b98b169",
+  "summary": "Track B technical audit of T2_core_engine_sched at HEAD c6825fcf4e435f291164cc17e4366d6d9b98b169. Strengths: forma-kernel is genuinely zero-dependency, no_std-capable, 11,693 LOC (<15k budget), zero unsafe/unwrap/expect/panic! in non-test source, Miri strict-provenance verified on Linux, with L0 WideColor promotion and a solid Push-Pull reactive DAG (MAX_REACTIVE_DEPTH=64, epoch-deduped mark DFS, iterative dep_depth sort, flush_undo rollback on cycles). FenwickHeights provides O(log N) f64 prefix sums with overflow/cancellation rebuilds and passes a Linux 100k-item release bench-gate. Key technical gaps: (1) Web WorkerComputePool/COOP-COEP is capability-probe + pure JS echo stub only—no MessageChannel, no SharedArrayBuffer ring buffer, no Atomics, no Rust WASM Worker execution, and cancel() hard-terminates the Worker; (2) Web lacks a Rust VSync/requestAnimationFrame driver, X11 lacks a real hardware VBlank hook (RandR timer fallback only), Wayland falls back to hardcoded 60Hz, Windows DwmFlush blocks synchronously on CPU path, Android/iOS VSync live only in outer example hosts, and HarmonyOS-PC/Mobile share OhosVsyncDriver with zero OHOS runtime CI (hardware-gated exit 2); (3) OP_GRID=0x0F omits minmax/fit-content/repeat/areas and per-child spans, composite_layout_cap() is 8 (not 4) via text resettle clearing the entire cache, and FrameEngine clones the full StyleTable per relayout when any content_clamp or root safe-area inset is active; (4) apply_bytes_rollback_safe omits editor/state_store from NodeUndoSnapshot and silently ignores post-commit deferred errors; (5) TextEngine bypasses ShapeCache for truncated/ellipsis layouts and uses FIFO (not LRU) eviction for face_cache and font_blobs.",
+  "platform_ratings": {
     "Windows": {
-      "level": "L2",
-      "rationale": "Real Win32 native symbols for DWM VSync (`DwmGetCompositionTimingInfo`/`DwmFlush`), UIA (`IRawElementProviderSimple`/`UiaReturnRawElementProvider`), dark mode (`RegGetValueW` `AppsUseLightTheme`), and locale (`GetUserDefaultLocaleName`) tested on `windows-latest` VM; capped at L2 because `Win32VsyncDriver` is never polled in production loops, blocks synchronously with no DXGI `WaitForVBlank`, and `FrameEngine` does not wire DPR/RTL/locale.",
-      "ci_status": "real-test (windows-latest VM, DX12 WARP; no physical GPU)"
+      "overall_level": "L2",
+      "rationale": "Strong L0 kernel, ComputePool, FenwickHeights, and real windows-latest CI tests including DwmGetCompositionTimingInfo/DwmFlush binding; capped at L2 by blocking DwmFlush on CPU path, partial OP_GRID IR surface, full StyleTable clone per clamped/inset relayout, rollback gaps (editor/state_store, swallowed commit errors), and TextEngine truncated-layout cache bypass + FIFO font eviction."
     },
     "Linux": {
-      "level": "L2",
-      "rationale": "Wayland `wl_surface.frame` with `WaylandFramePacer` 100ms timeout is wired and tested on Weston headless; AT-SPI2 D-Bus server (`linux-atspi`) is unit-tested in `platform-matrix.yml`. Capped at L2 due to absent `VsyncDriver`/`drmWaitVBlank`, zero X11 VSync pacing, default-off untested `linux-portal` dark-mode integration, POSIX-env-only locale, and un-wired RTL/DPR in `FrameEngine`.",
-      "ci_status": "real-test (ubuntu-latest Weston + Xvfb + Miri + ASan/LSan CPU; linux-portal untested)"
+      "overall_level": "L2",
+      "rationale": "Highest CI verification depth (Miri strict-provenance on forma-kernel, 100k --variable-height release bench-gate, ASan/LSan, Weston + Xvfb real-tests); capped at L2 by Wayland hardcoded 60Hz fallback, X11 lacking a hardware VBlank FFI hook beyond RandR timer fallback, and shared core layout/text/rollback gaps."
     },
     "macOS": {
-      "level": "L2",
-      "rationale": "Strongest desktop T2 coverage: real `CVDisplayLink` (`MacVsyncDriver`), `NSAccessibilityElement` + VoiceOver notifications, `NSAppearance` dark mode, and `CFLocaleCopyPreferredLanguages`, verified on `macos-latest`. Capped at L2 because `vsync_driver()` is never polled in production loops, `CVDisplayLink` is deprecated on macOS 15+ without per-display selection, and `FrameEngine` hardcodes LTR/DPR 1.0.",
-      "ci_status": "real-test (macos-latest VM; no physical HIL)"
+      "overall_level": "L2",
+      "rationale": "Real core runtime verified on macos-latest plus well-structured lock-free CVDisplayLink realtime callback dropping registry mutex before stop; capped at L2 by deprecated CVDisplayLink nominal-period ProMotion limits and shared core layout/text/rollback gaps."
     },
     "HarmonyOS-PC": {
-      "level": "L2",
-      "rationale": "Distinct PC 2in1 split (`HarmonyFormFactor::Pc2In1`, `pc_ffi.rs`/`desktop_2in1.rs`), real `OH_NativeVSync_*`, `ArkUIAccessibilityElementInfo`, and ArkTS `colorMode` hooks; capped at L2 (with L1 on locale) due to `NEEDS-ABI-V3` freeze, un-wired `set_system_locale_override`, unpolled `OhosVsyncDriver`, and no live OHOS SDK/PC runner.",
-      "ci_status": "runner-pending (exit 2 in platform-matrix.yml:806; host unit tests only)"
+      "overall_level": "L2",
+      "rationale": "Shares core engine/kernel/layout/text, separates Platform::HarmonyPc in forma-design, and binds real OH_NativeVSync CAPI; capped at L2 by lack of PC-vs-Mobile VSync split, mutex held across OH_NativeVSync_RequestFrame, shared core gaps, and zero real OHOS CI execution (build-only + hardware-gated exit 2)."
     },
     "HarmonyOS-Mobile": {
-      "level": "L2",
-      "rationale": "Distinct mobile form factor (`HarmonyFormFactor::Mobile`), real `OH_NativeVSync_*` (no LTPO variable-refresh API), `ArkUIAccessibilityElementInfo`, and ArkTS `colorMode` hooks; capped at L2 (with L1 on locale) due to `NEEDS-ABI-V3` freeze, un-wired `set_system_locale_override`, unpolled `OhosVsyncDriver`, and no live OHOS SDK/mobile runner.",
-      "ci_status": "runner-pending (exit 2 in platform-matrix.yml:709; host unit tests only)"
+      "overall_level": "L2",
+      "rationale": "Shares core engine/kernel/layout/text, separates Platform::HarmonyMobile with distinct SafeAreaInsets, and binds real OH_NativeVSync CAPI; capped at L2 by full StyleTable clone per relayout under mobile insets, shared OH_NativeVSync lock/leak tradeoffs, shared core gaps, and zero real OHOS CI execution (build-only + hardware-gated exit 2)."
     },
     "Web": {
-      "level": "L2",
-      "rationale": "Real headless Chrome CDP E2E CI verifying `requestAnimationFrame` demo loop (+ hidden-tab `setInterval(200)`), `window.matchMedia` dark mode, `navigator.languages` locale, and DOM ARIA mirror (`aria-label`/`aria-live`/`aria-labelledby`). Capped at L2 because Rust `forma-platform/src/web/` has no `VsyncDriver` / `web_sys::Window::request_animation_frame` wrapper, `ComputePool` returns `CapabilityDenied` without WASM atomics, and `FrameEngine` hardcodes LTR/DPR 1.0.",
-      "ci_status": "real-test (ubuntu-latest Chrome CDP SwiftShader; no multi-browser CI)"
+      "overall_level": "L2",
+      "rationale": "Core kernel/layout/text/Fenwick/rollback compile to wasm32 and execute under headless Chrome CDP E2E, yielding partial L2 overall; however Web VSync (T2-05) and WorkerComputePool/COOP-COEP multithreading (T2-06) are strictly L1 (no Rust rAF driver, no MessageChannel, no real SharedArrayBuffer/Atomics, JS echo stub only, silent JobOutcome::wait() degradation)."
     },
     "Android": {
-      "level": "L2",
-      "rationale": "Java host wires `Choreographer.postFrameCallback`, `AccessibilityNodeProvider`/`AccessibilityNodeInfo`, and `Configuration.UI_MODE_NIGHT_YES`; Rust reads Bionic `__system_property_get` for locale. Capped at L2 due to absent Rust `AChoreographer`/`VsyncDriver`, no Java `LocaleList` JNI hook, un-wired `FrameEngine` RTL/DPR/locale, and `runner-pending` emulator CI.",
-      "ci_status": "runner-pending (exit 2 in platform-matrix.yml:566; NDK build-only in ci.yml)"
+      "overall_level": "L2",
+      "rationale": "Shared core runs in API 35 emulator E2E with real Java Choreographer.postFrameCallback in outer host; capped at L2 by missing Rust HAL VSync/AChoreographer, missing 120Hz setFrameRate hint, full StyleTable clone per relayout under cutout/IME insets, no Android-target unit tests for kernel/ComputePool, and shared core gaps."
     },
     "iOS": {
-      "level": "L2",
-      "rationale": "Swift host implements weak-proxy `CADisplayLink` with 60..=120Hz `preferredFrameRateRange`, `UIAccessibilityElement` VoiceOver projection, and iOS 17 `registerForTraitChanges`/`UITraitCollection`, verified on `ios-simulator`; Rust reads `CFLocaleCopyPreferredLanguages`. Capped at L2 due to absent Rust `VsyncDriver`/`CADisplayLink` bridge, un-wired `FrameEngine` RTL/DPR/locale, and no physical device CI.",
-      "ci_status": "real-test (Xcode iOS Simulator + FormaUIKitSimProbe; no physical device)"
+      "overall_level": "L2",
+      "rationale": "Shared core runs in iOS Simulator E2E with dirty-driven CADisplayLink (CAFrameRateRange 60..=120) in outer Swift host; capped at L2 by VSync residing only in example host rather than forma-platform/src/ios/, full StyleTable clone per relayout under safe-area insets, no forma-kernel unit tests on iOS target, no physical ProMotion 120Hz validation, and shared core gaps."
     }
   },
   "items": [
     {
       "id": "T2-01",
-      "title": "Reactive Push-Pull DAG, cycle guard, iterative propagation, and Owner Drop idempotency",
+      "title": "forma-kernel L0 hygiene (no_std, zero deps, 11,693 LOC, unsafe/panic-free) and WideColor promotion",
       "cross_ref_tags": ["reactive_engine_threading_sync"],
-      "summary": "`forma-kernel/src/reactive.rs` (2,685 LOC) implements a zero-dep `no_std + alloc` three-state (`Clean`/`Check`/`Dirty`) Push-Pull DAG with diamond glitch-freedom, `MAX_REACTIVE_DEPTH=64` fuse, O(1) reciprocal `swap_remove` edge tables, iterative epoch-deduped `mark_check_downstream` (`reactive.rs:459-534`), `flush_undo` rollback on cycle (`reactive.rs:241-285,938-950`), deferred self-dispose (`reactive.rs:789,1213`), and idempotent `Owner::drop`/`dispose()` (`reactive.rs:1173-1231`), panic-isolated under `std` with `catch_unwind`. Verified under Miri strict provenance (`ci.yml:457-471`). Gaps: `dep_depth` (`reactive.rs:216-237`) is recursive and uncapped by `MAX_REACTIVE_DEPTH` (stack-overflow risk on deep >64 chains when `candidates.len() > 1`), `rollback_flush` (`reactive.rs:259`) is quadratic, and `no_std --lib` tests fail to compile (missing `alloc::vec`).",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L3",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:1173-1231", "crates/forma-kernel/src/lib.rs:76", ".github/workflows/ci.yml:186"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "std::panic::catch_unwind"],
-          "gaps": ["Recursive `dep_depth` at reactive.rs:216-237", "Quadratic `dirty_effects.retain` in `rollback_flush` at reactive.rs:259", "`no_std --lib` tests fail compile (16 errors across forma-kernel)"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/lib.rs:78-84",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:20-245"
+          ],
+          "native_api_symbols": [
+            "WideColor",
+            "ColorSpace",
+            "gamut_map_oklch_to_linear_srgb",
+            "MAX_REACTIVE_DEPTH",
+            "MAX_LAYOUT_PASSES",
+            "LAYOUT_HYSTERESIS_DP"
+          ],
+          "gaps": ["Windows CI skips --no-default-features/no_std and Miri checks (run only on Linux)."],
+          "verdict_notes": "Zero external dependencies, 11,693 LOC (<15k budget), zero unsafe/unwrap/expect/panic!/todo!/unimplemented! in non-test kernel source, real L0 WideColor CSS Color 4 gamut mapping, verified by workspace tests on windows-latest."
         },
         "Linux": {
           "level": "L3",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:109-151", "crates/forma-kernel/src/reactive.rs:241-285", "crates/forma-kernel/src/reactive.rs:459-534", ".github/workflows/ci.yml:457-471"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "std::panic::catch_unwind"],
-          "gaps": ["Recursive `dep_depth` at reactive.rs:216-237", "Quadratic `rollback_flush` at reactive.rs:259", "Miri uses unpinned nightly (`ci.yml:464`)", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:472-486",
+            ".github/workflows/ci.yml:358-393"
+          ],
+          "native_api_symbols": [
+            "WideColor",
+            "ColorSpace",
+            "srgb_to_linear",
+            "linear_p3_to_linear_srgb",
+            "MAX_REACTIVE_DEPTH",
+            "FrameScheduler"
+          ],
+          "gaps": ["WideColor::from_oklab/to_srgb_rgba8 rely on pure-core approximations in crates/forma-kernel/src/math.rs rather than libm."],
+          "verdict_notes": "Strongest verification: cargo miri test -p forma-kernel with -Zmiri-strict-provenance plus no_std and bare-metal target builds."
         },
         "macOS": {
           "level": "L3",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:860-950", "crates/forma-kernel/src/reactive.rs:2299-2320", ".github/workflows/ci.yml:186"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "std::panic::catch_unwind"],
-          "gaps": ["Recursive `dep_depth` at reactive.rs:216-237", "Quadratic `rollback_flush` at reactive.rs:259", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:20-245"
+          ],
+          "native_api_symbols": [
+            "WideColor",
+            "ColorSpace",
+            "gamut_map_linear_srgb",
+            "MAX_LAYOUT_PASSES",
+            "LAYOUT_HYSTERESIS_DP"
+          ],
+          "gaps": ["Miri runs only on Linux, not macos-latest."],
+          "verdict_notes": "Verified by workspace tests and no_std kernel build on macos-latest; WideColor promotion cleanly obeys ADR-018 zero-dep L0 rule."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:1173-1231", "crates/forma-kernel/Cargo.toml:14-20"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "core::cell::RefCell"],
-          "gaps": ["`runner-pending` OHOS PC CI (platform-matrix.yml:806)", "Recursive `dep_depth`", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/platform-matrix.yml:899-998"
+          ],
+          "native_api_symbols": ["WideColor", "ColorSpace", "MAX_REACTIVE_DEPTH"],
+          "gaps": ["OHOS target CI is build-only (no SDK/sysroot on ubuntu-latest) and harmonyos-pc matrix job exits 2 when unprovisioned; no on-device forma-kernel test run."],
+          "verdict_notes": "Same verified zero-dep no_std L0 kernel source, downgraded to L2 solely for lacking real OHOS-PC runtime CI."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:1173-1231", "crates/forma-kernel/Cargo.toml:14-20"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "core::cell::RefCell"],
-          "gaps": ["`runner-pending` OHOS Mobile CI (platform-matrix.yml:709)", "Recursive `dep_depth`", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/platform-matrix.yml:798-897"
+          ],
+          "native_api_symbols": ["WideColor", "ColorSpace", "MAX_REACTIVE_DEPTH"],
+          "gaps": ["OHOS target CI is build-only and harmonyos-mobile matrix job exits 2 when unprovisioned; no on-device forma-kernel test run."],
+          "verdict_notes": "Same zero-dep no_std L0 kernel source, separate platform entry from HarmonyOS-PC; lacks on-device OHOS-Mobile CI."
         },
         "Web": {
-          "level": "L3",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:648-660", "crates/forma-kernel/src/reactive.rs:1173-1231", ".github/workflows/platform-matrix.yml:455"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "alloc::rc::Rc"],
-          "gaps": ["Single-threaded `Rc<RefCell>` design only", "Recursive `dep_depth` at reactive.rs:216-237", "`no_std --lib` tests fail compile"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:233-237",
+            ".github/workflows/ci.yml:395-470"
+          ],
+          "native_api_symbols": ["WideColor", "ColorSpace", "gamut_map_oklch_to_srgb_rgba8"],
+          "gaps": ["No direct wasm32 unit test suite executing forma-kernel tests in headless Chrome; only exercised transitively via web demo CDP smoke."],
+          "verdict_notes": "Compiles cleanly to wasm32-unknown-unknown with zero external deps and no_std math."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:1173-1231", "crates/forma-kernel/Cargo.toml:14-20"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "core::cell::RefCell"],
-          "gaps": ["`runner-pending` Android emulator CI (platform-matrix.yml:566)", "Recursive `dep_depth`", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/ci.yml:265-276",
+            ".github/workflows/platform-matrix.yml:577-745"
+          ],
+          "native_api_symbols": ["WideColor", "ColorSpace", "MAX_REACTIVE_DEPTH"],
+          "gaps": ["No direct cargo test -p forma-kernel run on aarch64-linux-android; only cross-check build and transitive API 35 emulator E2E."],
+          "verdict_notes": "Real zero-dep L0 kernel used by examples/android-e2e."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/reactive.rs:459-534", "crates/forma-kernel/src/reactive.rs:1173-1231", "crates/forma-kernel/Cargo.toml:14-20"],
-          "native_api_symbols": ["forma_kernel::ReactiveGraph::flush", "forma_kernel::Owner::dispose", "core::cell::RefCell"],
-          "gaps": ["`ios-simulator` tests via UniFFI host wrapper rather than direct `forma-kernel` unit suite", "Recursive `dep_depth`", "`no_std --lib` tests fail compile"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/Cargo.toml:1-23",
+            "crates/forma-kernel/src/lib.rs:14-15",
+            "crates/forma-kernel/src/color.rs:1-370",
+            ".github/workflows/platform-matrix.yml:747-796"
+          ],
+          "native_api_symbols": ["WideColor", "ColorSpace", "MAX_REACTIVE_DEPTH"],
+          "gaps": ["iOS Simulator CI runs forma-platform --lib tests and FormaUIKitSimProbe, not forma-kernel unit tests directly."],
+          "verdict_notes": "Real zero-dep L0 kernel linked into FormaUniffi XCFramework and exercised transitively."
         }
       }
     },
     {
       "id": "T2-02",
-      "title": "`ComputePool` multithreading, `Reactor`, lock contention, panic isolation, and Mutex poison recovery",
+      "title": "Push-Pull reactive DAG (MAX_REACTIVE_DEPTH=64, diamond glitch-freedom, cycle detection, flush rollback)",
       "cross_ref_tags": ["reactive_engine_threading_sync"],
-      "summary": "`ComputePool` (`crates/forma-runtime/src/compute.rs:209-406`, 1,047 LOC) provides a bounded 1..=16 worker thread pool with 3 FIFO priority queues (`Interactive`/`Normal`/`Background`), `Drop` join, spawn-failure rollback, poison recovery via `lock_unpoison` (`PoisonError::into_inner`, `compute.rs:199-201`), and `ComputeBridge::try_drain_budgeted` (`compute.rs:515-580`) with epoch fencing. `Reactor` (`crates/forma-runtime/src/reactor/mod.rs:94-250`) provides a 6-phase loop, `TimerHeap` (`timer.rs:55-180`), `EventCoalescer` (`coalesce.rs:25-150`), and poison-safe `CondvarWaiter` (`waiter.rs:56-139`). Zero production `.lock().unwrap()` calls found across T2 crates. Gaps: NOT work-stealing (single global `Mutex<PoolQueues>` + `Condvar`), strict priority can starve `Normal`/`Background`, swallowed worker panics (`let _ = catch_unwind`, `compute.rs:403`) leak `JobHandle` entries in `active` until `advance_epoch()`, and `wasm32` without `atomics` returns `CapabilityDenied` (`compute.rs:221-228`).",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:199-201", "crates/forma-runtime/src/compute.rs:334-406", "crates/forma-runtime/src/host.rs:91-128", "crates/forma-runtime/src/reactor/waiter.rs:56-139"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::sync::PoisonError::into_inner", "std::panic::catch_unwind", "std::thread::Builder::spawn"],
-          "gaps": ["Single global `Mutex<PoolQueues>` (no work-stealing)", "Strict priority starvation risk", "Swallowed worker panic leaks `JobHandle` in `ComputeBridge::active`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:1-200",
+            "crates/forma-kernel/src/reactive.rs:334-385",
+            "crates/forma-kernel/src/reactive.rs:503-648",
+            "crates/forma-kernel/src/reactive.rs:747-810",
+            "crates/forma-kernel/src/reactive.rs:970-1068"
+          ],
+          "native_api_symbols": [
+            "ReactiveGraph",
+            "GraphCore",
+            "Signal::set",
+            "Memo::get",
+            "Owner::dispose",
+            "ReactiveCycleDetected"
+          ],
+          "gaps": [
+            "deps_stale (reactive.rs:754) uses direct slice indexing deps[key.index as usize] rather than .get().",
+            "record_edge (reactive.rs:521) performs O(fan-in) linear scan for deduplication.",
+            "ReactiveComputeFailed does not trigger rollback_flush (only ReactiveCycleDetected rolls back flush_undo).",
+            "Single-threaded Rc<RefCell<...>> by ADR-013 design (non-Send/Sync)."
+          ],
+          "verdict_notes": "Real Push-Pull DAG with iterative epoch-deduped mark_check_downstream, iterative cycle-safe dep_depth sorting (owner_depth, dep_depth, creation_seq), std catch_unwind panic isolation, and undo_epoch-deduped rollback_flush. Verified by workspace tests on windows-latest."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:199-201", "crates/forma-runtime/src/compute.rs:334-406", "crates/forma-runtime/src/host.rs:91-128", "crates/forma-runtime/src/reactor/timer.rs:55-180"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::sync::PoisonError::into_inner", "std::panic::catch_unwind", "std::thread::Builder::spawn"],
-          "gaps": ["Single global `Mutex<PoolQueues>` (no work-stealing)", "Strict priority starvation risk", "Swallowed worker panic leaks `JobHandle` in `active`", "`Reactor` only wired in `UnifiedHostLoop`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:334-385",
+            "crates/forma-kernel/src/reactive.rs:503-648",
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            ".github/workflows/ci.yml:472-486"
+          ],
+          "native_api_symbols": [
+            "ReactiveGraph",
+            "GraphTopo",
+            "mark_check_downstream",
+            "rollback_flush",
+            "deps_stale",
+            "dep_depth"
+          ],
+          "gaps": [
+            "Direct slice index at reactive.rs:754; O(fan-in) linear scan in record_edge.",
+            "Non-cycle errors (ReactiveComputeFailed) do not revert prior Signal writes from the same flush.",
+            "Single-threaded Rc<RefCell> graph."
+          ],
+          "verdict_notes": "Verified by workspace tests and Miri strict-provenance (Rc/RefCell aliasing and deferred-dispose paths exercised)."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:199-201", "crates/forma-runtime/src/compute.rs:334-406", "crates/forma-runtime/src/host.rs:91-128", "crates/forma-runtime/src/reactor/waiter.rs:56-139"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::sync::PoisonError::into_inner", "std::panic::catch_unwind", "std::thread::Builder::spawn"],
-          "gaps": ["Single global `Mutex<PoolQueues>` (no work-stealing)", "Strict priority starvation risk", "Swallowed worker panic leaks `JobHandle` in `active`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:334-385",
+            "crates/forma-kernel/src/reactive.rs:503-648",
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            ".github/workflows/ci.yml:20-245"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get", "FlushGuard"],
+          "gaps": ["Same reactive.rs:754 direct index, O(fan-in) dedup, and partial error rollback semantics."],
+          "verdict_notes": "Verified on macos-latest workspace test gate; lock order topo -> state is acyclic."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:217-273", "crates/forma-runtime/src/compute.rs:378-406"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::thread::Builder::spawn"],
-          "gaps": ["`runner-pending` OHOS PC CI", "Single global mutex / no work-stealing", "Swallowed worker panic leaks `JobHandle`"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40",
+            ".github/workflows/platform-matrix.yml:899-998"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get", "ReactiveCycleDetected"],
+          "gaps": ["No OHOS-PC runtime CI; note forma-ohos-napi uses panic=abort so std catch_unwind cannot recover Rust panics inside compute closures on OHOS."],
+          "verdict_notes": "Shared reactive kernel; panic=abort in bindings/forma-ohos-napi disables panic isolation recovery."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:217-273", "crates/forma-runtime/src/compute.rs:378-406"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::thread::Builder::spawn"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "Single global mutex / no work-stealing", "Swallowed worker panic leaks `JobHandle`"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40",
+            ".github/workflows/platform-matrix.yml:798-897"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get", "ReactiveCycleDetected"],
+          "gaps": ["No OHOS-Mobile runtime CI; panic=abort in forma-ohos-napi eliminates catch_unwind panic recovery in compute closures."],
+          "verdict_notes": "Separate mobile target from HarmonyOS-PC with same panic=abort constraint."
         },
         "Web": {
-          "level": "L1",
-          "evidence": ["crates/forma-runtime/src/compute.rs:221-228", "crates/forma-runtime/src/compute.rs:312-319", "crates/forma-runtime/src/reactor/waiter.rs:90-115"],
-          "native_api_symbols": ["forma_kernel::FormaError::CapabilityDenied", "std::sync::Mutex"],
-          "gaps": ["Without `wasm32` `atomics`, `ComputePool::new` returns `CapabilityDenied` (`worker-spawn-unavailable: wasm-threads-unavailable`); `CondvarWaiter` returns `Timeout` immediately (no Web Worker pool)"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:729-745",
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            ".github/workflows/ci.yml:395-470"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get", "run_compute"],
+          "gaps": ["On wasm32-unknown-unknown (abort unwinding), catch_unwind does not isolate panicking compute closures; no direct wasm reactive test suite."],
+          "verdict_notes": "Single-threaded Rc<RefCell> matches browser main thread cleanly; panics cannot be caught in default wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:217-273", "crates/forma-runtime/src/compute.rs:378-406"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::thread::Builder::spawn"],
-          "gaps": ["`runner-pending` Android emulator CI", "Single global mutex / no work-stealing", "Swallowed worker panic leaks `JobHandle`"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            ".github/workflows/platform-matrix.yml:577-745"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get"],
+          "gaps": ["No direct Android-target reactive unit tests; only transitive emulator E2E."],
+          "verdict_notes": "Shared reactive kernel compiled into libforma_android_e2e.so."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/compute.rs:217-273", "crates/forma-runtime/src/compute.rs:378-406"],
-          "native_api_symbols": ["std::sync::Mutex", "std::sync::Condvar", "std::thread::Builder::spawn"],
-          "gaps": ["No direct `ComputePool` iOS Simulator test", "Single global mutex / no work-stealing", "Swallowed worker panic leaks `JobHandle`"]
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/reactive.rs:970-1068",
+            ".github/workflows/platform-matrix.yml:747-796"
+          ],
+          "native_api_symbols": ["ReactiveGraph", "Signal::set", "Memo::get"],
+          "gaps": ["No direct iOS-target reactive unit tests; only transitive simulator E2E."],
+          "verdict_notes": "Shared reactive kernel linked via FormaUniffi XCFramework."
         }
       }
     },
     {
       "id": "T2-03",
-      "title": "Zero-copy Taffy 0.9 layout solver, multi-pass hysteresis, DPR snapping, and RTL mirroring",
+      "title": "Layout solver complexity (Taffy 0.9 Flex/Grid OP_GRID=0x0F, dirty cache, RTL, MAX_LAYOUT_PASSES=4, hysteresis 4.0dp)",
       "cross_ref_tags": ["layout_solver_flex_grid"],
-      "summary": "`forma-layout` (2,446 LOC, `#![forbid(unsafe_code)]`, `no_std + alloc`) adapts `NodeArena` + `StyleTable` directly to Taffy 0.9 Flexbox/Grid/Block traits (`world.rs:50-450`) with a 16-slot LRU sibling cursor cache (`world.rs:52,102-122`), `LayoutCacheTable` (`cache.rs:19-125`), `LeafTextBridge` injection (`leaf.rs:170-192`), `round_layout_scaled` physical-pixel snapping (`world.rs:552-620`), and single-pass `mirror_written_rtl` (`world.rs:186-218`) preventing double-flipping clean descendants. `FrameEngine` enforces `MAX_LAYOUT_PASSES=4` and `LAYOUT_HYSTERESIS_DP=4.0` via `run_layout_passes` (`engine/mod.rs:1935-1975`). Gaps: `FrameEngine` (`engine/mod.rs:1938`) calls `run_layout_with_text` (hardcoding DPR 1.0 + `LayoutDirection::Ltr`), leaving `run_layout_with_text_dpr_dir` and `mirror_written_rtl` un-wired outside tests; RTL is whole-tree only (no mixed-direction subtree inheritance); `forma-layout --no-default-features --lib --no-run` fails with 6 errors (`leaf.rs:276`, `world.rs:924-1191`).",
-      "platform_matrix": {
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:645-688", "crates/forma-runtime/src/engine/mod.rs:1935-1975"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "forma_kernel::run_layout_passes"],
-          "gaps": ["`FrameEngine` hardcodes `run_layout_with_text` (no live DPR snapping or RTL mirroring)", "No per-subtree mixed LTR/RTL", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/Cargo.toml:15",
+            "crates/forma-layout/src/world.rs:106-123",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-layout/src/world.rs:463-490",
+            "crates/forma-runtime/src/ir.rs:80",
+            "crates/forma-runtime/src/ir.rs:1700-1740",
+            "crates/forma-runtime/src/ir.rs:3733",
+            "crates/forma-runtime/src/ir_schema.rs:198",
+            "crates/forma-kernel/src/schedule.rs:169-187",
+            "crates/forma-runtime/src/engine/mod.rs:190",
+            "crates/forma-runtime/src/engine/mod.rs:247-249",
+            "crates/forma-runtime/src/engine/mod.rs:2199-2258"
+          ],
+          "native_api_symbols": [
+            "taffy::compute_grid_layout",
+            "taffy::compute_flexbox_layout",
+            "taffy::compute_block_layout",
+            "taffy::compute_cached_layout",
+            "LayoutWorld",
+            "OP_GRID",
+            "GridSpec",
+            "run_layout_passes",
+            "composite_layout_cap"
+          ],
+          "gaps": [
+            "GridTrack IR (OP_GRID=0x0F) supports only Px/Percent/Fr/Auto/MinContent/MaxContent (MAX_GRID_TRACKS=64); lacks minmax(), fit-content(), repeat(), named grid areas, and per-child grid_column/grid_row placement or spans.",
+            "CHILD_CURSOR_CAP=16 LRU sibling cursor cache falls back to O(N) scan when >16 nested containers interleave child lookups.",
+            "composite_layout_cap() = (MAX_TEXT_SETTLE_ROUNDS + 1) * MAX_LAYOUT_PASSES = 8 (not 4), and text resettle clears the entire LayoutCacheTable.",
+            "engine/mod.rs:2199 clones the entire StyleTable on every relayout whenever content_clamps is non-empty or any root inset > 0."
+          ],
+          "verdict_notes": "Real zero-copy Taffy 0.9 Flex/Grid/Block adapter with generational LayoutCacheTable, explicit-stack fractional-DPR cumulative rounding, and dirty ancestor/descendant invalidation; downgraded to L2 for incomplete CSS Grid IR features and O(N) StyleTable clone / full cache reset paths."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:645-688", "crates/forma-runtime/src/engine/mod.rs:1935-1975"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "forma_kernel::run_layout_passes"],
-          "gaps": ["`FrameEngine` hardcodes `run_layout_with_text` (no live DPR snapping or RTL mirroring)", "No per-subtree mixed LTR/RTL", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:106-123",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-layout/src/cache.rs:1-135",
+            "crates/forma-runtime/src/ir.rs:1700-1740",
+            "crates/forma-runtime/src/engine/mod.rs:2199-2258"
+          ],
+          "native_api_symbols": ["taffy::compute_grid_layout", "taffy::compute_flexbox_layout", "LayoutCacheTable", "OP_GRID", "run_layout_with_text_dpr_dir"],
+          "gaps": ["Same OP_GRID omission of minmax/repeat/areas/child spans, CHILD_CURSOR_CAP=16 thrash threshold, 8-pass composite cap with full cache clear on text resettle, and O(N) StyleTable clone."],
+          "verdict_notes": "Verified on Linux workspace tests and 1000-item/24-frame bench-gate; same core solver gaps."
         },
         "macOS": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:645-688", "crates/forma-runtime/src/engine/mod.rs:1935-1975"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout", "forma_kernel::run_layout_passes"],
-          "gaps": ["`FrameEngine` hardcodes `run_layout_with_text` (no live DPR snapping or RTL mirroring)", "No per-subtree mixed LTR/RTL", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:106-225",
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-runtime/src/ir.rs:1700-1740",
+            "crates/forma-runtime/src/engine/mod.rs:2199-2258"
+          ],
+          "native_api_symbols": ["taffy::compute_grid_layout", "taffy::compute_flexbox_layout", "round_layout_scaled", "OP_GRID"],
+          "gaps": ["Same OP_GRID IR omissions, 8-pass composite cap with full cache clear, and O(N) StyleTable clone."],
+          "verdict_notes": "Verified on macos-latest; fractional DPR cumulative rounding prevents gap drift."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:753-795", "crates/forma-runtime/src/engine/mod.rs:1938"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout"],
-          "gaps": ["`runner-pending` OHOS PC CI", "Un-wired DPR/RTL in `FrameEngine`", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-runtime/src/ir.rs:1700-1740",
+            "crates/forma-runtime/src/engine/mod.rs:2199-2258"
+          ],
+          "native_api_symbols": ["taffy::compute_grid_layout", "taffy::compute_flexbox_layout", "OP_GRID"],
+          "gaps": ["Same OP_GRID/cache/StyleTable clone gaps plus no OHOS-PC runtime CI."],
+          "verdict_notes": "Shared L1 layout solver; no desktop-specific grid span or subgrid IR support."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:753-795", "crates/forma-runtime/src/engine/mod.rs:1938"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "Un-wired DPR/RTL in `FrameEngine`", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:708-735",
+            "crates/forma-runtime/src/engine/mod.rs:2174-2258"
+          ],
+          "native_api_symbols": ["add_root_inset_padding", "taffy::compute_flexbox_layout", "LayoutDirection::Rtl", "OP_GRID"],
+          "gaps": ["Root safe-area/avoid-area insets trigger O(N) full StyleTable clone on every relayout (engine/mod.rs:2199); callers must swap physical (left,right) under RTL; no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared solver; inset-driven StyleTable clone hits mobile devices on every dirty relayout."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:645-688", "crates/forma-runtime/src/engine/mod.rs:1938"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout"],
-          "gaps": ["Un-wired DPR/RTL in `FrameEngine`", "No per-subtree mixed LTR/RTL", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:344-348",
+            "crates/forma-runtime/src/ir.rs:1700-1740",
+            "crates/forma-runtime/src/engine/mod.rs:2199-2258"
+          ],
+          "native_api_symbols": ["taffy::compute_grid_layout", "taffy::compute_flexbox_layout", "OP_GRID"],
+          "gaps": ["Same OP_GRID/cache/StyleTable clone gaps; no wasm32 layout benchmark gate."],
+          "verdict_notes": "Runs in headless Chrome CDP demo via compiled wasm32 Taffy 0.9."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:753-795", "crates/forma-runtime/src/engine/mod.rs:1938"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout"],
-          "gaps": ["`runner-pending` Android emulator CI", "Un-wired DPR/RTL in `FrameEngine`", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:708-735",
+            "crates/forma-runtime/src/engine/mod.rs:2174-2258"
+          ],
+          "native_api_symbols": ["add_root_inset_padding", "taffy::compute_flexbox_layout", "OP_GRID"],
+          "gaps": ["Cutout/IME insets always trigger O(N) StyleTable clone per relayout; same OP_GRID omissions and 8-pass composite cap."],
+          "verdict_notes": "Exercised transitively in API 35 emulator E2E."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-layout/src/world.rs:150-218", "crates/forma-layout/src/world.rs:753-795", "crates/forma-runtime/src/engine/mod.rs:1938"],
-          "native_api_symbols": ["taffy::compute_root_layout", "taffy::compute_flexbox_layout", "taffy::compute_grid_layout"],
-          "gaps": ["Un-wired DPR/RTL in `FrameEngine`", "No per-subtree mixed LTR/RTL", "`no_std --lib` tests fail (6 errors)"]
+          "evidence_file_lines": [
+            "crates/forma-layout/src/world.rs:708-735",
+            "crates/forma-runtime/src/engine/mod.rs:2174-2258"
+          ],
+          "native_api_symbols": ["add_root_inset_padding", "taffy::compute_flexbox_layout", "OP_GRID"],
+          "gaps": ["Safe-area insets always trigger O(N) StyleTable clone per relayout; same OP_GRID omissions and 8-pass composite cap."],
+          "verdict_notes": "Exercised transitively in iOS Simulator E2E."
         }
       }
     },
     {
       "id": "T2-04",
-      "title": "VSync/120Hz `VsyncDriver`/`VsyncPacer`, OS display-link APIs, and interruptible spring animations",
-      "cross_ref_tags": ["animation_vsync_interrupt"],
-      "summary": "`TransitionRuntime` (`crates/forma-runtime/src/motion.rs:1-90`, 588 LOC) implements a semi-implicit Euler spring solver preserving velocity on retargeting with critically/over-damped opacity clamping (`zeta >= 1.0`). For VSync pacing, `forma-platform` defines `VsyncDriver` + `VsyncPacer` (`lib.rs:448-555`) with native backends on macOS (`CVDisplayLink`), Windows (`DwmFlush`/`DwmGetCompositionTimingInfo`), and HarmonyOS (`OH_NativeVSync_*`), each with monotonic fallback diagnostics. Critical finding: `vsync_driver()`/`vsync_driver_mut()` have zero production call sites across the entire repo — only unit tests poll them. Host-loop pacing exists via Wayland `wl_surface.frame`, Web HTML `requestAnimationFrame`, Android Java `Choreographer`, and iOS Swift `CADisplayLink` (120Hz ProMotion), while Linux X11 has zero VSync pacing and `drmWaitVBlank` / DXGI `WaitForVBlank` / Rust `AChoreographer` are absent.",
-      "platform_matrix": {
+      "title": "FenwickHeights O(log N) variable-height virtual scroll index, lazy allocation & slot recycling",
+      "cross_ref_tags": ["virtual_scroll_large_list"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:4054-4090", "crates/forma-platform/src/win32/decode.rs:934-1045", "crates/forma-platform/src/win32/surface.rs:207-218", "crates/forma-runtime/src/motion.rs:1-90"],
-          "native_api_symbols": ["DwmGetCompositionTimingInfo", "DwmFlush", "forma_platform::Win32VsyncDriver"],
-          "gaps": ["No DXGI `IDXGISwapChain`/`WaitForVBlank`", "`DwmFlush()` blocks synchronously and passes `hwnd = NULL` (non-per-monitor)", "`vsync_driver()` never polled in production frame loops"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650",
+            "crates/forma-rust-dsl/src/widgets/data.rs:55-61"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState", "FenwickHeights::find_offset", "VirtualList::sync_heights"],
+          "gaps": [
+            "VirtualWindowState casts f64 Fenwick totals/offsets down to f32 (loses sub-pixel precision beyond ~16M dp).",
+            "VirtualList::sync_heights calls record_height row-by-row (O(N log N)) instead of batch O(N) rebuild().",
+            "100k --variable-height bench-gate runs only on Linux, not Windows."
+          ],
+          "verdict_notes": "Genuine 1-indexed Fenwick tree with overflow rollback, catastrophic-cancellation rebuild guard, lazy allocation for uniform lists, and BottomSticky anchoring."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/wayland/wire.rs:2526-2531", "crates/forma-platform/src/linux/wayland/state.rs:1085-1087", "crates/forma-platform/src/linux/wayland/state.rs:1417-1475", "crates/forma-platform/src/linux/x11/surface.rs:1285-1493"],
-          "native_api_symbols": ["wl_surface.frame", "wl_surface.commit", "WaylandFramePacer"],
-          "gaps": ["No `VsyncDriver` trait implementation", "No `drmWaitVBlank`", "X11 backend has zero VSync/Present frame pacing"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650",
+            "crates/forma-rust-dsl/src/widgets/data.rs:55-61",
+            ".github/workflows/ci.yml:544-585"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState", "FenwickHeights::prefix_sum", "FenwickHeights::find_offset", "FenwickHeights::rebuild"],
+          "gaps": [
+            "External scroll_offset/total_height exposed as f32 despite internal f64 storage.",
+            "VirtualList::sync_heights loops record_height (O(N log N)) rather than batch rebuild (O(N))."
+          ],
+          "verdict_notes": "Release CI bench-gate enforces 100,000 items / 500 frames --variable-height with max p95 <= 10.0ms, TTFF <= 150ms, peak RSS <= 20 MiB on ubuntu-latest."
         },
         "macOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:2980-3210", "crates/forma-platform/src/macos/vsync.rs:24-196", "crates/forma-platform/src/macos/surface.rs:356-371", "crates/forma-runtime/src/motion.rs:1-90"],
-          "native_api_symbols": ["CVDisplayLinkCreateWithActiveCGDisplays", "CVDisplayLinkSetOutputCallback", "CVDisplayLinkStart", "CVDisplayLinkStop", "CVDisplayLinkGetNominalOutputVideoRefreshPeriod", "CVDisplayLinkRelease", "mach_timebase_info", "mach_absolute_time"],
-          "gaps": ["`CVDisplayLink` deprecated on macOS 15+ (no `CADisplayLink`/`CAMetalDisplayLink`)", "Global active display rather than per-window `CGDirectDisplayID`", "`vsync_driver()` never polled in production frame loops"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState", "VirtualWindowState::record_height"],
+          "gaps": ["Same f32 external offset narrowing and O(N log N) sync_heights; bench-gate not executed on macos-latest."],
+          "verdict_notes": "Verified by unit tests in workspace gate; no macOS release perf gate."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:792-925", "crates/forma-platform/src/harmonyos/framebuffer.rs:409-585", "crates/forma-platform/src/harmonyos/surface.rs:93-117"],
-          "native_api_symbols": ["OH_NativeVSync_Create", "OH_NativeVSync_Destroy", "OH_NativeVSync_RequestFrame", "OH_NativeVSync_GetPeriod"],
-          "gaps": ["Generic `forma_vsync` instance (no per-display PC multi-window refresh rate)", "Potential one-time `Arc<AtomicU64>` leak on destroy with pending callback (`ffi.rs:866-870`)", "`vsync_driver()` never polled in production loops", "`runner-pending` OHOS PC CI"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState"],
+          "gaps": ["Same f32 narrowing and sync_heights gaps; no OHOS-PC runtime CI or perf benchmark."],
+          "verdict_notes": "Shared no_std-friendly Fenwick index."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/harmonyos/ffi.rs:792-925", "crates/forma-platform/src/harmonyos/framebuffer.rs:409-585", "crates/forma-platform/src/harmonyos/surface.rs:93-117"],
-          "native_api_symbols": ["OH_NativeVSync_Create", "OH_NativeVSync_Destroy", "OH_NativeVSync_RequestFrame", "OH_NativeVSync_GetPeriod"],
-          "gaps": ["No LTPO variable-refresh-rate hint API", "Potential one-time `Arc<AtomicU64>` leak on destroy with pending callback (`ffi.rs:866-870`)", "`vsync_driver()` never polled in production loops", "`runner-pending` OHOS Mobile CI"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState"],
+          "gaps": ["Same f32 narrowing and sync_heights gaps; no OHOS-Mobile runtime CI or perf benchmark."],
+          "verdict_notes": "Shared Fenwick index; separate mobile entry from HarmonyOS-PC."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["examples/forma-shell-web-demo/index.html:76-86", "crates/forma-platform/src/web/canvas.rs:449", "crates/forma-platform/src/web/fuic_host.rs:279"],
-          "native_api_symbols": ["requestAnimationFrame", "setInterval"],
-          "gaps": ["No `web_sys::Window::request_animation_frame` or `VsyncDriver` impl in `crates/forma-platform/src/web/` (only demo HTML JS loop)", "Fixed 200ms `setInterval` fallback when `document.hidden`"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState"],
+          "gaps": ["Same f32 narrowing and sync_heights gaps; no browser 100k-item benchmark gate."],
+          "verdict_notes": "Pure Vec<f64> implementation compiles cleanly to wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:9", "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:22", "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:98-111", "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:53"],
-          "native_api_symbols": ["android.view.Choreographer", "Choreographer.FrameCallback", "Choreographer.getInstance().postFrameCallback", "Choreographer.getInstance().removeFrameCallback"],
-          "gaps": ["No Rust NDK `AChoreographer_postFrameCallback64` or `VsyncDriver` impl", "`runner-pending` Android emulator CI (platform-matrix.yml:566)"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState"],
+          "gaps": ["Same f32 narrowing and sync_heights gaps; no Android device/emulator 100k perf gate."],
+          "verdict_notes": "Shared Fenwick index; unit tests run on desktop hosts only."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:5-15", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:257-286", "examples/forma-ios-host/Tests/FormaUIKitSimProbe/main.swift:385-391"],
-          "native_api_symbols": ["CADisplayLink", "CAFrameRateRange", "preferredFrameRateRange"],
-          "gaps": ["No Rust `VsyncDriver`/`CADisplayLink` impl in `crates/forma-platform/src/ios/` (Swift host only)", "No physical 120Hz ProMotion device CI"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/state/collections.rs:29-271",
+            "crates/forma-design/src/state/collections.rs:429-650"
+          ],
+          "native_api_symbols": ["FenwickHeights", "VirtualWindowState"],
+          "gaps": ["Same f32 narrowing and sync_heights gaps; no iOS device/simulator 100k perf gate."],
+          "verdict_notes": "Shared Fenwick index; unit tests run on desktop hosts only."
         }
       }
     },
     {
       "id": "T2-05",
-      "title": "`AccessibilityTree` semantic invariants, `NativeViewArena` lifecycle, and OS a11y bridges",
-      "cross_ref_tags": ["a11y_semantic_tree_ai"],
-      "summary": "`AccessibilityTree` (`crates/forma-kernel/src/accesskit.rs:389-780`, 1,270 LOC) enforces P2 `Role::is_interactive()` + non-blank name (`accesskit.rs:413-415`), generational `NodeId` isolation, focus-clearing on unregister (`accesskit.rs:463-466`), dangling relation cleanup (`accesskit.rs:447-460`), `LiveRegion`/`AxRelation`/`AxAgentAction`/14-bit `AxStates`, and bitwise float equality in `sync_layout_rects` (`accesskit.rs:737-764`). `NativeViewArena` (`crates/forma-kernel/src/extension.rs:551-624`) retires slots at `u32::MAX` without wrapping generation to `0`, paired with `NativeViewRegistry` deferred unmount + retry (`crates/forma-platform/src/hybrid.rs:153-230`). Platform bridges expose real native a11y APIs across all 8 OSes; HarmonyOS lags behind `NEEDS-ABI-V3` (`ime_a11y.rs:352`).",
-      "platform_matrix": {
+      "title": "VSync and 120Hz frame pacing across 8 platforms",
+      "cross_ref_tags": ["animation_vsync_interrupt"],
+      "per_platform": {
         "Windows": {
-          "level": "L3",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-kernel/src/extension.rs:551-624", "crates/forma-platform/src/win32/ffi.rs:92", "crates/forma-platform/src/win32/ffi.rs:480-515", "crates/forma-platform/src/win32/ffi.rs:773", "crates/forma-platform/src/win32/ffi.rs:2838"],
-          "native_api_symbols": ["IRawElementProviderSimple", "UiaReturnRawElementProvider", "UiaHostProviderFromHwnd", "UiaRaiseAutomationEvent"],
-          "gaps": ["`forma-kernel --no-default-features --lib` test compile errors (`accesskit.rs:1021-1023`)", "No live Narrator screen-reader E2E in CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/win32/ffi.rs:36",
+            "crates/forma-platform/src/win32/ffi.rs:7976-8013",
+            "crates/forma-platform/src/win32/decode.rs:1250-1325",
+            "crates/forma-platform/src/win32/surface.rs:210-228",
+            "crates/forma-platform/src/win32/surface.rs:784-785",
+            "crates/forma-platform/src/win32/surface.rs:1211-1215"
+          ],
+          "native_api_symbols": [
+            "DwmGetCompositionTimingInfo",
+            "DwmFlush",
+            "Win32VsyncDriver",
+            "VsyncPacer"
+          ],
+          "gaps": [
+            "DwmFlush() blocks synchronously inside request_next_tick() on the CPU present_bgra path.",
+            "DX12 wgpu path relies on swapchain pacing without explicit DXGI frame-latency waitable object telemetry.",
+            "No physical 120Hz/144Hz monitor CI verification (windows-latest runner)."
+          ],
+          "verdict_notes": "Real DWM refresh-rate query and DwmFlush pacing with explicit MonotonicFallback diagnostic reason."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-platform/src/linux/atspi_dbus.rs:45-47", "crates/forma-platform/src/linux/atspi_dbus.rs:1224", "crates/forma-platform/src/linux/atspi_dbus.rs:1341"],
-          "native_api_symbols": ["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Component"],
-          "gaps": ["`linux-atspi` is feature-gated (tested in `platform-matrix.yml` nightly, omitted from PR `ci.yml` gates)", "No live Orca AT-SPI2 daemon E2E"]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/linux/wayland/wire.rs:2636-2640",
+            "crates/forma-platform/src/linux/wayland/mod.rs:442",
+            "crates/forma-platform/src/linux/x11/mod.rs:83-225",
+            "crates/forma-platform/src/linux/x11/surface.rs:389",
+            "crates/forma-platform/src/linux/x11/surface.rs:1740",
+            "crates/forma-platform/src/linux/x11/wire.rs:2004"
+          ],
+          "native_api_symbols": [
+            "wl_surface.frame",
+            "VsyncScheduler",
+            "X11VsyncDriver",
+            "X11VsyncFfi",
+            "VsyncPacer"
+          ],
+          "gaps": [
+            "Wayland fallback hardcodes VsyncScheduler::new(60) without querying output refresh rate or wp_presentation.",
+            "X11 has no live hardware VBlank FFI wired (x11_vsync_noop_* only; honestly reports MonotonicFallback seeded from RandR refresh Hz unless caller injects X11VsyncFfi)."
+          ],
+          "verdict_notes": "Wayland genuinely arms wl_surface.frame() callbacks; X11 dynamically reads RandR Hz (incl. 120/144Hz tests) but uses timer fallback without injected VBlank."
         },
         "macOS": {
-          "level": "L3",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-platform/src/macos/ffi.rs:178", "crates/forma-platform/src/macos/ffi.rs:2644-2724", "crates/forma-platform/src/macos/surface.rs:287"],
-          "native_api_symbols": ["NSAccessibilityElement", "NSAccessibilityPostNotificationWithUserInfo", "NSAccessibilityAnnouncementRequestedNotification", "NSAccessibilityFocusedUIElementChangedNotification", "NSAccessibilityLayoutChangedNotification"],
-          "gaps": ["`forma-kernel --no-default-features --lib` test compile errors (`accesskit.rs:1021-1023`)", "No live VoiceOver UI automation test in CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/macos/vsync.rs:1-155",
+            "crates/forma-platform/src/macos/ffi.rs:3826-3837",
+            "crates/forma-platform/src/macos/ffi.rs:3905-4045",
+            "crates/forma-platform/src/macos/surface.rs:379-402",
+            "crates/forma-platform/src/macos/surface.rs:1390-1394"
+          ],
+          "native_api_symbols": [
+            "CVDisplayLinkCreateWithActiveCGDisplays",
+            "CVDisplayLinkSetOutputCallback",
+            "CVDisplayLinkGetNominalOutputVideoRefreshPeriod",
+            "CVDisplayLinkStart",
+            "CVDisplayLinkStop",
+            "CVDisplayLinkRelease",
+            "mach_absolute_time",
+            "MacVsyncDriver"
+          ],
+          "gaps": [
+            "CVDisplayLink is deprecated on macOS 15+ (should migrate to NSView/CAMetalLayer CADisplayLink).",
+            "CVDisplayLinkGetNominalOutputVideoRefreshPeriod returns nominal rate rather than adaptive ProMotion variable cadence.",
+            "No physical 120Hz ProMotion CI validation."
+          ],
+          "verdict_notes": "Strong realtime hygiene: callback is lock-free (atomics + mach_absolute_time), and cv_display_link_destroy drops DISPLAY_LINKS mutex before CVDisplayLinkStop."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-platform/src/harmonyos/ffi.rs:495", "crates/forma-platform/src/harmonyos/ffi.rs:569-651", "crates/forma-platform/src/harmonyos/ime_a11y.rs:314-352"],
-          "native_api_symbols": ["ArkUIAccessibilityElementInfo", "OH_ArkUI_AccessibilityProvider"],
-          "gaps": ["`NEEDS-ABI-V3` defers `live_region`, `relations`, `agent_actions`, and `AxStates` bits `0..=13` (`ime_a11y.rs:352`)", "`runner-pending` OHOS PC CI"]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:827-955",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:406-520",
+            "crates/forma-platform/src/harmonyos/surface.rs:171-226",
+            "crates/forma-platform/src/harmonyos/surface.rs:774-778"
+          ],
+          "native_api_symbols": [
+            "OH_NativeVSync_Create",
+            "OH_NativeVSync_Destroy",
+            "OH_NativeVSync_GetPeriod",
+            "OH_NativeVSync_RequestFrame",
+            "OhosVsyncDriver"
+          ],
+          "gaps": [
+            "No PC-specific vs Mobile VSync policy split; both share OhosVsyncDriver.",
+            "ohos_vsync_request_frame holds OHOS_VSYNCS mutex across OH_NativeVSync_RequestFrame (callback itself is lock-free AtomicU64).",
+            "Documented intentional single Arc leak if OHOS drops a pending callback on destroy (ffi.rs:902-904).",
+            "Zero real OHOS-PC runtime CI (hardware-gated exit 2)."
+          ],
+          "verdict_notes": "Real OH_NativeVSync CAPI bindings with lock-free callback slot and mutex drop before Destroy, unverified on real HarmonyOS-PC hardware."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-platform/src/harmonyos/ffi.rs:495", "crates/forma-platform/src/harmonyos/ffi.rs:569-651", "crates/forma-platform/src/harmonyos/ime_a11y.rs:314-352"],
-          "native_api_symbols": ["ArkUIAccessibilityElementInfo", "OH_ArkUI_AccessibilityProvider"],
-          "gaps": ["`NEEDS-ABI-V3` defers `live_region`, `relations`, `agent_actions`, and `AxStates` bits `0..=13` (`ime_a11y.rs:352`)", "`runner-pending` OHOS Mobile CI"]
+          "evidence_file_lines": [
+            "crates/forma-platform/src/harmonyos/ffi.rs:827-955",
+            "crates/forma-platform/src/harmonyos/framebuffer.rs:406-520",
+            "crates/forma-platform/src/harmonyos/surface.rs:774-778"
+          ],
+          "native_api_symbols": [
+            "OH_NativeVSync_Create",
+            "OH_NativeVSync_Destroy",
+            "OH_NativeVSync_GetPeriod",
+            "OH_NativeVSync_RequestFrame",
+            "OhosVsyncDriver"
+          ],
+          "gaps": [
+            "No LTPO/adaptive 120Hz mobile frame-rate hint API; shares OhosVsyncDriver identically with PC.",
+            "Mutex held during OH_NativeVSync_RequestFrame; potential 1-Arc leak if callback dropped on destroy.",
+            "Zero real OHOS-Mobile runtime CI (hardware-gated exit 2)."
+          ],
+          "verdict_notes": "Real OH_NativeVSync CAPI bindings; lacks mobile adaptive refresh hints and real device CI."
         },
         "Web": {
-          "level": "L3",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "crates/forma-platform/src/web/aria_mirror.rs:18-28", "crates/forma-platform/src/web/aria_mirror.rs:160-183"],
-          "native_api_symbols": ["aria-label", "aria-live", "aria-labelledby", "Element::set_attribute"],
-          "gaps": ["DOM/ARIA mirror verified in headless Chrome CDP; no live NVDA/VoiceOver browser test"]
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-platform/src/web/fuic_host.rs:280",
+            "examples/forma-shell-web-demo/index.html:78-80"
+          ],
+          "native_api_symbols": ["requestAnimationFrame"],
+          "gaps": [
+            "No request_animation_frame loop or VsyncDriver implementation exists in crates/forma-platform/src/web/ (fuic_host.rs:280 is a doc comment only).",
+            "Pacing exists solely as raw JS requestAnimationFrame(loop) in examples/forma-shell-web-demo/index.html.",
+            "No refresh-rate estimation, frame-pacing diagnostics, or 120Hz test verification."
+          ],
+          "verdict_notes": "Rated L1 because the platform crate itself ships no Web VSync driver; only the demo HTML shell calls requestAnimationFrame."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:36", "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:166", "examples/android-e2e/java/com/formaui/e2e/FormaSurfaceView.java:194-310"],
-          "native_api_symbols": ["AccessibilityNodeProvider", "AccessibilityNodeInfo", "AccessibilityNodeInfo.ACTION_CLICK", "AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS"],
-          "gaps": ["`runner-pending` Android emulator CI (platform-matrix.yml:566)"]
+          "evidence_file_lines": [
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:14",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:35",
+            "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:492-516"
+          ],
+          "native_api_symbols": ["android.view.Choreographer", "Choreographer.FrameCallback", "postFrameCallback", "removeFrameCallback"],
+          "gaps": [
+            "No AChoreographer_postFrameCallback64 or VsyncDriver in crates/forma-platform/src/android/.",
+            "No Surface.setFrameRate() 120Hz hint (API 30+) or frame-deadline telemetry.",
+            "API 35 SwiftShader emulator CI does not validate physical 120Hz cadence."
+          ],
+          "verdict_notes": "Real Choreographer VSync loop in outer Java host properly started/stopped on lifecycle, absent from the Rust Android backend crate."
         },
         "iOS": {
-          "level": "L3",
-          "evidence": ["crates/forma-kernel/src/accesskit.rs:389-466", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:98", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:376"],
-          "native_api_symbols": ["UIAccessibilityElement", "FormaAccessibilityElement"],
-          "gaps": ["Verified on `ios-simulator` via `FormaUIKitSimProbe`; no physical device VoiceOver test"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaHostCore.swift:859-866",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:157-166",
+            "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:509-530"
+          ],
+          "native_api_symbols": ["CADisplayLink", "CAFrameRateRange", "preferredFrameRateRange"],
+          "gaps": [
+            "No CADisplayLink or VsyncDriver in crates/forma-platform/src/ios/; lives only in outer Swift example host.",
+            "No physical ProMotion 120Hz device CI validation (Simulator only)."
+          ],
+          "verdict_notes": "Real dirty-driven CADisplayLink requesting CAFrameRateRange(min: 60, max: 120, preferred: 120) with weak proxy avoiding retain cycles."
         }
       }
     },
     {
       "id": "T2-06",
-      "title": "Headless widget state machines (`forma-design/src/state/*`) and Rust DSL widget catalog binding",
-      "cross_ref_tags": ["widget_catalog_state"],
-      "summary": "`crates/forma-design/src/state/` provides headless `no_std + alloc` state machines (`core.rs` 246 LOC, `inputs.rs` 389 LOC, `form.rs` 822 LOC, `collections.rs` 1,194 LOC, `overlays.rs` 211 LOC) paired with `crates/forma-rust-dsl/src/widgets/` (9,524 LOC across 16 widget modules, verified by `codegen-ir --check-widget-catalog` in `ci.yml`). Gap: `forma-design --no-default-features --lib` tests fail to compile at `collections.rs:1121`.",
-      "platform_matrix": {
+      "title": "Multithreading ComputePool, Web WorkerComputePool (COOP/COEP vs MessageChannel/SAB), and lock contention/ordering",
+      "cross_ref_tags": ["reactive_engine_threading_sync"],
+      "per_platform": {
         "Windows": {
           "level": "L3",
-          "evidence": ["crates/forma-design/src/state/form.rs:1", "crates/forma-design/src/state/inputs.rs:1", "crates/forma-design/src/state/overlays.rs:1", "crates/forma-rust-dsl/src/widgets/mod.rs:1"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`no_std --lib` test compile error in `collections.rs:1121`"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            "crates/forma-runtime/src/compute.rs:1242-1335",
+            "crates/forma-platform/src/win32/ffi.rs:457-490"
+          ],
+          "native_api_symbols": ["ComputePool", "ComputeBridge::try_drain_budgeted", "CancellationToken", "std::sync::Mutex", "std::sync::Condvar", "UIA_SNAPSHOTS"],
+          "gaps": ["lock_unpoison recovers poisoned mutexes unconditionally; no work-stealing across priority lanes."],
+          "verdict_notes": "Bounded 3-tier priority OS thread pool (<=16 workers), panic isolation via catch_unwind, graceful join on Drop, zero lock held across job/commit callbacks, and non-nested UIA_SNAPSHOTS -> Win32UiaSnapshot lock discipline."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:1121", ".github/workflows/ci.yml:188-190"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["CI job `forma-design no-default-features lib tests` (`ci.yml:190`) fails to compile on HEAD due to unguarded `std::time::Instant::now()` at `collections.rs:1121`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            "crates/forma-runtime/src/compute.rs:1242-1335",
+            ".github/workflows/ci.yml:488-542"
+          ],
+          "native_api_symbols": ["ComputePool", "ComputeBridge::try_drain_budgeted", "worker_loop", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": ["No priority-inversion mitigation or work-stealing; lock_unpoison silently absorbs poisoned locks."],
+          "verdict_notes": "Verified on Linux workspace tests and ASan/LSan; worker_loop drops queues mutex before executing task/hooks/outcome notifications."
         },
         "macOS": {
           "level": "L3",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/src/state/form.rs:1", "crates/forma-rust-dsl/src/widgets/mod.rs:1"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`no_std --lib` test compile error in `collections.rs:1121`"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            "crates/forma-runtime/src/compute.rs:1242-1335",
+            "crates/forma-platform/src/macos/ffi.rs:3898-4045"
+          ],
+          "native_api_symbols": ["ComputePool", "ComputeBridge::try_drain_budgeted", "DISPLAY_LINKS", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": ["Same unconditional lock_unpoison and static FIFO-per-priority queues."],
+          "verdict_notes": "Verified on macos-latest; CVDisplayLink registry mutex released before stop/drop."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/Cargo.toml:14-18"],
-          "native_api_symbols": ["forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`runner-pending` OHOS PC CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            "crates/forma-platform/src/harmonyos/ffi.rs:853-935",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40"
+          ],
+          "native_api_symbols": ["ComputePool", "OHOS_VSYNCS", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": [
+            "panic=abort in forma-ohos-napi defeats catch_unwind worker panic isolation.",
+            "ohos_vsync_request_frame holds OHOS_VSYNCS lock across OH_NativeVSync_RequestFrame.",
+            "Zero real OHOS-PC runtime CI."
+          ],
+          "verdict_notes": "Native threads compile and share lock-free callback/budgeted-drain architecture; unverified on device."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/Cargo.toml:14-18"],
-          "native_api_symbols": ["forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            "crates/forma-platform/src/harmonyos/ffi.rs:853-935",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40"
+          ],
+          "native_api_symbols": ["ComputePool", "OHOS_VSYNCS", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": [
+            "panic=abort defeats catch_unwind worker panic isolation.",
+            "OHOS_VSYNCS mutex held during OH_NativeVSync_RequestFrame.",
+            "Zero real OHOS-Mobile runtime CI."
+          ],
+          "verdict_notes": "Separate mobile target from HarmonyOS-PC with same runtime/CI gaps."
         },
         "Web": {
-          "level": "L2",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/src/state/collections.rs:1121"],
-          "native_api_symbols": ["forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`collections.rs:1121` `no_std` test error (`std::time::Instant::now()`)"]
+          "level": "L1",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:116-120",
+            "crates/forma-runtime/src/compute.rs:242-308",
+            "crates/forma-runtime/src/compute.rs:457-515",
+            "crates/forma-runtime/src/compute.rs:861-868",
+            "crates/forma-platform/src/web/worker.rs:1-22",
+            "crates/forma-platform/src/web/worker.rs:66-77",
+            "crates/forma-platform/src/web/worker.rs:365-395",
+            "examples/forma-shell-web-demo/src/web.rs:704-720",
+            "scripts/check-web-e2e.sh:579-598"
+          ],
+          "native_api_symbols": ["WorkerComputePool", "BrowserWorkerTransport", "probe_web_compute_capabilities", "check_shared_memory_ready", "postMessage", "SharedArrayBuffer"],
+          "gaps": [
+            "No MessageChannel exists anywhere in the repository; BrowserWorkerTransport uses plain worker.postMessage structured cloning (not even transferable ArrayBuffer list).",
+            "No SharedArrayBuffer ring buffer or Atomics usage exists anywhere; even under COOP/COEP, debug_worker_smoke('shared_memory') only checks crossOriginIsolated/SharedArrayBuffer existence then runs JS 'echo' with b'shm-ok' over postMessage.",
+            "DEFAULT_WORKER_JS is a pure JS stub (echo/sum_u32/panic_test/hang_test) — does NOT execute Rust WASM inside a Worker, and truncates u64 id/epoch/generation to u32 via >>> 0.",
+            "cancel() calls slot.terminate(), hard-killing and respawning the Worker on every cancellation.",
+            "ComputePool::new fails with CapabilityDenied without wasm atomics, and JobOutcome::wait() silently degrades to non-blocking self.status()."
+          ],
+          "verdict_notes": "Rated L1 honestly: COOP/COEP Pass 1b proves header probing + JS echo only, NOT true shared-memory or Rust WASM multithreading."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/Cargo.toml:14-18"],
-          "native_api_symbols": ["forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`runner-pending` Android emulator CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            ".github/workflows/platform-matrix.yml:577-745"
+          ],
+          "native_api_symbols": ["ComputePool", "ComputeBridge::try_drain_budgeted", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": ["No Android-target ComputePool stress/contention test in CI."],
+          "verdict_notes": "Native OS threads available on aarch64-linux-android; shared lock-safe pool."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/core.rs:1", "crates/forma-design/Cargo.toml:14-18"],
-          "native_api_symbols": ["forma_design::state::VirtualWindowState", "forma_kernel::NodeId"],
-          "gaps": ["`collections.rs:1121` `no_std` test error", "No direct Rust `forma-design` suite on iOS Simulator"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/compute.rs:847-1085",
+            ".github/workflows/platform-matrix.yml:747-796"
+          ],
+          "native_api_symbols": ["ComputePool", "ComputeBridge::try_drain_budgeted", "std::sync::Mutex", "std::sync::Condvar"],
+          "gaps": ["No iOS-target ComputePool stress/contention test in CI."],
+          "verdict_notes": "Native OS threads available on aarch64-apple-ios; shared lock-safe pool."
         }
       }
     },
     {
       "id": "T2-07",
-      "title": "Virtual scrolling (`FenwickHeights` + `VirtualWindowState`) and 100k variable-height slot pooling",
-      "cross_ref_tags": ["virtual_scroll_large_list"],
-      "summary": "`FenwickHeights` (`crates/forma-design/src/state/collections.rs:29-80`) and `VirtualWindowState` (`collections.rs:429`) provide lazy-initialized O(log N) variable-height prefix sums with catastrophic-cancellation rebuild guards (`CANCEL_SHRINK_RATIO = 1e-6`, `CANCEL_ABS_MULTIPLE = 1_000_000.0`), sticky-header clamping, and bounded slot recycling (<=30 slots for 100k rows tested at `collections.rs:1039-1155`). Gap: the 100k benchmark test at `collections.rs:1121` calls `std::time::Instant::now()` without `#[cfg(feature = \"std\")]`, breaking `cargo test -p forma-design --no-default-features --lib` (declared in `.github/workflows/ci.yml:190`).",
-      "platform_matrix": {
+      "title": "UiCommandExecutor::apply_bytes_rollback_safe transactional integrity",
+      "cross_ref_tags": ["reactive_engine_threading_sync"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429", "crates/forma-design/src/state/collections.rs:1039-1155"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`collections.rs:1121` unguarded `std::time::Instant::now()` breaks `no_std --lib` tests"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/ir.rs:7035",
+            "crates/forma-runtime/src/ir.rs:7386",
+            "crates/forma-runtime/src/engine/text.rs:1471-1525",
+            "crates/forma-runtime/src/engine/text.rs:1557-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot", "DeferredCommitOp", "validate_and_fold_batch"],
+          "gaps": [
+            "NodeUndoSnapshot omits self.editor (caret/selection/undo history) and self.state_store (NodeStateStore).",
+            "Post-commit deferred ops silently discard errors via let _ = engine.unmount_subtree(node) and let _ = engine.feed_targeted_pointer_event(...) (ir.rs:3011, 3022).",
+            "O(N) upfront clone of all executor NodeTables/BTreeMaps on every rollback-safe reload."
+          ],
+          "verdict_notes": "Real two-phase validate + checkpoint + deferred destructive ops + chronological replay + reparent-safe rollback; downgraded to L2 for incomplete snapshot domain and ignored post-commit errors."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:1121", ".github/workflows/ci.yml:188-190"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`ci.yml:190` (`cargo test -p forma-design --no-default-features --lib`) fails compile at `collections.rs:1121`"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot", "DeferredCommitOp"],
+          "gaps": ["Same missing editor/state_store snapshot, ignored post-commit deferred errors, and O(N) clone overhead."],
+          "verdict_notes": "Verified by ir.rs rollback tests on Linux CI."
         },
         "macOS": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429", "crates/forma-design/src/state/collections.rs:1121"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`collections.rs:1121` unguarded `std::time::Instant::now()` breaks `no_std --lib` tests"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot", "DeferredCommitOp"],
+          "gaps": ["Same missing editor/state_store snapshot, ignored post-commit deferred errors, and O(N) clone overhead."],
+          "verdict_notes": "Verified by ir.rs rollback tests on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`runner-pending` OHOS PC CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot"],
+          "gaps": ["Same rollback gaps plus no OHOS-PC runtime CI."],
+          "verdict_notes": "Shared FUIC v2 transactional executor used by OHOS NAPI host."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot"],
+          "gaps": ["Same rollback gaps plus no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared FUIC v2 transactional executor; separate mobile target."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:1121"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot"],
+          "gaps": ["Same rollback gaps; O(N) snapshot clones add extra GC/linear-memory churn in wasm32."],
+          "verdict_notes": "Shared FUIC v2 transactional executor compiled into web host."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`runner-pending` Android emulator CI", "`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot"],
+          "gaps": ["Same rollback gaps; no Android-target rollback unit test."],
+          "verdict_notes": "Shared FUIC v2 transactional executor."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-design/src/state/collections.rs:29-80", "crates/forma-design/src/state/collections.rs:429"],
-          "native_api_symbols": ["forma_design::state::FenwickHeights", "forma_design::state::VirtualWindowState"],
-          "gaps": ["`collections.rs:1121` `no_std` test error"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/ir.rs:2692-3078",
+            "crates/forma-runtime/src/engine/text.rs:1471-1635"
+          ],
+          "native_api_symbols": ["UiCommandExecutor::apply_bytes_rollback_safe", "EngineRollbackCheckpoint", "NodeUndoSnapshot"],
+          "gaps": ["Same rollback gaps; no iOS-target rollback unit test."],
+          "verdict_notes": "Shared FUIC v2 transactional executor."
         }
       }
     },
     {
       "id": "T2-08",
-      "title": "Design tokens, `Theme`, and OS dark/light mode appearance following",
-      "cross_ref_tags": ["theme_dark_mode_tokens"],
-      "summary": "`crates/forma-design/src/theme.rs` (1,842 LOC) defines DTCG 2025.10 semantic tokens and `Theme` resolution. Platform appearance detection uses real native APIs on all 8 OSes, with notable gaps: Linux `linux-portal` (`org.freedesktop.portal.Settings`) is default-off and untested in CI; HarmonyOS high-contrast forwarding is deferred behind `NEEDS-ABI-V3`; Android/HarmonyOS matrix jobs are `runner-pending`.",
-      "platform_matrix": {
+      "title": "TextEngine Parley shaping, BiDi cursor affinity, and L1/L2 LRU cache behavior",
+      "cross_ref_tags": ["text_shaping_complex_scripts"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:2975-2995", "crates/forma-platform/src/win32/decode.rs:422", "crates/forma-platform/src/win32/surface.rs:224"],
-          "native_api_symbols": ["RegGetValueW", "AppsUseLightTheme", "HKEY_CURRENT_USER"],
-          "gaps": ["Registry fallback returns `false` on error; no `IUISettings3` color-value change listener"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/cache.rs:76-260",
+            "crates/forma-text/src/engine.rs:23-60",
+            "crates/forma-text/src/engine.rs:514",
+            "crates/forma-text/src/engine.rs:527-531",
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960",
+            "crates/forma-text/src/engine.rs:1378-1620",
+            "crates/forma-text/src/spec.rs:409"
+          ],
+          "native_api_symbols": [
+            "parley::LayoutContext",
+            "parley::FontContext",
+            "parley::BaseDirection",
+            "ShapeCache",
+            "TextEngine::cached_layout",
+            "TextEngine::move_visual_cursor_with_affinity",
+            "CaretAffinity",
+            "TextCacheKey"
+          ],
+          "gaps": [
+            "Truncated/ellipsis layouts bypass ShapeCache layout storage (if !out.truncated at engine.rs:740-744), forcing repeated Parley shaping and binary-search truncation.",
+            "face_cache (cap 256) and font_blobs (cap 64) use FIFO eviction (VecDeque::pop_front at engine.rs:703-726), not LRU—can evict hot/embedded fonts.",
+            "register_font_bytes_internal resets the whole ShapeCache including stats (engine.rs:514).",
+            "prewarm_ascii antialias and subpixel_positioning config fields are explicit no-ops (engine.rs:527-531)."
+          ],
+          "verdict_notes": "Strong O(1) exact-key LRU ShapeCache with Arc<parley::Layout> sharing, quantize=true determinism, TextDirection in TextCacheKey, and CaretAffinity BiDi edge handling; downgraded to L2 for truncated-layout cache bypass and FIFO font eviction."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/portal.rs:39-41", "crates/forma-platform/src/linux/portal.rs:304-398", "crates/forma-platform/src/linux/portal.rs:418-432"],
-          "native_api_symbols": ["org.freedesktop.portal.Settings", "org.freedesktop.appearance", "SettingChanged"],
-          "gaps": ["Feature `linux-portal` is default-off and never enabled/tested in `ci.yml` or `platform-matrix.yml`"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/cache.rs:76-260",
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960",
+            "crates/forma-text/src/engine.rs:1378-1620"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "parley::BaseDirection", "ShapeCache", "TextEngine"],
+          "gaps": ["Same truncated-layout cache bypass, FIFO font_blobs/face_cache eviction, full cache reset on font registration, and no-op prewarm flags."],
+          "verdict_notes": "Bit-exact quantize=true shaping verified on Linux workspace tests."
         },
         "macOS": {
-          "level": "L3",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:2606-2619", "crates/forma-platform/src/macos/bridge.rs:200-230"],
-          "native_api_symbols": ["NSApplication::effectiveAppearance", "NSAppearanceNameAqua", "NSAppearanceNameDarkAqua", "bestMatchFromAppearancesWithNames"],
-          "gaps": ["Main-thread query only; verified on `macos-latest` VM"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/cache.rs:76-260",
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["Same truncated-layout cache bypass, FIFO font eviction, and no-op prewarm flags."],
+          "verdict_notes": "Verified on macos-latest workspace tests."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:80-87", "crates/forma-design/src/theme.rs:1"],
-          "native_api_symbols": ["ConfigurationConstant.ColorMode.COLOR_MODE_DARK", "onConfigurationUpdate"],
-          "gaps": ["Live `ContrastMode::High` forwarding deferred (`NEEDS-ABI-V3`)", "`runner-pending` OHOS PC CI"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/engine.rs:285-330",
+            "crates/forma-text/src/engine.rs:695-745",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["Embedded CJK font is opt-in in forma-ohos-napi; same cache bypass and FIFO eviction gaps; no OHOS-PC runtime CI."],
+          "verdict_notes": "Shared Parley shaper; relies on system fonts or opt-in packs on OHOS-PC."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["examples/forma-ohos-host/entry/src/main/ets/entryability/EntryAbility.ets:80-87", "crates/forma-design/src/theme.rs:1"],
-          "native_api_symbols": ["ConfigurationConstant.ColorMode.COLOR_MODE_DARK", "onConfigurationUpdate"],
-          "gaps": ["Live `ContrastMode::High` forwarding deferred (`NEEDS-ABI-V3`)", "`runner-pending` OHOS Mobile CI"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/engine.rs:285-330",
+            "crates/forma-text/src/engine.rs:695-745",
+            "bindings/forma-ohos-napi/Cargo.toml:1-40"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["Embedded CJK font is opt-in in forma-ohos-napi; same cache bypass and FIFO eviction gaps; no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared Parley shaper; separate mobile entry from HarmonyOS-PC."
         },
         "Web": {
-          "level": "L3",
-          "evidence": ["crates/forma-platform/src/web/mod.rs:155-196", "crates/forma-platform/src/web/web_surface.rs:613-621", "crates/forma-platform/src/web/web_surface.rs:847"],
-          "native_api_symbols": ["window.match_media", "(prefers-color-scheme: dark)"],
-          "gaps": ["Headless Chrome CDP only; no Firefox/Safari CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/cache.rs:76-260",
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["No OS system-font discovery inside wasm32 sandbox; depends on embedded/loaded font packs; same cache bypass and FIFO eviction gaps."],
+          "verdict_notes": "Pure-Rust Parley shaping runs cleanly in wasm32 without browser FontFace requirement."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:180-181", "examples/android-e2e/src/host.rs:1336"],
-          "native_api_symbols": ["Configuration.UI_MODE_NIGHT_MASK", "Configuration.UI_MODE_NIGHT_YES"],
-          "gaps": ["`runner-pending` Android emulator CI (platform-matrix.yml:566)"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["Same truncated-layout cache bypass and FIFO eviction gaps; CJK embedded font opt-in in android-e2e."],
+          "verdict_notes": "Shared Parley shaper exercised in API 35 emulator."
         },
         "iOS": {
-          "level": "L3",
-          "evidence": ["examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:223-230", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:705-708", "examples/forma-ios-host/Sources/FormaIosHost/FormaUIKitHost.swift:742"],
-          "native_api_symbols": ["UITraitCollection.userInterfaceStyle", "UITraitCollection.accessibilityContrast", "registerForTraitChanges"],
-          "gaps": ["Verified on `ios-simulator`; no physical device CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/engine.rs:695-745",
+            "crates/forma-text/src/engine.rs:910-960"
+          ],
+          "native_api_symbols": ["parley::LayoutContext", "parley::FontContext", "ShapeCache", "TextEngine"],
+          "gaps": ["Same truncated-layout cache bypass and FIFO eviction gaps; no iOS-target shaping benchmark."],
+          "verdict_notes": "Shared Parley shaper linked via FormaUniffi."
         }
       }
     },
     {
       "id": "T2-09",
-      "title": "Complex script text shaping (`forma-text` Parley/fontique/grapheme LRU engine)",
-      "cross_ref_tags": ["text_shaping_complex_scripts"],
-      "summary": "`forma-text` (`#![forbid(unsafe_code)]`, `engine.rs` 2,207 LOC) integrates `parley::{FontContext, LayoutContext, BaseDirection}`, `parley::fontique::{FallbackKey, Script}`, `ttf-parser`, and `unicode-segmentation::GraphemeCursor` with bounded two-level LRU `ShapeCache`/`LineBreakCache`. Gap: `FrameEngine` (`engine/mod.rs:1938`) passes `scale_factor=1.0` and LTR direction via `run_layout_with_text`.",
-      "platform_matrix": {
+      "title": "Rich text editing service (incremental EditOp/SpanPatch undo/redo & IME composition state)",
+      "cross_ref_tags": ["rich_text_editing_selection"],
+      "per_platform": {
         "Windows": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294", "crates/forma-text/src/engine.rs:846"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey", "unicode_segmentation::GraphemeCursor"],
-          "gaps": ["No DirectWrite fallback integration verified in CI", "Default `TextDirection::Auto` vs un-wired `FrameEngine` RTL"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/text_edit.rs:1-65",
+            "crates/forma-text/src/engine.rs:1378-1620"
+          ],
+          "native_api_symbols": ["TextEditorService", "EditOp", "SpanPatch", "CompositionState", "MAX_EDIT_HISTORY", "ime_hit_test_lines"],
+          "gaps": ["MAX_EDIT_HISTORY capped at 32 steps; editor state excluded from NodeUndoSnapshot rollback; truncated lines bypass layout cache on caret/hit-test queries."],
+          "verdict_notes": "Zero-full-text-clone reversible delta ops and span patching; OS IME bridge covered in T3."
         },
         "Linux": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294", ".github/workflows/ci.yml:192-194"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey", "unicode_segmentation::GraphemeCursor"],
-          "gaps": ["`forma-text --no-default-features --lib` runs in CI; no physical complex-script rendering E2E across CJK/Arabic/Indic"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/text_edit.rs:1-65",
+            "crates/forma-text/src/engine.rs:1378-1620"
+          ],
+          "native_api_symbols": ["TextEditorService", "EditOp", "SpanPatch", "CompositionState", "MAX_EDIT_HISTORY"],
+          "gaps": ["Same 32-step undo cap, missing rollback snapshot, and truncated-line cache bypass."],
+          "verdict_notes": "Verified by workspace unit tests on Linux."
         },
         "macOS": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294", "crates/forma-text/src/editing.rs:7"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey", "unicode_segmentation::GraphemeCursor"],
-          "gaps": ["No CoreText (`CTFont`/`CTLine`) shaper integration in `forma-text` (uses Parley cross-platform)"]
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/text_edit.rs:1-65",
+            "crates/forma-text/src/engine.rs:1378-1620"
+          ],
+          "native_api_symbols": ["TextEditorService", "EditOp", "SpanPatch", "CompositionState", "MAX_EDIT_HISTORY"],
+          "gaps": ["Same 32-step undo cap, missing rollback snapshot, and truncated-line cache bypass."],
+          "verdict_notes": "Verified by workspace unit tests on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey"],
-          "gaps": ["`runner-pending` OHOS PC CI", "No `OH_Drawing_TypographyCreate` bridge in `forma-text`"]
+          "evidence_file_lines": ["crates/forma-runtime/src/text_edit.rs:1-65"],
+          "native_api_symbols": ["TextEditorService", "EditOp", "CompositionState"],
+          "gaps": ["Same core gaps plus no OHOS-PC runtime CI."],
+          "verdict_notes": "Shared rich text editing core."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "No `OH_Drawing_TypographyCreate` bridge in `forma-text`"]
+          "evidence_file_lines": ["crates/forma-runtime/src/text_edit.rs:1-65"],
+          "native_api_symbols": ["TextEditorService", "EditOp", "CompositionState"],
+          "gaps": ["Same core gaps plus no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared rich text editing core; separate mobile entry."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294", "examples/forma-shell-web-demo/index.html:50-61"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey"],
-          "gaps": ["Fonts fetched explicitly over HTTP (`register_font_bytes`) with no `FontFace` system font discovery"]
+          "evidence_file_lines": ["crates/forma-runtime/src/text_edit.rs:1-65"],
+          "native_api_symbols": ["TextEditorService", "EditOp", "CompositionState"],
+          "gaps": ["Same core gaps; no direct wasm32 editing benchmark."],
+          "verdict_notes": "Shared rich text editing core compiled to wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey"],
-          "gaps": ["`runner-pending` Android emulator CI", "CJK font bundling gated behind optional `cjk-fonts` feature"]
+          "evidence_file_lines": ["crates/forma-runtime/src/text_edit.rs:1-65"],
+          "native_api_symbols": ["TextEditorService", "EditOp", "CompositionState"],
+          "gaps": ["Same core gaps; OS InputConnection bridge audited in T3."],
+          "verdict_notes": "Shared rich text editing core."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-text/src/lib.rs:1-28", "crates/forma-text/src/engine.rs:206-294"],
-          "native_api_symbols": ["parley::FontContext", "parley::LayoutContext", "parley::fontique::FallbackKey"],
-          "gaps": ["No physical device complex-script E2E"]
+          "evidence_file_lines": ["crates/forma-runtime/src/text_edit.rs:1-65"],
+          "native_api_symbols": ["TextEditorService", "EditOp", "CompositionState"],
+          "gaps": ["Same core gaps; OS UITextInput bridge audited in T3."],
+          "verdict_notes": "Shared rich text editing core."
         }
       }
     },
     {
       "id": "T2-10",
-      "title": "Rich text editing, selection, incremental `EditOp`/`SpanPatch` undo/redo, and IME preedit state",
-      "cross_ref_tags": ["rich_text_editing_selection"],
-      "summary": "`TextEditorService` (`crates/forma-runtime/src/text_edit.rs:1-90`, 1,146 LOC) manages caret, selection, anchor, bounded `MAX_EDIT_HISTORY = 32` undo/redo with incremental reversible `EditOp` + `SpanPatch` (zero full-text/span cloning), IME `CompositionState` retaining immutable `orig_end`, rich clipboard payloads, and drag selection.",
-      "platform_matrix": {
+      "title": "Typed NodeStateStore and widget catalog scheduling integration",
+      "cross_ref_tags": ["widget_catalog_state"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-runtime/src/engine/text.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp", "forma_runtime::text_edit::SpanPatch"],
-          "gaps": ["History hard-capped at `MAX_EDIT_HISTORY = 32`", "No live Win32 TSF rich-text E2E in CI"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/state_store.rs:39-65",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-100"
+          ],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable", "VirtualList"],
+          "gaps": ["Box<dyn AnyNodeTable> dynamic dispatch per key lookup; state_store excluded from NodeUndoSnapshot rollback."],
+          "verdict_notes": "Generational NodeId-guarded typed side-table state across 16 widget catalog modules; verified on windows-latest."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-runtime/src/engine/text.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp", "forma_runtime::text_edit::SpanPatch"],
-          "gaps": ["History hard-capped at `MAX_EDIT_HISTORY = 32`", "No live IBus/Fcitx preedit E2E in CI"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/state_store.rs:39-65",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-100"
+          ],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable", "VirtualList"],
+          "gaps": ["Dynamic dispatch per lookup; excluded from NodeUndoSnapshot rollback."],
+          "verdict_notes": "Verified on Linux workspace tests."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-platform/tests/macos_ime.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::CompositionState"],
-          "gaps": ["History hard-capped at `MAX_EDIT_HISTORY = 32`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/state_store.rs:39-65",
+            "crates/forma-rust-dsl/src/widgets/data.rs:16-100"
+          ],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable", "VirtualList"],
+          "gaps": ["Dynamic dispatch per lookup; excluded from NodeUndoSnapshot rollback."],
+          "verdict_notes": "Verified on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-platform/src/harmonyos/ime_a11y.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp"],
-          "gaps": ["`runner-pending` OHOS PC CI", "History cap `MAX_EDIT_HISTORY = 32`"]
+          "evidence_file_lines": ["crates/forma-runtime/src/state_store.rs:39-65"],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable"],
+          "gaps": ["No OHOS-PC runtime CI; excluded from NodeUndoSnapshot rollback."],
+          "verdict_notes": "Shared typed state store."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-platform/src/harmonyos/ime_a11y.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "History cap `MAX_EDIT_HISTORY = 32`"]
+          "evidence_file_lines": ["crates/forma-runtime/src/state_store.rs:39-65"],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable"],
+          "gaps": ["No OHOS-Mobile runtime CI; excluded from NodeUndoSnapshot rollback."],
+          "verdict_notes": "Shared typed state store; separate mobile entry."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-runtime/src/engine/text.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::CompositionState"],
-          "gaps": ["History cap `MAX_EDIT_HISTORY = 32`", "No live CJK IME browser composition E2E"]
+          "evidence_file_lines": ["crates/forma-runtime/src/state_store.rs:39-65"],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable"],
+          "gaps": ["No direct wasm32 unit test suite for NodeStateStore."],
+          "verdict_notes": "Shared typed state store compiled to wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-runtime/src/engine/text.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp"],
-          "gaps": ["`runner-pending` Android emulator CI", "History cap `MAX_EDIT_HISTORY = 32`"]
+          "evidence_file_lines": ["crates/forma-runtime/src/state_store.rs:39-65"],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable"],
+          "gaps": ["No direct Android-target unit test suite for NodeStateStore."],
+          "verdict_notes": "Shared typed state store."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/text_edit.rs:1-90", "crates/forma-runtime/src/engine/text.rs:1"],
-          "native_api_symbols": ["forma_runtime::text_edit::TextEditorService", "forma_runtime::text_edit::EditOp"],
-          "gaps": ["History cap `MAX_EDIT_HISTORY = 32`", "No physical device dictation/IME test"]
+          "evidence_file_lines": ["crates/forma-runtime/src/state_store.rs:39-65"],
+          "native_api_symbols": ["NodeStateStore", "NodeStateKey", "NodeTable"],
+          "gaps": ["No direct iOS-target unit test suite for NodeStateStore."],
+          "verdict_notes": "Shared typed state store."
         }
       }
     },
     {
       "id": "T2-11",
-      "title": "i18n/l10n CLDR plurals, RTL direction classification, and OS `query_system_locale()`",
-      "cross_ref_tags": ["i18n_l10n_locale"],
-      "summary": "`crates/forma-design/src/i18n.rs` (340 LOC, `no_std + alloc`) provides message catalogs, CLDR integer plural categories (`Zero`/`One`/`Two`/`Few`/`Many`/`Other`), and RTL script tag classification. `forma-platform::query_system_locale()` (`lib.rs:134-174`) dispatches per-OS native queries on Windows, macOS, iOS, Android, and Web, uses POSIX env vars on Linux, and only exposes an un-wired `set_system_locale_override()` slot on HarmonyOS-PC/Mobile. Systemic gap: `query_system_locale()` has zero call sites in `forma-runtime` or `examples/`, and `FrameEngine` hardcodes `LayoutDirection::Ltr`.",
-      "platform_matrix": {
+      "title": "Design token, ColorScheme, Theme and 8-end adaptive DLP arbitration (HarmonyPc/Mobile split)",
+      "cross_ref_tags": ["theme_dark_mode_tokens"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/win32/ffi.rs:210-226", "crates/forma-platform/src/win32/mod.rs:39-44", "crates/forma-design/src/i18n.rs:1-40"],
-          "native_api_symbols": ["GetUserDefaultLocaleName", "forma_platform::query_system_locale"],
-          "gaps": ["`query_system_locale()` never called in `forma-runtime` or `examples/`", "`FrameEngine` hardcodes LTR"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:34-77",
+            "crates/forma-design/src/environment.rs:15-105",
+            "crates/forma-kernel/src/extension.rs:1805"
+          ],
+          "native_api_symbols": ["Theme", "ControlSkinSpec::FluentUnderline", "ColorScheme", "EnvironmentInput", "WindowSizeClass"],
+          "gaps": ["OS dark-mode listener native APIs are audited in T3 (not T2)."],
+          "verdict_notes": "Pure-value no_std token & adaptive environment resolver verified on windows-latest."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/linux/mod.rs:80-92", "crates/forma-platform/src/common/locale.rs:71-75", "crates/forma-design/src/i18n.rs:1-40"],
-          "native_api_symbols": ["LC_ALL", "LC_MESSAGES", "LANG", "std::env::var"],
-          "gaps": ["POSIX env vars only (no GLib/D-Bus locale daemon)", "`query_system_locale()` never called in `forma-runtime`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:34-77",
+            "crates/forma-design/src/environment.rs:15-105",
+            "crates/forma-kernel/src/extension.rs:1805"
+          ],
+          "native_api_symbols": ["Theme", "ControlSkinSpec::AdwaitaFlat", "ColorScheme", "EnvironmentInput"],
+          "gaps": ["OS portal Settings dark-mode native API audited in T3."],
+          "verdict_notes": "Verified on Linux workspace tests."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-platform/src/macos/ffi.rs:100", "crates/forma-platform/src/macos/ffi.rs:117-163", "crates/forma-platform/src/macos/mod.rs:46-55"],
-          "native_api_symbols": ["CFLocaleCopyPreferredLanguages", "forma_platform::query_system_locale"],
-          "gaps": ["`query_system_locale()` never called in `forma-runtime` or `examples/`", "`FrameEngine` hardcodes LTR"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:34-77",
+            "crates/forma-design/src/environment.rs:15-105",
+            "crates/forma-kernel/src/extension.rs:1805"
+          ],
+          "native_api_symbols": ["Theme", "ControlSkinSpec::AppleLiquid", "ColorScheme", "EnvironmentInput"],
+          "gaps": ["OS appearance native API audited in T3."],
+          "verdict_notes": "Verified on macos-latest."
         },
         "HarmonyOS-PC": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/mod.rs:76-111"],
-          "native_api_symbols": ["forma_platform::harmonyos::set_system_locale_override"],
-          "gaps": ["Doc references ArkTS `i18n.System.getSystemLocale()`, but neither `EntryAbility.ets` nor `forma-ohos-napi` calls `set_system_locale_override` (falls back to POSIX env / `en-US`); `runner-pending` CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-design/src/platform.rs:24",
+            "crates/forma-design/src/theme.rs:77",
+            "crates/forma-design/src/theme.rs:192",
+            "crates/forma-design/src/theme.rs:352",
+            "crates/forma-design/src/environment.rs:191"
+          ],
+          "native_api_symbols": ["Platform::HarmonyPc", "ControlSkinSpec::HarmonyCapsule", "Theme", "ColorScheme"],
+          "gaps": ["HarmonyPc and HarmonyMobile share ControlSkinSpec::HarmonyCapsule; no OHOS-PC runtime CI."],
+          "verdict_notes": "Explicitly split Platform::HarmonyPc variant with desktop-class environment rules."
         },
         "HarmonyOS-Mobile": {
-          "level": "L1",
-          "evidence": ["crates/forma-platform/src/harmonyos/mod.rs:76-111"],
-          "native_api_symbols": ["forma_platform::harmonyos::set_system_locale_override"],
-          "gaps": ["Doc references ArkTS `i18n.System.getSystemLocale()`, but neither `EntryAbility.ets` nor `forma-ohos-napi` calls `set_system_locale_override` (falls back to POSIX env / `en-US`); `runner-pending` CI"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-design/src/platform.rs:30",
+            "crates/forma-design/src/theme.rs:77",
+            "crates/forma-design/src/theme.rs:193",
+            "crates/forma-design/src/environment.rs:182",
+            "crates/forma-design/src/environment.rs:678"
+          ],
+          "native_api_symbols": ["Platform::HarmonyMobile", "ControlSkinSpec::HarmonyCapsule", "SafeAreaInsets", "ColorScheme"],
+          "gaps": ["Shares HarmonyCapsule geometry skin with HarmonyPc; no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Explicitly split Platform::HarmonyMobile variant with distinct SafeAreaInsets."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/web/mod.rs:60-84", "crates/forma-design/src/i18n.rs:1-40"],
-          "native_api_symbols": ["navigator.languages", "navigator.language", "js_sys::Reflect::get"],
-          "gaps": ["`query_system_locale()` never called in `forma-runtime` or `examples/`", "`FrameEngine` hardcodes LTR"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:48",
+            "crates/forma-design/src/environment.rs:15-105"
+          ],
+          "native_api_symbols": ["ControlSkinSpec::WebAdaptive", "Theme", "ColorScheme"],
+          "gaps": ["OS prefers-color-scheme listener audited in T3; no direct wasm32 token unit test."],
+          "verdict_notes": "Pure-value no_std token resolver compiled cleanly to wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/android/ffi.rs:38-60", "crates/forma-platform/src/android/mod.rs:47-55"],
-          "native_api_symbols": ["__system_property_get", "persist.sys.locale", "ro.product.locale"],
-          "gaps": ["No Java `LocaleList.getDefault()` JNI hook", "`query_system_locale()` never called in `forma-runtime`", "`runner-pending` emulator CI"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:42",
+            "crates/forma-design/src/environment.rs:15-105"
+          ],
+          "native_api_symbols": ["ControlSkinSpec::MaterialExpressive", "Theme", "ColorScheme"],
+          "gaps": ["No direct Android-target token test; OS uiMode dark listener audited in T3."],
+          "verdict_notes": "Pure-value token resolver."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-platform/src/ios/ffi.rs:302", "crates/forma-platform/src/ios/ffi.rs:318-364", "crates/forma-platform/src/ios/mod.rs:43-53"],
-          "native_api_symbols": ["CFLocaleCopyPreferredLanguages", "forma_platform::query_system_locale"],
-          "gaps": ["`query_system_locale()` never called in `forma-runtime` or `examples/`", "`FrameEngine` hardcodes LTR"]
+          "evidence_file_lines": [
+            "crates/forma-design/src/theme.rs:38",
+            "crates/forma-design/src/environment.rs:15-105"
+          ],
+          "native_api_symbols": ["ControlSkinSpec::AppleLiquid", "Theme", "ColorScheme"],
+          "gaps": ["No direct iOS-target token test; UITraitCollection listener audited in T3."],
+          "verdict_notes": "Pure-value token resolver."
         }
       }
     },
     {
       "id": "T2-12",
-      "title": "Focus navigation, overlay modal traps, route stack, guards, and deep-link normalization",
-      "cross_ref_tags": ["focus_navigation_routing"],
-      "summary": "`crates/forma-runtime/src/router.rs` (941 LOC) enforces `normalize_route()` security invariants (rejecting control chars, protocol-relative `//`/`/\\`, and blocked schemes `javascript`/`data`/`vbscript`/`file`/`http`/`https`), root-preserving `MAX_ROUTE_STACK_DEPTH=64`, `MAX_ROUTE_DEPTH=16`, `MAX_ROUTER_PARAMS=32`, and `MAX_ROUTE_REDIRECTS=8` cycle fuse. `FrameEngine` handles `set_focusable`/`set_focus_order`/`set_focus`/`OverlayEntry` modal focus traps (`engine/mod.rs:73-101`, `engine/text.rs:364-382,628`).",
-      "platform_matrix": {
+      "title": "Pure-Rust CLDR formatting, locale provider registration, and RTL layout direction resolution",
+      "cross_ref_tags": ["i18n_l10n_locale"],
+      "per_platform": {
         "Windows": {
-          "level": "L3",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:364-382", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["No OS deep-link protocol handler wiring verified in T2"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:64-187",
+            "crates/forma-layout/src/world.rs:25-33",
+            "crates/forma-layout/src/world.rs:195-225"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_PROVIDER", "register_system_locale_provider", "LayoutDirection::Rtl"],
+          "gaps": ["FormatLocale::parse silently falls back to en-US on non-ASCII tags; SYSTEM_LOCALE_PROVIDER OnceLock cannot be swapped at runtime; physical insets require caller swap under RTL; OS locale query APIs audited in T3."],
+          "verdict_notes": "Compact (<4 KiB) pure-Rust CLDR formatting with zero added deps and RTL mirroring."
         },
         "Linux": {
-          "level": "L3",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:364-382", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["No xdg-open deep-link integration verified in T2"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:134-187",
+            "crates/forma-layout/src/world.rs:195-225"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "query_posix_env_locale", "normalize_posix_locale", "LayoutDirection::Rtl"],
+          "gaps": ["Same non-ASCII fallback, write-once OnceLock provider, and caller RTL inset-swap contract."],
+          "verdict_notes": "Verified on Linux workspace tests with POSIX LC_ALL/LC_MESSAGES/LANG fallback."
         },
         "macOS": {
-          "level": "L3",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:364-382", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["No URL-scheme deep-link integration verified in T2"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:64-187"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_PROVIDER", "LayoutDirection::Rtl"],
+          "gaps": ["Same OnceLock/non-ASCII/RTL inset-swap gaps; OS locale query audited in T3."],
+          "verdict_notes": "Verified on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["`runner-pending` OHOS PC CI"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-platform/src/harmonyos/mod.rs:70-71"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_OVERRIDE"],
+          "gaps": ["Same core gaps plus no OHOS-PC runtime CI."],
+          "verdict_notes": "Shared CLDR engine and OHOS locale override slot."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["`runner-pending` OHOS Mobile CI"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-platform/src/harmonyos/mod.rs:70-71"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_OVERRIDE"],
+          "gaps": ["Same core gaps plus no OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared CLDR engine; separate mobile entry."
         },
         "Web": {
-          "level": "L3",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["Router security tests run in workspace CI; multi-browser history popstate tests absent"]
+          "level": "L2",
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:68-71"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_PROVIDER"],
+          "gaps": ["No POSIX env fallback on wasm32; falls back to en-US unless host registers provider; OS navigator.language audited in T3."],
+          "verdict_notes": "Tiny static CLDR tables DCE cleanly on wasm32."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "examples/android-e2e/java/com/formaui/e2e/FormaActivity.java:42-44"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "OnBackInvokedCallback"],
-          "gaps": ["`runner-pending` Android emulator CI"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:64-187"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_PROVIDER"],
+          "gaps": ["Same core gaps; Android Locale native query audited in T3."],
+          "verdict_notes": "Shared pure-Rust CLDR engine."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-runtime/src/router.rs:14-69", "crates/forma-runtime/src/engine/text.rs:628"],
-          "native_api_symbols": ["forma_runtime::router::normalize_route", "forma_runtime::FrameEngine::set_focus"],
-          "gaps": ["No physical device deep-link E2E"]
+          "evidence_file_lines": [
+            "crates/forma-text/src/intl.rs:1-120",
+            "crates/forma-runtime/src/engine/mod.rs:64-187"
+          ],
+          "native_api_symbols": ["FormatLocale", "CldrPluralCategory", "SYSTEM_LOCALE_PROVIDER"],
+          "gaps": ["Same core gaps; iOS NSLocale query audited in T3."],
+          "verdict_notes": "Shared pure-Rust CLDR engine."
         }
       }
     },
     {
       "id": "T2-13",
-      "title": "`forma-kernel` microkernel hygiene: LOC budget, zero-dep `no_std`, 8-phase `FrameScheduler`, `NodeArena`/`NodeTable`, and Miri CI",
-      "cross_ref_tags": ["reactive_engine_threading_sync", "a11y_semantic_tree_ai"],
-      "summary": "`forma-kernel` totals 11,010 LOC (budget 15,000; enforced in `ci.yml:84-86`), zero external dependencies (`Cargo.toml:20`), `#![cfg_attr(not(feature = \"std\"), no_std)]` (`lib.rs:15`), `#![deny(unsafe_code)]` (`lib.rs:16`), strict +1 `FrameScheduler` (`schedule.rs:79-149`) with [P3..P7] write/tree-mutation guards, iterative `NodeArena::remove_subtree`/`semantic_children` (`tree.rs:146-175,244-267,388-399`), monotonic `NodeTable` (`table.rs:16-120`), `DirtyFlags` (`dirty.rs:7-32`), and `VirtualClock` (`determinism.rs:18-45`). Tested by `cargo miri test -p forma-kernel` with `-Zmiri-strict-provenance` (`ci.yml:457-471`). Gap: `cargo test -p forma-kernel --no-default-features --lib --no-run` fails with 16 errors (`tree.rs:461-755`, `reactive.rs:1546-1945`, `accesskit.rs:1021-1023`).",
-      "platform_matrix": {
+      "title": "Navigation Router and modal overlay focus trap stack",
+      "cross_ref_tags": ["focus_navigation_routing"],
+      "per_platform": {
         "Windows": {
-          "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82", "crates/forma-kernel/src/schedule.rs:79-185", "crates/forma-kernel/src/tree.rs:461-755"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NodeTable", "forma_kernel::NativeViewArena"],
-          "gaps": ["16 compile errors in `cargo test -p forma-kernel --no-default-features --lib --no-run`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/router.rs:224-265",
+            "crates/forma-runtime/src/engine/selection.rs:939-974",
+            "crates/forma-runtime/src/engine/text.rs:1481-1496"
+          ],
+          "native_api_symbols": ["Router", "CompiledRoute", "RouteGuard", "focus_trap_stack", "EngineRollbackCheckpoint"],
+          "gaps": ["Router validation/guarding is in-memory; OS deep-link wiring audited in T3."],
+          "verdict_notes": "Deterministic route stack with scheme allowlist and rollback-safe modal focus traps verified on windows-latest."
         },
         "Linux": {
-          "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82", ".github/workflows/ci.yml:84-86", ".github/workflows/ci.yml:457-471"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NodeTable", "forma_kernel::NativeViewArena"],
-          "gaps": ["16 compile errors in `cargo test -p forma-kernel --no-default-features --lib --no-run`", "Miri runs on unpinned nightly (`ci.yml:464`)"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/router.rs:224-265",
+            "crates/forma-runtime/src/engine/selection.rs:939-974"
+          ],
+          "native_api_symbols": ["Router", "CompiledRoute", "focus_trap_stack"],
+          "gaps": ["OS deep-link wiring audited in T3."],
+          "verdict_notes": "Verified on Linux workspace tests."
         },
         "macOS": {
-          "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82", "crates/forma-kernel/src/schedule.rs:79-185"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NodeTable", "forma_kernel::NativeViewArena"],
-          "gaps": ["16 compile errors in `cargo test -p forma-kernel --no-default-features --lib --no-run`"]
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-runtime/src/router.rs:224-265",
+            "crates/forma-runtime/src/engine/selection.rs:939-974"
+          ],
+          "native_api_symbols": ["Router", "CompiledRoute", "focus_trap_stack"],
+          "gaps": ["OS deep-link wiring audited in T3."],
+          "verdict_notes": "Verified on macos-latest."
         },
         "HarmonyOS-PC": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NativeViewArena"],
-          "gaps": ["`runner-pending` OHOS PC CI", "16 `no_std --lib` test compile errors"]
+          "evidence_file_lines": ["crates/forma-runtime/src/router.rs:224-265", "crates/forma-runtime/src/engine/selection.rs:939-974"],
+          "native_api_symbols": ["Router", "focus_trap_stack"],
+          "gaps": ["No OHOS-PC runtime CI."],
+          "verdict_notes": "Shared routing and focus-trap stack."
         },
         "HarmonyOS-Mobile": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NativeViewArena"],
-          "gaps": ["`runner-pending` OHOS Mobile CI", "16 `no_std --lib` test compile errors"]
+          "evidence_file_lines": ["crates/forma-runtime/src/router.rs:224-265", "crates/forma-runtime/src/engine/selection.rs:939-974"],
+          "native_api_symbols": ["Router", "focus_trap_stack"],
+          "gaps": ["No OHOS-Mobile runtime CI."],
+          "verdict_notes": "Shared routing and focus-trap stack; separate mobile entry."
         },
         "Web": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NativeViewArena"],
-          "gaps": ["16 `no_std --lib` test compile errors"]
+          "evidence_file_lines": ["crates/forma-runtime/src/router.rs:224-265", "crates/forma-runtime/src/engine/selection.rs:939-974"],
+          "native_api_symbols": ["Router", "focus_trap_stack"],
+          "gaps": ["Browser History API sync audited in T3; no direct wasm32 router unit tests."],
+          "verdict_notes": "Shared routing and focus-trap stack."
         },
         "Android": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NativeViewArena"],
-          "gaps": ["`runner-pending` Android emulator CI", "16 `no_std --lib` test compile errors"]
+          "evidence_file_lines": ["crates/forma-runtime/src/router.rs:224-265", "crates/forma-runtime/src/engine/selection.rs:939-974"],
+          "native_api_symbols": ["Router", "focus_trap_stack"],
+          "gaps": ["No direct Android-target router unit tests."],
+          "verdict_notes": "Shared routing and focus-trap stack."
         },
         "iOS": {
           "level": "L2",
-          "evidence": ["crates/forma-kernel/Cargo.toml:14-20", "crates/forma-kernel/src/lib.rs:15-82"],
-          "native_api_symbols": ["forma_kernel::FrameScheduler", "forma_kernel::NodeArena", "forma_kernel::NativeViewArena"],
-          "gaps": ["16 `no_std --lib` test compile errors"]
+          "evidence_file_lines": ["crates/forma-runtime/src/router.rs:224-265", "crates/forma-runtime/src/engine/selection.rs:939-974"],
+          "native_api_symbols": ["Router", "focus_trap_stack"],
+          "gaps": ["No direct iOS-target router unit tests."],
+          "verdict_notes": "Shared routing and focus-trap stack."
+        }
+      }
+    },
+    {
+      "id": "T2-14",
+      "title": "AccessibilityTree semantic invariants (interactive Role + non-empty name, focus clearing, incremental diff)",
+      "cross_ref_tags": ["a11y_semantic_tree_ai"],
+      "per_platform": {
+        "Windows": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/accesskit.rs:389-435",
+            "crates/forma-runtime/src/engine/text.rs:1482"
+          ],
+          "native_api_symbols": ["AccessibilityTree", "AccessibilityTree::register", "Role::is_interactive", "FormaError::MissingAccessibleName", "AxEntry"],
+          "gaps": ["OS UIA provider native bridge audited in T3."],
+          "verdict_notes": "Enforces non-empty accessible names on interactive roles, incremental changed/removed tracking, generational keys, and rollback checkpointing; verified on windows-latest."
+        },
+        "Linux": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/accesskit.rs:389-435",
+            "crates/forma-runtime/src/engine/text.rs:1482"
+          ],
+          "native_api_symbols": ["AccessibilityTree", "AccessibilityTree::register", "FormaError::MissingAccessibleName"],
+          "gaps": ["OS AT-SPI2 D-Bus bridge audited in T3."],
+          "verdict_notes": "Verified by workspace tests and Miri strict-provenance on Linux."
+        },
+        "macOS": {
+          "level": "L3",
+          "evidence_file_lines": [
+            "crates/forma-kernel/src/accesskit.rs:389-435",
+            "crates/forma-runtime/src/engine/text.rs:1482"
+          ],
+          "native_api_symbols": ["AccessibilityTree", "AccessibilityTree::register", "FormaError::MissingAccessibleName"],
+          "gaps": ["OS NSAccessibility bridge audited in T3."],
+          "verdict_notes": "Verified on macos-latest."
+        },
+        "HarmonyOS-PC": {
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-kernel/src/accesskit.rs:389-435"],
+          "native_api_symbols": ["AccessibilityTree", "Role::is_interactive", "FormaError::MissingAccessibleName"],
+          "gaps": ["No OHOS-PC runtime CI; ArkUI_AccessibilityProvider bridge audited in T3."],
+          "verdict_notes": "Shared semantic tree invariant enforcement."
+        },
+        "HarmonyOS-Mobile": {
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-kernel/src/accesskit.rs:389-435"],
+          "native_api_symbols": ["AccessibilityTree", "Role::is_interactive", "FormaError::MissingAccessibleName"],
+          "gaps": ["No OHOS-Mobile runtime CI; ArkUI_AccessibilityProvider bridge audited in T3."],
+          "verdict_notes": "Shared semantic tree invariant enforcement; separate mobile entry."
+        },
+        "Web": {
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-kernel/src/accesskit.rs:389-435"],
+          "native_api_symbols": ["AccessibilityTree", "Role::is_interactive", "FormaError::MissingAccessibleName"],
+          "gaps": ["ARIA DOM mirror audited in T3; no direct wasm32 unit tests for AccessibilityTree."],
+          "verdict_notes": "Shared semantic tree invariant enforcement."
+        },
+        "Android": {
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-kernel/src/accesskit.rs:389-435"],
+          "native_api_symbols": ["AccessibilityTree", "Role::is_interactive", "FormaError::MissingAccessibleName"],
+          "gaps": ["AccessibilityNodeProvider bridge audited in T3; no direct Android-target unit tests."],
+          "verdict_notes": "Shared semantic tree invariant enforcement."
+        },
+        "iOS": {
+          "level": "L2",
+          "evidence_file_lines": ["crates/forma-kernel/src/accesskit.rs:389-435"],
+          "native_api_symbols": ["AccessibilityTree", "Role::is_interactive", "FormaError::MissingAccessibleName"],
+          "gaps": ["UIAccessibilityElement bridge audited in T3; no direct iOS-target unit tests."],
+          "verdict_notes": "Shared semantic tree invariant enforcement."
         }
       }
     }
-  ],
-  "l3_l4_claims": [
-    { "item_id": "T2-01", "platforms": ["Windows", "Linux", "macOS", "Web"], "level": "L3", "basis": "Zero-dep Push-Pull DAG with iterative mark_check_downstream, idempotent Owner::drop, flush_undo rollback, panic isolation, 100k chain test, and Miri strict-provenance CI." },
-    { "item_id": "T2-05", "platforms": ["Windows", "macOS", "Web", "iOS"], "level": "L3", "basis": "AccessibilityTree P2/focus/relation/NaN-rect invariants + NativeViewArena non-wrapping retirement + real OS native a11y APIs tested on host/CDP/iOS Simulator CI." },
-    { "item_id": "T2-06", "platforms": ["Windows", "macOS"], "level": "L3", "basis": "Headless state machines + 9,524 LOC widget catalog validated by codegen-ir --check-widget-catalog and workspace tests." },
-    { "item_id": "T2-08", "platforms": ["macOS", "Web", "iOS"], "level": "L3", "basis": "DTCG Theme tokens + real native dark-mode appearance listeners verified on macOS, Chrome CDP, and iOS Simulator CI." },
-    { "item_id": "T2-12", "platforms": ["Windows", "Linux", "macOS", "Web"], "level": "L3", "basis": "Hardened route normalization/cycle-fused guards/bounded root-preserving stack + modal focus trap invariants verified in workspace CI." }
   ]
 }
