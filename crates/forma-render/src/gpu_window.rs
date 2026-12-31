@@ -377,6 +377,8 @@ pub enum GpuSurfaceSource {
         display_ptr: u64,
         /// X11 Window ID。
         window_id: u64,
+        /// X11 screen index (non-negative; e.g. from `xcb_connect(..., &mut screen)`).
+        screen: i32,
     },
     /// HarmonyOS `OHNativeWindow` / `OH_ArkUI_SurfaceHolder` 导出指针。
     OhosNativeWindow {
@@ -414,7 +416,11 @@ impl GpuSurfaceSource {
             Self::X11Window {
                 display_ptr,
                 window_id,
-            } => ("X11Window", display_ptr != 0 && window_id != 0),
+                screen,
+            } => (
+                "X11Window",
+                display_ptr != 0 && window_id != 0 && screen >= 0,
+            ),
             Self::OhosNativeWindow { native_window_ptr } => {
                 ("OhosNativeWindow", native_window_ptr != 0)
             }
@@ -1037,9 +1043,15 @@ fn map_surface_target(
         GpuSurfaceSource::X11Window {
             display_ptr,
             window_id,
+            screen,
         } => {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             {
+                if screen < 0 {
+                    return Err(denied(format!(
+                        "{platform_name} screen index must be non-negative: {screen}"
+                    )));
+                }
                 let connection =
                     core::ptr::NonNull::new(display_ptr as usize as *mut core::ffi::c_void)
                         .ok_or_else(|| denied(format!("{platform_name} display handle is null")))?;
@@ -1052,7 +1064,7 @@ fn map_surface_target(
                     .ok_or_else(|| denied(format!("{platform_name} window id is zero")))?;
                 Ok(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(
-                        wgpu::rwh::XcbDisplayHandle::new(Some(connection), 0),
+                        wgpu::rwh::XcbDisplayHandle::new(Some(connection), screen),
                     )),
                     raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(
                         wgpu::rwh::XcbWindowHandle::new(window_nz),
@@ -1061,7 +1073,7 @@ fn map_surface_target(
             }
             #[cfg(not(all(target_os = "linux", not(target_env = "ohos"))))]
             {
-                let _ = (display_ptr, window_id);
+                let _ = (display_ptr, window_id, screen);
                 Err(denied(format!(
                     "{platform_name} surface bridge is not compiled on this target OS"
                 )))
@@ -1267,8 +1279,8 @@ impl GpuWindowBackend {
     /// - [`GpuSurfaceSource::Win32Hwnd`]: `hwnd` 与非零 `hinstance` 标识当前进程存活的 Win32 窗口句柄。
     /// - [`GpuSurfaceSource::WaylandSurface`]: `display_ptr` 与 `surface_ptr` 分别指向存活的
     ///   `wl_display` 与 `wl_surface`。
-    /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向 screen `0` 上存活的 `xcb_connection_t`,
-    ///   `window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
+    /// - [`GpuSurfaceSource::X11Window`]: `display_ptr` 指向存活的 `xcb_connection_t`,
+    ///   `screen` 为非负 X11 screen 索引,`window_id` 为同一 X server 上存活的非零 `u32` X11 Window XID。
     /// - [`GpuSurfaceSource::AndroidNativeWindow`]: `native_window_ptr` 指向存活的 `ANativeWindow`。
     ///
     /// # Errors
@@ -2347,6 +2359,7 @@ mod tests {
             GpuSurfaceSource::X11Window {
                 display_ptr: 0,
                 window_id: 0,
+                screen: 0,
             },
             GpuSurfaceSource::OhosNativeWindow {
                 native_window_ptr: 0,
@@ -2376,6 +2389,7 @@ mod tests {
             GpuSurfaceSource::X11Window {
                 display_ptr: 0x1000,
                 window_id: 0x42,
+                screen: 1,
             },
             "X11Window",
         );
@@ -2386,7 +2400,7 @@ mod tests {
                     raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Xcb(disp)),
                     raw_window_handle: wgpu::rwh::RawWindowHandle::Xcb(win),
                 } => {
-                    assert_eq!(disp.screen, 0);
+                    assert_eq!(disp.screen, 1);
                     assert_eq!(disp.connection.map(|p| p.as_ptr() as usize), Some(0x1000));
                     assert_eq!(win.window.get(), 0x42);
                     assert_eq!(win.visual_id, None);
@@ -2397,14 +2411,22 @@ mod tests {
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0,
                     window_id: 0x42,
+                    screen: 0,
                 },
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0x1000,
                     window_id: 0,
+                    screen: 0,
                 },
                 GpuSurfaceSource::X11Window {
                     display_ptr: 0x1000,
                     window_id: u64::from(u32::MAX) + 1,
+                    screen: 0,
+                },
+                GpuSurfaceSource::X11Window {
+                    display_ptr: 0x1000,
+                    window_id: 0x42,
+                    screen: -1,
                 },
             ] {
                 assert!(matches!(

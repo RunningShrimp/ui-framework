@@ -417,7 +417,7 @@ impl X11ClipboardState {
         let mut result_prop: Option<u32> = None;
 
         while Instant::now() < deadline {
-            conn.drain_available_nonblocking();
+            conn.drain_available_nonblocking()?;
             while let Some(pkt) = conn.pop_event() {
                 let code = pkt[0] & 0x7F;
                 if code == EV_SELECTION_NOTIFY {

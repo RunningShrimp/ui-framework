@@ -45,6 +45,14 @@ pub(crate) const EV_SELECTION_CLEAR: u8 = 29;
 pub(crate) const EV_SELECTION_REQUEST: u8 = 30;
 pub(crate) const EV_SELECTION_NOTIFY: u8 = 31;
 pub(crate) const EV_CLIENT_MESSAGE: u8 = 33;
+pub(crate) const EV_GENERIC_EVENT: u8 = 35;
+
+const MAX_GENERIC_EVENT_BYTES: usize = 64 * 1024;
+pub(crate) const RR_SCREEN_CHANGE_NOTIFY_MASK: u16 = 1 << 0;
+pub(crate) const RR_OUTPUT_CHANGE_NOTIFY_MASK: u16 = 1 << 2;
+pub(crate) const RR_NOTIFY_SUB_OUTPUT_CHANGE: u8 = 1;
+const RR_INTERLACE_FLAG: u32 = 0x0010;
+const RR_DOUBLE_SCAN_FLAG: u32 = 0x0020;
 
 // X11 CreateWindow value mask & event mask bits.
 const CW_BACK_PIXEL: u32 = 0x0002;
@@ -385,6 +393,59 @@ pub(crate) struct PropertyReply {
     pub(crate) value: Vec<u8>,
 }
 
+/// Discovered primary/active RandR output metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RandrOutputState {
+    pub(crate) scale_factor: Option<f32>,
+    pub(crate) refresh_hz: Option<f32>,
+}
+
+/// Discovered XInput2 smooth-scroll axis keyed by `(sourceid, valuator_num)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct XiScrollAxis {
+    pub(crate) horizontal: bool,
+    pub(crate) increment: f64,
+}
+
+/// Negotiated XInput2 extension capabilities and scroll axes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct XiDeviceCaps {
+    pub(crate) scroll_axes: BTreeMap<(u16, u16), XiScrollAxis>,
+    pub(crate) has_touch: bool,
+    pub(crate) version: (u16, u16),
+}
+
+pub(crate) enum QueuedX11Event {
+    Core([u8; 32]),
+    Generic(Vec<u8>),
+}
+
+enum DrainPacket {
+    WaitMore,
+    Consumed,
+}
+
+/// Decodes an X11 `FP3232` fixed-point value (`i32` integral + `u32` fractional).
+pub(crate) fn decode_fp3232(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let integral = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let frac = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let val = f64::from(integral) + f64::from(frac) / 4_294_967_296.0;
+    val.is_finite().then_some(val)
+}
+
+/// Decodes an X11 `FP1616` fixed-point value (`i32` / 65536).
+pub(crate) fn decode_fp1616(bytes: &[u8]) -> Option<f32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let val = (f64::from(raw) / 65_536.0) as f32;
+    val.is_finite().then_some(val)
+}
+
 /// Buffered X11 11.0 client connection over a non-blocking Unix domain socket.
 pub(crate) struct X11Connection {
     stream: UnixStream,
@@ -392,11 +453,13 @@ pub(crate) struct X11Connection {
     next_xid_idx: u32,
     next_seq: u16,
     read_buf: Vec<u8>,
-    pending_events: VecDeque<[u8; 32]>,
+    pending_events: VecDeque<QueuedX11Event>,
+    stream_desynced: bool,
     pending_errors: VecDeque<X11ErrorPacket>,
     atom_cache: BTreeMap<String, u32>,
     pub(crate) shm_ext: Option<ExtensionInfo>,
     pub(crate) randr_ext: Option<ExtensionInfo>,
+    pub(crate) xi2_ext: Option<ExtensionInfo>,
     pack_row_scratch: Vec<u8>,
     pack_buf: Vec<u8>,
 }
@@ -478,6 +541,7 @@ impl X11Connection {
             next_seq: 0,
             read_buf: Vec::new(),
             pending_events: VecDeque::new(),
+            stream_desynced: false,
             pending_errors: VecDeque::new(),
             atom_cache: BTreeMap::from([
                 ("ATOM".to_owned(), ATOM_ATOM),
@@ -486,6 +550,7 @@ impl X11Connection {
             ]),
             shm_ext: None,
             randr_ext: None,
+            xi2_ext: None,
             pack_row_scratch: Vec::new(),
             pack_buf: Vec::new(),
         };
@@ -503,13 +568,23 @@ impl X11Connection {
     }
 
     fn send_request(&mut self, bytes: &[u8]) -> Result<u16, FormaError> {
+        if self.stream_desynced {
+            return Err(invalid_op(
+                "X11 wire stream desynced after malformed GenericEvent",
+            ));
+        }
         let deadline = Instant::now() + IO_TIMEOUT;
         write_all_deadline(&mut self.stream, bytes, deadline)?;
         self.next_seq = self.next_seq.wrapping_add(1);
         Ok(self.next_seq)
     }
 
-    pub(crate) fn drain_available_nonblocking(&mut self) {
+    pub(crate) fn drain_available_nonblocking(&mut self) -> Result<(), FormaError> {
+        if self.stream_desynced {
+            return Err(invalid_op(
+                "X11 wire stream desynced after malformed GenericEvent",
+            ));
+        }
         let mut tmp = [0u8; 4096];
         loop {
             match self.stream.read(&mut tmp) {
@@ -522,49 +597,105 @@ impl X11Connection {
                 break;
             }
         }
-        self.consume_buffered_nonreply_packets();
+        self.consume_buffered_nonreply_packets()
     }
 
-    fn consume_buffered_nonreply_packets(&mut self) {
+    fn drain_one_nonreply_packet(&mut self) -> Result<DrainPacket, FormaError> {
+        if self.read_buf.len() < 32 {
+            return Ok(DrainPacket::WaitMore);
+        }
+        let code = self.read_buf[0];
+        if (code & 0x7F) == EV_GENERIC_EVENT {
+            let extra_words = u32::from_le_bytes([
+                self.read_buf[4],
+                self.read_buf[5],
+                self.read_buf[6],
+                self.read_buf[7],
+            ]) as usize;
+            let total = extra_words
+                .checked_mul(4)
+                .and_then(|b| 32usize.checked_add(b));
+            let Some(total) = total else {
+                self.read_buf.clear();
+                self.stream_desynced = true;
+                return Err(invalid_op("X11 GenericEvent length overflow"));
+            };
+            if total > MAX_GENERIC_EVENT_BYTES {
+                self.read_buf.clear();
+                self.stream_desynced = true;
+                return Err(invalid_op(format!(
+                    "X11 GenericEvent exceeds {MAX_GENERIC_EVENT_BYTES} byte cap ({total})"
+                )));
+            }
+            if self.read_buf.len() < total {
+                return Ok(DrainPacket::WaitMore);
+            }
+            let pkt: Vec<u8> = self.read_buf.drain(..total).collect();
+            if self.pending_events.len() >= MAX_PENDING_EVENTS {
+                let _ = self.pending_events.pop_front();
+            }
+            self.pending_events.push_back(QueuedX11Event::Generic(pkt));
+            return Ok(DrainPacket::Consumed);
+        }
+        let mut pkt = [0u8; 32];
+        pkt.copy_from_slice(&self.read_buf[..32]);
+        self.read_buf.drain(..32);
+        if code == 0 {
+            let err = X11ErrorPacket {
+                error_code: pkt[1],
+                sequence: u16::from_le_bytes([pkt[2], pkt[3]]),
+                bad_value: u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]),
+                minor_opcode: u16::from_le_bytes([pkt[8], pkt[9]]),
+                major_opcode: pkt[10],
+            };
+            if self.pending_errors.len() >= MAX_PENDING_ERRORS {
+                let _ = self.pending_errors.pop_front();
+            }
+            self.pending_errors.push_back(err);
+        } else {
+            if self.pending_events.len() >= MAX_PENDING_EVENTS {
+                let _ = self.pending_events.pop_front();
+            }
+            self.pending_events.push_back(QueuedX11Event::Core(pkt));
+        }
+        Ok(DrainPacket::Consumed)
+    }
+
+    fn consume_buffered_nonreply_packets(&mut self) -> Result<(), FormaError> {
         while self.read_buf.len() >= 32 {
-            let code = self.read_buf[0];
-            if code == 1 {
+            if self.read_buf[0] == 1 {
                 // Leave unexpected reply packet for reply waiter.
                 break;
             }
-            let mut pkt = [0u8; 32];
-            pkt.copy_from_slice(&self.read_buf[..32]);
-            self.read_buf.drain(..32);
-            if code == 0 {
-                let err = X11ErrorPacket {
-                    error_code: pkt[1],
-                    sequence: u16::from_le_bytes([pkt[2], pkt[3]]),
-                    bad_value: u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]),
-                    minor_opcode: u16::from_le_bytes([pkt[8], pkt[9]]),
-                    major_opcode: pkt[10],
-                };
-                if self.pending_errors.len() >= MAX_PENDING_ERRORS {
-                    let _ = self.pending_errors.pop_front();
-                }
-                self.pending_errors.push_back(err);
-            } else {
-                if self.pending_events.len() >= MAX_PENDING_EVENTS {
-                    let _ = self.pending_events.pop_front();
-                }
-                self.pending_events.push_back(pkt);
+            if matches!(self.drain_one_nonreply_packet()?, DrainPacket::WaitMore) {
+                break;
             }
         }
+        Ok(())
     }
 
-    pub(crate) fn pop_event(&mut self) -> Option<[u8; 32]> {
+    /// Pops the next event in exact wire arrival order (core or variable-length XGE).
+    pub(crate) fn pop_queued_event(&mut self) -> Option<QueuedX11Event> {
         self.pending_events.pop_front()
+    }
+
+    /// Pops the next core 32-byte event while preserving any interleaved `GenericEvent`s in place.
+    pub(crate) fn pop_event(&mut self) -> Option<[u8; 32]> {
+        let pos = self
+            .pending_events
+            .iter()
+            .position(|ev| matches!(ev, QueuedX11Event::Core(_)))?;
+        match self.pending_events.remove(pos)? {
+            QueuedX11Event::Core(pkt) => Some(pkt),
+            QueuedX11Event::Generic(_) => None,
+        }
     }
 
     pub(crate) fn requeue_event_front(&mut self, pkt: [u8; 32]) {
         if self.pending_events.len() >= MAX_PENDING_EVENTS {
             let _ = self.pending_events.pop_back();
         }
-        self.pending_events.push_front(pkt);
+        self.pending_events.push_front(QueuedX11Event::Core(pkt));
     }
 
     pub(crate) fn read_reply_deadline(
@@ -572,6 +703,11 @@ impl X11Connection {
         expected_seq: u16,
         deadline: Instant,
     ) -> Result<Vec<u8>, FormaError> {
+        if self.stream_desynced {
+            return Err(invalid_op(
+                "X11 wire stream desynced after malformed GenericEvent",
+            ));
+        }
         let mut tmp = [0u8; 4096];
         loop {
             while self.read_buf.len() >= 32 {
@@ -624,14 +760,8 @@ impl X11Connection {
                         return Ok(reply);
                     }
                     // Stale reply out of sync: continue waiting for expected_seq.
-                } else {
-                    let mut pkt = [0u8; 32];
-                    pkt.copy_from_slice(&self.read_buf[..32]);
-                    self.read_buf.drain(..32);
-                    if self.pending_events.len() >= MAX_PENDING_EVENTS {
-                        let _ = self.pending_events.pop_front();
-                    }
-                    self.pending_events.push_back(pkt);
+                } else if matches!(self.drain_one_nonreply_packet()?, DrainPacket::WaitMore) {
+                    break;
                 }
             }
 
@@ -1156,14 +1286,35 @@ impl X11Connection {
         Ok(map)
     }
 
-    /// Discovers DPI scale factor via `RANDR` (`GetScreenResourcesCurrent` -> `GetScreenResources` fallback),
-    /// then falls back to screen pixel/mm metadata, clamped to `[0.5, 4.0]`.
-    pub(crate) fn query_scale_factor(&mut self) -> f32 {
-        if let Some(randr) = self.randr_ext
-            && let Ok(Some(scale)) = self.query_randr_scale(randr.major_opcode)
-        {
-            return scale;
-        }
+    /// Subscribes `window` to RandR notifications (`RRSelectInput`, minor opcode `4`).
+    pub(crate) fn randr_select_input(
+        &mut self,
+        window: u32,
+        enable_mask: u16,
+    ) -> Result<(), FormaError> {
+        let Some(randr) = self.randr_ext else {
+            return Ok(());
+        };
+        let mut req = [0u8; 12];
+        req[0] = randr.major_opcode;
+        req[1] = 4; // RRSelectInput
+        req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..10].copy_from_slice(&enable_mask.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    /// Queries primary/active RandR output scale factor and CRTC mode refresh rate (Hz).
+    pub(crate) fn query_randr_state(&mut self) -> RandrOutputState {
+        let Some(randr) = self.randr_ext else {
+            return RandrOutputState::default();
+        };
+        self.query_randr_output_state(randr.major_opcode)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn fallback_screen_scale_factor(&self) -> f32 {
         let px = f32::from(self.setup.screen_width_px);
         let mm = f32::from(self.setup.screen_width_mm);
         if px > 0.0 && mm > 0.0 {
@@ -1173,7 +1324,7 @@ impl X11Connection {
         }
     }
 
-    fn query_randr_scale(&mut self, major: u8) -> Result<Option<f32>, FormaError> {
+    fn query_randr_output_state(&mut self, major: u8) -> Result<RandrOutputState, FormaError> {
         let mut ver_req = [0u8; 12];
         ver_req[0] = major;
         ver_req[1] = 0; // QueryVersion
@@ -1182,13 +1333,17 @@ impl X11Connection {
         ver_req[8..12].copy_from_slice(&5u32.to_le_bytes());
         let seq = self.send_request(&ver_req)?;
         let ver_rep = self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)?;
+        if ver_rep.len() < 16 {
+            return Ok(RandrOutputState::default());
+        }
         let srv_major = u32::from_le_bytes([ver_rep[8], ver_rep[9], ver_rep[10], ver_rep[11]]);
         let srv_minor = u32::from_le_bytes([ver_rep[12], ver_rep[13], ver_rep[14], ver_rep[15]]);
         if srv_major < 1 || (srv_major == 1 && srv_minor < 2) {
-            return Ok(None);
+            return Ok(RandrOutputState::default());
         }
 
-        let res_rep = if srv_major > 1 || srv_minor >= 3 {
+        let has_randr_13 = srv_major > 1 || srv_minor >= 3;
+        let res_rep = if has_randr_13 {
             match self.randr_get_screen_resources(major, 25) {
                 Ok(rep) => rep,
                 Err(_) => self.randr_get_screen_resources(major, 8)?,
@@ -1196,13 +1351,80 @@ impl X11Connection {
         } else {
             self.randr_get_screen_resources(major, 8)?
         };
+        if res_rep.len() < 32 {
+            return Ok(RandrOutputState::default());
+        }
 
         let num_crtcs = usize::from(u16::from_le_bytes([res_rep[16], res_rep[17]]));
         let num_outputs = usize::from(u16::from_le_bytes([res_rep[18], res_rep[19]]));
-        let outputs_off = 32 + num_crtcs * 4;
+        let num_modes = usize::from(u16::from_le_bytes([res_rep[20], res_rep[21]]));
+        let Some(crtcs_bytes) = num_crtcs.checked_mul(4) else {
+            return Ok(RandrOutputState::default());
+        };
+        let Some(outputs_off) = 32usize.checked_add(crtcs_bytes) else {
+            return Ok(RandrOutputState::default());
+        };
+        let Some(outputs_bytes) = num_outputs.checked_mul(4) else {
+            return Ok(RandrOutputState::default());
+        };
+        let Some(modes_off) = outputs_off.checked_add(outputs_bytes) else {
+            return Ok(RandrOutputState::default());
+        };
+
+        let mut mode_refresh: BTreeMap<u32, f32> = BTreeMap::new();
+        for i in 0..num_modes {
+            let Some(rel) = i.checked_mul(32) else {
+                break;
+            };
+            let Some(off) = modes_off.checked_add(rel) else {
+                break;
+            };
+            let Some(end) = off.checked_add(32) else {
+                break;
+            };
+            if end > res_rep.len() {
+                break;
+            }
+            let mode_id = u32::from_le_bytes([
+                res_rep[off],
+                res_rep[off + 1],
+                res_rep[off + 2],
+                res_rep[off + 3],
+            ]);
+            let dot_clock = u32::from_le_bytes([
+                res_rep[off + 8],
+                res_rep[off + 9],
+                res_rep[off + 10],
+                res_rep[off + 11],
+            ]);
+            let h_total = u16::from_le_bytes([res_rep[off + 16], res_rep[off + 17]]);
+            let v_total = u16::from_le_bytes([res_rep[off + 24], res_rep[off + 25]]);
+            let mode_flags = u32::from_le_bytes([
+                res_rep[off + 28],
+                res_rep[off + 29],
+                res_rep[off + 30],
+                res_rep[off + 31],
+            ]);
+            if let Some(hz) = compute_mode_refresh_hz(dot_clock, h_total, v_total, mode_flags) {
+                mode_refresh.insert(mode_id, hz);
+            }
+        }
+
+        let mut candidates: Vec<u32> = Vec::with_capacity(num_outputs.saturating_add(1));
+        if has_randr_13 && let Some(primary) = self.randr_get_output_primary(major) {
+            candidates.push(primary);
+        }
         for i in 0..num_outputs {
-            let off = outputs_off + i * 4;
-            if off + 4 > res_rep.len() {
+            let Some(rel) = i.checked_mul(4) else {
+                break;
+            };
+            let Some(off) = outputs_off.checked_add(rel) else {
+                break;
+            };
+            let Some(end) = off.checked_add(4) else {
+                break;
+            };
+            if end > res_rep.len() {
                 break;
             }
             let output = u32::from_le_bytes([
@@ -1211,6 +1433,12 @@ impl X11Connection {
                 res_rep[off + 2],
                 res_rep[off + 3],
             ]);
+            if !candidates.contains(&output) {
+                candidates.push(output);
+            }
+        }
+
+        for output in candidates {
             let mut out_req = [0u8; 12];
             out_req[0] = major;
             out_req[1] = 9; // GetOutputInfo
@@ -1221,7 +1449,7 @@ impl X11Connection {
             let Ok(orep) = self.read_reply_deadline(oseq, Instant::now() + IO_TIMEOUT) else {
                 continue;
             };
-            if orep[1] != 0 || orep.len() < 25 || orep[24] != 0 {
+            if orep.len() < 25 || orep[1] != 0 || orep[24] != 0 {
                 continue;
             }
             let crtc = u32::from_le_bytes([orep[12], orep[13], orep[14], orep[15]]);
@@ -1239,16 +1467,37 @@ impl X11Connection {
             let Ok(crep) = self.read_reply_deadline(cseq, Instant::now() + IO_TIMEOUT) else {
                 continue;
             };
-            if crep[1] != 0 || crep.len() < 20 {
+            if crep.len() < 24 || crep[1] != 0 {
                 continue;
             }
             let crtc_w = u16::from_le_bytes([crep[16], crep[17]]);
+            let mode_id = u32::from_le_bytes([crep[20], crep[21], crep[22], crep[23]]);
             if crtc_w > 0 {
                 let dpi = f32::from(crtc_w) * 25.4 / (mm_w as f32);
-                return Ok(Some((dpi / 96.0).clamp(0.5, 4.0)));
+                return Ok(RandrOutputState {
+                    scale_factor: Some((dpi / 96.0).clamp(0.5, 4.0)),
+                    refresh_hz: mode_refresh.get(&mode_id).copied(),
+                });
             }
         }
-        Ok(None)
+        Ok(RandrOutputState::default())
+    }
+
+    fn randr_get_output_primary(&mut self, major: u8) -> Option<u32> {
+        let mut req = [0u8; 8];
+        req[0] = major;
+        req[1] = 31; // RRGetOutputPrimary
+        req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        req[4..8].copy_from_slice(&self.setup.root_window.to_le_bytes());
+        let seq = self.send_request(&req).ok()?;
+        let rep = self
+            .read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)
+            .ok()?;
+        if rep.len() < 12 {
+            return None;
+        }
+        let output = u32::from_le_bytes([rep[8], rep[9], rep[10], rep[11]]);
+        (output != 0).then_some(output)
     }
 
     fn randr_get_screen_resources(&mut self, major: u8, minor: u8) -> Result<Vec<u8>, FormaError> {
@@ -1259,6 +1508,64 @@ impl X11Connection {
         req[4..8].copy_from_slice(&self.setup.root_window.to_le_bytes());
         let seq = self.send_request(&req)?;
         self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)
+    }
+
+    /// Probes `XInputExtension` (>= 2.1 for smooth scroll; >= 2.2 for direct touch).
+    pub(crate) fn init_xinput2(&mut self) -> Option<(ExtensionInfo, XiDeviceCaps)> {
+        let ext = self.query_extension("XInputExtension").ok().flatten()?;
+        let mut ver_req = [0u8; 8];
+        ver_req[0] = ext.major_opcode;
+        ver_req[1] = 47; // XIQueryVersion
+        ver_req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        ver_req[4..6].copy_from_slice(&2u16.to_le_bytes()); // client major 2
+        ver_req[6..8].copy_from_slice(&2u16.to_le_bytes()); // client minor 2
+        let vseq = self.send_request(&ver_req).ok()?;
+        let vrep = self
+            .read_reply_deadline(vseq, Instant::now() + IO_TIMEOUT)
+            .ok()?;
+        if vrep.len() < 12 {
+            return None;
+        }
+        let srv_major = u16::from_le_bytes([vrep[8], vrep[9]]);
+        let srv_minor = u16::from_le_bytes([vrep[10], vrep[11]]);
+        if (srv_major, srv_minor) < (2, 1) {
+            return None;
+        }
+        let touch_supported = (srv_major, srv_minor) >= (2, 2);
+
+        let mut dev_req = [0u8; 8];
+        dev_req[0] = ext.major_opcode;
+        dev_req[1] = 48; // XIQueryDevice
+        dev_req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        dev_req[4..6].copy_from_slice(&0u16.to_le_bytes()); // XIAllDevices
+        let dseq = self.send_request(&dev_req).ok()?;
+        let drep = self
+            .read_reply_deadline(dseq, Instant::now() + IO_TIMEOUT)
+            .ok()?;
+        let caps = parse_xi2_device_caps(&drep, (srv_major, srv_minor), touch_supported);
+        self.xi2_ext = Some(ext);
+        Some((ext, caps))
+    }
+
+    /// Sends `XISelectEvents` (minor `46`) for `XIAllMasterDevices` (`1`) on `window`.
+    pub(crate) fn xi_select_events(
+        &mut self,
+        xi_major: u8,
+        window: u32,
+        mask_bits: u32,
+    ) -> Result<(), FormaError> {
+        let mut req = [0u8; 20];
+        req[0] = xi_major;
+        req[1] = 46; // XISelectEvents
+        req[2..4].copy_from_slice(&5u16.to_le_bytes());
+        req[4..8].copy_from_slice(&window.to_le_bytes());
+        req[8..10].copy_from_slice(&1u16.to_le_bytes()); // num_masks = 1
+        req[10..12].copy_from_slice(&0u16.to_le_bytes()); // pad = 0
+        req[12..14].copy_from_slice(&1u16.to_le_bytes()); // deviceid = XIAllMasterDevices
+        req[14..16].copy_from_slice(&1u16.to_le_bytes()); // mask_len = 1 word
+        req[16..20].copy_from_slice(&mask_bits.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -1478,24 +1785,34 @@ impl X11Connection {
             return 0;
         };
         let mut remaining = expected_count;
-        let mut deferred = VecDeque::new();
+        let mut deferred: VecDeque<QueuedX11Event> = VecDeque::new();
         while remaining > 0 && Instant::now() < deadline {
-            self.drain_available_nonblocking();
+            if self.drain_available_nonblocking().is_err() {
+                return remaining;
+            }
             while remaining > 0
-                && let Some(pkt) = self.pending_events.pop_front()
+                && let Some(ev) = self.pending_events.pop_front()
             {
-                if is_shm_completion(&pkt, shm.first_event, shmseg) {
+                if let QueuedX11Event::Core(pkt) = ev
+                    && is_shm_completion(&pkt, shm.first_event, shmseg)
+                {
                     remaining = remaining.saturating_sub(1);
                     continue;
                 }
-                push_bounded_deferred(&mut deferred, pkt);
+                if deferred.len() >= MAX_PENDING_EVENTS {
+                    let _ = deferred.pop_front();
+                }
+                deferred.push_back(ev);
             }
             if remaining > 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        for pkt in deferred.into_iter().rev() {
-            self.requeue_event_front(pkt);
+        for ev in deferred.into_iter().rev() {
+            if self.pending_events.len() >= MAX_PENDING_EVENTS {
+                let _ = self.pending_events.pop_back();
+            }
+            self.pending_events.push_front(ev);
         }
         remaining
     }
@@ -1507,9 +1824,12 @@ impl X11Connection {
         let Some(shm) = self.shm_ext else {
             return;
         };
-        self.drain_available_nonblocking();
-        self.pending_events
-            .retain(|pkt| !is_shm_completion(pkt, shm.first_event, shmseg));
+        if self.drain_available_nonblocking().is_err() {
+            return;
+        }
+        self.pending_events.retain(|ev| {
+            !matches!(ev, QueuedX11Event::Core(pkt) if is_shm_completion(pkt, shm.first_event, shmseg))
+        });
     }
 }
 
@@ -1517,6 +1837,105 @@ impl X11Connection {
 fn is_shm_completion(pkt: &[u8; 32], first_event: u8, shmseg: u32) -> bool {
     (pkt[0] & 0x7F) == first_event
         && u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]) == shmseg
+}
+
+fn compute_mode_refresh_hz(
+    dot_clock: u32,
+    h_total: u16,
+    v_total: u16,
+    mode_flags: u32,
+) -> Option<f32> {
+    let denom = u64::from(h_total).checked_mul(u64::from(v_total))?;
+    if dot_clock == 0 || denom == 0 {
+        return None;
+    }
+    let mut hz = f64::from(dot_clock) / (denom as f64);
+    if (mode_flags & RR_INTERLACE_FLAG) != 0 {
+        hz *= 2.0;
+    }
+    if (mode_flags & RR_DOUBLE_SCAN_FLAG) != 0 {
+        hz *= 0.5;
+    }
+    crate::VsyncPacer::sanitize_refresh_hz(hz as f32)
+}
+
+fn parse_xi2_device_caps(reply: &[u8], version: (u16, u16), touch_supported: bool) -> XiDeviceCaps {
+    let mut caps = XiDeviceCaps {
+        scroll_axes: BTreeMap::new(),
+        has_touch: false,
+        version,
+    };
+    if reply.len() < 32 {
+        return caps;
+    }
+    let num_devices = usize::from(u16::from_le_bytes([reply[8], reply[9]]));
+    let mut off = 32usize;
+    for _ in 0..num_devices {
+        let Some(hdr_end) = off.checked_add(12) else {
+            break;
+        };
+        if hdr_end > reply.len() {
+            break;
+        }
+        let num_classes = usize::from(u16::from_le_bytes([reply[off + 6], reply[off + 7]]));
+        let name_len = usize::from(u16::from_le_bytes([reply[off + 8], reply[off + 9]]));
+        let Some(name_padded) = name_len.checked_add(pad4(name_len)) else {
+            break;
+        };
+        let Some(classes_off) = hdr_end.checked_add(name_padded) else {
+            break;
+        };
+        if classes_off > reply.len() {
+            break;
+        }
+        off = classes_off;
+        for _ in 0..num_classes {
+            let Some(chdr_end) = off.checked_add(8) else {
+                return caps;
+            };
+            if chdr_end > reply.len() {
+                return caps;
+            }
+            let class_type = u16::from_le_bytes([reply[off], reply[off + 1]]);
+            let class_words = usize::from(u16::from_le_bytes([reply[off + 2], reply[off + 3]]));
+            let Some(class_bytes) = class_words.checked_mul(4) else {
+                return caps;
+            };
+            if class_bytes < 8 {
+                return caps;
+            }
+            let Some(class_end) = off.checked_add(class_bytes) else {
+                return caps;
+            };
+            if class_end > reply.len() {
+                return caps;
+            }
+            let source_id = u16::from_le_bytes([reply[off + 4], reply[off + 5]]);
+            if class_type == 3 && class_bytes >= 24 {
+                // XIScrollClass
+                let number = u16::from_le_bytes([reply[off + 6], reply[off + 7]]);
+                let scroll_type = u16::from_le_bytes([reply[off + 8], reply[off + 9]]);
+                if let Some(increment) = decode_fp3232(&reply[off + 16..off + 24])
+                    && increment != 0.0
+                    && increment.is_finite()
+                {
+                    let horizontal = scroll_type == 2;
+                    caps.scroll_axes.insert(
+                        (source_id, number),
+                        XiScrollAxis {
+                            horizontal,
+                            increment,
+                        },
+                    );
+                }
+            } else if class_type == 8 && touch_supported {
+                // XITouchClass (strictly gated on XI >= 2.2)
+                caps.has_touch = true;
+            }
+            off = class_end;
+        }
+    }
+    caps
 }
 
 #[allow(clippy::too_many_arguments)]

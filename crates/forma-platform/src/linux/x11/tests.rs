@@ -59,6 +59,27 @@ struct MockState {
     xdnd_finished_count: usize,
     destroyed_windows: Vec<u32>,
     freed_gcs: Vec<u32>,
+    randr_selected_masks: Vec<(u32, u16)>,
+    xi_selected_masks: Vec<(u32, u16, u16, u32)>,
+}
+
+#[derive(Clone)]
+struct MockRandrExtra {
+    primary_output: Option<u32>,
+    secondary_crtc_w: u16,
+    secondary_mm_w: u32,
+    h_total: u16,
+    v_total: u16,
+    mode_flags: u32,
+    dynamic_primary: Arc<Mutex<(u16, u32, u32)>>,
+}
+
+#[derive(Clone)]
+struct MockXi2Config {
+    version: (u16, u16),
+    has_touch: bool,
+    scroll_source_id: u16,
+    increment_zero: bool,
 }
 
 #[derive(Clone)]
@@ -68,9 +89,12 @@ struct MockConfig {
     randr_present: bool,
     randr_crtc_w: u16,
     randr_mm_w: u32,
+    randr_extra: Option<MockRandrExtra>,
+    xi2: Option<MockXi2Config>,
     shm_first_event: Option<u8>,
     get_property_mode: GetPropertyMode,
     queued_events: Arc<Mutex<Vec<[u8; 32]>>>,
+    queued_raw_events: Arc<Mutex<Vec<Vec<u8>>>>,
     keyboard_map: BTreeMap<u8, u32>,
     forward_selection_request: bool,
     drop_incr_target: Option<String>,
@@ -92,6 +116,7 @@ struct MockX11Server {
     state: Arc<Mutex<MockState>>,
     atoms: Arc<Mutex<BTreeMap<String, u32>>>,
     queued_events: Arc<Mutex<Vec<[u8; 32]>>>,
+    queued_raw_events: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -144,6 +169,7 @@ fn read_exact_retry(
     buf: &mut [u8],
     stop: &AtomicBool,
     queued: Option<&Mutex<Vec<[u8; 32]>>>,
+    queued_raw: Option<&Mutex<Vec<Vec<u8>>>>,
 ) -> bool {
     let mut off = 0;
     while off < buf.len() {
@@ -154,10 +180,13 @@ fn read_exact_retry(
             Ok(0) => return false,
             Ok(n) => off += n,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                if off == 0
-                    && let Some(q) = queued
-                {
-                    flush_queued_events(stream, q);
+                if off == 0 {
+                    if let Some(q) = queued {
+                        flush_queued_events(stream, q);
+                    }
+                    if let Some(qr) = queued_raw {
+                        flush_queued_raw_events(stream, qr);
+                    }
                 }
                 continue;
             }
@@ -170,6 +199,16 @@ fn read_exact_retry(
 
 fn flush_queued_events(stream: &mut UnixStream, queued: &Mutex<Vec<[u8; 32]>>) {
     let pending: Vec<[u8; 32]> = {
+        let mut guard = queued.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    for ev in pending {
+        let _ = stream.write_all(&ev);
+    }
+}
+
+fn flush_queued_raw_events(stream: &mut UnixStream, queued: &Mutex<Vec<Vec<u8>>>) {
+    let pending: Vec<Vec<u8>> = {
         let mut guard = queued.lock().unwrap();
         std::mem::take(&mut *guard)
     };
@@ -261,6 +300,7 @@ impl MockX11Server {
         ])));
         let stop = Arc::new(AtomicBool::new(false));
         let queued_events = cfg.queued_events.clone();
+        let queued_raw_events = cfg.queued_raw_events.clone();
 
         let st = state.clone();
         let atoms_map = atoms_shared.clone();
@@ -284,15 +324,15 @@ impl MockX11Server {
 
             // Setup request
             let mut hdr = [0u8; 12];
-            if !read_exact_retry(&mut stream, &mut hdr, &stop_flag, None) {
+            if !read_exact_retry(&mut stream, &mut hdr, &stop_flag, None, None) {
                 return;
             }
             let auth_name_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
             let auth_data_len = u16::from_le_bytes([hdr[8], hdr[9]]) as usize;
             let mut auth_name = vec![0u8; auth_name_len + pad4(auth_name_len)];
             let mut auth_data = vec![0u8; auth_data_len + pad4(auth_data_len)];
-            if !read_exact_retry(&mut stream, &mut auth_name, &stop_flag, None)
-                || !read_exact_retry(&mut stream, &mut auth_data, &stop_flag, None)
+            if !read_exact_retry(&mut stream, &mut auth_name, &stop_flag, None, None)
+                || !read_exact_retry(&mut stream, &mut auth_data, &stop_flag, None, None)
             {
                 return;
             }
@@ -325,16 +365,19 @@ impl MockX11Server {
             let mut next_atom = 100u32;
             let mut seq = 0u16;
             let randr_major = 140u8;
+            let xi_major = 131u8;
             let mut get_prop_calls = 0usize;
 
             loop {
                 flush_queued_events(&mut stream, &cfg.queued_events);
+                flush_queued_raw_events(&mut stream, &cfg.queued_raw_events);
                 let mut req_hdr = [0u8; 4];
                 if !read_exact_retry(
                     &mut stream,
                     &mut req_hdr,
                     &stop_flag,
                     Some(&cfg.queued_events),
+                    Some(&cfg.queued_raw_events),
                 ) {
                     return;
                 }
@@ -345,7 +388,7 @@ impl MockX11Server {
                     return;
                 }
                 let mut payload = vec![0u8; (len_words - 1) * 4];
-                if !read_exact_retry(&mut stream, &mut payload, &stop_flag, None) {
+                if !read_exact_retry(&mut stream, &mut payload, &stop_flag, None, None) {
                     return;
                 }
                 seq = seq.wrapping_add(1);
@@ -562,6 +605,7 @@ impl MockX11Server {
                     43 => {
                         // GetInputFocus (sync barrier)
                         flush_queued_events(&mut stream, &cfg.queued_events);
+                        flush_queued_raw_events(&mut stream, &cfg.queued_raw_events);
                         let mut rep = [0u8; 32];
                         rep[0] = 1;
                         rep[2..4].copy_from_slice(&seq.to_le_bytes());
@@ -607,6 +651,11 @@ impl MockX11Server {
                             rep[9] = 130;
                             rep[10] = first_ev;
                             rep[11] = 128;
+                        } else if name == "XInputExtension" && cfg.xi2.is_some() {
+                            rep[8] = 1; // present
+                            rep[9] = xi_major;
+                            rep[10] = 66;
+                            rep[11] = 129;
                         }
                         let _ = stream.write_all(&rep);
                     }
@@ -639,42 +688,180 @@ impl MockX11Server {
                                 rep[12..16].copy_from_slice(&5u32.to_le_bytes());
                                 let _ = stream.write_all(&rep);
                             }
+                            4 => {
+                                // SelectInput (void request)
+                                let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                let mask = u16::from_le_bytes(payload[4..6].try_into().unwrap());
+                                st.lock().unwrap().randr_selected_masks.push((wid, mask));
+                            }
                             8 | 25 => {
                                 // GetScreenResources / Current
-                                let mut rep = vec![0u8; 40];
-                                rep[0] = 1;
-                                rep[2..4].copy_from_slice(&seq.to_le_bytes());
-                                rep[4..8].copy_from_slice(&2u32.to_le_bytes()); // 1 crtc + 1 output
-                                rep[16..18].copy_from_slice(&1u16.to_le_bytes()); // num crtcs
-                                rep[18..20].copy_from_slice(&1u16.to_le_bytes()); // num outputs
-                                rep[32..36].copy_from_slice(&10u32.to_le_bytes()); // crtc id
-                                rep[36..40].copy_from_slice(&20u32.to_le_bytes()); // output id
-                                let _ = stream.write_all(&rep);
+                                if let Some(extra) = &cfg.randr_extra {
+                                    let (_, _, dot_clock) = *extra.dynamic_primary.lock().unwrap();
+                                    let mut rep = vec![0u8; 32 + 16 + 32];
+                                    rep[0] = 1;
+                                    rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                                    rep[4..8]
+                                        .copy_from_slice(&(((16 + 32) / 4) as u32).to_le_bytes());
+                                    rep[16..18].copy_from_slice(&2u16.to_le_bytes()); // num crtcs
+                                    rep[18..20].copy_from_slice(&2u16.to_le_bytes()); // num outputs
+                                    rep[20..22].copy_from_slice(&1u16.to_le_bytes()); // num modes
+                                    rep[32..36].copy_from_slice(&10u32.to_le_bytes()); // crtc 0
+                                    rep[36..40].copy_from_slice(&11u32.to_le_bytes()); // crtc 1 (primary)
+                                    rep[40..44].copy_from_slice(&20u32.to_le_bytes()); // output 0 (secondary)
+                                    rep[44..48].copy_from_slice(&21u32.to_le_bytes()); // output 1 (primary)
+                                    // ModeInfo (32 B) at offset 48
+                                    rep[48..52].copy_from_slice(&99u32.to_le_bytes()); // mode id
+                                    rep[56..60].copy_from_slice(&dot_clock.to_le_bytes());
+                                    rep[64..66].copy_from_slice(&extra.h_total.to_le_bytes());
+                                    rep[72..74].copy_from_slice(&extra.v_total.to_le_bytes());
+                                    rep[76..80].copy_from_slice(&extra.mode_flags.to_le_bytes());
+                                    let _ = stream.write_all(&rep);
+                                } else {
+                                    let mut rep = vec![0u8; 40];
+                                    rep[0] = 1;
+                                    rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                                    rep[4..8].copy_from_slice(&2u32.to_le_bytes()); // 1 crtc + 1 output
+                                    rep[16..18].copy_from_slice(&1u16.to_le_bytes()); // num crtcs
+                                    rep[18..20].copy_from_slice(&1u16.to_le_bytes()); // num outputs
+                                    rep[32..36].copy_from_slice(&10u32.to_le_bytes()); // crtc id
+                                    rep[36..40].copy_from_slice(&20u32.to_le_bytes()); // output id
+                                    let _ = stream.write_all(&rep);
+                                }
                             }
                             9 => {
                                 // GetOutputInfo
+                                let out_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                let (crtc_id, mm_w) = if let Some(extra) = &cfg.randr_extra {
+                                    if out_id == 21 {
+                                        let (_, dyn_mm, _) = *extra.dynamic_primary.lock().unwrap();
+                                        (11u32, dyn_mm)
+                                    } else {
+                                        (10u32, extra.secondary_mm_w)
+                                    }
+                                } else {
+                                    (10u32, cfg.randr_mm_w)
+                                };
                                 let mut rep = [0u8; 36];
                                 rep[0] = 1;
                                 rep[1] = 0; // success
                                 rep[2..4].copy_from_slice(&seq.to_le_bytes());
                                 rep[4..8].copy_from_slice(&1u32.to_le_bytes());
-                                rep[12..16].copy_from_slice(&10u32.to_le_bytes()); // crtc id
-                                rep[16..20].copy_from_slice(&cfg.randr_mm_w.to_le_bytes());
+                                rep[12..16].copy_from_slice(&crtc_id.to_le_bytes());
+                                rep[16..20].copy_from_slice(&mm_w.to_le_bytes());
                                 rep[20..24].copy_from_slice(&100u32.to_le_bytes());
                                 rep[24] = 0; // connected
                                 let _ = stream.write_all(&rep);
                             }
                             20 => {
                                 // GetCrtcInfo
+                                let crtc_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                let (crtc_w, mode_id) = if let Some(extra) = &cfg.randr_extra {
+                                    if crtc_id == 11 {
+                                        let (dyn_w, _, _) = *extra.dynamic_primary.lock().unwrap();
+                                        (dyn_w, 99u32)
+                                    } else {
+                                        (extra.secondary_crtc_w, 0u32)
+                                    }
+                                } else {
+                                    (cfg.randr_crtc_w, 0u32)
+                                };
                                 let mut rep = [0u8; 32];
                                 rep[0] = 1;
                                 rep[1] = 0;
                                 rep[2..4].copy_from_slice(&seq.to_le_bytes());
-                                rep[16..18].copy_from_slice(&cfg.randr_crtc_w.to_le_bytes());
+                                rep[16..18].copy_from_slice(&crtc_w.to_le_bytes());
                                 rep[18..20].copy_from_slice(&1080u16.to_le_bytes());
+                                rep[20..24].copy_from_slice(&mode_id.to_le_bytes());
+                                let _ = stream.write_all(&rep);
+                            }
+                            31 => {
+                                // GetOutputPrimary
+                                let primary = cfg
+                                    .randr_extra
+                                    .as_ref()
+                                    .and_then(|e| e.primary_output)
+                                    .unwrap_or(0);
+                                let mut rep = [0u8; 32];
+                                rep[0] = 1;
+                                rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                                rep[8..12].copy_from_slice(&primary.to_le_bytes());
                                 let _ = stream.write_all(&rep);
                             }
                             _ => {}
+                        }
+                    }
+                    op if op == xi_major => {
+                        if let Some(xi) = &cfg.xi2 {
+                            match data0 {
+                                47 => {
+                                    // XIQueryVersion
+                                    let mut rep = [0u8; 32];
+                                    rep[0] = 1;
+                                    rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                                    rep[8..10].copy_from_slice(&xi.version.0.to_le_bytes());
+                                    rep[10..12].copy_from_slice(&xi.version.1.to_le_bytes());
+                                    let _ = stream.write_all(&rep);
+                                }
+                                48 => {
+                                    // XIQueryDevice
+                                    let mut body = Vec::new();
+                                    // XIDeviceInfo header (12 B) + name ("mock", 4 B)
+                                    let num_classes: u16 = if xi.has_touch { 2 } else { 1 };
+                                    body.extend_from_slice(&2u16.to_le_bytes()); // deviceid (master)
+                                    body.extend_from_slice(&1u16.to_le_bytes()); // XIMasterPointer
+                                    body.extend_from_slice(&0u16.to_le_bytes()); // attachment
+                                    body.extend_from_slice(&num_classes.to_le_bytes());
+                                    body.extend_from_slice(&4u16.to_le_bytes()); // name_len
+                                    body.push(1); // enabled
+                                    body.push(0); // pad
+                                    body.extend_from_slice(b"mock");
+                                    // XIScrollClass (type=3, len=6 words = 24 B)
+                                    body.extend_from_slice(&3u16.to_le_bytes());
+                                    body.extend_from_slice(&6u16.to_le_bytes());
+                                    body.extend_from_slice(&xi.scroll_source_id.to_le_bytes());
+                                    body.extend_from_slice(&2u16.to_le_bytes()); // valuator 2
+                                    body.extend_from_slice(&1u16.to_le_bytes()); // vertical
+                                    body.extend_from_slice(&0u16.to_le_bytes()); // pad
+                                    body.extend_from_slice(&0u32.to_le_bytes()); // flags
+                                    let inc_int: i32 = if xi.increment_zero { 0 } else { 15 };
+                                    body.extend_from_slice(&inc_int.to_le_bytes());
+                                    body.extend_from_slice(&0u32.to_le_bytes()); // frac
+                                    if xi.has_touch {
+                                        // XITouchClass (type=8, len=2 words = 8 B)
+                                        body.extend_from_slice(&8u16.to_le_bytes());
+                                        body.extend_from_slice(&2u16.to_le_bytes());
+                                        body.extend_from_slice(&xi.scroll_source_id.to_le_bytes());
+                                        body.push(1); // direct touch
+                                        body.push(10); // num_touches
+                                    }
+                                    let mut rep = vec![0u8; 32 + body.len()];
+                                    rep[0] = 1;
+                                    rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                                    rep[4..8]
+                                        .copy_from_slice(&((body.len() / 4) as u32).to_le_bytes());
+                                    rep[8..10].copy_from_slice(&1u16.to_le_bytes()); // num_devices = 1
+                                    rep[32..].copy_from_slice(&body);
+                                    let _ = stream.write_all(&rep);
+                                }
+                                46 => {
+                                    // XISelectEvents (void)
+                                    let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                    let num_masks =
+                                        u16::from_le_bytes(payload[4..6].try_into().unwrap());
+                                    let pad = u16::from_le_bytes(payload[6..8].try_into().unwrap());
+                                    let mask_bits = if payload.len() >= 16 {
+                                        u32::from_le_bytes(payload[12..16].try_into().unwrap())
+                                    } else {
+                                        0
+                                    };
+                                    st.lock()
+                                        .unwrap()
+                                        .xi_selected_masks
+                                        .push((wid, num_masks, pad, mask_bits));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     _ => {}
@@ -689,6 +876,7 @@ impl MockX11Server {
             state,
             atoms: atoms_shared,
             queued_events,
+            queued_raw_events,
             stop,
             join: Some(join),
         }
@@ -698,6 +886,17 @@ impl MockX11Server {
         self.queued_events.lock().unwrap().push(ev);
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !self.queued_events.lock().unwrap().is_empty() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    fn push_raw_and_sync(&self, bytes: Vec<u8>) {
+        self.queued_raw_events.lock().unwrap().push(bytes);
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !self.queued_raw_events.lock().unwrap().is_empty()
+            && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -738,9 +937,12 @@ fn default_mock_config() -> MockConfig {
         // 1920 px / 254 mm * 25.4 = 192.0 DPI -> 2.0 scale factor
         randr_crtc_w: 1920,
         randr_mm_w: 254,
+        randr_extra: None,
+        xi2: None,
         shm_first_event: None,
         get_property_mode: GetPropertyMode::Normal,
         queued_events: Arc::new(Mutex::new(Vec::new())),
+        queued_raw_events: Arc::new(Mutex::new(Vec::new())),
         keyboard_map,
         forward_selection_request: false,
         drop_incr_target: None,
@@ -2009,4 +2211,655 @@ fn x11_hybrid_shape_live_xvfb() {
         conn.drain_pending_errors().is_empty(),
         "unexpected X11 errors during live SHAPE mount/unmount"
     );
+}
+
+#[test]
+fn x11_scene_direct_resolves_viewport_and_scale_factor() {
+    let (pw, ph, eff) = super::surface::resolve_scene_direct_dims(
+        Size {
+            width: 320.0,
+            height: 180.0,
+        },
+        1.5,
+        100,
+        80,
+        1.0,
+    )
+    .unwrap();
+    assert_eq!((pw, ph), (480, 270));
+    assert!((eff - 1.5).abs() < f32::EPSILON);
+
+    let (pw_fb, ph_fb, eff_fb) = super::surface::resolve_scene_direct_dims(
+        Size {
+            width: f32::NAN,
+            height: 0.0,
+        },
+        0.0,
+        120,
+        90,
+        2.0,
+    )
+    .unwrap();
+    assert_eq!((pw_fb, ph_fb), (240, 180));
+    assert!((eff_fb - 2.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn x11_register_font_bytes_validates_and_replays_without_poisoning_gpu() {
+    let server = MockX11Server::start(default_mock_config());
+    let mut x11 = server.connect();
+    assert!(matches!(
+        x11.register_font_bytes(0, Arc::from(&b"abc"[..])),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        x11.register_font_bytes(1, Arc::from(&[][..])),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    x11.register_font_bytes(7, Arc::from(&b"good-font"[..]))
+        .unwrap();
+
+    let mut fonts: BTreeMap<u64, Arc<[u8]>> = BTreeMap::new();
+    fonts.insert(1, Arc::from(&b"bad"[..]));
+    fonts.insert(2, Arc::from(&b"good"[..]));
+    let err = super::surface::replay_registered_fonts(&mut fonts, |id, _| {
+        if id == 1 {
+            Err(FormaError::InvalidOperation {
+                reason: "corrupt sfnt".to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    });
+    assert!(err.is_err());
+    assert!(!fonts.contains_key(&1));
+    assert!(fonts.contains_key(&2));
+}
+
+#[test]
+fn x11_randr_primary_output_dynamic_dpi_and_refresh_hz() {
+    use crate::VsyncDriver;
+
+    // 1920x1080 @ 120 Hz: dot_clock = 2200 * 1125 * 120 = 297_000_000
+    let dynamic_primary = Arc::new(Mutex::new((1920u16, 254u32, 297_000_000u32)));
+    let mut cfg = default_mock_config();
+    cfg.randr_extra = Some(MockRandrExtra {
+        primary_output: Some(21),
+        secondary_crtc_w: 1024,
+        secondary_mm_w: 271, // ~1.0 scale on output 0
+        h_total: 2200,
+        v_total: 1125,
+        mode_flags: 0,
+        dynamic_primary: dynamic_primary.clone(),
+    });
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("RandR", 100, 80)).unwrap();
+
+    // Primary output 21 (2.0x, 120 Hz) must win over output 0 (1.0x).
+    assert!((x11.display_scale_factor() - 2.0).abs() < 0.05);
+    assert!((x11.vsync_driver().target_refresh_hz() - 120.0).abs() < 1.0);
+    assert!(!server.state.lock().unwrap().randr_selected_masks.is_empty());
+
+    // Switch primary output to ~1.5x (1920 px / 338.67 mm -> 339 mm) and 144 Hz (356_400_000).
+    *dynamic_primary.lock().unwrap() = (1920, 339, 356_400_000);
+    let mut ev1 = [0u8; 32];
+    ev1[0] = 90; // RRScreenChangeNotify
+    let mut ev2 = [0u8; 32];
+    ev2[0] = 91; // RRNotify
+    ev2[1] = 1; // RROutputChangeNotify
+    server.push_event_and_sync(ev1);
+    server.push_event_and_sync(ev2);
+
+    let events = x11.poll();
+    let scale_events: Vec<f32> = events
+        .iter()
+        .filter_map(|e| match *e {
+            ShellEvent::ScaleChanged {
+                id: eid,
+                scale_factor,
+            } if eid == id => Some(scale_factor),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scale_events.len(), 1, "expected coalesced ScaleChanged");
+    assert!((scale_events[0] - 1.5).abs() < 0.05);
+    assert_eq!(
+        x11.scale_factor(id).map(|s| (s - 1.5).abs() < 0.05),
+        Some(true)
+    );
+    let expected_lw = (200.0_f32 / scale_events[0]).round() as u32;
+    let expected_lh = (160.0_f32 / scale_events[0]).round() as u32;
+    assert_eq!(
+        <X11Surface as Surface>::size(&x11, id),
+        Some(Size {
+            width: expected_lw as f32,
+            height: expected_lh as f32,
+        })
+    );
+    assert!(events.contains(&ShellEvent::Resized {
+        id,
+        width: expected_lw,
+        height: expected_lh,
+        scale_factor: scale_events[0],
+    }));
+    assert!((x11.vsync_driver().target_refresh_hz() - 144.0).abs() < 1.0);
+}
+
+#[test]
+fn x11_gpu_probe_policy_retries_transient_on_configure_and_latches_permanent() {
+    let mut policy = super::surface::GpuProbePolicy::new(true);
+    // 1st transient failure keeps SceneDirect enabled.
+    policy.on_attach_failure(false);
+    assert!(policy.can_attempt_scene_direct(true));
+    assert!(!policy.fallback_cpu);
+
+    // 2nd transient failure enters temporary CPU fallback while keeping probe available.
+    policy.on_attach_failure(false);
+    assert!(!policy.can_attempt_scene_direct(true));
+    assert!(policy.probe_available);
+    assert!(policy.retry_on_next_configure);
+
+    // Bounded retries on ConfigureNotify (3 retries).
+    for i in 0..3 {
+        assert!(policy.on_configure_resize(), "retry {i} must re-arm");
+        assert!(policy.can_attempt_scene_direct(true));
+        policy.on_present_failure(true);
+        assert!(policy.fallback_cpu);
+        assert!(policy.probe_available);
+    }
+    assert!(!policy.on_configure_resize(), "4th retry must be denied");
+
+    // Success resets retry budget.
+    let mut policy2 = super::surface::GpuProbePolicy::new(true);
+    policy2.on_attach_failure(false);
+    policy2.on_attach_failure(false);
+    assert!(policy2.on_configure_resize());
+    policy2.on_present_success();
+    assert_eq!(policy2.configure_retries_used, 0);
+    assert_eq!(policy2.consecutive_failures, 0);
+
+    // Permanent failure latches probe_available = false permanently.
+    policy2.on_attach_failure(true);
+    assert!(!policy2.probe_available);
+    assert!(!policy2.on_configure_resize());
+    assert!(!policy2.can_attempt_scene_direct(true));
+}
+
+#[test]
+fn x11_xim_open_create_focus_spot_filter_and_drop_order() {
+    use std::sync::atomic::AtomicUsize;
+
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static OPEN_FAIL: AtomicBool = AtomicBool::new(false);
+    static CREATE_FAIL: AtomicBool = AtomicBool::new(false);
+    static FILTER_CONSUME: AtomicBool = AtomicBool::new(false);
+    static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(1);
+
+    let clear = || {
+        LOG.lock().unwrap().clear();
+        OPEN_FAIL.store(false, Ordering::SeqCst);
+        CREATE_FAIL.store(false, Ordering::SeqCst);
+        FILTER_CONSUME.store(false, Ordering::SeqCst);
+    };
+
+    let ffi = super::input::XimFfi {
+        open_im: |disp| {
+            LOG.lock().unwrap().push(format!("XOpenIM:{disp:?}"));
+            if OPEN_FAIL.load(Ordering::SeqCst) {
+                0
+            } else {
+                NEXT_HANDLE.fetch_add(1, Ordering::SeqCst) as u64
+            }
+        },
+        close_im: |_h| {
+            LOG.lock().unwrap().push("XCloseIM->XCloseDisplay".into());
+        },
+        create_ic: |_h, wid| {
+            LOG.lock().unwrap().push(format!("XCreateIC:{wid}"));
+            !CREATE_FAIL.load(Ordering::SeqCst)
+        },
+        destroy_ic: |_h, wid| {
+            LOG.lock().unwrap().push(format!("XDestroyIC:{wid}"));
+        },
+        set_ic_focus: |_h, wid| {
+            LOG.lock().unwrap().push(format!("XSetICFocus:{wid}"));
+        },
+        unset_ic_focus: |_h, wid| {
+            LOG.lock().unwrap().push(format!("XUnsetICFocus:{wid}"));
+        },
+        set_ic_spot: |_h, wid, x, y| {
+            LOG.lock()
+                .unwrap()
+                .push(format!("XSetICValues:{wid}:{x},{y}"));
+            true
+        },
+        filter_event: |_h, _wid, _root, pkt| {
+            LOG.lock().unwrap().push(format!("XFilterEvent:{}", pkt[0]));
+            FILTER_CONSUME.load(Ordering::SeqCst)
+        },
+        lookup_utf8: |_h, _wid, _root, _pkt| Some((Some(u32::from(b'a')), Some("你".to_owned()))),
+    };
+
+    // Whitespace-padded display strings should be recognized as native candidates.
+    assert!(super::input::should_try_native_xim(Some("  :0")));
+    assert!(super::input::should_try_native_xim(Some(
+        "  unix:/tmp/.X11-unix/X0"
+    )));
+    assert!(super::input::should_try_native_xim(None));
+    assert!(!super::input::should_try_native_xim(Some(
+        "/tmp/forma-mock/X99"
+    )));
+
+    // OpenIM failure falls back cleanly.
+    clear();
+    OPEN_FAIL.store(true, Ordering::SeqCst);
+    let xim_fail = super::input::XimState::with_ffi(ffi, Some(":0"));
+    assert!(!xim_fail.is_native_active());
+    drop(xim_fail);
+    assert_eq!(*LOG.lock().unwrap(), vec!["XOpenIM:Some(\":0\")"]);
+
+    // CreateIC failure drops handle cleanly without leaking.
+    clear();
+    CREATE_FAIL.store(true, Ordering::SeqCst);
+    {
+        let mut xim = super::input::XimState::with_ffi(ffi, Some(":0"));
+        assert!(!xim.create_ic(42));
+    }
+    assert_eq!(
+        *LOG.lock().unwrap(),
+        vec![
+            "XOpenIM:Some(\":0\")",
+            "XCreateIC:42",
+            "XCloseIM->XCloseDisplay"
+        ]
+    );
+
+    // Full lifecycle & strict drop order: XDestroyIC -> XCloseIM -> XCloseDisplay.
+    clear();
+    {
+        let mut xim = super::input::XimState::with_ffi(ffi, Some(":0"));
+        assert!(xim.is_native_active());
+        assert!(xim.create_ic(42));
+        xim.set_focus(42, true);
+        xim.update_caret_rect(forma_runtime::ImeCursorRect {
+            x: 12.0,
+            y: 34.0,
+            width: 2.0,
+            height: 16.0,
+        });
+        let mut pkt = [0u8; 32];
+        pkt[0] = 2; // KeyPress
+        assert!(!xim.filter_key_event(42, 1, &pkt));
+        assert_eq!(
+            xim.lookup_utf8(42, 1, &pkt),
+            Some((Some(u32::from(b'a')), Some("你".to_owned())))
+        );
+        FILTER_CONSUME.store(true, Ordering::SeqCst);
+        pkt[0] = 3; // KeyRelease
+        assert!(xim.filter_key_event(42, 1, &pkt));
+        xim.set_focus(42, false);
+    }
+    let log = LOG.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "XOpenIM:Some(\":0\")",
+            "XCreateIC:42",
+            "XSetICFocus:42",
+            "XSetICValues:42:12,50",
+            "XFilterEvent:2",
+            "XFilterEvent:3",
+            "XUnsetICFocus:42",
+            "XDestroyIC:42",
+            "XCloseIM->XCloseDisplay",
+        ]
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_xi_device_event(
+    xi_major: u8,
+    evtype: u16,
+    sourceid: u16,
+    time: u32,
+    detail: u32,
+    window_xid: u32,
+    x_px: i32,
+    y_px: i32,
+    valuator_mask: u32,
+    valuator_vals: &[i32],
+) -> Vec<u8> {
+    let val_bytes = valuator_vals.len() * 8;
+    let total = 80 + 4 + val_bytes; // 80 B header + 4 B mask (val_len=1) + FP3232 values
+    let extra_words = (total - 32) / 4;
+    let mut pkt = vec![0u8; total];
+    pkt[0] = 35; // EV_GENERIC_EVENT
+    pkt[1] = xi_major;
+    pkt[4..8].copy_from_slice(&(extra_words as u32).to_le_bytes());
+    pkt[8..10].copy_from_slice(&evtype.to_le_bytes());
+    pkt[10..12].copy_from_slice(&2u16.to_le_bytes()); // deviceid (master)
+    pkt[12..16].copy_from_slice(&time.to_le_bytes());
+    pkt[16..20].copy_from_slice(&detail.to_le_bytes());
+    pkt[24..28].copy_from_slice(&window_xid.to_le_bytes());
+    pkt[40..44].copy_from_slice(&(x_px << 16).to_le_bytes());
+    pkt[44..48].copy_from_slice(&(y_px << 16).to_le_bytes());
+    pkt[48..50].copy_from_slice(&0u16.to_le_bytes()); // buttons_len
+    pkt[50..52].copy_from_slice(&1u16.to_le_bytes()); // valuators_len
+    pkt[52..54].copy_from_slice(&sourceid.to_le_bytes()); // sourceid
+    pkt[80..84].copy_from_slice(&valuator_mask.to_le_bytes());
+    for (i, &int_part) in valuator_vals.iter().enumerate() {
+        let off = 84 + i * 8;
+        pkt[off..off + 4].copy_from_slice(&int_part.to_le_bytes());
+    }
+    pkt
+}
+
+#[test]
+fn x11_xinput2_variable_xge_smooth_scroll_and_multitouch() {
+    // 1. Version gating: XI 2.1 must NOT enable touch mask bits (1<<18|1<<19|1<<20).
+    let mut cfg21 = default_mock_config();
+    cfg21.xi2 = Some(MockXi2Config {
+        version: (2, 1),
+        has_touch: true,
+        scroll_source_id: 7,
+        increment_zero: false,
+    });
+    let server21 = MockX11Server::start(cfg21);
+    let mut x11_21 = server21.connect();
+    let _ = x11_21.open(&WindowSpec::new("XI2.1", 100, 100)).unwrap();
+    x11_21.conn_mut().sync_input_focus().unwrap();
+    {
+        let st = server21.state.lock().unwrap();
+        let (_, num_masks, pad, mask_bits) = st.xi_selected_masks[0];
+        assert_eq!((num_masks, pad), (1, 0));
+        assert_ne!(mask_bits & (1 << 6), 0, "2.1 must select XI_Motion");
+        assert_eq!(
+            mask_bits & ((1 << 18) | (1 << 19) | (1 << 20)),
+            0,
+            "2.1 must NOT select touch mask bits"
+        );
+    }
+    drop(x11_21);
+
+    // 2. Full XI 2.2 smooth scroll + touch + stream framing + FocusOut/close cancel.
+    let mut cfg = default_mock_config();
+    cfg.xi2 = Some(MockXi2Config {
+        version: (2, 2),
+        has_touch: true,
+        scroll_source_id: 9,
+        increment_zero: false,
+    });
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("XI2", 200, 150)).unwrap();
+    x11.conn_mut().sync_input_focus().unwrap();
+    let wid = x11.window_xid(id).unwrap();
+    {
+        let st = server.state.lock().unwrap();
+        let (_, num_masks, pad, mask_bits) = st.xi_selected_masks[0];
+        assert_eq!((num_masks, pad), (1, 0));
+        assert_ne!(mask_bits & ((1 << 18) | (1 << 19) | (1 << 20)), 0);
+    }
+
+    // First XI_Motion seeds baseline (zero scroll emitted).
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        6,
+        9,
+        100,
+        0,
+        wid,
+        20,
+        40,
+        1 << 2,
+        &[15],
+    ));
+    // Second XI_Motion moves valuator by +15 (1 increment -> +32.0 dy).
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        6,
+        9,
+        101,
+        0,
+        wid,
+        20,
+        40,
+        1 << 2,
+        &[30],
+    ));
+    // Legacy core button 5 at matching timestamp 101 must be suppressed.
+    let mut legacy_wheel = [0u8; 32];
+    legacy_wheel[0] = 4; // ButtonPress
+    legacy_wheel[1] = 5; // wheel down
+    legacy_wheel[4..8].copy_from_slice(&101u32.to_le_bytes());
+    legacy_wheel[12..16].copy_from_slice(&wid.to_le_bytes());
+    server.push_event_and_sync(legacy_wheel);
+
+    // XI_DeviceChanged (40 bytes) resets baseline so next motion emits no jump.
+    let mut dev_changed = vec![0u8; 40];
+    dev_changed[0] = 35;
+    dev_changed[1] = 131;
+    dev_changed[4..8].copy_from_slice(&2u32.to_le_bytes()); // (40-32)/4 = 2 words
+    dev_changed[8..10].copy_from_slice(&1u16.to_le_bytes()); // XI_DeviceChanged
+    server.push_raw_and_sync(dev_changed);
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        6,
+        9,
+        102,
+        0,
+        wid,
+        20,
+        40,
+        1 << 2,
+        &[90],
+    ));
+
+    // 2-finger TouchBegin/Update/End followed by FocusOut cancelling finger 2.
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        18,
+        9,
+        200,
+        1001,
+        wid,
+        40,
+        60,
+        0,
+        &[],
+    ));
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        19,
+        9,
+        201,
+        1001,
+        wid,
+        50,
+        70,
+        0,
+        &[],
+    ));
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        20,
+        9,
+        202,
+        1001,
+        wid,
+        50,
+        70,
+        0,
+        &[],
+    ));
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        18,
+        9,
+        203,
+        1002,
+        wid,
+        80,
+        90,
+        0,
+        &[],
+    ));
+    let mut focus_out = [0u8; 32];
+    focus_out[0] = 10; // FocusOut
+    focus_out[4..8].copy_from_slice(&wid.to_le_bytes());
+    server.push_event_and_sync(focus_out);
+
+    // Normal ConfigureNotify after variable-length XGE packets proves zero stream desync.
+    let mut cfg_ev = [0u8; 32];
+    cfg_ev[0] = 22;
+    cfg_ev[4..8].copy_from_slice(&wid.to_le_bytes());
+    cfg_ev[8..12].copy_from_slice(&wid.to_le_bytes());
+    cfg_ev[20..22].copy_from_slice(&640u16.to_le_bytes());
+    cfg_ev[22..24].copy_from_slice(&480u16.to_le_bytes());
+    server.push_event_and_sync(cfg_ev);
+
+    let shell_evs = x11.poll();
+    assert!(shell_evs.contains(&ShellEvent::Resized {
+        id,
+        width: 320,
+        height: 240,
+        scale_factor: 2.0,
+    }));
+    let native_evs = x11.drain_native_events();
+    let scrolls: Vec<f32> = native_evs
+        .iter()
+        .filter_map(|e| match *e {
+            NativeEvent::Scroll { delta, .. } => Some(delta.dy),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        scrolls,
+        vec![32.0],
+        "baseline + core wheel + DeviceChanged reset"
+    );
+    assert!(native_evs.contains(&NativeEvent::PointerCancel {
+        id,
+        pointer_id: 1002,
+    }));
+
+    // Active touch cap at 32 allows existing touch Update/End while rejecting 33rd Begin.
+    let mut tracker = super::input::Xi2Tracker::new(super::wire::XiDeviceCaps {
+        scroll_axes: BTreeMap::new(),
+        has_touch: true,
+        version: (2, 2),
+    });
+    for pid in 1..=32u32 {
+        let ev = build_xi_device_event(131, 18, 9, 300, pid, wid, 10, 10, 0, &[]);
+        assert!(tracker.decode_packet(&ev, 131).is_some());
+    }
+    let overflow = build_xi_device_event(131, 18, 9, 301, 99, wid, 10, 10, 0, &[]);
+    assert!(tracker.decode_packet(&overflow, 131).is_none());
+    let upd = build_xi_device_event(131, 19, 9, 302, 1, wid, 12, 14, 0, &[]);
+    assert!(tracker.decode_packet(&upd, 131).is_some());
+    let end = build_xi_device_event(131, 20, 9, 303, 1, wid, 12, 14, 0, &[]);
+    assert!(tracker.decode_packet(&end, 131).is_some());
+
+    // Zero increment must be rejected in Xi2 device capabilities.
+    let mut cfg_zero = default_mock_config();
+    cfg_zero.xi2 = Some(MockXi2Config {
+        version: (2, 2),
+        has_touch: false,
+        scroll_source_id: 5,
+        increment_zero: true,
+    });
+    let server_zero = MockX11Server::start(cfg_zero);
+    let mut x11_zero = server_zero.connect();
+    let (_, caps_zero) = x11_zero.conn_mut().init_xinput2().unwrap();
+    assert!(caps_zero.scroll_axes.is_empty());
+
+    // Close(id) cancels active touches too.
+    server.push_raw_and_sync(build_xi_device_event(
+        131,
+        18,
+        9,
+        400,
+        2001,
+        wid,
+        10,
+        10,
+        0,
+        &[],
+    ));
+    let _ = x11.poll();
+    x11.close(id).unwrap();
+    let after_close = x11.drain_native_events();
+    assert!(after_close.contains(&NativeEvent::PointerCancel {
+        id,
+        pointer_id: 2001,
+    }));
+
+    // Oversized XGE latches stream_desynced and fails explicitly.
+    let mut huge = [0u8; 32];
+    huge[0] = 35; // EV_GENERIC_EVENT
+    huge[4..8].copy_from_slice(&0x0010_0000u32.to_le_bytes()); // 4 MiB > 64 KiB cap
+    server.push_event_and_sync(huge);
+    assert!(matches!(
+        x11.conn_mut().drain_available_nonblocking(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        x11.conn_mut().sync_input_focus(),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[test]
+fn x11_vsync_driver_fallback_and_native_ffi_contract() {
+    use crate::{VsyncDriver, VsyncFallbackReason, VsyncSource};
+    use std::sync::atomic::AtomicU64;
+
+    let mut drv = super::X11VsyncDriver::from_refresh_hz(Some(120.0));
+    assert_eq!(drv.source(), VsyncSource::MonotonicFallback);
+    assert_eq!(
+        drv.fallback_reason(),
+        Some(VsyncFallbackReason::DisplayHandleUnavailable)
+    );
+    assert!((drv.target_refresh_hz() - 120.0).abs() < 0.5);
+    let period = drv.period_ns();
+    assert!((7_916_666..=8_750_000).contains(&period), "period={period}");
+    drv.set_refresh_hz(144.0);
+    assert!((drv.target_refresh_hz() - 144.0).abs() < 0.5);
+
+    static FAIL_REQ: AtomicBool = AtomicBool::new(false);
+    static DESTROYED: AtomicBool = AtomicBool::new(false);
+    static TICK_NS: AtomicU64 = AtomicU64::new(0);
+    FAIL_REQ.store(false, Ordering::SeqCst);
+    DESTROYED.store(false, Ordering::SeqCst);
+    TICK_NS.store(8_333_333, Ordering::SeqCst);
+
+    let ffi = super::X11VsyncFfi {
+        create: || 1,
+        destroy: |_| DESTROYED.store(true, Ordering::SeqCst),
+        get_period_ns: |_| Some(8_333_333),
+        request_frame: |_| {
+            if FAIL_REQ.load(Ordering::SeqCst) {
+                -1
+            } else {
+                0
+            }
+        },
+        take_frame_ns: |_| {
+            let v = TICK_NS.swap(0, Ordering::SeqCst);
+            (v != 0).then_some(v)
+        },
+        now_ns: || 100_000_000,
+    };
+    let mut native = super::X11VsyncDriver::with_ffi(ffi);
+    assert_eq!(native.source(), VsyncSource::Native);
+    assert_eq!(native.poll_tick_ns(), Some(8_333_333));
+    FAIL_REQ.store(true, Ordering::SeqCst);
+    native.request_next_tick();
+    assert_eq!(native.source(), VsyncSource::MonotonicFallback);
+    assert_eq!(
+        native.fallback_reason(),
+        Some(VsyncFallbackReason::NativeRequestFailed)
+    );
+    assert!(DESTROYED.load(Ordering::SeqCst));
 }

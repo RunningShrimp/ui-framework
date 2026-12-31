@@ -1,13 +1,14 @@
 //! Pure-Rust Linux X11 11.0 window surface implementing [`Surface`] and [`PresentTarget`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use std::time::Instant;
 
 use forma_kernel::{
-    ClipboardPayload, CursorIcon, DragDropEvent, FormaError, Modifiers, NodeId, Rect, ScrollDelta,
-    ScrollPhase,
+    ClipboardPayload, CursorIcon, DragDropEvent, EventType, FormaError, Modifiers, NodeId,
+    PointerKind, PointerSample, Rect, ScrollDelta, ScrollPhase,
 };
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
@@ -20,19 +21,217 @@ use crate::common::surface_core::SurfaceCore;
 
 use super::clipboard::{CLIPBOARD_REPLY_TIMEOUT, ClipboardAtoms, X11ClipboardState};
 use super::dnd::{XdndAtoms, XdndState};
-use super::input::{XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers};
+use super::input::{
+    DecodedXi2Event, Xi2Tracker, XimState, decode_x11_button, decode_x11_key, decode_x11_modifiers,
+};
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use super::wire::IO_TIMEOUT;
 use super::wire::{
     ATOM_ATOM, ATOM_CARDINAL, EV_BUTTON_PRESS, EV_BUTTON_RELEASE, EV_CLIENT_MESSAGE,
     EV_CONFIGURE_NOTIFY, EV_EXPOSE, EV_FOCUS_IN, EV_FOCUS_OUT, EV_KEY_PRESS, EV_KEY_RELEASE,
     EV_MOTION_NOTIFY, EV_SELECTION_CLEAR, EV_SELECTION_NOTIFY, EV_SELECTION_REQUEST, EXT,
-    X11Connection, invalid_op, parse_display_target,
+    QueuedX11Event, RR_NOTIFY_SUB_OUTPUT_CHANGE, RR_OUTPUT_CHANGE_NOTIFY_MASK,
+    RR_SCREEN_CHANGE_NOTIFY_MASK, X11Connection, invalid_op, parse_display_target,
 };
-use super::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11WmState};
+use super::{X11DisplayConfig, X11DropEvent, X11PresentMode, X11VsyncDriver, X11WmState};
 
 /// Default polling interval for X11 socket event draining.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+const MAX_CONFIGURE_GPU_RETRIES: u8 = 3;
+
+/// Retryable GPU probe state preventing permanent CPU lock on transient attach errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GpuProbePolicy {
+    pub(crate) probe_available: bool,
+    pub(crate) consecutive_failures: u8,
+    pub(crate) fallback_cpu: bool,
+    pub(crate) retry_on_next_configure: bool,
+    pub(crate) configure_retries_used: u8,
+    pub(crate) max_configure_retries: u8,
+}
+
+impl GpuProbePolicy {
+    pub(crate) const fn new(probe_available: bool) -> Self {
+        Self {
+            probe_available,
+            consecutive_failures: 0,
+            fallback_cpu: false,
+            retry_on_next_configure: false,
+            configure_retries_used: 0,
+            max_configure_retries: MAX_CONFIGURE_GPU_RETRIES,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) const fn can_attempt_scene_direct(&self, has_windows: bool) -> bool {
+        has_windows && !self.fallback_cpu && self.probe_available
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn on_attach_failure(&mut self, permanent: bool) {
+        if permanent {
+            self.probe_available = false;
+            self.fallback_cpu = true;
+            self.retry_on_next_configure = false;
+            return;
+        }
+        self.record_transient_failure(false);
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn on_present_failure(&mut self, exhausted: bool) {
+        self.record_transient_failure(exhausted);
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    fn record_transient_failure(&mut self, backend_exhausted: bool) {
+        #[cfg(feature = "gpu")]
+        crate::common::record_gpu_surface_failure(
+            &mut self.consecutive_failures,
+            &mut self.fallback_cpu,
+            backend_exhausted,
+        );
+        #[cfg(not(feature = "gpu"))]
+        {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if backend_exhausted || self.consecutive_failures >= 2 {
+                self.fallback_cpu = true;
+            }
+        }
+        if self.fallback_cpu {
+            self.retry_on_next_configure = self.configure_retries_used < self.max_configure_retries;
+        }
+    }
+
+    pub(crate) fn on_configure_resize(&mut self) -> bool {
+        if self.fallback_cpu
+            && self.probe_available
+            && self.retry_on_next_configure
+            && self.configure_retries_used < self.max_configure_retries
+        {
+            self.configure_retries_used = self.configure_retries_used.saturating_add(1);
+            self.fallback_cpu = false;
+            self.consecutive_failures = 0;
+            self.retry_on_next_configure = false;
+            return true;
+        }
+        false
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn on_present_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.configure_retries_used = 0;
+        self.retry_on_next_configure = false;
+    }
+}
+
+/// Resolves target physical `(width, height, effective_scale)` for `PresentFrame::SceneDirect`.
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn resolve_scene_direct_dims(
+    viewport: Size<f32>,
+    scale_factor: f32,
+    fallback_logical_w: u32,
+    fallback_logical_h: u32,
+    fallback_scale: f32,
+) -> Result<(u16, u16, f32), FormaError> {
+    let lw = if viewport.width.is_finite() && viewport.width > 0.0 {
+        viewport.width.round().clamp(1.0, u32::MAX as f32) as u32
+    } else {
+        fallback_logical_w.max(1)
+    };
+    let lh = if viewport.height.is_finite() && viewport.height > 0.0 {
+        viewport.height.round().clamp(1.0, u32::MAX as f32) as u32
+    } else {
+        fallback_logical_h.max(1)
+    };
+    let eff_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        fallback_scale.clamp(0.5, 4.0)
+    };
+    let pw = (lw as f32 * eff_scale)
+        .round()
+        .clamp(0.0, f32::from(u16::MAX)) as u16;
+    let ph = (lh as f32 * eff_scale)
+        .round()
+        .clamp(0.0, f32::from(u16::MAX)) as u16;
+    if pw == 0 || ph == 0 {
+        return Err(capability_denied(
+            EXT,
+            "SceneDirect resolved to zero physical dimensions",
+        ));
+    }
+    Ok((pw, ph, eff_scale))
+}
+
+/// Replays cached SFNT/TTC fonts into a freshly attached GPU backend, evicting any failing font ID
+/// so subsequent frames cannot loop attach -> fail -> drop.
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"),
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn replay_registered_fonts(
+    registered_fonts: &mut BTreeMap<u64, Arc<[u8]>>,
+    mut register: impl FnMut(u64, Arc<[u8]>) -> Result<(), FormaError>,
+) -> Result<(), FormaError> {
+    let mut failing_id = None;
+    let mut first_err = None;
+    for (&font_id, bytes) in registered_fonts.iter() {
+        if let Err(err) = register(font_id, Arc::clone(bytes)) {
+            failing_id = Some(font_id);
+            first_err = Some(err);
+            break;
+        }
+    }
+    if let Some(bad_id) = failing_id {
+        registered_fonts.remove(&bad_id);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 struct WmAtoms {
@@ -88,6 +287,8 @@ struct X11WindowEntry {
     shm_failed: bool,
     #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
     gpu_bridge: Option<super::ffi::X11GpuBridge>,
+    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+    gpu_dims: (u16, u16),
 }
 
 /// Pure-Rust Linux X11 11.0 backend implementing [`Surface`] and [`PresentTarget`].
@@ -95,9 +296,9 @@ pub struct X11Surface {
     core: SurfaceCore<u32>,
     windows: BTreeMap<WindowId, X11WindowEntry>,
     conn: X11Connection,
-    display_spec: Option<String>,
-    screen_num: usize,
+    display_str: String,
     scale_factor: f32,
+    pending_dpi_refresh: bool,
     client_side_decorations: bool,
     wm_atoms: WmAtoms,
     clip_atoms: ClipboardAtoms,
@@ -107,26 +308,21 @@ pub struct X11Surface {
     cursor_cache: BTreeMap<CursorIcon, u32>,
     clipboard: X11ClipboardState,
     xdnd: XdndState,
+    xi2: Xi2Tracker,
+    // Declared strictly after `windows` so `XIC`s / `XIM` outlive per-window resources on drop.
     xim: XimState,
     drop_events: Vec<X11DropEvent>,
     drag_trackers: BTreeMap<WindowId, crate::common::drag_drop::DragDropTracker>,
     chrome_specs: BTreeMap<WindowId, (forma_kernel::WindowChromeSpec, Vec<Rect>)>,
+    registered_fonts: BTreeMap<u64, Arc<[u8]>>,
+    vsync: X11VsyncDriver,
     #[cfg(feature = "linux-atspi")]
     atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
     #[cfg(feature = "linux-atspi")]
     atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState,
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     present_mode: X11PresentMode,
-    // Populated during `connect()` so `PresentTarget::supports_scene_direct(&self)` stays pure `&self`.
-    #[cfg_attr(
-        not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")),
-        allow(dead_code)
-    )]
-    vulkan_xcb_probe: bool,
-    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
-    gpu_consecutive_failures: u8,
-    #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
-    gpu_fallback_cpu: bool,
+    gpu_policy: GpuProbePolicy,
 }
 
 impl X11Surface {
@@ -137,14 +333,26 @@ impl X11Surface {
     /// unreachable socket, or auth rejection.
     /// Returns [`FormaError::InvalidOperation`] for malformed display or reply frames.
     pub fn connect(config: X11DisplayConfig) -> Result<Self, FormaError> {
-        let display_str = match config.display.clone() {
+        let display_str = match config.display {
             Some(d) => d,
             None => std::env::var("DISPLAY")
                 .map_err(|_| capability_denied(EXT, "DISPLAY environment variable is not set"))?,
         };
         let target = parse_display_target(&display_str)?;
         let mut conn = X11Connection::connect(&target, config.xauthority_path.as_deref())?;
-        let scale_factor = conn.query_scale_factor();
+        let randr_state = conn.query_randr_state();
+        let scale_factor = randr_state
+            .scale_factor
+            .unwrap_or_else(|| conn.fallback_screen_scale_factor());
+        let vsync = X11VsyncDriver::from_refresh_hz(randr_state.refresh_hz);
+        let _ = conn.randr_select_input(
+            conn.setup.root_window,
+            RR_SCREEN_CHANGE_NOTIFY_MASK | RR_OUTPUT_CHANGE_NOTIFY_MASK,
+        );
+        let xi2 = conn
+            .init_xinput2()
+            .map(|(_, caps)| Xi2Tracker::new(caps))
+            .unwrap_or_default();
         let clip_atoms = ClipboardAtoms::intern(&mut conn)?;
         let wm_atoms = WmAtoms::intern(&mut conn, clip_atoms.utf8_string)?;
         let xdnd_atoms = XdndAtoms::intern(&mut conn, clip_atoms.incr)?;
@@ -158,10 +366,10 @@ impl X11Surface {
         } else {
             None
         };
+        let xim = XimState::open(Some(&display_str));
 
         #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
-        let vulkan_xcb_probe = target.screen_num == 0
-            && super::ffi::probe_vulkan_xcb_available(config.display.as_deref());
+        let vulkan_xcb_probe = super::ffi::probe_vulkan_xcb_available(Some(&display_str));
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
         let vulkan_xcb_probe = false;
 
@@ -169,9 +377,9 @@ impl X11Surface {
             core: SurfaceCore::new(),
             windows: BTreeMap::new(),
             conn,
-            display_spec: config.display,
-            screen_num: target.screen_num,
+            display_str,
             scale_factor,
+            pending_dpi_refresh: false,
             client_side_decorations: config.client_side_decorations,
             wm_atoms,
             clip_atoms,
@@ -181,10 +389,13 @@ impl X11Surface {
             cursor_cache: BTreeMap::new(),
             clipboard: X11ClipboardState::new(),
             xdnd: XdndState::new(),
-            xim: XimState::new(),
+            xi2,
+            xim,
             drop_events: Vec::new(),
             drag_trackers: BTreeMap::new(),
             chrome_specs: BTreeMap::new(),
+            registered_fonts: BTreeMap::new(),
+            vsync,
             #[cfg(feature = "linux-atspi")]
             atspi_bridge: None,
             #[cfg(feature = "linux-atspi")]
@@ -193,12 +404,19 @@ impl X11Surface {
             ),
             pending_ax_actions: Vec::new(),
             present_mode: X11PresentMode::PutImage,
-            vulkan_xcb_probe,
-            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
-            gpu_consecutive_failures: 0,
-            #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
-            gpu_fallback_cpu: false,
+            gpu_policy: GpuProbePolicy::new(vulkan_xcb_probe),
         })
+    }
+
+    /// Returns the shared X11 VSync driver seeded from RandR refresh rate.
+    #[must_use]
+    pub const fn vsync_driver(&self) -> &X11VsyncDriver {
+        &self.vsync
+    }
+
+    /// Returns a mutable reference to the shared X11 VSync driver.
+    pub fn vsync_driver_mut(&mut self) -> &mut X11VsyncDriver {
+        &mut self.vsync
     }
 
     /// Convenience connector using an explicit display string or socket path.
@@ -614,16 +832,109 @@ impl X11Surface {
         }
         #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
         if let Some(bridge) = entry.gpu_bridge.as_mut() {
-            bridge
-                .backend
-                .resize(phys_w.max(1) as u16, phys_h.max(1) as u16);
+            let new_w = phys_w.clamp(1, u32::from(u16::MAX)) as u16;
+            let new_h = phys_h.clamp(1, u32::from(u16::MAX)) as u16;
+            bridge.backend.resize(new_w, new_h);
+            entry.gpu_dims = (new_w, new_h);
         }
+        let _ = self.gpu_policy.on_configure_resize();
         self.core.push_event(ShellEvent::Resized {
             id,
             width: logical_w,
             height: logical_h,
             scale_factor: scale,
         });
+    }
+
+    fn process_generic_event(&mut self, pkt: &[u8]) {
+        let Some(xi_ext) = self.conn.xi2_ext else {
+            return;
+        };
+        let Some(decoded) = self.xi2.decode_packet(pkt, xi_ext.major_opcode) else {
+            return;
+        };
+        match decoded {
+            DecodedXi2Event::DeviceChanged => {}
+            DecodedXi2Event::SmoothScroll {
+                window_xid,
+                x_phys,
+                y_phys,
+                dx,
+                dy,
+                modifiers,
+            } => {
+                let Some(id) = self.find_window_by_xid(window_xid) else {
+                    return;
+                };
+                let scale = self
+                    .windows
+                    .get(&id)
+                    .map_or(self.scale_factor, |e| e.scale_factor)
+                    .max(0.5);
+                let x = x_phys / scale;
+                let y = y_phys / scale;
+                if let Some(entry) = self.windows.get_mut(&id) {
+                    entry.last_pointer = (x, y);
+                }
+                self.core.push_native(NativeEvent::Scroll {
+                    id,
+                    x,
+                    y,
+                    delta: ScrollDelta {
+                        dx,
+                        dy,
+                        phase: ScrollPhase::Update,
+                    },
+                    modifiers: Modifiers::from_key_modifiers(modifiers),
+                });
+            }
+            DecodedXi2Event::Touch {
+                window_xid,
+                pointer_id,
+                event_type,
+                x_phys,
+                y_phys,
+                modifiers,
+            } => {
+                let Some(id) = self.find_window_by_xid(window_xid) else {
+                    return;
+                };
+                let scale = self
+                    .windows
+                    .get(&id)
+                    .map_or(self.scale_factor, |e| e.scale_factor)
+                    .max(0.5);
+                let sample = PointerSample {
+                    pointer_id,
+                    kind: PointerKind::Touch,
+                    button: None,
+                    buttons_mask: 0,
+                    x: x_phys / scale,
+                    y: y_phys / scale,
+                    pressure: if matches!(event_type, EventType::PointerUp) {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                };
+                self.core.push_native(NativeEvent::Pointer {
+                    id,
+                    event_type,
+                    sample,
+                    modifiers: Modifiers::from_key_modifiers(modifiers),
+                });
+            }
+        }
+    }
+
+    fn cancel_window_touches(&mut self, id: WindowId, window_xid: u32) {
+        for pointer_id in self.xi2.cancel_window_touches(window_xid) {
+            self.core
+                .push_native(NativeEvent::PointerCancel { id, pointer_id });
+        }
     }
 
     fn process_event_packet(&mut self, pkt: [u8; 32]) {
@@ -636,7 +947,20 @@ impl X11Surface {
                 let Some(id) = self.find_window_by_xid(wid) else {
                     return;
                 };
-                let keysym = self.keyboard_map.get(&keycode).copied().unwrap_or(0);
+                let root_wid = self.conn.setup.root_window;
+                if self.xim.has_ic(wid) && self.xim.filter_key_event(wid, root_wid, &pkt) {
+                    return;
+                }
+                let xim_lookup = if code == EV_KEY_PRESS && self.xim.has_ic(wid) {
+                    self.xim.lookup_utf8(wid, root_wid, &pkt)
+                } else {
+                    None
+                };
+                let fallback_ks = self.keyboard_map.get(&keycode).copied().unwrap_or(0);
+                let (keysym, text_override, use_xim_result) = match xim_lookup {
+                    Some((opt_ks, opt_text)) => (opt_ks.unwrap_or(fallback_ks), opt_text, true),
+                    None => (fallback_ks, None, false),
+                };
                 let decoded = decode_x11_key(keysym, state);
                 let shift = (state & super::input::X11_SHIFT_MASK) != 0;
                 if let Some(key) = decoded.key {
@@ -648,14 +972,20 @@ impl X11Surface {
                             .push_native(NativeEvent::KeyReleased { id, key, shift });
                     }
                 }
-                if code == EV_KEY_PRESS
-                    && let Some(text) = decoded.text
-                {
-                    self.core.push_event(ShellEvent::TextInput { id, text });
+                if code == EV_KEY_PRESS {
+                    let text = if use_xim_result {
+                        text_override.filter(|t| !t.is_empty())
+                    } else {
+                        decoded.text
+                    };
+                    if let Some(text) = text {
+                        self.core.push_event(ShellEvent::TextInput { id, text });
+                    }
                 }
             }
             EV_BUTTON_PRESS | EV_BUTTON_RELEASE => {
                 let detail = pkt[1];
+                let event_time = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
                 let wid = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 let rx = i16::from_le_bytes([pkt[20], pkt[21]]);
                 let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
@@ -667,6 +997,11 @@ impl X11Surface {
                 };
                 let decoded = decode_x11_button(detail);
                 if code == EV_BUTTON_RELEASE && decoded.ignore_release {
+                    return;
+                }
+                if (decoded.scroll_delta_x.is_some() || decoded.scroll_delta_y.is_some())
+                    && self.xi2.should_suppress_legacy_wheel(event_time)
+                {
                     return;
                 }
                 let Some(entry) = self.windows.get_mut(&id) else {
@@ -719,8 +1054,13 @@ impl X11Surface {
             }
             EV_FOCUS_IN | EV_FOCUS_OUT => {
                 let wid = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                let focused = code == EV_FOCUS_IN;
+                self.xim.set_focus(wid, focused);
                 if let Some(id) = self.find_window_by_xid(wid) {
-                    self.core.set_focus(id, code == EV_FOCUS_IN);
+                    self.core.set_focus(id, focused);
+                    if !focused {
+                        self.cancel_window_touches(id, wid);
+                    }
                 }
             }
             EV_EXPOSE => {
@@ -793,16 +1133,25 @@ impl X11Surface {
                 }
             }
             _ => {
-                #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-                if let Some(shm) = self.conn.shm_ext
-                    && code == shm.first_event
-                {
-                    let seg = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
-                    for entry in self.windows.values_mut() {
-                        if let Some(s) = entry.shm.as_mut()
-                            && s.shmseg == seg
-                        {
-                            s.in_flight_events = s.in_flight_events.saturating_sub(1);
+                let is_randr = self.conn.randr_ext.is_some_and(|randr| {
+                    code == randr.first_event
+                        || (code == randr.first_event.wrapping_add(1)
+                            && pkt[1] == RR_NOTIFY_SUB_OUTPUT_CHANGE)
+                });
+                if is_randr {
+                    self.pending_dpi_refresh = true;
+                } else {
+                    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+                    if let Some(shm) = self.conn.shm_ext
+                        && code == shm.first_event
+                    {
+                        let seg = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+                        for entry in self.windows.values_mut() {
+                            if let Some(s) = entry.shm.as_mut()
+                                && s.shmseg == seg
+                            {
+                                s.in_flight_events = s.in_flight_events.saturating_sub(1);
+                            }
                         }
                     }
                 }
@@ -1045,6 +1394,22 @@ impl Surface for X11Surface {
         }
         self.conn.map_window(wid)?;
         self.conn.sync_input_focus()?;
+        // Create XIC strictly after the server has realized the mapped window via sync barrier.
+        let _ = self.xim.create_ic(wid);
+        if let Some(xi_ext) = self.conn.xi2_ext {
+            let mut mask_bits = 0u32;
+            if !self.xi2.caps().scroll_axes.is_empty() {
+                mask_bits |= (1 << 6) | (1 << 1); // XI_Motion | XI_DeviceChanged
+            }
+            if self.xi2.caps().has_touch && self.xi2.caps().version >= (2, 2) {
+                mask_bits |= (1 << 18) | (1 << 19) | (1 << 20); // TouchBegin | Update | End
+            }
+            if mask_bits != 0 {
+                let _ = self
+                    .conn
+                    .xi_select_events(xi_ext.major_opcode, wid, mask_bits);
+            }
+        }
 
         let mut logical_spec = spec.clone();
         logical_spec.width = logical_w;
@@ -1067,15 +1432,55 @@ impl Surface for X11Surface {
                 shm_failed: false,
                 #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
                 gpu_bridge: None,
+                #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+                gpu_dims: (0, 0),
             },
         );
         Ok(id)
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
-        self.conn.drain_available_nonblocking();
-        while let Some(pkt) = self.conn.pop_event() {
-            self.process_event_packet(pkt);
+        let _ = self.conn.drain_available_nonblocking();
+        while let Some(ev) = self.conn.pop_queued_event() {
+            match ev {
+                QueuedX11Event::Core(pkt) => self.process_event_packet(pkt),
+                QueuedX11Event::Generic(gpkt) => self.process_generic_event(&gpkt),
+            }
+        }
+        if self.pending_dpi_refresh {
+            self.pending_dpi_refresh = false;
+            let state = self.conn.query_randr_state();
+            if let Some(hz) = state.refresh_hz {
+                self.vsync.set_refresh_hz(hz);
+            }
+            if let Some(raw_scale) = state.scale_factor {
+                let new_scale = raw_scale.clamp(0.5, 4.0);
+                if (new_scale - self.scale_factor).abs() > 0.01 {
+                    self.scale_factor = new_scale;
+                    for (&id, entry) in &mut self.windows {
+                        entry.scale_factor = new_scale;
+                        let logical_w =
+                            (entry.phys_width as f32 / new_scale).round().max(1.0) as u32;
+                        let logical_h =
+                            (entry.phys_height as f32 / new_scale).round().max(1.0) as u32;
+                        if let Some(win) = self.core.get_mut(id) {
+                            win.scale_factor = new_scale;
+                            win.width = logical_w;
+                            win.height = logical_h;
+                        }
+                        self.core.push_event(ShellEvent::ScaleChanged {
+                            id,
+                            scale_factor: new_scale,
+                        });
+                        self.core.push_event(ShellEvent::Resized {
+                            id,
+                            width: logical_w,
+                            height: logical_h,
+                            scale_factor: new_scale,
+                        });
+                    }
+                }
+            }
         }
         let lookup_map: Vec<(u32, WindowId)> = self
             .windows
@@ -1108,15 +1513,18 @@ impl Surface for X11Surface {
         if let Some(entry) = self.windows.remove(&id) {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let mut entry = entry;
-            // 1. Drop Vulkan XCB GPU bridge strictly before Destroying the X11 Window XID.
+            self.cancel_window_touches(id, entry.window_id);
+            // 1. Destroy XIC strictly before DestroyWindow.
+            self.xim.destroy_ic(entry.window_id);
+            // 2. Drop Vulkan XCB GPU bridge strictly before Destroying the X11 Window XID.
             #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
             drop(entry.gpu_bridge.take());
-            // 2. Detach MIT-SHM gracefully even if socket is already closed, then drop ShmSegment.
+            // 3. Detach MIT-SHM gracefully even if socket is already closed, then drop ShmSegment.
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             if let Some(shm) = entry.shm.take() {
                 self.release_shm_graceful(shm);
             }
-            // 3. Free GC and DestroyWindow.
+            // 4. Free GC and DestroyWindow.
             self.xdnd.remove_window(entry.window_id);
             self.drag_trackers.remove(&id);
             self.chrome_specs.remove(&id);
@@ -1294,17 +1702,34 @@ impl PresentTarget for X11Surface {
     fn supports_scene_direct(&self) -> bool {
         #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
         {
-            !self.windows.is_empty()
-                && !self.gpu_fallback_cpu
-                && self.screen_num == 0
-                && self.vulkan_xcb_probe
+            self.gpu_policy
+                .can_attempt_scene_direct(!self.windows.is_empty())
                 && crate::common::scene_direct_supported(true, false)
         }
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
         {
-            let _ = (self.screen_num, self.vulkan_xcb_probe, &self.display_spec);
+            let _ = (&self.display_str, &self.gpu_policy);
             false
         }
+    }
+
+    fn register_font_bytes(&mut self, font_id: u64, bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        if font_id == 0 {
+            return Err(invalid_op("font_id must be non-zero"));
+        }
+        if bytes.is_empty() {
+            return Err(invalid_op("font bytes must not be empty"));
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
+        for entry in self.windows.values_mut() {
+            if let Some(bridge) = entry.gpu_bridge.as_mut() {
+                bridge
+                    .backend
+                    .register_font_bytes(font_id, Arc::clone(&bytes))?;
+            }
+        }
+        self.registered_fonts.insert(font_id, bytes);
+        Ok(())
     }
 
     fn present_frame(
@@ -1312,7 +1737,7 @@ impl PresentTarget for X11Surface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
-        let (wid, gc, phys_w, phys_h) = {
+        let (wid, gc, phys_w, phys_h, entry_scale) = {
             let entry = self
                 .windows
                 .get(&window)
@@ -1322,6 +1747,7 @@ impl PresentTarget for X11Surface {
                 entry.gc_id,
                 entry.phys_width,
                 entry.phys_height,
+                entry.scale_factor,
             )
         };
 
@@ -1329,8 +1755,8 @@ impl PresentTarget for X11Surface {
             PresentFrame::SceneDirect {
                 scene,
                 damage,
-                viewport: _,
-                scale_factor: _,
+                viewport,
+                scale_factor,
             } => {
                 #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
                 {
@@ -1340,6 +1766,17 @@ impl PresentTarget for X11Surface {
                             "Vulkan XCB SceneDirect unavailable; falling back to CpuPixels",
                         ));
                     }
+                    let fallback_lw =
+                        (phys_w as f32 / entry_scale.max(0.5)).round().max(1.0) as u32;
+                    let fallback_lh =
+                        (phys_h as f32 / entry_scale.max(0.5)).round().max(1.0) as u32;
+                    let (pw, ph, _eff_scale) = resolve_scene_direct_dims(
+                        viewport,
+                        scale_factor,
+                        fallback_lw,
+                        fallback_lh,
+                        entry_scale,
+                    )?;
                     let need_attach = self
                         .windows
                         .get(&window)
@@ -1348,25 +1785,28 @@ impl PresentTarget for X11Surface {
                         let _ = self.conn.sync_input_focus();
                         let visual_id = self.conn.setup.visual.root_visual;
                         match super::ffi::X11GpuBridge::attach(
-                            self.display_spec.as_deref(),
+                            Some(&self.display_str),
                             wid,
                             visual_id,
-                            phys_w.max(1) as u16,
-                            phys_h.max(1) as u16,
+                            pw,
+                            ph,
                         ) {
-                            Ok(bridge) => {
+                            Ok(mut bridge) => {
+                                // Replay fonts before committing bridge; corrupt font evicts itself
+                                // without penalizing `gpu_policy`.
+                                replay_registered_fonts(
+                                    &mut self.registered_fonts,
+                                    |fid, bytes| bridge.backend.register_font_bytes(fid, bytes),
+                                )?;
                                 if let Some(entry) = self.windows.get_mut(&window) {
                                     entry.gpu_bridge = Some(bridge);
+                                    entry.gpu_dims = (pw, ph);
                                 }
                                 self.present_mode = X11PresentMode::VulkanXcb;
                             }
-                            Err(err) => {
-                                crate::common::record_gpu_surface_failure(
-                                    &mut self.gpu_consecutive_failures,
-                                    &mut self.gpu_fallback_cpu,
-                                    true,
-                                );
-                                self.vulkan_xcb_probe = false;
+                            Err(attach_err) => {
+                                let (err, permanent) = attach_err.into_parts();
+                                self.gpu_policy.on_attach_failure(permanent);
                                 if self.present_mode == X11PresentMode::VulkanXcb {
                                     self.present_mode = X11PresentMode::PutImage;
                                 }
@@ -1374,11 +1814,13 @@ impl PresentTarget for X11Surface {
                             }
                         }
                     }
-                    let (res, exhausted) = if let Some(bridge) = self
-                        .windows
-                        .get_mut(&window)
-                        .and_then(|e| e.gpu_bridge.as_mut())
+                    let (res, exhausted) = if let Some(entry) = self.windows.get_mut(&window)
+                        && let Some(bridge) = entry.gpu_bridge.as_mut()
                     {
+                        if entry.gpu_dims != (pw, ph) {
+                            bridge.backend.resize(pw, ph);
+                            entry.gpu_dims = (pw, ph);
+                        }
                         let skipped_before = bridge.backend.skipped_present_count();
                         let submit = if damage.is_empty() {
                             bridge.backend.present_frame(&scene).map(|_| ())
@@ -1407,20 +1849,18 @@ impl PresentTarget for X11Surface {
                     };
                     match res {
                         Ok(outcome) => {
-                            self.gpu_consecutive_failures = 0;
+                            self.gpu_policy.on_present_success();
                             Ok(outcome)
                         }
                         Err(err) => {
                             if let Some(entry) = self.windows.get_mut(&window) {
                                 drop(entry.gpu_bridge.take());
+                                entry.gpu_dims = (0, 0);
                             }
-                            crate::common::record_gpu_surface_failure(
-                                &mut self.gpu_consecutive_failures,
-                                &mut self.gpu_fallback_cpu,
-                                exhausted,
-                            );
-                            if self.gpu_fallback_cpu {
-                                self.vulkan_xcb_probe = false;
+                            self.gpu_policy.on_present_failure(exhausted);
+                            if self.gpu_policy.fallback_cpu
+                                || self.present_mode == X11PresentMode::VulkanXcb
+                            {
                                 self.present_mode = X11PresentMode::PutImage;
                             }
                             Err(err)
@@ -1429,7 +1869,7 @@ impl PresentTarget for X11Surface {
                 }
                 #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
                 {
-                    let _ = (scene, damage);
+                    let _ = (scene, damage, viewport, scale_factor, entry_scale);
                     Err(capability_denied(
                         EXT,
                         "Vulkan XCB SceneDirect requires Linux and gpu feature",
@@ -1509,6 +1949,7 @@ impl Drop for X11Surface {
         for entry in entries {
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
             let mut entry = entry;
+            self.xim.destroy_ic(entry.window_id);
             #[cfg(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu"))]
             drop(entry.gpu_bridge.take());
             #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
