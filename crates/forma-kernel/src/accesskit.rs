@@ -814,6 +814,7 @@ mod tests {
     use super::*;
     use crate::RiskTier;
     use alloc::format;
+    use alloc::string::ToString;
     use alloc::vec;
 
     fn nid(index: u64, generation: u32) -> NodeId {

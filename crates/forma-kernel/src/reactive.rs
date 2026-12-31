@@ -1458,6 +1458,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use alloc::rc::Rc;
+    use alloc::vec;
     use core::cell::{Cell, RefCell};
 
     fn matches_cycle(e: &FormaError) -> bool {
