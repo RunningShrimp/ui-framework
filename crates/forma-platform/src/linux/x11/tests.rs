@@ -2966,3 +2966,75 @@ fn x11_xi_motion_emits_pointer_moved_and_updates_root_pointer() {
             && (delta.dy - 32.0).abs() < f32::EPSILON
     ));
 }
+
+#[test]
+fn x11_appearance_listener_syncs_signals_and_falls_back_when_absent() {
+    let server = MockX11Server::start(default_mock_config());
+    let mut x11 = X11Surface::connect_without_portal(X11DisplayConfig {
+        display: Some(server.socket_path.clone()),
+        xauthority_path: Some(server.xauth_path.clone()),
+        client_side_decorations: false,
+    })
+    .unwrap();
+    assert_eq!(x11.current_appearance(), (None, None));
+    assert!(x11.take_appearance_events().is_empty());
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        use std::io::Write;
+
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        use crate::linux::LinuxAppearanceEvent;
+        use crate::linux::portal::mock_bus::{MockBusMode, MockPortalBus, setting_changed_msg};
+
+        let srv = MockPortalBus::start(MockBusMode::Listener);
+        x11.connect_appearance_listener_with(&srv.addr).unwrap();
+        let mut peer = srv.take_peer();
+
+        peer.write_all(
+            &setting_changed_msg(20, "org.freedesktop.appearance", "color-scheme", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &setting_changed_msg(21, "org.freedesktop.appearance", "color-scheme", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &setting_changed_msg(22, "org.freedesktop.appearance", "contrast", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = x11.poll();
+        assert_eq!(
+            x11.current_appearance(),
+            (Some(ColorScheme::Dark), Some(ContrastMode::High))
+        );
+        assert_eq!(
+            x11.take_appearance_events(),
+            vec![
+                LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Dark),
+                LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::High),
+            ]
+        );
+        assert!(matches!(
+            x11.connect_appearance_listener_with("unix:path=/nonexistent/x.sock"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(
+            x11.current_appearance(),
+            (Some(ColorScheme::Dark), Some(ContrastMode::High))
+        );
+        drop(peer);
+        let _ = x11.poll();
+    }
+}

@@ -647,13 +647,19 @@ fn wayland_live_compositor_shm_roundtrip_when_display_available() {
     let mut surface = WaylandWindowSurface::connect_display().unwrap();
     assert!(surface.is_compositor_connected());
     assert!(surface.protocol_state().is_ready());
-    let mut expected_caps =
-        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW;
+    let mut expected_caps = PlatformCapabilities::PRESENT_PIXELS
+        | PlatformCapabilities::MULTI_WINDOW
+        | PlatformCapabilities::WINDOW_CHROME
+        | PlatformCapabilities::NATIVE_POPUP
+        | crate::linux::portal_shell_caps();
     if surface.protocol_state().text_input_v3 && surface.protocol_state().seat {
         expected_caps |= PlatformCapabilities::IME;
     }
     if surface.protocol_state().data_device_manager && surface.protocol_state().seat {
         expected_caps |= PlatformCapabilities::CLIPBOARD;
+    }
+    if surface.protocol_state().cursor_shape {
+        expected_caps |= PlatformCapabilities::CURSOR;
     }
     assert_eq!(surface.capabilities(), expected_caps);
 
@@ -2077,4 +2083,70 @@ fn set_frameless_preserves_core_title_when_chrome_specs_empty() {
         Err(FormaError::CapabilityDenied { .. })
     ));
     assert_eq!(surf.decoration_mode(), WaylandDecorationMode::Unknown);
+}
+
+#[test]
+fn wayland_appearance_listener_syncs_signals_and_falls_back_when_absent() {
+    let mut surf = WaylandWindowSurface::new();
+    assert_eq!(surf.current_appearance(), (None, None));
+    assert!(surf.take_appearance_events().is_empty());
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        use std::io::Write;
+
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        use crate::linux::LinuxAppearanceEvent;
+        use crate::linux::portal::mock_bus::{MockBusMode, MockPortalBus, setting_changed_msg};
+
+        let srv = MockPortalBus::start(MockBusMode::Listener);
+        surf.connect_appearance_listener_with(&srv.addr).unwrap();
+        let mut peer = srv.take_peer();
+
+        peer.write_all(
+            &setting_changed_msg(10, "org.freedesktop.appearance", "color-scheme", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &setting_changed_msg(11, "org.freedesktop.appearance", "color-scheme", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        peer.write_all(
+            &setting_changed_msg(12, "org.freedesktop.appearance", "contrast", 1)
+                .encode()
+                .unwrap(),
+        )
+        .unwrap();
+        let _ = surf.poll();
+        assert_eq!(
+            surf.current_appearance(),
+            (Some(ColorScheme::Dark), Some(ContrastMode::High))
+        );
+        assert_eq!(
+            surf.take_appearance_events(),
+            vec![
+                LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Dark),
+                LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::High),
+            ]
+        );
+        assert!(matches!(
+            surf.connect_appearance_listener_with("unix:path=/nonexistent/x.sock"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(
+            surf.current_appearance(),
+            (Some(ColorScheme::Dark), Some(ContrastMode::High))
+        );
+        drop(peer);
+        let _ = surf.poll();
+    }
 }

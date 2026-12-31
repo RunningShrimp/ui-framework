@@ -284,7 +284,7 @@ impl crate::VsyncDriver for X11VsyncDriver {
 
 #[cfg(not(all(unix, feature = "linux-x11")))]
 mod stub {
-    use forma_kernel::{ClipboardPayload, DragDropEvent, FormaError};
+    use forma_kernel::{ClipboardPayload, ColorScheme, ContrastMode, DragDropEvent, FormaError};
     use forma_runtime::native::NativeEvent;
     use forma_runtime::{ImeCursorRect, WindowId, capability_denied};
 
@@ -437,6 +437,25 @@ mod stub {
             /// Drains decoded `XdndDrop` file-drop events since the last call.
             #[must_use]
             pub fn drain_drop_events(&mut self) -> Vec<X11DropEvent> {
+                Vec::new()
+            }
+
+            /// Reads `org.freedesktop.appearance` from XDG Desktop Portal and caches any updates.
+            pub fn sync_appearance_settings(
+                &mut self,
+            ) -> (Option<ColorScheme>, Option<ContrastMode>) {
+                (None, None)
+            }
+
+            /// Returns the latest cached `(color_scheme, contrast)` from `org.freedesktop.appearance`.
+            #[must_use]
+            pub fn current_appearance(&self) -> (Option<ColorScheme>, Option<ContrastMode>) {
+                (None, None)
+            }
+
+            /// Drains deduplicated Linux appearance preference events queued since the last call.
+            #[must_use]
+            pub fn take_appearance_events(&mut self) -> Vec<crate::linux::LinuxAppearanceEvent> {
                 Vec::new()
             }
         }

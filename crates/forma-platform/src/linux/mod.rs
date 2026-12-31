@@ -56,6 +56,128 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
     any(feature = "gtk", feature = "gtk-ffi")
 ));
 
+/// Bounded FIFO capacity for queued Linux appearance preference updates (matches Win32 `MAX_ENV_EVENT_QUEUE`).
+pub const MAX_APPEARANCE_EVENT_QUEUE: usize = 256;
+
+/// Appearance preference update surfaced by Wayland/X11 from `org.freedesktop.appearance` (`SPEC-V5-04-R2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxAppearanceEvent {
+    /// OS light/dark preference changed.
+    ColorSchemeChanged(forma_kernel::ColorScheme),
+    /// OS high-contrast preference changed.
+    ContrastModeChanged(forma_kernel::ContrastMode),
+}
+
+/// Shared deduplicating cache + bounded drop-oldest FIFO for Linux surfaces (`ADR-017`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LinuxAppearanceState {
+    color_scheme: Option<forma_kernel::ColorScheme>,
+    contrast: Option<forma_kernel::ContrastMode>,
+    pending: std::collections::VecDeque<LinuxAppearanceEvent>,
+}
+
+impl LinuxAppearanceState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn current(
+        &self,
+    ) -> (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ) {
+        (self.color_scheme, self.contrast)
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    fn push_bounded(&mut self, event: LinuxAppearanceEvent) {
+        if self.pending.len() >= MAX_APPEARANCE_EVENT_QUEUE {
+            let _ = self.pending.pop_front();
+        }
+        self.pending.push_back(event);
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub(crate) fn record_color_scheme(&mut self, scheme: forma_kernel::ColorScheme) -> bool {
+        if self.color_scheme == Some(scheme) {
+            return false;
+        }
+        self.color_scheme = Some(scheme);
+        self.push_bounded(LinuxAppearanceEvent::ColorSchemeChanged(scheme));
+        true
+    }
+
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ),
+        test
+    ))]
+    pub(crate) fn record_contrast(&mut self, contrast: forma_kernel::ContrastMode) -> bool {
+        if self.contrast == Some(contrast) {
+            return false;
+        }
+        self.contrast = Some(contrast);
+        self.push_bounded(LinuxAppearanceEvent::ContrastModeChanged(contrast));
+        true
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(crate) fn record_snapshot(
+        &mut self,
+        snapshot: (
+            Option<forma_kernel::ColorScheme>,
+            Option<forma_kernel::ContrastMode>,
+        ),
+    ) -> bool {
+        let mut changed = false;
+        if let Some(scheme) = snapshot.0 {
+            changed |= self.record_color_scheme(scheme);
+        }
+        if let Some(contrast) = snapshot.1 {
+            changed |= self.record_contrast(contrast);
+        }
+        changed
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(crate) fn record_portal_event(&mut self, event: portal::PortalAppearanceEvent) -> bool {
+        match event {
+            portal::PortalAppearanceEvent::ColorScheme(scheme) => self.record_color_scheme(scheme),
+            portal::PortalAppearanceEvent::Contrast(contrast) => self.record_contrast(contrast),
+        }
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<LinuxAppearanceEvent> {
+        self.pending.drain(..).collect()
+    }
+}
+
 /// Returns `FILE_DIALOG | NOTIFICATIONS` only when compiled with `linux-portal` on non-OHOS Linux
 /// **and** `DBUS_SESSION_BUS_ADDRESS` resolves to an existing Unix socket.
 #[cfg_attr(
@@ -175,5 +297,58 @@ mod tests {
             Err(FormaError::CapabilityDenied { .. })
         ));
         crate::shell::assert_all_os_shell_denied(&mut s);
+    }
+
+    #[test]
+    fn linux_appearance_state_deduplicates_and_bounds_fifo() {
+        use forma_kernel::{ColorScheme, ContrastMode};
+
+        use super::{LinuxAppearanceEvent, LinuxAppearanceState, MAX_APPEARANCE_EVENT_QUEUE};
+
+        let mut st = LinuxAppearanceState::new();
+        assert_eq!(st.current(), (None, None));
+        assert!(st.take_events().is_empty());
+
+        assert!(st.record_color_scheme(ColorScheme::Dark));
+        assert!(!st.record_color_scheme(ColorScheme::Dark));
+        assert!(st.record_color_scheme(ColorScheme::Light));
+        assert!(st.record_contrast(ContrastMode::Standard));
+        assert!(!st.record_contrast(ContrastMode::Standard));
+        assert!(st.record_contrast(ContrastMode::High));
+        assert_eq!(
+            st.current(),
+            (Some(ColorScheme::Light), Some(ContrastMode::High))
+        );
+        assert_eq!(
+            st.take_events(),
+            vec![
+                LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Dark),
+                LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Light),
+                LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::Standard),
+                LinuxAppearanceEvent::ContrastModeChanged(ContrastMode::High),
+            ]
+        );
+        assert!(st.take_events().is_empty());
+
+        // Exceed FIFO cap and confirm oldest entries are dropped in order.
+        for i in 0..(MAX_APPEARANCE_EVENT_QUEUE + 5) {
+            let scheme = if i % 2 == 0 {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
+            };
+            assert!(st.record_color_scheme(scheme));
+        }
+        let drained = st.take_events();
+        assert_eq!(drained.len(), MAX_APPEARANCE_EVENT_QUEUE);
+        // i=0..=260 (261 events): first 5 dropped (i=0..=4), so first retained is i=5 (Light), last is i=260 (Dark).
+        assert_eq!(
+            drained.first().copied(),
+            Some(LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Light))
+        );
+        assert_eq!(
+            drained.last().copied(),
+            Some(LinuxAppearanceEvent::ColorSchemeChanged(ColorScheme::Dark))
+        );
     }
 }

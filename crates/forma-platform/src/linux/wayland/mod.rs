@@ -362,6 +362,13 @@ pub struct WaylandWindowSurface {
     atspi_bridge: Option<crate::linux::atspi_dbus::AtSpiDbusBridge>,
     #[cfg(feature = "linux-atspi")]
     atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState,
+    appearance: crate::linux::LinuxAppearanceState,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    appearance_listener: Option<crate::linux::portal::PortalAppearanceListener>,
 }
 
 impl Default for WaylandWindowSurface {
@@ -407,6 +414,13 @@ impl WaylandWindowSurface {
             atspi_tree: crate::linux::atspi_dbus::AtSpiTreeState::new(
                 crate::linux::atspi_dbus::DEFAULT_ATSPI_APP_NAME,
             ),
+            appearance: crate::linux::LinuxAppearanceState::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            appearance_listener: None,
         }
     }
 
@@ -439,6 +453,7 @@ impl WaylandWindowSurface {
             let mut surface = Self::new();
             surface.protocol = proto;
             surface.wire = Some(wire);
+            surface.init_appearance_portal();
             Ok(surface)
         }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
@@ -451,6 +466,101 @@ impl WaylandWindowSurface {
                 ),
             ))
         }
+    }
+
+    /// Opens `org.freedesktop.appearance` settings read and `SettingChanged` listener within one shared budget.
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn init_appearance_portal(&mut self) {
+        #[cfg(all(not(target_env = "ohos"), feature = "linux-portal"))]
+        {
+            if !crate::linux::portal::is_session_bus_reachable() {
+                return;
+            }
+            let deadline = crate::linux::portal::appearance_deadline();
+            let Ok(snapshot) = crate::linux::portal::read_appearance_settings_until(deadline)
+            else {
+                return;
+            };
+            self.appearance.record_snapshot(snapshot);
+            if let Ok(listener) =
+                crate::linux::portal::PortalAppearanceListener::connect_from_env_until(deadline)
+            {
+                self.appearance_listener = Some(listener);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    fn pump_appearance_events(&mut self) {
+        let Some(listener) = self.appearance_listener.as_mut() else {
+            return;
+        };
+        for msg in listener.poll_messages() {
+            if let Some(ev) = crate::linux::portal::parse_setting_changed_signal(&msg) {
+                self.appearance.record_portal_event(ev);
+            }
+        }
+        if !listener.is_connected() {
+            self.appearance_listener = None;
+        }
+    }
+
+    /// Reads `org.freedesktop.appearance` from XDG Desktop Portal and caches any updates.
+    pub fn sync_appearance_settings(
+        &mut self,
+    ) -> (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ) {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable()
+                && let Ok(snapshot) = crate::linux::portal::read_appearance_settings()
+            {
+                self.appearance.record_snapshot(snapshot);
+            }
+        }
+        self.appearance.current()
+    }
+
+    /// Returns the latest cached `(color_scheme, contrast)` from `org.freedesktop.appearance`.
+    #[must_use]
+    pub fn current_appearance(
+        &self,
+    ) -> (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ) {
+        self.appearance.current()
+    }
+
+    /// Drains deduplicated Linux appearance preference events queued since the last call.
+    #[must_use]
+    pub fn take_appearance_events(&mut self) -> Vec<crate::linux::LinuxAppearanceEvent> {
+        self.appearance.take_events()
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(crate) fn connect_appearance_listener_with(
+        &mut self,
+        addr: &str,
+    ) -> Result<(), FormaError> {
+        self.appearance_listener =
+            Some(crate::linux::portal::PortalAppearanceListener::connect_address(addr)?);
+        Ok(())
     }
 
     /// 是否已连接到真实 Wayland compositor 并完成核心全局协议绑定。
@@ -1163,6 +1273,12 @@ impl Surface for WaylandWindowSurface {
     fn poll(&mut self) -> Vec<ShellEvent> {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         self.pump_wire_events();
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        self.pump_appearance_events();
         self.core.drain_events()
     }
 

@@ -146,6 +146,16 @@ jobs:
           xvfb-run -a cargo test -p forma-platform --features linux-x11
           xvfb-run -a cargo test -p forma-platform --features linux-x11 -- --ignored x11_live_xvfb_smoke --nocapture
 
+      # Wave 45: pure-Rust XDG Desktop Portal D-Bus backend & Wayland/X11 appearance listeners.
+      - name: linux portal clippy/test
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo clippy -p forma-platform --features "linux-portal" --all-targets -- -D warnings
+          cargo test -p forma-platform --features linux-portal
+          cargo test -p forma-platform --features "linux-wayland,linux-portal"
+          xvfb-run -a cargo test -p forma-platform --features "linux-x11,linux-portal"
+
       # Wave 36: gtk-ffi omits #[link(name = "gtk-4")], so also link-build --features gtk against libgtk-4-dev.
       - name: linux gtk-ffi test & gtk link check
         if: runner.os == 'Linux'

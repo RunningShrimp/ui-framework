@@ -170,6 +170,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test -p forma-platform --features linux-atspi --lib atspi_dbus
+          cargo test -p forma-platform --features linux-portal
+          cargo test -p forma-platform --features "linux-wayland,linux-portal"
           cargo test -p forma-render --features gpu -- --nocapture
 
       - name: cross-backend golden check (cpu,gpu)
@@ -245,6 +247,12 @@ jobs:
 
       - name: x11 atspi dbus tests
         run: cargo test -p forma-platform --features linux-atspi --lib atspi_dbus
+
+      - name: x11 portal tests
+        run: |
+          set -euo pipefail
+          cargo test -p forma-platform --features linux-portal
+          xvfb-run -a cargo test -p forma-platform --features "linux-x11,linux-portal"
 
       - name: write status record
         if: always()

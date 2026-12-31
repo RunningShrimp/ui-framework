@@ -1614,12 +1614,52 @@ pub(in crate::linux) mod transport {
         }
     }
 
+    fn clamp_timeout(
+        stream: &UnixStream,
+        deadline: Instant,
+        max_io: Duration,
+        is_write: bool,
+        ext: &'static str,
+    ) -> Result<(), FormaError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(capability_denied(ext, "D-Bus deadline expired"));
+        }
+        // Floor at 1us so Linux SO_{RCV,SND}TIMEO never receives {0, 0} (infinite block).
+        let timeout = remaining.min(max_io).max(Duration::from_micros(1));
+        if is_write {
+            stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|e| capability_denied(ext, format!("set_write_timeout failed: {e}")))
+        } else {
+            stream
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| capability_denied(ext, format!("set_read_timeout failed: {e}")))
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(in crate::linux) fn clamp_socket_timeouts(
+        stream: &UnixStream,
+        deadline: Instant,
+        max_io: Duration,
+        ext: &'static str,
+    ) -> Result<(), FormaError> {
+        clamp_timeout(stream, deadline, max_io, false, ext)?;
+        clamp_timeout(stream, deadline, max_io, true, ext)
+    }
+
     pub(in crate::linux) fn write_all_until(
         stream: &mut UnixStream,
         mut data: &[u8],
         deadline: Instant,
         ext: &'static str,
     ) -> Result<(), FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, true, ext)?;
         while !data.is_empty() {
             match stream.write(data) {
                 Ok(0) => {
@@ -1631,6 +1671,7 @@ pub(in crate::linux) mod transport {
                     if Instant::now() >= deadline {
                         return Err(capability_denied(ext, "D-Bus write timed out"));
                     }
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, true, ext)?;
                 }
                 Err(e) => {
                     return Err(capability_denied(ext, format!("D-Bus write failed: {e}")));
@@ -1645,6 +1686,7 @@ pub(in crate::linux) mod transport {
         deadline: Instant,
         ext: &'static str,
     ) -> Result<String, FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
         let mut line = Vec::with_capacity(64);
         // Read strictly one byte at a time so pipelined binary frame bytes after OK\r\n are never buffered away.
         let mut byte = [0u8; 1];
@@ -1673,6 +1715,7 @@ pub(in crate::linux) mod transport {
                     if Instant::now() >= deadline {
                         return Err(capability_denied(ext, "D-Bus SASL handshake timed out"));
                     }
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
                 }
                 Err(e) => {
                     return Err(capability_denied(
@@ -1757,6 +1800,7 @@ pub(in crate::linux) mod transport {
         deadline: Instant,
         ext: &'static str,
     ) -> Result<DbusMessage, FormaError> {
+        clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
         loop {
             if Instant::now() >= deadline {
                 return Err(capability_denied(
@@ -1765,7 +1809,9 @@ pub(in crate::linux) mod transport {
                 ));
             }
             match reader.poll_frame(stream) {
-                Ok(None) => continue,
+                Ok(None) => {
+                    clamp_timeout(stream, deadline, HANDSHAKE_IO_TIMEOUT, false, ext)?;
+                }
                 Ok(Some(msg)) => {
                     if matches!(
                         msg.msg_type,

@@ -323,6 +323,13 @@ pub struct X11Surface {
     pending_ax_actions: Vec<(NodeId, AxAction)>,
     present_mode: X11PresentMode,
     gpu_policy: GpuProbePolicy,
+    appearance: crate::linux::LinuxAppearanceState,
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    appearance_listener: Option<crate::linux::portal::PortalAppearanceListener>,
 }
 
 impl X11Surface {
@@ -333,6 +340,15 @@ impl X11Surface {
     /// unreachable socket, or auth rejection.
     /// Returns [`FormaError::InvalidOperation`] for malformed display or reply frames.
     pub fn connect(config: X11DisplayConfig) -> Result<Self, FormaError> {
+        Self::connect_inner(config, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_without_portal(config: X11DisplayConfig) -> Result<Self, FormaError> {
+        Self::connect_inner(config, false)
+    }
+
+    fn connect_inner(config: X11DisplayConfig, init_portal: bool) -> Result<Self, FormaError> {
         let display_str = match config.display {
             Some(d) => d,
             None => std::env::var("DISPLAY")
@@ -373,7 +389,7 @@ impl X11Surface {
         #[cfg(not(all(target_os = "linux", not(target_env = "ohos"), feature = "gpu")))]
         let vulkan_xcb_probe = false;
 
-        Ok(Self {
+        let surface = Self {
             core: SurfaceCore::new(),
             windows: BTreeMap::new(),
             conn,
@@ -405,7 +421,129 @@ impl X11Surface {
             pending_ax_actions: Vec::new(),
             present_mode: X11PresentMode::PutImage,
             gpu_policy: GpuProbePolicy::new(vulkan_xcb_probe),
-        })
+            appearance: crate::linux::LinuxAppearanceState::new(),
+            #[cfg(all(
+                target_os = "linux",
+                not(target_env = "ohos"),
+                feature = "linux-portal"
+            ))]
+            appearance_listener: None,
+        };
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        let mut surface = surface;
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        if init_portal {
+            surface.init_appearance_portal();
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        )))]
+        let _ = init_portal;
+        Ok(surface)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    fn init_appearance_portal(&mut self) {
+        if !crate::linux::portal::is_session_bus_reachable() {
+            return;
+        }
+        let deadline = crate::linux::portal::appearance_deadline();
+        let Ok(snapshot) = crate::linux::portal::read_appearance_settings_until(deadline) else {
+            return;
+        };
+        self.appearance.record_snapshot(snapshot);
+        if let Ok(listener) =
+            crate::linux::portal::PortalAppearanceListener::connect_from_env_until(deadline)
+        {
+            self.appearance_listener = Some(listener);
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    fn pump_appearance_events(&mut self) {
+        let Some(listener) = self.appearance_listener.as_mut() else {
+            return;
+        };
+        for msg in listener.poll_messages() {
+            if let Some(ev) = crate::linux::portal::parse_setting_changed_signal(&msg) {
+                self.appearance.record_portal_event(ev);
+            }
+        }
+        if !listener.is_connected() {
+            self.appearance_listener = None;
+        }
+    }
+
+    /// Reads `org.freedesktop.appearance` from XDG Desktop Portal and caches any updates.
+    pub fn sync_appearance_settings(
+        &mut self,
+    ) -> (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ) {
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        {
+            if crate::linux::portal::is_session_bus_reachable()
+                && let Ok(snapshot) = crate::linux::portal::read_appearance_settings()
+            {
+                self.appearance.record_snapshot(snapshot);
+            }
+        }
+        self.appearance.current()
+    }
+
+    /// Returns the latest cached `(color_scheme, contrast)` from `org.freedesktop.appearance`.
+    #[must_use]
+    pub fn current_appearance(
+        &self,
+    ) -> (
+        Option<forma_kernel::ColorScheme>,
+        Option<forma_kernel::ContrastMode>,
+    ) {
+        self.appearance.current()
+    }
+
+    /// Drains deduplicated Linux appearance preference events queued since the last call.
+    #[must_use]
+    pub fn take_appearance_events(&mut self) -> Vec<crate::linux::LinuxAppearanceEvent> {
+        self.appearance.take_events()
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    pub(crate) fn connect_appearance_listener_with(
+        &mut self,
+        addr: &str,
+    ) -> Result<(), FormaError> {
+        self.appearance_listener =
+            Some(crate::linux::portal::PortalAppearanceListener::connect_address(addr)?);
+        Ok(())
     }
 
     /// Returns the shared X11 VSync driver seeded from RandR refresh rate.
@@ -1540,6 +1678,12 @@ impl Surface for X11Surface {
         {
             let _ = self.drag_trackers.entry(id).or_default().push(ev);
         }
+        #[cfg(all(
+            target_os = "linux",
+            not(target_env = "ohos"),
+            feature = "linux-portal"
+        ))]
+        self.pump_appearance_events();
         self.core.drain_events()
     }
 

@@ -415,7 +415,7 @@ pub fn apply_portal_appearance_event(
     }
 }
 
-/// Read `org.freedesktop.appearance` `(color-scheme, contrast)` via [`read_setting`].
+/// Read `org.freedesktop.appearance` `(color-scheme, contrast)` over a single D-Bus connection.
 ///
 /// # Errors
 /// Returns [`FormaError::CapabilityDenied`] when `linux-portal` is unavailable or session bus
@@ -427,13 +427,25 @@ pub fn read_appearance_settings() -> Result<
     ),
     FormaError,
 > {
-    let scheme = read_setting(APPEARANCE_NAMESPACE, KEY_COLOR_SCHEME)?
-        .as_ref()
-        .and_then(decode_color_scheme_setting);
-    let contrast = read_setting(APPEARANCE_NAMESPACE, KEY_CONTRAST)?
-        .as_ref()
-        .and_then(decode_contrast_setting);
-    Ok((scheme, contrast))
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    {
+        runtime::read_appearance_settings_until(runtime::appearance_deadline())
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    )))]
+    {
+        Err(capability_denied(
+            PORTAL_EXT,
+            "XDG portal requires target_os=linux (non-OHOS) and feature linux-portal",
+        ))
+    }
 }
 
 /// Decode an XDG Portal `Request::Response` signal (`ua{sv}`).
@@ -516,16 +528,33 @@ pub fn is_session_bus_reachable() -> bool {
     not(target_env = "ohos"),
     feature = "linux-portal"
 ))]
+pub(crate) use runtime::PortalAppearanceListener;
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+#[cfg_attr(
+    not(any(feature = "linux-wayland", feature = "linux-x11")),
+    allow(unused_imports)
+)]
+pub(crate) use runtime::{appearance_deadline, read_appearance_settings_until};
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
 mod runtime {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    use forma_kernel::{FileDialogRequest, FormaError};
+    use forma_kernel::{ColorScheme, ContrastMode, FileDialogRequest, FormaError};
     use forma_runtime::capability_denied;
 
     use crate::linux::dbus_wire::transport::{
-        FrameReader, HANDSHAKE_IO_TIMEOUT, HANDSHAKE_TIMEOUT, ReadOutcome, read_reply_for_serial,
-        sasl_external_handshake, write_all_until,
+        FrameReader, HANDSHAKE_IO_TIMEOUT, HANDSHAKE_TIMEOUT, ReadOutcome, clamp_socket_timeouts,
+        read_reply_for_serial, sasl_external_handshake, write_all_until,
     };
     use crate::linux::dbus_wire::{
         DbusMessage, DbusMessageType, DbusValue, parse_dbus_unix_path_for,
@@ -533,30 +562,40 @@ mod runtime {
     use crate::shell::{NotificationSpec, SaveFileDialogSpec};
 
     use super::{
-        IFACE_REQUEST, PORTAL_EXT, PORTAL_RESPONSE_TIMEOUT_SECS, build_add_match_request_response,
-        build_add_notification_call, build_open_file_call, build_remove_match_request_response,
-        build_save_file_call, build_settings_read_call, expected_request_path, next_handle_token,
-        parse_request_response_uris,
+        APPEARANCE_NAMESPACE, IFACE_REQUEST, KEY_COLOR_SCHEME, KEY_CONTRAST, PORTAL_EXT,
+        PORTAL_RESPONSE_TIMEOUT_SECS, build_add_match_request_response,
+        build_add_match_settings_changed, build_add_notification_call, build_open_file_call,
+        build_remove_match_request_response, build_save_file_call, build_settings_read_call,
+        decode_color_scheme_setting, decode_contrast_setting, expected_request_path,
+        is_session_bus_reachable, next_handle_token, parse_request_response_uris,
     };
 
-    fn connect_session_bus(
+    const APPEARANCE_TIMEOUT: Duration = Duration::from_millis(500);
+    const MAX_PORTAL_POLL_FRAMES: usize = 64;
+    const DBUS_ERR_SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+
+    pub(crate) fn appearance_deadline() -> Instant {
+        Instant::now() + APPEARANCE_TIMEOUT
+    }
+
+    fn connect_session_bus_at(
+        addr: &str,
         deadline: Instant,
     ) -> Result<(UnixStream, FrameReader, String), FormaError> {
-        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
-        let path = parse_dbus_unix_path_for(&addr, PORTAL_EXT)?;
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(capability_denied(
+                PORTAL_EXT,
+                "session bus deadline expired",
+            ));
+        }
+        let path = parse_dbus_unix_path_for(addr, PORTAL_EXT)?;
         let mut stream = UnixStream::connect(&path).map_err(|e| {
             capability_denied(
                 PORTAL_EXT,
                 format!("failed to connect session bus '{path}': {e}"),
             )
         })?;
-        stream
-            .set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT))
-            .map_err(|e| capability_denied(PORTAL_EXT, format!("set_read_timeout failed: {e}")))?;
-        stream
-            .set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT))
-            .map_err(|e| capability_denied(PORTAL_EXT, format!("set_write_timeout failed: {e}")))?;
+        clamp_socket_timeouts(&stream, deadline, HANDSHAKE_IO_TIMEOUT, PORTAL_EXT)?;
         sasl_external_handshake(&mut stream, deadline, PORTAL_EXT)?;
         let mut reader = FrameReader::new();
         let hello = DbusMessage::method_call(
@@ -589,6 +628,32 @@ mod runtime {
             }
         };
         Ok((stream, reader, unique_name))
+    }
+
+    fn connect_session_bus(
+        deadline: Instant,
+    ) -> Result<(UnixStream, FrameReader, String), FormaError> {
+        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
+        connect_session_bus_at(&addr, deadline)
+    }
+
+    fn read_setting_on(
+        stream: &mut UnixStream,
+        reader: &mut FrameReader,
+        serial: u32,
+        namespace: &str,
+        key: &str,
+        deadline: Instant,
+    ) -> Result<(Option<DbusValue>, bool), FormaError> {
+        let msg = build_settings_read_call(serial, namespace, key);
+        write_all_until(stream, &msg.encode()?, deadline, PORTAL_EXT)?;
+        let reply = read_reply_for_serial(reader, stream, serial, deadline, PORTAL_EXT)?;
+        if reply.msg_type == DbusMessageType::Error {
+            let service_unknown = reply.error_name.as_deref() == Some(DBUS_ERR_SERVICE_UNKNOWN);
+            return Ok((None, service_unknown));
+        }
+        Ok((reply.body.into_iter().next(), false))
     }
 
     fn wait_request_response(
@@ -727,13 +792,131 @@ mod runtime {
     ) -> Result<Option<DbusValue>, FormaError> {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         let (mut stream, mut reader, _unique_name) = connect_session_bus(deadline)?;
-        let msg = build_settings_read_call(2, namespace, key);
-        write_all_until(&mut stream, &msg.encode()?, deadline, PORTAL_EXT)?;
-        let reply = read_reply_for_serial(&mut reader, &mut stream, 2, deadline, PORTAL_EXT)?;
-        if reply.msg_type == DbusMessageType::Error {
-            return Ok(None);
+        let (value, _) = read_setting_on(&mut stream, &mut reader, 2, namespace, key, deadline)?;
+        Ok(value)
+    }
+
+    pub(in crate::linux::portal) fn read_appearance_settings_at_until(
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>), FormaError> {
+        let (mut stream, mut reader, _unique_name) = connect_session_bus_at(addr, deadline)?;
+        let (raw_scheme, service_unknown) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            2,
+            APPEARANCE_NAMESPACE,
+            KEY_COLOR_SCHEME,
+            deadline,
+        )?;
+        if service_unknown {
+            return Ok((None, None));
         }
-        Ok(reply.body.into_iter().next())
+        let (raw_contrast, _) = read_setting_on(
+            &mut stream,
+            &mut reader,
+            3,
+            APPEARANCE_NAMESPACE,
+            KEY_CONTRAST,
+            deadline,
+        )?;
+        Ok((
+            raw_scheme.as_ref().and_then(decode_color_scheme_setting),
+            raw_contrast.as_ref().and_then(decode_contrast_setting),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(in crate::linux::portal) fn read_appearance_settings_at(
+        addr: &str,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>), FormaError> {
+        read_appearance_settings_at_until(addr, appearance_deadline())
+    }
+
+    pub(crate) fn read_appearance_settings_until(
+        deadline: Instant,
+    ) -> Result<(Option<ColorScheme>, Option<ContrastMode>), FormaError> {
+        let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map_err(|_| capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set"))?;
+        read_appearance_settings_at_until(&addr, deadline)
+    }
+
+    /// Non-blocking single-socket listener for `org.freedesktop.portal.Settings.SettingChanged`.
+    pub(crate) struct PortalAppearanceListener {
+        stream: Option<UnixStream>,
+        reader: FrameReader,
+    }
+
+    impl PortalAppearanceListener {
+        #[cfg_attr(
+            not(any(feature = "linux-wayland", feature = "linux-x11")),
+            allow(dead_code)
+        )]
+        pub(crate) fn connect_from_env_until(deadline: Instant) -> Result<Self, FormaError> {
+            if !is_session_bus_reachable() {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    "DBUS_SESSION_BUS_ADDRESS is not reachable",
+                ));
+            }
+            let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| {
+                capability_denied(PORTAL_EXT, "DBUS_SESSION_BUS_ADDRESS is not set")
+            })?;
+            Self::connect_address_until(&addr, deadline)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn connect_address(addr: &str) -> Result<Self, FormaError> {
+            Self::connect_address_until(addr, appearance_deadline())
+        }
+
+        pub(crate) fn connect_address_until(
+            addr: &str,
+            deadline: Instant,
+        ) -> Result<Self, FormaError> {
+            let (mut stream, mut reader, _unique_name) = connect_session_bus_at(addr, deadline)?;
+            let add_match = build_add_match_settings_changed(2);
+            write_all_until(&mut stream, &add_match.encode()?, deadline, PORTAL_EXT)?;
+            let reply = read_reply_for_serial(&mut reader, &mut stream, 2, deadline, PORTAL_EXT)?;
+            if reply.msg_type == DbusMessageType::Error {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    format!(
+                        "Settings AddMatch failed: {}",
+                        reply.error_name.as_deref().unwrap_or("unknown")
+                    ),
+                ));
+            }
+            stream.set_nonblocking(true).map_err(|e| {
+                capability_denied(PORTAL_EXT, format!("set_nonblocking failed: {e}"))
+            })?;
+            Ok(Self {
+                stream: Some(stream),
+                reader,
+            })
+        }
+
+        pub(crate) fn is_connected(&self) -> bool {
+            self.stream.is_some()
+        }
+
+        pub(crate) fn poll_messages(&mut self) -> Vec<DbusMessage> {
+            let Some(stream) = self.stream.as_mut() else {
+                return Vec::new();
+            };
+            let mut msgs = Vec::new();
+            for _ in 0..MAX_PORTAL_POLL_FRAMES {
+                match self.reader.poll_frame(stream) {
+                    Ok(None) => break,
+                    Ok(Some(msg)) => msgs.push(msg),
+                    Err(ReadOutcome::Disconnected | ReadOutcome::ProtocolError) => {
+                        self.stream = None;
+                        break;
+                    }
+                }
+            }
+            msgs
+        }
     }
 }
 
@@ -849,6 +1032,281 @@ pub fn read_setting(
             PORTAL_EXT,
             "XDG portal requires target_os=linux (non-OHOS) and feature linux-portal",
         ))
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(target_env = "ohos"),
+    feature = "linux-portal"
+))]
+pub(crate) mod mock_bus {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::thread::JoinHandle;
+
+    use super::{
+        APPEARANCE_NAMESPACE, DbusMessage, DbusMessageType, DbusValue, IFACE_SETTINGS,
+        KEY_COLOR_SCHEME, KEY_CONTRAST, PORTAL_OBJECT_PATH,
+    };
+    use crate::linux::dbus_wire::transport::{FrameReader, ReadOutcome};
+
+    static MOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum MockBusMode {
+        SettingsOk,
+        ServiceUnknown,
+        AddMatchError,
+        Blackhole,
+        Listener,
+    }
+
+    pub(crate) fn setting_changed_msg(
+        serial: u32,
+        namespace: &str,
+        key: &str,
+        val: u32,
+    ) -> DbusMessage {
+        DbusMessage {
+            msg_type: DbusMessageType::Signal,
+            flags: 0,
+            serial,
+            path: Some(PORTAL_OBJECT_PATH.to_owned()),
+            interface: Some(IFACE_SETTINGS.to_owned()),
+            member: Some("SettingChanged".to_owned()),
+            error_name: None,
+            reply_serial: None,
+            destination: None,
+            sender: Some(":1.9".to_owned()),
+            signature: "ssv".to_owned(),
+            body: vec![
+                DbusValue::String(namespace.to_owned()),
+                DbusValue::String(key.to_owned()),
+                DbusValue::Variant(Box::new(DbusValue::Uint32(val))),
+            ],
+        }
+    }
+
+    pub(crate) struct MockPortalBus {
+        pub(crate) addr: String,
+        dir: PathBuf,
+        accepts: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        peer_rx: Receiver<UnixStream>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockPortalBus {
+        pub(crate) fn start(mode: MockBusMode) -> Self {
+            let id = MOCK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("forma-portal-mock-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sock = dir.join("bus.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let addr = format!("unix:path={}", sock.display());
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (peer_tx, peer_rx) = channel();
+            let accepts_bg = Arc::clone(&accepts);
+            let reads_bg = Arc::clone(&reads);
+
+            let handle = std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                if mode == MockBusMode::Blackhole {
+                    let _hold = stream;
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    return;
+                }
+                let read_line_unbuffered = |s: &mut UnixStream| -> bool {
+                    let mut byte = [0u8; 1];
+                    loop {
+                        match s.read(&mut byte) {
+                            Ok(1) if byte[0] == b'\n' => return true,
+                            Ok(1) => {}
+                            _ => return false,
+                        }
+                    }
+                };
+                let mut stream = stream;
+                // Read SASL lines strictly byte-by-byte so pipelined Hello bytes are never buffered away.
+                if !read_line_unbuffered(&mut stream) {
+                    return;
+                }
+                if stream.write_all(b"OK 0123456789abcdef\r\n").is_err() {
+                    return;
+                }
+                if !read_line_unbuffered(&mut stream) {
+                    return;
+                }
+                let mut frame_reader = FrameReader::new();
+                loop {
+                    match frame_reader.poll_frame(&mut stream) {
+                        Ok(Some(msg)) => {
+                            let reply = match msg.member.as_deref() {
+                                Some("Hello") => DbusMessage {
+                                    msg_type: DbusMessageType::MethodReturn,
+                                    flags: 0,
+                                    serial: 1,
+                                    path: None,
+                                    interface: None,
+                                    member: None,
+                                    error_name: None,
+                                    reply_serial: Some(msg.serial),
+                                    destination: None,
+                                    sender: Some("org.freedesktop.DBus".to_owned()),
+                                    signature: "s".to_owned(),
+                                    body: vec![DbusValue::String(":1.42".to_owned())],
+                                },
+                                Some("AddMatch") if mode == MockBusMode::AddMatchError => {
+                                    DbusMessage {
+                                        msg_type: DbusMessageType::Error,
+                                        flags: 0,
+                                        serial: 2,
+                                        path: None,
+                                        interface: None,
+                                        member: None,
+                                        error_name: Some(
+                                            "org.freedesktop.DBus.Error.AccessDenied".to_owned(),
+                                        ),
+                                        reply_serial: Some(msg.serial),
+                                        destination: None,
+                                        sender: Some("org.freedesktop.DBus".to_owned()),
+                                        signature: "s".to_owned(),
+                                        body: vec![DbusValue::String("denied".to_owned())],
+                                    }
+                                }
+                                Some("AddMatch") => {
+                                    let ret = DbusMessage {
+                                        msg_type: DbusMessageType::MethodReturn,
+                                        flags: 0,
+                                        serial: 2,
+                                        path: None,
+                                        interface: None,
+                                        member: None,
+                                        error_name: None,
+                                        reply_serial: Some(msg.serial),
+                                        destination: None,
+                                        sender: Some("org.freedesktop.DBus".to_owned()),
+                                        signature: String::new(),
+                                        body: Vec::new(),
+                                    };
+                                    let _ = stream.write_all(&ret.encode().unwrap());
+                                    if mode == MockBusMode::Listener {
+                                        let _ = peer_tx.send(stream);
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                Some("Read") => {
+                                    reads_bg.fetch_add(1, Ordering::Relaxed);
+                                    if mode == MockBusMode::ServiceUnknown {
+                                        DbusMessage {
+                                            msg_type: DbusMessageType::Error,
+                                            flags: 0,
+                                            serial: 3,
+                                            path: None,
+                                            interface: None,
+                                            member: None,
+                                            error_name: Some(
+                                                "org.freedesktop.DBus.Error.ServiceUnknown"
+                                                    .to_owned(),
+                                            ),
+                                            reply_serial: Some(msg.serial),
+                                            destination: None,
+                                            sender: Some("org.freedesktop.DBus".to_owned()),
+                                            signature: "s".to_owned(),
+                                            body: vec![DbusValue::String(
+                                                "portal missing".to_owned(),
+                                            )],
+                                        }
+                                    } else {
+                                        let val = match msg.body.as_slice() {
+                                            [DbusValue::String(ns), DbusValue::String(k)]
+                                                if ns == APPEARANCE_NAMESPACE
+                                                    && k == KEY_COLOR_SCHEME =>
+                                            {
+                                                1u32
+                                            }
+                                            [DbusValue::String(ns), DbusValue::String(k)]
+                                                if ns == APPEARANCE_NAMESPACE
+                                                    && k == KEY_CONTRAST =>
+                                            {
+                                                1u32
+                                            }
+                                            _ => 0u32,
+                                        };
+                                        DbusMessage {
+                                            msg_type: DbusMessageType::MethodReturn,
+                                            flags: 0,
+                                            serial: 3,
+                                            path: None,
+                                            interface: None,
+                                            member: None,
+                                            error_name: None,
+                                            reply_serial: Some(msg.serial),
+                                            destination: None,
+                                            sender: Some(":1.9".to_owned()),
+                                            signature: "v".to_owned(),
+                                            body: vec![DbusValue::Variant(Box::new(
+                                                DbusValue::Uint32(val),
+                                            ))],
+                                        }
+                                    }
+                                }
+                                _ => continue,
+                            };
+                            if stream.write_all(&reply.encode().unwrap()).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => continue,
+                        Err(ReadOutcome::Disconnected | ReadOutcome::ProtocolError) => return,
+                    }
+                }
+            });
+            Self {
+                addr,
+                dir,
+                accepts,
+                reads,
+                peer_rx,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn accept_count(&self) -> usize {
+            self.accepts.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn read_count(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn take_peer(&self) -> UnixStream {
+            self.peer_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        }
+    }
+
+    impl Drop for MockPortalBus {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -1082,5 +1540,120 @@ mod tests {
         };
         assert_eq!(parse_setting_changed_signal(&wrong_ns), None);
         assert_eq!(parse_setting_changed_signal(&add), None);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    #[test]
+    fn portal_appearance_read_and_listener_handle_live_signals_service_unknown_and_disconnect() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        use super::mock_bus::{MockBusMode, MockPortalBus, setting_changed_msg};
+        use super::runtime::{read_appearance_settings_at, read_appearance_settings_at_until};
+
+        // 1. Single-connection read_appearance_settings_at returns (Dark, High).
+        let srv_ok = MockPortalBus::start(MockBusMode::SettingsOk);
+        let snap = read_appearance_settings_at(&srv_ok.addr).unwrap();
+        assert_eq!(
+            snap,
+            (
+                Some(forma_kernel::ColorScheme::Dark),
+                Some(forma_kernel::ContrastMode::High)
+            )
+        );
+        assert_eq!(srv_ok.accept_count(), 1);
+        assert_eq!(srv_ok.read_count(), 2);
+
+        // 2. ServiceUnknown short-circuits contrast read and returns Ok((None, None)).
+        let srv_missing = MockPortalBus::start(MockBusMode::ServiceUnknown);
+        assert_eq!(
+            read_appearance_settings_at(&srv_missing.addr).unwrap(),
+            (None, None)
+        );
+        assert_eq!(srv_missing.accept_count(), 1);
+        assert_eq!(srv_missing.read_count(), 1);
+
+        // 3. Nonexistent socket returns CapabilityDenied.
+        assert!(matches!(
+            read_appearance_settings_at("unix:path=/nonexistent/forma-portal.sock"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // 4. Shared deadline clamps socket I/O well below HANDSHAKE_IO_TIMEOUT (500ms).
+        let srv_hang = MockPortalBus::start(MockBusMode::Blackhole);
+        let start = Instant::now();
+        let short_deadline = start + Duration::from_millis(120);
+        assert!(matches!(
+            read_appearance_settings_at_until(&srv_hang.addr, short_deadline),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(
+            start.elapsed() < Duration::from_millis(450),
+            "deadline clamp overshot: {:?}",
+            start.elapsed()
+        );
+
+        // 5. AddMatch returning D-Bus Error yields Err(CapabilityDenied).
+        let srv_deny = MockPortalBus::start(MockBusMode::AddMatchError);
+        assert!(matches!(
+            PortalAppearanceListener::connect_address(&srv_deny.addr),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // 6. Live listener: idle WouldBlock, partial frame split across two writes,
+        //    wrong-namespace signal ignored, corrupt frame -> ProtocolError & disconnect,
+        //    and clean peer EOF disconnect.
+        let srv_live = MockPortalBus::start(MockBusMode::Listener);
+        let mut listener = PortalAppearanceListener::connect_address(&srv_live.addr).unwrap();
+        assert!(listener.is_connected());
+        let mut peer = srv_live.take_peer();
+        assert!(listener.poll_messages().is_empty());
+
+        let sig_bytes = setting_changed_msg(10, APPEARANCE_NAMESPACE, KEY_COLOR_SCHEME, 2)
+            .encode()
+            .unwrap();
+        let mid = sig_bytes.len() / 2;
+        peer.write_all(&sig_bytes[..mid]).unwrap();
+        assert!(
+            listener.poll_messages().is_empty(),
+            "partial frame must return empty on WouldBlock"
+        );
+        peer.write_all(&sig_bytes[mid..]).unwrap();
+        let msgs = listener.poll_messages();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(
+            parse_setting_changed_signal(&msgs[0]),
+            Some(PortalAppearanceEvent::ColorScheme(
+                forma_kernel::ColorScheme::Light
+            ))
+        );
+
+        let wrong_bytes =
+            setting_changed_msg(11, "org.gnome.desktop.interface", KEY_COLOR_SCHEME, 1)
+                .encode()
+                .unwrap();
+        peer.write_all(&wrong_bytes).unwrap();
+        let wrong_msgs = listener.poll_messages();
+        assert_eq!(wrong_msgs.len(), 1);
+        assert_eq!(parse_setting_changed_signal(&wrong_msgs[0]), None);
+        assert!(listener.poll_messages().is_empty());
+
+        // EOF disconnects cleanly.
+        drop(peer);
+        assert!(listener.poll_messages().is_empty());
+        assert!(!listener.is_connected());
+
+        // Corrupt frame triggers ProtocolError and sets is_connected() == false.
+        let srv_corrupt = MockPortalBus::start(MockBusMode::Listener);
+        let mut bad_listener =
+            PortalAppearanceListener::connect_address(&srv_corrupt.addr).unwrap();
+        let mut bad_peer = srv_corrupt.take_peer();
+        bad_peer.write_all(&[0xFF; 16]).unwrap();
+        assert!(bad_listener.poll_messages().is_empty());
+        assert!(!bad_listener.is_connected());
     }
 }
