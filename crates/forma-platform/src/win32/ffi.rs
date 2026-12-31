@@ -25,8 +25,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, FreeLibrary, GENERIC_READ,
     GENERIC_WRITE, GetLastError, GlobalFree, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-    LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SysAllocString,
-    VARIANT_FALSE, VARIANT_TRUE, WPARAM,
+    LocalFree, POINT, POINTL, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SetLastError,
+    SysAllocString, VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_TIMING_INFO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
@@ -34,8 +34,9 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, ClientToScreen, DIB_RGB_COLORS, GetDC,
-    InvalidateRect, ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, ClientToScreen, CombineRgn, CreateRectRgn,
+    CreateRoundRectRgn, DIB_RGB_COLORS, DeleteObject, GetDC, HRGN, InvalidateRect, RGN_DIFF,
+    RGN_ERROR, ReleaseDC, SRCCOPY, ScreenToClient, SetStretchBltMode, SetWindowRgn, StretchDIBits,
     ValidateRect,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -115,19 +116,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateMenu, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar,
     GetClientRect, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
-    IDC_SIZENS, IDC_SIZEWE, IsZoomed, LoadCursorW, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_STRING,
-    MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetMenu, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
+    IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, IsWindow, IsZoomed, LoadCursorW, MF_DISABLED, MF_GRAYED,
+    MF_POPUP, MF_STRING, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SPI_SETANIMATION, SPI_SETCLIENTAREAANIMATION, SPI_SETHIGHCONTRAST,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetMenu, SetParent,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT, WM_HOTKEY, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::{BSTR, GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -3223,28 +3226,85 @@ pub(crate) fn ime_cursor_rect_for_window(hwnd: isize) -> Option<ImeCursorRect> {
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid native view lazy DLL loader (`WebView2Loader.dll` / `dcomp.dll`, SPEC-V4-06-R1)
+// Hybrid native view child-HWND carrier & optional DirectComposition (`SPEC-V5-03-R1`)
 // ---------------------------------------------------------------------------
+
+// Verified against mingw-w64 `dcomp.h` (`_WIN32_WINNT >= 0x0603`):
+// - `IDCompositionDevice2` (`75F6468D-1B8E-447C-9BC6-75FEA80B5B25`): slots 3..=23
+// - `IDCompositionDesktopDevice` (`5F4633FE-1E08-4CB8-8C75-CE24333F5602`): slot 24 `CreateTargetForHwnd`
+// - `IDCompositionTarget` (`eacdd04c-117e-4e17-88f4-d1b12b0e3d89`): slot 3 `SetRoot`
+const IID_IDCOMPOSITION_DESKTOP_DEVICE: GUID =
+    GUID::from_u128(0x5f46_33fe_1e08_4cb8_8c75_ce24_333f_5602);
 
 #[repr(C)]
 struct IUnknownVtbl {
-    // PENDING-SDK-VERIFY-WIN32: kept for exact `IUnknown` slot layout (`0..=2` per `unknwn.h`);
-    // live `QueryInterface`/`AddRef` dispatch is deferred until Windows SDK COM verification.
     #[allow(dead_code)]
     query_interface: unsafe extern "system" fn(
         *mut core::ffi::c_void,
         *const core::ffi::c_void,
         *mut *mut core::ffi::c_void,
-    ) -> i32,
+    ) -> HRESULT,
     #[allow(dead_code)]
     add_ref: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
     release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32,
 }
 
+#[repr(C)]
+struct IDCompositionDevice2Vtbl {
+    base: IUnknownVtbl,                                                   // 0..=2
+    commit: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT, // 3
+    #[allow(dead_code)]
+    wait_for_commit_completion: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT, // 4
+    #[allow(dead_code)]
+    get_frame_statistics:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT, // 5
+    create_visual:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT, // 6
+    #[allow(dead_code)]
+    _reserved_7_to_23: [*const core::ffi::c_void; 17], // 7..=23
+}
+
+#[repr(C)]
+struct IDCompositionDesktopDeviceVtbl {
+    base: IDCompositionDevice2Vtbl, // 0..=23
+    create_target_for_hwnd: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        HWND,
+        BOOL,
+        *mut *mut core::ffi::c_void,
+    ) -> HRESULT, // 24
+}
+
+#[repr(C)]
+struct IDCompositionTargetVtbl {
+    base: IUnknownVtbl, // 0..=2
+    set_root: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> HRESULT, // 3
+}
+
+const _: () = {
+    let ptr_sz = core::mem::size_of::<*const core::ffi::c_void>();
+    assert!(core::mem::size_of::<IUnknownVtbl>() == 3 * ptr_sz);
+    assert!(core::mem::size_of::<IDCompositionDevice2Vtbl>() == 24 * ptr_sz);
+    assert!(core::mem::size_of::<IDCompositionDesktopDeviceVtbl>() == 25 * ptr_sz);
+    assert!(core::mem::size_of::<IDCompositionTargetVtbl>() == 4 * ptr_sz);
+};
+
+type DCompositionCreateDevice2Fn = unsafe extern "system" fn(
+    *mut core::ffi::c_void,
+    *const GUID,
+    *mut *mut core::ffi::c_void,
+) -> HRESULT;
+
 /// Owned COM interface pointer invoking `IUnknown::Release` on `Drop` (`unknwn.h` slots 0..=2).
 #[derive(Debug)]
 struct ComPtr {
     raw: *mut core::ffi::c_void,
+}
+
+impl ComPtr {
+    fn from_raw(raw: *mut core::ffi::c_void) -> Option<Self> {
+        (!raw.is_null()).then_some(Self { raw })
+    }
 }
 
 impl Drop for ComPtr {
@@ -3262,99 +3322,877 @@ impl Drop for ComPtr {
     }
 }
 
-/// `PENDING-SDK-VERIFY-WIN32`: higher `IDCompositionDevice` / `IDCompositionVisual` / `ICoreWebView2`
-/// vtable slot indices beyond `IUnknown` (`0..=2`) must be verified against Windows SDK headers
-/// (`dcomp.h`, `WebView2.h`) on a Windows runner before live COM dispatch.
+/// RAII wrapper for a hybrid child or lazy root `HWND` (`!Send + !Sync` owner-thread affinity).
+#[derive(Debug)]
+pub(crate) struct OwnedHwnd(HWND);
+
+impl OwnedHwnd {
+    pub(crate) fn as_raw(&self) -> isize {
+        self.0 as isize
+    }
+}
+
+impl Drop for OwnedHwnd {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `OwnedHwnd` is `!Send + !Sync` (owner-thread affinity) and `IsWindow` guards against double-destroy.
+            unsafe {
+                if IsWindow(self.0) != 0 {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// RAII guard for an `HRGN` before ownership transfers to `SetWindowRgn`.
+struct GdiRgnGuard(HRGN);
+
+impl GdiRgnGuard {
+    fn disarm(mut self) {
+        self.0 = null_mut();
+    }
+}
+
+impl Drop for GdiRgnGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid GDI region handle that was not transferred to `SetWindowRgn`.
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper for an optional `IDCompositionDesktopDevice`.
+#[derive(Debug)]
+pub(crate) struct DCompDeviceHandle(ComPtr);
+
+/// Owned Win32 nested child `HWND` pair + optional DComp target/visual (declaration order = drop order).
 #[derive(Debug)]
 pub(crate) struct Win32HybridView {
-    _dcomp_visual: Option<ComPtr>,
-    _webview_controller: Option<ComPtr>,
+    dcomp_visual: Option<ComPtr>,
+    dcomp_target: Option<ComPtr>,
+    content_hwnd: OwnedHwnd,
+    container_hwnd: OwnedHwnd,
+    mount_seq: u64,
+    applied_content_rgn: Option<(i32, i32, i32)>,
+    applied_container_rgn_set: bool,
     last_geom: crate::win32::hybrid::Win32HybridGeometry,
 }
 
-struct Win32HybridLibs {
-    _webview2_loaded: bool,
-    _dcomp_loaded: bool,
+impl Win32HybridView {
+    pub(crate) fn mount_seq(&self) -> u64 {
+        self.mount_seq
+    }
+
+    pub(crate) fn z_order(&self) -> i32 {
+        self.last_geom.z_order
+    }
+
+    pub(crate) fn container_hwnd_raw(&self) -> isize {
+        self.container_hwnd.as_raw()
+    }
 }
 
-static WIN32_HYBRID_LIBS: OnceLock<Option<Win32HybridLibs>> = OnceLock::new();
+impl Drop for Win32HybridView {
+    fn drop(&mut self) {
+        // Fallback for standalone drops outside `win32_hybrid_unmount` / `Win32HybridSurfaceHost::drop`.
+        detach_dcomp_target(&mut self.dcomp_target, &mut self.dcomp_visual, None);
+    }
+}
+
+struct Win32HybridLibs {
+    webview2_available: bool,
+    dcomp_create_device2: Option<DCompositionCreateDevice2Fn>,
+}
+
+static WIN32_HYBRID_LIBS: OnceLock<Win32HybridLibs> = OnceLock::new();
+static HYBRID_HOST_CLASS_REGISTERED: OnceLock<Result<(), u32>> = OnceLock::new();
+
+const HYBRID_HOST_CLASS_NAME: &str = "FormaUIWin32HybridHost";
 
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-fn ensure_win32_hybrid_libs() -> Option<&'static Win32HybridLibs> {
-    WIN32_HYBRID_LIBS
-        .get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-            let wv2_name = wide_nul("WebView2Loader.dll");
-            let dcomp_name = wide_nul("dcomp.dll");
-            // SAFETY: NUL-terminated UTF-16 DLL names.
-            let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };
-            if wv2.is_null() {
-                return None;
-            }
-            // SAFETY: NUL-terminated UTF-16 DLL name.
-            let dcomp = unsafe { LoadLibraryW(dcomp_name.as_ptr()) };
-            if dcomp.is_null() {
-                // SAFETY: `wv2` is a non-null module handle loaded above and not cached.
-                unsafe {
-                    let _ = FreeLibrary(wv2);
-                }
-                return None;
-            }
-            // SAFETY: `wv2` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
-            let has_wv2 = unsafe {
+fn ensure_win32_hybrid_libs() -> &'static Win32HybridLibs {
+    WIN32_HYBRID_LIBS.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let wv2_name = wide_nul("WebView2Loader.dll");
+        // SAFETY: `wv2_name` is a NUL-terminated UTF-16 DLL name.
+        let wv2 = unsafe { LoadLibraryW(wv2_name.as_ptr()) };
+        let webview2_available = if wv2.is_null() {
+            false
+        } else {
+            // SAFETY: `wv2` is a live module handle and symbol name is static NUL-terminated ASCII.
+            let found = unsafe {
                 GetProcAddress(
                     wv2,
                     c"CreateCoreWebView2EnvironmentWithOptions".as_ptr().cast(),
                 )
-            };
-            // SAFETY: `dcomp` is a live module handle returned by `LoadLibraryW` and symbol name is static NUL-terminated ASCII.
-            let has_dcomp =
-                unsafe { GetProcAddress(dcomp, c"DCompositionCreateDevice".as_ptr().cast()) };
-            if has_wv2.is_none() || has_dcomp.is_none() {
-                // SAFETY: Handles were loaded in this initializer and will not be cached.
-                unsafe {
-                    let _ = FreeLibrary(dcomp);
-                    let _ = FreeLibrary(wv2);
-                }
-                return None;
             }
-            // Keep both module handles open for process lifetime so resolved function pointers remain valid.
-            Some(Win32HybridLibs {
-                _webview2_loaded: true,
-                _dcomp_loaded: true,
-            })
-        })
-        .as_ref()
+            .is_some();
+            // Probe-only: release `WebView2Loader.dll` immediately since no WebView2 fn ptr is retained.
+            // SAFETY: `wv2` was loaded above and no pointer into it escapes this initializer.
+            unsafe {
+                let _ = FreeLibrary(wv2);
+            }
+            found
+        };
+
+        let dcomp_name = wide_nul("dcomp.dll");
+        // SAFETY: `dcomp_name` is a NUL-terminated UTF-16 DLL name.
+        let dcomp = unsafe { LoadLibraryW(dcomp_name.as_ptr()) };
+        let dcomp_create_device2 = if dcomp.is_null() {
+            None
+        } else {
+            // SAFETY: `dcomp` is a live module handle and symbol name is static NUL-terminated ASCII.
+            let proc =
+                unsafe { GetProcAddress(dcomp, c"DCompositionCreateDevice2".as_ptr().cast()) };
+            match proc {
+                Some(raw_fn) => {
+                    // Keep `dcomp.dll` loaded for process lifetime so `DCompositionCreateDevice2` remains valid.
+                    // SAFETY: `DCompositionCreateDevice2` matches `dcomp.h` `STDAPI` signature.
+                    let typed: DCompositionCreateDevice2Fn =
+                        unsafe { core::mem::transmute(raw_fn) };
+                    Some(typed)
+                }
+                None => {
+                    // SAFETY: `dcomp` was loaded in this initializer and no function pointer is retained.
+                    unsafe {
+                        let _ = FreeLibrary(dcomp);
+                    }
+                    None
+                }
+            }
+        };
+
+        Win32HybridLibs {
+            webview2_available,
+            dcomp_create_device2,
+        }
+    })
+}
+
+fn win32_last_error(op: &str) -> FormaError {
+    // SAFETY: `GetLastError` takes no arguments and reads thread-local last error.
+    let code = unsafe { GetLastError() };
+    FormaError::Platform {
+        code,
+        message: format!("{op} failed (win32 error {code})"),
+    }
+}
+
+fn dcomp_device_commit(device: &DCompDeviceHandle) -> HRESULT {
+    // SAFETY: `device.0.raw` is a live `IDCompositionDesktopDevice` whose base `IDCompositionDevice2` slot 3 is `Commit`.
+    unsafe {
+        let vtbl = *(device.0.raw as *const *const IDCompositionDevice2Vtbl);
+        ((*vtbl).commit)(device.0.raw)
+    }
+}
+
+fn dcomp_device_create_visual(device: &DCompDeviceHandle) -> Option<ComPtr> {
+    let mut raw_visual: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `device.0.raw` is a live `IDCompositionDesktopDevice` (slot 6 = `CreateVisual`); out-ptr is valid stack memory.
+    let hr = unsafe {
+        let vtbl = *(device.0.raw as *const *const IDCompositionDevice2Vtbl);
+        ((*vtbl).create_visual)(device.0.raw, &mut raw_visual)
+    };
+    if hr < 0 {
+        return None;
+    }
+    ComPtr::from_raw(raw_visual)
+}
+
+fn dcomp_desktop_create_target_for_hwnd(device: &DCompDeviceHandle, hwnd: HWND) -> Option<ComPtr> {
+    let mut raw_target: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `device.0.raw` is a live `IDCompositionDesktopDevice` (slot 24 = `CreateTargetForHwnd`); `hwnd` is live.
+    let hr = unsafe {
+        let vtbl = *(device.0.raw as *const *const IDCompositionDesktopDeviceVtbl);
+        ((*vtbl).create_target_for_hwnd)(device.0.raw, hwnd, 0, &mut raw_target)
+    };
+    if hr < 0 {
+        return None;
+    }
+    ComPtr::from_raw(raw_target)
+}
+
+fn dcomp_target_set_root(target: &ComPtr, visual: *mut core::ffi::c_void) -> HRESULT {
+    // SAFETY: `target.raw` is a live `IDCompositionTarget` (slot 3 = `SetRoot`); `visual` is null or a live `IDCompositionVisual2`.
+    unsafe {
+        let vtbl = *(target.raw as *const *const IDCompositionTargetVtbl);
+        ((*vtbl).set_root)(target.raw, visual)
+    }
+}
+
+fn detach_dcomp_target(
+    dcomp_target: &mut Option<ComPtr>,
+    dcomp_visual: &mut Option<ComPtr>,
+    dcomp: Option<&DCompDeviceHandle>,
+) {
+    if let Some(target) = dcomp_target.as_ref() {
+        let _ = dcomp_target_set_root(target, null_mut());
+        if let Some(device) = dcomp {
+            let _ = dcomp_device_commit(device);
+        }
+    }
+    // Release visual before target so the composition tree clears before `DestroyWindow`.
+    let _ = dcomp_visual.take();
+    let _ = dcomp_target.take();
+}
+
+fn try_attach_dcomp(
+    device: &DCompDeviceHandle,
+    container_hwnd: HWND,
+) -> (Option<ComPtr>, Option<ComPtr>) {
+    let Some(target) = dcomp_desktop_create_target_for_hwnd(device, container_hwnd) else {
+        return (None, None);
+    };
+    let Some(visual) = dcomp_device_create_visual(device) else {
+        let mut target = Some(target);
+        let mut visual = None;
+        detach_dcomp_target(&mut target, &mut visual, Some(device));
+        return (None, None);
+    };
+    if dcomp_target_set_root(&target, visual.raw) < 0 || dcomp_device_commit(device) < 0 {
+        let mut target = Some(target);
+        let mut visual = Some(visual);
+        detach_dcomp_target(&mut target, &mut visual, Some(device));
+        return (None, None);
+    }
+    (Some(target), Some(visual))
+}
+
+unsafe extern "system" fn hybrid_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: forwards all messages directly to `DefWindowProcW` without touching `UI.windows`.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn ensure_hybrid_host_class() -> Result<(), FormaError> {
+    let res = *HYBRID_HOST_CLASS_REGISTERED.get_or_init(|| {
+        let class_name = wide_nul(HYBRID_HOST_CLASS_NAME);
+        // SAFETY: `GetModuleHandleW(null())` returns the current module handle with no side effects.
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        // SAFETY: `WNDCLASSW` is plain C data; all fields used by `RegisterClassW` are initialized below.
+        let mut class: WNDCLASSW = unsafe { core::mem::zeroed() };
+        class.lpfnWndProc = Some(hybrid_host_wnd_proc);
+        class.hInstance = hinstance;
+        class.lpszClassName = class_name.as_ptr();
+        // SAFETY: `class` and its NUL-terminated UTF-16 `class_name` stay live across `RegisterClassW`.
+        let atom = unsafe { RegisterClassW(&class) };
+        if atom == 0 {
+            // SAFETY: reads thread-local error immediately after `RegisterClassW` returned 0.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CLASS_ALREADY_EXISTS {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(())
+        }
+    });
+    res.map_err(|code| FormaError::Platform {
+        code,
+        message: format!("RegisterClassW({HYBRID_HOST_CLASS_NAME}) failed (win32 error {code})"),
+    })
+}
+
+pub(crate) fn is_live_window(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `IsWindow` safely validates any candidate `HWND` value.
+    unsafe { IsWindow(hwnd as HWND) != 0 }
+}
+
+pub(crate) fn create_hidden_hybrid_root() -> Result<OwnedHwnd, FormaError> {
+    ensure_hybrid_host_class()?;
+    let class_name = wide_nul(HYBRID_HOST_CLASS_NAME);
+    // SAFETY: `GetModuleHandleW(null())` returns the current executable module handle.
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+    // SAFETY: NUL-terminated UTF-16 class name is registered above; hidden popup has no parent or menu.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(win32_last_error("CreateWindowExW(hybrid root)"));
+    }
+    Ok(OwnedHwnd(hwnd))
+}
+
+pub(crate) fn try_create_dcomp_device() -> Option<DCompDeviceHandle> {
+    let create_fn = ensure_win32_hybrid_libs().dcomp_create_device2?;
+    let mut raw_dev: *mut core::ffi::c_void = null_mut();
+    // SAFETY: `create_fn` is `DCompositionCreateDevice2`; `IID_IDCOMPOSITION_DESKTOP_DEVICE` matches `dcomp.h`; `raw_dev` is valid stack memory.
+    let hr = unsafe { create_fn(null_mut(), &IID_IDCOMPOSITION_DESKTOP_DEVICE, &mut raw_dev) };
+    if hr < 0 {
+        return None;
+    }
+    ComPtr::from_raw(raw_dev).map(DCompDeviceHandle)
 }
 
 pub(crate) fn win32_hybrid_runtime_available() -> bool {
-    ensure_win32_hybrid_libs().is_some()
+    let libs = ensure_win32_hybrid_libs();
+    libs.webview2_available && libs.dcomp_create_device2.is_some()
+}
+
+fn visible_rect_i32(rect: forma_kernel::Rect) -> (i32, i32, i32, i32) {
+    use crate::win32::hybrid::clamp_win32_coord;
+    (
+        clamp_win32_coord(rect.x),
+        clamp_win32_coord(rect.y),
+        clamp_win32_coord(rect.width).max(1),
+        clamp_win32_coord(rect.height).max(1),
+    )
+}
+
+fn apply_content_round_region(
+    content_hwnd: HWND,
+    cont_w: i32,
+    cont_h: i32,
+    clip_radius: f32,
+    applied: &mut Option<(i32, i32, i32)>,
+) -> Result<(), FormaError> {
+    use crate::win32::hybrid::clamp_win32_coord;
+    let diam = if clip_radius > 0.0 {
+        clamp_win32_coord(clip_radius * 2.0).clamp(0, cont_w.min(cont_h))
+    } else {
+        0
+    };
+    let target = (diam > 0).then_some((cont_w, cont_h, diam));
+    if *applied == target {
+        return Ok(());
+    }
+    match target {
+        Some((w, h, d)) => {
+            // Win32 excludes right/bottom edges on `CreateRoundRectRgn`, so add +1 to match `(0, 0, w, h)`.
+            // SAFETY: coordinates are clamped within `[-2^24, 2^24]` and dimensions are `>= 1`.
+            let hrgn = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d) };
+            if hrgn.is_null() {
+                return Err(win32_last_error("CreateRoundRectRgn"));
+            }
+            let guard = GdiRgnGuard(hrgn);
+            // SAFETY: `content_hwnd` is verified live and `guard.0` is an owned HRGN transferred iff return != 0.
+            let ok = unsafe { SetWindowRgn(content_hwnd, guard.0, 1) };
+            if ok == 0 {
+                return Err(win32_last_error("SetWindowRgn(content)"));
+            }
+            guard.disarm();
+            *applied = Some((w, h, d));
+        }
+        None => {
+            // SAFETY: `content_hwnd` is verified live; null HRGN clears the window region.
+            let ok = unsafe { SetWindowRgn(content_hwnd, null_mut(), 1) };
+            if ok == 0 {
+                return Err(win32_last_error("SetWindowRgn(content clear)"));
+            }
+            *applied = None;
+        }
+    }
+    Ok(())
+}
+
+fn apply_container_occlusion_region(
+    container_hwnd: HWND,
+    vis_x: i32,
+    vis_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+    occluding_rects: &[forma_kernel::Rect],
+    applied_set: &mut bool,
+) -> Result<(), FormaError> {
+    use crate::win32::hybrid::{clamp_win32_coord, clamp_win32_edge};
+    let cutouts: Vec<(i32, i32, i32, i32)> = occluding_rects
+        .iter()
+        .filter_map(|occ| {
+            // Subtract exact rounded `vis_x`/`vis_y` passed to `SetWindowPos` to prevent 1px drift.
+            let left = clamp_win32_coord(occ.x).saturating_sub(vis_x);
+            let top = clamp_win32_coord(occ.y).saturating_sub(vis_y);
+            let right = clamp_win32_edge(occ.x, occ.width).saturating_sub(vis_x);
+            let bottom = clamp_win32_edge(occ.y, occ.height).saturating_sub(vis_y);
+            (right > left && bottom > top).then_some((left, top, right, bottom))
+        })
+        .collect();
+    if cutouts.is_empty() {
+        if *applied_set {
+            // SAFETY: `container_hwnd` is verified live; null HRGN clears the window region.
+            let ok = unsafe { SetWindowRgn(container_hwnd, null_mut(), 1) };
+            if ok == 0 {
+                return Err(win32_last_error("SetWindowRgn(container clear)"));
+            }
+            *applied_set = false;
+        }
+        return Ok(());
+    }
+    // SAFETY: `vis_w`/`vis_h` are clamped within `[1, 2^24]`.
+    let base_raw = unsafe { CreateRectRgn(0, 0, vis_w, vis_h) };
+    if base_raw.is_null() {
+        return Err(win32_last_error("CreateRectRgn(container)"));
+    }
+    let base = GdiRgnGuard(base_raw);
+    for (left, top, right, bottom) in cutouts {
+        // SAFETY: cutout coordinates are clamped integers with `right > left && bottom > top`.
+        let cut_raw = unsafe { CreateRectRgn(left, top, right, bottom) };
+        if cut_raw.is_null() {
+            return Err(win32_last_error("CreateRectRgn(occluder)"));
+        }
+        let cut = GdiRgnGuard(cut_raw);
+        // SAFETY: both `base.0` and `cut.0` are live owned HRGNs; `NULLREGION` (1) is valid.
+        let kind = unsafe { CombineRgn(base.0, base.0, cut.0, RGN_DIFF) };
+        if kind == RGN_ERROR {
+            return Err(win32_last_error("CombineRgn(RGN_DIFF)"));
+        }
+    }
+    // SAFETY: `container_hwnd` is verified live and `base.0` transfers ownership iff return != 0.
+    let ok = unsafe { SetWindowRgn(container_hwnd, base.0, 1) };
+    if ok == 0 {
+        return Err(win32_last_error("SetWindowRgn(container)"));
+    }
+    base.disarm();
+    *applied_set = true;
+    Ok(())
+}
+
+fn insert_after_hwnd(insert_after: Option<isize>) -> HWND {
+    match insert_after {
+        Some(raw) if is_live_window(raw) => raw as HWND,
+        _ => HWND_TOP,
+    }
 }
 
 pub(crate) fn win32_hybrid_mount(
-    _geom: &crate::win32::hybrid::Win32HybridGeometry,
+    parent_hwnd: isize,
+    geom: &crate::win32::hybrid::Win32HybridGeometry,
+    insert_after: Option<isize>,
+    mount_seq: u64,
+    dcomp: Option<&DCompDeviceHandle>,
 ) -> Result<Win32HybridView, FormaError> {
-    if ensure_win32_hybrid_libs().is_none() {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.win32",
-            "WebView2Loader.dll or dcomp.dll unavailable",
-        ));
+    if !is_live_window(parent_hwnd) {
+        return Err(FormaError::StaleNode);
     }
-    Err(forma_runtime::capability_denied(
-        "hybrid.win32",
-        "PENDING-SDK-VERIFY-WIN32: live IDCompositionVisual/ICoreWebView2 COM vtable dispatch requires Windows SDK verification",
-    ))
+    ensure_hybrid_host_class()?;
+    let class_name = wide_nul(HYBRID_HOST_CLASS_NAME);
+    // SAFETY: `GetModuleHandleW(null())` returns the current module handle.
+    let hinstance = unsafe { GetModuleHandleW(null()) };
+    let (init_x, init_y, init_w, init_h) = if geom.hidden {
+        (0, 0, 0, 0)
+    } else {
+        visible_rect_i32(geom.visible_rect)
+    };
+    // Create hidden first so child bounds, rounded/occlusion regions, and Z-order apply before reveal.
+    // SAFETY: class is registered above; `parent_hwnd` was just validated via `IsWindow`.
+    let container_raw = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            null(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            parent_hwnd as HWND,
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if container_raw.is_null() {
+        return Err(win32_last_error("CreateWindowExW(hybrid container)"));
+    }
+    let container_hwnd = OwnedHwnd(container_raw);
+
+    // SAFETY: `container_hwnd.0` is a live child window just created above.
+    let content_raw = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            init_w,
+            init_h,
+            container_hwnd.0,
+            null_mut(),
+            hinstance,
+            null(),
+        )
+    };
+    if content_raw.is_null() {
+        return Err(win32_last_error("CreateWindowExW(hybrid content)"));
+    }
+    let content_hwnd = OwnedHwnd(content_raw);
+
+    let mut applied_content_rgn = None;
+    let mut applied_container_rgn_set = false;
+    if !geom.hidden {
+        use crate::win32::hybrid::clamp_win32_coord;
+        let off_x = clamp_win32_coord(geom.content_offset.0);
+        let off_y = clamp_win32_coord(geom.content_offset.1);
+        let cont_w = clamp_win32_coord(geom.content_size.0).max(1);
+        let cont_h = clamp_win32_coord(geom.content_size.1).max(1);
+        // SAFETY: `content_hwnd.0` is live; positions content inside container without activating.
+        let ok = unsafe {
+            SetWindowPos(
+                content_hwnd.0,
+                HWND_TOP,
+                off_x,
+                off_y,
+                cont_w,
+                cont_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if ok == 0 {
+            return Err(win32_last_error("SetWindowPos(hybrid content mount)"));
+        }
+        apply_content_round_region(
+            content_hwnd.0,
+            cont_w,
+            cont_h,
+            geom.clip_radius,
+            &mut applied_content_rgn,
+        )?;
+        apply_container_occlusion_region(
+            container_hwnd.0,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            &geom.occluding_rects,
+            &mut applied_container_rgn_set,
+        )?;
+        // SAFETY: `content_hwnd.0` is live; parent container is still hidden so no unclipped flash occurs.
+        unsafe {
+            let _ = ShowWindow(content_hwnd.0, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    let show_flag = if geom.hidden { 0 } else { SWP_SHOWWINDOW };
+    let z_anchor = insert_after_hwnd(insert_after);
+    // SAFETY: `container_hwnd.0` is live; positions and sets Z-order without stealing focus.
+    let ok = unsafe {
+        SetWindowPos(
+            container_hwnd.0,
+            z_anchor,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            SWP_NOACTIVATE | show_flag,
+        )
+    };
+    if ok == 0 {
+        return Err(win32_last_error("SetWindowPos(hybrid container mount)"));
+    }
+
+    let (dcomp_target, dcomp_visual) = match dcomp {
+        Some(device) => try_attach_dcomp(device, container_hwnd.0),
+        None => (None, None),
+    };
+
+    Ok(Win32HybridView {
+        dcomp_visual,
+        dcomp_target,
+        content_hwnd,
+        container_hwnd,
+        mount_seq,
+        applied_content_rgn,
+        applied_container_rgn_set,
+        last_geom: geom.clone(),
+    })
 }
 
 pub(crate) fn win32_hybrid_sync(
     view: &mut Win32HybridView,
     geom: &crate::win32::hybrid::Win32HybridGeometry,
+    insert_after: Option<isize>,
 ) -> Result<(), FormaError> {
+    if !is_live_window(view.container_hwnd.as_raw()) || !is_live_window(view.content_hwnd.as_raw())
+    {
+        return Err(FormaError::StaleNode);
+    }
+    if geom.hidden {
+        // Hide without overwriting previous bounds/region to `1x1` or altering Z-order.
+        // SAFETY: `content_hwnd.0` was verified live above.
+        unsafe {
+            let _ = ShowWindow(view.content_hwnd.0, SW_HIDE);
+        }
+        // SAFETY: `container_hwnd.0` was verified live above.
+        let ok = unsafe {
+            SetWindowPos(
+                view.container_hwnd.0,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_HIDEWINDOW | SWP_NOACTIVATE,
+            )
+        };
+        if ok == 0 {
+            return Err(win32_last_error("SetWindowPos(hybrid hide)"));
+        }
+        view.last_geom.hidden = true;
+        view.last_geom.z_order = geom.z_order;
+        return Ok(());
+    }
+
+    use crate::win32::hybrid::clamp_win32_coord;
+    let was_hidden = view.last_geom.hidden;
+    let (vis_x, vis_y, vis_w, vis_h) = visible_rect_i32(geom.visible_rect);
+    let off_x = clamp_win32_coord(geom.content_offset.0);
+    let off_y = clamp_win32_coord(geom.content_offset.1);
+    let cont_w = clamp_win32_coord(geom.content_size.0).max(1);
+    let cont_h = clamp_win32_coord(geom.content_size.1).max(1);
+
+    // SAFETY: `content_hwnd.0` was verified live above.
+    let ok = unsafe {
+        SetWindowPos(
+            view.content_hwnd.0,
+            HWND_TOP,
+            off_x,
+            off_y,
+            cont_w,
+            cont_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if ok == 0 {
+        return Err(win32_last_error("SetWindowPos(hybrid content sync)"));
+    }
+    apply_content_round_region(
+        view.content_hwnd.0,
+        cont_w,
+        cont_h,
+        geom.clip_radius,
+        &mut view.applied_content_rgn,
+    )?;
+    apply_container_occlusion_region(
+        view.container_hwnd.0,
+        vis_x,
+        vis_y,
+        vis_w,
+        vis_h,
+        &geom.occluding_rects,
+        &mut view.applied_container_rgn_set,
+    )?;
+    if was_hidden {
+        // SAFETY: `content_hwnd.0` was verified live above.
+        unsafe {
+            let _ = ShowWindow(view.content_hwnd.0, SW_SHOWNOACTIVATE);
+        }
+    }
+    let show_flag = if was_hidden { SWP_SHOWWINDOW } else { 0 };
+    let z_anchor = insert_after_hwnd(insert_after);
+    // SAFETY: `container_hwnd.0` was verified live above.
+    let ok = unsafe {
+        SetWindowPos(
+            view.container_hwnd.0,
+            z_anchor,
+            vis_x,
+            vis_y,
+            vis_w,
+            vis_h,
+            SWP_NOACTIVATE | show_flag,
+        )
+    };
+    if ok == 0 {
+        return Err(win32_last_error("SetWindowPos(hybrid container sync)"));
+    }
     view.last_geom = geom.clone();
     Ok(())
+}
+
+pub(crate) fn win32_hybrid_reparent(
+    view: &mut Win32HybridView,
+    parent_hwnd: isize,
+    insert_after: Option<isize>,
+) -> Result<(), FormaError> {
+    if !is_live_window(view.container_hwnd.as_raw()) || !is_live_window(parent_hwnd) {
+        return Err(FormaError::StaleNode);
+    }
+    // SAFETY: clears thread-local last error so a null return from `SetParent` reports the exact failure code.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: both `container_hwnd.0` and `parent_hwnd` were verified live above.
+    let prev = unsafe { SetParent(view.container_hwnd.0, parent_hwnd as HWND) };
+    if prev.is_null() {
+        return Err(win32_last_error("SetParent(hybrid container)"));
+    }
+    let z_anchor = insert_after_hwnd(insert_after);
+    // SAFETY: `container_hwnd.0` is live; preserves bounds while placing at exact sibling Z-order.
+    let ok = unsafe {
+        SetWindowPos(
+            view.container_hwnd.0,
+            z_anchor,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    if ok == 0 {
+        return Err(win32_last_error("SetWindowPos(hybrid reparent)"));
+    }
+    Ok(())
+}
+
+pub(crate) fn win32_hybrid_unmount(mut view: Win32HybridView, dcomp: Option<&DCompDeviceHandle>) {
+    detach_dcomp_target(&mut view.dcomp_target, &mut view.dcomp_visual, dcomp);
+    // Dropping `view` now destroys `content_hwnd` then `container_hwnd`.
+}
+
+#[cfg(test)]
+use windows_sys::Win32::Graphics::Gdi::{GetWindowRgnBox, MapWindowPoints};
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::{GR_GDIOBJECTS, GR_USEROBJECTS, GetGuiResources};
+#[cfg(test)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetParent, GetWindow, GetWindowLongW, GetWindowRect,
+    IsWindowVisible,
+};
+
+#[cfg(test)]
+pub(crate) struct Win32HybridViewProbe {
+    pub(crate) container_hwnd: isize,
+    pub(crate) content_hwnd: isize,
+    pub(crate) parent_hwnd: isize,
+    pub(crate) container_alive: bool,
+    pub(crate) content_alive: bool,
+    pub(crate) container_visible_style: bool,
+    pub(crate) container_window_visible: bool,
+    pub(crate) container_rect_in_parent: (i32, i32, i32, i32),
+    pub(crate) content_rect_in_container: (i32, i32, i32, i32),
+    pub(crate) container_rgn_kind: i32,
+    pub(crate) content_rgn_kind: i32,
+    pub(crate) content_rgn_box: (i32, i32, i32, i32),
+}
+
+#[cfg(test)]
+fn rect_in_parent(child: HWND, parent: HWND) -> (i32, i32, i32, i32) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `child` and `parent` are valid HWNDs and `pts` is a valid stack array of 2 `POINT`s.
+    unsafe {
+        if GetWindowRect(child, &mut r) == 0 {
+            return (0, 0, 0, 0);
+        }
+        let mut pts = [
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+            POINT {
+                x: r.right,
+                y: r.bottom,
+            },
+        ];
+        let _ = MapWindowPoints(null_mut(), parent, pts.as_mut_ptr(), 2);
+        (pts[0].x, pts[0].y, pts[1].x, pts[1].y)
+    }
+}
+
+#[cfg(test)]
+fn window_rgn_info(hwnd: HWND) -> (i32, (i32, i32, i32, i32)) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is a valid window and `r` is valid stack memory.
+    let kind = unsafe { GetWindowRgnBox(hwnd, &mut r) };
+    (kind, (r.left, r.top, r.right, r.bottom))
+}
+
+#[cfg(test)]
+pub(crate) fn probe_hybrid_view(view: &Win32HybridView) -> Win32HybridViewProbe {
+    let container = view.container_hwnd.0;
+    let content = view.content_hwnd.0;
+    // SAFETY: queries window metadata for live handles owned by `view`.
+    let (parent, style, win_visible) = unsafe {
+        (
+            GetParent(container),
+            GetWindowLongW(container, GWL_STYLE) as u32,
+            IsWindowVisible(container) != 0,
+        )
+    };
+    let (container_rgn_kind, _) = window_rgn_info(container);
+    let (content_rgn_kind, content_rgn_box) = window_rgn_info(content);
+    Win32HybridViewProbe {
+        container_hwnd: container as isize,
+        content_hwnd: content as isize,
+        parent_hwnd: parent as isize,
+        container_alive: is_live_window(container as isize),
+        content_alive: is_live_window(content as isize),
+        container_visible_style: (style & WS_VISIBLE) != 0,
+        container_window_visible: win_visible,
+        container_rect_in_parent: rect_in_parent(container, parent),
+        content_rect_in_container: rect_in_parent(content, container),
+        container_rgn_kind,
+        content_rgn_kind,
+        content_rgn_box,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hybrid_child_z_order(parent_hwnd: isize) -> Vec<isize> {
+    let mut result = Vec::new();
+    // SAFETY: walks immediate children of `parent_hwnd` in topmost-to-bottommost order.
+    let mut child = unsafe { GetWindow(parent_hwnd as HWND, GW_CHILD) };
+    while !child.is_null() {
+        result.push(child as isize);
+        // SAFETY: `child` is a valid sibling returned by `GetWindow`.
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+    }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn is_raw_hwnd_alive(hwnd: isize) -> bool {
+    is_live_window(hwnd)
+}
+
+#[cfg(test)]
+pub(crate) fn gui_resource_counts() -> (u32, u32) {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for `GetGuiResources`.
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        (
+            GetGuiResources(proc_handle, GR_USEROBJECTS),
+            GetGuiResources(proc_handle, GR_GDIOBJECTS),
+        )
+    }
 }
 
 #[cfg(test)]
