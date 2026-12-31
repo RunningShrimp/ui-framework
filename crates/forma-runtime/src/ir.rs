@@ -2339,6 +2339,13 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
     }
 }
 
+#[derive(Default)]
+struct RollbackLog {
+    deferred_listener_removals: Vec<ListenerId>,
+    added_listeners: Vec<ListenerId>,
+    deferred_cancel_drags: Vec<u32>,
+}
+
 /// Result summary returned by [`UiCommandExecutor::apply_bytes_rollback_safe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FuicReloadReport {
@@ -2686,8 +2693,7 @@ impl UiCommandExecutor {
     ) -> Result<FuicReloadReport, FormaError> {
         let cmds = decode_batch(bytes)?;
         let validated = self.validate_and_fold_batch(engine, &cmds)?;
-        // Reject destructive RemoveSubtree + post-validation failures cleanly before Phase 3 where
-        // possible, and guard every non-RemoveSubtree mutation with a transactional undo log.
+        let engine_checkpoint = engine.capture_rollback_checkpoint();
         let prev_id_to_node = self.id_to_node.clone();
         let prev_node_to_id = snapshot_node_table(&self.node_to_id);
         let prev_node_kinds = self.node_kinds.clone();
@@ -2702,8 +2708,22 @@ impl UiCommandExecutor {
         let prev_gesture_dispatch = snapshot_node_table(&self.gesture_dispatch);
         let prev_listeners = snapshot_node_table(&self.listeners);
 
+        enum DeferredDrag {
+            Feed {
+                pointer_id: u32,
+                event_type: EventType,
+                node: NodeId,
+                at: Point<f32>,
+                now_ns: u64,
+            },
+            Cancel(u32),
+        }
+
         let mut created_nodes: Vec<NodeId> = Vec::new();
         let mut node_snapshots: BTreeMap<NodeId, crate::engine::NodeUndoSnapshot> = BTreeMap::new();
+        let mut deferred_removals: Vec<(NodeId, Option<(NodeId, usize)>)> = Vec::new();
+        let mut deferred_drags: Vec<DeferredDrag> = Vec::new();
+        let mut rollback_log = RollbackLog::default();
         let capture =
             |engine: &FrameEngine,
              id: CommandNodeId,
@@ -2758,6 +2778,7 @@ impl UiCommandExecutor {
                             *folded,
                             opacity_explicit,
                             existed_before,
+                            Some(&mut rollback_log),
                         )?;
                     }
                     ValidatedCommand::SetText {
@@ -2792,8 +2813,11 @@ impl UiCommandExecutor {
                     }
                     ValidatedCommand::RemoveSubtree { id } => {
                         let node = self.require_node(id)?;
-                        self.remove_subtree_state(engine, node)?;
-                        engine.unmount_subtree(node)?;
+                        let parent_pos = engine.node_parent_pos(node);
+                        // Detach now and unmount only on commit so rollback restores live subtrees intact.
+                        engine.detach_node(node)?;
+                        deferred_removals.push((node, parent_pos));
+                        self.remove_subtree_state(engine, node, Some(&mut rollback_log))?;
                     }
                     ValidatedCommand::OverlayOp { id, op } => {
                         let node = self.require_node(id)?;
@@ -2836,16 +2860,16 @@ impl UiCommandExecutor {
                             } => {
                                 self.active_drags
                                     .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
-                                let _ = engine.feed_targeted_pointer_event(
-                                    id.0,
-                                    EventType::PointerDown,
-                                    Some(node),
-                                    Point {
+                                deferred_drags.push(DeferredDrag::Feed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerDown,
+                                    node,
+                                    at: Point {
                                         x: pointer_x,
                                         y: pointer_y,
                                     },
                                     now_ns,
-                                );
+                                });
                                 self.pending_events.borrow_mut().push(UiEvent::Drag {
                                     node: id,
                                     phase: 0,
@@ -2860,16 +2884,16 @@ impl UiCommandExecutor {
                                 entry.2 = dx;
                                 entry.3 = dy;
                                 let (start_x, start_y) = (entry.0, entry.1);
-                                let _ = engine.feed_targeted_pointer_event(
-                                    id.0,
-                                    EventType::PointerMove,
-                                    Some(node),
-                                    Point {
+                                deferred_drags.push(DeferredDrag::Feed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerMove,
+                                    node,
+                                    at: Point {
                                         x: start_x + dx,
                                         y: start_y + dy,
                                     },
                                     now_ns,
-                                );
+                                });
                                 self.pending_events.borrow_mut().push(UiEvent::Drag {
                                     node: id,
                                     phase: 1,
@@ -2882,16 +2906,16 @@ impl UiCommandExecutor {
                                     self.active_drags.remove(&id).ok_or_else(|| {
                                         invalid_ir("DragOp::End without active Begin")
                                     })?;
-                                let _ = engine.feed_targeted_pointer_event(
-                                    id.0,
-                                    EventType::PointerUp,
-                                    Some(node),
-                                    Point {
+                                deferred_drags.push(DeferredDrag::Feed {
+                                    pointer_id: id.0,
+                                    event_type: EventType::PointerUp,
+                                    node,
+                                    at: Point {
                                         x: start_x + last_dx,
                                         y: start_y + last_dy,
                                     },
                                     now_ns,
-                                );
+                                });
                                 self.pending_events.borrow_mut().push(UiEvent::Drag {
                                     node: id,
                                     phase: 2,
@@ -2901,7 +2925,7 @@ impl UiCommandExecutor {
                             }
                             DragCommand::Cancel => {
                                 self.active_drags.remove(&id);
-                                engine.cancel_pointer_event(id.0);
+                                deferred_drags.push(DeferredDrag::Cancel(id.0));
                                 self.pending_events.borrow_mut().push(UiEvent::Drag {
                                     node: id,
                                     phase: 3,
@@ -2918,7 +2942,13 @@ impl UiCommandExecutor {
                     ValidatedCommand::BindCommand { id, command, event } => {
                         let node = self.require_node(id)?;
                         engine.bind_command_handler(node, command)?;
-                        self.attach_command_listener(engine, node, command, event)?;
+                        self.attach_command_listener(
+                            engine,
+                            node,
+                            command,
+                            event,
+                            Some(&mut rollback_log),
+                        )?;
                     }
                     ValidatedCommand::Commit { root } => {
                         engine.normalize_selections()?;
@@ -2934,18 +2964,68 @@ impl UiCommandExecutor {
         })();
 
         match commit_res {
-            Ok(root) => Ok(FuicReloadReport {
-                root,
-                commands_applied,
-                node_count: self.id_to_node.len(),
-            }),
+            Ok(root) => {
+                // Commit deferred removals, listener removals, and drag pointer feeds.
+                for (node, _) in deferred_removals {
+                    let _ = engine.unmount_subtree(node);
+                }
+                for cid in rollback_log.deferred_cancel_drags {
+                    engine.cancel_pointer_event(cid);
+                }
+                for lid in rollback_log.deferred_listener_removals {
+                    engine.remove_listener(lid);
+                }
+                for drag in deferred_drags {
+                    match drag {
+                        DeferredDrag::Feed {
+                            pointer_id,
+                            event_type,
+                            node,
+                            at,
+                            now_ns,
+                        } => {
+                            let _ = engine.feed_targeted_pointer_event(
+                                pointer_id,
+                                event_type,
+                                Some(node),
+                                at,
+                                now_ns,
+                            );
+                        }
+                        DeferredDrag::Cancel(pointer_id) => {
+                            engine.cancel_pointer_event(pointer_id);
+                        }
+                    }
+                }
+                Ok(FuicReloadReport {
+                    root,
+                    commands_applied,
+                    node_count: self.id_to_node.len(),
+                })
+            }
             Err(err) => {
-                // Unmount newly created nodes and restore every mutated pre-existing node.
+                // Detach reparented pre-existing children before unmounting created nodes so
+                // live pre-reload subtrees are never recursively destroyed.
+                engine.detach_non_created_children_before_unmount(&created_nodes);
                 for node in created_nodes.into_iter().rev() {
                     let _ = engine.unmount_subtree(node);
                 }
-                for (node, snap) in node_snapshots {
+                // Re-insert removed subtrees in reverse order to restore exact sibling indices.
+                for (node, parent_pos) in deferred_removals.into_iter().rev() {
+                    engine.reinsert_node(node, parent_pos);
+                }
+                // Restore per-node fields and parent positions (sorted by index ascending so
+                // multiple reparented siblings regain their exact original order).
+                let mut sorted_snaps: Vec<(NodeId, crate::engine::NodeUndoSnapshot)> =
+                    node_snapshots.into_iter().collect();
+                sorted_snaps
+                    .sort_by_key(|(_, snap)| snap.parent_pos.map_or(usize::MAX, |(_, i)| i));
+                for (node, snap) in sorted_snaps {
                     engine.restore_node_from_rollback(node, snap);
+                }
+                engine.restore_rollback_checkpoint(engine_checkpoint);
+                for lid in rollback_log.added_listeners {
+                    engine.remove_listener(lid);
                 }
                 self.id_to_node = prev_id_to_node;
                 self.node_to_id = restore_node_table(prev_node_to_id);
@@ -2998,6 +3078,7 @@ impl UiCommandExecutor {
                         *folded,
                         opacity_explicit,
                         existed_before,
+                        None,
                     )?;
                 }
                 ValidatedCommand::SetText {
@@ -3018,7 +3099,7 @@ impl UiCommandExecutor {
                 }
                 ValidatedCommand::RemoveSubtree { id } => {
                     let node = self.require_node(id)?;
-                    self.remove_subtree_state(engine, node)?;
+                    self.remove_subtree_state(engine, node, None)?;
                     engine.unmount_subtree(node)?;
                 }
                 ValidatedCommand::OverlayOp { id, op } => {
@@ -3145,7 +3226,7 @@ impl UiCommandExecutor {
                 ValidatedCommand::BindCommand { id, command, event } => {
                     let node = self.require_node(id)?;
                     engine.bind_command_handler(node, command)?;
-                    self.attach_command_listener(engine, node, command, event)?;
+                    self.attach_command_listener(engine, node, command, event, None)?;
                 }
                 ValidatedCommand::Commit { root } => {
                     engine.normalize_selections()?;
@@ -3251,6 +3332,15 @@ impl UiCommandExecutor {
                             None
                         }
                     });
+                    if effective_role.is_none() && folded.ax_name.is_some() {
+                        return Err(invalid_ir("AxName requires a registered Role"));
+                    }
+                    if effective_role.is_none()
+                        && (folded.ax_states_set != AxStates::default()
+                            || folded.ax_states_clear != AxStates::default())
+                    {
+                        return Err(invalid_ir("AxStates requires a registered Role"));
+                    }
                     // Check EI-08 whenever this op sets/replaces role or name, skipping pure style Replace ops that leave AX untouched.
                     if (folded.ax_role.is_some() || folded.ax_name.is_some())
                         && effective_role.is_some_and(Role::is_interactive)
@@ -3511,6 +3601,7 @@ impl UiCommandExecutor {
             .ok_or_else(|| invalid_ir(format!("unknown CommandNodeId {}", id.0)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_folded_modifiers(
         &mut self,
         engine: &mut FrameEngine,
@@ -3519,9 +3610,10 @@ impl UiCommandExecutor {
         folded: FoldedNode,
         opacity_explicit: bool,
         existed_before: bool,
+        mut rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
-            self.clear_executor_listeners(engine, node);
+            self.clear_executor_listeners(engine, node, rollback.as_deref_mut());
             engine.clear_gestures(node);
             engine.clear_color(node);
             engine.bind_color_role(node, None);
@@ -3822,11 +3914,17 @@ impl UiCommandExecutor {
 
         for command in folded.commands {
             engine.bind_command_handler(node, command)?;
-            self.attach_command_listener(engine, node, command, CallbackEvent::Click)?;
+            self.attach_command_listener(
+                engine,
+                node,
+                command,
+                CallbackEvent::Click,
+                rollback.as_deref_mut(),
+            )?;
         }
 
         for (event, cb_id) in folded.callbacks {
-            self.attach_callback_listener(engine, node, cb_id, event)?;
+            self.attach_callback_listener(engine, node, cb_id, event, rollback.as_deref_mut())?;
         }
 
         for (axis, threshold_dp, command, callback) in folded.drags {
@@ -3976,10 +4074,19 @@ impl UiCommandExecutor {
         Ok(())
     }
 
-    fn clear_executor_listeners(&mut self, engine: &mut FrameEngine, node: NodeId) {
+    fn clear_executor_listeners(
+        &mut self,
+        engine: &mut FrameEngine,
+        node: NodeId,
+        rollback: Option<&mut RollbackLog>,
+    ) {
         if let Some(ids) = self.listeners.remove(node) {
-            for listener in ids {
-                engine.remove_listener(listener);
+            if let Some(log) = rollback {
+                log.deferred_listener_removals.extend(ids);
+            } else {
+                for listener in ids {
+                    engine.remove_listener(listener);
+                }
             }
         }
         self.command_bindings.remove(node);
@@ -3992,12 +4099,16 @@ impl UiCommandExecutor {
         node: NodeId,
         command: CommandId,
         event: CallbackEvent,
+        rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
                 events.borrow_mut().push(UiEvent::Command(command));
             })?;
+            if let Some(log) = rollback {
+                log.added_listeners.push(listener);
+            }
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
             } else {
@@ -4018,12 +4129,16 @@ impl UiCommandExecutor {
         node: NodeId,
         cb_id: CallbackId,
         event: CallbackEvent,
+        rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
                 events.borrow_mut().push(UiEvent::Callback(cb_id));
             })?;
+            if let Some(log) = rollback {
+                log.added_listeners.push(listener);
+            }
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
             } else {
@@ -4057,6 +4172,7 @@ impl UiCommandExecutor {
         &mut self,
         engine: &mut FrameEngine,
         root: NodeId,
+        mut rollback: Option<&mut RollbackLog>,
     ) -> Result<(), FormaError> {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -4072,7 +4188,11 @@ impl UiCommandExecutor {
                     self.last_root = None;
                 }
                 if self.active_drags.remove(&cmd_id).is_some() {
-                    engine.cancel_pointer_event(cmd_id.0);
+                    if let Some(log) = rollback.as_deref_mut() {
+                        log.deferred_cancel_drags.push(cmd_id.0);
+                    } else {
+                        engine.cancel_pointer_event(cmd_id.0);
+                    }
                 }
             }
             self.listeners.remove(node);
@@ -6978,8 +7098,7 @@ mod tests {
         );
         assert_stable(&exec, &engine);
 
-        // 6. Genuine post-validation failure vector: SetModifiers(AxName) on an unregistered node
-        //    after CreateNode(99) + SetText(2, "corrupted") in the same batch.
+        // 6. Pre-validation rejects SetModifiers(AxName) without a registered Role cleanly.
         let bad_ax_name = encode_batch(&[
             UiCommand::CreateNode {
                 id: CommandNodeId(99),
@@ -7008,13 +7127,205 @@ mod tests {
         );
         assert_stable(&exec, &engine);
 
-        // 6b. Injected post-validation failure mid-commit after CreateNode(99) + SetText(2, "corrupted")
-        //     already mutated both executor and engine; rollback must restore both cleanly.
+        // 6b. Injected post-validation failure mid-commit on a valid batch after CreateNode(99)
+        //     + SetText(2, "corrupted") mutated both executor and engine; rollback must restore both.
+        let valid_mid_edit = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetText {
+                id: CommandNodeId(2),
+                text: "corrupted".to_owned(),
+                role_discriminant: 0,
+                multiline: false,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
         assert!(
-            exec.apply_bytes_rollback_safe_inner(&mut engine, &bad_ax_name, Some(2))
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &valid_mid_edit, Some(2))
                 .is_err()
         );
         assert_stable(&exec, &engine);
+
+        // 6c. Regression: reparenting live pre-existing child 2 under newly created node 99 then
+        //     failing must detach node 2 before unmounting 99 so node 2 survives under root.
+        let reparent_invalid = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &reparent_invalid)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        let reparent_valid = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(99),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &reparent_valid, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+        let root_node = exec.node_id(CommandNodeId(1)).unwrap();
+        assert_eq!(engine.tree().parent(text_node).unwrap(), Some(root_node));
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![text_node]);
+
+        // 6d. Regression: RemoveSubtree(2) followed by CreateNode(99) and a failure must keep
+        //     node 2 mounted under root with its original text and executor mappings intact.
+        let remove_invalid = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(99),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxName("orphan".to_owned())],
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe(&mut engine, &remove_invalid)
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+
+        let remove_valid = encode_batch(&[
+            UiCommand::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &remove_valid, Some(2))
+                .is_err()
+        );
+        assert_stable(&exec, &engine);
+        assert_eq!(engine.tree().parent(text_node).unwrap(), Some(root_node));
+        assert_eq!(engine.tree().children(root_node).unwrap(), vec![text_node]);
+
+        // 6e. Regression: ModifierMode::Replace listener & AX rollback preserves old CommandId(10)
+        //     and old AX name while dropping newly added CommandId(99).
+        let old_cmd = CommandId(10);
+        let new_cmd = CommandId(99);
+        let setup_btn = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(3),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("old-btn".to_owned()),
+                    ModifierOp::Command(old_cmd),
+                ],
+            },
+            UiCommand::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(3),
+                index: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        exec.apply_bytes_rollback_safe(&mut engine, &setup_btn)
+            .unwrap();
+        let btn_node = exec.node_id(CommandNodeId(3)).unwrap();
+        let replace_btn = encode_batch(&[
+            UiCommand::SetModifiers {
+                id: CommandNodeId(3),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("new-btn".to_owned()),
+                    ModifierOp::Command(new_cmd),
+                ],
+            },
+            UiCommand::CreateNode {
+                id: CommandNodeId(99),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        assert!(
+            exec.apply_bytes_rollback_safe_inner(&mut engine, &replace_btn, Some(1))
+                .is_err()
+        );
+        assert!(exec.node_id(CommandNodeId(99)).is_none());
+        assert_eq!(engine.ax().name(btn_node).unwrap(), "old-btn");
+        let _ = exec.drain_events();
+        engine
+            .dispatch_event(EventType::Click, forma_kernel::InputSource::Human, btn_node)
+            .unwrap();
+        let events = exec.drain_events();
+        assert!(
+            events.contains(&UiEvent::Command(old_cmd)),
+            "old command listener must still fire after rollback, got {events:?}"
+        );
+        assert!(
+            !events.contains(&UiEvent::Command(new_cmd)),
+            "new command listener must not fire after rollback, got {events:?}"
+        );
 
         // 7. Subsequent valid update commits cleanly.
         let v2 = encode_batch(&[

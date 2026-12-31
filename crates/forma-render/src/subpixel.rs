@@ -185,19 +185,28 @@ pub(crate) fn rasterize_subpixel_glyph_run(
         },
         None => bounds,
     };
+    let clip_x0 = effective.x.floor().max(0.0).min(surf_w as f32) as usize;
+    let clip_y0 = effective.y.floor().max(0.0).min(surf_h as f32) as usize;
+    let clip_x1 = (effective.x + effective.width)
+        .ceil()
+        .max(0.0)
+        .min(surf_w as f32) as usize;
+    let clip_y1 = (effective.y + effective.height)
+        .ceil()
+        .max(0.0)
+        .min(surf_h as f32) as usize;
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return false;
+    }
+    // Keep ±1 px horizontal padding strictly for FIR filter sampling/scratch, never for writes.
     let rx0 = (effective.x.floor() - 1.0).max(0.0) as usize;
-    let ry0 = (effective.y.floor() - 1.0).max(0.0) as usize;
     let rx1 = ((effective.x + effective.width).ceil() + 1.0)
         .max(0.0)
         .min(surf_w as f32) as usize;
-    let ry1 = ((effective.y + effective.height).ceil() + 1.0)
-        .max(0.0)
-        .min(surf_h as f32) as usize;
-    if rx1 <= rx0 || ry1 <= ry0 {
-        return false;
-    }
-    let rw = rx1 - rx0;
-    let rh = ry1 - ry0;
+    let rw = rx1.saturating_sub(rx0);
+    let cw = clip_x1 - clip_x0;
+    let ch = clip_y1 - clip_y0;
+    let pad_left = clip_x0 - rx0;
     let padded_w = rw.saturating_add(SUBPIXEL_PAD_PX * 2);
     let Some(scratch_w_u16) = padded_w
         .checked_mul(3)
@@ -206,7 +215,7 @@ pub(crate) fn rasterize_subpixel_glyph_run(
     else {
         return false;
     };
-    let Some(scratch_h_u16) = u16::try_from(rh).ok().filter(|&h| h > 0) else {
+    let Some(scratch_h_u16) = u16::try_from(ch).ok().filter(|&h| h > 0) else {
         return false;
     };
 
@@ -227,7 +236,7 @@ pub(crate) fn rasterize_subpixel_glyph_run(
     let mut ctx = crate::cpu_backend::make_render_context(scratch_w_u16, scratch_h_u16, 0);
     ctx.set_transform(
         Affine::scale_non_uniform(3.0, 1.0)
-            * Affine::translate((SUBPIXEL_PAD_PX as f64 - rx0 as f64, -(ry0 as f64))),
+            * Affine::translate((SUBPIXEL_PAD_PX as f64 - rx0 as f64, -(clip_y0 as f64))),
     );
     ctx.set_paint(crate::common::to_color([255, 255, 255, 255]));
     let _ = ctx
@@ -253,15 +262,26 @@ pub(crate) fn rasterize_subpixel_glyph_run(
     let scratch_data = scratch.data();
     let mut cov_row = vec![0u8; sw3];
     let mut filtered_row = vec![[0u8; 3]; padded_w];
-    let mut dst_rgba = vec![0u8; rw * rh * 4];
-    {
-        let src_px = pixmap.data();
-        for row in 0..rh {
-            let src_base = (ry0 + row) * surf_w + rx0;
-            let dst_base = row * rw;
-            for col in 0..rw {
-                let p = src_px[src_base + col];
-                let out = &mut dst_rgba[(dst_base + col) * 4..(dst_base + col) * 4 + 4];
+    let mut dst_row = vec![0u8; cw * 4];
+    for row in 0..ch {
+        let base = row * sw3;
+        for x in 0..sw3 {
+            cov_row[x] = scratch_data[base + x].a;
+        }
+        lcd_filter_row(&cov_row, &mut filtered_row, order);
+        let unpadded = &filtered_row[SUBPIXEL_PAD_PX + pad_left..SUBPIXEL_PAD_PX + pad_left + cw];
+        if unpadded.iter().all(|&c| c == [0, 0, 0]) {
+            continue;
+        }
+        let px_base = (clip_y0 + row) * surf_w + clip_x0;
+        {
+            let src_px = pixmap.data();
+            for (col, &cov) in unpadded.iter().enumerate() {
+                if cov == [0, 0, 0] {
+                    continue;
+                }
+                let p = src_px[px_base + col];
+                let out = &mut dst_row[col * 4..col * 4 + 4];
                 if p.a == 255 || p.a == 0 {
                     out.copy_from_slice(&[p.r, p.g, p.b, p.a]);
                 } else {
@@ -273,51 +293,27 @@ pub(crate) fn rasterize_subpixel_glyph_run(
                 }
             }
         }
-    }
-    for row in 0..rh {
-        let base = row * sw3;
-        for x in 0..sw3 {
-            cov_row[x] = scratch_data[base + x].a;
-        }
-        lcd_filter_row(&cov_row, &mut filtered_row, order);
-        let unpadded = &filtered_row[SUBPIXEL_PAD_PX..SUBPIXEL_PAD_PX + rw];
-        composite_subpixel_glyph(
-            &mut dst_rgba,
-            rw,
-            rh,
-            0,
-            row as isize,
-            unpadded,
-            rw,
-            1,
-            run.rgba,
-            false,
-        );
-    }
-    let out_px = pixmap.data_mut();
-    for row in 0..rh {
-        let dst_base = (ry0 + row) * surf_w + rx0;
-        let src_base = row * rw;
-        for col in 0..rw {
-            let off = (src_base + col) * 4;
-            let a = dst_rgba[off + 3];
+        composite_subpixel_glyph(&mut dst_row, cw, 1, 0, 0, unpadded, cw, 1, run.rgba, false);
+        let out_px = pixmap.data_mut();
+        for (col, &cov) in unpadded.iter().enumerate() {
+            if cov == [0, 0, 0] {
+                continue;
+            }
+            let off = col * 4;
+            let a = dst_row[off + 3];
             if a == 255 || a == 0 {
-                out_px[dst_base + col] = vello_cpu::color::PremulRgba8 {
-                    r: dst_rgba[off],
-                    g: dst_rgba[off + 1],
-                    b: dst_rgba[off + 2],
+                out_px[px_base + col] = vello_cpu::color::PremulRgba8 {
+                    r: dst_row[off],
+                    g: dst_row[off + 1],
+                    b: dst_row[off + 2],
                     a,
                 };
             } else {
                 let af = f32::from(a) / 255.0;
-                out_px[dst_base + col] = vello_cpu::color::PremulRgba8 {
-                    r: (f32::from(dst_rgba[off]) * af).round().clamp(0.0, 255.0) as u8,
-                    g: (f32::from(dst_rgba[off + 1]) * af)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                    b: (f32::from(dst_rgba[off + 2]) * af)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
+                out_px[px_base + col] = vello_cpu::color::PremulRgba8 {
+                    r: (f32::from(dst_row[off]) * af).round().clamp(0.0, 255.0) as u8,
+                    g: (f32::from(dst_row[off + 1]) * af).round().clamp(0.0, 255.0) as u8,
+                    b: (f32::from(dst_row[off + 2]) * af).round().clamp(0.0, 255.0) as u8,
                     a,
                 };
             }
@@ -542,6 +538,119 @@ mod tests {
             2,
             [0, 0, 0, 255],
             false,
+        );
+    }
+
+    #[test]
+    fn subpixel_rasterizer_strictly_respects_clip_and_skips_zero_coverage_translucent_pixels() {
+        let font_bytes = include_bytes!("../../forma-text/assets/NotoSans-Regular.ttf");
+        let font_id = 77u64;
+        let font = vello_cpu::peniko::FontData::new(
+            vello_cpu::peniko::Blob::new(std::sync::Arc::new(font_bytes.to_vec())),
+            0,
+        );
+        let run = GlyphRunData {
+            font_id,
+            font_index: 0,
+            font_size: 24.0,
+            rgba: [0, 0, 0, 255],
+            is_color: false,
+            variations: Vec::new(),
+            glyphs: vec![
+                PositionedGlyph {
+                    glyph_id: 36, // 'A'
+                    x: 8.0,
+                    y: 28.0,
+                },
+                PositionedGlyph {
+                    glyph_id: 43, // 'H'
+                    x: 24.0,
+                    y: 28.0,
+                },
+            ],
+        };
+        let bounds = Rect {
+            x: 6.0,
+            y: 8.0,
+            width: 40.0,
+            height: 24.0,
+        };
+        let clip = Rect {
+            x: 12.0,
+            y: 14.0,
+            width: 12.0,
+            height: 10.0,
+        };
+
+        // Sentinel premultiplied opaque pixel outside clip; must remain untouched on all 4 sides.
+        let mut pixmap = vello_cpu::Pixmap::new(64, 40);
+        let sentinel = vello_cpu::color::PremulRgba8 {
+            r: 201,
+            g: 211,
+            b: 221,
+            a: 255,
+        };
+        pixmap.data_mut().fill(sentinel);
+        let mut resources = vello_cpu::Resources::new();
+        assert!(rasterize_subpixel_glyph_run(
+            &mut pixmap,
+            &mut resources,
+            &font,
+            &run,
+            bounds,
+            Some(clip),
+            SubpixelOrder::Rgb,
+        ));
+        let mut modified_inside = 0usize;
+        for y in 0..40usize {
+            for x in 0..64usize {
+                let p = pixmap.data()[y * 64 + x];
+                let in_clip = (12..24).contains(&x) && (14..24).contains(&y);
+                if !in_clip {
+                    assert_eq!(
+                        p, sentinel,
+                        "pixel ({x}, {y}) outside clip was modified by subpixel rasterizer"
+                    );
+                } else if p != sentinel {
+                    modified_inside += 1;
+                }
+            }
+        }
+        assert!(
+            modified_inside > 0,
+            "expected glyph coverage inside the clip rect"
+        );
+
+        // Translucent target with a non-round-tripping premultiplied value (1, 1, 1, 2 -> 128 -> 1,
+        // vs 3, 5, 7, 17 -> rounding drift if touched): zero-coverage pixels must stay bit-exact.
+        let mut trans = vello_cpu::Pixmap::new(64, 40);
+        let drift_prone = vello_cpu::color::PremulRgba8 {
+            r: 3,
+            g: 5,
+            b: 7,
+            a: 17,
+        };
+        trans.data_mut().fill(drift_prone);
+        assert!(rasterize_subpixel_glyph_run(
+            &mut trans,
+            &mut resources,
+            &font,
+            &run,
+            bounds,
+            None,
+            SubpixelOrder::Rgb,
+        ));
+        // Far corner of `bounds` (top-left pixel of glyph bbox) has zero glyph coverage.
+        assert_eq!(
+            trans.data()[8 * 64 + 6],
+            drift_prone,
+            "zero-coverage translucent pixel inside bounds must remain bit-exact"
+        );
+        // Bottom-right corner of `bounds` (x=45, y=31) also has zero glyph coverage.
+        assert_eq!(
+            trans.data()[31 * 64 + 45],
+            drift_prone,
+            "zero-coverage translucent pixel at bounds corner must remain bit-exact"
         );
     }
 }

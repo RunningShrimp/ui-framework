@@ -86,6 +86,15 @@ const EM_POINTER_MOTION: u32 = 1 << 6;
 const EM_EXPOSURE: u32 = 1 << 15;
 const EM_STRUCTURE_NOTIFY: u32 = 1 << 17;
 const EM_FOCUS_CHANGE: u32 = 1 << 21;
+pub(crate) const EM_PROPERTY_CHANGE: u32 = 1 << 22;
+pub(crate) const WINDOW_EVENT_MASK: u32 = EM_KEY_PRESS
+    | EM_KEY_RELEASE
+    | EM_BUTTON_PRESS
+    | EM_BUTTON_RELEASE
+    | EM_POINTER_MOTION
+    | EM_EXPOSURE
+    | EM_STRUCTURE_NOTIFY
+    | EM_FOCUS_CHANGE;
 
 const GC_GRAPHICS_EXPOSURES: u32 = 0x0001_0000;
 const CONFIG_WIDTH: u16 = 0x0004;
@@ -987,14 +996,7 @@ impl X11Connection {
         let h =
             u16::try_from(height.max(1)).map_err(|_| invalid_op("window height exceeds u16"))?;
         let value_mask = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_EVENT_MASK;
-        let event_mask = EM_KEY_PRESS
-            | EM_KEY_RELEASE
-            | EM_BUTTON_PRESS
-            | EM_BUTTON_RELEASE
-            | EM_POINTER_MOTION
-            | EM_EXPOSURE
-            | EM_STRUCTURE_NOTIFY
-            | EM_FOCUS_CHANGE;
+        let event_mask = WINDOW_EVENT_MASK;
         let mut req = Vec::with_capacity(44);
         req.push(1); // CreateWindow
         req.push(self.setup.visual.root_depth);
@@ -1122,6 +1124,21 @@ impl X11Connection {
         req[4..8].copy_from_slice(&wid.to_le_bytes());
         req[8..12].copy_from_slice(&CW_CURSOR.to_le_bytes());
         req[12..16].copy_from_slice(&cid.to_le_bytes());
+        let _ = self.send_request(&req)?;
+        Ok(())
+    }
+
+    pub(crate) fn change_window_event_mask(
+        &mut self,
+        wid: u32,
+        event_mask: u32,
+    ) -> Result<(), FormaError> {
+        let mut req = [0u8; 16];
+        req[0] = OP_CHANGE_WINDOW_ATTRIBUTES;
+        req[2..4].copy_from_slice(&4u16.to_le_bytes());
+        req[4..8].copy_from_slice(&wid.to_le_bytes());
+        req[8..12].copy_from_slice(&CW_EVENT_MASK.to_le_bytes());
+        req[12..16].copy_from_slice(&event_mask.to_le_bytes());
         let _ = self.send_request(&req)?;
         Ok(())
     }
@@ -1379,36 +1396,6 @@ impl X11Connection {
         let dst_x = i16::from_le_bytes([reply[16], reply[17]]);
         let dst_y = i16::from_le_bytes([reply[18], reply[19]]);
         Ok((child, dst_x, dst_y))
-    }
-
-    /// X11 `QueryTree` (opcode 15): returns `(root, parent, children)`.
-    pub(crate) fn query_tree(&mut self, window: u32) -> Result<(u32, u32, Vec<u32>), FormaError> {
-        let mut req = Vec::with_capacity(8);
-        req.extend_from_slice(&[15, 0]);
-        req.extend_from_slice(&2u16.to_le_bytes());
-        req.extend_from_slice(&window.to_le_bytes());
-        let seq = self.send_request(&req)?;
-        let reply = self.read_reply_deadline(seq, Instant::now() + IO_TIMEOUT)?;
-        if reply.len() < 32 {
-            return Err(invalid_op("short X11 QueryTree reply"));
-        }
-        let root = u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]);
-        let parent = u32::from_le_bytes([reply[12], reply[13], reply[14], reply[15]]);
-        let count = usize::from(u16::from_le_bytes([reply[16], reply[17]]));
-        let mut children = Vec::with_capacity(count.min(4096));
-        for i in 0..count {
-            let off = 32 + i * 4;
-            if off + 4 > reply.len() {
-                break;
-            }
-            children.push(u32::from_le_bytes([
-                reply[off],
-                reply[off + 1],
-                reply[off + 2],
-                reply[off + 3],
-            ]));
-        }
-        Ok((root, parent, children))
     }
 
     pub(crate) fn get_keyboard_mapping(&mut self) -> Result<BTreeMap<u8, u32>, FormaError> {

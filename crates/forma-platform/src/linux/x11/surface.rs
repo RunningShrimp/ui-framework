@@ -1299,7 +1299,7 @@ impl X11Surface {
                 let ry = i16::from_le_bytes([pkt[22], pkt[23]]);
                 let ex = i16::from_le_bytes([pkt[24], pkt[25]]);
                 let ey = i16::from_le_bytes([pkt[26], pkt[27]]);
-                if self.xdnd_source.is_active() {
+                if self.xdnd_source.is_active() && !self.xdnd_source.is_drop_sent() {
                     let root = self.conn.setup.root_window;
                     let _ = self.xdnd_source.on_motion_notify(
                         &mut self.conn,
@@ -1354,6 +1354,7 @@ impl X11Surface {
             EV_SELECTION_CLEAR => {
                 let sel = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                 self.clipboard.on_selection_clear(sel, self.clip_atoms);
+                let _ = self.xdnd_source.on_selection_clear(sel, self.xdnd_atoms);
             }
             28 => {
                 // PropertyNotify (EV_PROPERTY_NOTIFY) drives outbound INCR chunks.
@@ -2117,27 +2118,19 @@ impl crate::shell::OsShell for X11Surface {
             .get(&window)
             .map_or((0, 0), |e| e.last_root_pointer);
         let root_win = self.conn.setup.root_window;
-        let Some((target_wid, proxy_wid, target_ver)) = XdndSourceState::discover_target_window(
+        let target = XdndSourceState::discover_target_window(
             &mut self.conn,
             self.xdnd_atoms,
             root_win,
             source_wid,
             root_xy.0,
             root_xy.1,
-        )?
-        else {
-            return Err(capability_denied(
-                "drag_drop",
-                "no XdndAware target window under pointer",
-            ));
-        };
+        )?;
         self.xdnd_source.begin_drag(
             &mut self.conn,
             self.xdnd_atoms,
             source_wid,
-            target_wid,
-            proxy_wid,
-            target_ver,
+            target,
             payload,
             root_xy,
             time,

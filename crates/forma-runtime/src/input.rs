@@ -333,6 +333,20 @@ impl GestureArena {
         }
     }
 
+    /// Snapshot all gesture bindings registered on `node` for transactional rollback.
+    pub(crate) fn snapshot_bindings(&self, node: NodeId) -> Vec<GestureBinding> {
+        self.bindings.get(node).cloned().unwrap_or_default()
+    }
+
+    /// Restore gesture bindings on `node` from a rollback snapshot.
+    pub(crate) fn restore_bindings(&mut self, node: NodeId, bindings: Vec<GestureBinding>) {
+        if bindings.is_empty() {
+            self.bindings.remove(node);
+        } else {
+            self.bindings.insert(node, bindings);
+        }
+    }
+
     /// 原子卸载节点的所有手势绑定、点击历史与进行中指针跟踪。
     pub fn remove_node(&mut self, node: NodeId) {
         self.bindings.remove(node);

@@ -1465,30 +1465,98 @@ impl FrameEngine {
         self.editor.clear_selection(node);
         self.scene.mark_geometry_dirty();
     }
+    /// Capture an engine-wide checkpoint covering overlays, focus traps, AX (roles, names,
+    /// states, live regions, relations, agent actions, selection, focus), command handlers, and
+    /// shortcuts before a rollback-safe `.fuic` batch executes.
+    pub(crate) fn capture_rollback_checkpoint(&self) -> super::EngineRollbackCheckpoint {
+        let mut trapped_overlay_nodes = Vec::new();
+        self.trapped_overlay_nodes
+            .for_each(|node, ()| trapped_overlay_nodes.push(node));
+        let mut command_handlers = Vec::new();
+        self.command_handlers
+            .for_each(|node, list| command_handlers.push((node, list.clone())));
+        super::EngineRollbackCheckpoint {
+            overlay_stack: self.overlay_stack.clone(),
+            trapped_overlay_nodes,
+            focus_trap_stack: self.focus_trap_stack.clone(),
+            ax: self.ax.clone(),
+            command_handlers,
+            shortcut_bindings: self.shortcut_bindings.clone(),
+            triggered_shortcuts: self.triggered_shortcuts.clone(),
+        }
+    }
+
+    /// Restore an [`EngineRollbackCheckpoint`](super::EngineRollbackCheckpoint) on rollback.
+    pub(crate) fn restore_rollback_checkpoint(&mut self, cp: super::EngineRollbackCheckpoint) {
+        self.overlay_stack = cp.overlay_stack;
+        self.trapped_overlay_nodes = NodeTable::new();
+        for node in cp.trapped_overlay_nodes {
+            self.trapped_overlay_nodes.insert(node, ());
+        }
+        self.focus_trap_stack = cp.focus_trap_stack;
+        self.ax = cp.ax;
+        self.command_handlers = NodeTable::new();
+        for (node, list) in cp.command_handlers {
+            self.command_handlers.insert(node, list);
+        }
+        self.shortcut_bindings = cp.shortcut_bindings;
+        self.triggered_shortcuts = cp.triggered_shortcuts;
+        self.scene.mark_structure_dirty();
+    }
+
+    /// Re-attach `node` at a previously recorded `(parent, child_index)` on rollback.
+    pub(crate) fn reinsert_node(&mut self, node: NodeId, parent_pos: Option<(NodeId, usize)>) {
+        if self.scene.tree.flags(node).is_err() {
+            return;
+        }
+        if self.node_parent_pos(node) == parent_pos {
+            return;
+        }
+        match parent_pos {
+            Some((parent, idx)) => {
+                let _ = self.scene.tree.insert_child(
+                    parent,
+                    node,
+                    InsertPos::At(u32::try_from(idx).unwrap_or(u32::MAX)),
+                );
+            }
+            None => {
+                let _ = self.scene.tree.detach(node);
+            }
+        }
+        self.scene.mark_structure_dirty();
+    }
+
+    /// Query a node's current `(parent, child_index)` for transactional detach/re-attach undo.
+    pub(crate) fn node_parent_pos(&self, node: NodeId) -> Option<(NodeId, usize)> {
+        let parent = self.scene.tree.parent(node).ok().flatten()?;
+        let children = self.scene.tree.children(parent).ok()?;
+        let idx = children.iter().position(|&c| c == node)?;
+        Some((parent, idx))
+    }
+
+    /// Detach any pre-existing children reparented under `created_nodes` before unmounting
+    /// `created_nodes`, preventing recursive destruction of live pre-reload nodes on rollback.
+    pub(crate) fn detach_non_created_children_before_unmount(&mut self, created_nodes: &[NodeId]) {
+        for &parent in created_nodes {
+            let Ok(children) = self.scene.tree.children(parent) else {
+                continue;
+            };
+            for child in children {
+                if !created_nodes.contains(&child) {
+                    let _ = self.scene.tree.detach(child);
+                }
+            }
+        }
+    }
+
     /// Capture a restorable per-node snapshot before a rollback-safe `.fuic` batch mutates `node`.
     pub(crate) fn snapshot_node_for_rollback(
         &self,
         node: NodeId,
     ) -> Option<super::NodeUndoSnapshot> {
         self.scene.tree.flags(node).ok()?;
-        let parent_pos = self
-            .scene
-            .tree
-            .parent(node)
-            .ok()
-            .flatten()
-            .and_then(|parent| {
-                let children = self.scene.tree.children(parent).ok()?;
-                let idx = children.iter().position(|&c| c == node)?;
-                Some((parent, idx))
-            });
-        let ax = self.ax.role(node).ok().map(|role| {
-            (
-                role,
-                self.ax.name(node).unwrap_or_default(),
-                self.ax.states(node).unwrap_or_default(),
-            )
-        });
+        let parent_pos = self.node_parent_pos(node);
         Some(super::NodeUndoSnapshot {
             style: self.scene.styles.get(node).cloned(),
             leaf_text: self.scene.leaf_texts.get(node).cloned(),
@@ -1500,20 +1568,25 @@ impl FrameEngine {
             ink_color: self.visual.ink_colors.get(node).copied(),
             ink_color_role: self.visual.ink_color_roles.get(node).copied(),
             surface_role: self.visual.surface_roles.get(node).copied(),
+            surface_material: self.visual.surface_materials.get(node).copied(),
             border: self.visual.borders.get(node).copied(),
             border_role: self.visual.border_roles.get(node).copied(),
             corner_radii: self.visual.corner_radii.get(node).copied(),
             shadow: self.visual.shadows.get(node).copied(),
+            custom_paint: self.visual.custom_paint.get(node).cloned(),
             opacity: self.visual.opacity.get(node).copied(),
             cursor: self.cursors.get(node).copied(),
             focusable: self.focusables.get(node).copied(),
             focus_order: self.focus_orders.get(node).copied(),
-            ax,
+            transitions: self.node_transitions.get(node).cloned(),
+            when_state: self.when_states.get(node).cloned(),
+            scroll_offset: self.motion.scroll.get(node).copied(),
+            gestures: self.input.arena.snapshot_bindings(node),
             parent_pos,
         })
     }
 
-    /// Restore a previously captured [`NodeUndoSnapshot`] on transactional rollback.
+    /// Restore a previously captured [`NodeUndoSnapshot`](super::NodeUndoSnapshot) on rollback.
     pub(crate) fn restore_node_from_rollback(
         &mut self,
         node: NodeId,
@@ -1522,166 +1595,43 @@ impl FrameEngine {
         if self.scene.tree.flags(node).is_err() {
             return;
         }
-        match snap.style {
-            Some(s) => {
-                self.scene.styles.insert(node, s);
-            }
-            None => {
-                self.scene.styles.remove(node);
-            }
+        macro_rules! restore_opt {
+            ($table:expr, $val:expr) => {
+                match $val {
+                    Some(v) => {
+                        $table.insert(node, v);
+                    }
+                    None => {
+                        $table.remove(node);
+                    }
+                }
+            };
         }
-        match snap.leaf_text {
-            Some(t) => {
-                self.scene.leaf_texts.insert(node, t);
-            }
-            None => {
-                self.scene.leaf_texts.remove(node);
-            }
-        }
-        match snap.action_intent {
-            Some(v) => {
-                self.scene.action_intents.insert(node, v);
-            }
-            None => {
-                self.scene.action_intents.remove(node);
-            }
-        }
-        match snap.z_index {
-            Some(v) => {
-                self.scene.z_indices.insert(node, v);
-            }
-            None => {
-                self.scene.z_indices.remove(node);
-            }
-        }
-        match snap.content_clamp {
-            Some(v) => {
-                self.scene.content_clamps.insert(node, v);
-            }
-            None => {
-                self.scene.content_clamps.remove(node);
-            }
-        }
-        match snap.color {
-            Some(v) => {
-                self.visual.colors.insert(node, v);
-            }
-            None => {
-                self.visual.colors.remove(node);
-            }
-        }
-        match snap.color_role {
-            Some(v) => {
-                self.visual.color_roles.insert(node, v);
-            }
-            None => {
-                self.visual.color_roles.remove(node);
-            }
-        }
-        match snap.ink_color {
-            Some(v) => {
-                self.visual.ink_colors.insert(node, v);
-            }
-            None => {
-                self.visual.ink_colors.remove(node);
-            }
-        }
-        match snap.ink_color_role {
-            Some(v) => {
-                self.visual.ink_color_roles.insert(node, v);
-            }
-            None => {
-                self.visual.ink_color_roles.remove(node);
-            }
-        }
-        match snap.surface_role {
-            Some(v) => {
-                self.visual.surface_roles.insert(node, v);
-            }
-            None => {
-                self.visual.surface_roles.remove(node);
-            }
-        }
-        match snap.border {
-            Some(v) => {
-                self.visual.borders.insert(node, v);
-            }
-            None => {
-                self.visual.borders.remove(node);
-            }
-        }
-        match snap.border_role {
-            Some(v) => {
-                self.visual.border_roles.insert(node, v);
-            }
-            None => {
-                self.visual.border_roles.remove(node);
-            }
-        }
-        match snap.corner_radii {
-            Some(v) => {
-                self.visual.corner_radii.insert(node, v);
-            }
-            None => {
-                self.visual.corner_radii.remove(node);
-            }
-        }
-        match snap.shadow {
-            Some(v) => {
-                self.visual.shadows.insert(node, v);
-            }
-            None => {
-                self.visual.shadows.remove(node);
-            }
-        }
-        match snap.opacity {
-            Some(v) => {
-                self.visual.opacity.insert(node, v);
-            }
-            None => {
-                self.visual.opacity.remove(node);
-            }
-        }
-        match snap.cursor {
-            Some(v) => {
-                self.cursors.insert(node, v);
-            }
-            None => {
-                self.cursors.remove(node);
-            }
-        }
-        match snap.focusable {
-            Some(v) => {
-                self.focusables.insert(node, v);
-            }
-            None => {
-                self.focusables.remove(node);
-            }
-        }
-        match snap.focus_order {
-            Some(v) => {
-                self.focus_orders.insert(node, v);
-            }
-            None => {
-                self.focus_orders.remove(node);
-            }
-        }
-        match snap.ax {
-            Some((role, name, states)) => {
-                let _ = self.ax.register(node, role, name);
-                let _ = self.ax.update_states(node, states);
-            }
-            None => {
-                let _ = self.ax.unregister(node);
-            }
-        }
-        if let Some((parent, idx)) = snap.parent_pos {
-            let _ = self.scene.tree.insert_child(
-                parent,
-                node,
-                InsertPos::At(u32::try_from(idx).unwrap_or(u32::MAX)),
-            );
-        }
+        restore_opt!(self.scene.styles, snap.style);
+        restore_opt!(self.scene.leaf_texts, snap.leaf_text);
+        restore_opt!(self.scene.action_intents, snap.action_intent);
+        restore_opt!(self.scene.z_indices, snap.z_index);
+        restore_opt!(self.scene.content_clamps, snap.content_clamp);
+        restore_opt!(self.visual.colors, snap.color);
+        restore_opt!(self.visual.color_roles, snap.color_role);
+        restore_opt!(self.visual.ink_colors, snap.ink_color);
+        restore_opt!(self.visual.ink_color_roles, snap.ink_color_role);
+        restore_opt!(self.visual.surface_roles, snap.surface_role);
+        restore_opt!(self.visual.surface_materials, snap.surface_material);
+        restore_opt!(self.visual.borders, snap.border);
+        restore_opt!(self.visual.border_roles, snap.border_role);
+        restore_opt!(self.visual.corner_radii, snap.corner_radii);
+        restore_opt!(self.visual.shadows, snap.shadow);
+        restore_opt!(self.visual.custom_paint, snap.custom_paint);
+        restore_opt!(self.visual.opacity, snap.opacity);
+        restore_opt!(self.cursors, snap.cursor);
+        restore_opt!(self.focusables, snap.focusable);
+        restore_opt!(self.focus_orders, snap.focus_order);
+        restore_opt!(self.node_transitions, snap.transitions);
+        restore_opt!(self.when_states, snap.when_state);
+        restore_opt!(self.motion.scroll, snap.scroll_offset);
+        self.input.arena.restore_bindings(node, snap.gestures);
+        self.reinsert_node(node, snap.parent_pos);
         self.scene.mark_structure_dirty();
     }
 

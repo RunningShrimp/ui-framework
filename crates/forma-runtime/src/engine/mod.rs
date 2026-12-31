@@ -649,16 +649,32 @@ pub(crate) struct NodeUndoSnapshot {
     ink_color: Option<[u8; 4]>,
     ink_color_role: Option<ColorRole>,
     surface_role: Option<SurfaceRole>,
+    surface_material: Option<forma_kernel::ResolvedMaterial>,
     border: Option<forma_kernel::Stroke>,
     border_role: Option<ColorRole>,
     corner_radii: Option<[f32; 4]>,
     shadow: Option<forma_design::BoxShadowSpec>,
+    custom_paint: Option<crate::paint::CustomPaint>,
     opacity: Option<f32>,
     cursor: Option<CursorKind>,
     focusable: Option<bool>,
     focus_order: Option<i16>,
-    ax: Option<(forma_kernel::Role, String, forma_kernel::AxStates)>,
-    parent_pos: Option<(NodeId, usize)>,
+    transitions: Option<Vec<ModifierTransition>>,
+    when_state: Option<Vec<(VisualStateSelector, Vec<ModifierOp>)>>,
+    scroll_offset: Option<f32>,
+    gestures: Vec<crate::input::GestureBinding>,
+    pub(crate) parent_pos: Option<(NodeId, usize)>,
+}
+
+/// Engine-wide checkpoint for transactional `.fuic` hot-reload rollback.
+pub(crate) struct EngineRollbackCheckpoint {
+    overlay_stack: Vec<OverlayEntry>,
+    trapped_overlay_nodes: Vec<NodeId>,
+    focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
+    ax: AccessibilityTree,
+    command_handlers: Vec<(NodeId, Vec<CommandId>)>,
+    shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
+    triggered_shortcuts: Vec<CommandId>,
 }
 
 /// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。

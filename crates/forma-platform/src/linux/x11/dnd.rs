@@ -460,6 +460,7 @@ pub(crate) struct XdndSourceState {
     encoded: Option<EncodedX11Selection>,
     offered_atoms: Vec<u32>,
     accepted: bool,
+    drop_sent: bool,
     pending_incr: Option<PendingXdndIncr>,
 }
 
@@ -473,6 +474,7 @@ impl XdndSourceState {
             encoded: None,
             offered_atoms: Vec::new(),
             accepted: false,
+            drop_sent: false,
             pending_incr: None,
         }
     }
@@ -481,8 +483,21 @@ impl XdndSourceState {
         self.source_window.is_some()
     }
 
-    /// Walk `TranslateCoordinates` downward from `root_win` (falling back to `QueryTree` if a
-    /// server returns no direct child) and resolve `(target_wid, proxy_wid, min(version, 5))`.
+    pub(crate) const fn is_drop_sent(&self) -> bool {
+        self.drop_sent
+    }
+
+    pub(crate) fn on_selection_clear(&mut self, selection: u32, atoms: XdndAtoms) -> bool {
+        if selection == atoms.selection && self.source_window.is_some() {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Walk `TranslateCoordinates` downward from `root_win` under `(root_x, root_y)` and
+    /// resolve `(target_wid, proxy_wid, min(version, 5))`.
     pub(crate) fn discover_target_window(
         conn: &mut X11Connection,
         atoms: XdndAtoms,
@@ -509,15 +524,6 @@ impl XdndSourceState {
             cur = child;
         }
         let _ = (cur_x, cur_y);
-        if candidates.is_empty()
-            && let Ok((_, _, children)) = conn.query_tree(root_win)
-        {
-            for child in children.into_iter().rev() {
-                if child != 0 && child != source_wid {
-                    candidates.push(child);
-                }
-            }
-        }
         for wid in candidates.into_iter().rev() {
             if let Some((proxy_wid, ver)) = Self::query_xdnd_aware(conn, atoms, wid)? {
                 return Ok(Some((wid, proxy_wid, ver)));
@@ -587,9 +593,7 @@ impl XdndSourceState {
         conn: &mut X11Connection,
         atoms: XdndAtoms,
         source_wid: u32,
-        target_wid: u32,
-        proxy_wid: u32,
-        target_ver: u32,
+        target: Option<(u32, u32, u32)>,
         payload: &ClipboardPayload,
         root_xy: (i16, i16),
         time: u32,
@@ -629,20 +633,26 @@ impl XdndSourceState {
                 MAX_XDND_SINGLE_SHOT_BYTES,
             )?;
         }
-        let ver = target_ver.clamp(1, XDND_VERSION);
         self.source_window = Some(source_wid);
-        self.target_window = Some(target_wid);
-        self.proxy_window = Some(proxy_wid);
-        self.target_version = ver;
         self.encoded = Some(encoded);
         self.offered_atoms = offered;
         self.accepted = false;
+        self.drop_sent = false;
         self.pending_incr = None;
-
-        self.send_enter(conn, atoms, source_wid, target_wid, proxy_wid, ver)?;
-        self.send_position(
-            conn, atoms, source_wid, target_wid, proxy_wid, root_xy, time,
-        )?;
+        if let Some((target_wid, proxy_wid, target_ver)) = target {
+            let ver = target_ver.clamp(1, XDND_VERSION);
+            self.target_window = Some(target_wid);
+            self.proxy_window = Some(proxy_wid);
+            self.target_version = ver;
+            self.send_enter(conn, atoms, source_wid, target_wid, proxy_wid, ver)?;
+            self.send_position(
+                conn, atoms, source_wid, target_wid, proxy_wid, root_xy, time,
+            )?;
+        } else {
+            self.target_window = None;
+            self.proxy_window = None;
+            self.target_version = 0;
+        }
         Ok(())
     }
 
@@ -655,6 +665,9 @@ impl XdndSourceState {
         root_y: i16,
         time: u32,
     ) -> Result<(), FormaError> {
+        if self.drop_sent {
+            return Ok(());
+        }
         let Some(source_wid) = self.source_window else {
             return Ok(());
         };
@@ -731,6 +744,7 @@ impl XdndSourceState {
             ev[12..16].copy_from_slice(&source_wid.to_le_bytes());
             ev[20..24].copy_from_slice(&time.to_le_bytes());
             conn.send_event(proxy_wid, 0, &ev)?;
+            self.drop_sent = true;
         } else {
             self.send_leave(conn, atoms, source_wid, target_wid, proxy_wid)?;
             self.clear();
@@ -805,6 +819,14 @@ impl XdndSourceState {
                     )?;
                 } else {
                     // Initiate X11 INCR protocol for payloads above single-shot bound.
+                    // Select PropertyChangeMask on requestor before SelectionNotify so the server
+                    // delivers PropertyNotify(PropertyDelete) to advance subsequent chunks.
+                    let event_mask = if Some(requestor) == self.source_window {
+                        super::wire::WINDOW_EVENT_MASK | super::wire::EM_PROPERTY_CHANGE
+                    } else {
+                        super::wire::EM_PROPERTY_CHANGE
+                    };
+                    conn.change_window_event_mask(requestor, event_mask)?;
                     let size_bytes = (bytes.len() as u32).to_le_bytes();
                     conn.change_property(requestor, reply_prop, atoms.incr, 32, &size_bytes)?;
                     self.pending_incr = Some(PendingXdndIncr {
@@ -875,6 +897,7 @@ impl XdndSourceState {
         self.encoded = None;
         self.offered_atoms.clear();
         self.accepted = false;
+        self.drop_sent = false;
         self.pending_incr = None;
     }
 

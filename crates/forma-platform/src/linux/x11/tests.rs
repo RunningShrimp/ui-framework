@@ -58,6 +58,9 @@ struct MockState {
     xdnd_finished_sent: bool,
     xdnd_finished_count: usize,
     sent_xdnd_messages: Vec<String>,
+    change_window_attrs: Vec<(u32, u32, u32)>,
+    xdnd_wire_order: Vec<String>,
+    query_tree_called: bool,
     selection_owner_time: u32,
     destroyed_windows: Vec<u32>,
     freed_gcs: Vec<u32>,
@@ -86,6 +89,8 @@ struct MockXi2Config {
     increment_zero: bool,
 }
 
+type TranslateCoordsFn = Arc<dyn Fn(u32, i16, i16) -> u32 + Send + Sync>;
+
 #[derive(Clone)]
 struct MockConfig {
     expect_cookie: Option<Vec<u8>>,
@@ -103,6 +108,8 @@ struct MockConfig {
     forward_selection_request: bool,
     drop_incr_target: Option<String>,
     fail_grab_key_on_nth: Option<usize>,
+    translate_coords: Option<TranslateCoordsFn>,
+    window_props: BTreeMap<(u32, String), (u32, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -406,6 +413,21 @@ impl MockX11Server {
                         let h = u16::from_le_bytes(payload[14..16].try_into().unwrap());
                         st.lock().unwrap().created_windows.push((wid, w, h));
                     }
+                    2 => {
+                        // ChangeWindowAttributes
+                        let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let mask = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                        let val = if payload.len() >= 12 {
+                            u32::from_le_bytes(payload[8..12].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let mut guard = st.lock().unwrap();
+                        guard.change_window_attrs.push((wid, mask, val));
+                        if (mask & 0x0800) != 0 {
+                            guard.xdnd_wire_order.push(format!("CWA:{wid}:{val:#x}"));
+                        }
+                    }
                     4 => {
                         let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                         st.lock().unwrap().destroyed_windows.push(wid);
@@ -461,12 +483,14 @@ impl MockX11Server {
                         // ChangeProperty
                         let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                         let prop = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                        let prop_type = u32::from_le_bytes(payload[8..12].try_into().unwrap());
                         let format = payload[12];
                         let units =
                             u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
                         let byte_len = units * (usize::from(format) / 8);
                         let data = payload[20..20 + byte_len].to_vec();
                         let prop_name = atom_names.get(&prop).cloned().unwrap_or_default();
+                        let type_name = atom_names.get(&prop_type).cloned().unwrap_or_default();
                         let mut guard = st.lock().unwrap();
                         if prop_name == "FORMA_CLIPBOARD" || prop_name == "CLIP_REPLY" {
                             if data0 == 2 {
@@ -475,6 +499,11 @@ impl MockX11Server {
                                 guard.clipboard_bytes = data.clone();
                             }
                         }
+                        if type_name == "INCR" {
+                            guard
+                                .xdnd_wire_order
+                                .push(format!("INCR:{wid}:{prop_name}"));
+                        }
                         guard
                             .change_property_modes
                             .push((prop_name.clone(), data0, data.len()));
@@ -482,6 +511,7 @@ impl MockX11Server {
                     }
                     20 => {
                         // GetProperty
+                        let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                         let prop = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                         let long_offset = u32::from_le_bytes(payload[12..16].try_into().unwrap());
                         let prop_name = atom_names.get(&prop).cloned().unwrap_or_default();
@@ -492,7 +522,11 @@ impl MockX11Server {
                                 *guard.get("INCR").unwrap_or(&200),
                             )
                         };
-                        let (val_type, bytes_after, data) = if prop_name == "INCR" {
+                        let (val_type, bytes_after, data) = if let Some((ty, bytes)) =
+                            cfg.window_props.get(&(wid, prop_name.clone()))
+                        {
+                            (*ty, 0u32, bytes.clone())
+                        } else if prop_name == "INCR" {
                             (incr_atom, 0u32, vec![0u8; 4])
                         } else {
                             match &cfg.get_property_mode {
@@ -526,13 +560,18 @@ impl MockX11Server {
                         let padded_len = data.len() + pad4(data.len());
                         let mut rep = vec![0u8; 32 + padded_len];
                         rep[0] = 1;
-                        rep[1] = if val_type == incr_atom { 32 } else { 8 };
+                        let format = if val_type == incr_atom || val_type == 4 || val_type == 33 {
+                            32
+                        } else {
+                            8
+                        };
+                        rep[1] = format;
                         rep[2..4].copy_from_slice(&seq.to_le_bytes());
                         rep[4..8].copy_from_slice(&((padded_len / 4) as u32).to_le_bytes());
                         rep[8..12].copy_from_slice(&val_type.to_le_bytes());
                         rep[12..16].copy_from_slice(&bytes_after.to_le_bytes());
-                        let units = if val_type == incr_atom {
-                            1u32
+                        let units = if format == 32 {
+                            (data.len() / 4) as u32
                         } else {
                             data.len() as u32
                         };
@@ -593,7 +632,10 @@ impl MockX11Server {
                         let ev = &payload[8..40];
                         let code = ev[0] & 0x7F;
                         if code == 31 {
-                            st.lock().unwrap().selection_notify_sent = true;
+                            let mut guard = st.lock().unwrap();
+                            guard.selection_notify_sent = true;
+                            guard.xdnd_wire_order.push("SelectionNotify".to_owned());
+                            drop(guard);
                             if cfg.forward_selection_request {
                                 let _ = stream.write_all(ev);
                             }
@@ -631,6 +673,36 @@ impl MockX11Server {
                     }
                     34 => {
                         st.lock().unwrap().recorded_opcodes.push(34);
+                    }
+                    15 => {
+                        // QueryTree (only recorded to verify discover_target_window does not fall back to it).
+                        st.lock().unwrap().query_tree_called = true;
+                        let mut rep = [0u8; 36];
+                        rep[0] = 1;
+                        rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                        rep[4..8].copy_from_slice(&1u32.to_le_bytes());
+                        rep[8..12].copy_from_slice(&1u32.to_le_bytes());
+                        rep[16..18].copy_from_slice(&1u16.to_le_bytes());
+                        rep[32..36].copy_from_slice(&0x9999u32.to_le_bytes());
+                        let _ = stream.write_all(&rep);
+                    }
+                    40 => {
+                        // TranslateCoordinates
+                        let dst_win = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                        let src_x = i16::from_le_bytes(payload[8..10].try_into().unwrap());
+                        let src_y = i16::from_le_bytes(payload[10..12].try_into().unwrap());
+                        let child = cfg
+                            .translate_coords
+                            .as_ref()
+                            .map_or(0, |f| f(dst_win, src_x, src_y));
+                        let mut rep = [0u8; 32];
+                        rep[0] = 1;
+                        rep[1] = 1;
+                        rep[2..4].copy_from_slice(&seq.to_le_bytes());
+                        rep[12..16].copy_from_slice(&child.to_le_bytes());
+                        rep[16..18].copy_from_slice(&src_x.to_le_bytes());
+                        rep[18..20].copy_from_slice(&src_y.to_le_bytes());
+                        let _ = stream.write_all(&rep);
                     }
                     43 => {
                         // GetInputFocus (sync barrier)
@@ -717,6 +789,21 @@ impl MockX11Server {
                                 rep[8..12].copy_from_slice(&1u32.to_le_bytes());
                                 rep[12..16].copy_from_slice(&5u32.to_le_bytes());
                                 let _ = stream.write_all(&rep);
+                            }
+                            2 => {
+                                // ChangeWindowAttributes
+                                let wid = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                                let mask = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                                let val = if payload.len() >= 12 {
+                                    u32::from_le_bytes(payload[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let mut guard = st.lock().unwrap();
+                                guard.change_window_attrs.push((wid, mask, val));
+                                if (mask & 0x0800) != 0 {
+                                    guard.xdnd_wire_order.push(format!("CWA:{wid}:{val:#x}"));
+                                }
                             }
                             4 => {
                                 // SelectInput (void request)
@@ -1000,6 +1087,8 @@ fn default_mock_config() -> MockConfig {
         forward_selection_request: false,
         drop_incr_target: None,
         fail_grab_key_on_nth: None,
+        translate_coords: None,
+        window_props: BTreeMap::new(),
     }
 }
 
@@ -3186,9 +3275,7 @@ fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_
             &mut conn,
             atoms,
             src_wid,
-            dst_wid,
-            dst_wid,
-            5,
+            Some((dst_wid, dst_wid, 5)),
             &ClipboardPayload::default(),
             (10, 20),
             1234,
@@ -3202,9 +3289,7 @@ fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_
             &mut conn,
             atoms,
             src_wid,
-            dst_wid,
-            dst_wid,
-            5,
+            Some((dst_wid, dst_wid, 5)),
             &payload,
             (10, 20),
             0,
@@ -3217,9 +3302,7 @@ fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_
         &mut conn,
         atoms,
         src_wid,
-        dst_wid,
-        dst_wid,
-        9, // clamped to Xdnd v5
+        Some((dst_wid, dst_wid, 9)), // clamped to Xdnd v5
         &payload,
         (10, 20),
         1234,
@@ -3263,9 +3346,7 @@ fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_
         &mut conn,
         atoms,
         src_wid,
-        dst_wid,
-        dst_wid,
-        5,
+        Some((dst_wid, dst_wid, 5)),
         &payload,
         (10, 20),
         2000,
@@ -3291,4 +3372,184 @@ fn x11_xdnd_source_negotiates_enter_position_status_drop_selection_finished_and_
         state.selection_owner_time, 2000,
         "SetSelectionOwner must pass non-CurrentTime timestamp"
     );
+}
+
+#[test]
+fn x11_xdnd_source_incr_sets_property_change_mask_discovers_proxy_handles_self_drag_and_clears_selection()
+ {
+    use super::dnd::{XdndAtoms, XdndSourceState};
+    use super::wire::{
+        ATOM_ATOM, ATOM_NONE, ATOM_WINDOW, EM_PROPERTY_CHANGE, EV_CLIENT_MESSAGE,
+        EV_SELECTION_REQUEST, X11Connection,
+    };
+    use forma_kernel::ClipboardPayload;
+
+    let root_win = 1u32;
+    let src_wid = 0x1001u32;
+    let target_wid = 0x3001u32;
+    let proxy_wid = 0x4001u32;
+    let mut cfg = default_mock_config();
+    cfg.translate_coords = Some(Arc::new(move |dst_win, rx, ry| {
+        if dst_win == root_win && (40..100).contains(&rx) && (40..100).contains(&ry) {
+            target_wid
+        } else if dst_win == root_win && (0..20).contains(&rx) && (0..20).contains(&ry) {
+            src_wid
+        } else {
+            0
+        }
+    }));
+    cfg.window_props.insert(
+        (target_wid, "XdndProxy".to_owned()),
+        (ATOM_WINDOW, proxy_wid.to_le_bytes().to_vec()),
+    );
+    cfg.window_props.insert(
+        (proxy_wid, "XdndProxy".to_owned()),
+        (ATOM_WINDOW, proxy_wid.to_le_bytes().to_vec()),
+    );
+    cfg.window_props.insert(
+        (proxy_wid, "XdndAware".to_owned()),
+        (ATOM_ATOM, 7u32.to_le_bytes().to_vec()),
+    );
+
+    let server = MockX11Server::start(cfg);
+    let target = parse_display_target(&server.socket_path).unwrap();
+    let mut conn = X11Connection::connect(&target, Some(&server.xauth_path)).unwrap();
+    let incr = conn.intern_atom("INCR").unwrap();
+    let atoms = XdndAtoms::intern(&mut conn, incr).unwrap();
+    let prop_atom = conn.intern_atom("XDND_INCR_PROP").unwrap();
+
+    // 1. Over bare root returns None without falling back to QueryTree.
+    assert_eq!(
+        XdndSourceState::discover_target_window(&mut conn, atoms, root_win, src_wid, 900, 900)
+            .unwrap(),
+        None
+    );
+    // 2. Over source window returns None.
+    assert_eq!(
+        XdndSourceState::discover_target_window(&mut conn, atoms, root_win, src_wid, 10, 10)
+            .unwrap(),
+        None
+    );
+    // 3. Over target window resolves self-verified XdndProxy and clamps version to 5.
+    assert_eq!(
+        XdndSourceState::discover_target_window(&mut conn, atoms, root_win, src_wid, 50, 60)
+            .unwrap(),
+        Some((target_wid, proxy_wid, 5))
+    );
+
+    // 4. Drag starting over source_wid (target = None) activates tracking and waits for MotionNotify.
+    let big_text: String = "X".repeat(300_000);
+    let big_payload = ClipboardPayload::from_plain_text(big_text.clone());
+    let mut src = XdndSourceState::new();
+    src.begin_drag(
+        &mut conn,
+        atoms,
+        src_wid,
+        None,
+        &big_payload,
+        (10, 10),
+        5000,
+    )
+    .unwrap();
+    assert!(src.is_active());
+    assert!(!src.is_drop_sent());
+
+    // MotionNotify entering target emits XdndEnter + XdndPosition.
+    src.on_motion_notify(&mut conn, atoms, root_win, 50, 60, 5001)
+        .unwrap();
+
+    // Accept and drop; post-drop MotionNotify must be suppressed.
+    let mut status = [0u8; 32];
+    status[0] = EV_CLIENT_MESSAGE;
+    status[1] = 32;
+    status[4..8].copy_from_slice(&src_wid.to_le_bytes());
+    status[8..12].copy_from_slice(&atoms.status.to_le_bytes());
+    status[12..16].copy_from_slice(&target_wid.to_le_bytes());
+    status[16..20].copy_from_slice(&1u32.to_le_bytes());
+    assert!(src.on_xdnd_status(atoms, &status));
+    assert!(src.on_button_release(&mut conn, atoms, 5002).unwrap());
+    assert!(src.is_drop_sent());
+    src.on_motion_notify(&mut conn, atoms, root_win, 900, 900, 5003)
+        .unwrap();
+
+    // 5. > 256 KiB SelectionRequest must select PropertyChangeMask BEFORE SelectionNotify and stream INCR chunks.
+    let mut sel_req = [0u8; 32];
+    sel_req[0] = EV_SELECTION_REQUEST;
+    sel_req[4..8].copy_from_slice(&5002u32.to_le_bytes());
+    sel_req[12..16].copy_from_slice(&target_wid.to_le_bytes());
+    sel_req[16..20].copy_from_slice(&atoms.selection.to_le_bytes());
+    sel_req[20..24].copy_from_slice(&atoms.utf8_string.to_le_bytes());
+    sel_req[24..28].copy_from_slice(&prop_atom.to_le_bytes());
+    assert!(
+        src.handle_selection_request(&mut conn, atoms, &sel_req)
+            .unwrap()
+    );
+    let mut prop_del = [0u8; 32];
+    prop_del[0] = 28;
+    prop_del[4..8].copy_from_slice(&target_wid.to_le_bytes());
+    prop_del[8..12].copy_from_slice(&prop_atom.to_le_bytes());
+    prop_del[16] = 1; // PropertyDelete
+    for _ in 0..8 {
+        src.on_property_delete(&mut conn, &prop_del).unwrap();
+    }
+
+    // 6. Foreign SelectionClear ignored; XdndSelection SelectionClear clears active drag state.
+    assert!(!src.on_selection_clear(ATOM_NONE, atoms));
+    assert!(src.is_active());
+    assert!(src.on_selection_clear(atoms.selection, atoms));
+    assert!(!src.is_active());
+    assert!(!src.is_drop_sent());
+
+    std::thread::sleep(Duration::from_millis(30));
+    let state = server.state.lock().unwrap();
+    assert!(
+        !state.query_tree_called,
+        "must never fall back to QueryTree"
+    );
+    assert_eq!(
+        state.sent_xdnd_messages,
+        vec!["XdndEnter", "XdndPosition", "XdndDrop"],
+        "post-drop MotionNotify must emit zero extra Xdnd messages"
+    );
+    let expected_cwa = format!("CWA:{target_wid}:{EM_PROPERTY_CHANGE:#x}");
+    let cwa_pos = state
+        .xdnd_wire_order
+        .iter()
+        .position(|s| s == &expected_cwa)
+        .unwrap_or_else(|| panic!("missing {expected_cwa} in {:?}", state.xdnd_wire_order));
+    let incr_pos = state
+        .xdnd_wire_order
+        .iter()
+        .position(|s| s == &format!("INCR:{target_wid}:XDND_INCR_PROP"))
+        .unwrap_or_else(|| panic!("missing INCR property write in {:?}", state.xdnd_wire_order));
+    let notify_pos = state
+        .xdnd_wire_order
+        .iter()
+        .position(|s| s == "SelectionNotify")
+        .unwrap_or_else(|| panic!("missing SelectionNotify in {:?}", state.xdnd_wire_order));
+    assert!(
+        cwa_pos < notify_pos && incr_pos < notify_pos,
+        "PropertyChangeMask and INCR must precede SelectionNotify: {:?}",
+        state.xdnd_wire_order
+    );
+    let chunks: Vec<&Vec<u8>> = state
+        .changed_properties
+        .iter()
+        .filter(|(w, n, _)| *w == target_wid && n == "XDND_INCR_PROP")
+        .map(|(_, _, d)| d)
+        .collect();
+    assert!(
+        chunks.len() >= 3,
+        "expected header + data chunks + terminator"
+    );
+    assert_eq!(
+        chunks.last().unwrap().len(),
+        0,
+        "INCR must terminate with empty property write"
+    );
+    let mut reassembled = Vec::new();
+    for chunk in &chunks[1..chunks.len() - 1] {
+        reassembled.extend_from_slice(chunk);
+    }
+    assert_eq!(reassembled, big_text.as_bytes());
 }
