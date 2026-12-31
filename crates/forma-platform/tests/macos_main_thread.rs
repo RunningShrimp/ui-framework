@@ -9,9 +9,10 @@ mod imp {
 
     use forma_kernel::{
         AccessKitTreeUpdate, AccessibilityTree, AxStates, ClipboardPayload, CommandItem,
-        CommandTree, DragDropEvent, FormaError, ImageBuffer, NativeBackdrop, NodeId, OsShellBridge,
-        Rect, Role, WindowChromeSpec,
+        CommandTree, DragDropEvent, FormaError, HybridSurfaceHost, ImageBuffer, NativeBackdrop,
+        NativeViewId, NativeViewSlot, NodeId, OsShellBridge, Rect, Role, WindowChromeSpec,
     };
+    use forma_platform::macos::hybrid::{MacHybridSurfaceHost, hybrid_layer_has_background_color};
     use forma_platform::macos::{
         MacShellBridge, MacSurface, attach_layer, ax_probe_voiceover_and_parent_cycle,
         dnd_probe_feed_sequence, make_metal_layer, pasteboard_probe_decode_bitmap_rep,
@@ -21,7 +22,7 @@ mod imp {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::{NSAccessibility, NSAccessibilityElement, NSView};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSSize, NSString};
 
     static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -691,6 +692,171 @@ mod imp {
         assert!(!surface.is_open(popup.window));
     }
 
+    fn macos_hybrid_mount_y_flip_z_order_clip_and_unmount(mtm: MainThreadMarker) {
+        let mut surface = MacSurface::new(mtm);
+        let id = surface
+            .open(&WindowSpec {
+                title: String::from("hybrid-macos-test"),
+                width: 400,
+                height: 300,
+                scale_factor: 1.0,
+            })
+            .expect("open window");
+        let container = surface
+            .window_state(id)
+            .expect("window state")
+            .container
+            .clone();
+        let base_count = container.subviews().len();
+
+        let mut host = MacHybridSurfaceHost::new(300.0);
+        host.attach_parent_view(&container);
+
+        let mut slot_a = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 1,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 20.0,
+                y: 40.0,
+                width: 120.0,
+                height: 80.0,
+            },
+            clip_radius: 12.0,
+            clip_rect: Some(Rect {
+                x: 20.0,
+                y: 60.0,
+                width: 120.0,
+                height: 80.0,
+            }),
+            z_order: 1,
+            occluding_rects: Vec::new(),
+        };
+        host.mount(&slot_a).expect("mount slot_a");
+
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 1);
+        let view_a = subs.objectAtIndex(base_count);
+        let frame_a = view_a.frame();
+        assert_eq!(frame_a.origin.x, 20.0);
+        assert_eq!(frame_a.origin.y, 180.0);
+        assert_eq!(frame_a.size.width, 120.0);
+        assert_eq!(frame_a.size.height, 60.0);
+
+        let layer_a = view_a.layer().expect("slot_a container layer");
+        assert!(layer_a.masksToBounds());
+        let mask_a = layer_a.mask().expect("slot_a rounded mask layer");
+        assert_eq!(mask_a.cornerRadius(), 12.0);
+        assert_eq!(mask_a.frame().size.height, 80.0);
+        assert!(hybrid_layer_has_background_color(&mask_a));
+        drop((mask_a, layer_a, subs));
+
+        // Duplicate mount must fail closed without creating another subview.
+        assert!(matches!(
+            host.mount(&slot_a),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(container.subviews().len(), base_count + 1);
+
+        let slot_b = NativeViewSlot {
+            view_id: NativeViewId {
+                index: 2,
+                generation: 1,
+            },
+            rect: Rect {
+                x: 50.0,
+                y: 50.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            clip_radius: 0.0,
+            clip_rect: None,
+            z_order: 5,
+            occluding_rects: Vec::new(),
+        };
+        host.mount(&slot_b).expect("mount slot_b");
+
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 2);
+        let view_a_pos = subs.objectAtIndex(base_count);
+        let view_b = subs.objectAtIndex(base_count + 1);
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&view_a_pos),
+            Retained::as_ptr(&view_a)
+        ));
+        assert_eq!(view_a_pos.layer().unwrap().zPosition(), 1.0);
+        assert_eq!(view_b.layer().unwrap().zPosition(), 5.0);
+        assert!(view_b.layer().unwrap().mask().is_none());
+        drop((view_a_pos, subs));
+
+        // Swap Z-order in place without duplicating subviews.
+        slot_a.z_order = 20;
+        host.sync_geometry(&slot_a).expect("sync slot_a z_order");
+        let subs = container.subviews();
+        assert_eq!(subs.len(), base_count + 2);
+        let bottom = subs.objectAtIndex(base_count);
+        let top = subs.objectAtIndex(base_count + 1);
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&bottom),
+            Retained::as_ptr(&view_b)
+        ));
+        assert!(core::ptr::eq(
+            Retained::as_ptr(&top),
+            Retained::as_ptr(&view_a)
+        ));
+        assert_eq!(bottom.layer().unwrap().zPosition(), 5.0);
+        assert_eq!(top.layer().unwrap().zPosition(), 20.0);
+        drop((bottom, top, subs));
+
+        // Resize window without calling set_container_height: sync tracks live parent bounds.
+        surface
+            .window_state(id)
+            .expect("window state")
+            .window
+            .setContentSize(NSSize::new(400.0, 400.0));
+        host.sync_geometry(&slot_b).expect("sync slot_b resized");
+        assert_eq!(view_b.frame().origin.y, 250.0);
+
+        // Unmount both and reject stale/unknown IDs.
+        host.unmount(slot_a.view_id).expect("unmount slot_a");
+        host.unmount(slot_b.view_id).expect("unmount slot_b");
+        assert_eq!(container.subviews().len(), base_count);
+        assert!(matches!(
+            host.unmount(slot_a.view_id),
+            Err(FormaError::StaleNode)
+        ));
+        assert!(matches!(
+            host.unmount(NativeViewId {
+                index: 0,
+                generation: 0,
+            }),
+            Err(FormaError::StaleNode)
+        ));
+        drop((view_a, view_b, container));
+        surface.close(id).expect("close window");
+
+        // Released parent NSView must fail closed on both mount and sync_geometry.
+        let mut detached_host = MacHybridSurfaceHost::new(300.0);
+        let mut sync_detached_host = MacHybridSurfaceHost::new(300.0);
+        {
+            let temp_parent = NSView::new(mtm);
+            detached_host.attach_parent_view(&temp_parent);
+            sync_detached_host.attach_parent_view(&temp_parent);
+            sync_detached_host
+                .mount(&slot_b)
+                .expect("mount on temp parent");
+        }
+        assert!(matches!(
+            detached_host.mount(&slot_b),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            sync_detached_host.sync_geometry(&slot_b),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("must run on main thread");
         let mut passed = 0usize;
@@ -732,6 +898,9 @@ mod imp {
         passed += 1;
 
         macos_chrome_toggle_drag_suppression_and_capability_honesty(mtm);
+        passed += 1;
+
+        macos_hybrid_mount_y_flip_z_order_clip_and_unmount(mtm);
         passed += 1;
 
         println!("macos_main_thread tests: {passed}/{passed} passed");

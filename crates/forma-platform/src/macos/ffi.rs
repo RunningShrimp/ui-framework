@@ -35,7 +35,8 @@ use objc2_app_kit::{
     NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
     NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSSavePanel, NSStatusBar,
     NSStatusItem, NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
@@ -43,7 +44,7 @@ use objc2_foundation::{
     NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
     NSUInteger, NSURL,
 };
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CALayer, CAMetalLayer};
 
 use crate::ImeBridgeState;
 
@@ -3270,23 +3271,66 @@ pub(crate) fn mac_hybrid_frameworks_available() -> bool {
     ensure_mac_hybrid_frameworks().is_some()
 }
 
-/// Owned Objective-C container & content layer references (no raw leaked pointers).
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+// SAFETY: Matches CoreGraphics' opaque `struct CGColor` (`^{CGColor=}`) so `objc2`
+// runtime signature verification succeeds for `-[CALayer setBackgroundColor:]`.
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorCreateGenericRGB(
+        red: objc2_core_foundation::CGFloat,
+        green: objc2_core_foundation::CGFloat,
+        blue: objc2_core_foundation::CGFloat,
+        alpha: objc2_core_foundation::CGFloat,
+    ) -> *mut CGColor;
+    fn CGColorRelease(color: *mut CGColor);
+}
+
+#[derive(Debug)]
+pub(crate) enum MacHybridParent {
+    Unbound,
+    Attached(objc2::rc::Weak<NSView>),
+    OwnedRoot(Retained<NSView>),
+}
+
+/// Owned AppKit container/content `NSView` pair and optional rounded `CALayer` mask.
 #[derive(Debug)]
 pub(crate) struct MacHybridLayer {
-    container_layer: Retained<AnyObject>,
-    content_layer: Retained<AnyObject>,
+    container_view: Retained<NSView>,
+    content_view: Retained<NSView>,
+    mask_layer: Option<Retained<CALayer>>,
+    pub(crate) z_order: i32,
+    mount_seq: u64,
+    detached: bool,
 }
 
 impl Drop for MacHybridLayer {
     fn drop(&mut self) {
-        if MainThreadMarker::new().is_some() {
-            // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
-            unsafe {
-                let _: () = msg_send![&*self.content_layer, removeFromSuperlayer];
-                let _: () = msg_send![&*self.container_layer, removeFromSuperlayer];
+        if !self.detached && MainThreadMarker::new().is_some() {
+            if let Some(container_layer) = self.container_view.layer() {
+                // SAFETY: Main thread verified; clears `CALayer.mask` before releasing the mask layer.
+                unsafe { container_layer.setMask(None) };
             }
+            self.content_view.removeFromSuperview();
+            self.container_view.removeFromSuperview();
+            self.detached = true;
         }
     }
+}
+
+pub(crate) fn layer_has_background_color(layer: &CALayer) -> bool {
+    // SAFETY: `layer` is a live `CALayer` reference; `backgroundColor` returns a nullable
+    // borrowed `CGColorRef` whose encoding matches `^{CGColor=}`.
+    let color: *mut CGColor = unsafe { msg_send![layer, backgroundColor] };
+    !color.is_null()
 }
 
 fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
@@ -3296,43 +3340,150 @@ fn ns_rect_from_forma(r: forma_kernel::Rect) -> NSRect {
     )
 }
 
+fn apply_mac_hybrid_geometry(
+    layer: &mut MacHybridLayer,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
+) {
+    let visible = ns_rect_from_forma(geom.visible_frame);
+    let content = ns_rect_from_forma(geom.content_frame);
+    layer.container_view.setFrame(visible);
+    layer.container_view.setHidden(geom.hidden);
+    layer.content_view.setFrame(content);
+    if let Some(content_layer) = layer.content_view.layer() {
+        content_layer.setCornerRadius(f64::from(geom.corner_radius));
+        content_layer.setMasksToBounds(geom.corner_radius > 0.0);
+    }
+    if let Some(container_layer) = layer.container_view.layer() {
+        container_layer.setMasksToBounds(true);
+        container_layer.setZPosition(f64::from(z_order));
+        if geom.corner_radius > 0.0 && !geom.hidden {
+            let mask = if let Some(existing) = layer.mask_layer.clone() {
+                existing
+            } else {
+                let created = CALayer::new();
+                // SAFETY: Finite RGBA floats; returns an owned `CGColorRef` or null.
+                let cg = unsafe { CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0) };
+                if !cg.is_null() {
+                    // SAFETY: `created` is a live `CALayer` on the main thread; QuartzCore retains
+                    // `cg` on `setBackgroundColor:`, so releasing our owned reference once is sound.
+                    unsafe {
+                        let _: () = msg_send![&*created, setBackgroundColor: cg];
+                        CGColorRelease(cg);
+                    }
+                }
+                layer.mask_layer = Some(created.clone());
+                created
+            };
+            mask.setFrame(content);
+            mask.setCornerRadius(f64::from(geom.corner_radius));
+            mask.setMasksToBounds(true);
+            // SAFETY: Main thread verified; `mask` is retained by `layer.mask_layer` and cleared
+            // before drop.
+            unsafe { container_layer.setMask(Some(&mask)) };
+        } else {
+            // SAFETY: Main thread verified; `None` detaches any existing `CALayer.mask`.
+            unsafe { container_layer.setMask(None) };
+            layer.mask_layer = None;
+        }
+    }
+    layer.z_order = z_order;
+}
+
 pub(crate) fn mac_hybrid_mount(
-    _geom: &crate::macos::hybrid::MacHybridGeometry,
+    parent: &NSView,
+    geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
+    mount_seq: u64,
+    kind: crate::macos::hybrid::MacHybridViewKind,
 ) -> Result<MacHybridLayer, FormaError> {
-    let _mtm = MainThreadMarker::new().ok_or_else(|| {
+    let mtm = MainThreadMarker::new().ok_or_else(|| {
         forma_runtime::capability_denied(
             "hybrid.macos",
             "WKWebView/CALayer mount requires AppKit main thread",
         )
     })?;
-    if ensure_mac_hybrid_frameworks().is_none() {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.macos",
-            "WebKit.framework or IOSurface.framework unavailable",
-        ));
-    }
     if objc2::runtime::AnyClass::get(c"CALayer").is_none() {
         return Err(forma_runtime::capability_denied(
             "hybrid.macos",
             "CALayer class unavailable",
         ));
     }
-    if objc2::runtime::AnyClass::get(c"WKWebView").is_none() {
-        return Err(forma_runtime::capability_denied(
-            "hybrid.macos",
-            "WKWebView class unavailable",
-        ));
-    }
-    // Fail closed honestly until a real parent NSView/CALayer attachment and WKWebView/IOSurface backing are wired.
-    Err(forma_runtime::capability_denied(
-        "hybrid.macos",
-        "PENDING-HARDWARE-MACOS-WEBKIT: attaching live WKWebView/IOSurface to parent NSView layer not yet wired",
-    ))
+    let content_frame = ns_rect_from_forma(geom.content_frame);
+    let content_view = match kind {
+        crate::macos::hybrid::MacHybridViewKind::ContainerView => NSView::new(mtm),
+        crate::macos::hybrid::MacHybridViewKind::WebView => {
+            if ensure_mac_hybrid_frameworks().is_none() {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WebKit.framework or IOSurface.framework unavailable",
+                ));
+            }
+            let Some(config_cls) = objc2::runtime::AnyClass::get(c"WKWebViewConfiguration") else {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WKWebViewConfiguration class unavailable",
+                ));
+            };
+            let Some(wv_cls) = objc2::runtime::AnyClass::get(c"WKWebView") else {
+                return Err(forma_runtime::capability_denied(
+                    "hybrid.macos",
+                    "WKWebView class unavailable",
+                ));
+            };
+            // SAFETY: `WebKit.framework` was loaded above on the main thread; both class pointers
+            // are valid, returned instances are null-checked before `Retained::from_raw`, and
+            // `isKindOfClass:[NSView class]` is asserted before casting to `NSView`.
+            unsafe {
+                let config_raw: *mut AnyObject = msg_send![config_cls, alloc];
+                let config_raw: *mut AnyObject = msg_send![config_raw, init];
+                let Some(config) = Retained::from_raw(config_raw) else {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebViewConfiguration allocation failed",
+                    ));
+                };
+                let wv_raw: *mut AnyObject = msg_send![wv_cls, alloc];
+                let wv_raw: *mut AnyObject =
+                    msg_send![wv_raw, initWithFrame: content_frame, configuration: &*config];
+                let Some(wv) = Retained::from_raw(wv_raw) else {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebView allocation failed",
+                    ));
+                };
+                let is_view: bool = msg_send![&*wv, isKindOfClass: NSView::class()];
+                if !is_view {
+                    return Err(forma_runtime::capability_denied(
+                        "hybrid.macos",
+                        "WKWebView instance is not an NSView subclass",
+                    ));
+                }
+                Retained::cast_unchecked::<NSView>(wv)
+            }
+        }
+    };
+    let container_view = NSView::new(mtm);
+    container_view.setWantsLayer(true);
+    content_view.setWantsLayer(true);
+    container_view.addSubview(&content_view);
+    let mut layer = MacHybridLayer {
+        container_view,
+        content_view,
+        mask_layer: None,
+        z_order,
+        mount_seq,
+        detached: false,
+    };
+    apply_mac_hybrid_geometry(&mut layer, geom, z_order);
+    parent.addSubview(&layer.container_view);
+    Ok(layer)
 }
 
 pub(crate) fn mac_hybrid_sync(
     layer: &mut MacHybridLayer,
     geom: &crate::macos::hybrid::MacHybridGeometry,
+    z_order: i32,
 ) -> Result<(), FormaError> {
     let _mtm = MainThreadMarker::new().ok_or_else(|| {
         forma_runtime::capability_denied(
@@ -3340,23 +3491,28 @@ pub(crate) fn mac_hybrid_sync(
             "WKWebView/CALayer sync requires AppKit main thread",
         )
     })?;
-    let visible = ns_rect_from_forma(geom.visible_frame);
-    let content = ns_rect_from_forma(geom.content_frame);
-    // SAFETY: Both objects are live `CALayer` instances owned via `Retained<AnyObject>` on the main thread.
-    unsafe {
-        let _: () = msg_send![&*layer.container_layer, setFrame: visible];
-        let _: () = msg_send![&*layer.container_layer, setZPosition: f64::from(geom.z_position)];
-        let _: () = msg_send![&*layer.container_layer, setHidden: geom.hidden];
-        let _: () = msg_send![&*layer.content_layer, setFrame: content];
-        let _: () =
-            msg_send![&*layer.content_layer, setCornerRadius: f64::from(geom.corner_radius)];
-        let _: () = msg_send![&*layer.content_layer, setMasksToBounds: geom.corner_radius > 0.0];
-    }
+    apply_mac_hybrid_geometry(layer, geom, z_order);
     Ok(())
 }
 
+pub(crate) fn mac_hybrid_restack(
+    parent: &NSView,
+    layers: &BTreeMap<forma_kernel::NativeViewId, MacHybridLayer>,
+) {
+    let mut sorted: Vec<&MacHybridLayer> = layers.values().collect();
+    sorted.sort_by_key(|layer| (layer.z_order, layer.mount_seq));
+    for (idx, layer) in sorted.iter().enumerate() {
+        let rel = idx.checked_sub(1).map(|i| &*sorted[i].container_view);
+        parent.addSubview_positioned_relativeTo(
+            &layer.container_view,
+            NSWindowOrderingMode::Above,
+            rel,
+        );
+    }
+}
+
 pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
-    // `MacHybridLayer::drop` detaches both layers on the main thread before releasing.
+    // `MacHybridLayer::drop` clears mask and removes content/container views on the main thread.
     drop(layer);
 }
 
