@@ -1129,7 +1129,14 @@ mod runtime {
                 ));
             }
             let bind_deadline = Instant::now() + Duration::from_secs(PORTAL_RESPONSE_TIMEOUT_SECS);
-            let _ = wait_request_response(&mut reader, &mut stream, &bind_req_path, bind_deadline)?;
+            let Some(_) =
+                wait_request_response(&mut reader, &mut stream, &bind_req_path, bind_deadline)?
+            else {
+                return Err(capability_denied(
+                    PORTAL_EXT,
+                    "global shortcut bind cancelled or denied",
+                ));
+            };
             let _ = write_all_until(
                 &mut stream,
                 &build_remove_match_request_response(8, &bind_req_path).encode()?,
@@ -2359,5 +2366,176 @@ mod tests {
                 "hk_1".to_owned(),
             ))
         );
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        not(target_env = "ohos"),
+        feature = "linux-portal"
+    ))]
+    #[test]
+    fn portal_global_shortcuts_bind_cancel_returns_capability_denied() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::thread;
+
+        use crate::linux::dbus_wire::transport::{FrameReader, ReadOutcome};
+
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let seq = CTR.fetch_add(1, Ordering::Relaxed);
+        let sock_path =
+            std::env::temp_dir().join(format!("forma-gs-cancel-{}-{seq}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let addr = format!("unix:path={}", sock_path.display());
+        let path_clone = sock_path.clone();
+
+        let srv = thread::spawn(move || {
+            fn read_line(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+                let mut out = Vec::new();
+                let mut b = [0u8; 1];
+                while stream.read_exact(&mut b).is_ok() {
+                    out.push(b[0]);
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                out
+            }
+
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .unwrap();
+            let _ = read_line(&mut stream);
+            stream.write_all(b"OK 0123456789abcdef\r\n").unwrap();
+            assert_eq!(read_line(&mut stream), b"BEGIN\r\n");
+
+            let mut reader = FrameReader::new();
+            let mut out_serial = 100u32;
+            let mut last_req_path = String::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                match reader.poll_frame(&mut stream) {
+                    Ok(None) => continue,
+                    Ok(Some(msg)) => {
+                        let member = msg.member.as_deref().unwrap_or("");
+                        match member {
+                            "Hello" => {
+                                let rep = DbusMessage::method_return(
+                                    out_serial,
+                                    msg.serial,
+                                    None,
+                                    "s",
+                                    vec![DbusValue::String(":1.5".to_owned())],
+                                );
+                                out_serial += 1;
+                                stream.write_all(&rep.encode().unwrap()).unwrap();
+                            }
+                            "AddMatch" => {
+                                if let Some(DbusValue::String(rule)) = msg.body.first()
+                                    && let Some(pos) = rule.find("path='")
+                                {
+                                    let rest = &rule[pos + 6..];
+                                    if let Some(end) = rest.find('\'') {
+                                        last_req_path = rest[..end].to_owned();
+                                    }
+                                }
+                                let rep = DbusMessage::method_return(
+                                    out_serial,
+                                    msg.serial,
+                                    None,
+                                    "",
+                                    Vec::new(),
+                                );
+                                out_serial += 1;
+                                stream.write_all(&rep.encode().unwrap()).unwrap();
+                            }
+                            "CreateSession" => {
+                                let rep = DbusMessage::method_return(
+                                    out_serial,
+                                    msg.serial,
+                                    None,
+                                    "o",
+                                    vec![DbusValue::ObjectPath(last_req_path.clone())],
+                                );
+                                out_serial += 1;
+                                stream.write_all(&rep.encode().unwrap()).unwrap();
+                                let sig = DbusMessage::signal(
+                                    out_serial,
+                                    last_req_path.clone(),
+                                    IFACE_REQUEST,
+                                    "Response",
+                                    "ua{sv}",
+                                    vec![
+                                        DbusValue::Uint32(0),
+                                        DbusValue::Array {
+                                            elem_sig: "{sv}".to_owned(),
+                                            items: vec![DbusValue::DictEntry(
+                                                Box::new(DbusValue::String(
+                                                    "session_handle".to_owned(),
+                                                )),
+                                                Box::new(DbusValue::Variant(Box::new(
+                                                    DbusValue::String(
+                                                        "/org/freedesktop/portal/desktop/session/1_5/s1"
+                                                            .to_owned(),
+                                                    ),
+                                                ))),
+                                            )],
+                                        },
+                                    ],
+                                );
+                                out_serial += 1;
+                                stream.write_all(&sig.encode().unwrap()).unwrap();
+                            }
+                            "BindShortcuts" => {
+                                let rep = DbusMessage::method_return(
+                                    out_serial,
+                                    msg.serial,
+                                    None,
+                                    "o",
+                                    vec![DbusValue::ObjectPath(last_req_path.clone())],
+                                );
+                                out_serial += 1;
+                                stream.write_all(&rep.encode().unwrap()).unwrap();
+                                // User cancels BindShortcuts (response code = 1).
+                                let sig = DbusMessage::signal(
+                                    out_serial,
+                                    last_req_path.clone(),
+                                    IFACE_REQUEST,
+                                    "Response",
+                                    "ua{sv}",
+                                    vec![
+                                        DbusValue::Uint32(1),
+                                        DbusValue::Array {
+                                            elem_sig: "{sv}".to_owned(),
+                                            items: Vec::new(),
+                                        },
+                                    ],
+                                );
+                                stream.write_all(&sig.encode().unwrap()).unwrap();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(ReadOutcome::Disconnected | ReadOutcome::ProtocolError) => break,
+                }
+            }
+            let _ = std::fs::remove_file(&path_clone);
+        });
+
+        let err = match PortalGlobalShortcutHandle::register_address(
+            &addr,
+            "hk_1".to_owned(),
+            "Ctrl+Alt+K",
+        ) {
+            Ok(_) => panic!("cancelled BindShortcuts must return CapabilityDenied"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, FormaError::CapabilityDenied { .. }));
+        srv.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

@@ -152,10 +152,10 @@ use crate::win32::decode::{
     Win32AxElement, Win32HostAxState, Win32TrayCallbackKind, Win32TrayEvent, Win32UiaRelationKind,
     build_win32_toast_xml, classify_imm_buffer_bytes, classify_setting_change,
     classify_uia_pattern_id, decode_apps_use_light_theme, decode_bounded_utf16_z,
-    decode_tray_v4_lparam, decode_win32_modifiers, decode_win32_pointer_button,
-    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, ime_caret_point,
-    logical_to_physical, map_open_file_dialog_result, map_save_dialog_show_hresult,
-    push_bounded_fifo, resolve_ime_cursor_rect, setting_change_events, signed_hiword,
+    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
+    dwm_backdrop_value, format_menu_label, ime_caret_point, logical_to_physical,
+    map_open_file_dialog_result, map_save_dialog_show_hresult, push_bounded_fifo,
+    resolve_ime_cursor_rect, resolve_tray_callback, setting_change_events, signed_hiword,
     signed_loword, take_ime_end_should_cancel, uia_control_type_id,
     uia_is_read_only_from_ax_states, uia_is_selected_from_ax_states, uia_relation_targets,
     uia_toggle_state_from_ax_states,
@@ -2272,6 +2272,7 @@ thread_local! {
     static HOTKEY_EVENTS: RefCell<VecDeque<i32>> = const { RefCell::new(VecDeque::new()) };
     // Isolated from `UI` RefCell so TrackPopupMenuEx's modal loop never causes RefCell re-entrancy panic.
     static TRAY_MENUS: RefCell<BTreeMap<(isize, u32), Vec<(u32, String)>>> = const { RefCell::new(BTreeMap::new()) };
+    static TRAY_VERSIONS: RefCell<BTreeMap<(isize, u32), bool>> = const { RefCell::new(BTreeMap::new()) };
     static TRAY_EVENTS: RefCell<VecDeque<Win32TrayEvent>> = const { RefCell::new(VecDeque::new()) };
 }
 
@@ -4588,9 +4589,12 @@ pub(crate) fn create_tray_icon(hwnd: isize, uid: u32, tooltip: &str) -> Result<(
     }
     nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     // SAFETY: best-effort opt-in to `NOTIFYICON_VERSION_4` callbacks on the just-added icon.
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
-    }
+    let is_v4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) } != 0;
+    TRAY_VERSIONS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.insert((hwnd, uid & 0xFFFF), is_v4);
+        }
+    });
     Ok(())
 }
 
@@ -4623,6 +4627,11 @@ pub(crate) fn drain_tray_events() -> Vec<Win32TrayEvent> {
 pub(crate) fn remove_tray_icon(hwnd: isize, uid: u32) -> Result<(), FormaError> {
     let masked = uid & 0xFFFF;
     clear_tray_menu(hwnd, masked);
+    TRAY_VERSIONS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.remove(&(hwnd, masked));
+        }
+    });
     // SAFETY: NOTIFYICONDATAW is plain C data; zeroed initializes unused fields.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -4810,9 +4819,16 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_FORMA_TRAY => {
-                    let (uid, kind) = decode_tray_v4_lparam(lparam);
-                    match kind {
-                        Some(Win32TrayCallbackKind::Activate) => {
+                    let resolved = TRAY_VERSIONS.with(|cell| {
+                        let Ok(versions) = cell.try_borrow() else {
+                            return None;
+                        };
+                        resolve_tray_callback(wparam, lparam, |uid| {
+                            versions.get(&(hwnd as isize, uid)).copied()
+                        })
+                    });
+                    match resolved {
+                        Some((uid, Win32TrayCallbackKind::Activate)) => {
                             TRAY_EVENTS.with(|cell| {
                                 if let Ok(mut q) = cell.try_borrow_mut() {
                                     push_bounded_fifo(
@@ -4823,7 +4839,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             });
                         }
-                        Some(Win32TrayCallbackKind::ContextMenu) => {
+                        Some((uid, Win32TrayCallbackKind::ContextMenu)) => {
                             let items = TRAY_MENUS.with(|cell| {
                                 cell.try_borrow()
                                     .ok()
@@ -4946,7 +4962,18 @@ unsafe extern "system" fn wnd_proc(
                 }
                 WM_DESTROY => {
                     revoke_drop_target_idempotent(hwnd as isize);
+                    teardown_tsf_for_window(hwnd as isize);
                     clear_uia_snapshot(hwnd as isize);
+                    TRAY_VERSIONS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
+                    TRAY_MENUS.with(|cell| {
+                        if let Ok(mut map) = cell.try_borrow_mut() {
+                            map.retain(|&(h, _), _| h != hwnd as isize);
+                        }
+                    });
                     CHROME_STATE.with(|cell| {
                         if let Ok(mut map) = cell.try_borrow_mut() {
                             map.remove(&(hwnd as isize));

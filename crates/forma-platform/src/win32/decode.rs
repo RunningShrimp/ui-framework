@@ -694,14 +694,26 @@ pub enum Win32TrayEvent {
     },
 }
 
-/// Map `LOWORD(lparam)` from `WM_FORMA_TRAY` into a [`Win32TrayCallbackKind`].
+/// Map `LOWORD(lparam)` from `WM_FORMA_TRAY` into a [`Win32TrayCallbackKind`], gated on
+/// `NOTIFYICON_VERSION_4` negotiation so duplicate mouse-up and v4 callbacks are never emitted.
 #[must_use]
-pub const fn decode_tray_callback_event(lparam: isize) -> Option<Win32TrayCallbackKind> {
+pub const fn decode_tray_callback_event(
+    lparam: isize,
+    is_v4: bool,
+) -> Option<Win32TrayCallbackKind> {
     let msg = (lparam & 0xFFFF) as u32;
-    match msg {
-        0x007B | 0x0205 => Some(Win32TrayCallbackKind::ContextMenu),
-        0x0400 | 0x0401 | 0x0202 => Some(Win32TrayCallbackKind::Activate),
-        _ => None,
+    if is_v4 {
+        match msg {
+            0x007B => Some(Win32TrayCallbackKind::ContextMenu),
+            0x0400 | 0x0401 => Some(Win32TrayCallbackKind::Activate),
+            _ => None,
+        }
+    } else {
+        match msg {
+            0x0205 => Some(Win32TrayCallbackKind::ContextMenu),
+            0x0202 => Some(Win32TrayCallbackKind::Activate),
+            _ => None,
+        }
     }
 }
 
@@ -709,7 +721,27 @@ pub const fn decode_tray_callback_event(lparam: isize) -> Option<Win32TrayCallba
 #[must_use]
 pub const fn decode_tray_v4_lparam(lparam: isize) -> (u32, Option<Win32TrayCallbackKind>) {
     let uid = ((lparam >> 16) & 0xFFFF) as u32;
-    (uid, decode_tray_callback_event(lparam))
+    (uid, decode_tray_callback_event(lparam, true))
+}
+
+/// Resolve `(uid, event_kind)` using per-tray `is_v4` negotiation state:
+/// - v4 icons carry `uID` in `HIWORD(lparam)` and handle `WM_CONTEXTMENU`/`NIN_*SELECT` only;
+/// - legacy icons carry `uID` in `wparam` and handle `WM_RBUTTONUP`/`WM_LBUTTONUP` only.
+#[must_use]
+pub fn resolve_tray_callback(
+    wparam: usize,
+    lparam: isize,
+    lookup_is_v4: impl Fn(u32) -> Option<bool>,
+) -> Option<(u32, Win32TrayCallbackKind)> {
+    let v4_uid = ((lparam >> 16) & 0xFFFF) as u32;
+    if lookup_is_v4(v4_uid) == Some(true) {
+        return decode_tray_callback_event(lparam, true).map(|kind| (v4_uid, kind));
+    }
+    let legacy_uid = (wparam & 0xFFFF) as u32;
+    if lookup_is_v4(legacy_uid) == Some(false) {
+        return decode_tray_callback_event(lparam, false).map(|kind| (legacy_uid, kind));
+    }
+    None
 }
 
 fn escape_xml_text(s: &str) -> String {
@@ -2169,6 +2201,7 @@ mod tests {
 
     #[test]
     fn win32_tray_callback_and_toast_xml_escape_special_chars() {
+        // v4 emits only on WM_CONTEXTMENU / NIN_SELECT / NIN_KEYSELECT and suppresses mouse-up dupes.
         let ctx_lparam = ((0x0042usize << 16) | 0x007Busize) as isize;
         assert_eq!(
             decode_tray_v4_lparam(ctx_lparam),
@@ -2179,6 +2212,45 @@ mod tests {
             decode_tray_v4_lparam(sel_lparam),
             (0x0007, Some(Win32TrayCallbackKind::Activate))
         );
+        let keysel_lparam = ((0x0007usize << 16) | 0x0401usize) as isize;
+        assert_eq!(
+            decode_tray_v4_lparam(keysel_lparam),
+            (0x0007, Some(Win32TrayCallbackKind::Activate))
+        );
+        assert_eq!(
+            decode_tray_v4_lparam(((0x0042usize << 16) | 0x0205usize) as isize),
+            (0x0042, None)
+        );
+        assert_eq!(
+            decode_tray_v4_lparam(((0x0007usize << 16) | 0x0202usize) as isize),
+            (0x0007, None)
+        );
+
+        // Legacy (< v4) emits only on WM_RBUTTONUP / WM_LBUTTONUP and uses wparam for uID.
+        assert_eq!(
+            resolve_tray_callback(0x0009, 0x0205, |uid| (uid == 0x0009).then_some(false)),
+            Some((0x0009, Win32TrayCallbackKind::ContextMenu))
+        );
+        assert_eq!(
+            resolve_tray_callback(0x0009, 0x0202, |uid| (uid == 0x0009).then_some(false)),
+            Some((0x0009, Win32TrayCallbackKind::Activate))
+        );
+        assert_eq!(
+            resolve_tray_callback(0x0009, 0x007B, |uid| (uid == 0x0009).then_some(false)),
+            None
+        );
+        // v4 icon routed through resolve_tray_callback ignores WM_RBUTTONUP/WM_LBUTTONUP.
+        assert_eq!(
+            resolve_tray_callback(0, ((0x0042usize << 16) | 0x0205usize) as isize, |uid| {
+                (uid == 0x0042).then_some(true)
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_tray_callback(0, ctx_lparam, |uid| (uid == 0x0042).then_some(true)),
+            Some((0x0042, Win32TrayCallbackKind::ContextMenu))
+        );
+
         let spec = crate::shell::NotificationSpec {
             id: "toast-1".to_owned(),
             title: "A & <B> \"C\"".to_owned(),

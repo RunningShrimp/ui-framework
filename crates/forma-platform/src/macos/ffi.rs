@@ -2209,7 +2209,64 @@ fn current_notification_center() -> Result<*mut AnyObject, FormaError> {
     Ok(center)
 }
 
-/// Requests macOS notification authorization asynchronously (`completionHandler: nil`).
+// Objective-C global block descriptor (`BLOCK_IS_GLOBAL = 1 << 28`, Apple Block ABI).
+// Used for `requestAuthorizationWithOptions:completionHandler:`, whose handler is non-null
+// under `NS_ASSUME_NONNULL_BEGIN..END` in `UNUserNotificationCenter.h`.
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+#[repr(C)]
+struct ObjCBlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct ObjCGlobalBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*const ObjCGlobalBlock, objc2::runtime::Bool, *mut AnyObject),
+    descriptor: *const ObjCBlockDescriptor,
+}
+
+// SAFETY: `_NSConcreteGlobalBlock` is immutable process-lifetime storage from `libSystem`;
+// `ObjCGlobalBlock` contains only static pointers and integer metadata and is never mutated.
+unsafe impl Sync for ObjCGlobalBlock {}
+// SAFETY: same immutability invariant as `Sync` above.
+unsafe impl Send for ObjCGlobalBlock {}
+
+unsafe extern "C" {
+    static _NSConcreteGlobalBlock: c_void;
+}
+
+static NOTIF_AUTH_BLOCK_DESCRIPTOR: ObjCBlockDescriptor = ObjCBlockDescriptor {
+    reserved: 0,
+    size: core::mem::size_of::<ObjCGlobalBlock>(),
+};
+
+static NOTIF_AUTH_GLOBAL_BLOCK: OnceLock<&'static ObjCGlobalBlock> = OnceLock::new();
+
+unsafe extern "C" fn noop_notification_auth_completion(
+    _block: *const ObjCGlobalBlock,
+    _granted: objc2::runtime::Bool,
+    _error: *mut AnyObject,
+) {
+}
+
+fn static_notif_auth_block() -> &'static ObjCGlobalBlock {
+    NOTIF_AUTH_GLOBAL_BLOCK.get_or_init(|| {
+        let isa: *const c_void = &raw const _NSConcreteGlobalBlock;
+        Box::leak(Box::new(ObjCGlobalBlock {
+            isa,
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: noop_notification_auth_completion,
+            descriptor: &raw const NOTIF_AUTH_BLOCK_DESCRIPTOR,
+        }))
+    })
+}
+
+/// Requests macOS notification authorization asynchronously with a static global no-op block.
 /// Always returns `Ok(PermissionStatus::PromptRequired)` — never fakes `Granted`.
 pub(crate) fn request_notification_permission(
     _mtm: MainThreadMarker,
@@ -2217,8 +2274,9 @@ pub(crate) fn request_notification_permission(
     let center = current_notification_center()?;
     // UNAuthorizationOptionBadge (1<<0) | Sound (1<<1) | Alert (1<<2) = 0x7.
     let options: usize = 0x7;
-    let completion: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `center` is verified non-null; SDK marks completionHandler nullable.
+    let completion: *const c_void = (static_notif_auth_block() as *const ObjCGlobalBlock).cast();
+    // SAFETY: `center` is verified non-null; `UNUserNotificationCenter.h:53` requires a non-null
+    // `(BOOL, NSError * _Nullable) -> void` block, satisfied by the `'static` `_NSConcreteGlobalBlock`.
     let _: () = unsafe {
         msg_send![
             center,
@@ -4047,14 +4105,15 @@ pub(crate) fn mac_hybrid_unmount(layer: MacHybridLayer) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        CMD_KEY, CONTROL_KEY, CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE, KeyModifiers,
-        MAC_IME_DEFAULT_RECT, MacImeDispatch, NSEventModifierFlags, OPTION_KEY, SHIFT_KEY,
-        alloc_window_id, clamp_utf16_cursor, clear_ime_state_for_window, cv_time_period_ns,
-        handle_insert_text, handle_set_marked_text, handle_unmark_text, image_size_points,
-        ime_caret_to_appkit_local, ime_cursor_rect_for_window, ime_has_marked_text,
-        ime_marked_range, ime_selected_range, is_valid_notification_bundle, parse_mac_hotkey,
-        parse_shortcut, resolve_scale_factor, set_ime_cursor_rect, set_ime_cursor_rect_for_window,
-        should_route_keydown_to_ime, take_ime_events, take_mac_ime_dispatches, utf16_len,
+        BLOCK_IS_GLOBAL, CMD_KEY, CONTROL_KEY, CVTime, Cell, ImeCursorRect, K_CVTIME_IS_INDEFINITE,
+        KeyModifiers, MAC_IME_DEFAULT_RECT, MacImeDispatch, NSEventModifierFlags, OPTION_KEY,
+        ObjCGlobalBlock, SHIFT_KEY, alloc_window_id, clamp_utf16_cursor,
+        clear_ime_state_for_window, cv_time_period_ns, handle_insert_text, handle_set_marked_text,
+        handle_unmark_text, image_size_points, ime_caret_to_appkit_local,
+        ime_cursor_rect_for_window, ime_has_marked_text, ime_marked_range, ime_selected_range,
+        is_valid_notification_bundle, parse_mac_hotkey, parse_shortcut, resolve_scale_factor,
+        set_ime_cursor_rect, set_ime_cursor_rect_for_window, should_route_keydown_to_ime,
+        static_notif_auth_block, take_ime_events, take_mac_ime_dispatches, utf16_len,
     };
     use forma_runtime::ImeEvent;
     use objc2_foundation::NSNotFound;
@@ -4469,5 +4528,25 @@ mod tests {
             Some("com.forma.app"),
             Some("APP")
         ));
+    }
+
+    #[test]
+    fn static_notif_auth_block_has_valid_global_layout_and_invokes_safely() {
+        let block = static_notif_auth_block();
+        let block2 = static_notif_auth_block();
+        assert!(
+            std::ptr::eq(block, block2),
+            "global block must be singleton"
+        );
+        assert!(!block.isa.is_null(), "block isa must be non-null");
+        assert_eq!(block.flags, BLOCK_IS_GLOBAL);
+        assert_eq!(block.reserved, 0);
+        // SAFETY: descriptor points to static `NOTIF_AUTH_BLOCK_DESCRIPTOR`.
+        let size = unsafe { (*block.descriptor).size };
+        assert_eq!(size, core::mem::size_of::<ObjCGlobalBlock>());
+        // SAFETY: invoke points to `noop_notification_auth_completion` matching `(block, BOOL, NSError*)`.
+        unsafe {
+            (block.invoke)(block, objc2::runtime::Bool::NO, std::ptr::null_mut());
+        }
     }
 }
