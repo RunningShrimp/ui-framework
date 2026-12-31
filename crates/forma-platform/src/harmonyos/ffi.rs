@@ -463,6 +463,34 @@ pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), Fo
     }
 }
 
+/// Reports whether the production `OH_Vulkan` `SceneDirect` swapchain backend is compiled and ready.
+///
+/// Honestly returns `false` until `crates/forma-render/src/gpu_window.rs` implements
+/// `GpuSurfaceSource::OhosNativeWindow` and `forma-ohos-napi` enables GPU (`PENDING-HARDWARE-OHOS`).
+pub(crate) const fn vulkan_scene_direct_ready() -> bool {
+    false
+}
+
+/// Attempts to present a `SceneDirect` frame over `OH_Vulkan` (`SPEC-V5-02-R2`).
+///
+/// Re-checks [`probe_vulkan_ohos_surface`] first. Until `forma-render` adds an
+/// `OhosNativeWindow` `wgpu` swapchain (`crates/forma-render/src/gpu_window.rs:382,1070`),
+/// this honestly returns [`FormaError::CapabilityDenied`] instead of faking `Ok`
+/// (`PENDING-HARDWARE-OHOS`).
+pub(crate) fn present_vulkan_scene_direct(
+    window: OpaqueWindowHandle,
+    _scene: &forma_kernel::RecordedSceneFrame,
+    _decision: &forma_runtime::PresentDecision,
+    _viewport: (u32, u32),
+    _scale_factor: f32,
+) -> Result<forma_runtime::PresentOutcome, FormaError> {
+    probe_vulkan_ohos_surface(window.addr() as u64)?;
+    Err(FormaError::CapabilityDenied {
+        extension: "platform.harmonyos.vulkan".to_owned(),
+        reason: "OH_Vulkan VK_OHOS_surface probed ok, but forma-render lacks OhosNativeWindow wgpu swapchain; falling back to NativeWindowCpu (PENDING-HARDWARE-OHOS)".to_owned(),
+    })
+}
+
 /// 从 `OH_ArkUI_SurfaceHolder` 查询底层 `OHNativeWindow` 并转为安全不透明句柄。
 ///
 /// # Safety

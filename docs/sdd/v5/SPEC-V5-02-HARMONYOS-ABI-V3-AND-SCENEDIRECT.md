@@ -34,7 +34,7 @@
 ## 3. 规范性需求（Normative Requirements）
 
 - **SPEC-V5-02-R1（ABI v3 冻结升级）**：`FORMA_OHOS_ABI_VERSION` MUST 升为 `3`，并导出 `NodeContent` 回调槽、`Pc2In1`/`ContrastMode::High` 转发、丰富无障碍快照 v3 与 IME 预编辑/选区字段；`EntryAbility.ets` 与 `forma_xcomponent_napi.cpp` MUST 完成对等握手与字段转发。
-- **SPEC-V5-02-R2（`SceneDirect` 真实通路）**：`HarmonyosSurface::present_frame` MUST NOT 无条件拒绝 `PresentFrame::SceneDirect`；当注入/探测到可用 `VK_OHOS_SURFACE` 时 MUST 走 `SceneDirect` 管线，探测失败时才回退 `NativeWindowCpu`。
+- **SPEC-V5-02-R2（`SceneDirect` 探测驱动通路与诚实边界）**：`HarmonyosSurface::present_frame` MUST NOT 无条件拒绝 `PresentFrame::SceneDirect`；跨平台状态机 `HarmonySurfaceAdapter::dispatch_scene_direct_with` 与 OHOS `surface.rs` 注入/探测钩子 MUST 在探测到可用 `VK_OHOS_SURFACE` 且就绪 presenter 时走 `SceneDirect` 管线（零 CPU 回拷），在探测失败或上下文丢失时显式回退 `NativeWindowCpu` 并记录退级原因；在 `forma-render` 补齐 `GpuSurfaceSource::OhosNativeWindow` `wgpu` swapchain（`crates/forma-render/src/gpu_window.rs:1070-1076`）且 `bindings/forma-ohos-napi` 脱离 `features = ["cpu"]` 之前（`PENDING-HARDWARE-OHOS`），生产默认 `present_vulkan_scene_direct` MUST 诚实返回 `FormaError::CapabilityDenied` 并回退 `NativeWindowCpu`，禁止伪造 `Ok`。
 - **SPEC-V5-02-R3（真实异常隔离）**：`bindings/forma-ohos-napi` MUST NOT 存在被 `panic="abort"`/`discard-eh.lds` 静音的假 `catch_unwind`；若开启 `unwind`，包体 stripped `.so` 仍 MUST `<= 2,500,000 B`。
 - **SPEC-V5-02-R4（`HarmonyOS-PC` 多窗口契约）**：`HarmonyOS-PC` MUST 在 `EntryAbility.ets` / `desktop_2in1.rs` 暴露 `window.createWindow` 多窗口创建与销毁句柄，同时在 `Mobile` 形态显式拒绝 PC 专属多窗口与 UDMF 越界调用。
 
@@ -44,7 +44,7 @@
 
 - **SPEC-V5-02-AC1**：`cargo test --manifest-path bindings/forma-ohos-napi/Cargo.toml` 断言 `forma_ohos_abi_version() == 3` 且旧版本 `2` 握手被拒；`! rg -n 'NEEDS-ABI-V3' crates/forma-platform/src/harmonyos/ bindings/forma-ohos-napi/` 退出 `0`（仅允许注释说明历史变更）。
 - **SPEC-V5-02-AC2**：`forma_ohos_session_get_ax_snapshot_v3` 契约测试验证 `live_region`、`relations`、`agent_actions` 与 `states` bits `0..=13` 完整往返零丢失。
-- **SPEC-V5-02-AC3**：`cargo test -p forma-platform harmonyos` 断言注入可用 Vulkan surface 时 `present_frame(SceneDirect)` 返回 `Ok` 且零 CPU 回拷，探测失败时诚实回退 `NativeWindowCpu`。
+- **SPEC-V5-02-AC3**：*探测驱动分发已验证*（`cargo test -p forma-platform harmonyos` 断言 `HarmonySurfaceAdapter::dispatch_scene_direct_with` 在探测成功时零 CPU 回拷返回 `Ok`、在探测失败或上下文丢失时诚实回退 `NativeWindowCpu` 并重置规划器；OHOS `surface.rs` 钩子测试随 `aarch64-unknown-linux-ohos --tests` 编译校验并在真机/HAP 运行）；*`OhosNativeWindow` `wgpu` swapchain 待完成*（`PENDING-HARDWARE-OHOS`：`crates/forma-render/src/gpu_window.rs:1070-1076` 尚未实现 `OhosNativeWindow` surface bridge，`bindings/forma-ohos-napi` 当前构建为 `features = ["cpu"]`）。
 - **SPEC-V5-02-AC4**：若保留 `catch_unwind`，`bindings/forma-ohos-napi/Cargo.toml` 不含 `panic = "abort"` 且注入 panic 跨 C-API 边界测试返回错误码而不 abort；`libforma_ohos_napi.so` stripped 体积 `<= 2,500,000 B`。
 - **SPEC-V5-02-AC5**：`HarmonyOS-PC` 多窗口创建/关闭单测与 `Mobile` 拒绝对照测试通过；`EntryAbility.ets` 含 `window.createWindow` 调用。
 - **SPEC-V5-02-AC6**：交叉编译 `aarch64-unknown-linux-ohos` 与 `cargo test --workspace` 退出 `0`。
