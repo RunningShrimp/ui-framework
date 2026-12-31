@@ -21,6 +21,10 @@ pub const MIN_RUNS: usize = 3;
 
 /// Conservative default p95 regression ceiling for `forma bench --check` (ms).
 pub const DEFAULT_MAX_P95_MS: f64 = 250.0;
+/// Default cold-start TTFF ceiling aligned with `PHASE-3-HARNESS-H4-BENCH-GATE.md` (ms).
+pub const DEFAULT_MAX_TTFF_MS: f64 = 150.0;
+/// Default peak RSS ceiling (128 MiB; measured Linux `collection-view` `VmHWM` is ~78.2 MiB).
+pub const DEFAULT_MAX_PEAK_RSS_BYTES: u64 = 128 * 1024 * 1024;
 
 /// `forma bench` configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,10 +39,14 @@ pub struct BenchConfig {
     pub gpu: bool,
     /// Emit structured JSON output.
     pub json: bool,
-    /// Fail with `EXIT_GATE` if latency or virtualization window regresses.
+    /// Fail with `EXIT_GATE` if latency, TTFF, RSS, or virtualization window regresses.
     pub check: bool,
     /// Optional p95 latency ceiling in ms used when `check` is enabled.
     pub max_p95_ms: Option<f64>,
+    /// Optional maximum TTFF ceiling in ms across all runs when `check` is enabled.
+    pub max_ttff_ms: Option<f64>,
+    /// Optional maximum peak RSS ceiling in bytes when `check` is enabled (Linux `VmHWM`).
+    pub max_peak_rss_bytes: Option<u64>,
     /// Benchmark headless variable-height `VirtualWindowState` (`SPEC-V4-05-R3`).
     pub variable_height: bool,
 }
@@ -53,6 +61,8 @@ impl Default for BenchConfig {
             json: false,
             check: false,
             max_p95_ms: None,
+            max_ttff_ms: None,
+            max_peak_rss_bytes: None,
             variable_height: false,
         }
     }
@@ -90,6 +100,10 @@ pub struct BenchReport {
     pub frames_per_run: usize,
     /// All per-run measurements (never cherry-picked).
     pub runs: Vec<BenchRun>,
+    /// First-run (cold) time to first frame (ms).
+    pub cold_ttff_ms: f64,
+    /// Worst-case time to first frame across all runs (ms).
+    pub max_ttff_ms: f64,
     /// Aggregate p50 across all frame samples (ms).
     pub p50_ms: f64,
     /// Aggregate p95 across all frame samples (ms).
@@ -98,6 +112,8 @@ pub struct BenchReport {
     pub p99_ms: f64,
     /// Process resident set size in bytes (Linux `/proc/self/smaps_rollup`; `null` elsewhere).
     pub rss_bytes: Option<u64>,
+    /// Process peak resident set size high-water mark in bytes (Linux `/proc/self/status` `VmHWM`; `null` elsewhere).
+    pub peak_rss_bytes: Option<u64>,
     /// Current CLI executable size in bytes.
     pub artifact_bytes: Option<u64>,
 }
@@ -118,10 +134,18 @@ pub fn validate(config: &BenchConfig) -> Result<(), String> {
     {
         return Err("--max-p95-ms must be finite and > 0".into());
     }
+    if let Some(ms) = config.max_ttff_ms
+        && !(ms.is_finite() && ms > 0.0)
+    {
+        return Err("--max-ttff-ms must be finite and > 0".into());
+    }
+    if config.max_peak_rss_bytes == Some(0) {
+        return Err("--max-peak-rss-bytes must be > 0".into());
+    }
     Ok(())
 }
 
-/// Enforce regression ceilings when `config.check` is enabled (`SPEC-V4-03-R5`).
+/// Enforce regression ceilings when `config.check` is enabled (`SPEC-V4-03-R5`, `SPEC-V5-06-R3`).
 pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<(), String> {
     if !config.check {
         return Ok(());
@@ -132,6 +156,27 @@ pub fn check_thresholds(config: &BenchConfig, report: &BenchReport) -> Result<()
             "bench gate failed: p95_ms={:.3} exceeds max_p95_ms={ceiling:.3}",
             report.p95_ms
         ));
+    }
+    let ttff_ceiling = config.max_ttff_ms.unwrap_or(DEFAULT_MAX_TTFF_MS);
+    if !report.max_ttff_ms.is_finite() || report.max_ttff_ms > ttff_ceiling {
+        return Err(format!(
+            "bench gate failed: max_ttff_ms={:.3} exceeds max_ttff_ms={ttff_ceiling:.3}",
+            report.max_ttff_ms
+        ));
+    }
+    let rss_ceiling = config
+        .max_peak_rss_bytes
+        .unwrap_or(DEFAULT_MAX_PEAK_RSS_BYTES);
+    match report.peak_rss_bytes {
+        Some(peak) if peak > rss_ceiling => {
+            return Err(format!(
+                "bench gate failed: peak_rss_bytes={peak} exceeds max_peak_rss_bytes={rss_ceiling}"
+            ));
+        }
+        None if cfg!(target_os = "linux") => {
+            return Err("bench gate failed: peak_rss_bytes unavailable on Linux".into());
+        }
+        _ => {}
     }
     if report
         .runs
@@ -168,6 +213,29 @@ pub fn resident_bytes() -> Option<u64> {
     let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
     let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
     kib.checked_mul(1024)
+}
+
+fn parse_proc_status_vmhwm_bytes(text: &str) -> Option<u64> {
+    let line = text.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("VmHWM:") {
+        return None;
+    }
+    let kib: u64 = parts.next()?.parse().ok()?;
+    if parts.next() != Some("kB") {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+/// Read peak resident set size (`VmHWM`) on Linux; returns `None` safely elsewhere.
+#[must_use]
+pub fn peak_resident_bytes() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_vmhwm_bytes(&text)
 }
 
 /// Read current CLI binary size in bytes.
@@ -313,16 +381,21 @@ pub fn run_bench(config: &BenchConfig) -> Result<BenchReport, FormaError> {
         backend_name = name;
         runs.push(run);
     }
+    let cold_ttff_ms = runs.first().map_or(0.0, |r| r.ttff_ms);
+    let max_ttff_ms = runs.iter().map(|r| r.ttff_ms).fold(0.0_f64, f64::max);
     Ok(BenchReport {
         workload,
         backend: backend_name,
         items: config.items,
         frames_per_run: config.frames,
         runs,
+        cold_ttff_ms,
+        max_ttff_ms,
         p50_ms: percentile(&all_samples, 0.50).unwrap_or(0.0),
         p95_ms: percentile(&all_samples, 0.95).unwrap_or(0.0),
         p99_ms: percentile(&all_samples, 0.99).unwrap_or(0.0),
         rss_bytes: resident_bytes(),
+        peak_rss_bytes: peak_resident_bytes(),
         artifact_bytes: artifact_bytes(),
     })
 }
@@ -351,8 +424,15 @@ pub fn render_text(report: &BenchReport) -> String {
         ));
     }
     out.push_str(&format!(
-        "  aggregate: p50={:.2}ms p95={:.2}ms p99={:.2}ms rss_bytes={:?} artifact_bytes={:?}\n",
-        report.p50_ms, report.p95_ms, report.p99_ms, report.rss_bytes, report.artifact_bytes
+        "  aggregate: cold_ttff={:.2}ms max_ttff={:.2}ms p50={:.2}ms p95={:.2}ms p99={:.2}ms rss_bytes={:?} peak_rss_bytes={:?} artifact_bytes={:?}\n",
+        report.cold_ttff_ms,
+        report.max_ttff_ms,
+        report.p50_ms,
+        report.p95_ms,
+        report.p99_ms,
+        report.rss_bytes,
+        report.peak_rss_bytes,
+        report.artifact_bytes
     ));
     out
 }
@@ -379,6 +459,8 @@ mod tests {
             json: true,
             check: false,
             max_p95_ms: None,
+            max_ttff_ms: None,
+            max_peak_rss_bytes: None,
             variable_height: false,
         };
         let report = run_bench(&config).unwrap();
@@ -391,12 +473,19 @@ mod tests {
         );
         let json: serde_json::Value = serde_json::from_str(&render_json(&report).unwrap()).unwrap();
         assert_eq!(json["runs"].as_array().unwrap().len(), 3);
+        assert!(json.get("cold_ttff_ms").is_some());
+        assert!(json.get("max_ttff_ms").is_some());
         assert!(json.get("p50_ms").is_some());
         assert!(json.get("p95_ms").is_some());
         assert!(json.get("p99_ms").is_some());
         assert!(json.get("rss_bytes").is_some());
+        assert!(json.get("peak_rss_bytes").is_some());
         if cfg!(target_os = "linux") {
             assert!(!json["rss_bytes"].is_null(), "Linux must report real RSS");
+            assert!(
+                !json["peak_rss_bytes"].is_null(),
+                "Linux must report real peak RSS (VmHWM)"
+            );
         }
         assert!(json["artifact_bytes"].as_u64().unwrap() > 0);
     }
@@ -421,22 +510,27 @@ mod tests {
             frames_per_run: 4,
             runs: vec![BenchRun {
                 run_index: 0,
-                ttff_ms: 1.0,
+                ttff_ms: 12.0,
                 p50_ms: 2.0,
                 p95_ms: 5.0,
                 p99_ms: 6.0,
                 duration_ms: 10.0,
                 window_rows: 16,
             }],
+            cold_ttff_ms: 12.0,
+            max_ttff_ms: 12.0,
             p50_ms: 2.0,
             p95_ms: 5.0,
             p99_ms: 6.0,
-            rss_bytes: None,
+            rss_bytes: Some(8 * 1024 * 1024),
+            peak_rss_bytes: Some(12 * 1024 * 1024),
             artifact_bytes: Some(1),
         };
         let ok_cfg = BenchConfig {
             check: true,
             max_p95_ms: Some(10.0),
+            max_ttff_ms: Some(150.0),
+            max_peak_rss_bytes: Some(20 * 1024 * 1024),
             ..BenchConfig::default()
         };
         assert!(check_thresholds(&ok_cfg, &report).is_ok());
@@ -447,6 +541,28 @@ mod tests {
             ..BenchConfig::default()
         };
         assert!(check_thresholds(&fail_cfg, &report).is_err());
+
+        let ttff_fail = check_thresholds(
+            &BenchConfig {
+                check: true,
+                max_ttff_ms: Some(5.0),
+                ..BenchConfig::default()
+            },
+            &report,
+        )
+        .unwrap_err();
+        assert!(ttff_fail.contains("ttff_ms"), "{ttff_fail}");
+
+        let rss_fail = check_thresholds(
+            &BenchConfig {
+                check: true,
+                max_peak_rss_bytes: Some(10 * 1024 * 1024),
+                ..BenchConfig::default()
+            },
+            &report,
+        )
+        .unwrap_err();
+        assert!(rss_fail.contains("peak_rss_bytes"), "{rss_fail}");
 
         assert!(
             validate(&BenchConfig {
@@ -461,6 +577,68 @@ mod tests {
                 ..BenchConfig::default()
             })
             .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_ttff_ms: Some(f64::NAN),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_ttff_ms: Some(0.0),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_ttff_ms: Some(-1.0),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&BenchConfig {
+                max_peak_rss_bytes: Some(0),
+                ..BenchConfig::default()
+            })
+            .is_err()
+        );
+
+        let no_rss = BenchReport {
+            peak_rss_bytes: None,
+            ..report
+        };
+        let no_rss_res = check_thresholds(&ok_cfg, &no_rss);
+        if cfg!(target_os = "linux") {
+            let err = no_rss_res.unwrap_err();
+            assert!(err.contains("peak_rss_bytes"), "{err}");
+        } else {
+            assert!(no_rss_res.is_ok());
+        }
+    }
+
+    #[test]
+    fn parse_proc_status_vmhwm_bytes_handles_valid_missing_and_overflow() {
+        assert_eq!(
+            parse_proc_status_vmhwm_bytes(
+                "Name:\tforma\nVmHWM:\t   10240 kB\nVmRSS:\t   9000 kB\n"
+            ),
+            Some(10_485_760)
+        );
+        // Unit must strictly be `kB`.
+        assert_eq!(parse_proc_status_vmhwm_bytes("VmHWM:\t   10240 MB\n"), None);
+        assert_eq!(parse_proc_status_vmhwm_bytes("VmHWM:\t   10240\n"), None);
+        assert_eq!(parse_proc_status_vmhwm_bytes("Name:\tforma\n"), None);
+        assert_eq!(
+            parse_proc_status_vmhwm_bytes("VmHWM:\tnotanumber kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_status_vmhwm_bytes(&format!("VmHWM:\t{} kB\n", u64::MAX)),
+            None
         );
     }
 

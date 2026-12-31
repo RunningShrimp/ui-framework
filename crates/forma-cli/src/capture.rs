@@ -14,8 +14,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use forma_ax::journal::sha256_hex;
 use forma_ax::{AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_CAPTURE_FRAME};
 use forma_kernel::{
-    Affine2D, FormaError, GlyphRunData, ImageBuffer, ImageFit, Paint, PixelBuffer, PositionedGlyph,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RoundedClip, SceneItem, Stroke,
+    Affine2D, ColorSpace, FormaError, GlyphRunData, ImageBuffer, ImageFit, Paint, PixelBuffer,
+    PositionedGlyph, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RoundedClip,
+    SceneItem, Stroke, WideColor,
 };
 use forma_render::{CpuBackend, decode_png, encode_png};
 use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
@@ -46,10 +47,147 @@ pub const MIN_SSIM_THRESHOLD: f64 = 0.995;
 pub const ALL_OVERLAYS: &[&str] = &["hit_rects", "voronoi", "apca", "focus_order", "ax_tags"];
 /// All supported `--backends` tokens.
 pub const ALL_BACKENDS: &[&str] = &["cpu", "gpu", "web", "sim"];
-/// Deterministic CPU/GPU golden scene names (`320×240`, `DPR=1`).
-pub const CPU_GPU_SCENES: &[&str] = &["default", "primitives", "glyph-atlas"];
+/// Deterministic CPU/GPU golden scene names (`320×240` @ DPR=1; `dpr_2x` is `640×480` @ DPR=2).
+pub const CPU_GPU_SCENES: &[&str] = &[
+    "default",
+    "primitives",
+    "glyph-atlas",
+    "backdrop_blur",
+    "wide_color",
+    "dpr_2x",
+];
 /// Real headless Chrome CDP Web golden scene name (`1120×700`, `DPR=1`).
 pub const WEB_SCENES: &[&str] = &["workbench-default"];
+/// Current golden manifest schema version (`SPEC-V5-06-R3`).
+pub const GOLDEN_MANIFEST_SCHEMA_VERSION: u64 = 2;
+/// Canonical OS/target matrix entries declared in `tests/goldens/manifest.json` (`>= 5` runnable OS targets plus simulator slots).
+pub const KNOWN_PLATFORMS: &[&str] = &[
+    "macos-aarch64",
+    "linux-wayland",
+    "linux-x11",
+    "windows-x64",
+    "web-chromium",
+    "ios-sim",
+    "android-emu",
+];
+const WIDE_COLOR_PRECISION_NOTE: &str = "PNG stores 8-bit sRGB tone-mapped/gamut-mapped projection; unclamped FP16 headroom verified by Task 2 GPU test";
+
+/// Static dimensions, DPR, and working color space metadata for a golden scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneMeta {
+    /// Physical pixel width.
+    pub width: u32,
+    /// Physical pixel height.
+    pub height: u32,
+    /// Device pixel ratio baked into geometry.
+    pub dpr: f32,
+    /// Color space identifier written into `manifest.json`.
+    pub color_space: &'static str,
+}
+
+/// Return dimensions, DPR, and color space metadata for a named golden scene.
+#[must_use]
+pub fn scene_metadata(scene: &str) -> SceneMeta {
+    match scene {
+        "wide_color" => SceneMeta {
+            width: VIEWPORT_W as u32,
+            height: VIEWPORT_H as u32,
+            dpr: 1.0,
+            color_space: "display-p3-extended-linear",
+        },
+        "dpr_2x" => SceneMeta {
+            width: (VIEWPORT_W as u32) * 2,
+            height: (VIEWPORT_H as u32) * 2,
+            dpr: 2.0,
+            color_space: "srgb",
+        },
+        "workbench-default" => SceneMeta {
+            width: WEB_STAGE_W,
+            height: WEB_STAGE_H,
+            dpr: 1.0,
+            color_space: "srgb",
+        },
+        _ => SceneMeta {
+            width: VIEWPORT_W as u32,
+            height: VIEWPORT_H as u32,
+            dpr: 1.0,
+            color_space: "srgb",
+        },
+    }
+}
+
+/// Validate a `--platform` identifier (`[a-z0-9-]+`, non-empty) to prevent path traversal.
+pub fn validate_platform_id(raw: &str) -> Result<String, CliError> {
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(CliError::usage(format!(
+            "invalid --platform `{raw}` (expected non-empty lowercase ASCII [a-z0-9-]+)"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Detect the canonical golden matrix platform ID for the current host.
+#[must_use]
+pub fn default_platform_id() -> String {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macos-aarch64".to_owned(),
+        ("windows", "x86_64") => "windows-x64".to_owned(),
+        ("linux", arch) => {
+            if std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .is_some_and(|v| !v.is_empty())
+            {
+                "linux-wayland".to_owned()
+            } else if std::env::var("DISPLAY").ok().is_some_and(|v| !v.is_empty()) {
+                "linux-x11".to_owned()
+            } else {
+                format!("linux-{arch}")
+            }
+        }
+        (os, arch) => format!("{os}-{arch}"),
+    }
+}
+
+fn host_platform_id() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn entry_platform_for(backend: CaptureBackend, active_platform: &str) -> String {
+    if backend == CaptureBackend::Web {
+        "web-chromium".to_owned()
+    } else {
+        active_platform.to_owned()
+    }
+}
+
+fn validate_relative_golden_path(rel: &str) -> Result<PathBuf, CliError> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.contains('%')
+        || rel.starts_with('/')
+    {
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("invalid relative golden path `{rel}`"),
+        ));
+    }
+    let path = Path::new(rel);
+    if path
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("non-normal relative golden path `{rel}`"),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
 
 /// Supported backend matrix targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +274,8 @@ pub struct BackendCaptureConfig {
     pub update: bool,
     /// Optional prebuilt wasm-bindgen pkg directory for `web` capture.
     pub web_pkg: Option<PathBuf>,
+    /// Target platform ID (e.g. `macos-aarch64`, `linux-wayland`, `windows-x64`); `None` auto-detects host.
+    pub platform: Option<String>,
 }
 
 /// Parse and validate a comma-separated `--overlay` flag value.
@@ -279,6 +419,9 @@ struct BackendCapturedFrame {
     scene: String,
     buffer: PixelBuffer,
     png: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    encoded_blurs: Option<u32>,
+    hdr_target_format: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -289,6 +432,7 @@ struct CaptureThresholds {
 
 #[derive(Serialize)]
 struct BackendResultEntry {
+    platform: String,
     backend: String,
     renderer: String,
     scene: String,
@@ -306,6 +450,7 @@ struct BackendResultEntry {
 struct BackendMatrixReport {
     schema_version: u32,
     mode: String,
+    platform: String,
     thresholds: CaptureThresholds,
     overall_pass: bool,
     results: Vec<BackendResultEntry>,
@@ -859,6 +1004,372 @@ fn build_glyph_atlas_scene() -> RecordedSceneFrame {
     }
 }
 
+/// Build the deterministic `backdrop_blur` scene frame (`320×240`, opaque alpha, 2 nested blurs).
+fn build_backdrop_blur_scene() -> RecordedSceneFrame {
+    let checker_rgba: Arc<[u8]> = Arc::from([
+        248, 250, 252, 255, 15, 23, 42, 255, 15, 23, 42, 255, 248, 250, 252, 255,
+    ]);
+    let checker = ImageBuffer::with_id(2, 2, checker_rgba, 2);
+
+    RecordedSceneFrame {
+        frame_index: 0,
+        items: vec![
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: VIEWPORT_W,
+                    height: VIEWPORT_H,
+                },
+                rgba: [15, 23, 42, 255],
+                clip: None,
+            },
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 84.0,
+                    height: VIEWPORT_H,
+                },
+                rgba: [14, 165, 233, 255],
+                clip: None,
+            },
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 84.0,
+                    y: 0.0,
+                    width: 84.0,
+                    height: VIEWPORT_H,
+                },
+                rgba: [244, 63, 94, 255],
+                clip: None,
+            },
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 168.0,
+                    y: 0.0,
+                    width: 84.0,
+                    height: VIEWPORT_H,
+                },
+                rgba: [250, 204, 21, 255],
+                clip: None,
+            },
+            SceneItem::Image {
+                rect: Rect {
+                    x: 96.0,
+                    y: 72.0,
+                    width: 128.0,
+                    height: 128.0,
+                },
+                image: checker,
+                fit: ImageFit::Fill,
+                radii: [0.0; 4],
+                clip: None,
+            },
+            // depth == 0 Dual-Kawase blur.
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 20.0,
+                    y: 24.0,
+                    width: 132.0,
+                    height: 120.0,
+                },
+                radii: [14.0; 4],
+                sigma: 8.0,
+                tint: [255, 255, 255, 110],
+                clip: None,
+            },
+            // depth == 1 nested blur: opacity=1.0, pure identity, and 10px inset inside rounded clip
+            // so `classify_blur_op` keeps it on Dual-Kawase instead of falling back to flat tint.
+            SceneItem::PushLayer {
+                clip: Some(RoundedClip {
+                    rect: Rect {
+                        x: 156.0,
+                        y: 92.0,
+                        width: 144.0,
+                        height: 124.0,
+                    },
+                    radii: [10.0; 4],
+                }),
+                opacity: 1.0,
+                transform: Affine2D::IDENTITY,
+            },
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 166.0,
+                    y: 102.0,
+                    width: 124.0,
+                    height: 104.0,
+                },
+                radii: [8.0; 4],
+                sigma: 14.0,
+                tint: [15, 23, 42, 96],
+                clip: None,
+            },
+            SceneItem::PopLayer,
+        ],
+    }
+}
+
+/// Build the deterministic `wide_color` scene frame (`320×240`, opaque alpha, Display P3 + HDR).
+fn build_wide_color_scene() -> Result<RecordedSceneFrame, FormaError> {
+    let p3_swatches = [
+        WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 0.0,
+            g: 0.95,
+            b: 0.85,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::DisplayP3,
+            r: 1.0,
+            g: 0.35,
+            b: 0.0,
+            alpha: 1.0,
+        },
+    ];
+    let hdr_ramp = [
+        WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 1.25,
+            g: 1.25,
+            b: 1.25,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 1.5,
+            g: 1.5,
+            b: 1.5,
+            alpha: 1.0,
+        },
+        WideColor {
+            space: ColorSpace::ExtendedLinear,
+            r: 2.0,
+            g: 1.6,
+            b: 1.2,
+            alpha: 1.0,
+        },
+    ];
+
+    let mut items = Vec::with_capacity(15);
+    items.push(SceneItem::Rect {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: VIEWPORT_W,
+            height: VIEWPORT_H,
+        },
+        rgba: [15, 23, 42, 255],
+        clip: None,
+    });
+    for (idx, color) in p3_swatches.into_iter().enumerate() {
+        items.push(SceneItem::WideRect {
+            rect: Rect {
+                x: 16.0 + (idx as f32) * 59.0,
+                y: 20.0,
+                width: 52.0,
+                height: 64.0,
+            },
+            radii: [6.0; 4],
+            color,
+            clip: None,
+        });
+    }
+    for (idx, color) in hdr_ramp.into_iter().enumerate() {
+        items.push(SceneItem::WideRect {
+            rect: Rect {
+                x: 16.0 + (idx as f32) * 74.0,
+                y: 98.0,
+                width: 66.0,
+                height: 64.0,
+            },
+            radii: [6.0; 4],
+            color,
+            clip: None,
+        });
+    }
+    for (idx, color) in p3_swatches.into_iter().enumerate() {
+        let srgb = color.to_srgb_rgba8()?;
+        items.push(SceneItem::RoundedRect {
+            rect: Rect {
+                x: 16.0 + (idx as f32) * 59.0,
+                y: 176.0,
+                width: 52.0,
+                height: 44.0,
+            },
+            radii: [6.0; 4],
+            fill: Paint::Solid(srgb),
+            border: None,
+            clip: None,
+        });
+    }
+    Ok(RecordedSceneFrame {
+        frame_index: 0,
+        items,
+    })
+}
+
+/// Build the deterministic `dpr_2x` scene frame (`640×480` physical = `320×240` logical @ DPR=2).
+fn build_dpr_2x_scene() -> RecordedSceneFrame {
+    const DPR: f32 = 2.0;
+    let sc = |v: f32| v * DPR;
+    RecordedSceneFrame {
+        frame_index: 0,
+        items: vec![
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: sc(VIEWPORT_W),
+                    height: sc(VIEWPORT_H),
+                },
+                rgba: [248, 250, 252, 255],
+                clip: None,
+            },
+            // 0.5px and 1.0px logical hairlines (1px and 2px physical).
+            SceneItem::Rect {
+                rect: Rect {
+                    x: sc(16.0),
+                    y: sc(18.0),
+                    width: sc(288.0),
+                    height: sc(0.5),
+                },
+                rgba: [15, 23, 42, 255],
+                clip: None,
+            },
+            SceneItem::Rect {
+                rect: Rect {
+                    x: sc(16.0),
+                    y: sc(28.0),
+                    width: sc(288.0),
+                    height: sc(1.0),
+                },
+                rgba: [37, 99, 235, 255],
+                clip: None,
+            },
+            SceneItem::BoxShadow {
+                rect: Rect {
+                    x: sc(16.0),
+                    y: sc(46.0),
+                    width: sc(168.0),
+                    height: sc(104.0),
+                },
+                radii: [sc(12.0); 4],
+                color: [15, 23, 42, 68],
+                blur: sc(8.0),
+                spread: sc(1.5),
+                offset: (0.0, sc(3.0)),
+                clip: None,
+            },
+            SceneItem::RoundedRect {
+                rect: Rect {
+                    x: sc(16.0),
+                    y: sc(46.0),
+                    width: sc(168.0),
+                    height: sc(104.0),
+                },
+                radii: [sc(12.0); 4],
+                fill: Paint::LinearGradient {
+                    start: (sc(16.0), sc(46.0)),
+                    end: (sc(184.0), sc(150.0)),
+                    stops: vec![(0.0, [14, 165, 233, 255]), (1.0, [79, 70, 229, 255])],
+                },
+                border: Some(Stroke {
+                    width: sc(1.0),
+                    color: [15, 23, 42, 200],
+                }),
+                clip: None,
+            },
+            SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: sc(124.0),
+                    y: sc(110.0),
+                    width: sc(176.0),
+                    height: sc(96.0),
+                },
+                radii: [sc(10.0); 4],
+                sigma: sc(6.0),
+                tint: [255, 255, 255, 136],
+                clip: None,
+            },
+            SceneItem::GlyphRun {
+                run: GlyphRunData {
+                    font_id: GOLDEN_FONT_ID,
+                    font_index: 0,
+                    font_size: sc(14.0),
+                    rgba: [15, 23, 42, 255],
+                    is_color: false,
+                    variations: Vec::new(),
+                    glyphs: vec![
+                        PositionedGlyph {
+                            glyph_id: 43,
+                            x: sc(140.0),
+                            y: sc(166.0),
+                        },
+                        PositionedGlyph {
+                            glyph_id: 72,
+                            x: sc(151.25),
+                            y: sc(166.0),
+                        },
+                        PositionedGlyph {
+                            glyph_id: 79,
+                            x: sc(160.5),
+                            y: sc(166.0),
+                        },
+                        PositionedGlyph {
+                            glyph_id: 79,
+                            x: sc(165.75),
+                            y: sc(166.0),
+                        },
+                        PositionedGlyph {
+                            glyph_id: 82,
+                            x: sc(171.0),
+                            y: sc(166.0),
+                        },
+                    ],
+                },
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: sc(VIEWPORT_W),
+                    height: sc(VIEWPORT_H),
+                },
+                clip: None,
+            },
+        ],
+    }
+}
+
 fn ensure_opaque_canvas(buffer: &mut PixelBuffer, fill_rgb: [u8; 3]) {
     // Keep alpha opaque where the scene relies on the backend background color
     // so CPU (transparent clear) and GPU (opaque black clear) match identically.
@@ -875,7 +1386,8 @@ fn ensure_opaque_canvas(buffer: &mut PixelBuffer, fill_rgb: [u8; 3]) {
 }
 
 fn render_cpu_scene(scene: &str) -> Result<BackendCapturedFrame, FormaError> {
-    let mut cpu = CpuBackend::new(VIEWPORT_W as u16, VIEWPORT_H as u16);
+    let meta = scene_metadata(scene);
+    let mut cpu = CpuBackend::new(meta.width as u16, meta.height as u16);
     cpu.set_deterministic_atlas(true);
     let mut buffer = match scene {
         "default" => {
@@ -890,6 +1402,22 @@ fn render_cpu_scene(scene: &str) -> Result<BackendCapturedFrame, FormaError> {
         "glyph-atlas" => {
             cpu.register_font_bytes(GOLDEN_FONT_ID, Arc::from(NOTO_SANS_TTF))?;
             let frame = build_glyph_atlas_scene();
+            cpu.submit_frame(&frame)?;
+            cpu.readback_rgba(None)?
+        }
+        "backdrop_blur" => {
+            let frame = build_backdrop_blur_scene();
+            cpu.submit_frame(&frame)?;
+            cpu.readback_rgba(None)?
+        }
+        "wide_color" => {
+            let frame = build_wide_color_scene()?;
+            cpu.submit_frame(&frame)?;
+            cpu.readback_rgba(None)?
+        }
+        "dpr_2x" => {
+            cpu.register_font_bytes(GOLDEN_FONT_ID, Arc::from(NOTO_SANS_TTF))?;
+            let frame = build_dpr_2x_scene();
             cpu.submit_frame(&frame)?;
             cpu.readback_rgba(None)?
         }
@@ -909,25 +1437,37 @@ fn render_cpu_scene(scene: &str) -> Result<BackendCapturedFrame, FormaError> {
         scene: scene.to_owned(),
         buffer,
         png,
+        encoded_blurs: None,
+        hdr_target_format: None,
     })
 }
 
 #[cfg(feature = "gpu")]
 fn render_gpu_scenes(scenes: &[String]) -> Result<Vec<BackendCapturedFrame>, (String, String)> {
-    let w = VIEWPORT_W as u16;
-    let h = VIEWPORT_H as u16;
     let mut out = Vec::with_capacity(scenes.len());
-    let mut shared_gpu: Option<forma_render::gpu::GpuBackend> = None;
+    // Key GPU backends by (width, height, wants_hdr) so `dpr_2x` (640x480) and `wide_color` (HDR)
+    // never reuse a mismatched SDR 320x240 target.
+    let mut shared_gpus: BTreeMap<(u16, u16, bool), forma_render::gpu::GpuBackend> =
+        BTreeMap::new();
+    let mut font_loaded: std::collections::BTreeSet<(u16, u16, bool)> =
+        std::collections::BTreeSet::new();
 
     for scene in scenes {
+        let meta = scene_metadata(scene);
+        let w = meta.width as u16;
+        let h = meta.height as u16;
+        let mut encoded_blurs = None;
+        let mut hdr_target_format = None;
+
         let mut buffer = match scene.as_str() {
             "default" => {
-                let gpu = forma_render::gpu::GpuBackend::new(w, h).map_err(|e| {
+                let mut gpu = forma_render::gpu::GpuBackend::new(w, h).map_err(|e| {
                     (
                         "unavailable".to_owned(),
                         format!("GpuBackend unavailable: {e}"),
                     )
                 })?;
+                gpu.set_deterministic_atlas(true);
                 let (mut engine, _root) = build_story_with_backend("default", 4, Box::new(gpu))
                     .map_err(|e| {
                         (
@@ -942,60 +1482,71 @@ fn render_gpu_scenes(scenes: &[String]) -> Result<Vec<BackendCapturedFrame>, (St
                     )
                 })?
             }
-            "primitives" => {
-                let gpu = match shared_gpu.as_mut() {
-                    Some(g) => g,
-                    None => {
-                        let created = forma_render::gpu::GpuBackend::new(w, h).map_err(|e| {
-                            (
-                                "unavailable".to_owned(),
-                                format!("GpuBackend unavailable: {e}"),
-                            )
-                        })?;
-                        shared_gpu.insert(created)
+            "primitives" | "glyph-atlas" | "backdrop_blur" | "wide_color" | "dpr_2x" => {
+                let wants_hdr = scene == "wide_color";
+                let key = (w, h, wants_hdr);
+                if let std::collections::btree_map::Entry::Vacant(slot) = shared_gpus.entry(key) {
+                    let mut created = if wants_hdr {
+                        forma_render::gpu::GpuBackend::new_with_config(
+                            w,
+                            h,
+                            forma_render::gpu::GpuBackendConfig {
+                                color_space:
+                                    forma_render::gpu_window::ColorSpacePreference::HdrExtendedLinear,
+                            },
+                        )
+                    } else {
+                        forma_render::gpu::GpuBackend::new(w, h)
                     }
-                };
-                let frame = build_primitives_scene();
-                gpu.submit_frame(&frame).map_err(|e| {
-                    (
-                        "unavailable".to_owned(),
-                        format!("GpuBackend primitives failed: {e}"),
-                    )
-                })?;
-                gpu.readback_rgba(None).map_err(|e| {
-                    (
-                        "unavailable".to_owned(),
-                        format!("GpuBackend readback failed: {e}"),
-                    )
-                })?
-            }
-            "glyph-atlas" => {
-                let gpu = match shared_gpu.as_mut() {
-                    Some(g) => g,
-                    None => {
-                        let created = forma_render::gpu::GpuBackend::new(w, h).map_err(|e| {
-                            (
-                                "unavailable".to_owned(),
-                                format!("GpuBackend unavailable: {e}"),
-                            )
-                        })?;
-                        shared_gpu.insert(created)
-                    }
-                };
-                gpu.register_font_bytes(GOLDEN_FONT_ID, Arc::from(NOTO_SANS_TTF))
                     .map_err(|e| {
                         (
                             "unavailable".to_owned(),
-                            format!("GpuBackend font register failed: {e}"),
+                            format!("GpuBackend unavailable: {e}"),
                         )
                     })?;
-                let frame = build_glyph_atlas_scene();
+                    created.set_deterministic_atlas(true);
+                    slot.insert(created);
+                }
+                let Some(gpu) = shared_gpus.get_mut(&key) else {
+                    return Err((
+                        "unavailable".to_owned(),
+                        "GpuBackend cache insertion failed".to_owned(),
+                    ));
+                };
+                if (scene == "glyph-atlas" || scene == "dpr_2x") && font_loaded.insert(key) {
+                    gpu.register_font_bytes(GOLDEN_FONT_ID, Arc::from(NOTO_SANS_TTF))
+                        .map_err(|e| {
+                            (
+                                "unavailable".to_owned(),
+                                format!("GpuBackend font register failed: {e}"),
+                            )
+                        })?;
+                }
+                let frame = match scene.as_str() {
+                    "primitives" => build_primitives_scene(),
+                    "glyph-atlas" => build_glyph_atlas_scene(),
+                    "backdrop_blur" => build_backdrop_blur_scene(),
+                    "wide_color" => build_wide_color_scene().map_err(|e| {
+                        (
+                            "unavailable".to_owned(),
+                            format!("build_wide_color_scene failed: {e}"),
+                        )
+                    })?,
+                    "dpr_2x" => build_dpr_2x_scene(),
+                    _ => unreachable!(),
+                };
                 gpu.submit_frame(&frame).map_err(|e| {
                     (
                         "unavailable".to_owned(),
-                        format!("GpuBackend glyph-atlas failed: {e}"),
+                        format!("GpuBackend {scene} failed: {e}"),
                     )
                 })?;
+                if scene == "backdrop_blur" {
+                    encoded_blurs = Some(gpu.last_frame_counters().encoded_blurs_per_frame);
+                }
+                if wants_hdr {
+                    hdr_target_format = gpu.hdr_target_format().map(|f| format!("{f:?}"));
+                }
                 gpu.readback_rgba(None).map_err(|e| {
                     (
                         "unavailable".to_owned(),
@@ -1021,6 +1572,8 @@ fn render_gpu_scenes(scenes: &[String]) -> Result<Vec<BackendCapturedFrame>, (St
             scene: scene.clone(),
             buffer,
             png,
+            encoded_blurs,
+            hdr_target_format,
         });
     }
     Ok(out)
@@ -1044,12 +1597,14 @@ fn selected_scenes_for(backend: CaptureBackend, filter: &[String]) -> Vec<String
 }
 
 fn unavailable_entry(
+    platform: &str,
     backend: CaptureBackend,
     scene: &str,
     status: &str,
     error: String,
 ) -> BackendResultEntry {
     BackendResultEntry {
+        platform: platform.to_owned(),
         backend: backend.as_str().to_owned(),
         renderer: "none".to_owned(),
         scene: scene.to_owned(),
@@ -1068,10 +1623,16 @@ fn exit_code_for_results(results: &[BackendResultEntry]) -> i32 {
     if results.iter().all(|r| r.pass) {
         return EXIT_OK;
     }
-    if results
-        .iter()
-        .any(|r| r.status == "drift" || r.status == "runner-pending")
-    {
+    if results.iter().any(|r| {
+        matches!(
+            r.status.as_str(),
+            "drift"
+                | "runner-pending"
+                | "pending-ci-remote"
+                | "missing-baseline"
+                | "manifest-sha-mismatch"
+        )
+    }) {
         EXIT_GATE
     } else {
         EXIT_IO
@@ -1111,8 +1672,13 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     })
 }
 
-fn commit_goldens(goldens_dir: &Path, captured: &[BackendCapturedFrame]) -> Result<(), CliError> {
+fn commit_goldens(
+    goldens_dir: &Path,
+    captured: &[BackendCapturedFrame],
+    active_platform: &str,
+) -> Result<(), CliError> {
     let manifest_path = goldens_dir.join("manifest.json");
+    let mut platforms = Map::new();
     let mut entries = Map::new();
     if manifest_path.is_file() {
         let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
@@ -1127,48 +1693,93 @@ fn commit_goldens(goldens_dir: &Path, captured: &[BackendCapturedFrame]) -> Resu
                 format!("malformed manifest {}: {e}", manifest_path.display()),
             )
         })?;
-        if parsed.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        if parsed.get("schema_version").and_then(Value::as_u64)
+            != Some(GOLDEN_MANIFEST_SCHEMA_VERSION)
+        {
             return Err(CliError::new(
                 EXIT_IO,
                 format!(
-                    "unsupported manifest schema_version in {}",
+                    "unsupported manifest schema_version in {} (expected {GOLDEN_MANIFEST_SCHEMA_VERSION})",
                     manifest_path.display()
                 ),
             ));
         }
-        if let Some(existing) = parsed.get("entries").and_then(Value::as_object) {
-            entries = existing.clone();
+        if let Some(existing_platforms) = parsed.get("platforms").and_then(Value::as_object) {
+            platforms = existing_platforms.clone();
+        }
+        if let Some(existing_entries) = parsed.get("entries").and_then(Value::as_object) {
+            entries = existing_entries.clone();
         }
     }
 
-    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let capture_host = host_platform_id();
     for frame in captured {
-        let png_path = goldens_dir
-            .join(frame.backend.as_str())
-            .join(format!("{}.png", frame.scene));
-        write_file_atomic(&png_path, &frame.png)?;
-        let key = format!("{}/{}", frame.backend.as_str(), frame.scene);
-        let sha256 = sha256_hex(&frame.png);
-        entries.insert(
-            key,
-            json!({
-                "backend": frame.backend.as_str(),
-                "renderer": frame.renderer,
-                "scene": frame.scene,
-                "platform": platform,
-                "width": frame.buffer.width,
-                "height": frame.buffer.height,
-                "sha256": sha256,
-            }),
+        let entry_platform = entry_platform_for(frame.backend, active_platform);
+        let rel = format!(
+            "{entry_platform}/{}/{}.png",
+            frame.backend.as_str(),
+            frame.scene
         );
+        let rel_path = validate_relative_golden_path(&rel)?;
+        let png_path = goldens_dir.join(&rel_path);
+        write_file_atomic(&png_path, &frame.png)?;
+
+        let meta = scene_metadata(&frame.scene);
+        let sha256 = sha256_hex(&frame.png);
+        let mut entry = Map::new();
+        entry.insert("platform".into(), Value::String(entry_platform.clone()));
+        entry.insert("capture_host".into(), Value::String(capture_host.clone()));
+        entry.insert(
+            "backend".into(),
+            Value::String(frame.backend.as_str().to_owned()),
+        );
+        entry.insert("renderer".into(), Value::String(frame.renderer.clone()));
+        entry.insert("scene".into(), Value::String(frame.scene.clone()));
+        entry.insert("width".into(), Value::from(frame.buffer.width));
+        entry.insert("height".into(), Value::from(frame.buffer.height));
+        entry.insert("dpr".into(), Value::from(f64::from(meta.dpr)));
+        entry.insert("color_space".into(), Value::String(meta.color_space.into()));
+        if let Some(ref hdr_fmt) = frame.hdr_target_format {
+            entry.insert("hdr_target_format".into(), Value::String(hdr_fmt.clone()));
+        }
+        if frame.scene == "wide_color" {
+            entry.insert(
+                "precision_note".into(),
+                Value::String(WIDE_COLOR_PRECISION_NOTE.into()),
+            );
+        }
+        entry.insert("status".into(), Value::String("verified".into()));
+        entry.insert("path".into(), Value::String(rel));
+        entry.insert("sha256".into(), Value::String(sha256));
+
+        let key = format!(
+            "{entry_platform}/{}/{}",
+            frame.backend.as_str(),
+            frame.scene
+        );
+        entries.insert(key, Value::Object(entry));
+
+        let mut plat_obj = platforms
+            .remove(&entry_platform)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        plat_obj.insert("status".into(), Value::String("verified".into()));
+        plat_obj
+            .entry("os".to_owned())
+            .or_insert_with(|| Value::String(std::env::consts::OS.to_owned()));
+        plat_obj
+            .entry("arch".to_owned())
+            .or_insert_with(|| Value::String(std::env::consts::ARCH.to_owned()));
+        platforms.insert(entry_platform, Value::Object(plat_obj));
     }
 
     let manifest = json!({
-        "schema_version": 1,
+        "schema_version": GOLDEN_MANIFEST_SCHEMA_VERSION,
         "thresholds": {
             "max_channel_diff": MAX_CHANNEL_DIFF_LIMIT,
             "min_ssim": MIN_SSIM_THRESHOLD,
         },
+        "platforms": platforms,
         "entries": entries,
     });
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -1177,8 +1788,171 @@ fn commit_goldens(goldens_dir: &Path, captured: &[BackendCapturedFrame]) -> Resu
     write_file_atomic(&manifest_path, &manifest_bytes)
 }
 
+fn load_manifest_for_check(goldens_dir: &Path) -> Result<Option<(u64, Value)>, CliError> {
+    let manifest_path = goldens_dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+        CliError::new(
+            EXIT_IO,
+            format!("cannot read {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::new(
+            EXIT_IO,
+            format!("malformed manifest {}: {e}", manifest_path.display()),
+        )
+    })?;
+    let version = parsed
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_IO,
+                format!(
+                    "manifest missing schema_version: {}",
+                    manifest_path.display()
+                ),
+            )
+        })?;
+    if version != 1 && version != GOLDEN_MANIFEST_SCHEMA_VERSION {
+        return Err(CliError::new(
+            EXIT_IO,
+            format!(
+                "unsupported manifest schema_version {version} in {}",
+                manifest_path.display()
+            ),
+        ));
+    }
+    Ok(Some((version, parsed)))
+}
+
+fn verify_frame_against_png(
+    entry_platform: &str,
+    frame: &BackendCapturedFrame,
+    golden_path: &Path,
+    expected_sha256: Option<&str>,
+) -> BackendResultEntry {
+    if !golden_path.is_file() {
+        return BackendResultEntry {
+            platform: entry_platform.to_owned(),
+            backend: frame.backend.as_str().to_owned(),
+            renderer: frame.renderer.clone(),
+            scene: frame.scene.clone(),
+            width: frame.buffer.width,
+            height: frame.buffer.height,
+            max_channel_diff: 255,
+            mean_abs_err: 255.0,
+            ssim: 0.0,
+            status: "missing-baseline".to_owned(),
+            pass: false,
+            error: Some(format!(
+                "missing golden baseline: {}",
+                golden_path.display()
+            )),
+        };
+    }
+    let golden_bytes = match std::fs::read(golden_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return unavailable_entry(
+                entry_platform,
+                frame.backend,
+                &frame.scene,
+                "missing-baseline",
+                format!("cannot read {}: {e}", golden_path.display()),
+            );
+        }
+    };
+    let golden_buf = match decode_png(
+        &golden_bytes,
+        MAX_PNG_WIRE_BYTES,
+        MAX_PNG_DIM,
+        MAX_PNG_DECODED_BYTES,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            return unavailable_entry(
+                entry_platform,
+                frame.backend,
+                &frame.scene,
+                "drift",
+                format!("invalid golden PNG {}: {e}", golden_path.display()),
+            );
+        }
+    };
+    let metrics = compute_pixel_metrics(
+        &golden_buf.rgba,
+        &frame.buffer.rgba,
+        (golden_buf.width, golden_buf.height),
+        (frame.buffer.width, frame.buffer.height),
+    );
+    let px_pass = metrics_pass(&metrics);
+    if !px_pass {
+        return BackendResultEntry {
+            platform: entry_platform.to_owned(),
+            backend: frame.backend.as_str().to_owned(),
+            renderer: frame.renderer.clone(),
+            scene: frame.scene.clone(),
+            width: frame.buffer.width,
+            height: frame.buffer.height,
+            max_channel_diff: metrics.max_channel_diff,
+            mean_abs_err: metrics.mean_abs_err,
+            ssim: metrics.ssim,
+            status: "drift".to_owned(),
+            pass: false,
+            error: Some(format!(
+                "threshold exceeded (max_channel_diff={} > {MAX_CHANNEL_DIFF_LIMIT} or ssim={:.6} < {MIN_SSIM_THRESHOLD})",
+                metrics.max_channel_diff, metrics.ssim
+            )),
+        };
+    }
+    if let Some(expected_sha) = expected_sha256 {
+        let actual_sha = sha256_hex(&golden_bytes);
+        if actual_sha != expected_sha {
+            return BackendResultEntry {
+                platform: entry_platform.to_owned(),
+                backend: frame.backend.as_str().to_owned(),
+                renderer: frame.renderer.clone(),
+                scene: frame.scene.clone(),
+                width: frame.buffer.width,
+                height: frame.buffer.height,
+                max_channel_diff: metrics.max_channel_diff,
+                mean_abs_err: metrics.mean_abs_err,
+                ssim: metrics.ssim,
+                status: "manifest-sha-mismatch".to_owned(),
+                pass: false,
+                error: Some(format!(
+                    "manifest sha256 mismatch for {} (manifest={expected_sha}, disk={actual_sha})",
+                    golden_path.display()
+                )),
+            };
+        }
+    }
+    BackendResultEntry {
+        platform: entry_platform.to_owned(),
+        backend: frame.backend.as_str().to_owned(),
+        renderer: frame.renderer.clone(),
+        scene: frame.scene.clone(),
+        width: frame.buffer.width,
+        height: frame.buffer.height,
+        max_channel_diff: metrics.max_channel_diff,
+        mean_abs_err: metrics.mean_abs_err,
+        ssim: metrics.ssim,
+        status: "pass".to_owned(),
+        pass: true,
+        error: None,
+    }
+}
+
 /// Run cross-backend golden verification (`--check`) or baseline generation (`--update`).
 pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i32), CliError> {
+    let active_platform = match config.platform.as_deref() {
+        Some(raw) => validate_platform_id(raw)?,
+        None => default_platform_id(),
+    };
     let mut planned_total = 0usize;
     for &backend in &config.backends {
         planned_total += selected_scenes_for(backend, &config.scenes).len();
@@ -1197,12 +1971,14 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
         if scenes.is_empty() {
             continue;
         }
+        let entry_platform = entry_platform_for(backend, &active_platform);
         match backend {
             CaptureBackend::Cpu => {
                 for scene in scenes {
                     match render_cpu_scene(&scene) {
                         Ok(frame) => captured.push(frame),
                         Err(e) => failures.push(unavailable_entry(
+                            &entry_platform,
                             backend,
                             &scene,
                             "unavailable",
@@ -1215,7 +1991,13 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
                 Ok(frames) => captured.extend(frames),
                 Err((status, error)) => {
                     for scene in scenes {
-                        failures.push(unavailable_entry(backend, &scene, &status, error.clone()));
+                        failures.push(unavailable_entry(
+                            &entry_platform,
+                            backend,
+                            &scene,
+                            &status,
+                            error.clone(),
+                        ));
                     }
                 }
             },
@@ -1224,6 +2006,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
                 Err(error) => {
                     for scene in scenes {
                         failures.push(unavailable_entry(
+                            &entry_platform,
                             backend,
                             &scene,
                             "unavailable",
@@ -1235,6 +2018,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
             CaptureBackend::Sim => {
                 for scene in scenes {
                     failures.push(unavailable_entry(
+                        &entry_platform,
                         backend,
                         &scene,
                         "runner-pending",
@@ -1251,6 +2035,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
             // Refuse partial or fake goldens when any requested backend is unavailable/pending.
             for frame in &captured {
                 results.push(BackendResultEntry {
+                    platform: entry_platform_for(frame.backend, &active_platform),
                     backend: frame.backend.as_str().to_owned(),
                     renderer: frame.renderer.clone(),
                     scene: frame.scene.clone(),
@@ -1271,6 +2056,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
             let report = BackendMatrixReport {
                 schema_version: 1,
                 mode: "update".to_owned(),
+                platform: active_platform,
                 thresholds: CaptureThresholds {
                     max_channel_diff: MAX_CHANNEL_DIFF_LIMIT,
                     min_ssim: MIN_SSIM_THRESHOLD,
@@ -1281,9 +2067,10 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
             return Ok((render_report_json(&report)?, code));
         }
 
-        commit_goldens(&config.goldens_dir, &captured)?;
+        commit_goldens(&config.goldens_dir, &captured, &active_platform)?;
         for frame in &captured {
             results.push(BackendResultEntry {
+                platform: entry_platform_for(frame.backend, &active_platform),
                 backend: frame.backend.as_str().to_owned(),
                 renderer: frame.renderer.clone(),
                 scene: frame.scene.clone(),
@@ -1300,6 +2087,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
         let report = BackendMatrixReport {
             schema_version: 1,
             mode: "update".to_owned(),
+            platform: active_platform,
             thresholds: CaptureThresholds {
                 max_channel_diff: MAX_CHANNEL_DIFF_LIMIT,
                 min_ssim: MIN_SSIM_THRESHOLD,
@@ -1310,87 +2098,80 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
         return Ok((render_report_json(&report)?, EXIT_OK));
     }
 
+    let manifest_info = load_manifest_for_check(&config.goldens_dir)?;
     let mut results = Vec::with_capacity(captured.len() + failures.len());
     for frame in &captured {
-        let golden_path = config
-            .goldens_dir
-            .join(frame.backend.as_str())
-            .join(format!("{}.png", frame.scene));
-        if !golden_path.is_file() {
-            results.push(BackendResultEntry {
-                backend: frame.backend.as_str().to_owned(),
-                renderer: frame.renderer.clone(),
-                scene: frame.scene.clone(),
-                width: frame.buffer.width,
-                height: frame.buffer.height,
-                max_channel_diff: 255,
-                mean_abs_err: 255.0,
-                ssim: 0.0,
-                status: "missing-baseline".to_owned(),
-                pass: false,
-                error: Some(format!(
-                    "missing golden baseline: {}",
-                    golden_path.display()
-                )),
-            });
-            continue;
+        let entry_platform = entry_platform_for(frame.backend, &active_platform);
+        match manifest_info.as_ref() {
+            Some((2, manifest)) => {
+                let key = format!(
+                    "{entry_platform}/{}/{}",
+                    frame.backend.as_str(),
+                    frame.scene
+                );
+                let Some(entry) = manifest.get("entries").and_then(|e| e.get(&key)) else {
+                    results.push(unavailable_entry(
+                        &entry_platform,
+                        frame.backend,
+                        &frame.scene,
+                        "pending-ci-remote",
+                        format!("manifest missing v2 entry `{key}`"),
+                    ));
+                    continue;
+                };
+                let status = entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("PENDING-CI-REMOTE");
+                let path_opt = entry.get("path").and_then(Value::as_str);
+                if status == "PENDING-CI-REMOTE" || path_opt.is_none() {
+                    results.push(unavailable_entry(
+                        &entry_platform,
+                        frame.backend,
+                        &frame.scene,
+                        "pending-ci-remote",
+                        format!("baseline `{key}` is PENDING-CI-REMOTE"),
+                    ));
+                    continue;
+                }
+                let Some(rel_str) = path_opt else {
+                    continue;
+                };
+                let rel_path = match validate_relative_golden_path(rel_str) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        results.push(unavailable_entry(
+                            &entry_platform,
+                            frame.backend,
+                            &frame.scene,
+                            "manifest-sha-mismatch",
+                            err.message,
+                        ));
+                        continue;
+                    }
+                };
+                let golden_path = config.goldens_dir.join(rel_path);
+                let expected_sha = entry.get("sha256").and_then(Value::as_str);
+                results.push(verify_frame_against_png(
+                    &entry_platform,
+                    frame,
+                    &golden_path,
+                    expected_sha,
+                ));
+            }
+            _ => {
+                let golden_path = config
+                    .goldens_dir
+                    .join(frame.backend.as_str())
+                    .join(format!("{}.png", frame.scene));
+                results.push(verify_frame_against_png(
+                    &entry_platform,
+                    frame,
+                    &golden_path,
+                    None,
+                ));
+            }
         }
-        let golden_bytes = match std::fs::read(&golden_path) {
-            Ok(b) => b,
-            Err(e) => {
-                results.push(unavailable_entry(
-                    frame.backend,
-                    &frame.scene,
-                    "missing-baseline",
-                    format!("cannot read {}: {e}", golden_path.display()),
-                ));
-                continue;
-            }
-        };
-        let golden_buf = match decode_png(
-            &golden_bytes,
-            MAX_PNG_WIRE_BYTES,
-            MAX_PNG_DIM,
-            MAX_PNG_DECODED_BYTES,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                results.push(unavailable_entry(
-                    frame.backend,
-                    &frame.scene,
-                    "drift",
-                    format!("invalid golden PNG {}: {e}", golden_path.display()),
-                ));
-                continue;
-            }
-        };
-        let metrics = compute_pixel_metrics(
-            &golden_buf.rgba,
-            &frame.buffer.rgba,
-            (golden_buf.width, golden_buf.height),
-            (frame.buffer.width, frame.buffer.height),
-        );
-        let pass = metrics_pass(&metrics);
-        results.push(BackendResultEntry {
-            backend: frame.backend.as_str().to_owned(),
-            renderer: frame.renderer.clone(),
-            scene: frame.scene.clone(),
-            width: frame.buffer.width,
-            height: frame.buffer.height,
-            max_channel_diff: metrics.max_channel_diff,
-            mean_abs_err: metrics.mean_abs_err,
-            ssim: metrics.ssim,
-            status: if pass { "pass" } else { "drift" }.to_owned(),
-            pass,
-            error: if pass {
-                None
-            } else {
-                Some(format!(
-                    "threshold exceeded (max_channel_diff={} > {MAX_CHANNEL_DIFF_LIMIT} or ssim={:.6} < {MIN_SSIM_THRESHOLD})",
-                    metrics.max_channel_diff, metrics.ssim
-                ))
-            },
-        });
     }
     results.extend(failures);
 
@@ -1399,6 +2180,7 @@ pub fn run_capture_backends(config: &BackendCaptureConfig) -> Result<(String, i3
     let report = BackendMatrixReport {
         schema_version: 1,
         mode: "check".to_owned(),
+        platform: active_platform,
         thresholds: CaptureThresholds {
             max_channel_diff: MAX_CHANNEL_DIFF_LIMIT,
             min_ssim: MIN_SSIM_THRESHOLD,
@@ -2134,6 +2916,8 @@ fn capture_web_scenes(
             scene: scene.clone(),
             buffer: decoded.clone(),
             png: png_bytes.clone(),
+            encoded_blurs: None,
+            hdr_target_format: None,
         });
     }
     Ok(frames)
@@ -2517,9 +3301,13 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
                 .unwrap();
-        assert_eq!(manifest["schema_version"], Value::from(1));
+        assert_eq!(manifest["schema_version"], Value::from(2));
         for scene in CPU_GPU_SCENES {
-            let png_path = dir.join("cpu").join(format!("{scene}.png"));
+            let meta = scene_metadata(scene);
+            let png_path = dir
+                .join(default_platform_id())
+                .join("cpu")
+                .join(format!("{scene}.png"));
             let png_bytes = std::fs::read(&png_path).unwrap();
             let decoded = decode_png(
                 &png_bytes,
@@ -2528,6 +3316,11 @@ mod tests {
                 MAX_PNG_DECODED_BYTES,
             )
             .unwrap();
+            assert_eq!(
+                (decoded.width, decoded.height),
+                (meta.width, meta.height),
+                "scene {scene} dimensions mismatch"
+            );
             assert!(
                 decoded
                     .rgba
@@ -2537,12 +3330,20 @@ mod tests {
                     .all(|px| px[3] == 255),
                 "scene {scene} must have opaque alpha on every pixel"
             );
-            let entry = &manifest["entries"][format!("cpu/{scene}")];
+            let key = format!("{}/cpu/{scene}", default_platform_id());
+            let entry = &manifest["entries"][&key];
             assert_eq!(entry["renderer"], Value::String("vello_cpu".into()));
-            assert!(entry["platform"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(entry["platform"], Value::String(default_platform_id()));
+            assert_eq!(entry["status"], Value::String("verified".into()));
+            assert_eq!(
+                entry["path"],
+                Value::String(format!("{}/cpu/{scene}.png", default_platform_id()))
+            );
             assert!(entry["sha256"].as_str().is_some_and(|s| s.len() == 64));
-            assert_eq!(entry["width"], Value::from(320));
-            assert_eq!(entry["height"], Value::from(240));
+            assert_eq!(entry["width"], Value::from(meta.width));
+            assert_eq!(entry["height"], Value::from(meta.height));
+            assert_eq!(entry["dpr"], Value::from(f64::from(meta.dpr)));
+            assert_eq!(entry["color_space"], Value::String(meta.color_space.into()));
         }
 
         let (chk_out, chk_code) = run_cli(&[
@@ -2556,6 +3357,7 @@ mod tests {
         .unwrap();
         assert_eq!(chk_code, EXIT_OK, "{chk_out}");
         let chk_json: Value = serde_json::from_str(&chk_out).unwrap();
+        assert_eq!(chk_json["schema_version"], Value::from(1));
         assert_eq!(chk_json["overall_pass"], Value::Bool(true));
         for item in chk_json["results"].as_array().unwrap() {
             assert_eq!(item["backend"], Value::String("cpu".into()));
@@ -2567,7 +3369,10 @@ mod tests {
         }
 
         // 5. Corrupt a stored golden by +5 -> EXIT_GATE drift.
-        let default_png = dir.join("cpu").join("default.png");
+        let default_png = dir
+            .join(default_platform_id())
+            .join("cpu")
+            .join("default.png");
         let mut decoded = decode_png(
             &std::fs::read(&default_png).unwrap(),
             MAX_PNG_WIRE_BYTES,
@@ -2645,5 +3450,311 @@ mod tests {
             resolve_wasm_target_dir(repo, Some(std::ffi::OsStr::new("out/wasm-target"))),
             PathBuf::from("/tmp/forma-repo/out/wasm-target")
         );
+    }
+
+    #[test]
+    fn exit_code_for_results_returns_exit_gate_for_gate_statuses() {
+        let make = |status: &str| BackendResultEntry {
+            platform: "linux-wayland".to_owned(),
+            backend: "gpu".to_owned(),
+            renderer: "none".to_owned(),
+            scene: "backdrop_blur".to_owned(),
+            width: 0,
+            height: 0,
+            max_channel_diff: 255,
+            mean_abs_err: 255.0,
+            ssim: 0.0,
+            status: status.to_owned(),
+            pass: false,
+            error: Some("err".to_owned()),
+        };
+        for status in [
+            "drift",
+            "runner-pending",
+            "pending-ci-remote",
+            "missing-baseline",
+            "manifest-sha-mismatch",
+        ] {
+            assert_eq!(
+                exit_code_for_results(&[make(status)]),
+                EXIT_GATE,
+                "status `{status}` must map to EXIT_GATE"
+            );
+        }
+        assert_eq!(exit_code_for_results(&[make("unavailable")]), EXIT_IO);
+    }
+
+    #[test]
+    fn capture_check_fails_closed_on_pending_ci_remote_and_sha_mismatch() {
+        let dir = unique_temp_dir("forma-capture-v2-failclosed");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_str().unwrap();
+
+        let pending_manifest = json!({
+            "schema_version": 2,
+            "thresholds": {
+                "max_channel_diff": MAX_CHANNEL_DIFF_LIMIT,
+                "min_ssim": MIN_SSIM_THRESHOLD
+            },
+            "platforms": {
+                "linux-wayland": { "status": "PENDING-CI-REMOTE" }
+            },
+            "entries": {
+                "linux-wayland/cpu/backdrop_blur": {
+                    "platform": "linux-wayland",
+                    "capture_host": null,
+                    "backend": "cpu",
+                    "renderer": "vello_cpu",
+                    "scene": "backdrop_blur",
+                    "width": 320,
+                    "height": 240,
+                    "dpr": 1.0,
+                    "color_space": "srgb",
+                    "status": "PENDING-CI-REMOTE",
+                    "path": null,
+                    "sha256": null
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&pending_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (out, code) = run_cli(&[
+            "capture",
+            "--check",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "backdrop_blur",
+            "--platform",
+            "linux-wayland",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(code, EXIT_GATE, "{out}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["overall_pass"], Value::Bool(false));
+        assert_eq!(parsed["results"][0]["status"], "pending-ci-remote");
+
+        // Verified PNG with valid pixels but mismatched sha256 -> manifest-sha-mismatch (EXIT_GATE).
+        let (upd_out, upd_code) = run_cli(&[
+            "capture",
+            "--update",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "default",
+            "--platform",
+            "macos-aarch64",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(upd_code, EXIT_OK, "{upd_out}");
+        let mut manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        manifest["entries"]["macos-aarch64/cpu/default"]["sha256"] = Value::String("0".repeat(64));
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let (sha_out, sha_code) = run_cli(&[
+            "capture",
+            "--check",
+            "--backends",
+            "cpu",
+            "--scenes",
+            "default",
+            "--platform",
+            "macos-aarch64",
+            "--goldens-dir",
+            dir_s,
+        ])
+        .unwrap();
+        assert_eq!(sha_code, EXIT_GATE, "{sha_out}");
+        let sha_json: Value = serde_json::from_str(&sha_out).unwrap();
+        assert_eq!(sha_json["results"][0]["status"], "manifest-sha-mismatch");
+        assert_eq!(sha_json["results"][0]["pass"], Value::Bool(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_platform_id_and_manifest_path_reject_traversal() {
+        for bad in [
+            "../etc",
+            "a/b",
+            "a\\b",
+            "",
+            "MacOS",
+            "linux wayland",
+            "a\0b",
+        ] {
+            assert_eq!(
+                validate_platform_id(bad).unwrap_err().code,
+                crate::EXIT_USAGE,
+                "expected EXIT_USAGE for platform `{bad}`"
+            );
+        }
+        assert_eq!(
+            validate_platform_id("macos-aarch64").unwrap(),
+            "macos-aarch64"
+        );
+        for bad_rel in ["/abs.png", "../escape.png", "a\\b.png", "a%2fb.png", ""] {
+            assert!(
+                validate_relative_golden_path(bad_rel).is_err(),
+                "expected reject for `{bad_rel}`"
+            );
+        }
+        assert!(validate_relative_golden_path("macos-aarch64/cpu/default.png").is_ok());
+
+        // commit_goldens preserves sibling OS entries intact.
+        let dir = unique_temp_dir("forma-capture-merge-v2");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let initial = json!({
+            "schema_version": 2,
+            "thresholds": {
+                "max_channel_diff": MAX_CHANNEL_DIFF_LIMIT,
+                "min_ssim": MIN_SSIM_THRESHOLD
+            },
+            "platforms": {
+                "linux-wayland": { "status": "PENDING-CI-REMOTE" }
+            },
+            "entries": {
+                "linux-wayland/gpu/backdrop_blur": {
+                    "platform": "linux-wayland",
+                    "capture_host": null,
+                    "backend": "gpu",
+                    "renderer": "vello_gpu",
+                    "scene": "backdrop_blur",
+                    "width": 320,
+                    "height": 240,
+                    "dpr": 1.0,
+                    "color_space": "srgb",
+                    "status": "PENDING-CI-REMOTE",
+                    "path": null,
+                    "sha256": null
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        let frame = render_cpu_scene("default").unwrap();
+        commit_goldens(&dir, &[frame], "windows-x64").unwrap();
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(merged["schema_version"], Value::from(2));
+        assert_eq!(
+            merged["entries"]["linux-wayland/gpu/backdrop_blur"]["status"],
+            "PENDING-CI-REMOTE"
+        );
+        assert_eq!(
+            merged["entries"]["windows-x64/cpu/default"]["status"],
+            "verified"
+        );
+        assert_eq!(
+            merged["entries"]["windows-x64/cpu/default"]["path"],
+            "windows-x64/cpu/default.png"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_new_scenes_render_non_flat_expected_content() {
+        for scene in ["backdrop_blur", "wide_color", "dpr_2x"] {
+            assert!(CPU_GPU_SCENES.contains(&scene), "missing scene `{scene}`");
+            let rendered = render_cpu_scene(scene).unwrap();
+            let meta = scene_metadata(scene);
+            assert_eq!(
+                (rendered.buffer.width, rendered.buffer.height),
+                (meta.width, meta.height)
+            );
+            let distinct: std::collections::BTreeSet<[u8; 4]> = rendered
+                .buffer
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .collect();
+            assert!(
+                distinct.len() >= 8,
+                "scene {scene} produced only {} distinct RGBA colors",
+                distinct.len()
+            );
+            assert!(
+                rendered
+                    .buffer
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[3] == 255),
+                "scene {scene} must be fully opaque"
+            );
+        }
+
+        let dpr = render_cpu_scene("dpr_2x").unwrap();
+        assert_eq!(dpr.buffer.rgba.len(), 640 * 480 * 4);
+
+        let wc = render_cpu_scene("wide_color").unwrap();
+        let stride = wc.buffer.width as usize;
+        // Center of top-left Display P3 red swatch (x=16..70, y=20..84).
+        let idx = (50 * stride + 40) * 4;
+        let [r, g, b, a] = [
+            wc.buffer.rgba[idx],
+            wc.buffer.rgba[idx + 1],
+            wc.buffer.rgba[idx + 2],
+            wc.buffer.rgba[idx + 3],
+        ];
+        assert_eq!(a, 255);
+        assert!(
+            r > 200 && r > g && r > b,
+            "expected Display P3 red swatch, got [{r},{g},{b},{a}]"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_backdrop_blur_encodes_two_blurs_wide_color_hdr_and_dpr_2x_dimensions() {
+        let frames = render_gpu_scenes(&[
+            "backdrop_blur".to_owned(),
+            "wide_color".to_owned(),
+            "dpr_2x".to_owned(),
+        ])
+        .expect("GPU scenes should render on available adapter");
+        assert_eq!(frames.len(), 3);
+
+        // Nested BackdropBlur must promote BOTH blurs to Dual-Kawase (not fall back to flat tint).
+        let blur_frame = &frames[0];
+        assert_eq!(blur_frame.encoded_blurs, Some(2));
+
+        // Wide color records actual hdr_target_format only when Rgba16Float is active.
+        let wc_frame = &frames[1];
+        assert_eq!((wc_frame.buffer.width, wc_frame.buffer.height), (320, 240));
+        if let Some(ref fmt) = wc_frame.hdr_target_format {
+            assert_eq!(fmt, "Rgba16Float");
+        }
+
+        // dpr_2x must use a 640x480 GPU target, never reuse 320x240.
+        let dpr_frame = &frames[2];
+        assert_eq!(
+            (dpr_frame.buffer.width, dpr_frame.buffer.height),
+            (640, 480)
+        );
+        assert_eq!(dpr_frame.buffer.rgba.len(), 640 * 480 * 4);
     }
 }

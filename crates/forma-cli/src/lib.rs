@@ -211,6 +211,9 @@ struct CaptureArgs {
     /// Optional prebuilt wasm-bindgen pkg directory for `web` backend (env fallback: `FORMA_WEB_PKG_DIR`).
     #[arg(long = "web-pkg", value_name = "DIR")]
     web_pkg: Option<PathBuf>,
+    /// Target platform ID for `--backends` multi-OS goldens (e.g. `macos-aarch64`, `linux-wayland`).
+    #[arg(long = "platform", value_name = "ID")]
+    platform: Option<String>,
     #[arg(long = "overlay", value_name = "CSV")]
     overlay: Option<String>,
     #[arg(long = "check")]
@@ -233,6 +236,10 @@ struct BenchArgs {
     check: bool,
     #[arg(long = "max-p95-ms")]
     max_p95_ms: Option<f64>,
+    #[arg(long = "max-ttff-ms")]
+    max_ttff_ms: Option<f64>,
+    #[arg(long = "max-peak-rss-bytes")]
+    max_peak_rss_bytes: Option<u64>,
     #[arg(long = "variable-height")]
     variable_height: bool,
 }
@@ -380,9 +387,9 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                         "--update is only supported with --backends",
                     ));
                 }
-                if args.scenes.is_some() || args.web_pkg.is_some() {
+                if args.scenes.is_some() || args.web_pkg.is_some() || args.platform.is_some() {
                     return Err(CliError::usage(
-                        "--scenes and --web-pkg are only supported with --backends",
+                        "--scenes, --web-pkg, and --platform are only supported with --backends",
                     ));
                 }
                 let overlays = match args.overlay.as_deref() {
@@ -426,12 +433,17 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                     Some(raw) => capture::parse_scenes_csv(raw)?,
                     None => Vec::new(),
                 };
+                let platform = match args.platform.as_deref() {
+                    Some(raw) => Some(capture::validate_platform_id(raw)?),
+                    None => None,
+                };
                 let cfg = capture::BackendCaptureConfig {
                     backends,
                     scenes,
                     goldens_dir: args.goldens_dir,
                     update: args.update,
                     web_pkg: args.web_pkg,
+                    platform,
                 };
                 capture::run_capture_backends(&cfg)
             }
@@ -445,6 +457,8 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
                 json: args.json,
                 check: args.check,
                 max_p95_ms: args.max_p95_ms,
+                max_ttff_ms: args.max_ttff_ms,
+                max_peak_rss_bytes: args.max_peak_rss_bytes,
                 variable_height: args.variable_height,
             };
             bench::validate(&cfg).map_err(CliError::usage)?;
@@ -459,6 +473,12 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             } else {
                 bench::render_text(&report)
             };
+            if cfg.check && report.peak_rss_bytes.is_none() && !cfg!(target_os = "linux") {
+                eprintln!(
+                    "forma: note: peak_rss_bytes unavailable on non-Linux platform ({})",
+                    std::env::consts::OS
+                );
+            }
             if let Err(msg) = bench::check_thresholds(&cfg, &report) {
                 eprintln!("forma: {msg}");
                 return Ok((text, EXIT_GATE));

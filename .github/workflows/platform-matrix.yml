@@ -20,6 +20,12 @@ on:
       - main
       - "release/**"
   workflow_dispatch:
+    inputs:
+      update_goldens:
+        description: "Capture golden baselines for native runner and upload artifacts instead of checking"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -66,8 +72,23 @@ jobs:
           cargo test -p forma-platform --features gpu -- --nocapture
 
       - name: cross-backend golden check (cpu,gpu)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
-        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+        # Non-local OS entries marked PENDING-CI-REMOTE fail closed until captured on native runner.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu --platform windows-x64
+
+      - name: capture golden baselines (windows-x64)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: cargo run -q -p forma-cli -- capture --update --backends cpu,gpu --platform windows-x64
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-windows-x64
+          path: |
+            tests/goldens/windows-x64
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: win32 clipboard & named-pipe attach checks
         run: |
@@ -201,8 +222,23 @@ jobs:
           fi
 
       - name: cross-backend golden check (cpu,gpu)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
-        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+        # Non-local OS entries marked PENDING-CI-REMOTE fail closed until captured on native runner.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu --platform linux-wayland
+
+      - name: capture golden baselines (linux-wayland)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: cargo run -q -p forma-cli -- capture --update --backends cpu,gpu --platform linux-wayland
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-linux-wayland
+          path: |
+            tests/goldens/linux-wayland
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: governance e2e smoke
         run: bash scripts/e2e-governance-smoke.sh
@@ -268,8 +304,23 @@ jobs:
           xvfb-run -a cargo test -p forma-platform --features "linux-x11,gpu" -- --ignored x11_live_xvfb_smoke --nocapture
 
       - name: cross-backend golden check (cpu,gpu)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Headless Lavapipe Vulkan backend (no DRI3/Xvfb dependency); matches linux-wayland.
-        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+        # Non-local OS entries marked PENDING-CI-REMOTE fail closed until captured on native runner.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu --platform linux-x11
+
+      - name: capture golden baselines (linux-x11)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: cargo run -q -p forma-cli -- capture --update --backends cpu,gpu --platform linux-x11
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-linux-x11
+          path: |
+            tests/goldens/linux-x11
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: x11 atspi dbus tests
         run: cargo test -p forma-platform --features linux-atspi --lib atspi_dbus
@@ -336,8 +387,22 @@ jobs:
         run: cargo test -p forma-cli --test live_ax_attach_e2e
 
       - name: cross-backend golden check (cpu,gpu)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
-        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu --platform macos-aarch64
+
+      - name: capture golden baselines (macos-aarch64)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: cargo run -q -p forma-cli -- capture --update --backends cpu,gpu --platform macos-aarch64
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-macos-aarch64
+          path: |
+            tests/goldens/macos-aarch64
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: governance e2e smoke
         run: bash scripts/e2e-governance-smoke.sh
@@ -459,8 +524,24 @@ jobs:
           bash scripts/check-web-e2e.sh
 
       - name: cross-backend golden check (cpu,gpu,web)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.update_goldens) }}
         # Ruling 10: forma-cli enables default = ["gpu"]; forma-render default remains zero-GPU.
-        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu,web
+        # Checks linux-wayland/{cpu,gpu}/* on ubuntu-latest while checking web-chromium/web/*.
+        run: cargo run -q -p forma-cli -- capture --check --backends cpu,gpu,web --platform linux-wayland
+
+      - name: capture golden baselines (web-cdp)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: cargo run -q -p forma-cli -- capture --update --backends cpu,gpu,web --platform linux-wayland
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        with:
+          name: goldens-web-cdp
+          path: |
+            tests/goldens/linux-wayland
+            tests/goldens/web-chromium
+            tests/goldens/manifest.json
+          if-no-files-found: error
 
       - name: write status record
         if: always()
