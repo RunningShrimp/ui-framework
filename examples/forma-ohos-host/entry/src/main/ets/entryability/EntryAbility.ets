@@ -6,6 +6,30 @@ import formaHost from 'libforma_ohos_host.so';
 
 const LOG_DOMAIN: number = 0xF026;
 const LOG_TAG: string = 'FORMA_OHOS';
+const MAX_PC_WINDOWS: number = 32;
+const MAX_WINDOW_NAME_LEN: number = 128;
+const MAX_WINDOW_TITLE_LEN: number = 256;
+const MAX_PC_WINDOW_DIM: number = 8192;
+
+interface PcChildWindowOptions {
+  width?: number;
+  height?: number;
+  x?: number;
+  y?: number;
+  title?: string;
+  decorEnabled?: boolean;
+  displayId?: number;
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function avoidAreaTypeName(areaType: window.AvoidAreaType): string {
   switch (areaType) {
@@ -46,6 +70,9 @@ export default class EntryAbility extends UIAbility {
   private contentLoaded: boolean = false;
   private pcDecorConfigured: boolean = false;
   private foldListenerRegistered: boolean = false;
+  private childWindows: Map<string, window.Window> = new Map();
+  private pendingChildWindows: Set<string> = new Set();
+  private windowStageEpoch: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.isPcFormFactor = isPcDeviceType(deviceInfo.deviceType);
@@ -77,6 +104,9 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnContinueResult.REJECT;
   }
 
+  // Note: Task 1 exposed formaHost.setAppearance(isPc, dark, contrastMode, reducedMotion)
+  // in forma_xcomponent_napi.cpp:1917 / index.d.ts:4; EntryAbility currently forwards
+  // setFormFactor + setDarkMode only (ContrastMode::High / reducedMotion hand-off pending).
   onConfigurationUpdate(newConfig: Configuration): void {
     const isDark = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     formaHost.setDarkMode(isDark);
@@ -121,8 +151,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    this.windowStageEpoch += 1;
     this.contentLoaded = false;
     this.pcDecorConfigured = false;
+    const children = Array.from(this.childWindows.entries());
+    this.childWindows.clear();
+    this.pendingChildWindows.clear();
+    for (const entry of children) {
+      const childName = entry[0];
+      const child = entry[1];
+      child.destroyWindow().catch((err: Object) => {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow failed name=%{public}s err=%{public}s', childName, String(err));
+      });
+    }
     if (this.foldListenerRegistered) {
       try {
         display.off('foldStatusChange');
@@ -135,6 +176,162 @@ export default class EntryAbility extends UIAbility {
       this.mainWindow.off('avoidAreaChange');
       this.mainWindow.off('windowSizeChange');
       this.mainWindow = undefined;
+    }
+  }
+
+  async createPcWindow(name: string, options?: PcChildWindowOptions): Promise<window.Window | undefined> {
+    if (!this.isPcFormFactor) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_REJECTED formFactor=mobile name=%{public}s', name);
+      return undefined;
+    }
+    const trimmed = name.trim();
+    if (trimmed.length === 0 || trimmed !== name || trimmed.length > MAX_WINDOW_NAME_LEN || hasControlChar(trimmed)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid name=%{public}s', name);
+      return undefined;
+    }
+    const width = options?.width;
+    const height = options?.height;
+    const hasWidth = width !== undefined;
+    const hasHeight = height !== undefined;
+    if (hasWidth !== hasHeight) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow requires both width and height name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (width !== undefined && height !== undefined) {
+      if (!Number.isFinite(width) || !Number.isFinite(height) ||
+          width <= 0 || height <= 0 || width > MAX_PC_WINDOW_DIM || height > MAX_PC_WINDOW_DIM) {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid size name=%{public}s', trimmed);
+        return undefined;
+      }
+    }
+    const x = options?.x;
+    const y = options?.y;
+    const hasX = x !== undefined;
+    const hasY = y !== undefined;
+    if (hasX !== hasY) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow requires both x and y name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (x !== undefined && y !== undefined && (!Number.isFinite(x) || !Number.isFinite(y))) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid position name=%{public}s', trimmed);
+      return undefined;
+    }
+    const title = options?.title;
+    if (title !== undefined && (title.length > MAX_WINDOW_TITLE_LEN || hasControlChar(title))) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid title name=%{public}s', trimmed);
+      return undefined;
+    }
+    const displayId = options?.displayId;
+    if (displayId !== undefined && (!Number.isFinite(displayId) || displayId < 0)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow invalid displayId name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (this.childWindows.has(trimmed) || this.pendingChildWindows.has(trimmed)) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow duplicate name=%{public}s', trimmed);
+      return undefined;
+    }
+    if (this.childWindows.size + this.pendingChildWindows.size >= MAX_PC_WINDOWS) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow cap reached max=%{public}d', MAX_PC_WINDOWS);
+      return undefined;
+    }
+    if (!this.mainWindow) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow missing mainWindow name=%{public}s', trimmed);
+      return undefined;
+    }
+    const epoch = this.windowStageEpoch;
+    let parentId: number | undefined = undefined;
+    try {
+      parentId = this.mainWindow.getWindowProperties().id;
+    } catch (err) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'getWindowProperties failed name=%{public}s err=%{public}s', trimmed, String(err));
+    }
+    // Note: title is ignored by OHOS when decorEnabled is false (@ohos.window.d.ts:1466-1472).
+    // Both window.createWindow overloads list SYSTEM_FLOAT_WINDOW in SDK docs (d.ts:1921-1925,1954-1958);
+    // TYPE_DIALOG without that permission is tracked as PENDING-HARDWARE-OHOS.
+    const config: window.Configuration = {
+      name: trimmed,
+      windowType: window.WindowType.TYPE_DIALOG,
+      ctx: this.context,
+      decorEnabled: options?.decorEnabled ?? false
+    };
+    if (parentId !== undefined) {
+      config.parentId = parentId;
+    }
+    if (displayId !== undefined) {
+      config.displayId = displayId;
+    }
+    if (title !== undefined) {
+      config.title = title;
+    }
+
+    this.pendingChildWindows.add(trimmed);
+    try {
+      const child = await window.createWindow(config);
+      if (!this.mainWindow || this.windowStageEpoch !== epoch) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow after teardown failed name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        return undefined;
+      }
+      try {
+        // PENDING-HARDWARE-OHOS: forma_xcomponent_napi.cpp:156 holds a single global HostState g_state;
+        // secondary window XComponent surface routing is deferred beyond Wave 43 Task 4.
+        await child.setUIContent('pages/Index');
+        if (width !== undefined && height !== undefined) {
+          await child.resize(width, height);
+        }
+        if (x !== undefined && y !== undefined) {
+          await child.moveWindowTo(x, y);
+        }
+        await child.showWindow();
+      } catch (setupErr) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow after setup failure name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        throw setupErr as Error;
+      }
+      if (!this.mainWindow || this.windowStageEpoch !== epoch) {
+        try {
+          await child.destroyWindow();
+        } catch (destroyErr) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'destroyWindow before register failed name=%{public}s err=%{public}s', trimmed, String(destroyErr));
+        }
+        return undefined;
+      }
+      this.childWindows.set(trimmed, child);
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_CREATED name=%{public}s count=%{public}d', trimmed, this.childWindows.size);
+      return child;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'createPcWindow failed name=%{public}s err=%{public}s', trimmed, String(err));
+      return undefined;
+    } finally {
+      this.pendingChildWindows.delete(trimmed);
+    }
+  }
+
+  async closePcWindow(name: string): Promise<boolean> {
+    if (!this.isPcFormFactor) {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_REJECTED formFactor=mobile name=%{public}s', name);
+      return false;
+    }
+    const child = this.childWindows.get(name);
+    if (!child) {
+      return false;
+    }
+    try {
+      await child.destroyWindow();
+      if (this.childWindows.get(name) === child) {
+        this.childWindows.delete(name);
+      }
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PC_WINDOW_CLOSED name=%{public}s count=%{public}d', name, this.childWindows.size);
+      return true;
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'closePcWindow failed name=%{public}s err=%{public}s', name, String(err));
+      return false;
     }
   }
 

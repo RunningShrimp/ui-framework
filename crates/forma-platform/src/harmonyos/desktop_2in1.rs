@@ -7,11 +7,15 @@
 //! 4. 绑定标题栏拖拽热区 ([`TitlebarStep::DragRegionBound`])
 //! 5. 内容顶部应用安全 padding ([`TitlebarStep::SafePaddingApplied`])
 
-use forma_kernel::FormaError;
+use std::collections::BTreeMap;
 
+use forma_kernel::FormaError;
+use forma_runtime::{WindowId, capability_denied};
+
+use crate::harmonyos::framebuffer::HarmonyFormFactor;
 use crate::harmonyos::pc_ffi::{
     OhosWindowProperties, query_window_avoid_area, query_window_properties,
-    set_window_decor_visible, udmf_roundtrip_probe,
+    set_window_decor_visible, udmf_roundtrip_probe, validate_udmf_drag_allowed,
 };
 use crate::harmonyos::stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, TitlebarAvoidRect,
@@ -21,6 +25,16 @@ use crate::harmonyos::stage::{
 pub const MAX_UDMF_URIS: usize = 256;
 /// 单次 UDMF 拖拽允许携带的最大 MIME 数。
 pub const MAX_UDMF_MIMES: usize = 64;
+/// `window.createWindow` / `destroyWindow` 扩展标识（仅 `Pc2In1` 形态经 ArkTS `@ohos.window` 提供）。
+pub const OHOS_PC_MULTI_WINDOW_EXT: &str = "harmonyos.pc.multi_window";
+/// 单 Ability 实例允许通过 [`PcMultiWindowManager`] 托管的最大子窗口数。
+pub const MAX_PC_WINDOWS: usize = 32;
+/// 子窗口名称最大 UTF-8 字节数。
+pub const MAX_WINDOW_NAME_LEN: usize = 128;
+/// 子窗口标题最大 UTF-8 字节数。
+pub const MAX_WINDOW_TITLE_LEN: usize = 256;
+/// 子窗口逻辑/像素单边上限（对齐 `forma_xcomponent_napi.cpp` `kMaxSurfaceDim`）。
+pub const MAX_PC_WINDOW_DIM: u32 = 8192;
 
 /// PC `2in1` 沉浸式标题栏 5 步状态机步骤。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -381,6 +395,313 @@ impl UdmfDropPayload {
             self.point.1,
         ))
     }
+
+    /// 按设备形态校验并转换为 [`HarmonyDragDropEvent`]（`Mobile` 拒绝）。
+    ///
+    /// # Errors
+    /// `Mobile` 返回 [`FormaError::CapabilityDenied`]；载荷非法返回 [`FormaError::InvalidOperation`]。
+    pub fn into_drag_drop_event_for(
+        self,
+        form_factor: HarmonyFormFactor,
+    ) -> Result<HarmonyDragDropEvent, FormaError> {
+        validate_udmf_drag_allowed(form_factor)?;
+        self.into_drag_drop_event()
+    }
+
+    /// 按设备形态校验并转换为统一 [`forma_kernel::DragDropEvent::Drop`]（`Mobile` 拒绝）。
+    ///
+    /// 校验细微差异：本方法委托 [`Self::into_unified_drop`]，校验有限坐标及
+    /// [`forma_kernel::ClipboardPayload::validate`]（文本/HTML/图片/URI 上限与控制字符），
+    /// 不会调用 [`Self::validate`]（因此不限制 `MAX_UDMF_MIMES` 或拒绝仅含 `mime_types` 的载荷）。
+    ///
+    /// # Errors
+    /// `Mobile` 返回 [`FormaError::CapabilityDenied`]；载荷非法返回 [`FormaError::InvalidOperation`]。
+    pub fn into_unified_drop_for(
+        self,
+        form_factor: HarmonyFormFactor,
+    ) -> Result<forma_kernel::DragDropEvent, FormaError> {
+        validate_udmf_drag_allowed(form_factor)?;
+        self.into_unified_drop()
+    }
+}
+
+/// Stage 模型允许 `window.createWindow` 创建的子窗口类型（对齐 `@ohos.window.d.ts` `WindowType`）。
+///
+/// 刻意排除 `TYPE_APP`（`FAModelOnly`）、`TYPE_SYSTEM_ALERT`（已废弃）与 `TYPE_MAIN`（API 18+ 禁用于创建）。
+///
+/// 注意：HarmonyOS SDK 文档中两个 `window.createWindow` 重载均标注
+/// `@permission ohos.permission.SYSTEM_FLOAT_WINDOW [since 12]`
+/// （`@ohos.window.d.ts:1921-1925,1954-1958`），并非仅 [`Self::Float`]；
+/// 无该权限下 [`Self::Dialog`] 是否触发 `BusinessError 201` 仍待真机/模拟器验证
+/// （`PENDING-HARDWARE-OHOS`）。
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OhosChildWindowType {
+    /// 全局悬浮窗（`TYPE_FLOAT = 8`）。
+    Float = 8,
+    /// 对话框/模态子窗（`TYPE_DIALOG = 16`，支持 `parentId`/`decorEnabled`/`title`）。
+    Dialog = 16,
+}
+
+/// `HarmonyOS-PC` `window.createWindow` 配置快照（镜像 `@ohos.window.Configuration`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OhosCreateWindowConfig {
+    /// 窗口唯一标识名（非空、无首尾空白与控制字符、`<= MAX_WINDOW_NAME_LEN`）。
+    pub name: String,
+    /// Stage 模型窗口类型（默认为 [`OhosChildWindowType::Dialog`]）。
+    pub window_type: OhosChildWindowType,
+    /// 可选父窗口 OS ID（对齐 `OhosWindowProperties::window_id`）。
+    pub parent_id: Option<u32>,
+    /// 可选目标屏幕 ID（对齐 `OhosWindowProperties::display_id`）。
+    pub display_id: Option<u32>,
+    /// 是否启用系统窗口装饰（仅 `Dialog` 允许 `true`，对齐 `@ohos.window.d.ts:1459`）。
+    pub decor_enabled: bool,
+    /// 可选窗口标题（无控制字符、`<= MAX_WINDOW_TITLE_LEN`）。
+    ///
+    /// 注意：对齐 `@ohos.window.d.ts:1466-1472`，当 `decor_enabled == false` 时系统忽略 `title`。
+    pub title: Option<String>,
+    /// 初始宽度（px，`1..=MAX_PC_WINDOW_DIM`）。
+    pub width_px: u32,
+    /// 初始高度（px，`1..=MAX_PC_WINDOW_DIM`）。
+    pub height_px: u32,
+}
+
+impl OhosCreateWindowConfig {
+    /// 构造默认无装饰 `TYPE_DIALOG` PC 子窗配置。
+    #[must_use]
+    pub fn dialog(name: impl Into<String>, width_px: u32, height_px: u32) -> Self {
+        Self {
+            name: name.into(),
+            window_type: OhosChildWindowType::Dialog,
+            parent_id: None,
+            display_id: None,
+            decor_enabled: false,
+            title: None,
+            width_px,
+            height_px,
+        }
+    }
+
+    /// 校验窗口名、尺寸、标题与 `decor_enabled` 类型约束。
+    ///
+    /// # Errors
+    /// 任意字段越界、含控制字符或对非 `Dialog` 启用 `decor_enabled` 时返回
+    /// [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty()
+            || self.name != trimmed
+            || self.name.len() > MAX_WINDOW_NAME_LEN
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(invalid_desktop(
+                "PC 子窗名称非法（不可为空、含首尾空白、控制字符或超出 MAX_WINDOW_NAME_LEN）",
+            ));
+        }
+        if self.width_px == 0
+            || self.height_px == 0
+            || self.width_px > MAX_PC_WINDOW_DIM
+            || self.height_px > MAX_PC_WINDOW_DIM
+        {
+            return Err(invalid_desktop(format!(
+                "PC 子窗尺寸越界({}x{}, 允许 1..={MAX_PC_WINDOW_DIM})",
+                self.width_px, self.height_px
+            )));
+        }
+        if let Some(title) = &self.title
+            && (title.len() > MAX_WINDOW_TITLE_LEN || title.chars().any(char::is_control))
+        {
+            return Err(invalid_desktop(
+                "PC 子窗标题非法（不可含控制字符或超出 MAX_WINDOW_TITLE_LEN）",
+            ));
+        }
+        if self.decor_enabled && self.window_type != OhosChildWindowType::Dialog {
+            return Err(invalid_desktop(
+                "decor_enabled 仅支持 OhosChildWindowType::Dialog（对齐 @ohos.window.d.ts:1459）",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 校验当前设备形态是否允许 PC 多窗口创建/销毁（仅 `Pc2In1` 允许，`Mobile` 显式拒绝）。
+///
+/// # Errors
+/// 非 `Pc2In1` 形态返回 [`FormaError::CapabilityDenied`]（`extension = OHOS_PC_MULTI_WINDOW_EXT`）。
+pub fn validate_multi_window_allowed(form_factor: HarmonyFormFactor) -> Result<(), FormaError> {
+    if form_factor != HarmonyFormFactor::Pc2In1 {
+        return Err(capability_denied(
+            OHOS_PC_MULTI_WINDOW_EXT,
+            "window.createWindow multi-window is only supported on HarmonyOS PC 2in1",
+        ));
+    }
+    Ok(())
+}
+
+/// 已登记 PC 子窗的只读值快照（扁平拥有型，无借用生命周期）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OhosPcWindowRecord {
+    /// 壳层内唯一子窗句柄（主窗由外部管理，子窗自 `WindowId(1)` 递增分配）。
+    pub id: WindowId,
+    /// 创建时通过校验的窗口配置。
+    pub config: OhosCreateWindowConfig,
+}
+
+/// `HarmonyOS-PC` 多窗口生命周期注册表与 `Mobile` 形态拒绝守卫（`SPEC-V5-02-R4`）。
+#[derive(Clone, Debug)]
+pub struct PcMultiWindowManager {
+    form_factor: HarmonyFormFactor,
+    next_id: u64,
+    windows: BTreeMap<WindowId, OhosCreateWindowConfig>,
+}
+
+impl PcMultiWindowManager {
+    /// 按给定设备形态创建管理器（`Mobile` 形态下所有变更接口均返回 `CapabilityDenied`）。
+    #[must_use]
+    pub fn new(form_factor: HarmonyFormFactor) -> Self {
+        Self {
+            form_factor,
+            next_id: 1,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    /// 返回当前设备形态。
+    #[must_use]
+    pub const fn form_factor(&self) -> HarmonyFormFactor {
+        self.form_factor
+    }
+
+    /// 返回当前存活的子窗数量。
+    #[must_use]
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// 返回存活子窗句柄列表（按 `WindowId` 升序）。
+    #[must_use]
+    pub fn window_ids(&self) -> Vec<WindowId> {
+        self.windows.keys().copied().collect()
+    }
+
+    /// 查询指定子窗的值快照副本。
+    #[must_use]
+    pub fn get_window(&self, id: WindowId) -> Option<OhosPcWindowRecord> {
+        self.windows
+            .get(&id)
+            .cloned()
+            .map(|config| OhosPcWindowRecord { id, config })
+    }
+
+    /// 在 `Pc2In1` 形态下校验配置、查重/限额，并通过宿主闭包调用 `window.createWindow` 后登记句柄。
+    ///
+    /// 若形态拒收、校验失败、超限、重名、`WindowId` 溢出或 `host_create` 返回错误，状态保持完全不变。
+    ///
+    /// # Errors
+    /// - `Mobile` 形态返回 [`FormaError::CapabilityDenied`]；
+    /// - 配置非法、重名、达到 [`MAX_PC_WINDOWS`] 或 `next_id` 溢出返回 [`FormaError::InvalidOperation`]；
+    /// - 宿主创建失败透传 `host_create` 错误。
+    pub fn create_window(
+        &mut self,
+        config: OhosCreateWindowConfig,
+        host_create: impl FnOnce(&OhosCreateWindowConfig) -> Result<(), FormaError>,
+    ) -> Result<WindowId, FormaError> {
+        validate_multi_window_allowed(self.form_factor)?;
+        config.validate()?;
+        if self.windows.len() >= MAX_PC_WINDOWS {
+            return Err(invalid_desktop(format!(
+                "PC 子窗数量已达上限 {MAX_PC_WINDOWS}"
+            )));
+        }
+        if self.windows.values().any(|w| w.name == config.name) {
+            return Err(invalid_desktop(format!("PC 子窗名称重复: {}", config.name)));
+        }
+        let next = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| invalid_desktop("PC 子窗 WindowId 溢出"))?;
+        host_create(&config)?;
+        let id = WindowId(self.next_id);
+        self.next_id = next;
+        self.windows.insert(id, config);
+        Ok(id)
+    }
+
+    /// 默认原生委托：因 `window.createWindow` 仅存在于 ArkTS `@ohos.window`，
+    /// `Mobile` 与 `Pc2In1` 均诚实返回 [`FormaError::CapabilityDenied`]。
+    ///
+    /// # Errors
+    /// 恒返回 [`FormaError::CapabilityDenied`]（非 OHOS 或 C-only Rust 路径不伪造 `Ok`）。
+    pub fn create_window_native(
+        &mut self,
+        config: OhosCreateWindowConfig,
+    ) -> Result<WindowId, FormaError> {
+        validate_multi_window_allowed(self.form_factor)?;
+        config.validate()?;
+        Err(capability_denied(
+            OHOS_PC_MULTI_WINDOW_EXT,
+            "window.createWindow 仅存在于 ArkTS @ohos.window，请由 EntryAbility.ets 调用",
+        ))
+    }
+
+    /// 在 `Pc2In1` 形态下经宿主闭包调用 `destroyWindow()` 后注销句柄。
+    ///
+    /// 若 `host_destroy` 失败，保留登记项避免静默泄漏句柄。
+    ///
+    /// # Errors
+    /// - `Mobile` 形态返回 [`FormaError::CapabilityDenied`]；
+    /// - 句柄不存在或已关闭返回 [`FormaError::InvalidOperation`]；
+    /// - 宿主销毁失败透传 `host_destroy` 错误。
+    pub fn close_window(
+        &mut self,
+        id: WindowId,
+        host_destroy: impl FnOnce(&str) -> Result<(), FormaError>,
+    ) -> Result<(), FormaError> {
+        validate_multi_window_allowed(self.form_factor)?;
+        let name = self
+            .windows
+            .get(&id)
+            .map(|cfg| cfg.name.clone())
+            .ok_or_else(|| invalid_desktop(format!("PC 子窗不存在或已关闭: {id:?}")))?;
+        host_destroy(&name)?;
+        self.windows.remove(&id);
+        Ok(())
+    }
+
+    /// 尝试销毁全部存活子窗（供 `onWindowStageDestroy` 对齐）；仅移除销毁成功的条目，
+    /// 全部成功返回 `Ok(closed_count)`，存在失败时返回首个错误（仍继续尝试销毁其余窗口）。
+    ///
+    /// # Errors
+    /// - `Mobile` 形态返回 [`FormaError::CapabilityDenied`]；
+    /// - 任一窗口销毁失败返回首个宿主错误。
+    pub fn close_all(
+        &mut self,
+        mut host_destroy: impl FnMut(&str) -> Result<(), FormaError>,
+    ) -> Result<usize, FormaError> {
+        validate_multi_window_allowed(self.form_factor)?;
+        let entries: Vec<(WindowId, String)> = self
+            .windows
+            .iter()
+            .map(|(id, cfg)| (*id, cfg.name.clone()))
+            .collect();
+        let mut closed = 0usize;
+        let mut first_err: Option<FormaError> = None;
+        for (id, name) in entries {
+            match host_destroy(&name) {
+                Ok(()) => {
+                    self.windows.remove(&id);
+                    closed += 1;
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(closed),
+        }
+    }
 }
 
 fn invalid_desktop(reason: impl Into<String>) -> FormaError {
@@ -494,6 +815,245 @@ mod tests {
         assert!(matches!(
             payload.roundtrip_via_native_udmf(),
             Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn pc_multi_window_creates_lists_and_closes_windows_atomically() {
+        let mut manager = PcMultiWindowManager::new(HarmonyFormFactor::Pc2In1);
+        assert_eq!(manager.form_factor(), HarmonyFormFactor::Pc2In1);
+        assert_eq!(manager.window_count(), 0);
+        assert!(manager.window_ids().is_empty());
+
+        let mut inspector = OhosCreateWindowConfig::dialog("inspector", 480, 640);
+        inspector.parent_id = Some(1);
+        inspector.display_id = Some(0);
+        inspector.decor_enabled = true;
+        inspector.title = Some("Inspector".to_owned());
+
+        let id1 = manager
+            .create_window(inspector.clone(), |_| Ok(()))
+            .unwrap();
+        let id2 = manager
+            .create_window(OhosCreateWindowConfig::dialog("palette", 320, 480), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(id1, WindowId(1));
+        assert_eq!(id2, WindowId(2));
+        assert_eq!(manager.window_count(), 2);
+        assert_eq!(manager.window_ids(), vec![id1, id2]);
+        let record1 = manager.get_window(id1).unwrap();
+        assert_eq!(record1.id, id1);
+        assert_eq!(record1.config, inspector);
+
+        // Host create failure must not mutate window table or consume next WindowId.
+        let err = manager
+            .create_window(OhosCreateWindowConfig::dialog("broken", 400, 300), |_| {
+                Err(invalid_desktop("simulated createWindow failure"))
+            })
+            .unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+        assert_eq!(manager.window_count(), 2);
+        let id3 = manager
+            .create_window(
+                OhosCreateWindowConfig::dialog("recovered", 400, 300),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(id3, WindowId(3));
+
+        // Non-ArkTS Rust path must honestly deny window.createWindow even on Pc2In1.
+        assert!(matches!(
+            manager.create_window_native(OhosCreateWindowConfig::dialog("native", 400, 300)),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert_eq!(manager.window_count(), 3);
+
+        // Invalid configs and duplicates must fail before calling host_create.
+        let mut float_with_decor = OhosCreateWindowConfig::dialog("float_decor", 300, 200);
+        float_with_decor.window_type = OhosChildWindowType::Float;
+        float_with_decor.decor_enabled = true;
+
+        let mut bad_title_len = OhosCreateWindowConfig::dialog("title_len", 300, 200);
+        bad_title_len.title = Some("t".repeat(MAX_WINDOW_TITLE_LEN + 1));
+
+        let mut bad_title_ctrl = OhosCreateWindowConfig::dialog("title_ctrl", 300, 200);
+        bad_title_ctrl.title = Some("bad\0title".to_owned());
+
+        let invalid_configs = vec![
+            OhosCreateWindowConfig::dialog("inspector", 300, 200),
+            OhosCreateWindowConfig::dialog(" padded ", 300, 200),
+            OhosCreateWindowConfig::dialog("", 300, 200),
+            OhosCreateWindowConfig::dialog("   ", 300, 200),
+            OhosCreateWindowConfig::dialog("bad\nname", 300, 200),
+            OhosCreateWindowConfig::dialog("a".repeat(MAX_WINDOW_NAME_LEN + 1), 300, 200),
+            OhosCreateWindowConfig::dialog("zero_w", 0, 200),
+            OhosCreateWindowConfig::dialog("zero_h", 200, 0),
+            OhosCreateWindowConfig::dialog("huge_w", MAX_PC_WINDOW_DIM + 1, 200),
+            OhosCreateWindowConfig::dialog("huge_h", 200, MAX_PC_WINDOW_DIM + 1),
+            bad_title_len,
+            bad_title_ctrl,
+            float_with_decor,
+        ];
+        for cfg in invalid_configs {
+            let mut host_called = false;
+            let res = manager.create_window(cfg, |_| {
+                host_called = true;
+                Ok(())
+            });
+            assert!(matches!(res, Err(FormaError::InvalidOperation { .. })));
+            assert!(!host_called);
+        }
+
+        // Fill up to MAX_PC_WINDOWS, then verify MAX_PC_WINDOWS + 1 is rejected.
+        for idx in manager.window_count()..MAX_PC_WINDOWS {
+            let _ = manager
+                .create_window(
+                    OhosCreateWindowConfig::dialog(format!("child_{idx}"), 200, 150),
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        assert_eq!(manager.window_count(), MAX_PC_WINDOWS);
+        let mut overflow_called = false;
+        let overflow =
+            manager.create_window(OhosCreateWindowConfig::dialog("overflow", 200, 150), |_| {
+                overflow_called = true;
+                Ok(())
+            });
+        assert!(matches!(overflow, Err(FormaError::InvalidOperation { .. })));
+        assert!(!overflow_called);
+
+        // Host close failure must retain the record.
+        let close_err = manager
+            .close_window(id1, |_| Err(invalid_desktop("destroyWindow failed")))
+            .unwrap_err();
+        assert!(matches!(close_err, FormaError::InvalidOperation { .. }));
+        assert!(manager.get_window(id1).is_some());
+
+        // Successful close removes record; double-close and unknown id fail without host call.
+        let mut closed_name = String::new();
+        manager
+            .close_window(id1, |name| {
+                closed_name = name.to_owned();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(closed_name, "inspector");
+        assert!(manager.get_window(id1).is_none());
+
+        for missing_id in [id1, WindowId(999)] {
+            let mut destroy_called = false;
+            let res = manager.close_window(missing_id, |_| {
+                destroy_called = true;
+                Ok(())
+            });
+            assert!(matches!(res, Err(FormaError::InvalidOperation { .. })));
+            assert!(!destroy_called);
+        }
+
+        // Partial close_all failure must attempt all remaining windows, keep only failures, and return first error.
+        let expected_remaining = manager.window_count();
+        let mut attempted = Vec::new();
+        let partial = manager.close_all(|name| {
+            attempted.push(name.to_owned());
+            if name == "palette" {
+                Err(invalid_desktop("sticky palette"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(partial, Err(FormaError::InvalidOperation { .. })));
+        assert_eq!(attempted.len(), expected_remaining);
+        assert_eq!(manager.window_count(), 1);
+        assert_eq!(
+            manager.get_window(id2).map(|r| r.config.name),
+            Some("palette".to_owned())
+        );
+
+        let closed = manager.close_all(|_| Ok(())).unwrap();
+        assert_eq!(closed, 1);
+        assert_eq!(manager.window_count(), 0);
+    }
+
+    #[test]
+    fn mobile_rejects_pc_multi_window_and_udmf_cleanly() {
+        assert!(validate_multi_window_allowed(HarmonyFormFactor::Pc2In1).is_ok());
+        assert!(matches!(
+            validate_multi_window_allowed(HarmonyFormFactor::Mobile),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+
+        let mut manager = PcMultiWindowManager::new(HarmonyFormFactor::Mobile);
+        assert_eq!(manager.form_factor(), HarmonyFormFactor::Mobile);
+
+        let mut create_called = false;
+        assert!(matches!(
+            manager.create_window(OhosCreateWindowConfig::dialog("sub", 320, 240), |_| {
+                create_called = true;
+                Ok(())
+            }),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(!create_called);
+
+        assert!(matches!(
+            manager.create_window_native(OhosCreateWindowConfig::dialog("sub", 320, 240)),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+
+        let mut close_called = false;
+        assert!(matches!(
+            manager.close_window(WindowId(1), |_| {
+                close_called = true;
+                Ok(())
+            }),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(!close_called);
+
+        let mut close_all_called = false;
+        assert!(matches!(
+            manager.close_all(|_| {
+                close_all_called = true;
+                Ok(())
+            }),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == OHOS_PC_MULTI_WINDOW_EXT
+        ));
+        assert!(!close_all_called);
+
+        let payload = UdmfDropPayload {
+            mime_types: vec!["text/plain".to_owned()],
+            text: Some("hello".to_owned()),
+            uri_list: Vec::new(),
+            point: (12.0, 24.0),
+        };
+        assert!(matches!(
+            payload.clone().into_drag_drop_event_for(HarmonyFormFactor::Mobile),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == "harmonyos.pc.udmf"
+        ));
+        assert!(matches!(
+            payload.clone().into_unified_drop_for(HarmonyFormFactor::Mobile),
+            Err(FormaError::CapabilityDenied { ref extension, .. })
+                if extension == "harmonyos.pc.udmf"
+        ));
+        assert!(
+            payload
+                .clone()
+                .into_drag_drop_event_for(HarmonyFormFactor::Pc2In1)
+                .is_ok()
+        );
+        assert!(matches!(
+            payload.into_unified_drop_for(HarmonyFormFactor::Pc2In1),
+            Ok(forma_kernel::DragDropEvent::Drop(_, 12.0, 24.0))
         ));
     }
 }
