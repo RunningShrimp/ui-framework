@@ -2071,6 +2071,7 @@ pub(crate) fn prepare_composite_plan(
     let mut seg_count = 0usize;
     let mut ops: Vec<FrameCompositeOp> = Vec::new();
     let mut wide_ops: Vec<WideRectOp> = Vec::new();
+    let mut ext_draws = 0usize;
     let mut draw_calls = 0u32;
 
     let mut flush_segment = |scene: &mut vello::Scene,
@@ -2179,6 +2180,13 @@ pub(crate) fn prepare_composite_plan(
                 let Some(ext_op) = classify_external_texture_op(&stack, slot)? else {
                     continue;
                 };
+                if ext_draws >= MAX_EXT_DRAW_UNIFORMS {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "external texture uniform budget exceeded ({MAX_EXT_DRAW_UNIFORMS})"
+                        ),
+                    });
+                }
                 let need_new_seg = seg_count == 0 || slice_has_drawable(&items[seg_start..idx]);
                 let projected_segs = seg_count + usize::from(need_new_seg);
                 let has_more_drawable = slice_has_drawable(&items[idx + 1..]);
@@ -2204,6 +2212,7 @@ pub(crate) fn prepare_composite_plan(
                     )?);
                 }
                 ops.push(FrameCompositeOp::ExternalTexture(ext_op));
+                ext_draws += 1;
                 seg_start = idx + 1;
                 seg_open_layers.clone_from(&stack);
                 draw_calls = draw_calls.saturating_add(1);
@@ -2218,6 +2227,13 @@ pub(crate) fn prepare_composite_plan(
                     seg_start = if seg_start == idx { idx + 1 } else { seg_start };
                     continue;
                 };
+                if wide_ops.len() >= MAX_WIDE_COLOR_UNIFORMS {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!(
+                            "WideRect uniform budget exceeded ({MAX_WIDE_COLOR_UNIFORMS})"
+                        ),
+                    });
+                }
                 // Do not split adjacent WideRects on Rgba16Float — coalesce into one render pass batch.
                 let seg_has_drawable = slice_has_drawable(&items[seg_start..idx]);
                 if seg_count > 0
@@ -2957,28 +2973,21 @@ impl GpuBackend {
                 .external_textures
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut layer_stack = Vec::new();
             for item in &frame.items {
                 match item {
-                    forma_kernel::SceneItem::NativeViewSlot(slot) => {
-                        let is_live = ext_table.lookup_status(slot.view_id)?;
-                        if is_live {
-                            let clip = slot.clip_rect.unwrap_or(slot.rect);
-                            if slot
-                                .rect
-                                .intersect(clip)
-                                .and_then(|r| r.intersect(initial_bbox))
-                                .is_some()
-                            {
-                                touches_special = true;
-                            }
-                        }
+                    forma_kernel::SceneItem::PushLayer {
+                        clip,
+                        opacity,
+                        transform,
+                    } => push_layer_to_stack(&mut layer_stack, *clip, *opacity, *transform),
+                    forma_kernel::SceneItem::PopLayer => {
+                        let _ = layer_stack.pop();
                     }
-                    forma_kernel::SceneItem::WideRect { rect, clip, .. } if is_hdr => {
-                        let eff = clip.unwrap_or(*rect);
-                        if rect
-                            .intersect(eff)
-                            .and_then(|r| r.intersect(initial_bbox))
-                            .is_some()
+                    forma_kernel::SceneItem::NativeViewSlot(slot) => {
+                        if ext_table.lookup_status(slot.view_id)?
+                            && let Some(ext_op) = classify_external_texture_op(&layer_stack, slot)?
+                            && ext_op.clip_rect.intersect(initial_bbox).is_some()
                         {
                             touches_special = true;
                         }
@@ -5928,6 +5937,271 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             (blur_px[bi] - 0.214).abs() < 0.03,
             "DualKawase tint on Rgba16Float must be linearized, got {:?}",
             &blur_px[bi..bi + 4]
+        );
+    }
+
+    #[test]
+    fn damaged_external_texture_tracks_push_layer_translation_and_rejects_non_trivial_layer() {
+        use forma_kernel::{
+            Affine2D, NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend,
+            SceneItem,
+        };
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "damaged_external_texture_tracks_push_layer_translation_and_rejects_non_trivial_layer",
+        );
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let ext_tex = make_quadrant_texture(&gpu.device, &gpu.queue, 32, 32, false);
+        let nv_id = NativeViewId {
+            index: 7,
+            generation: 1,
+        };
+        gpu.register_external_texture_import(nv_id, &ext_tex)
+            .expect("import");
+
+        // Seed full 64x64 background first so `submit_frame_damaged` takes the damaged path.
+        let bg = SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
+            },
+            rgba: [10, 20, 30, 255],
+            clip: None,
+        };
+        gpu.submit_frame(&RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![bg.clone()],
+        })
+        .expect("seed bg");
+
+        // Translate local (0, 0, 32, 32) by (+32, 0) into world [32..64, 0..32] and damage only world rect.
+        let slot = NativeViewSlot {
+            view_id: nv_id,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            },
+            clip_radius: 0.0,
+            clip_rect: None,
+            z_order: 0,
+            occluding_rects: Vec::new(),
+        };
+        gpu.submit_frame_damaged(
+            &RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![
+                    bg.clone(),
+                    SceneItem::PushLayer {
+                        clip: None,
+                        opacity: 1.0,
+                        transform: Affine2D([1.0, 0.0, 0.0, 1.0, 32.0, 0.0]),
+                    },
+                    SceneItem::NativeViewSlot(slot.clone()),
+                    SceneItem::PopLayer,
+                ],
+            },
+            &[Rect {
+                x: 32.0,
+                y: 0.0,
+                width: 32.0,
+                height: 32.0,
+            }],
+        )
+        .expect("damaged translated ext texture");
+        let offscreen = gpu.offscreen.as_ref().expect("offscreen");
+        let ref_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("translated-ext-ref"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut ref_px = vec![0u8; 64 * 64 * 4];
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let c = match (x >= 16, y >= 16) {
+                    (false, false) => [220u8, 40, 40, 255],
+                    (true, false) => [40, 210, 60, 255],
+                    (false, true) => [50, 90, 230, 255],
+                    (true, true) => [240, 210, 30, 255],
+                };
+                let i = ((y * 64 + (x + 32)) * 4) as usize;
+                ref_px[i..i + 4].copy_from_slice(&c);
+            }
+        }
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ref_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &ref_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64 * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        assert_eq!(
+            run_compute_mismatch_count(
+                &gpu.device,
+                &gpu.queue,
+                offscreen,
+                &ref_tex,
+                [32, 0, 64, 32],
+                1.5 / 255.0
+            ),
+            0,
+            "translated external texture must composite inside damaged world rect"
+        );
+        assert_eq!(gpu.external_texture_probe().read_pixels_calls, 0);
+
+        // Translucent PushLayer must return InvalidOperation even when damage misses local slot.rect.
+        let disjoint_damage = [Rect {
+            x: 48.0,
+            y: 48.0,
+            width: 8.0,
+            height: 8.0,
+        }];
+        assert!(matches!(
+            gpu.submit_frame_damaged(
+                &RecordedSceneFrame {
+                    frame_index: 2,
+                    items: vec![
+                        bg.clone(),
+                        SceneItem::PushLayer {
+                            clip: None,
+                            opacity: 0.5,
+                            transform: Affine2D::IDENTITY,
+                        },
+                        SceneItem::NativeViewSlot(slot.clone()),
+                        SceneItem::PopLayer,
+                    ],
+                },
+                &disjoint_damage,
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Non-axis-aligned PushLayer must likewise return InvalidOperation even outside damage.
+        assert!(matches!(
+            gpu.submit_frame_damaged(
+                &RecordedSceneFrame {
+                    frame_index: 3,
+                    items: vec![
+                        bg,
+                        SceneItem::PushLayer {
+                            clip: None,
+                            opacity: 1.0,
+                            transform: Affine2D([0.707, 0.707, -0.707, 0.707, 0.0, 0.0]),
+                        },
+                        SceneItem::NativeViewSlot(slot),
+                        SceneItem::PopLayer,
+                    ],
+                },
+                &disjoint_damage,
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn prepare_composite_plan_rejects_external_and_wide_color_uniform_overflow() {
+        use forma_kernel::{
+            ColorSpace, NativeViewId, NativeViewSlot, RecordedSceneFrame, Rect, RenderBackend,
+            SceneItem, WideColor,
+        };
+
+        let _adapter = crate::common::assert_gpu_adapter_available(
+            "prepare_composite_plan_rejects_external_and_wide_color_uniform_overflow",
+        );
+        let mut sdr = super::GpuBackend::new(32, 32).expect("sdr");
+        let ext_tex = make_quadrant_texture(&sdr.device, &sdr.queue, 8, 8, false);
+        let nv_id = NativeViewId {
+            index: 0,
+            generation: 1,
+        };
+        sdr.register_external_texture_import(nv_id, &ext_tex)
+            .expect("import");
+        let ext_items: Vec<SceneItem> = (0..=super::MAX_EXT_DRAW_UNIFORMS)
+            .map(|_| {
+                SceneItem::NativeViewSlot(NativeViewSlot {
+                    view_id: nv_id,
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 8.0,
+                    },
+                    clip_radius: 0.0,
+                    clip_rect: None,
+                    z_order: 0,
+                    occluding_rects: Vec::new(),
+                })
+            })
+            .collect();
+        let ext_err = sdr.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: ext_items,
+        });
+        assert!(
+            matches!(ext_err, Err(FormaError::InvalidOperation { ref reason }) if reason.contains("external texture uniform budget")),
+            "expected external texture uniform overflow error, got {ext_err:?}"
+        );
+
+        let mut hdr = super::GpuBackend::new_with_config(
+            32,
+            32,
+            super::GpuBackendConfig {
+                color_space: crate::gpu_window::ColorSpacePreference::HdrExtendedLinear,
+            },
+        )
+        .expect("hdr");
+        if hdr.hdr_target_format().is_none() {
+            return;
+        }
+        let wide_items: Vec<SceneItem> = (0..=super::MAX_WIDE_COLOR_UNIFORMS)
+            .map(|_| SceneItem::WideRect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 8.0,
+                    height: 8.0,
+                },
+                radii: [0.0; 4],
+                color: WideColor {
+                    space: ColorSpace::ExtendedLinear,
+                    r: 1.5,
+                    g: 0.5,
+                    b: 0.25,
+                    alpha: 1.0,
+                },
+                clip: None,
+            })
+            .collect();
+        let wide_err = hdr.submit_frame(&RecordedSceneFrame {
+            frame_index: 1,
+            items: wide_items,
+        });
+        assert!(
+            matches!(wide_err, Err(FormaError::InvalidOperation { ref reason }) if reason.contains("WideRect uniform budget")),
+            "expected WideRect uniform overflow error, got {wide_err:?}"
         );
     }
 }
