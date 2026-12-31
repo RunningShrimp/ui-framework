@@ -158,11 +158,11 @@ final class FormaInputConnection extends BaseInputConnection {
         if (clamped[0] < clamped[1]) {
             compStart = clamped[0];
             compEnd = clamped[1];
-            FormaSurfaceView.nativeOnComposition(
-                    IME_PHASE_UPDATED, buffer.substring(compStart, compEnd));
+            FormaSurfaceView.nativeOnSetComposingRegion(compStart, compEnd);
         } else {
             compStart = -1;
             compEnd = -1;
+            FormaSurfaceView.nativeOnSetComposingRegion(0, 0);
         }
         return true;
     }

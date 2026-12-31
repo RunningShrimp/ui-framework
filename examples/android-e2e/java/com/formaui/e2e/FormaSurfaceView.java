@@ -2,7 +2,9 @@ package com.formaui.e2e;
 
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.graphics.Rect;
+import java.util.ArrayList;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.DragEvent;
@@ -55,9 +57,11 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
                 int action = event.getAction();
                 switch (action) {
                     case DragEvent.ACTION_DRAG_STARTED:
-                    case DragEvent.ACTION_DRAG_ENTERED:
-                        nativeOnDragDrop(0, event.getX(), event.getY(), null, null, null);
+                    case DragEvent.ACTION_DRAG_ENTERED: {
+                        String[] enterItems = extractMimeTypes(event.getClipDescription());
+                        nativeOnDragDrop(0, event.getX(), event.getY(), null, null, enterItems);
                         return true;
+                    }
                     case DragEvent.ACTION_DRAG_LOCATION:
                         nativeOnDragDrop(1, event.getX(), event.getY(), null, null, null);
                         return true;
@@ -430,6 +434,21 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
         }
     }
 
+    private static String[] extractMimeTypes(ClipDescription desc) {
+        if (desc == null || desc.getMimeTypeCount() <= 0) {
+            return null;
+        }
+        int limit = Math.min(desc.getMimeTypeCount(), FormaActivity.MAX_CLIPBOARD_FILE_URIS);
+        ArrayList<String> mimes = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            String mime = desc.getMimeType(i);
+            if (mime != null && !mime.isEmpty()) {
+                mimes.add(mime);
+            }
+        }
+        return mimes.isEmpty() ? null : mimes.toArray(new String[0]);
+    }
+
     private static native void nativeInit();
     private static native void nativeOnSurfaceCreated(Surface surface);
     private static native void nativeOnSurfaceChanged(Surface surface, int width, int height);
@@ -439,6 +458,7 @@ public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder
     private static native boolean nativeOnKey(int keycode, boolean shift, boolean pressed);
     static native void nativeOnTextInput(String text);
     static native void nativeOnComposition(int phase, String text);
+    static native void nativeOnSetComposingRegion(int startUtf16, int endUtf16);
     static native void nativeOnDeleteSurrounding(int beforeUtf16, int afterUtf16);
     static native void nativeOnSetSelection(int startUtf16, int endUtf16);
     static native void nativeOnEditorAction(int actionId);

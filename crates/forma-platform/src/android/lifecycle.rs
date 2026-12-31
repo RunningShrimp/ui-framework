@@ -190,6 +190,12 @@ impl AndroidEditorBuffer {
         (self.sel_start, self.sel_end)
     }
 
+    /// Current active `(comp_start, comp_end)` UTF-16 composing region, if any.
+    #[must_use]
+    pub const fn composing_utf16(&self) -> Option<(usize, usize)> {
+        self.composing
+    }
+
     /// Replace full text (e.g., on snapshot restore) and collapse caret to the end.
     pub fn replace_all(&mut self, value: &str) {
         let truncated = truncate_utf16(&self.text_filter(value), MAX_ANDROID_EDITOR_UTF16_UNITS);
@@ -1253,5 +1259,26 @@ mod tests {
         assert_eq!(s.finish_composing_text().as_deref(), Some("ni"));
         assert_eq!(s.finish_composing_text(), None);
         assert_eq!(s.text(), "anib");
+    }
+
+    #[test]
+    fn android_editor_buffer_set_composing_region_preserves_text_and_clears_when_collapsed() {
+        let mut buf = AndroidEditorBuffer::new();
+        buf.commit_text("hello", 1);
+        buf.set_composing_region(0, 5);
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.composing_utf16(), Some((0, 5)));
+
+        // Collapsed/empty range clears composing state without dropping text.
+        buf.set_composing_region(2, 2);
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.composing_utf16(), None);
+
+        // Out-of-bounds indices clamp cleanly and finish_composing_text does not duplicate.
+        buf.set_composing_region(-5, 99);
+        assert_eq!(buf.composing_utf16(), Some((0, 5)));
+        assert_eq!(buf.finish_composing_text().as_deref(), Some("hello"));
+        assert_eq!(buf.text(), "hello");
+        assert_eq!(buf.composing_utf16(), None);
     }
 }

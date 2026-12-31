@@ -209,12 +209,28 @@ mod jni {
         }
     }
 
-    /// Read a Java `String` using UTF-16 (`GetStringChars`) to avoid Modified-UTF-8 aborts.
+    const DEFAULT_MAX_JNI_UTF16_LEN: i32 = 1024 * 1024;
+
+    /// Read a Java `String` using UTF-16 (`GetStringChars`) with the default 1M UTF-16 cap.
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
     pub unsafe fn read_jstring(env: *mut JNIEnv, js: JString) -> Option<String> {
-        if env.is_null() || js.is_null() {
+        // SAFETY: caller guarantees `env` and `js` are valid JNI handles for this call frame.
+        unsafe { read_jstring_with_limit(env, js, DEFAULT_MAX_JNI_UTF16_LEN) }
+    }
+
+    /// Read a Java `String` using UTF-16 (`GetStringChars`) enforcing `max_utf16_len`
+    /// (avoids Modified-UTF-8 aborts while supporting 4 MiB clipboard payloads).
+    ///
+    /// # Safety
+    /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    pub unsafe fn read_jstring_with_limit(
+        env: *mut JNIEnv,
+        js: JString,
+        max_utf16_len: i32,
+    ) -> Option<String> {
+        if env.is_null() || js.is_null() || max_utf16_len < 0 {
             return None;
         }
         type GetLenFn = unsafe extern "system" fn(*mut JNIEnv, JString) -> JSize;
@@ -231,9 +247,8 @@ mod jni {
         let get_chars: GetCharsFn = unsafe { core::mem::transmute(get_fp) };
         let release_chars: ReleaseCharsFn = unsafe { core::mem::transmute(rel_fp) };
 
-        const MAX_JNI_UTF16_LEN: i32 = 1024 * 1024;
         let len = unsafe { get_len(env, js) };
-        if !(0..=MAX_JNI_UTF16_LEN).contains(&len) {
+        if !(0..=max_utf16_len).contains(&len) {
             return None;
         }
         if len == 0 {
@@ -638,7 +653,9 @@ fn boot(
         }
     })?;
     surface.attach_window(handle)?;
-    surface.set_clipboard_bridge(Some(Arc::clone(&rt.clipboard_bridge)));
+    let clipboard_bridge: Arc<dyn forma_platform::android::AndroidClipboardBridge> =
+        Arc::clone(&rt.clipboard_bridge) as _;
+    surface.set_clipboard_bridge(Some(clipboard_bridge));
     if let Some(insets) = rt.pending_safe_area {
         surface.set_safe_area(insets);
     }
@@ -732,7 +749,9 @@ fn boot(
     let placeholder_sig = StateSignature::from_app(&app);
     let mut hybrid_host = AndroidHybridSurfaceHost::new();
     if rt.hybrid_bridge_attached {
-        hybrid_host.attach_jni_bridge(Arc::clone(&rt.hybrid_bridge));
+        let hybrid_bridge: Arc<dyn forma_platform::android::hybrid::AndroidHybridJniBridge> =
+            Arc::clone(&rt.hybrid_bridge) as _;
+        hybrid_host.attach_jni_bridge(hybrid_bridge);
     }
     let mut editor = AndroidEditorBuffer::new();
     editor.replace_all(&search_query);
@@ -1541,8 +1560,10 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeSetHybridB
             rt.hybrid_bridge_attached = is_attached;
             if let Some(host) = rt.host.as_mut() {
                 if is_attached {
-                    host.hybrid_host
-                        .attach_jni_bridge(Arc::clone(&rt.hybrid_bridge));
+                    let hybrid_bridge: Arc<
+                        dyn forma_platform::android::hybrid::AndroidHybridJniBridge,
+                    > = Arc::clone(&rt.hybrid_bridge) as _;
+                    host.hybrid_host.attach_jni_bridge(hybrid_bridge);
                 } else {
                     host.hybrid_host.detach_jni_bridge();
                 }
@@ -1580,6 +1601,10 @@ fn flush_ime_events(host: &mut HostState) -> bool {
     changed
 }
 
+/// Every UTF-16 unit encodes to >= 1 UTF-8 byte, so `MAX_CLIPBOARD_BYTES` UTF-16 units is
+/// an exact upper bound for valid 4 MiB clipboard strings before UTF-8 byte validation runs.
+const MAX_CLIPBOARD_JNI_UTF16_LEN: i32 = forma_kernel::MAX_CLIPBOARD_BYTES as i32;
+
 unsafe fn read_optional_clipboard_payload(
     env: *mut jni::JNIEnv,
     plain_text: jni::JString,
@@ -1590,13 +1615,13 @@ unsafe fn read_optional_clipboard_payload(
         None
     } else {
         // SAFETY: `env` and non-null `plain_text` are valid JNI handles for this call.
-        Some(unsafe { jni::read_jstring(env, plain_text) }?)
+        Some(unsafe { jni::read_jstring_with_limit(env, plain_text, MAX_CLIPBOARD_JNI_UTF16_LEN) }?)
     };
     let html_val = if html.is_null() {
         None
     } else {
         // SAFETY: `env` and non-null `html` are valid JNI handles for this call.
-        Some(unsafe { jni::read_jstring(env, html) }?)
+        Some(unsafe { jni::read_jstring_with_limit(env, html, MAX_CLIPBOARD_JNI_UTF16_LEN) }?)
     };
     let file_uris = if uris.is_null() {
         Vec::new()
@@ -1666,7 +1691,20 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnDragDrop
         if !raw_x.is_finite() || !raw_y.is_finite() || !(0..=3).contains(&kind) {
             return;
         }
-        let payload = if kind == 0 || kind == 2 {
+        let enter_items = if kind == 0 {
+            if uris.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: `env` and non-null `uris` are live JNI handles for this call frame.
+                let Some(items) = (unsafe { jni::read_string_array(env, uris) }) else {
+                    return;
+                };
+                items
+            }
+        } else {
+            Vec::new()
+        };
+        let drop_payload = if kind == 2 {
             // SAFETY: `env` and JNI handles are live for this call frame.
             let Some(p) = (unsafe { read_optional_clipboard_payload(env, plain_text, html, uris) })
             else {
@@ -1682,15 +1720,36 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnDragDrop
             };
             let (x, y) = host.metrics.screen_to_logical(raw_x, raw_y);
             let ev = match kind {
-                0 => forma_kernel::DragDropEvent::Enter(payload, x, y),
+                0 => forma_kernel::DragDropEvent::Enter(enter_items, x, y),
                 1 => forma_kernel::DragDropEvent::Over(x, y),
-                2 => forma_kernel::DragDropEvent::Drop(payload, x, y),
+                2 => forma_kernel::DragDropEvent::Drop(drop_payload, x, y),
                 3 => forma_kernel::DragDropEvent::Leave,
                 _ => return,
             };
             if host.surface.push_drag_drop_event(ev).is_ok() {
                 rt.dirty = true;
             }
+        });
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSetComposingRegion(
+    _env: *mut jni::JNIEnv,
+    _cls: jni::JClass,
+    start_utf16: i32,
+    end_utf16: i32,
+) {
+    catch_jni(c"e2e_panic nativeOnSetComposingRegion", (), || {
+        let _ = with_runtime(|rt| {
+            let Some(host) = rt.host.as_mut() else {
+                return;
+            };
+            if flush_ime_events(host) {
+                host.search_query_dirty = true;
+                rt.dirty = true;
+            }
+            host.editor.set_composing_region(start_utf16, end_utf16);
         });
     });
 }

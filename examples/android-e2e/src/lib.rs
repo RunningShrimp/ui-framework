@@ -1463,5 +1463,16 @@ mod tests {
         // Snapshot update allows subsequent read.
         bridge.update_snapshot(special.clone()).unwrap();
         assert_eq!(bridge.read_clipboard().unwrap(), special);
+
+        // Exact 4 MiB SSOT clipboard text passes validation; 4 MiB + 1 byte is rejected.
+        let full_4mib =
+            ClipboardPayload::from_plain_text("a".repeat(forma_kernel::MAX_CLIPBOARD_BYTES));
+        assert!(validate_android_clipboard_payload(&full_4mib).is_ok());
+        let over_4mib =
+            ClipboardPayload::from_plain_text("a".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1));
+        assert!(matches!(
+            validate_android_clipboard_payload(&over_4mib),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }
