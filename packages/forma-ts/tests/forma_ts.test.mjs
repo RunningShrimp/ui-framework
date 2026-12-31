@@ -565,7 +565,15 @@ function decodeFuicModifierOps(buffer) {
         return { tag, wrap };
       }
       case IR.MODIFIER_OP.Align: opt(u8); opt(u8); opt(u8); return { tag };
-      case IR.MODIFIER_OP.Scroll: u8(); opt(() => { pos += 4; }); return { tag };
+      case IR.MODIFIER_OP.Scroll: {
+        const axis = u8();
+        let offset = null;
+        opt(() => {
+          offset = view.getFloat32(pos, true);
+          pos += 4;
+        });
+        return { tag, axis, offset };
+      }
       case IR.MODIFIER_OP.ZIndex: pos += 4; return { tag };
       case IR.MODIFIER_OP.ContentClamp: pos += 2; return { tag };
       case IR.MODIFIER_OP.Grid: {
@@ -1131,9 +1139,16 @@ test("data_table_supports_sort_selection_sticky_virtual_window_and_events", () =
   const hdr = findVNode(table, (n) => n.props && n.props.key === "header");
   assert.equal(hdr.props.surface, "elevated");
 
-  // Trigger wired sort callback via FUEV v2 Callback event.
+  // Trigger wired sort callback via FUEV v2 Callback event and verify Scroll stays on dt-rows only.
   mount(table);
   const nodes = decodeFuicModifierOps(batches[0]);
+  const outerGrid = nodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === IR.ROLE.Grid));
+  assert.ok(outerGrid);
+  assert.equal(outerGrid.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll), false, "DataTable outer Grid must not carry Scroll op");
+  const dtScrollNodes = nodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll));
+  assert.equal(dtScrollNodes.length, 1, "DataTable must emit exactly one Scroll op on inner rows container");
+  assert.equal(dtScrollNodes[0].key, "dt-rows");
+  assert.equal(dtScrollNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Scroll).offset, 280);
   const sortNode = nodes.find((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.AxName && o.value === "Name ↑"));
   const sortBind = sortNode.ops.find((o) => o.tag === IR.MODIFIER_OP.BindCallback);
   assert.ok(sortBind);
@@ -1256,6 +1271,36 @@ test("log_viewer_filters_level_query_windows_and_jumps_to_latest", () => {
 
   const tail = FormaTS.LogViewer({ name: "Tail", entries: ["boot"], stickyBottom: true });
   assert.ok(findVNode(tail, (n) => n.props && n.props.label === "TAIL"));
+
+  // Wire check: Scroll and Height stay strictly on lv-list (with clamped effectiveOffset), never outer wrapper.
+  const batches = [];
+  attachWebHost({
+    submit_fuic(bytes) {
+      batches.push(bytes.slice().buffer);
+      return 0;
+    },
+  });
+  mount(FormaTS.LogViewer({
+    name: "Logs",
+    entries,
+    minLevel: "WARN",
+    query: "NEEDLE",
+    viewportHeight: 48,
+    height: 48,
+    rowHeight: 24,
+    scrollOffset: 99999,
+    scrollAxis: "Vertical",
+    overscan: 0,
+    stickyBottom: false,
+  }));
+  const lvNodes = decodeFuicModifierOps(batches[0]);
+  const lvOuter = lvNodes[0];
+  assert.equal(lvOuter.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll), false, "LogViewer outer wrapper must not carry Scroll op");
+  assert.equal(lvOuter.ops.some((o) => o.tag === IR.MODIFIER_OP.Height), false, "LogViewer outer wrapper must not carry Height op");
+  const lvScrollNodes = lvNodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Scroll));
+  assert.equal(lvScrollNodes.length, 1, "LogViewer must emit exactly one Scroll op on lv-list");
+  assert.equal(lvScrollNodes[0].key, "lv-list");
+  assert.equal(lvScrollNodes[0].ops.find((o) => o.tag === IR.MODIFIER_OP.Scroll).offset, 48);
 });
 
 test("input_progress_slider_and_range_widgets_render_tracks_and_clamp_events", () => {
@@ -1358,6 +1403,36 @@ test("input_progress_slider_and_range_widgets_render_tracks_and_clamp_events", (
   assert.equal(track.props.width, 36);
   assert.equal(track.props.height, 20);
   assert.equal(track.children[0].props.width, 16);
+
+  // Wire check: Slider / RangeSlider / SeekBar bind Drag strictly once on inner Slider track
+  // and strip width/height from outer Generic wrappers.
+  for (const [label, build] of [
+    ["Slider", () => FormaTS.Slider({ name: "Vol", value: 50, width: 160, height: 24, onChange: () => {}, onDrag: () => {}, onTrigger: () => {} })],
+    ["RangeSlider", () => FormaTS.RangeSlider({ name: "Price", low: 20, high: 80, width: 180, height: 12, onChange: () => {}, onDrag: () => {} })],
+    ["SeekBar", () => FormaTS.SeekBar({ name: "Seek", currentSecs: 10, durationSecs: 60, width: 280, height: 20, onChange: () => {}, onDrag: () => {} })],
+  ]) {
+    batches.length = 0;
+    mount(build());
+    const wNodes = decodeFuicModifierOps(batches[0]);
+    const outer = wNodes[0];
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Drag), false, `${label}: outer wrapper must not carry Drag op`);
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Width), false, `${label}: outer wrapper must not carry Width op`);
+    assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.Height), false, `${label}: outer wrapper must not carry Height op`);
+    const dragNodes = wNodes.filter((n) => n.ops.some((o) => o.tag === IR.MODIFIER_OP.Drag));
+    assert.equal(dragNodes.length, 1, `${label}: expected exactly one Drag op on inner Slider track`);
+    assert.ok(
+      dragNodes[0].ops.some((o) => o.tag === IR.MODIFIER_OP.AxRole && o.value === IR.ROLE.Slider),
+      `${label}: Drag op must reside on Role::Slider node`,
+    );
+    if (label === "Slider") {
+      assert.equal(outer.ops.some((o) => o.tag === IR.MODIFIER_OP.BindCallback), false, "Slider outer wrapper must not bind onTrigger");
+      assert.equal(
+        dragNodes[0].ops.filter((o) => o.tag === IR.MODIFIER_OP.BindCallback).length,
+        1,
+        "Slider track must bind onTrigger exactly once",
+      );
+    }
+  }
 
   let toggledRec = 0;
   let clearedRec = 0;

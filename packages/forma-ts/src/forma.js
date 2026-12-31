@@ -3587,8 +3587,9 @@
         false,
         p.rowHeights
       );
+      const rowKids = [];
       if (win.topPx > 0) {
-        kids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: win.topPx, shrink: false }));
+        rowKids.push(h("view", { key: "__spacer_top", role: "Generic", name: "", height: win.topPx, shrink: false }));
       }
       for (let r = win.first; r < win.end; r += 1) {
         const cells = Array.isArray(rows[r]) ? rows[r] : [];
@@ -3607,7 +3608,7 @@
         for (let ci = 0; ci < cells.length; ci += 1) {
           rowCells.push(text(cells[ci] == null ? "" : String(cells[ci]), { key: "c-" + r + "-" + ci }));
         }
-        kids.push(row(
+        rowKids.push(row(
           {
             key: "r-" + r,
             role: "ListItem",
@@ -3623,8 +3624,19 @@
         ));
       }
       if (win.bottomPx > 0) {
-        kids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: win.bottomPx, shrink: false }));
+        rowKids.push(h("view", { key: "__spacer_bottom", role: "Generic", name: "", height: win.bottomPx, shrink: false }));
       }
+      kids.push(h("view", {
+        key: "dt-rows",
+        role: "Generic",
+        name: name + " Rows",
+        direction: "column",
+        gap: 0,
+        height: viewportH,
+        scrollOffset: win.effectiveOffset,
+        scrollAxis: p.scrollAxis || "Vertical",
+        clip: true,
+      }, rowKids));
     }
 
     const baseAx = hasSelection
@@ -3633,7 +3645,13 @@
     return widgetBox(
       "Grid",
       name,
-      Object.assign({}, p, { axStates: baseAx, selected: undefined, onTrigger: undefined }),
+      Object.assign({}, p, {
+        axStates: baseAx,
+        selected: undefined,
+        onTrigger: undefined,
+        scrollOffset: undefined,
+        scrollAxis: undefined,
+      }),
       {
         direction: "column",
         gap: 0,
@@ -3989,7 +4007,13 @@
     return widgetBox(
       "Generic",
       name,
-      Object.assign({}, p, { selected: undefined, onTrigger: undefined }),
+      Object.assign({}, p, {
+        selected: undefined,
+        onTrigger: undefined,
+        scrollOffset: undefined,
+        scrollAxis: undefined,
+        height: undefined,
+      }),
       {
         direction: "column",
         gap: 4,
@@ -4343,7 +4367,13 @@
     return widgetBox(
       "Generic",
       name,
-      Object.assign({}, p, { onChange: undefined, onTrigger: undefined }),
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
       { direction: "column", gap: 6 },
       [row({ key: "rs-hdr", align: "center", gap: 6, flexWrap: true }, hdrKids), track].concat(restArgs(arguments, 1))
     );
@@ -4499,7 +4529,13 @@
     return widgetBox(
       "Generic",
       name,
-      Object.assign({}, p, { onChange: undefined, onTrigger: undefined }),
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
       { direction: "column", gap: 4 },
       [row({ key: "bar", align: "center", gap: 6 }, barKids), timeRow].concat(restArgs(arguments, 1))
     );
@@ -4667,7 +4703,13 @@
     return widgetBox(
       "Generic",
       name,
-      Object.assign({}, p, { onChange: undefined, onTrigger: undefined }),
+      Object.assign({}, p, {
+        onChange: undefined,
+        onTrigger: undefined,
+        onDrag: undefined,
+        width: undefined,
+        height: undefined,
+      }),
       { direction: "row", align: "center", gap: 6 },
       [
         renderStepButton("−", "Decrease", 24, function () {
