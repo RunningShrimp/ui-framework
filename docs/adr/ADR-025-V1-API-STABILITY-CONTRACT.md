@@ -85,3 +85,10 @@ FormaUI freezes four `v1.0` stability boundaries under SemVer. Any breaking chan
   - `FormaError::Platform { code: u32, message: alloc::string::String }` (`no_std + alloc`, carrying native OS API error codes such as Win32 `CommDlgExtendedError()` `FNERR_BUFFERTOOSMALL = 0x3003`).
 - Because `FormaError` is intentionally exhaustive (not `#[non_exhaustive]`), adding a variant is a breaking change for downstream exhaustive `match` arms and requires a SemVer-major (`2.0.0`) release bump alongside a superseding freeze revision when cut.
 - `tests/parity/tests/v1_contract_freeze.rs` (`v1_contract_freeze_forma_kernel_forma_error_variants`) was updated from 17 to 18 variants to lock the extended contract.
+
+## Amendment — 2026-12-31 (Wave 45 Task 4, `SPEC-V5-04-R3`)
+
+- **SemVer-minor additive opcode (`MODIFIER_OP_TAGS`)**: Wave 45 Task 4 (`3b47684`, `SPEC-V5-04-R3`) added an append-only layout opcode at the previously unused slot `0x0F`:
+  - `(0x0F, "Grid")` (`MODIFIER_OP_TAGS` 42 → 43, `FUIC_VERSION = 2` unchanged).
+- Under the SemVer policy above, append-only opcodes are Minor (`1.x.0`) additions; decoders predating `3b47684` reject `0x0F` cleanly as an unknown op.
+- `tests/parity/tests/v1_contract_freeze.rs` (`v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes`) was updated from 42 to 43 entries to lock the extended contract.
