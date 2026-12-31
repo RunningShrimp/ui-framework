@@ -352,10 +352,19 @@ impl Drop for XimState {
 /// Decoded XInput2 generic event payload.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DecodedXi2Event {
+    PointerMotion {
+        window_xid: u32,
+        x_phys: f32,
+        y_phys: f32,
+        root_x_phys: f32,
+        root_y_phys: f32,
+    },
     SmoothScroll {
         window_xid: u32,
         x_phys: f32,
         y_phys: f32,
+        root_x_phys: f32,
+        root_y_phys: f32,
         dx: f32,
         dy: f32,
         modifiers: KeyModifiers,
@@ -420,6 +429,8 @@ impl Xi2Tracker {
         let time = u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
         let detail = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
         let window_xid = u32::from_le_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+        let root_x_phys = decode_fp1616(&pkt[32..36])?;
+        let root_y_phys = decode_fp1616(&pkt[36..40])?;
         let x_phys = decode_fp1616(&pkt[40..44])?;
         let y_phys = decode_fp1616(&pkt[44..48])?;
         let buttons_len = usize::from(u16::from_le_bytes([pkt[48], pkt[49]]));
@@ -487,12 +498,22 @@ impl Xi2Tracker {
                     window_xid,
                     x_phys,
                     y_phys,
+                    root_x_phys,
+                    root_y_phys,
                     dx,
                     dy,
                     modifiers,
                 });
             }
-            return None;
+            // Selecting `XI_Motion` suppresses core `MotionNotify`, so emit pointer motion even
+            // when no smooth-scroll valuator changed.
+            return Some(DecodedXi2Event::PointerMotion {
+                window_xid,
+                x_phys,
+                y_phys,
+                root_x_phys,
+                root_y_phys,
+            });
         }
 
         if !self.caps.has_touch || self.caps.version < (2, 2) {

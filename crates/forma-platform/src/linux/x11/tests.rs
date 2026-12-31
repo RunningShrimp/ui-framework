@@ -2863,3 +2863,106 @@ fn x11_vsync_driver_fallback_and_native_ffi_contract() {
     );
     assert!(DESTROYED.load(Ordering::SeqCst));
 }
+
+fn set_xi_root_xy(pkt: &mut [u8], root_x_px: i32, root_y_px: i32) {
+    pkt[32..36].copy_from_slice(&(root_x_px << 16).to_le_bytes());
+    pkt[36..40].copy_from_slice(&(root_y_px << 16).to_le_bytes());
+}
+
+#[test]
+fn x11_xi_motion_emits_pointer_moved_and_updates_root_pointer() {
+    let mut cfg = default_mock_config();
+    cfg.xi2 = Some(MockXi2Config {
+        version: (2, 2),
+        has_touch: false,
+        scroll_source_id: 9,
+        increment_zero: false,
+    });
+    let server = MockX11Server::start(cfg);
+    let mut x11 = server.connect();
+    let id = x11.open(&WindowSpec::new("XI2-Move", 200, 150)).unwrap();
+    x11.conn_mut().sync_input_focus().unwrap();
+    let wid = x11.window_xid(id).unwrap();
+
+    // 1. Pure non-scroll XI_Motion (no core MotionNotify sent) must emit PointerMoved
+    //    with logical coordinates (scale = 2.0) and update last_pointer + last_root_pointer.
+    let mut move_ev = build_xi_device_event(131, 6, 9, 500, 0, wid, 120, 80, 0, &[]);
+    set_xi_root_xy(&mut move_ev, 520, 380);
+    server.push_raw_and_sync(move_ev);
+    let _ = x11.poll();
+    assert_eq!(x11.last_pointer_state(id), Some(((60.0, 40.0), (520, 380))));
+    let evs1 = x11.drain_native_events();
+    assert_eq!(
+        evs1,
+        vec![NativeEvent::PointerMoved {
+            id,
+            x: 60.0,
+            y: 40.0,
+        }]
+    );
+
+    // 2. Stationary XI_Motion seeding scroll baseline updates root coords cleanly.
+    let mut scroll_seed = build_xi_device_event(131, 6, 9, 501, 0, wid, 120, 80, 1 << 2, &[15]);
+    set_xi_root_xy(&mut scroll_seed, 522, 382);
+    server.push_raw_and_sync(scroll_seed);
+    let _ = x11.poll();
+    let _ = x11.drain_native_events();
+    assert_eq!(x11.last_pointer_state(id), Some(((60.0, 40.0), (522, 382))));
+
+    // 3. Stationary smooth-scroll XI_Motion updates last_root_pointer and emits Scroll
+    //    without a spurious duplicate PointerMoved.
+    let mut scroll_only = build_xi_device_event(131, 6, 9, 502, 0, wid, 120, 80, 1 << 2, &[30]);
+    set_xi_root_xy(&mut scroll_only, 524, 384);
+    server.push_raw_and_sync(scroll_only);
+    let _ = x11.poll();
+    assert_eq!(x11.last_pointer_state(id), Some(((60.0, 40.0), (524, 384))));
+    let evs3 = x11.drain_native_events();
+    assert_eq!(evs3.len(), 1, "expected only Scroll, got {evs3:?}");
+    assert!(matches!(
+        evs3[0],
+        NativeEvent::Scroll {
+            id: eid,
+            x,
+            y,
+            delta,
+            ..
+        } if eid == id
+            && (x - 60.0).abs() < f32::EPSILON
+            && (y - 40.0).abs() < f32::EPSILON
+            && (delta.dy - 32.0).abs() < f32::EPSILON
+    ));
+
+    // 4. Moving smooth-scroll XI_Motion emits PointerMoved AND Scroll and updates both coords.
+    let mut move_scroll = build_xi_device_event(131, 6, 9, 503, 0, wid, 140, 100, 1 << 2, &[45]);
+    set_xi_root_xy(&mut move_scroll, 540, 400);
+    server.push_raw_and_sync(move_scroll);
+    let _ = x11.poll();
+    assert_eq!(x11.last_pointer_state(id), Some(((70.0, 50.0), (540, 400))));
+    let evs4 = x11.drain_native_events();
+    assert_eq!(
+        evs4.len(),
+        2,
+        "expected PointerMoved + Scroll, got {evs4:?}"
+    );
+    assert_eq!(
+        evs4[0],
+        NativeEvent::PointerMoved {
+            id,
+            x: 70.0,
+            y: 50.0,
+        }
+    );
+    assert!(matches!(
+        evs4[1],
+        NativeEvent::Scroll {
+            id: eid,
+            x,
+            y,
+            delta,
+            ..
+        } if eid == id
+            && (x - 70.0).abs() < f32::EPSILON
+            && (y - 50.0).abs() < f32::EPSILON
+            && (delta.dy - 32.0).abs() < f32::EPSILON
+    ));
+}

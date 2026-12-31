@@ -789,6 +789,13 @@ impl X11Surface {
         self.windows.get(&id).map(|e| e.window_id)
     }
 
+    #[cfg(test)]
+    pub(super) fn last_pointer_state(&self, id: WindowId) -> Option<((f32, f32), (i16, i16))> {
+        self.windows
+            .get(&id)
+            .map(|e| (e.last_pointer, e.last_root_pointer))
+    }
+
     fn live_window_xid(&self, id: WindowId) -> Result<u32, FormaError> {
         self.windows
             .get(&id)
@@ -855,10 +862,33 @@ impl X11Surface {
         };
         match decoded {
             DecodedXi2Event::DeviceChanged => {}
+            DecodedXi2Event::PointerMotion {
+                window_xid,
+                x_phys,
+                y_phys,
+                root_x_phys,
+                root_y_phys,
+            } => {
+                let Some(id) = self.find_window_by_xid(window_xid) else {
+                    return;
+                };
+                if let Some(entry) = self.windows.get_mut(&id) {
+                    let scale = entry.scale_factor.max(0.5);
+                    let x = x_phys / scale;
+                    let y = y_phys / scale;
+                    entry.last_pointer = (x, y);
+                    entry.last_root_pointer =
+                        (clamp_root_coord(root_x_phys), clamp_root_coord(root_y_phys));
+                    self.core
+                        .push_native(NativeEvent::PointerMoved { id, x, y });
+                }
+            }
             DecodedXi2Event::SmoothScroll {
                 window_xid,
                 x_phys,
                 y_phys,
+                root_x_phys,
+                root_y_phys,
                 dx,
                 dy,
                 modifiers,
@@ -866,15 +896,22 @@ impl X11Surface {
                 let Some(id) = self.find_window_by_xid(window_xid) else {
                     return;
                 };
-                let scale = self
-                    .windows
-                    .get(&id)
-                    .map_or(self.scale_factor, |e| e.scale_factor)
-                    .max(0.5);
-                let x = x_phys / scale;
-                let y = y_phys / scale;
-                if let Some(entry) = self.windows.get_mut(&id) {
+                let (x, y, moved) = if let Some(entry) = self.windows.get_mut(&id) {
+                    let scale = entry.scale_factor.max(0.5);
+                    let x = x_phys / scale;
+                    let y = y_phys / scale;
+                    let moved = (entry.last_pointer.0 - x).abs() > f32::EPSILON
+                        || (entry.last_pointer.1 - y).abs() > f32::EPSILON;
                     entry.last_pointer = (x, y);
+                    entry.last_root_pointer =
+                        (clamp_root_coord(root_x_phys), clamp_root_coord(root_y_phys));
+                    (x, y, moved)
+                } else {
+                    return;
+                };
+                if moved {
+                    self.core
+                        .push_native(NativeEvent::PointerMoved { id, x, y });
                 }
                 self.core.push_native(NativeEvent::Scroll {
                     id,
@@ -1966,6 +2003,14 @@ impl Drop for X11Surface {
         if let Some(fid) = self.cursor_font.take() {
             let _ = self.conn.close_font(fid);
         }
+    }
+}
+
+fn clamp_root_coord(px: f32) -> i16 {
+    if px.is_finite() {
+        px.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+    } else {
+        0
     }
 }
 
