@@ -690,6 +690,8 @@ pub struct FrameEngine {
     last_pointer_button: Option<PointerButton>,
     last_pointer_sample: Option<PointerSample>,
     last_scroll_delta: Option<ScrollDelta>,
+    last_legacy_wheel_consumed: Vec<bool>,
+    last_extended_scroll_consumed: Vec<bool>,
     last_pointer_hit: Option<NodeId>,
     active_cursor: CursorIcon,
     pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
@@ -761,6 +763,8 @@ impl FrameEngine {
             last_pointer_button: None,
             last_pointer_sample: None,
             last_scroll_delta: None,
+            last_legacy_wheel_consumed: Vec::new(),
+            last_extended_scroll_consumed: Vec::new(),
             last_pointer_hit: None,
             active_cursor: CursorIcon::Default,
             pending_pointer_buttons: Vec::new(),
@@ -1056,6 +1060,16 @@ impl FrameEngine {
     #[must_use]
     pub fn last_scroll_delta(&self) -> Option<ScrollDelta> {
         self.last_scroll_delta
+    }
+    /// Per-event scroll consumption flags for legacy `EventType::Wheel` inputs in the last tick.
+    #[must_use]
+    pub fn last_legacy_wheel_consumed(&self) -> Vec<bool> {
+        self.last_legacy_wheel_consumed.clone()
+    }
+    /// Per-event scroll consumption flags for `ExtendedEngineInput::Scroll` events in the last tick.
+    #[must_use]
+    pub fn last_extended_scroll_consumed(&self) -> Vec<bool> {
+        self.last_extended_scroll_consumed.clone()
     }
     /// 当前悬停命中的有效 OS 光标图标（`SPEC-V4-04-R1`）。
     #[must_use]
@@ -1584,6 +1598,9 @@ impl FrameEngine {
         let Some((hit_target, dispatch_target, suppress_click)) =
             self.route_p0_input(root, input, drag_threshold)?
         else {
+            if input.event_type == EventType::Wheel {
+                self.last_legacy_wheel_consumed.push(false);
+            }
             return Ok(());
         };
         self.bus.dispatch(
@@ -1602,10 +1619,13 @@ impl FrameEngine {
                     .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
             }
         }
-        if input.event_type == EventType::Wheel
-            && let Some(hit) = hit_target
-        {
-            self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
+        if input.event_type == EventType::Wheel {
+            let consumed = if let Some(hit) = hit_target {
+                self.scroll_from_hit(hit, input.delta, f32::EPSILON)?
+            } else {
+                false
+            };
+            self.last_legacy_wheel_consumed.push(consumed);
         }
         if input.event_type == EventType::KeyDown {
             match input.key {
@@ -1725,6 +1745,8 @@ impl FrameEngine {
         extended: &[ExtendedEngineInput],
     ) -> Result<TickReport, FormaError> {
         self.blocked_actions = 0;
+        self.last_legacy_wheel_consumed.clear();
+        self.last_extended_scroll_consumed.clear();
         let mut stamps = [0u64; 9];
         stamps[0] = (self.telemetry_clock)();
 
@@ -1906,11 +1928,13 @@ impl FrameEngine {
                     let hit = match hit_target {
                         Some(PointerHitTarget::UiNode(node)) => Some(node),
                         Some(PointerHitTarget::NativeView(_)) => {
+                            self.last_extended_scroll_consumed.push(false);
                             continue;
                         }
                         None => None,
                     };
                     if self.blocked_by_modal_scrim(hit) {
+                        self.last_extended_scroll_consumed.push(false);
                         continue;
                     }
                     let dispatch_target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
@@ -1919,11 +1943,14 @@ impl FrameEngine {
                         .with_modifiers(*modifiers);
                     self.bus
                         .dispatch_event(&self.scene.tree, wheel, dispatch_target)?;
-                    if let Some(h) = hit
+                    let consumed = if let Some(h) = hit
                         && delta.dy != 0.0
                     {
-                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?;
-                    }
+                        self.scroll_from_hit(h, delta.dy, f32::EPSILON)?
+                    } else {
+                        false
+                    };
+                    self.last_extended_scroll_consumed.push(consumed);
                 }
                 ExtendedEngineInput::Touch(batch) => {
                     self.apply_touch_batch(root, *batch, drag_threshold)?;

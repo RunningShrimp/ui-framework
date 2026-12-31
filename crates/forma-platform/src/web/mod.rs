@@ -850,6 +850,14 @@ mod tests {
         });
         mixed
             .extended_inputs
+            .push(ExtendedEngineInput::PointerEvent {
+                event_type: EventType::PointerUp,
+                sample: forma_kernel::PointerSample::default(),
+                modifiers: forma_kernel::Modifiers::default(),
+                source: InputSource::Human,
+            });
+        mixed
+            .extended_inputs
             .push(ExtendedEngineInput::CancelPointer { pointer_id: 9 });
         mixed
             .extended_inputs

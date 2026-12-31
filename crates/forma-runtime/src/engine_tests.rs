@@ -172,6 +172,7 @@ fn small_button_tree(engine: &mut FrameEngine, register: bool) -> (NodeId, NodeI
 #[test]
 fn slop_extends_hit_for_small_interactive_node() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, b) = small_button_tree(&mut engine, true);
     let hits = Rc::new(RefCell::new(0u32));
     let sink = hits.clone();
@@ -247,6 +248,7 @@ fn non_interactive_node_has_no_slop() {
 #[test]
 fn slop_rect_matches_pointer_precision() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, b) = small_button_tree(&mut engine, true);
     let graph = forma_kernel::ReactiveGraph::new();
     let _owner = graph.owner();
@@ -322,6 +324,7 @@ fn slop_overlaps_reports_colliding_brother_pair() {
 #[test]
 fn slop_collision_pushes_brothers_apart_on_thinner_axis() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = two_buttons_tree(&mut engine, [(40.0, 20.0), (20.0, 20.0)]);
     let graph = forma_kernel::ReactiveGraph::new();
     let _owner = graph.owner();
@@ -360,6 +363,7 @@ fn pushed_slop_zones_no_longer_overlap() {
 #[test]
 fn hit_in_pushed_zone_routes_to_pushed_node() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = two_buttons_tree(&mut engine, [(40.0, 20.0), (20.0, 20.0)]);
     let graph = forma_kernel::ReactiveGraph::new();
     let _owner = graph.owner();
@@ -899,6 +903,7 @@ fn reused_scene_equals_fully_recorded_scene() {
 #[test]
 fn p7_publishes_semantic_container_anchor_without_rect() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = three_button_tree(&mut engine);
     engine.register_ax(root, Role::List, "按钮列表").unwrap();
     let graph = ReactiveGraph::new();
@@ -957,6 +962,7 @@ fn p7_stable_geometry_produces_no_increment() {
 #[test]
 fn p7_hit_rect_matches_final_layout() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = three_button_tree(&mut engine);
     let graph = forma_kernel::ReactiveGraph::new();
     let _ = graph.owner();
@@ -995,6 +1001,7 @@ fn p7_publishes_container_count_and_selection() {
 #[test]
 fn layout_shift_marks_anchor_changed() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = three_button_tree(&mut engine);
     let graph = forma_kernel::ReactiveGraph::new();
     let _ = graph.owner();
@@ -1086,6 +1093,7 @@ fn stale_root_cannot_reuse_another_roots_layout() {
 #[test]
 fn pointer_input_hits_child_and_dispatches_target_listener() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let root = sample_tree(&mut engine);
     let b = engine.tree().children(root).unwrap()[1];
     let hits = Rc::new(RefCell::new(0u32));
@@ -1304,6 +1312,7 @@ fn primary_intent_keeps_default_enter_activation() {
 #[test]
 fn pointer_click_on_destructive_intent_still_reaches_listener() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let (root, buttons) = three_button_tree(&mut engine);
     let graph = forma_kernel::ReactiveGraph::new();
     let _owner = graph.owner();
@@ -1386,6 +1395,7 @@ fn pointer_up_outside_the_tree_does_not_activate_the_focused_button() {
 #[test]
 fn pointer_up_synthesizes_click_on_same_target() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let root = sample_tree(&mut engine);
     let b = engine.tree().children(root).unwrap()[1];
     let clicks = Rc::new(RefCell::new(0u32));
@@ -1436,6 +1446,7 @@ fn pointer_up_synthesizes_click_on_same_target() {
 #[test]
 fn agent_click_on_protected_node_is_blocked() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let root = sample_tree(&mut engine);
     let b = engine.tree().children(root).unwrap()[1];
     engine.arm_approval_shield([b]);
@@ -4045,6 +4056,7 @@ fn geometry_index_unifies_paint_hit_ax_and_slop() {
         width: 300.0,
         height: 200.0,
     });
+    engine.set_locale("en-US");
     let graph = ReactiveGraph::new();
     let root = engine.create_node();
     let parent = engine.create_node();
@@ -4463,6 +4475,7 @@ fn overlay_portal_renders_unclipped_blocks_click_through_restores_focus_and_clea
     use std::rc::Rc;
 
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let graph = ReactiveGraph::new();
     let root = engine.create_node();
     let clip_parent = engine.create_node();
@@ -4636,6 +4649,7 @@ fn pointer_drag_capture_locks_move_past_threshold_suppresses_click_and_clears_on
     use std::rc::Rc;
 
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let graph = ReactiveGraph::new();
     let root = engine.create_node();
     let handle = engine.create_node();
@@ -5510,6 +5524,7 @@ fn modal_scrim_blocks_pointer_move_wheel_and_click_behind_active_scrim() {
         width: 300.0,
         height: 200.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     let scroll_box = engine.create_node();
     let bg_btn = engine.create_node();
@@ -6132,6 +6147,7 @@ fn p7_auto_syncs_accesskit_v3_bounds_on_node_move() {
         width: 400.0,
         height: 200.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     let btn = engine.create_node();
     engine.insert_child(root, btn, InsertPos::Append).unwrap();
@@ -6440,6 +6456,7 @@ fn unmount_subtree_cleans_pointer_buttons_and_overlay_anchors() {
 #[test]
 fn focused_text_geometry_and_closest_byte_index_use_world_offset() {
     let mut engine = FrameEngine::new(viewport());
+    engine.set_locale("en-US");
     let graph = ReactiveGraph::new();
     let root = engine.create_node();
     let container = engine.create_node();
@@ -6751,6 +6768,7 @@ fn pointer_move_keeps_locked_cursor_and_hides_cursor_behind_scrim() {
         width: 240.0,
         height: 120.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     let grab_box = engine.create_node();
     let text_box = engine.create_node();
@@ -6986,6 +7004,7 @@ fn text_editor_shortcuts_and_incremental_undo_roundtrip() {
         width: 400.0,
         height: 240.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     let input = engine.create_node();
     engine.insert_child(root, input, InsertPos::Append).unwrap();
@@ -7471,6 +7490,7 @@ fn chrome_drag_region_yields_to_interactive_button() {
         width: 800.0,
         height: 600.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     engine
         .set_style(
@@ -8084,6 +8104,7 @@ fn native_view_occluding_hit_test_and_clipped_off_view() {
         width: 300.0,
         height: 300.0,
     });
+    engine.set_locale("en-US");
     let root = engine.create_node();
     let focused = engine.create_node();
     let btn = engine.create_node();

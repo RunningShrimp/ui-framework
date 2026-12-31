@@ -5752,6 +5752,7 @@ mod tests {
     #[test]
     fn frame_engine_consumes_opacity_z_index_clamp_cursor_focus_transitions_and_when_state() {
         let mut engine = test_engine();
+        engine.set_locale("en-US");
         let graph = ReactiveGraph::new();
         let mut exec = UiCommandExecutor::new();
 

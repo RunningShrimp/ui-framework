@@ -519,6 +519,12 @@ impl WorkbenchApp {
         &self.router
     }
 
+    /// Most recent frame counter reported by the shell `FrameEngine`.
+    #[must_use]
+    pub fn shell_last_frame(&self) -> Option<u64> {
+        self.shell_engine.last_report().map(|r| r.frame)
+    }
+
     /// Navigate to a hash route, validating syntax, control chars, and story existence before
     /// mutating live workbench state or router history.
     ///
@@ -1187,7 +1193,10 @@ impl WorkbenchApp {
                 }
             }
         } else if !self.command_palette_open {
-            // Forward clicks inside the actual laid-out Preview Frame rect directly into PreviewViewport.
+            let legacy_consumed = self.shell_engine.last_legacy_wheel_consumed();
+            let extended_consumed = self.shell_engine.last_extended_scroll_consumed();
+            let mut wheel_idx = 0usize;
+            // Forward clicks and unconsumed wheel events inside the Preview Frame rect.
             for input in inputs {
                 match input.event_type {
                     forma_kernel::EventType::PointerUp => {
@@ -1204,8 +1213,10 @@ impl WorkbenchApp {
                         }
                     }
                     forma_kernel::EventType::Wheel => {
-                        let scrolled_shell = self.shell_engine.scroll_by(input.at, input.delta);
-                        if !scrolled_shell
+                        let consumed = legacy_consumed.get(wheel_idx).copied().unwrap_or(false);
+                        wheel_idx += 1;
+                        if !consumed
+                            && input.delta != 0.0
                             && let Some(rect) = preview_rect
                             && point_in_rect(input.at, rect)
                         {
@@ -1214,6 +1225,21 @@ impl WorkbenchApp {
                         }
                     }
                     _ => {}
+                }
+            }
+            let mut scroll_idx = 0usize;
+            for item in extended {
+                if let ExtendedEngineInput::Scroll { at, delta, .. } = item {
+                    let consumed = extended_consumed.get(scroll_idx).copied().unwrap_or(false);
+                    scroll_idx += 1;
+                    if !consumed
+                        && delta.dy != 0.0
+                        && let Some(rect) = preview_rect
+                        && point_in_rect(*at, rect)
+                    {
+                        self.preview.wheel(delta.dy)?;
+                        needs_sync = true;
+                    }
                 }
             }
         }
