@@ -2597,32 +2597,51 @@ impl PresentTarget for WebGpuCanvasTarget {
                         page_epoch: &mut self.atlas_page_epoch,
                         scale_factor,
                     };
-                    let compiled =
-                        compile_scene_frame(&scene, vp_px, &mut atlas, &mut self.counters)?;
+                    let compiled = compile_scene_frame(
+                        &scene,
+                        vp_px,
+                        scale_factor,
+                        &mut atlas,
+                        &mut self.counters,
+                    )?;
                     let clear_first = core::mem::take(&mut self.atlas_dirty_clear);
                     let lvp = (viewport.width, viewport.height);
                     let out = match &mut self.backend_impl {
-                        WebCanvasBackendImpl::WebGpu(p) => p
-                            .present_scene(
-                                &compiled,
-                                lvp,
-                                vp_px,
-                                scale_factor,
-                                clear_first,
-                                &mut self.counters,
-                            )
-                            .map_err(js_err)?,
+                        WebCanvasBackendImpl::WebGpu(p) => match p.present_scene(
+                            &compiled,
+                            lvp,
+                            vp_px,
+                            scale_factor,
+                            clear_first,
+                            &mut self.counters,
+                        ) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                self.atlas_dirty_clear |= clear_first;
+                                self.invalidate_atlas();
+                                return Err(js_err(e));
+                            }
+                        },
                         WebCanvasBackendImpl::WebGl2(p) => {
-                            p.present_scene(
+                            let (o, did) = match p.present_scene(
                                 &compiled,
                                 lvp,
                                 vp_px,
                                 rc,
                                 clear_first,
                                 &mut self.counters,
-                            )
-                            .map_err(js_err)?
-                            .0
+                            ) {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    self.atlas_dirty_clear |= clear_first;
+                                    self.invalidate_atlas();
+                                    return Err(js_err(e));
+                                }
+                            };
+                            if did {
+                                self.invalidate_atlas();
+                            }
+                            o
                         }
                         _ => return Err(cap_err("SceneDirect unavailable")),
                     };

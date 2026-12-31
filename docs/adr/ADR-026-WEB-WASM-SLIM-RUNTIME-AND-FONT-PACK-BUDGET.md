@@ -1,7 +1,7 @@
 # ADR-026: Web WASM `web-slim` Core Runtime Split, `SceneDirect` Budget, and External Font Packs
 
 - **Status**: Accepted (Wave 47 Task 1, `SPEC-V5-06-R1`)
-- **Related**: [ADR-011](./ADR-011-GPU-RENDERING-BACKEND.md) · [ADR-017](./ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](./ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](./ADR-025-V1-API-STABILITY-CONTRACT.md) · [SPEC-V5-06](../sdd/v5/SPEC-V5-06-WEB-GPU-EXT-TEXTURES-GOLDENS-AND-DX.md)
+- **Related**: [ADR-011](./ADR-011-GPU-BACKEND-WGPU-VELLO.md) · [ADR-017](./ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](./ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](./ADR-025-V1-API-STABILITY-CONTRACT.md) · [SPEC-V5-06](../sdd/v5/SPEC-V5-06-WEB-GPU-EXT-TEXTURES-GOLDENS-AND-DX.md)
 - **Enforcement**: [`scripts/check-web-e2e.sh`](../../scripts/check-web-e2e.sh) (JSON report at `target/wasm-size-report.json`, dual gzip-9 gates, `cargo tree -e features` bans)
 
 ## Context

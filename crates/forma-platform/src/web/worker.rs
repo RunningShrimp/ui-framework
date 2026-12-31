@@ -483,6 +483,9 @@ pub fn run_worker_task_promise(
         let pt = Rc::new(RefCell::new(None::<i32>));
         let dt = Rc::new(RefCell::new(None::<i32>));
 
+        type TimerSlot = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
+        let slot: TimerSlot = Rc::new(RefCell::new(None));
+        let slot_to = Rc::clone(&slot);
         let (sd, ptd, pd, rjd, did) = (
             Rc::clone(&settled),
             Rc::clone(&pt),
@@ -500,6 +503,8 @@ pub fn run_worker_task_promise(
             if let Some(tid) = ptd.borrow_mut().take() {
                 clear_timeout(tid);
             }
+            // Break the `slot -> cb -> slot_cb -> slot` cycle immediately on timeout.
+            let _ = slot_to.borrow_mut().take();
             if let Ok(mut p) = pd.try_borrow_mut() {
                 p.cancel(did);
             }
@@ -522,8 +527,6 @@ pub fn run_worker_task_promise(
             resolve.clone(),
             reject.clone(),
         );
-        type TimerSlot = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
-        let slot: TimerSlot = Rc::new(RefCell::new(None));
         let slot_cb = Rc::clone(&slot);
         let cb = Closure::wrap(Box::new(move || {
             if *sp.borrow() {

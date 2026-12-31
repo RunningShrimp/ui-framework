@@ -966,9 +966,15 @@ fn image_fit_bounds_and_uv(rect: Rect, img_w: u32, img_h: u32, fit: ImageFit) ->
 pub fn compile_scene_frame(
     frame: &RecordedSceneFrame,
     _viewport_px: (u32, u32),
+    dpr: f32,
     atlas: &mut dyn GlyphAtlasLookup,
     counters: &mut WebPresentCounters,
 ) -> Result<CompiledScene, FormaError> {
+    let eff_dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
+    };
     let mut scene = CompiledScene {
         transforms: vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]],
         atlas_pages: vec![AtlasPageUploads::default()],
@@ -1317,8 +1323,8 @@ pub fn compile_scene_frame(
                     } else {
                         1.0
                     };
-                    let gx = g.x.floor() + f32::from(entry.offset_x) * scale;
-                    let gy = g.y.floor() + f32::from(entry.offset_y) * scale;
+                    let gx = (g.x * eff_dpr).floor() / eff_dpr + f32::from(entry.offset_x) * scale;
+                    let gy = (g.y * eff_dpr).floor() / eff_dpr + f32::from(entry.offset_y) * scale;
                     let gw = f32::from(entry.width) * scale;
                     let gh = f32::from(entry.height) * scale;
                     let u0 = f32::from(entry.x) * inv_atlas;
@@ -1845,7 +1851,8 @@ mod tests {
 
         let mut atlas = TestAtlas::new(12, 16);
         let mut counters = WebPresentCounters::default();
-        let compiled = compile_scene_frame(&frame, (200, 100), &mut atlas, &mut counters).unwrap();
+        let compiled =
+            compile_scene_frame(&frame, (200, 100), 1.0, &mut atlas, &mut counters).unwrap();
 
         assert!(compiled.needs_stencil);
         assert_eq!(compiled.grad_rows_used, 2);
@@ -1946,7 +1953,7 @@ mod tests {
         let mut atlas = TestAtlas::new(8, 8);
         let mut counters = WebPresentCounters::default();
         assert!(matches!(
-            compile_scene_frame(&frame, (100, 100), &mut atlas, &mut counters),
+            compile_scene_frame(&frame, (100, 100), 1.0, &mut atlas, &mut counters),
             Err(FormaError::InvalidOperation { .. })
         ));
     }
@@ -1995,7 +2002,7 @@ mod tests {
         let mut big_atlas = TestAtlas::new(256, 256);
         let mut counters = WebPresentCounters::default();
         let compiled =
-            compile_scene_frame(&frame, (400, 40), &mut big_atlas, &mut counters).unwrap();
+            compile_scene_frame(&frame, (400, 40), 1.0, &mut big_atlas, &mut counters).unwrap();
         assert!(counters.glyph_atlas_evictions >= 1);
         assert!(compiled.atlas_pages.len() >= 2);
         assert!(
@@ -2046,7 +2053,8 @@ mod tests {
         };
         let mut atlas = TestAtlas::new(8, 8);
         let mut counters = WebPresentCounters::default();
-        let compiled = compile_scene_frame(&frame, (400, 400), &mut atlas, &mut counters).unwrap();
+        let compiled =
+            compile_scene_frame(&frame, (400, 400), 1.0, &mut atlas, &mut counters).unwrap();
         assert_eq!(compiled.transforms.len(), 80); // i=0 deduplicates with identity
 
         let chunks = chunk_scene_for_uniform_transforms(&compiled, MAX_GPU_TRANSFORMS);
@@ -2063,5 +2071,67 @@ mod tests {
         }
         assert_eq!(reconstructed.len(), 80);
         assert_eq!(reconstructed[79], [1.0, 0.0, 0.0, 1.0, 79.0, 158.0]);
+    }
+
+    #[test]
+    fn scene_gpu_snaps_glyph_origin_in_device_pixels_at_hidpi() {
+        struct ZeroOffsetAtlas;
+        impl GlyphAtlasLookup for ZeroOffsetAtlas {
+            fn lookup_or_insert(
+                &mut self,
+                _run: &GlyphRunData,
+                _glyph: PositionedGlyph,
+                _counters: &mut WebPresentCounters,
+            ) -> Result<AtlasLookupResult, FormaError> {
+                Ok(AtlasLookupResult::Hit(AtlasGlyphEntry {
+                    x: 1,
+                    y: 1,
+                    width: 10,
+                    height: 12,
+                    offset_x: 0,
+                    offset_y: 0,
+                    scale: 0.5,
+                }))
+            }
+        }
+
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![SceneItem::GlyphRun {
+                run: GlyphRunData {
+                    font_id: 1,
+                    font_index: 0,
+                    font_size: 16.0,
+                    rgba: [0, 0, 0, 255],
+                    is_color: false,
+                    variations: Vec::new(),
+                    glyphs: vec![PositionedGlyph {
+                        glyph_id: 36,
+                        x: 10.6,
+                        y: 20.6,
+                    }],
+                },
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                clip: None,
+            }],
+        };
+
+        let mut atlas = ZeroOffsetAtlas;
+        let mut counters = WebPresentCounters::default();
+        let hidpi =
+            compile_scene_frame(&frame, (200, 200), 2.0, &mut atlas, &mut counters).unwrap();
+        assert_eq!(hidpi.instances.len(), 1);
+        assert_eq!(hidpi.instances[0].bounds[0], 10.5);
+        assert_eq!(hidpi.instances[0].bounds[1], 20.5);
+
+        let lodpi =
+            compile_scene_frame(&frame, (100, 100), 1.0, &mut atlas, &mut counters).unwrap();
+        assert_eq!(lodpi.instances[0].bounds[0], 10.0);
+        assert_eq!(lodpi.instances[0].bounds[1], 20.0);
     }
 }
