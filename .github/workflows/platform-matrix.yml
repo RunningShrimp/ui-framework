@@ -8,7 +8,8 @@
 #   harmonyos-mobile (Mate 90 Pro), harmonyos-pc (MateBook Pro / 2in1).
 #
 # Honesty contract: unprovisioned self-hosted runners NEVER pass green or silently return zero.
-# They emit a `runner-pending` annotation, upload a JSON status record, and exit with code 2.
+# Android executes on hosted macos-latest ARM64 HVF when self-hosted is unprovisioned; HarmonyOS
+# self-hosted jobs emit `unprovisioned-self-hosted-runner` / `fork-pr-isolated`, upload JSON, and exit 2.
 name: platform-matrix
 
 on:
@@ -465,13 +466,11 @@ jobs:
           if-no-files-found: error
 
   android-emulator:
-    name: android-emulator (API 35 arm64-v8a / pixel7_api35)
-    # scripts/check-android-run.sh builds arm64-v8a and boots AVD pixel7_api35, which
-    # cannot run on GitHub-hosted x86_64 ubuntu-latest KVM. Set HAS_ANDROID_RUNNER=true
-    # once a self-hosted ARM64 API 35 emulator/device runner is attached.
-    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
-    # executes on self-hosted hardware runners.
-    runs-on: ${{ vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","android-api35"]') || 'ubuntu-latest' }}
+    name: android-emulator (API 35 arm64-v8a / pixel_7)
+    # Runs live API 35 arm64-v8a emulator E2E on self-hosted (HAS_ANDROID_RUNNER=true + trusted ref)
+    # or GitHub-hosted macos-latest ARM64 (HVF). Fork PRs targeting main or release/** are forced
+    # onto ephemeral macos-latest so untrusted code never executes on self-hosted hardware runners.
+    runs-on: ${{ vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","android-api35"]') || 'macos-latest' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -479,23 +478,96 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: android-ndk/setup-ndk@v1
-        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
-        id: setup-ndk
-        with:
-          ndk-version: r27c
-
       - uses: dtolnay/rust-toolchain@1.99
         with:
           targets: aarch64-linux-android
 
-      - name: android ndk build check (while emulator runner pending)
+      - uses: Swatinem/rust-cache@v2
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        with:
+          shared-key: android-arm64
+
+      - uses: actions/setup-java@v4
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-ndk/setup-ndk@v1
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        id: setup-ndk
+        with:
+          # NDK r27c ships universal macOS binaries under prebuilt/darwin-x86_64 (HOST_TAG=darwin-x86_64 on macos-latest ARM64).
+          ndk-version: r27c
+
+      - name: resolve android sdk root
+        id: android-env
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT" ] || { echo "ERROR: Android SDK root not found: '$SDK_ROOT'" >&2; exit 1; }
+          echo "sdk_root=$SDK_ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: cache android api 35 arm64-v8a system image
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        uses: actions/cache@v4
+        with:
+          # Cache only the system image (not ~/.android/avd) to avoid stale .lock files or SDK path drift.
+          path: ${{ steps.android-env.outputs.sdk_root }}/system-images/android-35/google_apis/arm64-v8a
+          key: ${{ runner.os }}-${{ runner.arch }}-android-api35-google_apis-arm64-v8a-v1
+
+      - name: install android sdk components
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        env:
+          SDK_ROOT: ${{ steps.android-env.outputs.sdk_root }}
+        run: |
+          set -euo pipefail
+          SDKM="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(command -v sdkmanager || true)"
+          fi
+          [ -n "$SDKM" ] && [ -x "$SDKM" ] || { echo "ERROR: sdkmanager not found under $SDK_ROOT" >&2; exit 1; }
+          set +o pipefail
+          yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          set -o pipefail
+          "$SDKM" --sdk_root="$SDK_ROOT" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools" \
+            "emulator"
+
+      - name: android ndk + rquickjs bindgen check
         if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: bash scripts/check-android.sh
 
-      - name: run live android API 35 emulator verification
+      - name: run hosted android API 35 emulator verification
+        if: vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+        uses: reactivecircus/android-emulator-runner@v2
+        # Do NOT set ANDROID_SDK_HOME here (collides with avdmanager/emulator config dir); pass via FORMA_ANDROID_SDK_ROOT into script.
+        # -gpu swiftshader_indirect avoids VK_ERROR_OUT_OF_DEVICE_MEMORY under -gpu host on headless macos-latest VMs (-gpu auto is fallback).
+        env:
+          ANDROID_HOME: ${{ steps.android-env.outputs.sdk_root }}
+          ANDROID_SDK_ROOT: ${{ steps.android-env.outputs.sdk_root }}
+          FORMA_ANDROID_SDK_ROOT: ${{ steps.android-env.outputs.sdk_root }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_JAVA_HOME: ${{ env.JAVA_HOME }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: arm64-v8a
+          profile: pixel_7
+          force-avd-creation: true
+          disable-animations: true
+          emulator-boot-timeout: 900
+          ram-size: 3072M
+          disk-size: 4096M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-snapshot-save
+          script: ANDROID_SDK_HOME="$FORMA_ANDROID_SDK_ROOT" CARGO_TARGET_DIR="${{ github.workspace }}/target" bash scripts/check-android-run.sh
+
+      - name: run live android API 35 emulator verification (self-hosted)
         # Required self-hosted runner env vars:
         #   ANDROID_SDK_HOME   (Android SDK root containing build-tools/35.0.0, platforms/android-35, emulator, platform-tools)
         #   ANDROID_NDK_HOME   (Android NDK r27 root)
@@ -503,8 +575,8 @@ jobs:
         if: vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         run: bash scripts/check-android-run.sh
 
-      - name: upload android evidence (live runner only)
-        if: always() && vars.HAS_ANDROID_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      - name: upload android evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: android-api35-evidence
@@ -525,30 +597,18 @@ jobs:
           trusted = os.environ.get("TRUSTED_EVENT") == "true"
           use_self_hosted = has_runner and trusted
           job_status = os.environ["JOB_STATUS"]
-          if job_status != "success":
-              status = "failed"
-              if not use_self_hosted:
-                  runner = "ubuntu-latest (ndk-build-only)"
-                  reason = f"ndk-build/setup failed while emulator runner pending (job.status={job_status})"
-              else:
-                  runner = "self-hosted,android-api35"
-                  reason = f"job.status={job_status}"
-          elif not has_runner:
-              status = "runner-pending"
-              runner = "ubuntu-latest (ndk-build-only)"
-              reason = (
-                  "android-emulator requires self-hosted ARM64 API 35 runner "
-                  "(scripts/check-android-run.sh targets arm64-v8a / pixel7_api35); "
-                  "set repository variable HAS_ANDROID_RUNNER=true once provisioned"
-              )
-          elif not trusted:
-              status = "runner-pending"
-              runner = "ubuntu-latest (fork-pr-isolated)"
-              reason = "fork PR blocked from executing on self-hosted android-api35 runner; NDK build passed"
-          else:
-              status = "pass"
+          if use_self_hosted:
               runner = "self-hosted,android-api35"
+          elif not trusted:
+              runner = "macos-latest (fork-pr-hosted-hv-arm64)"
+          else:
+              runner = "macos-latest (hosted-hv-arm64)"
+          if job_status == "success":
+              status = "pass"
               reason = ""
+          else:
+              status = "failed"
+              reason = f"job.status={job_status}"
           doc = {
               "job": "android-emulator",
               "platform": "Android (API 35 Emulator)",
@@ -575,15 +635,8 @@ jobs:
           path: matrix-status-android-emulator.json
           if-no-files-found: error
 
-      - name: fail loudly when android emulator runner is pending
-        if: success() && (vars.HAS_ANDROID_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
-        run: |
-          set -euo pipefail
-          echo "::error title=runner-pending::android-emulator requires trusted ref + self-hosted ARM64 API 35 runner (label: android-api35) and HAS_ANDROID_RUNNER=true; NDK build passed, emulator verification NOT run."
-          exit 2
-
   ios-simulator:
-    name: ios-simulator (xcode simulator + swift test + uikit probe)
+    name: ios-simulator (xcode simulator + rquickjs + swift test + uikit probe)
     runs-on: macos-latest
     timeout-minutes: 45
     defaults:
@@ -597,7 +650,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: run ios simulator verification
-        run: bash scripts/check-ios-sim.sh --run-sim --skip-rquickjs
+        # Runs check-ios-rquickjs.sh unconditionally (compile/bindgen check for
+        # aarch64-apple-ios-sim; in-simulator JS evaluation and tests/goldens/sim/ +
+        # CaptureBackend::Sim pixel goldens are tracked as follow-ups).
+        run: bash scripts/check-ios-sim.sh --run-sim
 
       - name: write status record
         if: always()
@@ -633,7 +689,7 @@ jobs:
   harmonyos-mobile:
     name: harmonyos-mobile (Mate 90 Pro / phone HAP)
     # Distinct job from harmonyos-pc; never merged.
-    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
+    # Fork PRs targeting main or release/** are forced onto ubuntu-latest so untrusted code never
     # executes on self-hosted hardware runners.
     runs-on: ${{ vars.HAS_OHOS_MOBILE_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","ohos","mobile"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
@@ -649,8 +705,8 @@ jobs:
           OHOS_MOBILE_EMULATOR: ${{ vars.OHOS_MOBILE_EMULATOR || 'Mate 90 Pro' }}
         run: |
           set -euo pipefail
-          # Note: scripts/test-ohos-hap.sh:1612 asserts `FORMA_TEST_RESULT passed=26 failed=0`;
-          # update that count if future tasks add harmonyos::* unit tests.
+          # Note: scripts/test-ohos-hap.sh:1612-1641 parses FORMA_TEST_RESULT dynamically
+          # (MIN_PASSED=26, failed==0, DLSYM_SUMMARY ok=5/5).
           bash scripts/build-ohos-host.sh --sign-and-test --out "$RUNNER_TEMP/ohos-mobile-hap" --emulator "$OHOS_MOBILE_EMULATOR" --hdc-port 10002 --bundle com.forma.ohoshost.mobile
           bash scripts/test-ohos-hap.sh --emulator "$OHOS_MOBILE_EMULATOR" --hdc-port 10002 --bundle com.forma.ohostest.mobile
 
@@ -671,13 +727,13 @@ jobs:
           if job_status != "success":
               status = "failed"
               if not use_self_hosted:
-                  runner = "ubuntu-latest (unprovisioned)"
-                  reason = f"setup/checkout failed while harmonyos-mobile runner pending (job.status={job_status})"
+                  runner = "ubuntu-latest (fork-pr-isolated)" if (has_runner and not trusted) else "ubuntu-latest (unprovisioned)"
+                  reason = f"setup/checkout failed before harmonyos-mobile run (unprovisioned/fork-pr-isolated; job.status={job_status})"
               else:
                   runner = "self-hosted,ohos,mobile"
                   reason = f"job.status={job_status}"
           elif not has_runner:
-              status = "runner-pending"
+              status = "unprovisioned-self-hosted-runner"
               runner = "ubuntu-latest (unprovisioned)"
               reason = (
                   "harmonyos-mobile requires self-hosted macOS DevEco Studio runner "
@@ -685,7 +741,7 @@ jobs:
                   "set repository variable HAS_OHOS_MOBILE_RUNNER=true once provisioned"
               )
           elif not trusted:
-              status = "runner-pending"
+              status = "fork-pr-isolated"
               runner = "ubuntu-latest (fork-pr-isolated)"
               reason = "fork PR blocked from executing on self-hosted harmonyos-mobile runner"
           else:
@@ -718,19 +774,23 @@ jobs:
           path: matrix-status-harmonyos-mobile.json
           if-no-files-found: error
 
-      - name: fail loudly when harmonyos-mobile runner is pending
+      - name: fail loudly when harmonyos-mobile runner is unprovisioned or fork-isolated
         if: success() && (vars.HAS_OHOS_MOBILE_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        env:
+          HAS_RUNNER: ${{ vars.HAS_OHOS_MOBILE_RUNNER }}
         run: |
           set -euo pipefail
-          echo "::error title=runner-pending::harmonyos-mobile requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,mobile) and HAS_OHOS_MOBILE_RUNNER=true."
+          if [ "${HAS_RUNNER:-}" = "true" ]; then
+            echo "::error title=fork-pr-isolated::harmonyos-mobile blocked fork PR from executing on self-hosted DevEco Studio runner (labels: self-hosted,ohos,mobile)."
+          else
+            echo "::error title=unprovisioned-self-hosted-runner::harmonyos-mobile requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,mobile) and HAS_OHOS_MOBILE_RUNNER=true."
+          fi
           exit 2
 
   harmonyos-pc:
     name: harmonyos-pc (MateBook Pro / 2in1 HAP)
     # Distinct job from harmonyos-mobile; never merged.
-    # Note: scripts/build-ohos-host.sh inline EntryAbility.js currently omits setFormFactor/applyPcWindowChrome
-    # (ABI v2 freeze; NEEDS-ABI-V3 tracked in wave-40-harvest-and-devex.md and wave-41-re-audit-packet.md).
-    # Fork PRs targeting release/** are forced onto ubuntu-latest so untrusted code never
+    # Fork PRs targeting main or release/** are forced onto ubuntu-latest so untrusted code never
     # executes on self-hosted hardware runners.
     runs-on: ${{ vars.HAS_OHOS_PC_RUNNER == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","ohos","pc-2in1"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
@@ -746,8 +806,8 @@ jobs:
           OHOS_PC_EMULATOR: ${{ vars.OHOS_PC_EMULATOR || 'MateBook Pro' }}
         run: |
           set -euo pipefail
-          # Note: scripts/test-ohos-hap.sh:1612 asserts `FORMA_TEST_RESULT passed=26 failed=0`;
-          # update that count if future tasks add harmonyos::* unit tests.
+          # Note: scripts/test-ohos-hap.sh:1612-1641 parses FORMA_TEST_RESULT dynamically
+          # (MIN_PASSED=26, failed==0, DLSYM_SUMMARY ok=5/5).
           bash scripts/build-ohos-host.sh --sign-and-test --out "$RUNNER_TEMP/ohos-pc-hap" --emulator "$OHOS_PC_EMULATOR" --hdc-port 10003 --bundle com.forma.ohoshost.pc
           bash scripts/test-ohos-hap.sh --emulator "$OHOS_PC_EMULATOR" --hdc-port 10003 --bundle com.forma.ohostest.pc
 
@@ -768,13 +828,13 @@ jobs:
           if job_status != "success":
               status = "failed"
               if not use_self_hosted:
-                  runner = "ubuntu-latest (unprovisioned)"
-                  reason = f"setup/checkout failed while harmonyos-pc runner pending (job.status={job_status})"
+                  runner = "ubuntu-latest (fork-pr-isolated)" if (has_runner and not trusted) else "ubuntu-latest (unprovisioned)"
+                  reason = f"setup/checkout failed before harmonyos-pc run (unprovisioned/fork-pr-isolated; job.status={job_status})"
               else:
                   runner = "self-hosted,ohos,pc-2in1"
                   reason = f"job.status={job_status}"
           elif not has_runner:
-              status = "runner-pending"
+              status = "unprovisioned-self-hosted-runner"
               runner = "ubuntu-latest (unprovisioned)"
               reason = (
                   "harmonyos-pc requires self-hosted macOS DevEco Studio runner "
@@ -782,7 +842,7 @@ jobs:
                   "set repository variable HAS_OHOS_PC_RUNNER=true once provisioned"
               )
           elif not trusted:
-              status = "runner-pending"
+              status = "fork-pr-isolated"
               runner = "ubuntu-latest (fork-pr-isolated)"
               reason = "fork PR blocked from executing on self-hosted harmonyos-pc runner"
           else:
@@ -815,11 +875,17 @@ jobs:
           path: matrix-status-harmonyos-pc.json
           if-no-files-found: error
 
-      - name: fail loudly when harmonyos-pc runner is pending
+      - name: fail loudly when harmonyos-pc runner is unprovisioned or fork-isolated
         if: success() && (vars.HAS_OHOS_PC_RUNNER != 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+        env:
+          HAS_RUNNER: ${{ vars.HAS_OHOS_PC_RUNNER }}
         run: |
           set -euo pipefail
-          echo "::error title=runner-pending::harmonyos-pc requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,pc-2in1) and HAS_OHOS_PC_RUNNER=true."
+          if [ "${HAS_RUNNER:-}" = "true" ]; then
+            echo "::error title=fork-pr-isolated::harmonyos-pc blocked fork PR from executing on self-hosted DevEco Studio runner (labels: self-hosted,ohos,pc-2in1)."
+          else
+            echo "::error title=unprovisioned-self-hosted-runner::harmonyos-pc requires trusted ref + self-hosted DevEco Studio runner (labels: self-hosted,ohos,pc-2in1) and HAS_OHOS_PC_RUNNER=true."
+          fi
           exit 2
 
   matrix-summary:
@@ -883,7 +949,7 @@ jobs:
               result = os.environ[env_key]
               if path.is_file():
                   rec = json.loads(path.read_text(encoding="utf-8"))
-                  # Catch post-step/cleanup failures while preserving `runner-pending` when exit 2 fired.
+                  # Catch post-step/cleanup failures while preserving `unprovisioned-self-hosted-runner` / `fork-pr-isolated` when exit 2 fired.
                   if rec.get("status") == "pass" and result != "success":
                       rec["status"] = "failed"
                       rec["reason"] = f"post-step failure (needs.result={result})"
