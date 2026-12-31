@@ -316,6 +316,7 @@ export interface VNodeProps {
   shrink?: boolean;
   flexGrow?: number;
   flexShrink?: number;
+  flexWrap?: boolean;
   scrollAxis?: string | number;
   scrollOffset?: number;
   overlayKind?: EnumInput<OverlayKindName>;
@@ -325,6 +326,8 @@ export interface VNodeProps {
   modifier?: Modifier;
   /** 动作回调(`FUEV` v2 `Callback(id)` 同步分发)。 */
   onTrigger?: (ev?: UiEvent) => void;
+  /** 文本输入变更回调(`FUEV` v2 `CALLBACK_EVENT.Input` 同步分发)。 */
+  onChange?: (value: unknown) => void;
   onDrag?: (ev: UiEvent) => void;
   onOverlayClose?: (ev: UiEvent) => void;
 }
@@ -438,8 +441,15 @@ export function formSchema(spec: Partial<FormSchema>): FormSchema;
 export function useForm(schema: FormSchema, initialValues?: Record<string, unknown>): FormController;
 export function AutoForm(formOrSchema: FormController | FormSchema, props?: VNodeProps & { onSubmit?: (values: Record<string, unknown>) => void }): VNode;
 
-export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
-  selected?: boolean | number;
+export interface TreeViewNode {
+  id?: string | number;
+  label?: string;
+  name?: string;
+  children?: ReadonlyArray<string | TreeViewNode>;
+}
+
+export interface WidgetProps extends Omit<VNodeProps, "selected" | "value" | "onChange"> {
+  selected?: boolean | number | string;
   value?: string | number;
   title?: string;
   message?: string;
@@ -453,7 +463,7 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   tone?: string;
   compact?: boolean;
   open?: boolean;
-  expanded?: boolean;
+  expanded?: boolean | ReadonlyArray<string | number> | ReadonlySet<string | number>;
   required?: boolean;
   busy?: boolean;
   refreshing?: boolean;
@@ -463,6 +473,8 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   trapped?: boolean;
   showLabel?: boolean;
   lineNumbers?: boolean;
+  stickyHeader?: boolean;
+  stickyBottom?: boolean;
   swipeOpen?: boolean;
   actionLabel?: string;
   orientation?: "horizontal" | "vertical";
@@ -476,8 +488,16 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   side?: string;
   detent?: string;
   splitPx?: number;
+  minPx?: number;
+  maxPx?: number;
+  minGap?: number;
+  precision?: number;
+  activeIndex?: number;
+  pullRatio?: number;
+  chapters?: ReadonlyArray<number>;
   year?: number;
   month?: number;
+  selectedDay?: number;
   start?: number;
   end?: number;
   page?: number;
@@ -495,6 +515,21 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   minLevel?: string;
   minWidth?: number;
   maxWidth?: number;
+  containerWidth?: number;
+  widthDp?: number;
+  scrollLine?: number;
+  viewportLines?: number;
+  activeLine?: number;
+  lineDiagnostics?: ReadonlyArray<readonly [number, ColorInput | string]>;
+  viewportHeight?: number;
+  rowHeight?: number;
+  rowHeights?: ReadonlyArray<number>;
+  overscan?: number;
+  sortCol?: readonly [number, boolean] | null;
+  selectedRows?: ReadonlyArray<number> | ReadonlySet<number>;
+  navItems?: ReadonlyArray<string>;
+  header?: VNode;
+  detailPane?: VNode;
   current?: number;
   currentSecs?: number;
   bufferedSecs?: number;
@@ -503,16 +538,16 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   activeId?: string | number;
   columns?: string[] | number;
   rows?: ReadonlyArray<ReadonlyArray<string | number | boolean | null | undefined>>;
-  items?: ReadonlyArray<string | { id?: string | number; label?: string; name?: string; initials?: string; onTrigger?: (ev?: UiEvent) => void }>;
+  items?: ReadonlyArray<string | VNode | { id?: string | number; label?: string; name?: string; initials?: string; onTrigger?: (ev?: UiEvent) => void }>;
   tabs?: ReadonlyArray<string | { id?: string | number; title?: string; name?: string }>;
   labels?: ReadonlyArray<string>;
   options?: ReadonlyArray<string>;
   segments?: ReadonlyArray<string>;
   steps?: ReadonlyArray<string>;
   tags?: ReadonlyArray<string>;
-  events?: ReadonlyArray<{ day?: number; title?: string }>;
-  entries?: ReadonlyArray<string | { id?: string | number; text?: string; message?: string }>;
-  roots?: ReadonlyArray<string | { id?: string | number; label?: string; name?: string }>;
+  events?: ReadonlyArray<{ day?: number; title?: string; tone?: ColorInput | string }>;
+  entries?: ReadonlyArray<string | { id?: string | number; timestamp?: string; level?: string; source?: string; text?: string; message?: string }>;
+  roots?: ReadonlyArray<string | TreeViewNode>;
   files?: ReadonlyArray<string>;
   icon?: IconIdName | number;
   leading?: VNode;
@@ -524,7 +559,7 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
     pixelBufferBytes?: number;
     retainedSceneBytes?: number;
   };
-  onToggle?: (ev?: UiEvent) => void;
+  onToggle?: (idOrEv?: string | number | UiEvent) => void;
   onDismiss?: (id?: string | number | UiEvent) => void;
   onClose?: (ev?: UiEvent) => void;
   onCloseTab?: (id?: string | number) => void;
@@ -540,10 +575,14 @@ export interface WidgetProps extends Omit<VNodeProps, "selected" | "value"> {
   onRemove?: (index: number) => void;
   onSort?: (columnIndex: number) => void;
   onRowClick?: (rowIndex: number) => void;
+  onRowSelect?: (rowIndex: number) => void;
   onSelectDay?: (day: number) => void;
+  onPrevMonth?: () => void;
+  onNextMonth?: () => void;
+  onJumpLatest?: () => void;
   onPick?: (value: unknown) => void;
   onSelect?: (value: unknown, index?: number) => void;
-  onChange?: (value: number) => void;
+  onChange?: (value: number | readonly [number, number] | string | UiEvent) => void;
   onRate?: (value: number) => void;
 }
 
@@ -581,6 +620,7 @@ export function Combobox(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function CommandPalette(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function ConfirmPopover(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function ContainerQueryBox(props?: WidgetProps, ...children: VNodeChild[]): VNode;
+export function ContainerQueryBox(props: WidgetProps, builder: (sizeClass: "compact" | "medium" | "expanded", widthDp: number) => VNode): VNode;
 export function DataTable(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function DatePicker(props?: WidgetProps, ...children: VNodeChild[]): VNode;
 export function Divider(props?: WidgetProps, ...children: VNodeChild[]): VNode;
