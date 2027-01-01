@@ -16,11 +16,11 @@
 # Linux 桌面的 gtk-ffi 类型检查需原生 Linux 环境(podman rust:trixie):
 # forma-runtime→forma-text→parley→fontique 在 linux-gnu 目标拉 fontconfig-sys,其
 # build.rs 拒绝 mac 宿主交叉编译(pkg-config 无 sysroot),只能在容器内跑;
-# podman 缺席时默认 fail-closed(exit 1);仅在传 --allow-skip-podman 或设
-# CROSS_CHECK_SKIP_PODMAN=1 时显式跳过。
+# podman 缺席时默认 fail-closed(exit 1);仅在 Linux GitHub Actions CI 已原生覆盖 gtk-ffi 时传
+# --skip-gtk-podman-ci-native,或本地显式设 CROSS_CHECK_SKIP_PODMAN=1 跳过。
 #
 # 可选参数:
-#   --allow-skip-podman       podman 不可用时显式跳过 Linux gtk-ffi 容器检查(默认关闭,缺失即 exit 1)
+#   --skip-gtk-podman-ci-native 仅限 Linux GitHub Actions CI(gates 已在 ci.yml:159-165 原生测试 gtk-ffi)跳过重复 Podman 检查;非 Linux 或非 GITHUB_ACTIONS=true 一律 exit 2
 #
 # 可选环境变量(未设置时与默认 CI 行为一致):
 #   CROSS_CHECK_OFFLINE=1     向宿主与容器 cargo check 透传 --offline(默认 0)
@@ -28,19 +28,30 @@
 #   CROSS_CHECK_SKIP_PODMAN=1 显式跳过 Linux gtk-ffi 容器检查并打印 SKIP(默认 0)
 set -euo pipefail
 
-ALLOW_SKIP_PODMAN=0
+SKIP_GTK_PODMAN_CI_NATIVE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --allow-skip-podman)
-      ALLOW_SKIP_PODMAN=1
+    --skip-gtk-podman-ci-native)
+      SKIP_GTK_PODMAN_CI_NATIVE=1
       shift
       ;;
     *)
-      echo "ERROR: unknown argument '$1' (supported: --allow-skip-podman)" >&2
+      echo "ERROR: unknown argument '$1' (supported: --skip-gtk-podman-ci-native)" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ "$SKIP_GTK_PODMAN_CI_NATIVE" == "1" ]]; then
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "ERROR: --skip-gtk-podman-ci-native is only valid on Linux CI hosts where gates tests gtk-ffi natively" >&2
+    exit 2
+  fi
+  if [[ "${GITHUB_ACTIONS:-}" != "true" ]]; then
+    echo "ERROR: --skip-gtk-podman-ci-native requires GITHUB_ACTIONS=true (use CROSS_CHECK_SKIP_PODMAN=1 locally)" >&2
+    exit 2
+  fi
+fi
 
 CROSS_CHECK_OFFLINE="${CROSS_CHECK_OFFLINE:-0}"
 CROSS_CHECK_SKIP_PODMAN="${CROSS_CHECK_SKIP_PODMAN:-0}"
@@ -101,10 +112,16 @@ done
 SLOTS=$((SLOTS + ${#OHOS_EXTRA[@]}))
 
 SKIPPED_LINUX=0
+SKIP_REASON=""
 echo "== cross-check: linux-gnu gtk-ffi (podman)"
-if [[ "$CROSS_CHECK_SKIP_PODMAN" == "1" ]]; then
+if [[ "$SKIP_GTK_PODMAN_CI_NATIVE" == "1" ]]; then
+  echo "SKIP: --skip-gtk-podman-ci-native; gtk-ffi covered natively by CI gates job (ci.yml:159-165)" >&2
+  SKIPPED_LINUX=1
+  SKIP_REASON="covered natively by CI gates"
+elif [[ "$CROSS_CHECK_SKIP_PODMAN" == "1" ]]; then
   echo "SKIP: CROSS_CHECK_SKIP_PODMAN=1;跳过 Linux gtk-ffi 容器类型检查(M7.7 §4)" >&2
   SKIPPED_LINUX=1
+  SKIP_REASON="CROSS_CHECK_SKIP_PODMAN=1"
 elif command -v podman >/dev/null 2>&1; then
   # target 与 registry 用命名卷:直写 mac 目录(virtiofs)曾把 rustc 拖到近乎停摆
   # (33 分钟仅 14s CPU);卷内(VM 原生存储)编译正常,且 registry 跨次复用。
@@ -116,16 +133,13 @@ elif command -v podman >/dev/null 2>&1; then
     cargo check -q -p "${LINUX_EXTRA[0]}" --features gtk-ffi \
     ${PODMAN_CARGO_ARGS[@]+"${PODMAN_CARGO_ARGS[@]}"}
   SLOTS=$((SLOTS + ${#LINUX_EXTRA[@]}))
-elif [[ "$ALLOW_SKIP_PODMAN" == "1" ]]; then
-  echo "SKIP: podman 不可用(--allow-skip-podman);跳过 Linux gtk-ffi 容器类型检查" >&2
-  SKIPPED_LINUX=1
 else
-  echo "ERROR: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(传 --allow-skip-podman 或设 CROSS_CHECK_SKIP_PODMAN=1 显式跳过)" >&2
+  echo "ERROR: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(设 CROSS_CHECK_SKIP_PODMAN=1 显式跳过,或在 Linux GitHub Actions CI 原生覆盖场景使用 --skip-gtk-podman-ci-native)" >&2
   exit 1
 fi
 
 if [[ "$SKIPPED_LINUX" == "1" ]]; then
-  echo "cross-check: OK ($SLOTS crate-slots; 4/5 平台检查线,linux-gnu gtk-ffi skipped)"
+  echo "cross-check: OK ($SLOTS crate-slots; 4/5 平台检查线,linux-gnu gtk-ffi skipped: $SKIP_REASON)"
 else
   echo "cross-check: OK ($SLOTS crate-slots × 5 平台检查线)"
 fi
