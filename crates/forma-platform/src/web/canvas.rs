@@ -19,16 +19,19 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{
     CanvasRenderingContext2d, EventTarget, HtmlCanvasElement, WebGl2RenderingContext, WebGlBuffer,
-    WebGlContextEvent, WebGlProgram, WebGlShader, WebGlTexture, WebGlUniformLocation,
-    WebGlVertexArrayObject,
+    WebGlContextEvent, WebGlFramebuffer, WebGlProgram, WebGlRenderbuffer, WebGlShader,
+    WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
+#[cfg(feature = "cpu")]
+use crate::web::scene_gpu::AtlasAllocResult;
 use crate::web::scene_gpu::{
     ATLAS_PADDING, ATLAS_SIZE, AtlasGlyphEntry, AtlasLookupResult, BatchTexture, BoundedImageCache,
     CompiledScene, DrawBatch, GRADIENT_LUT_WIDTH, GlyphAtlasLookup, GlyphAtlasUpload, InstanceQuad,
     MAX_GPU_TRANSFORMS, MAX_GRADIENT_ROWS, MAX_IMAGE_CACHE_BYTES, MAX_IMAGE_CACHE_ENTRIES,
-    QuadKind, ShelfAtlasPacker, WebImageKey, WebPresentCounters,
-    chunk_scene_for_uniform_transforms, compile_scene_frame, instances_to_bytes,
+    QuadKind, ShelfAtlasPacker, WebImageKey, WebPresentCounters, WebSceneCapabilities,
+    chunk_scene_for_uniform_transforms, compact_kawase_params, compile_scene_frame_with_caps,
+    compute_scene_damage_scissor, expand_scissor_for_blurs, instances_to_bytes,
     path_vertices_to_bytes, validate_scene_frame_input,
 };
 use crate::web::{
@@ -49,8 +52,11 @@ const GPU_STAGE_VERT: u32 = 0x01;
 const GPU_STAGE_FRAG: u32 = 0x02;
 const SCENE_UNIFORM_BYTES: usize = 2064;
 const SCENE_UNIFORM_STRIDE: usize = 2304;
+const KAWASE_UNIFORM_BYTES: usize = 16;
+const KAWASE_UNIFORM_STRIDE: usize = 256;
 const INSTANCE_STRIDE: usize = 128;
 const PATH_VERT_STRIDE: usize = 12;
+const GL_RGBA16F: i32 = 0x881A;
 
 /// Compact unified WGSL uber-shader. Samples both textures in uniform control flow (Dawn rule)
 /// and never uses `discard` so `PathCover` always resets stencil unconditionally to 0.
@@ -62,9 +68,13 @@ const WEBGPU_SCENE_WGSL: &str = "struct U{vp:vec4<f32>,xf:array<vec4<f32>,128>};
 struct Q{@location(0)b:vec4<f32>,@location(1)r:vec4<f32>,@location(2)c:vec4<f32>,@location(3)bc:vec4<f32>,@location(4)uv:vec4<f32>,@location(5)cr:vec4<f32>,@location(6)cd:vec4<f32>,@location(7)p:vec4<f32>};
 struct V{@builtin(position)pos:vec4<f32>,@location(0)lp:vec2<f32>,@location(1)uv:vec2<f32>,@location(2)b:vec4<f32>,@location(3)r:vec4<f32>,@location(4)c:vec4<f32>,@location(5)bc:vec4<f32>,@location(6)ur:vec4<f32>,@location(7)cr:vec4<f32>,@location(8)cd:vec4<f32>,@location(9)p:vec4<f32>};
 fn xf(l:vec2<f32>,ti:f32)->vec4<f32>{let i=min(u32(round(max(ti,0.0))),63u);let a=u.xf[i*2u];let b=u.xf[i*2u+1u];let x=a.x*l.x+a.z*l.y+b.x;let y=a.y*l.x+a.w*l.y+b.y;return vec4<f32>(x/max(u.vp.x,1.0)*2.0-1.0,1.0-y/max(u.vp.y,1.0)*2.0,0.0,1.0);}
-@vertex fn vs_quad(@builtin(vertex_index)vi:u32,q:Q)->V{var k=array<vec2<f32>,6>(vec2(0.,0.),vec2(1.,0.),vec2(1.,1.),vec2(0.,0.),vec2(1.,1.),vec2(0.,1.));let c=k[vi%6u];let lp=q.b.xy+c*q.b.zw;return V(xf(lp,q.p.w),lp,mix(q.uv.xy,q.uv.zw,c),q.b,q.r,q.c,q.bc,q.uv,q.cr,q.cd,q.p);}
+fn s2l1(x:f32)->f32{let a=abs(x);let v=select(pow((a+0.055)/1.055,2.4),a/12.92,a<=0.04045);return select(v,-v,x<0.0);}
+fn s2p(c:vec3<f32>)->vec3<f32>{let r=s2l1(c.x);let g=s2l1(c.y);let b=s2l1(c.z);return vec3<f32>(0.8224621*r+0.177538*g,0.0331941*r+0.9668058*g,0.0170827*r+0.0723974*g+0.9105199*b);}
+@vertex fn vs_quad(@builtin(vertex_index)vi:u32,q:Q)->V{var k=array<vec2<f32>,6>(vec2(0.,0.),vec2(1.,0.),vec2(1.,1.),vec2(0.,0.),vec2(1.,1.),vec2(0.,1.));let c=k[vi%6u];let lp=q.b.xy+c*q.b.zw;let p=xf(lp,q.p.w);let suv=vec2<f32>(p.x*0.5+0.5,0.5-p.y*0.5);let uv=select(mix(q.uv.xy,q.uv.zw,c),suv,u32(round(max(q.p.x,0.0)))==8u);return V(p,lp,uv,q.b,q.r,q.c,q.bc,q.uv,q.cr,q.cd,q.p);}
 @vertex fn vs_pw(@location(0)pt:vec3<f32>)->@builtin(position)vec4<f32>{return xf(pt.xy,pt.z);}
 @fragment fn fs_pw()->@location(0)vec4<f32>{return vec4<f32>(0.0);}
+@vertex fn vs_cl(@builtin(vertex_index)vi:u32)->@builtin(position)vec4<f32>{let x=f32((vi<<1u)&2u)*2.0-1.0;let y=f32(vi&2u)*2.0-1.0;return vec4<f32>(x,y,0.0,1.0);}
+@fragment fn fs_cl()->@location(0)vec4<f32>{return vec4<f32>(0.0);}
 fn sdb(p:vec2<f32>,b:vec2<f32>,r:vec4<f32>)->f32{let t=select(vec2(r.w,r.z),vec2(r.x,r.y),p.y<0.0);let rr=select(t.x,t.y,p.x>0.0);let q=abs(p)-b+vec2(rr,rr);return min(max(q.x,q.y),0.0)+length(max(q,vec2(0.0,0.0)))-rr;}
 fn clp(p:vec2<f32>,cr:vec4<f32>,cd:vec4<f32>)->f32{if(cr.z<0.0){return 1.0;}let h=cr.zw*0.5;return clamp(0.5-sdb(p-(cr.xy+h),h,cd),0.0,1.0);}
 @fragment fn fs_quad(i:V)->@location(0)vec4<f32>{
@@ -72,14 +82,26 @@ let pk=u32(round(max(i.p.z,0.0)));let gm=pk>>16u;let gr=f32(pk&0xffffu);
 let d=i.ur.zw-i.ur.xy;let tl=clamp(dot(i.lp-i.ur.xy,d)/max(dot(d,d),1e-6),0.0,1.0);
 let tr=clamp(length(i.lp-i.ur.xy)/max(i.ur.z,1e-4),0.0,1.0);
 let tc=textureSample(ut,us,i.uv);let gc=textureSample(ug,us,vec2(select(tl,tr,gm==2u),(gr+0.5)/64.0));
-let ca=clp(i.lp,i.cr,i.cd);let k=u32(round(max(i.p.x,0.0)));
+let ca=clp(i.lp,i.cr,i.cd);let k=u32(round(max(i.p.x,0.0)));let hdr=u.vp.w>0.5;
 let fc=select(i.c,vec4(gc.rgb,gc.a*i.c.a),gm!=0u);
-if(k==0u||k==6u){let a=fc.a*ca;return vec4(fc.rgb*a,a);}
-if(k==1u){let h=i.b.zw*0.5;let sd=sdb(i.lp-(i.b.xy+h),h,i.r);let fcov=clamp(0.5-sd,0.0,1.0);let fa=fc.a*fcov;var pm=vec4(fc.rgb*fa,fa);if(i.p.y>0.0){let rc=max(fcov-clamp(0.5-(sd+i.p.y),0.0,1.0),0.0);let ba=i.bc.a*rc;pm=vec4(i.bc.rgb*ba,ba)+pm*(1.0-ba);}return pm*ca;}
-if(k==2u){let h=i.ur.zw*0.5;let sd=sdb(i.lp-(i.ur.xy+h),h,i.r);let sg=max(i.p.y*0.5,0.5);let cv=select(select(exp(-(sd*sd)/(2.0*sg*sg)),1.0,sd<=0.0),clamp(0.5-sd,0.0,1.0),i.p.y<=0.01);let a=i.c.a*cv*ca;return vec4(i.c.rgb*a,a);}
-if(k==3u){var m=1.0;if(max(max(i.r.x,i.r.y),max(i.r.z,i.r.w))>0.0){let h=i.b.zw*0.5;m=clamp(0.5-sdb(i.lp-(i.b.xy+h),h,i.r),0.0,1.0);}let a=tc.a*i.c.a*m*ca;return vec4(tc.rgb*a,a);}
-if(k==4u){let a=tc.a*i.c.a*ca;return vec4(i.c.rgb*a,a);}
-let a=tc.a*i.c.a*ca;return vec4(tc.rgb*a,a);}";
+if(k==7u){let h=i.b.zw*0.5;let sd=sdb(i.lp-(i.b.xy+h),h,i.r);let a=i.c.a*clamp(0.5-sd,0.0,1.0)*ca;return vec4(i.c.rgb*a,a);}
+if(k==0u||k==6u){let rgb=select(fc.rgb,s2p(fc.rgb),hdr);let a=fc.a*ca;return vec4(rgb*a,a);}
+if(k==1u){let h=i.b.zw*0.5;let sd=sdb(i.lp-(i.b.xy+h),h,i.r);let fcov=clamp(0.5-sd,0.0,1.0);let fa=fc.a*fcov;let fr=select(fc.rgb,s2p(fc.rgb),hdr);var pm=vec4(fr*fa,fa);if(i.p.y>0.0){let rc=max(fcov-clamp(0.5-(sd+i.p.y),0.0,1.0),0.0);let ba=i.bc.a*rc;let br=select(i.bc.rgb,s2p(i.bc.rgb),hdr);pm=vec4(br*ba,ba)+pm*(1.0-ba);}return pm*ca;}
+if(k==2u){let h=i.ur.zw*0.5;let sd=sdb(i.lp-(i.ur.xy+h),h,i.r);let sg=max(i.p.y*0.5,0.5);let cv=select(select(exp(-(sd*sd)/(2.0*sg*sg)),1.0,sd<=0.0),clamp(0.5-sd,0.0,1.0),i.p.y<=0.01);let rgb=select(i.c.rgb,s2p(i.c.rgb),hdr);let a=i.c.a*cv*ca;return vec4(rgb*a,a);}
+if(k==3u){var m=1.0;if(max(max(i.r.x,i.r.y),max(i.r.z,i.r.w))>0.0){let h=i.b.zw*0.5;m=clamp(0.5-sdb(i.lp-(i.b.xy+h),h,i.r),0.0,1.0);}let rgb=select(tc.rgb,s2p(tc.rgb),hdr);let a=tc.a*i.c.a*m*ca;return vec4(rgb*a,a);}
+if(k==4u){let rgb=select(i.c.rgb,s2p(i.c.rgb),hdr);let a=tc.a*i.c.a*ca;return vec4(rgb*a,a);}
+if(k==8u){var m=1.0;if(max(max(i.r.x,i.r.y),max(i.r.z,i.r.w))>0.0){let h=i.b.zw*0.5;m=clamp(0.5-sdb(i.lp-(i.b.xy+h),h,i.r),0.0,1.0);}let ba=i.bc.a;let br=select(i.bc.rgb,s2p(i.bc.rgb),hdr);return(vec4(br*ba,ba)+tc*(1.0-ba))*m*ca*i.c.a;}
+let rgb=select(tc.rgb,s2p(tc.rgb),hdr);let a=tc.a*i.c.a*ca;return vec4(rgb*a,a);}";
+
+const WEBGPU_KAWASE_WGSL: &str = "struct KP{o:vec4<f32>};
+@group(0)@binding(0)var<uniform>kp:KP;
+@group(0)@binding(1)var kt:texture_2d<f32>;
+@group(0)@binding(2)var ks:sampler;
+struct KV{@builtin(position)pos:vec4<f32>,@location(0)uv:vec2<f32>};
+@vertex fn vs_k(@builtin(vertex_index)vi:u32)->KV{let x=f32((vi<<1u)&2u)*2.0-1.0;let y=f32(vi&2u)*2.0-1.0;return KV(vec4<f32>(x,y,0.0,1.0),vec2<f32>(x*0.5+0.5,0.5-y*0.5));}
+@fragment fn fs_dn(i:KV)->@location(0)vec4<f32>{let d=kp.o.xy;return(textureSample(kt,ks,i.uv)*4.0+textureSample(kt,ks,i.uv-d)+textureSample(kt,ks,i.uv+d)+textureSample(kt,ks,i.uv+vec2<f32>(d.x,-d.y))+textureSample(kt,ks,i.uv+vec2<f32>(-d.x,d.y)))/8.0;}
+@fragment fn fs_up(i:KV)->@location(0)vec4<f32>{let d=kp.o.xy;return(textureSample(kt,ks,i.uv+vec2<f32>(-d.x*2.0,0.0))+textureSample(kt,ks,i.uv+vec2<f32>(-d.x,d.y))*2.0+textureSample(kt,ks,i.uv+vec2<f32>(0.0,d.y*2.0))+textureSample(kt,ks,i.uv+vec2<f32>(d.x,d.y))*2.0+textureSample(kt,ks,i.uv+vec2<f32>(d.x*2.0,0.0))+textureSample(kt,ks,i.uv+vec2<f32>(d.x,-d.y))*2.0+textureSample(kt,ks,i.uv+vec2<f32>(0.0,-d.y*2.0))+textureSample(kt,ks,i.uv+vec2<f32>(-d.x,-d.y))*2.0)/12.0;}
+@fragment fn fs_cp(i:KV)->@location(0)vec4<f32>{return textureSample(kt,ks,i.uv);}";
 
 const WEBGL2_SCENE_VERT_GLSL: &str = "#version 300 es
 precision highp float;
@@ -90,25 +112,46 @@ out vec2 lp;out vec2 tc;out vec4 b,r,c,bc,ur,cr,cd,p;
 void main(){vec2 k[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));vec2 q=k[gl_VertexID%6];vec2 l=a0.xy+q*a0.zw;
 int i=clamp(int(floor(max(a7.w,0.0)+0.5)),0,63);vec4 s=ux[i*2];vec4 t=ux[i*2+1];
 gl_Position=vec4((s.x*l.x+s.z*l.y+t.x)/max(uv.x,1.0)*2.0-1.0,1.0-(s.y*l.x+s.w*l.y+t.y)/max(uv.y,1.0)*2.0,0.0,1.0);
-lp=l;tc=mix(a4.xy,a4.zw,q);b=a0;r=a1;c=a2;bc=a3;ur=a4;cr=a5;cd=a6;p=a7;}";
+vec2 suv=gl_Position.xy*0.5+0.5;
+lp=l;tc=(int(floor(max(a7.x,0.0)+0.5))==8)?suv:mix(a4.xy,a4.zw,q);b=a0;r=a1;c=a2;bc=a3;ur=a4;cr=a5;cd=a6;p=a7;}";
 
 const WEBGL2_SCENE_FRAG_GLSL: &str = "#version 300 es
 precision highp float;
 in vec2 lp;in vec2 tc;in vec4 b,r,c,bc,ur,cr,cd,p;
-uniform sampler2D ut;uniform sampler2D ug;out vec4 o;
+uniform sampler2D ut;uniform sampler2D ug;uniform float uhdr;out vec4 o;
+float s2l1(float x){float a=abs(x);float v=(a<=0.04045)?(a/12.92):pow((a+0.055)/1.055,2.4);return (x<0.0)?-v:v;}
+vec3 s2p(vec3 v){float x=s2l1(v.x),y=s2l1(v.y),z=s2l1(v.z);return vec3(0.8224621*x+0.177538*y,0.0331941*x+0.9668058*y,0.0170827*x+0.0723974*y+0.9105199*z);}
 float sdb(vec2 x,vec2 h,vec4 rad){vec2 t=(x.y<0.0)?vec2(rad.x,rad.y):vec2(rad.w,rad.z);float rr=(x.x>0.0)?t.y:t.x;vec2 q=abs(x)-h+vec2(rr);return min(max(q.x,q.y),0.0)+length(max(q,vec2(0.0)))-rr;}
 float clp(vec2 x){if(cr.z<0.0)return 1.0;vec2 h=cr.zw*0.5;return clamp(0.5-sdb(x-(cr.xy+h),h,cd),0.0,1.0);}
 void main(){
 uint pk=uint(max(p.z,0.0)+0.5);uint gm=pk>>16u;float gr=float(pk&0xffffu);
 vec2 d=ur.zw-ur.xy;float gt=(gm==2u)?clamp(length(lp-ur.xy)/max(ur.z,1e-4),0.0,1.0):clamp(dot(lp-ur.xy,d)/max(dot(d,d),1e-6),0.0,1.0);
-vec4 gc=texture(ug,vec2(gt,(gr+0.5)/64.0));vec4 tx=texture(ut,tc);float ca=clp(lp);uint k=uint(max(p.x,0.0)+0.5);
+vec4 gc=texture(ug,vec2(gt,(gr+0.5)/64.0));vec4 tx=texture(ut,tc);float ca=clp(lp);uint k=uint(max(p.x,0.0)+0.5);bool hdr=uhdr>0.5;
 vec4 fc=(gm!=0u)?vec4(gc.rgb,gc.a*c.a):c;
-if(k==0u||k==6u){float a=fc.a*ca;o=vec4(fc.rgb*a,a);return;}
-if(k==1u){vec2 h=b.zw*0.5;float sd=sdb(lp-(b.xy+h),h,r);float fcov=clamp(0.5-sd,0.0,1.0);float fa=fc.a*fcov;vec4 pm=vec4(fc.rgb*fa,fa);if(p.y>0.0){float rc=max(fcov-clamp(0.5-(sd+p.y),0.0,1.0),0.0);float ba=bc.a*rc;pm=vec4(bc.rgb*ba,ba)+pm*(1.0-ba);}o=pm*ca;return;}
-if(k==2u){vec2 h=ur.zw*0.5;float sd=sdb(lp-(ur.xy+h),h,r);float sg=max(p.y*0.5,0.5);float cv=(p.y<=0.01)?clamp(0.5-sd,0.0,1.0):((sd<=0.0)?1.0:exp(-(sd*sd)/(2.0*sg*sg)));float a=c.a*cv*ca;o=vec4(c.rgb*a,a);return;}
-if(k==3u){float m=1.0;if(max(max(r.x,r.y),max(r.z,r.w))>0.0){vec2 h=b.zw*0.5;m=clamp(0.5-sdb(lp-(b.xy+h),h,r),0.0,1.0);}float a=tx.a*c.a*m*ca;o=vec4(tx.rgb*a,a);return;}
-if(k==4u){float a=tx.a*c.a*ca;o=vec4(c.rgb*a,a);return;}
-float a=tx.a*c.a*ca;o=vec4(tx.rgb*a,a);}";
+if(k==7u){vec2 h=b.zw*0.5;float sd=sdb(lp-(b.xy+h),h,r);float a=c.a*clamp(0.5-sd,0.0,1.0)*ca;o=vec4(c.rgb*a,a);return;}
+if(k==0u||k==6u){vec3 rgb=hdr?s2p(fc.rgb):fc.rgb;float a=fc.a*ca;o=vec4(rgb*a,a);return;}
+if(k==1u){vec2 h=b.zw*0.5;float sd=sdb(lp-(b.xy+h),h,r);float fcov=clamp(0.5-sd,0.0,1.0);float fa=fc.a*fcov;vec3 fr=hdr?s2p(fc.rgb):fc.rgb;vec4 pm=vec4(fr*fa,fa);if(p.y>0.0){float rc=max(fcov-clamp(0.5-(sd+p.y),0.0,1.0),0.0);float ba=bc.a*rc;vec3 br=hdr?s2p(bc.rgb):bc.rgb;pm=vec4(br*ba,ba)+pm*(1.0-ba);}o=pm*ca;return;}
+if(k==2u){vec2 h=ur.zw*0.5;float sd=sdb(lp-(ur.xy+h),h,r);float sg=max(p.y*0.5,0.5);float cv=(p.y<=0.01)?clamp(0.5-sd,0.0,1.0):((sd<=0.0)?1.0:exp(-(sd*sd)/(2.0*sg*sg)));vec3 rgb=hdr?s2p(c.rgb):c.rgb;float a=c.a*cv*ca;o=vec4(rgb*a,a);return;}
+if(k==3u){float m=1.0;if(max(max(r.x,r.y),max(r.z,r.w))>0.0){vec2 h=b.zw*0.5;m=clamp(0.5-sdb(lp-(b.xy+h),h,r),0.0,1.0);}vec3 rgb=hdr?s2p(tx.rgb):tx.rgb;float a=tx.a*c.a*m*ca;o=vec4(rgb*a,a);return;}
+if(k==4u){vec3 rgb=hdr?s2p(c.rgb):c.rgb;float a=tx.a*c.a*ca;o=vec4(rgb*a,a);return;}
+if(k==8u){float m=1.0;if(max(max(r.x,r.y),max(r.z,r.w))>0.0){vec2 h=b.zw*0.5;m=clamp(0.5-sdb(lp-(b.xy+h),h,r),0.0,1.0);}float ba=bc.a;vec3 br=hdr?s2p(bc.rgb):bc.rgb;o=(vec4(br*ba,ba)+tx*(1.0-ba))*m*ca*c.a;return;}
+vec3 rgb=hdr?s2p(tx.rgb):tx.rgb;float a=tx.a*c.a*ca;o=vec4(rgb*a,a);}";
+
+const WEBGL2_KAWASE_VERT_GLSL: &str = "#version 300 es
+precision highp float;out vec2 tc;
+void main(){float x=float((gl_VertexID<<1)&2)*2.0-1.0;float y=float(gl_VertexID&2)*2.0-1.0;gl_Position=vec4(x,y,0.0,1.0);tc=vec2(x*0.5+0.5,y*0.5+0.5);}";
+
+const WEBGL2_KAWASE_DOWN_GLSL: &str = "#version 300 es
+precision highp float;in vec2 tc;uniform sampler2D kt;uniform vec2 ko;out vec4 o;
+void main(){o=(texture(kt,tc)*4.0+texture(kt,tc-ko)+texture(kt,tc+ko)+texture(kt,tc+vec2(ko.x,-ko.y))+texture(kt,tc+vec2(-ko.x,ko.y)))/8.0;}";
+
+const WEBGL2_KAWASE_UP_GLSL: &str = "#version 300 es
+precision highp float;in vec2 tc;uniform sampler2D kt;uniform vec2 ko;out vec4 o;
+void main(){o=(texture(kt,tc+vec2(-ko.x*2.0,0.0))+texture(kt,tc+vec2(-ko.x,ko.y))*2.0+texture(kt,tc+vec2(0.0,ko.y*2.0))+texture(kt,tc+vec2(ko.x,ko.y))*2.0+texture(kt,tc+vec2(ko.x*2.0,0.0))+texture(kt,tc+vec2(ko.x,-ko.y))*2.0+texture(kt,tc+vec2(0.0,-ko.y*2.0))+texture(kt,tc+vec2(-ko.x,-ko.y))*2.0)/12.0;}";
+
+const WEBGL2_KAWASE_COPY_GLSL: &str = "#version 300 es
+precision highp float;in vec2 tc;uniform sampler2D kt;out vec4 o;
+void main(){o=texture(kt,tc);}";
 
 const WEBGL2_PATH_VERT_GLSL: &str = "#version 300 es
 precision highp float;
@@ -389,9 +432,14 @@ fn jstr(s: &str) -> JsValue {
     JsValue::from_str(s)
 }
 
-fn pack_uniform_chunk(vp: (f32, f32), dpr: f32, transforms: &[[f32; 6]]) -> Vec<u8> {
+fn pack_uniform_chunk(vp: (f32, f32), dpr: f32, hdr_p3: bool, transforms: &[[f32; 6]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(SCENE_UNIFORM_STRIDE);
-    for v in [vp.0, vp.1, dpr.max(1.0), 0.0f32] {
+    for v in [
+        vp.0,
+        vp.1,
+        dpr.max(1.0),
+        if hdr_p3 { 1.0f32 } else { 0.0f32 },
+    ] {
         out.extend_from_slice(&v.to_ne_bytes());
     }
     for i in 0..MAX_GPU_TRANSFORMS {
@@ -404,6 +452,13 @@ fn pack_uniform_chunk(vp: (f32, f32), dpr: f32, transforms: &[[f32; 6]]) -> Vec<
         }
     }
     out.resize(SCENE_UNIFORM_STRIDE, 0);
+    out
+}
+
+fn pack_kawase_uniform(offset_x: f32, offset_y: f32) -> [u8; KAWASE_UNIFORM_STRIDE] {
+    let mut out = [0u8; KAWASE_UNIFORM_STRIDE];
+    out[0..4].copy_from_slice(&offset_x.to_ne_bytes());
+    out[4..8].copy_from_slice(&offset_y.to_ne_bytes());
     out
 }
 
@@ -643,18 +698,42 @@ struct WebGpuPresenter {
     device: JsValue,
     queue: JsValue,
     context: JsValue,
+    fmt: String,
+    caps: WebSceneCapabilities,
     bgl: JsValue,
+    k_bgl: JsValue,
     sampler: JsValue,
     quad_pipe: JsValue,
     quad_st_pipe: JsValue,
     wind_pipe: JsValue,
     cover_pipe: JsValue,
+    clear_pipe: JsValue,
+    copy_pipe: JsValue,
+    kawase_down_pipe: Option<JsValue>,
+    kawase_up_pipe: Option<JsValue>,
     grad_tex: JsValue,
     grad_view: JsValue,
     dummy_tex: JsValue,
     dummy_bg: JsValue,
     atlas_tex: JsValue,
     atlas_bg: JsValue,
+    scene_tex: Option<JsValue>,
+    scene_view: Option<JsValue>,
+    scene_copy_bg: Option<JsValue>,
+    scene_size: (u32, u32),
+    scene_warm: bool,
+    blur_half_tex: Option<JsValue>,
+    blur_half_view: Option<JsValue>,
+    blur_half_bg: Option<JsValue>,
+    blur_quarter_tex: Option<JsValue>,
+    blur_quarter_view: Option<JsValue>,
+    k_scene_bg: Option<JsValue>,
+    k_half_bg: Option<JsValue>,
+    k_quarter_bg: Option<JsValue>,
+    half_size: (u32, u32),
+    quarter_size: (u32, u32),
+    kawase_ubuf: Option<JsValue>,
+    kawase_ubuf_cap: usize,
     cpu_tex: Option<JsValue>,
     cpu_bg: Option<JsValue>,
     cpu_size: (u32, u32),
@@ -680,6 +759,10 @@ impl Drop for WebGpuPresenter {
             e.destroy();
         }
         for t in [
+            self.scene_tex.take(),
+            self.blur_half_tex.take(),
+            self.blur_quarter_tex.take(),
+            self.kawase_ubuf.take(),
             self.cpu_tex.take(),
             self.st_tex.take(),
             self.ubuf.take(),
@@ -928,6 +1011,92 @@ impl WebGpuPresenter {
         }
     }
 
+    fn make_k_bg(&self, kubuf: &JsValue, tv: &JsValue) -> Result<JsValue, JsValue> {
+        let arr = js_sys::Array::new();
+        arr.push(&js_obj(&[
+            ("binding", jnum(0.0)),
+            (
+                "resource",
+                js_obj(&[
+                    ("buffer", kubuf.clone()),
+                    ("offset", jnum(0.0)),
+                    ("size", jnum(KAWASE_UNIFORM_BYTES as f64)),
+                ])?,
+            ),
+        ])?);
+        arr.push(&js_obj(&[
+            ("binding", jnum(1.0)),
+            ("resource", tv.clone()),
+        ])?);
+        arr.push(&js_obj(&[
+            ("binding", jnum(2.0)),
+            ("resource", self.sampler.clone()),
+        ])?);
+        js_call1(
+            &self.device,
+            "createBindGroup",
+            &js_obj(&[("layout", self.k_bgl.clone()), ("entries", arr.into())])?,
+        )
+    }
+
+    fn rebuild_offscreen_bgs(&mut self) -> Result<(), JsValue> {
+        if let (Some(u), Some(hv)) = (self.ubuf.clone(), self.blur_half_view.clone()) {
+            self.blur_half_bg = Some(self.make_bg(&u, &hv)?);
+        }
+        if let Some(ku) = self.kawase_ubuf.clone() {
+            if let Some(sv) = self.scene_view.clone() {
+                let bg = self.make_k_bg(&ku, &sv)?;
+                self.scene_copy_bg = Some(bg.clone());
+                self.k_scene_bg = Some(bg);
+            }
+            if let Some(hv) = self.blur_half_view.clone() {
+                self.k_half_bg = Some(self.make_k_bg(&ku, &hv)?);
+            }
+            if let Some(qv) = self.blur_quarter_view.clone() {
+                self.k_quarter_bg = Some(self.make_k_bg(&ku, &qv)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_offscreen_targets(&mut self, vp_px: (u32, u32)) -> Result<(), JsValue> {
+        if self.scene_size == vp_px
+            && self.scene_tex.is_some()
+            && self.blur_half_tex.is_some()
+            && self.blur_quarter_tex.is_some()
+        {
+            return Ok(());
+        }
+        for old in [
+            self.scene_tex.take(),
+            self.blur_half_tex.take(),
+            self.blur_quarter_tex.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = js_call0(&old, "destroy");
+        }
+        let usage = GPU_TEX_BIND | GPU_TEX_ATT;
+        let half_sz = (vp_px.0.div_ceil(2).max(1), vp_px.1.div_ceil(2).max(1));
+        let quarter_sz = (vp_px.0.div_ceil(4).max(1), vp_px.1.div_ceil(4).max(1));
+        let (st, sv) = Self::create_tex(&self.device, vp_px.0, vp_px.1, &self.fmt, usage)?;
+        let (ht, hv) = Self::create_tex(&self.device, half_sz.0, half_sz.1, &self.fmt, usage)?;
+        let (qt, qv) =
+            Self::create_tex(&self.device, quarter_sz.0, quarter_sz.1, &self.fmt, usage)?;
+        self.scene_tex = Some(st);
+        self.scene_view = Some(sv);
+        self.blur_half_tex = Some(ht);
+        self.blur_half_view = Some(hv);
+        self.blur_quarter_tex = Some(qt);
+        self.blur_quarter_view = Some(qv);
+        self.scene_size = vp_px;
+        self.half_size = half_sz;
+        self.quarter_size = quarter_sz;
+        self.scene_warm = false;
+        self.rebuild_offscreen_bgs()
+    }
+
     async fn negotiate(
         canvas: &HtmlCanvasElement,
         loss: &Rc<RefCell<crate::web::ContextLossState>>,
@@ -960,7 +1129,7 @@ impl WebGpuPresenter {
         if dev.is_null() || dev.is_undefined() {
             return Ok(None);
         }
-        let fmt = js_call0(&gpu, "getPreferredCanvasFormat")
+        let preferred_fmt = js_call0(&gpu, "getPreferredCanvasFormat")
             .ok()
             .and_then(|v| v.as_string())
             .filter(|s| !s.is_empty())
@@ -969,13 +1138,77 @@ impl WebGpuPresenter {
             let _ = js_call0(&dev, "destroy");
             return Ok(None);
         };
+        let context: JsValue = match canvas.get_context("webgpu") {
+            Ok(Some(c)) => c.into(),
+            _ => {
+                let _ = js_call0(&dev, "destroy");
+                return Err(jstr("no webgpu"));
+            }
+        };
 
-        let mut configured_ctx: Option<JsValue> = None;
+        // Conservative HDR-P3 negotiation guarded by validation error scope (zero Closure leaks).
+        let prefers_p3 = win
+            .match_media("(color-gamut: p3)")
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.matches());
+        let mut hdr_p3 = false;
+        let mut fmt = preferred_fmt;
+        if prefers_p3
+            && js_fn(&dev, "pushErrorScope").is_ok()
+            && js_fn(&dev, "popErrorScope").is_ok()
+            && js_call1(&dev, "pushErrorScope", &jstr("validation")).is_ok()
+        {
+            let cfg_ok = js_obj(&[
+                ("device", dev.clone()),
+                ("format", jstr("rgba16float")),
+                ("colorSpace", jstr("display-p3")),
+                (
+                    "toneMapping",
+                    js_obj(&[("mode", jstr("extended"))]).unwrap_or(JsValue::UNDEFINED),
+                ),
+                ("alphaMode", jstr("premultiplied")),
+            ])
+            .and_then(|c| js_call1(&context, "configure", &c))
+            .is_ok();
+            let val_err = match js_call0(&dev, "popErrorScope")
+                .and_then(|v| v.dyn_into::<js_sys::Promise>())
+            {
+                Ok(p) => JsPromiseFuture::new(p)
+                    .await
+                    .ok()
+                    .filter(|e| !e.is_null() && !e.is_undefined()),
+                Err(_) => Some(jstr("popErrorScope failed")),
+            };
+            if cfg_ok && val_err.is_none() {
+                hdr_p3 = true;
+                fmt = String::from("rgba16float");
+            }
+        }
+        if !hdr_p3
+            && let Err(e) = js_obj(&[
+                ("device", dev.clone()),
+                ("format", jstr(&fmt)),
+                ("colorSpace", jstr("srgb")),
+                ("alphaMode", jstr("premultiplied")),
+            ])
+            .and_then(|c| js_call1(&context, "configure", &c))
+        {
+            let _ = js_call0(&dev, "destroy");
+            return Err(e);
+        }
+
+        let configured_ctx = Some(context.clone());
         let init = (|| -> Result<Self, JsValue> {
             let shader = js_call1(
                 &dev,
                 "createShaderModule",
                 &js_obj(&[("code", jstr(WEBGPU_SCENE_WGSL))])?,
+            )?;
+            let kshader = js_call1(
+                &dev,
+                "createShaderModule",
+                &js_obj(&[("code", jstr(WEBGPU_KAWASE_WGSL))])?,
             )?;
             let sampler = js_call1(
                 &dev,
@@ -1025,6 +1258,44 @@ impl WebGpuPresenter {
                 "createPipelineLayout",
                 &js_obj(&[("bindGroupLayouts", js_sys::Array::of1(&bgl).into())])?,
             )?;
+            let empty_pl = js_call1(
+                &dev,
+                "createPipelineLayout",
+                &js_obj(&[("bindGroupLayouts", js_sys::Array::new().into())])?,
+            )?;
+            let k_ents = js_sys::Array::new();
+            k_ents.push(&js_obj(&[
+                ("binding", jnum(0.0)),
+                ("visibility", jnum(f64::from(GPU_STAGE_FRAG))),
+                (
+                    "buffer",
+                    js_obj(&[
+                        ("type", jstr("uniform")),
+                        ("hasDynamicOffset", JsValue::TRUE),
+                        ("minBindingSize", jnum(KAWASE_UNIFORM_BYTES as f64)),
+                    ])?,
+                ),
+            ])?);
+            k_ents.push(&js_obj(&[
+                ("binding", jnum(1.0)),
+                ("visibility", jnum(f64::from(GPU_STAGE_FRAG))),
+                ("texture", js_obj(&[("sampleType", jstr("float"))])?),
+            ])?);
+            k_ents.push(&js_obj(&[
+                ("binding", jnum(2.0)),
+                ("visibility", jnum(f64::from(GPU_STAGE_FRAG))),
+                ("sampler", js_obj(&[("type", jstr("filtering"))])?),
+            ])?);
+            let k_bgl = js_call1(
+                &dev,
+                "createBindGroupLayout",
+                &js_obj(&[("entries", k_ents.into())])?,
+            )?;
+            let k_pl = js_call1(
+                &dev,
+                "createPipelineLayout",
+                &js_obj(&[("bindGroupLayouts", js_sys::Array::of1(&k_bgl).into())])?,
+            )?;
 
             let attrs = js_sys::Array::new();
             for loc in 0..8u32 {
@@ -1060,6 +1331,7 @@ impl WebGpuPresenter {
                 ("operation", jstr("add")),
             ])?;
             let blend = js_obj(&[("color", bc.clone()), ("alpha", bc)])?;
+            let no_bufs: JsValue = js_sys::Array::new().into();
 
             let quad_pipe = Self::build_pipe(
                 &dev,
@@ -1118,12 +1390,62 @@ impl WebGpuPresenter {
                     Self::stencil_face("not-equal", "zero", "zero")?,
                 )?),
             )?;
+            let clear_pipe = Self::build_pipe(
+                &dev,
+                &empty_pl,
+                &shader,
+                &fmt,
+                "vs_cl",
+                "fs_cl",
+                no_bufs.clone(),
+                0xF,
+                None,
+                None,
+            )?;
+            let copy_pipe = Self::build_pipe(
+                &dev,
+                &k_pl,
+                &kshader,
+                &fmt,
+                "vs_k",
+                "fs_cp",
+                no_bufs.clone(),
+                0xF,
+                None,
+                None,
+            )?;
+            let kawase_down_pipe = Self::build_pipe(
+                &dev,
+                &k_pl,
+                &kshader,
+                &fmt,
+                "vs_k",
+                "fs_dn",
+                no_bufs.clone(),
+                0xF,
+                None,
+                None,
+            )
+            .ok();
+            let kawase_up_pipe = Self::build_pipe(
+                &dev, &k_pl, &kshader, &fmt, "vs_k", "fs_up", no_bufs, 0xF, None, None,
+            )
+            .ok();
+            let supports_kawase_blur = kawase_down_pipe.is_some() && kawase_up_pipe.is_some();
 
             let ubuf = js_call1(
                 &dev,
                 "createBuffer",
                 &js_obj(&[
                     ("size", jnum(SCENE_UNIFORM_STRIDE as f64)),
+                    ("usage", jnum(f64::from(GPU_BUF_UNIFORM | GPU_BUF_DST))),
+                ])?,
+            )?;
+            let kawase_ubuf = js_call1(
+                &dev,
+                "createBuffer",
+                &js_obj(&[
+                    ("size", jnum(KAWASE_UNIFORM_STRIDE as f64)),
                     ("usage", jnum(f64::from(GPU_BUF_UNIFORM | GPU_BUF_DST))),
                 ])?,
             )?;
@@ -1144,37 +1466,50 @@ impl WebGpuPresenter {
                 "rgba8unorm",
                 GPU_TEX_BIND | GPU_TEX_DST,
             )?;
-            let context: JsValue = canvas
-                .get_context("webgpu")?
-                .ok_or_else(|| jstr("no webgpu"))?
-                .into();
-            js_call1(
-                &context,
-                "configure",
-                &js_obj(&[
-                    ("device", dev.clone()),
-                    ("format", jstr(&fmt)),
-                    ("alphaMode", jstr("premultiplied")),
-                ])?,
-            )?;
-            configured_ctx = Some(context.clone());
 
             let mut p = Self {
                 device: dev.clone(),
                 queue: q,
                 context,
+                fmt,
+                caps: WebSceneCapabilities {
+                    supports_kawase_blur,
+                    supports_hdr_p3: hdr_p3,
+                },
                 bgl,
+                k_bgl,
                 sampler,
                 quad_pipe,
                 quad_st_pipe,
                 wind_pipe,
                 cover_pipe,
+                clear_pipe,
+                copy_pipe,
+                kawase_down_pipe,
+                kawase_up_pipe,
                 grad_tex,
                 grad_view,
                 dummy_tex,
                 dummy_bg: JsValue::UNDEFINED,
                 atlas_tex,
                 atlas_bg: JsValue::UNDEFINED,
+                scene_tex: None,
+                scene_view: None,
+                scene_copy_bg: None,
+                scene_size: (0, 0),
+                scene_warm: false,
+                blur_half_tex: None,
+                blur_half_view: None,
+                blur_half_bg: None,
+                blur_quarter_tex: None,
+                blur_quarter_view: None,
+                k_scene_bg: None,
+                k_half_bg: None,
+                k_quarter_bg: None,
+                half_size: (0, 0),
+                quarter_size: (0, 0),
+                kawase_ubuf: Some(kawase_ubuf),
+                kawase_ubuf_cap: KAWASE_UNIFORM_STRIDE,
                 cpu_tex: None,
                 cpu_bg: None,
                 cpu_size: (0, 0),
@@ -1341,6 +1676,50 @@ impl WebGpuPresenter {
         Ok(())
     }
 
+    fn set_scissor(pass: &JsValue, scissor: Option<[u32; 4]>) -> Result<(), JsValue> {
+        if let Some([sx, sy, sw, sh]) = scissor
+            && sw > 0
+            && sh > 0
+        {
+            let _ = js_call4(
+                pass,
+                "setScissorRect",
+                &jnum(f64::from(sx)),
+                &jnum(f64::from(sy)),
+                &jnum(f64::from(sw)),
+                &jnum(f64::from(sh)),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_kawase_pass(
+        &self,
+        pipe: &JsValue,
+        target_view: &JsValue,
+        src_bg: &JsValue,
+        k_slot: usize,
+    ) -> Result<(), JsValue> {
+        let (enc, pass) = self.open_pass(target_view, None, false)?;
+        let off: JsValue =
+            js_sys::Uint32Array::new_from_slice(&[(k_slot * KAWASE_UNIFORM_STRIDE) as u32]).into();
+        let _ = js_call1(&pass, "setPipeline", pipe)?;
+        let _ = js_call3(&pass, "setBindGroup", &jnum(0.0), src_bg, &off)?;
+        let _ = js_call4(
+            &pass,
+            "draw",
+            &jnum(3.0),
+            &jnum(1.0),
+            &jnum(0.0),
+            &jnum(0.0),
+        )?;
+        let _ = js_call0(&pass, "end")?;
+        let cmd = js_call0(&enc, "finish")?;
+        let _ = js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn present_scene(
         &mut self,
         compiled: &CompiledScene,
@@ -1348,8 +1727,10 @@ impl WebGpuPresenter {
         vp_px: (u32, u32),
         dpr: f32,
         clear_first: bool,
+        damage: &[Rect],
         counters: &mut WebPresentCounters,
     ) -> Result<PresentOutcome, JsValue> {
+        self.ensure_offscreen_targets(vp_px)?;
         let chunks = chunk_scene_for_uniform_transforms(compiled, MAX_GPU_TRANSFORMS);
         let ulen = chunks.len().max(1) * SCENE_UNIFORM_STRIDE;
         if Self::ensure_buf(
@@ -1368,7 +1749,68 @@ impl WebGpuPresenter {
             for e in self.images.drain_all() {
                 e.destroy();
             }
+            self.rebuild_offscreen_bgs()?;
         }
+
+        let warm_damage = if self.scene_warm && !clear_first {
+            compute_scene_damage_scissor(damage, vp_px)
+        } else {
+            None
+        };
+        let (active_scissor, active_blurs, honored_rects) = if let Some((raw_sc, honored)) =
+            warm_damage
+        {
+            let (exp, act) = expand_scissor_for_blurs(raw_sc, &compiled.backdrop_blurs, dpr, vp_px);
+            if exp[2] > 0 && exp[3] > 0 {
+                (Some(exp), act, honored)
+            } else {
+                (None, vec![true; compiled.backdrop_blurs.len()], 0)
+            }
+        } else {
+            (None, vec![true; compiled.backdrop_blurs.len()], 0)
+        };
+
+        let mut kblob = Vec::from(pack_kawase_uniform(0.0, 0.0));
+        let mut blur_slot_ranges: Vec<(usize, u8)> =
+            Vec::with_capacity(compiled.backdrop_blurs.len());
+        let vp_f = (vp_px.0.max(1) as f32, vp_px.1.max(1) as f32);
+        let half_f = (
+            self.half_size.0.max(1) as f32,
+            self.half_size.1.max(1) as f32,
+        );
+        let qtr_f = (
+            self.quarter_size.0.max(1) as f32,
+            self.quarter_size.1.max(1) as f32,
+        );
+        for op in &compiled.backdrop_blurs {
+            let (iters, offset_px) = compact_kawase_params(op.sigma * dpr);
+            let start_slot = kblob.len() / KAWASE_UNIFORM_STRIDE;
+            kblob.extend_from_slice(&pack_kawase_uniform(offset_px / vp_f.0, offset_px / vp_f.1));
+            for _ in 0..iters {
+                kblob.extend_from_slice(&pack_kawase_uniform(
+                    offset_px / half_f.0,
+                    offset_px / half_f.1,
+                ));
+                kblob.extend_from_slice(&pack_kawase_uniform(
+                    offset_px / qtr_f.0,
+                    offset_px / qtr_f.1,
+                ));
+            }
+            blur_slot_ranges.push((start_slot, iters));
+        }
+        if Self::ensure_buf(
+            &self.device,
+            &mut self.kawase_ubuf,
+            &mut self.kawase_ubuf_cap,
+            kblob.len(),
+            GPU_BUF_UNIFORM | GPU_BUF_DST,
+        )? {
+            self.rebuild_offscreen_bgs()?;
+        }
+        if let Some(ku) = self.kawase_ubuf.as_ref() {
+            Self::write_buf(&self.queue, ku, &kblob)?;
+        }
+
         let mut all_i = Vec::new();
         let mut all_p = Vec::new();
         let mut bases = Vec::with_capacity(chunks.len());
@@ -1377,10 +1819,20 @@ impl WebGpuPresenter {
             bases.push((all_i.len() as u32, all_p.len() as u32));
             all_i.extend_from_slice(&c.instances);
             all_p.extend_from_slice(&c.path_vertices);
-            ublob.extend_from_slice(&pack_uniform_chunk(logical_vp, dpr, &c.transforms));
+            ublob.extend_from_slice(&pack_uniform_chunk(
+                logical_vp,
+                dpr,
+                self.caps.supports_hdr_p3,
+                &c.transforms,
+            ));
         }
         if ublob.is_empty() {
-            ublob.extend_from_slice(&pack_uniform_chunk(logical_vp, dpr, &[]));
+            ublob.extend_from_slice(&pack_uniform_chunk(
+                logical_vp,
+                dpr,
+                self.caps.supports_hdr_p3,
+                &[],
+            ));
         }
         let ib = instances_to_bytes(&all_i);
         let pb = path_vertices_to_bytes(&all_p);
@@ -1423,136 +1875,266 @@ impl WebGpuPresenter {
                 &compiled.grad_lut_rgba[..n],
             )?;
         }
-        for (key, img) in &compiled.referenced_images {
-            let key = *key;
-            if self.images.get(WebImageKey(key)).is_some() {
-                counters.image_cache_hits = counters.image_cache_hits.saturating_add(1);
-                continue;
-            }
-            let (tex, view) = Self::create_tex(
-                &self.device,
-                img.width,
-                img.height,
-                "rgba8unorm",
-                GPU_TEX_BIND | GPU_TEX_DST,
-            )?;
-            Self::write_tex(&self.queue, &tex, 0, 0, img.width, img.height, &img.rgba)?;
-            let u = self.ubuf.as_ref().ok_or_else(|| jstr("no ubuf"))?;
-            let bg = self.make_bg(u, &view)?;
-            for old in self.images.insert(
-                WebImageKey(key),
-                img.rgba.len(),
-                WebGpuTexEntry {
+
+        let mut transients: Vec<(u64, WebGpuTexEntry)> = Vec::new();
+        let res = (|| -> Result<PresentOutcome, JsValue> {
+            for (key, img) in &compiled.referenced_images {
+                let key = *key;
+                if self.images.get(WebImageKey(key)).is_some() {
+                    counters.image_cache_hits = counters.image_cache_hits.saturating_add(1);
+                    continue;
+                }
+                let (tex, view) = Self::create_tex(
+                    &self.device,
+                    img.width,
+                    img.height,
+                    "rgba8unorm",
+                    GPU_TEX_BIND | GPU_TEX_DST,
+                )?;
+                Self::write_tex(&self.queue, &tex, 0, 0, img.width, img.height, &img.rgba)?;
+                let u = self.ubuf.as_ref().ok_or_else(|| jstr("no ubuf"))?;
+                let bg = self.make_bg(u, &view)?;
+                let entry = WebGpuTexEntry {
                     texture: tex,
                     bind_group: bg,
-                },
-            ) {
-                old.destroy();
+                };
+                if img.rgba.len() > MAX_IMAGE_CACHE_BYTES {
+                    transients.push((key, entry));
+                } else {
+                    for old in self.images.insert(WebImageKey(key), img.rgba.len(), entry) {
+                        old.destroy();
+                    }
+                }
+                counters.image_cache_uploads = counters.image_cache_uploads.saturating_add(1);
             }
-            counters.image_cache_uploads = counters.image_cache_uploads.saturating_add(1);
-        }
-        if clear_first {
-            self.clear_atlas()?;
-        }
-        if let Some(p0) = compiled.atlas_pages.first() {
-            self.upload_atlas(&p0.uploads)?;
-        }
+            if clear_first {
+                self.clear_atlas()?;
+            }
+            if let Some(p0) = compiled.atlas_pages.first() {
+                self.upload_atlas(&p0.uploads)?;
+            }
 
-        let tv = js_call0(&js_call0(&self.context, "getCurrentTexture")?, "createView")?;
-        let sv = if compiled.needs_stencil {
-            if self.st_size != vp_px || self.st_view.is_none() {
-                if let Some(old) = self.st_tex.take() {
-                    let _ = js_call0(&old, "destroy");
+            let scene_view = self
+                .scene_view
+                .clone()
+                .ok_or_else(|| jstr("no scene_view"))?;
+            let tv = js_call0(&js_call0(&self.context, "getCurrentTexture")?, "createView")?;
+            let sv = if compiled.needs_stencil {
+                if self.st_size != vp_px || self.st_view.is_none() {
+                    if let Some(old) = self.st_tex.take() {
+                        let _ = js_call0(&old, "destroy");
+                    }
+                    let (t, v) = Self::create_tex(
+                        &self.device,
+                        vp_px.0,
+                        vp_px.1,
+                        "depth24plus-stencil8",
+                        GPU_TEX_ATT,
+                    )?;
+                    self.st_tex = Some(t);
+                    self.st_view = Some(v);
+                    self.st_size = vp_px;
                 }
-                let (t, v) = Self::create_tex(
-                    &self.device,
-                    vp_px.0,
-                    vp_px.1,
-                    "depth24plus-stencil8",
-                    GPU_TEX_ATT,
+                self.st_view.clone()
+            } else {
+                None
+            };
+            let qp = if compiled.needs_stencil {
+                &self.quad_st_pipe
+            } else {
+                &self.quad_pipe
+            };
+            let ibuf = self.ibuf.as_ref().ok_or_else(|| jstr("no ibuf"))?;
+            let pbuf = self.pbuf.as_ref().ok_or_else(|| jstr("no pbuf"))?;
+
+            // Pass A (warm partial damage): scissor-clear color in its own pass with `sv = None`.
+            if active_scissor.is_some() {
+                let (cenc, cpass) = self.open_pass(&scene_view, None, false)?;
+                Self::set_scissor(&cpass, active_scissor)?;
+                let _ = js_call1(&cpass, "setPipeline", &self.clear_pipe)?;
+                let _ = js_call4(
+                    &cpass,
+                    "draw",
+                    &jnum(3.0),
+                    &jnum(1.0),
+                    &jnum(0.0),
+                    &jnum(0.0),
                 )?;
-                self.st_tex = Some(t);
-                self.st_view = Some(v);
-                self.st_size = vp_px;
+                let _ = js_call0(&cpass, "end")?;
+                let cmd = js_call0(&cenc, "finish")?;
+                let _ = js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
             }
-            self.st_view.clone()
-        } else {
-            None
-        };
-        let qp = if compiled.needs_stencil {
-            &self.quad_st_pipe
-        } else {
-            &self.quad_pipe
-        };
-        let ibuf = self.ibuf.as_ref().ok_or_else(|| jstr("no ibuf"))?;
-        let pbuf = self.pbuf.as_ref().ok_or_else(|| jstr("no pbuf"))?;
-        let (mut enc, mut pass) = self.open_pass(&tv, sv.as_ref(), true)?;
-        for (ci, chunk) in chunks.iter().enumerate() {
-            let (ib_base, pb_base) = bases[ci];
-            let off: JsValue =
-                js_sys::Uint32Array::new_from_slice(&[(ci * SCENE_UNIFORM_STRIDE) as u32]).into();
-            for batch in &chunk.batches {
-                match *batch {
-                    DrawBatch::NextAtlasPage { page_index } => {
-                        let _ = js_call0(&pass, "end")?;
-                        let cmd = js_call0(&enc, "finish")?;
-                        let _ = js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
-                        self.clear_atlas()?;
-                        if let Some(pg) = compiled.atlas_pages.get(page_index as usize) {
-                            self.upload_atlas(&pg.uploads)?;
+
+            let (mut enc, mut pass) =
+                self.open_pass(&scene_view, sv.as_ref(), active_scissor.is_none())?;
+            Self::set_scissor(&pass, active_scissor)?;
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let (ib_base, pb_base) = bases[ci];
+                let off: JsValue =
+                    js_sys::Uint32Array::new_from_slice(&[(ci * SCENE_UNIFORM_STRIDE) as u32])
+                        .into();
+                for batch in &chunk.batches {
+                    match *batch {
+                        DrawBatch::NextAtlasPage { page_index } => {
+                            let _ = js_call0(&pass, "end")?;
+                            let cmd = js_call0(&enc, "finish")?;
+                            let _ =
+                                js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
+                            self.clear_atlas()?;
+                            if let Some(pg) = compiled.atlas_pages.get(page_index as usize) {
+                                self.upload_atlas(&pg.uploads)?;
+                            }
+                            (enc, pass) = self.open_pass(&scene_view, sv.as_ref(), false)?;
+                            Self::set_scissor(&pass, active_scissor)?;
                         }
-                        (enc, pass) = self.open_pass(&tv, sv.as_ref(), false)?;
-                    }
-                    DrawBatch::Quads {
-                        start,
-                        count,
-                        texture,
-                    } => {
-                        let bg = match texture {
-                            BatchTexture::None => &self.dummy_bg,
-                            BatchTexture::Atlas => &self.atlas_bg,
-                            BatchTexture::Image(k) => self
-                                .images
-                                .get(WebImageKey(k))
-                                .map_or(&self.dummy_bg, |e| &e.bind_group),
-                        };
-                        Self::draw_cmd(&pass, qp, bg, &off, ibuf, 6, count, 0, ib_base + start)?;
-                    }
-                    DrawBatch::PathStencilFill {
-                        vert_start,
-                        vert_count,
-                        cover_instance_idx,
-                    } => {
-                        Self::draw_cmd(
-                            &pass,
-                            &self.wind_pipe,
-                            &self.dummy_bg,
-                            &off,
-                            pbuf,
+                        DrawBatch::Quads {
+                            start,
+                            count,
+                            texture,
+                        } => {
+                            let bg = match texture {
+                                BatchTexture::None => &self.dummy_bg,
+                                BatchTexture::Atlas => &self.atlas_bg,
+                                BatchTexture::Image(k) => self
+                                    .images
+                                    .get(WebImageKey(k))
+                                    .map(|e| &e.bind_group)
+                                    .or_else(|| {
+                                        transients
+                                            .iter()
+                                            .find(|(tk, _)| *tk == k)
+                                            .map(|(_, e)| &e.bind_group)
+                                    })
+                                    .unwrap_or(&self.dummy_bg),
+                            };
+                            Self::draw_cmd(
+                                &pass,
+                                qp,
+                                bg,
+                                &off,
+                                ibuf,
+                                6,
+                                count,
+                                0,
+                                ib_base + start,
+                            )?;
+                        }
+                        DrawBatch::PathStencilFill {
+                            vert_start,
                             vert_count,
-                            1,
-                            pb_base + vert_start,
-                            0,
-                        )?;
-                        Self::draw_cmd(
-                            &pass,
-                            &self.cover_pipe,
-                            &self.dummy_bg,
-                            &off,
-                            ibuf,
-                            6,
-                            1,
-                            0,
-                            ib_base + cover_instance_idx,
-                        )?;
+                            cover_instance_idx,
+                        } => {
+                            Self::draw_cmd(
+                                &pass,
+                                &self.wind_pipe,
+                                &self.dummy_bg,
+                                &off,
+                                pbuf,
+                                vert_count,
+                                1,
+                                pb_base + vert_start,
+                                0,
+                            )?;
+                            Self::draw_cmd(
+                                &pass,
+                                &self.cover_pipe,
+                                &self.dummy_bg,
+                                &off,
+                                ibuf,
+                                6,
+                                1,
+                                0,
+                                ib_base + cover_instance_idx,
+                            )?;
+                        }
+                        DrawBatch::BackdropBlur {
+                            blur_index,
+                            cover_instance_idx,
+                        } => {
+                            let bi = blur_index as usize;
+                            if !active_blurs.get(bi).copied().unwrap_or(true) {
+                                continue;
+                            }
+                            let (
+                                Some(dn),
+                                Some(up),
+                                Some(hv),
+                                Some(qv),
+                                Some(ks),
+                                Some(kh),
+                                Some(kq),
+                                Some(hbg),
+                            ) = (
+                                self.kawase_down_pipe.as_ref(),
+                                self.kawase_up_pipe.as_ref(),
+                                self.blur_half_view.as_ref(),
+                                self.blur_quarter_view.as_ref(),
+                                self.k_scene_bg.as_ref(),
+                                self.k_half_bg.as_ref(),
+                                self.k_quarter_bg.as_ref(),
+                                self.blur_half_bg.as_ref(),
+                            )
+                            else {
+                                continue;
+                            };
+                            let _ = js_call0(&pass, "end")?;
+                            let cmd = js_call0(&enc, "finish")?;
+                            let _ =
+                                js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
+                            if let Some(&(start_slot, iters)) = blur_slot_ranges.get(bi) {
+                                let mut slot = start_slot;
+                                self.run_kawase_pass(dn, hv, ks, slot)?;
+                                slot += 1;
+                                for _ in 0..iters {
+                                    self.run_kawase_pass(dn, qv, kh, slot)?;
+                                    slot += 1;
+                                    self.run_kawase_pass(up, hv, kq, slot)?;
+                                    slot += 1;
+                                }
+                            }
+                            (enc, pass) = self.open_pass(&scene_view, sv.as_ref(), false)?;
+                            Self::set_scissor(&pass, active_scissor)?;
+                            Self::draw_cmd(
+                                &pass,
+                                qp,
+                                hbg,
+                                &off,
+                                ibuf,
+                                6,
+                                1,
+                                0,
+                                ib_base + cover_instance_idx,
+                            )?;
+                        }
                     }
                 }
             }
+            let _ = js_call0(&pass, "end")?;
+            let cmd = js_call0(&enc, "finish")?;
+            let _ = js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
+
+            // Pass C: unconditional full-screen blit from persistent `scene_tex` to swapchain.
+            let copy_bg = self
+                .scene_copy_bg
+                .as_ref()
+                .ok_or_else(|| jstr("no scene_copy_bg"))?;
+            self.run_kawase_pass(&self.copy_pipe, &tv, copy_bg, 0)?;
+
+            if active_scissor.is_some() {
+                counters.dirty_rects_honored =
+                    counters.dirty_rects_honored.saturating_add(honored_rects);
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: u32::try_from(honored_rects).unwrap_or(u32::MAX),
+                })
+            } else {
+                Ok(PresentOutcome::PresentedFull)
+            }
+        })();
+        for (_, t) in transients {
+            t.destroy();
         }
-        let _ = js_call0(&pass, "end")?;
-        let cmd = js_call0(&enc, "finish")?;
-        let _ = js_call1(&self.queue, "submit", &js_sys::Array::of1(&cmd).into())?;
-        Ok(PresentOutcome::PresentedFull)
+        self.scene_warm = res.is_ok();
+        res
     }
 
     fn present_cpu(
@@ -1629,7 +2211,12 @@ impl WebGpuPresenter {
                 Self::write_buf(
                     &self.queue,
                     u,
-                    &pack_uniform_chunk((pixels.width as f32, pixels.height as f32), 1.0, &[]),
+                    &pack_uniform_chunk(
+                        (pixels.width as f32, pixels.height as f32),
+                        1.0,
+                        self.caps.supports_hdr_p3,
+                        &[],
+                    ),
                 )?;
             }
             if let Some(b) = self.ibuf.as_ref() {
@@ -1658,10 +2245,17 @@ impl WebGpuPresenter {
 
 struct WebGl2Presenter {
     gl: WebGl2RenderingContext,
+    caps: WebSceneCapabilities,
+    has_float_rt: bool,
+    hdr_buf_size: (u32, u32),
     qprog: Option<WebGlProgram>,
     pprog: Option<WebGlProgram>,
+    kprog_down: Option<WebGlProgram>,
+    kprog_up: Option<WebGlProgram>,
+    kprog_copy: Option<WebGlProgram>,
     qvao: Option<WebGlVertexArrayObject>,
     pvao: Option<WebGlVertexArrayObject>,
+    kvao: Option<WebGlVertexArrayObject>,
     ibuf: Option<WebGlBuffer>,
     pbuf: Option<WebGlBuffer>,
     dummy_tex: Option<WebGlTexture>,
@@ -1669,12 +2263,29 @@ struct WebGl2Presenter {
     grad_tex: Option<WebGlTexture>,
     cpu_tex: Option<WebGlTexture>,
     cpu_size: (u32, u32),
+    scene_fbo: Option<WebGlFramebuffer>,
+    scene_tex: Option<WebGlTexture>,
+    scene_stencil_rbo: Option<WebGlRenderbuffer>,
+    scene_size: (u32, u32),
+    scene_warm: bool,
+    blur_half_fbo: Option<WebGlFramebuffer>,
+    blur_half_tex: Option<WebGlTexture>,
+    blur_quarter_fbo: Option<WebGlFramebuffer>,
+    blur_quarter_tex: Option<WebGlTexture>,
+    half_size: (u32, u32),
+    quarter_size: (u32, u32),
     uqv: Option<WebGlUniformLocation>,
     uqx: Option<WebGlUniformLocation>,
     uqt: Option<WebGlUniformLocation>,
     uqg: Option<WebGlUniformLocation>,
+    uqhdr: Option<WebGlUniformLocation>,
     upv: Option<WebGlUniformLocation>,
     upx: Option<WebGlUniformLocation>,
+    ukd_off: Option<WebGlUniformLocation>,
+    ukd_tex: Option<WebGlUniformLocation>,
+    uku_off: Option<WebGlUniformLocation>,
+    uku_tex: Option<WebGlUniformLocation>,
+    ukc_tex: Option<WebGlUniformLocation>,
     images: BoundedImageCache<WebGlTexture>,
     restored: u32,
 }
@@ -1729,10 +2340,12 @@ impl WebGl2Presenter {
         Ok(p)
     }
 
-    fn mk_tex(
+    fn mk_tex_fmt(
         gl: &WebGl2RenderingContext,
         w: u32,
         h: u32,
+        internal_fmt: i32,
+        ty: u32,
         data: Option<&[u8]>,
     ) -> Result<WebGlTexture, JsValue> {
         let t = gl.create_texture().ok_or_else(|| jstr("tex"))?;
@@ -1762,21 +2375,68 @@ impl WebGl2Presenter {
         gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
             WebGl2RenderingContext::TEXTURE_2D,
             0,
-            WebGl2RenderingContext::RGBA8 as i32,
+            internal_fmt,
             w as i32,
             h as i32,
             0,
             WebGl2RenderingContext::RGBA,
-            WebGl2RenderingContext::UNSIGNED_BYTE,
+            ty,
             data,
         )?;
         Ok(t)
+    }
+
+    fn mk_tex(
+        gl: &WebGl2RenderingContext,
+        w: u32,
+        h: u32,
+        data: Option<&[u8]>,
+    ) -> Result<WebGlTexture, JsValue> {
+        Self::mk_tex_fmt(
+            gl,
+            w,
+            h,
+            WebGl2RenderingContext::RGBA8 as i32,
+            WebGl2RenderingContext::UNSIGNED_BYTE,
+            data,
+        )
+    }
+
+    fn delete_offscreen(&mut self) {
+        for f in [
+            self.scene_fbo.take(),
+            self.blur_half_fbo.take(),
+            self.blur_quarter_fbo.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.gl.delete_framebuffer(Some(&f));
+        }
+        for r in [self.scene_stencil_rbo.take()].into_iter().flatten() {
+            self.gl.delete_renderbuffer(Some(&r));
+        }
+        for t in [
+            self.scene_tex.take(),
+            self.blur_half_tex.take(),
+            self.blur_quarter_tex.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.gl.delete_texture(Some(&t));
+        }
+        self.scene_size = (0, 0);
+        self.half_size = (0, 0);
+        self.quarter_size = (0, 0);
+        self.scene_warm = false;
     }
 
     fn release(&mut self) {
         for t in self.images.drain_all() {
             self.gl.delete_texture(Some(&t));
         }
+        self.delete_offscreen();
         for t in [
             self.dummy_tex.take(),
             self.atlas_tex.take(),
@@ -1791,21 +2451,234 @@ impl WebGl2Presenter {
         for b in [self.ibuf.take(), self.pbuf.take()].into_iter().flatten() {
             self.gl.delete_buffer(Some(&b));
         }
-        for v in [self.qvao.take(), self.pvao.take()].into_iter().flatten() {
+        for v in [self.qvao.take(), self.pvao.take(), self.kvao.take()]
+            .into_iter()
+            .flatten()
+        {
             self.gl.delete_vertex_array(Some(&v));
         }
-        for p in [self.qprog.take(), self.pprog.take()].into_iter().flatten() {
+        for p in [
+            self.qprog.take(),
+            self.pprog.take(),
+            self.kprog_down.take(),
+            self.kprog_up.take(),
+            self.kprog_copy.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             self.gl.delete_program(Some(&p));
         }
         self.cpu_size = (0, 0);
+        self.hdr_buf_size = (0, 0);
     }
 
-    fn rebuild(&mut self, restored: u32) -> Result<(), JsValue> {
+    fn ensure_hdr_drawing_buffer(&mut self, vp_px: (u32, u32)) {
+        if !self.caps.supports_hdr_p3 || self.hdr_buf_size == vp_px {
+            return;
+        }
+        let call_ok = js_call3(
+            &self.gl,
+            "drawingBufferStorage",
+            &jnum(f64::from(GL_RGBA16F)),
+            &jnum(f64::from(vp_px.0)),
+            &jnum(f64::from(vp_px.1)),
+        )
+        .is_ok();
+        let err_ok = self.gl.get_error() == WebGl2RenderingContext::NO_ERROR;
+        self.gl
+            .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, None);
+        let fb_ok = self
+            .gl
+            .check_framebuffer_status(WebGl2RenderingContext::FRAMEBUFFER)
+            == WebGl2RenderingContext::FRAMEBUFFER_COMPLETE;
+        if call_ok && err_ok && fb_ok {
+            self.hdr_buf_size = vp_px;
+        } else {
+            self.caps.supports_hdr_p3 = false;
+            let _ = js_set(&self.gl, "drawingBufferColorSpace", &jstr("srgb"));
+            self.hdr_buf_size = (0, 0);
+            self.scene_size = (0, 0);
+        }
+    }
+
+    fn ensure_offscreen_targets(&mut self, vp_px: (u32, u32)) -> Result<(), JsValue> {
+        if self.scene_size == vp_px && self.scene_fbo.is_some() && self.scene_tex.is_some() {
+            return Ok(());
+        }
+        self.delete_offscreen();
+        let (ifmt, ty) = if self.caps.supports_hdr_p3 {
+            (GL_RGBA16F, WebGl2RenderingContext::HALF_FLOAT)
+        } else {
+            (
+                WebGl2RenderingContext::RGBA8 as i32,
+                WebGl2RenderingContext::UNSIGNED_BYTE,
+            )
+        };
+        let scene_fbo = self
+            .gl
+            .create_framebuffer()
+            .ok_or_else(|| jstr("scene_fbo"))?;
+        let scene_tex = Self::mk_tex_fmt(&self.gl, vp_px.0, vp_px.1, ifmt, ty, None)?;
+        let scene_rbo = self
+            .gl
+            .create_renderbuffer()
+            .ok_or_else(|| jstr("scene_rbo"))?;
+        self.gl
+            .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, Some(&scene_fbo));
+        self.gl.framebuffer_texture_2d(
+            WebGl2RenderingContext::FRAMEBUFFER,
+            WebGl2RenderingContext::COLOR_ATTACHMENT0,
+            WebGl2RenderingContext::TEXTURE_2D,
+            Some(&scene_tex),
+            0,
+        );
+        self.gl
+            .bind_renderbuffer(WebGl2RenderingContext::RENDERBUFFER, Some(&scene_rbo));
+        self.gl.renderbuffer_storage(
+            WebGl2RenderingContext::RENDERBUFFER,
+            WebGl2RenderingContext::DEPTH24_STENCIL8,
+            vp_px.0 as i32,
+            vp_px.1 as i32,
+        );
+        self.gl.framebuffer_renderbuffer(
+            WebGl2RenderingContext::FRAMEBUFFER,
+            WebGl2RenderingContext::DEPTH_STENCIL_ATTACHMENT,
+            WebGl2RenderingContext::RENDERBUFFER,
+            Some(&scene_rbo),
+        );
+        if self
+            .gl
+            .check_framebuffer_status(WebGl2RenderingContext::FRAMEBUFFER)
+            != WebGl2RenderingContext::FRAMEBUFFER_COMPLETE
+        {
+            self.gl.framebuffer_renderbuffer(
+                WebGl2RenderingContext::FRAMEBUFFER,
+                WebGl2RenderingContext::DEPTH_STENCIL_ATTACHMENT,
+                WebGl2RenderingContext::RENDERBUFFER,
+                None,
+            );
+            self.gl.renderbuffer_storage(
+                WebGl2RenderingContext::RENDERBUFFER,
+                WebGl2RenderingContext::STENCIL_INDEX8,
+                vp_px.0 as i32,
+                vp_px.1 as i32,
+            );
+            self.gl.framebuffer_renderbuffer(
+                WebGl2RenderingContext::FRAMEBUFFER,
+                WebGl2RenderingContext::STENCIL_ATTACHMENT,
+                WebGl2RenderingContext::RENDERBUFFER,
+                Some(&scene_rbo),
+            );
+        }
+        let scene_ok = self
+            .gl
+            .check_framebuffer_status(WebGl2RenderingContext::FRAMEBUFFER)
+            == WebGl2RenderingContext::FRAMEBUFFER_COMPLETE;
+        self.gl
+            .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, None);
+        if !scene_ok {
+            self.gl.delete_framebuffer(Some(&scene_fbo));
+            self.gl.delete_renderbuffer(Some(&scene_rbo));
+            self.gl.delete_texture(Some(&scene_tex));
+            return Err(jstr("scene_fbo incomplete"));
+        }
+        self.scene_fbo = Some(scene_fbo);
+        self.scene_tex = Some(scene_tex);
+        self.scene_stencil_rbo = Some(scene_rbo);
+        self.scene_size = vp_px;
+        self.scene_warm = false;
+
+        let half_sz = (vp_px.0.div_ceil(2).max(1), vp_px.1.div_ceil(2).max(1));
+        let quarter_sz = (vp_px.0.div_ceil(4).max(1), vp_px.1.div_ceil(4).max(1));
+        let progs_ok = self.kprog_down.is_some() && self.kprog_up.is_some();
+        let mut kawase_ok = self.has_float_rt && progs_ok;
+        if kawase_ok {
+            let hfbo = self.gl.create_framebuffer();
+            let htex = Self::mk_tex_fmt(
+                &self.gl,
+                half_sz.0,
+                half_sz.1,
+                GL_RGBA16F,
+                WebGl2RenderingContext::HALF_FLOAT,
+                None,
+            )
+            .ok();
+            let qfbo = self.gl.create_framebuffer();
+            let qtex = Self::mk_tex_fmt(
+                &self.gl,
+                quarter_sz.0,
+                quarter_sz.1,
+                GL_RGBA16F,
+                WebGl2RenderingContext::HALF_FLOAT,
+                None,
+            )
+            .ok();
+            if let (Some(hf), Some(ht), Some(qf), Some(qt)) = (&hfbo, &htex, &qfbo, &qtex) {
+                self.gl
+                    .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, Some(hf));
+                self.gl.framebuffer_texture_2d(
+                    WebGl2RenderingContext::FRAMEBUFFER,
+                    WebGl2RenderingContext::COLOR_ATTACHMENT0,
+                    WebGl2RenderingContext::TEXTURE_2D,
+                    Some(ht),
+                    0,
+                );
+                let h_ok = self
+                    .gl
+                    .check_framebuffer_status(WebGl2RenderingContext::FRAMEBUFFER)
+                    == WebGl2RenderingContext::FRAMEBUFFER_COMPLETE;
+                self.gl
+                    .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, Some(qf));
+                self.gl.framebuffer_texture_2d(
+                    WebGl2RenderingContext::FRAMEBUFFER,
+                    WebGl2RenderingContext::COLOR_ATTACHMENT0,
+                    WebGl2RenderingContext::TEXTURE_2D,
+                    Some(qt),
+                    0,
+                );
+                let q_ok = self
+                    .gl
+                    .check_framebuffer_status(WebGl2RenderingContext::FRAMEBUFFER)
+                    == WebGl2RenderingContext::FRAMEBUFFER_COMPLETE;
+                self.gl
+                    .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, None);
+                if h_ok && q_ok {
+                    self.blur_half_fbo = hfbo;
+                    self.blur_half_tex = htex;
+                    self.blur_quarter_fbo = qfbo;
+                    self.blur_quarter_tex = qtex;
+                    self.half_size = half_sz;
+                    self.quarter_size = quarter_sz;
+                } else {
+                    self.gl.delete_framebuffer(hfbo.as_ref());
+                    self.gl.delete_texture(htex.as_ref());
+                    self.gl.delete_framebuffer(qfbo.as_ref());
+                    self.gl.delete_texture(qtex.as_ref());
+                    kawase_ok = false;
+                }
+            } else {
+                self.gl.delete_framebuffer(hfbo.as_ref());
+                self.gl.delete_texture(htex.as_ref());
+                self.gl.delete_framebuffer(qfbo.as_ref());
+                self.gl.delete_texture(qtex.as_ref());
+                kawase_ok = false;
+            }
+        }
+        self.caps.supports_kawase_blur = kawase_ok;
+        Ok(())
+    }
+
+    fn rebuild(&mut self, restored: u32, vp_px: (u32, u32)) -> Result<(), JsValue> {
         self.release();
         let qp = Self::link(&self.gl, WEBGL2_SCENE_VERT_GLSL, WEBGL2_SCENE_FRAG_GLSL)?;
         let pp = Self::link(&self.gl, WEBGL2_PATH_VERT_GLSL, WEBGL2_PATH_FRAG_GLSL)?;
+        let kcopy = Self::link(&self.gl, WEBGL2_KAWASE_VERT_GLSL, WEBGL2_KAWASE_COPY_GLSL)?;
+        let kdown = Self::link(&self.gl, WEBGL2_KAWASE_VERT_GLSL, WEBGL2_KAWASE_DOWN_GLSL).ok();
+        let kup = Self::link(&self.gl, WEBGL2_KAWASE_VERT_GLSL, WEBGL2_KAWASE_UP_GLSL).ok();
         let qv = self.gl.create_vertex_array().ok_or_else(|| jstr("qvao"))?;
         let pv = self.gl.create_vertex_array().ok_or_else(|| jstr("pvao"))?;
+        let kv = self.gl.create_vertex_array().ok_or_else(|| jstr("kvao"))?;
         let ib = self.gl.create_buffer().ok_or_else(|| jstr("ibuf"))?;
         let pb = self.gl.create_buffer().ok_or_else(|| jstr("pbuf"))?;
         self.gl.bind_vertex_array(Some(&qv));
@@ -1855,17 +2728,49 @@ impl WebGl2Presenter {
         self.uqx = self.gl.get_uniform_location(&qp, "ux");
         self.uqt = self.gl.get_uniform_location(&qp, "ut");
         self.uqg = self.gl.get_uniform_location(&qp, "ug");
+        self.uqhdr = self.gl.get_uniform_location(&qp, "uhdr");
         self.upv = self.gl.get_uniform_location(&pp, "uv");
         self.upx = self.gl.get_uniform_location(&pp, "ux");
+        self.ukd_off = kdown
+            .as_ref()
+            .and_then(|p| self.gl.get_uniform_location(p, "ko"));
+        self.ukd_tex = kdown
+            .as_ref()
+            .and_then(|p| self.gl.get_uniform_location(p, "kt"));
+        self.uku_off = kup
+            .as_ref()
+            .and_then(|p| self.gl.get_uniform_location(p, "ko"));
+        self.uku_tex = kup
+            .as_ref()
+            .and_then(|p| self.gl.get_uniform_location(p, "kt"));
+        self.ukc_tex = self.gl.get_uniform_location(&kcopy, "kt");
         self.qprog = Some(qp);
         self.pprog = Some(pp);
+        self.kprog_down = kdown;
+        self.kprog_up = kup;
+        self.kprog_copy = Some(kcopy);
         self.qvao = Some(qv);
         self.pvao = Some(pv);
+        self.kvao = Some(kv);
         self.ibuf = Some(ib);
         self.pbuf = Some(pb);
         self.cpu_size = (1, 1);
         self.restored = restored;
+        self.ensure_hdr_drawing_buffer(vp_px);
+        self.ensure_offscreen_targets(vp_px)?;
         Ok(())
+    }
+
+    fn ensure_ready(&mut self, restored: u32, vp_px: (u32, u32)) -> Result<bool, JsValue> {
+        let mut did = false;
+        if self.restored != restored || self.qprog.is_none() {
+            self.rebuild(restored, vp_px)?;
+            did = true;
+        } else {
+            self.ensure_hdr_drawing_buffer(vp_px);
+            self.ensure_offscreen_targets(vp_px)?;
+        }
+        Ok(did)
     }
 
     fn try_attach(canvas: &HtmlCanvasElement, restored: u32) -> Result<Option<Self>, JsValue> {
@@ -1881,12 +2786,40 @@ impl WebGl2Presenter {
             },
             None => return Ok(None),
         };
+        let has_float_rt = gl
+            .get_extension("EXT_color_buffer_float")
+            .ok()
+            .flatten()
+            .is_some()
+            || gl
+                .get_extension("EXT_color_buffer_half_float")
+                .ok()
+                .flatten()
+                .is_some();
+        let supports_hdr_p3 = has_float_rt
+            && js_set(&gl, "drawingBufferColorSpace", &jstr("display-p3")).is_ok()
+            && js_get(&gl, "drawingBufferColorSpace")
+                .ok()
+                .and_then(|v| v.as_string())
+                .is_some_and(|s| s == "display-p3")
+            && js_fn(&gl, "drawingBufferStorage").is_ok();
+        let init_vp = (canvas.width().max(1), canvas.height().max(1));
         let mut p = Self {
             gl,
+            caps: WebSceneCapabilities {
+                supports_kawase_blur: has_float_rt,
+                supports_hdr_p3,
+            },
+            has_float_rt,
+            hdr_buf_size: (0, 0),
             qprog: None,
             pprog: None,
+            kprog_down: None,
+            kprog_up: None,
+            kprog_copy: None,
             qvao: None,
             pvao: None,
+            kvao: None,
             ibuf: None,
             pbuf: None,
             dummy_tex: None,
@@ -1894,16 +2827,33 @@ impl WebGl2Presenter {
             grad_tex: None,
             cpu_tex: None,
             cpu_size: (0, 0),
+            scene_fbo: None,
+            scene_tex: None,
+            scene_stencil_rbo: None,
+            scene_size: (0, 0),
+            scene_warm: false,
+            blur_half_fbo: None,
+            blur_half_tex: None,
+            blur_quarter_fbo: None,
+            blur_quarter_tex: None,
+            half_size: (0, 0),
+            quarter_size: (0, 0),
             uqv: None,
             uqx: None,
             uqt: None,
             uqg: None,
+            uqhdr: None,
             upv: None,
             upx: None,
+            ukd_off: None,
+            ukd_tex: None,
+            uku_off: None,
+            uku_tex: None,
+            ukc_tex: None,
             images: BoundedImageCache::new(MAX_IMAGE_CACHE_ENTRIES, MAX_IMAGE_CACHE_BYTES),
             restored,
         };
-        p.rebuild(restored)?;
+        p.rebuild(restored, init_vp)?;
         Ok(Some(p))
     }
 
@@ -1985,22 +2935,69 @@ impl WebGl2Presenter {
         self.gl.uniform4fv_with_f32_array(self.uqx.as_ref(), xf);
         self.gl.uniform1i(self.uqt.as_ref(), 0);
         self.gl.uniform1i(self.uqg.as_ref(), 1);
+        self.gl.uniform1f(
+            self.uqhdr.as_ref(),
+            if self.caps.supports_hdr_p3 { 1.0 } else { 0.0 },
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_kawase_gl(
+        &self,
+        fbo: Option<&WebGlFramebuffer>,
+        dst_sz: (u32, u32),
+        prog: Option<&WebGlProgram>,
+        src_tex: Option<&WebGlTexture>,
+        u_tex: Option<&WebGlUniformLocation>,
+        u_off: Option<&WebGlUniformLocation>,
+        off: Option<(f32, f32)>,
+    ) {
+        self.gl
+            .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, fbo);
+        self.gl.viewport(0, 0, dst_sz.0 as i32, dst_sz.1 as i32);
+        self.gl.disable(WebGl2RenderingContext::SCISSOR_TEST);
+        self.gl.disable(WebGl2RenderingContext::STENCIL_TEST);
+        self.gl.disable(WebGl2RenderingContext::BLEND);
+        self.gl.color_mask(true, true, true, true);
+        self.gl.use_program(prog);
+        self.gl.active_texture(WebGl2RenderingContext::TEXTURE0);
+        self.gl
+            .bind_texture(WebGl2RenderingContext::TEXTURE_2D, src_tex);
+        self.gl.uniform1i(u_tex, 0);
+        if let Some((ox, oy)) = off {
+            self.gl.uniform2f(u_off, ox, oy);
+        }
+        self.gl.bind_vertex_array(self.kvao.as_ref());
+        self.gl.draw_arrays(WebGl2RenderingContext::TRIANGLES, 0, 3);
+    }
+
+    fn apply_scissor_gl(&self, scissor: Option<[u32; 4]>, vp_h: u32) {
+        if let Some([sx, sy, sw, sh]) = scissor
+            && sw > 0
+            && sh > 0
+        {
+            let gl_y = vp_h.saturating_sub(sy.saturating_add(sh));
+            self.gl.enable(WebGl2RenderingContext::SCISSOR_TEST);
+            self.gl
+                .scissor(sx as i32, gl_y as i32, sw as i32, sh as i32);
+        } else {
+            self.gl.disable(WebGl2RenderingContext::SCISSOR_TEST);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn present_scene(
         &mut self,
         compiled: &CompiledScene,
         logical_vp: (f32, f32),
         vp_px: (u32, u32),
+        dpr: f32,
         restored: u32,
         clear_first: bool,
+        damage: &[Rect],
         counters: &mut WebPresentCounters,
     ) -> Result<(PresentOutcome, bool), JsValue> {
-        let mut did = false;
-        if self.restored != restored || self.qprog.is_none() {
-            self.rebuild(restored)?;
-            did = true;
-        }
+        let did = self.ensure_ready(restored, vp_px)?;
         if compiled.grad_rows_used > 0 && !compiled.grad_lut_rgba.is_empty() {
             let n = usize::from(GRADIENT_LUT_WIDTH) * usize::from(compiled.grad_rows_used) * 4;
             self.tex_sub(
@@ -2012,153 +3009,300 @@ impl WebGl2Presenter {
                 &compiled.grad_lut_rgba[..n],
             )?;
         }
-        for (k, img) in &compiled.referenced_images {
-            let k = *k;
-            if self.images.get(WebImageKey(k)).is_some() {
-                counters.image_cache_hits = counters.image_cache_hits.saturating_add(1);
-                continue;
-            }
-            let t = Self::mk_tex(&self.gl, img.width, img.height, Some(&img.rgba))?;
-            for old in self.images.insert(WebImageKey(k), img.rgba.len(), t) {
-                self.gl.delete_texture(Some(&old));
-            }
-            counters.image_cache_uploads = counters.image_cache_uploads.saturating_add(1);
-        }
-        if clear_first || did {
-            self.clear_atlas()?;
-        }
-        if let Some(p0) = compiled.atlas_pages.first() {
-            self.upload_atlas(&p0.uploads)?;
-        }
 
-        self.gl.viewport(0, 0, vp_px.0 as i32, vp_px.1 as i32);
-        self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
-        self.gl.clear_stencil(0);
-        self.gl.clear(
-            WebGl2RenderingContext::COLOR_BUFFER_BIT | WebGl2RenderingContext::STENCIL_BUFFER_BIT,
-        );
-        self.gl.disable(WebGl2RenderingContext::CULL_FACE);
-        self.gl.disable(WebGl2RenderingContext::DEPTH_TEST);
-        self.gl.enable(WebGl2RenderingContext::BLEND);
-        self.gl.blend_func(
-            WebGl2RenderingContext::ONE,
-            WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA,
-        );
-        self.gl.active_texture(WebGl2RenderingContext::TEXTURE1);
-        self.gl
-            .bind_texture(WebGl2RenderingContext::TEXTURE_2D, self.grad_tex.as_ref());
-        self.gl.active_texture(WebGl2RenderingContext::TEXTURE0);
-        let ib = self.ibuf.clone().ok_or_else(|| jstr("no ibuf"))?;
-        let pb = self.pbuf.clone().ok_or_else(|| jstr("no pbuf"))?;
-
-        for chunk in chunk_scene_for_uniform_transforms(compiled, MAX_GPU_TRANSFORMS) {
-            let xf = pack_webgl2_transforms(&chunk.transforms);
-            let i_bytes = instances_to_bytes(&chunk.instances);
-            if !i_bytes.is_empty() {
-                self.gl
-                    .bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&ib));
-                self.gl.buffer_data_with_u8_array(
-                    WebGl2RenderingContext::ARRAY_BUFFER,
-                    &i_bytes,
-                    WebGl2RenderingContext::STREAM_DRAW,
-                );
-            }
-            let p_bytes = path_vertices_to_bytes(&chunk.path_vertices);
-            if !p_bytes.is_empty() {
-                self.gl
-                    .bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&pb));
-                self.gl.buffer_data_with_u8_array(
-                    WebGl2RenderingContext::ARRAY_BUFFER,
-                    &p_bytes,
-                    WebGl2RenderingContext::STREAM_DRAW,
-                );
-            }
-            for batch in chunk.batches {
-                match batch {
-                    DrawBatch::NextAtlasPage { page_index } => {
-                        self.clear_atlas()?;
-                        if let Some(pg) = compiled.atlas_pages.get(page_index as usize) {
-                            self.upload_atlas(&pg.uploads)?;
-                        }
+        let mut transients: Vec<(u64, WebGlTexture)> = Vec::new();
+        let res = (|| -> Result<PresentOutcome, JsValue> {
+            for (k, img) in &compiled.referenced_images {
+                let k = *k;
+                if self.images.get(WebImageKey(k)).is_some() {
+                    counters.image_cache_hits = counters.image_cache_hits.saturating_add(1);
+                    continue;
+                }
+                let t = Self::mk_tex(&self.gl, img.width, img.height, Some(&img.rgba))?;
+                if img.rgba.len() > MAX_IMAGE_CACHE_BYTES {
+                    transients.push((k, t));
+                } else {
+                    for old in self.images.insert(WebImageKey(k), img.rgba.len(), t) {
+                        self.gl.delete_texture(Some(&old));
                     }
-                    DrawBatch::Quads {
-                        start,
-                        count,
-                        texture,
-                    } => {
-                        self.gl.disable(WebGl2RenderingContext::STENCIL_TEST);
-                        self.gl.color_mask(true, true, true, true);
-                        self.use_quad(logical_vp, &xf);
-                        let t = match texture {
-                            BatchTexture::None => self.dummy_tex.as_ref(),
-                            BatchTexture::Atlas => self.atlas_tex.as_ref(),
-                            BatchTexture::Image(k) => {
-                                self.images.get(WebImageKey(k)).or(self.dummy_tex.as_ref())
+                }
+                counters.image_cache_uploads = counters.image_cache_uploads.saturating_add(1);
+            }
+            if clear_first || did {
+                self.clear_atlas()?;
+            }
+            if let Some(p0) = compiled.atlas_pages.first() {
+                self.upload_atlas(&p0.uploads)?;
+            }
+
+            let warm_damage = if self.scene_warm && !clear_first && !did {
+                compute_scene_damage_scissor(damage, vp_px)
+            } else {
+                None
+            };
+            let (active_scissor, active_blurs, honored_rects) =
+                if let Some((raw_sc, honored)) = warm_damage {
+                    let (exp, act) =
+                        expand_scissor_for_blurs(raw_sc, &compiled.backdrop_blurs, dpr, vp_px);
+                    if exp[2] > 0 && exp[3] > 0 {
+                        (Some(exp), act, honored)
+                    } else {
+                        (None, vec![true; compiled.backdrop_blurs.len()], 0)
+                    }
+                } else {
+                    (None, vec![true; compiled.backdrop_blurs.len()], 0)
+                };
+
+            self.gl
+                .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, self.scene_fbo.as_ref());
+            self.gl.viewport(0, 0, vp_px.0 as i32, vp_px.1 as i32);
+            self.apply_scissor_gl(active_scissor, vp_px.1);
+            self.gl.color_mask(true, true, true, true);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear_stencil(0);
+            self.gl.clear(
+                WebGl2RenderingContext::COLOR_BUFFER_BIT
+                    | WebGl2RenderingContext::STENCIL_BUFFER_BIT,
+            );
+            self.gl.disable(WebGl2RenderingContext::CULL_FACE);
+            self.gl.disable(WebGl2RenderingContext::DEPTH_TEST);
+            self.gl.enable(WebGl2RenderingContext::BLEND);
+            self.gl.blend_func(
+                WebGl2RenderingContext::ONE,
+                WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA,
+            );
+            self.gl.active_texture(WebGl2RenderingContext::TEXTURE1);
+            self.gl
+                .bind_texture(WebGl2RenderingContext::TEXTURE_2D, self.grad_tex.as_ref());
+            self.gl.active_texture(WebGl2RenderingContext::TEXTURE0);
+            let ib = self.ibuf.clone().ok_or_else(|| jstr("no ibuf"))?;
+            let pb = self.pbuf.clone().ok_or_else(|| jstr("no pbuf"))?;
+            let vp_f = (vp_px.0.max(1) as f32, vp_px.1.max(1) as f32);
+            let half_f = (
+                self.half_size.0.max(1) as f32,
+                self.half_size.1.max(1) as f32,
+            );
+            let qtr_f = (
+                self.quarter_size.0.max(1) as f32,
+                self.quarter_size.1.max(1) as f32,
+            );
+
+            for chunk in chunk_scene_for_uniform_transforms(compiled, MAX_GPU_TRANSFORMS) {
+                let xf = pack_webgl2_transforms(&chunk.transforms);
+                let i_bytes = instances_to_bytes(&chunk.instances);
+                if !i_bytes.is_empty() {
+                    self.gl
+                        .bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&ib));
+                    self.gl.buffer_data_with_u8_array(
+                        WebGl2RenderingContext::ARRAY_BUFFER,
+                        &i_bytes,
+                        WebGl2RenderingContext::STREAM_DRAW,
+                    );
+                }
+                let p_bytes = path_vertices_to_bytes(&chunk.path_vertices);
+                if !p_bytes.is_empty() {
+                    self.gl
+                        .bind_buffer(WebGl2RenderingContext::ARRAY_BUFFER, Some(&pb));
+                    self.gl.buffer_data_with_u8_array(
+                        WebGl2RenderingContext::ARRAY_BUFFER,
+                        &p_bytes,
+                        WebGl2RenderingContext::STREAM_DRAW,
+                    );
+                }
+                for batch in chunk.batches {
+                    match batch {
+                        DrawBatch::NextAtlasPage { page_index } => {
+                            self.clear_atlas()?;
+                            if let Some(pg) = compiled.atlas_pages.get(page_index as usize) {
+                                self.upload_atlas(&pg.uploads)?;
                             }
-                        };
-                        self.gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, t);
-                        self.bind_quad_base(&ib, start);
-                        self.gl.draw_arrays_instanced(
-                            WebGl2RenderingContext::TRIANGLES,
-                            0,
-                            6,
-                            count as i32,
-                        );
-                    }
-                    DrawBatch::PathStencilFill {
-                        vert_start,
-                        vert_count,
-                        cover_instance_idx,
-                    } => {
-                        self.gl.enable(WebGl2RenderingContext::STENCIL_TEST);
-                        self.gl.color_mask(false, false, false, false);
-                        self.gl
-                            .stencil_func(WebGl2RenderingContext::ALWAYS, 0, 0xFF);
-                        self.gl.stencil_op_separate(
-                            WebGl2RenderingContext::FRONT,
-                            WebGl2RenderingContext::KEEP,
-                            WebGl2RenderingContext::KEEP,
-                            WebGl2RenderingContext::INCR_WRAP,
-                        );
-                        self.gl.stencil_op_separate(
-                            WebGl2RenderingContext::BACK,
-                            WebGl2RenderingContext::KEEP,
-                            WebGl2RenderingContext::KEEP,
-                            WebGl2RenderingContext::DECR_WRAP,
-                        );
-                        self.gl.use_program(self.pprog.as_ref());
-                        self.gl
-                            .uniform2f(self.upv.as_ref(), logical_vp.0, logical_vp.1);
-                        self.gl.uniform4fv_with_f32_array(self.upx.as_ref(), &xf);
-                        self.gl.bind_vertex_array(self.pvao.as_ref());
-                        self.gl.draw_arrays(
-                            WebGl2RenderingContext::TRIANGLES,
-                            vert_start as i32,
-                            vert_count as i32,
-                        );
+                        }
+                        DrawBatch::Quads {
+                            start,
+                            count,
+                            texture,
+                        } => {
+                            self.gl.disable(WebGl2RenderingContext::STENCIL_TEST);
+                            self.gl.color_mask(true, true, true, true);
+                            self.use_quad(logical_vp, &xf);
+                            let t = match texture {
+                                BatchTexture::None => self.dummy_tex.as_ref(),
+                                BatchTexture::Atlas => self.atlas_tex.as_ref(),
+                                BatchTexture::Image(k) => self
+                                    .images
+                                    .get(WebImageKey(k))
+                                    .or_else(|| {
+                                        transients.iter().find(|(tk, _)| *tk == k).map(|(_, t)| t)
+                                    })
+                                    .or(self.dummy_tex.as_ref()),
+                            };
+                            self.gl.bind_texture(WebGl2RenderingContext::TEXTURE_2D, t);
+                            self.bind_quad_base(&ib, start);
+                            self.gl.draw_arrays_instanced(
+                                WebGl2RenderingContext::TRIANGLES,
+                                0,
+                                6,
+                                count as i32,
+                            );
+                        }
+                        DrawBatch::PathStencilFill {
+                            vert_start,
+                            vert_count,
+                            cover_instance_idx,
+                        } => {
+                            self.gl.enable(WebGl2RenderingContext::STENCIL_TEST);
+                            self.gl.color_mask(false, false, false, false);
+                            self.gl
+                                .stencil_func(WebGl2RenderingContext::ALWAYS, 0, 0xFF);
+                            self.gl.stencil_op_separate(
+                                WebGl2RenderingContext::FRONT,
+                                WebGl2RenderingContext::KEEP,
+                                WebGl2RenderingContext::KEEP,
+                                WebGl2RenderingContext::INCR_WRAP,
+                            );
+                            self.gl.stencil_op_separate(
+                                WebGl2RenderingContext::BACK,
+                                WebGl2RenderingContext::KEEP,
+                                WebGl2RenderingContext::KEEP,
+                                WebGl2RenderingContext::DECR_WRAP,
+                            );
+                            self.gl.use_program(self.pprog.as_ref());
+                            self.gl
+                                .uniform2f(self.upv.as_ref(), logical_vp.0, logical_vp.1);
+                            self.gl.uniform4fv_with_f32_array(self.upx.as_ref(), &xf);
+                            self.gl.bind_vertex_array(self.pvao.as_ref());
+                            self.gl.draw_arrays(
+                                WebGl2RenderingContext::TRIANGLES,
+                                vert_start as i32,
+                                vert_count as i32,
+                            );
 
-                        self.gl.color_mask(true, true, true, true);
-                        self.gl
-                            .stencil_func(WebGl2RenderingContext::NOTEQUAL, 0, 0xFF);
-                        self.gl.stencil_op(
-                            WebGl2RenderingContext::ZERO,
-                            WebGl2RenderingContext::ZERO,
-                            WebGl2RenderingContext::ZERO,
-                        );
-                        self.use_quad(logical_vp, &xf);
-                        self.gl.bind_texture(
-                            WebGl2RenderingContext::TEXTURE_2D,
-                            self.dummy_tex.as_ref(),
-                        );
-                        self.bind_quad_base(&ib, cover_instance_idx);
-                        self.gl
-                            .draw_arrays_instanced(WebGl2RenderingContext::TRIANGLES, 0, 6, 1);
-                        self.gl.disable(WebGl2RenderingContext::STENCIL_TEST);
+                            self.gl.color_mask(true, true, true, true);
+                            self.gl
+                                .stencil_func(WebGl2RenderingContext::NOTEQUAL, 0, 0xFF);
+                            self.gl.stencil_op(
+                                WebGl2RenderingContext::ZERO,
+                                WebGl2RenderingContext::ZERO,
+                                WebGl2RenderingContext::ZERO,
+                            );
+                            self.use_quad(logical_vp, &xf);
+                            self.gl.bind_texture(
+                                WebGl2RenderingContext::TEXTURE_2D,
+                                self.dummy_tex.as_ref(),
+                            );
+                            self.bind_quad_base(&ib, cover_instance_idx);
+                            self.gl.draw_arrays_instanced(
+                                WebGl2RenderingContext::TRIANGLES,
+                                0,
+                                6,
+                                1,
+                            );
+                            self.gl.disable(WebGl2RenderingContext::STENCIL_TEST);
+                        }
+                        DrawBatch::BackdropBlur {
+                            blur_index,
+                            cover_instance_idx,
+                        } => {
+                            let bi = blur_index as usize;
+                            if !active_blurs.get(bi).copied().unwrap_or(true) {
+                                continue;
+                            }
+                            if !self.caps.supports_kawase_blur {
+                                continue;
+                            }
+                            let sigma = compiled
+                                .backdrop_blurs
+                                .get(bi)
+                                .map_or(0.0, |op| op.sigma * dpr);
+                            let (iters, offset_px) = compact_kawase_params(sigma);
+                            self.run_kawase_gl(
+                                self.blur_half_fbo.as_ref(),
+                                self.half_size,
+                                self.kprog_down.as_ref(),
+                                self.scene_tex.as_ref(),
+                                self.ukd_tex.as_ref(),
+                                self.ukd_off.as_ref(),
+                                Some((offset_px / vp_f.0, offset_px / vp_f.1)),
+                            );
+                            for _ in 0..iters {
+                                self.run_kawase_gl(
+                                    self.blur_quarter_fbo.as_ref(),
+                                    self.quarter_size,
+                                    self.kprog_down.as_ref(),
+                                    self.blur_half_tex.as_ref(),
+                                    self.ukd_tex.as_ref(),
+                                    self.ukd_off.as_ref(),
+                                    Some((offset_px / half_f.0, offset_px / half_f.1)),
+                                );
+                                self.run_kawase_gl(
+                                    self.blur_half_fbo.as_ref(),
+                                    self.half_size,
+                                    self.kprog_up.as_ref(),
+                                    self.blur_quarter_tex.as_ref(),
+                                    self.uku_tex.as_ref(),
+                                    self.uku_off.as_ref(),
+                                    Some((offset_px / qtr_f.0, offset_px / qtr_f.1)),
+                                );
+                            }
+                            self.gl.bind_framebuffer(
+                                WebGl2RenderingContext::FRAMEBUFFER,
+                                self.scene_fbo.as_ref(),
+                            );
+                            self.gl.viewport(0, 0, vp_px.0 as i32, vp_px.1 as i32);
+                            self.gl.enable(WebGl2RenderingContext::BLEND);
+                            self.gl.blend_func(
+                                WebGl2RenderingContext::ONE,
+                                WebGl2RenderingContext::ONE_MINUS_SRC_ALPHA,
+                            );
+                            self.apply_scissor_gl(active_scissor, vp_px.1);
+                            self.gl.active_texture(WebGl2RenderingContext::TEXTURE1);
+                            self.gl.bind_texture(
+                                WebGl2RenderingContext::TEXTURE_2D,
+                                self.grad_tex.as_ref(),
+                            );
+                            self.gl.active_texture(WebGl2RenderingContext::TEXTURE0);
+                            self.use_quad(logical_vp, &xf);
+                            self.gl.bind_texture(
+                                WebGl2RenderingContext::TEXTURE_2D,
+                                self.blur_half_tex.as_ref(),
+                            );
+                            self.bind_quad_base(&ib, cover_instance_idx);
+                            self.gl.draw_arrays_instanced(
+                                WebGl2RenderingContext::TRIANGLES,
+                                0,
+                                6,
+                                1,
+                            );
+                        }
                     }
                 }
             }
+
+            // Full-frame copy blit from persistent `scene_tex` to default framebuffer.
+            self.run_kawase_gl(
+                None,
+                vp_px,
+                self.kprog_copy.as_ref(),
+                self.scene_tex.as_ref(),
+                self.ukc_tex.as_ref(),
+                None,
+                None,
+            );
+            if active_scissor.is_some() {
+                counters.dirty_rects_honored =
+                    counters.dirty_rects_honored.saturating_add(honored_rects);
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: u32::try_from(honored_rects).unwrap_or(u32::MAX),
+                })
+            } else {
+                Ok(PresentOutcome::PresentedFull)
+            }
+        })();
+        for (_, t) in transients {
+            self.gl.delete_texture(Some(&t));
         }
-        Ok((PresentOutcome::PresentedFull, did))
+        self.scene_warm = res.is_ok();
+        Ok((res?, did))
     }
 
     fn present_cpu(
@@ -2167,11 +3311,10 @@ impl WebGl2Presenter {
         damage: &[Rect],
         restored: u32,
     ) -> Result<(PresentOutcome, bool), JsValue> {
-        let mut did = false;
-        if self.restored != restored || self.qprog.is_none() {
-            self.rebuild(restored)?;
-            did = true;
-        }
+        let did = self.ensure_ready(restored, (pixels.width.max(1), pixels.height.max(1)))?;
+        self.gl
+            .bind_framebuffer(WebGl2RenderingContext::FRAMEBUFFER, None);
+        self.gl.disable(WebGl2RenderingContext::SCISSOR_TEST);
         let full = self.cpu_size != (pixels.width, pixels.height) || damage.is_empty();
         self.gl.active_texture(WebGl2RenderingContext::TEXTURE0);
         self.gl
@@ -2335,6 +3478,7 @@ impl GlyphAtlasLookup for TargetGlyphAtlas<'_> {
         if let Some(&(ep, e)) = self.map.get(&key)
             && ep == *self.page_epoch
         {
+            self.packer.touch_slot(e.x, e.y);
             counters.glyph_atlas_hits = counters.glyph_atlas_hits.saturating_add(1);
             return Ok(if e.width == 0 || e.height == 0 {
                 AtlasLookupResult::Empty
@@ -2374,19 +3518,50 @@ impl GlyphAtlasLookup for TargetGlyphAtlas<'_> {
             return Ok(AtlasLookupResult::Empty);
         }
         let mut reset = false;
-        let (x, y) = match self.packer.alloc(cell.width, cell.height) {
-            Some(p) => p,
-            None => {
-                self.packer.reset();
+        let mut upload_w = cell.width;
+        let mut upload_h = cell.height;
+        let mut upload_rgba = cell.rgba;
+        let (x, y) = match self.packer.alloc_or_evict_lru(cell.width, cell.height) {
+            Some(AtlasAllocResult::Fresh { x, y }) => (x, y),
+            Some(AtlasAllocResult::Reused {
+                x,
+                y,
+                prev_w,
+                prev_h,
+            }) => {
+                // Evict stale occupant at `(x, y)` without an extra reverse `BTreeMap` (`ADR-026`).
+                self.map.retain(|_, &mut (ep, ref e)| {
+                    !(ep == *self.page_epoch && e.x == x && e.y == y)
+                });
+                if cell.width < prev_w || cell.height < prev_h {
+                    upload_w = cell.width.max(prev_w);
+                    upload_h = cell.height.max(prev_h);
+                    let mut padded = vec![0u8; usize::from(upload_w) * usize::from(upload_h) * 4];
+                    let src_row = usize::from(cell.width) * 4;
+                    let dst_row = usize::from(upload_w) * 4;
+                    for row in 0..usize::from(cell.height) {
+                        let s0 = row * src_row;
+                        let d0 = row * dst_row;
+                        if s0 + src_row <= upload_rgba.len() && d0 + src_row <= padded.len() {
+                            padded[d0..d0 + src_row]
+                                .copy_from_slice(&upload_rgba[s0..s0 + src_row]);
+                        }
+                    }
+                    upload_rgba = padded;
+                }
+                (x, y)
+            }
+            Some(AtlasAllocResult::ResetAndFresh { x, y }) => {
                 self.map.clear();
                 *self.page_epoch = self.page_epoch.saturating_add(1);
                 counters.glyph_atlas_evictions = counters.glyph_atlas_evictions.saturating_add(1);
                 reset = true;
-                self.packer.alloc(cell.width, cell.height).ok_or_else(|| {
-                    FormaError::InvalidOperation {
-                        reason: String::from("glyph exceeds atlas"),
-                    }
-                })?
+                (x, y)
+            }
+            None => {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from("glyph exceeds atlas"),
+                });
             }
         };
         let entry = AtlasGlyphEntry {
@@ -2403,9 +3578,9 @@ impl GlyphAtlasLookup for TargetGlyphAtlas<'_> {
         let upload = GlyphAtlasUpload {
             x,
             y,
-            width: cell.width,
-            height: cell.height,
-            rgba: cell.rgba,
+            width: upload_w,
+            height: upload_h,
+            rgba: upload_rgba,
         };
         Ok(if reset {
             AtlasLookupResult::ResetAndMiss { entry, upload }
@@ -2451,6 +3626,8 @@ pub struct WebGpuCanvasTarget {
     #[cfg(feature = "cpu")]
     atlas_page_epoch: u32,
     #[cfg(feature = "cpu")]
+    atlas_frame_seq: u64,
+    #[cfg(feature = "cpu")]
     atlas_dirty_clear: bool,
 }
 
@@ -2487,6 +3664,8 @@ impl WebGpuCanvasTarget {
             glyph_map: BTreeMap::new(),
             #[cfg(feature = "cpu")]
             atlas_page_epoch: 0,
+            #[cfg(feature = "cpu")]
+            atlas_frame_seq: 0,
             #[cfg(feature = "cpu")]
             atlas_dirty_clear: true,
         })
@@ -2722,11 +3901,11 @@ impl PresentTarget for WebGpuCanvasTarget {
                 scene,
                 viewport,
                 scale_factor,
-                ..
+                damage,
             } => {
                 #[cfg(not(feature = "cpu"))]
                 {
-                    let _ = (scene, viewport, scale_factor);
+                    let _ = (scene, viewport, scale_factor, damage);
                     Err(cap_err("cpu feature required"))
                 }
                 #[cfg(feature = "cpu")]
@@ -2744,11 +3923,19 @@ impl PresentTarget for WebGpuCanvasTarget {
                     )?;
                     self.window = Some(window);
                     let rc = self.context_restored_count();
-                    if let WebCanvasBackendImpl::WebGl2(p) = &self.backend_impl
-                        && p.restored != rc
-                    {
+                    let (caps, gl_rebuilt) = match &mut self.backend_impl {
+                        WebCanvasBackendImpl::WebGpu(p) => (p.caps, false),
+                        WebCanvasBackendImpl::WebGl2(p) => {
+                            let did = p.ensure_ready(rc, vp_px).map_err(js_err)?;
+                            (p.caps, did)
+                        }
+                        _ => return Err(cap_err("SceneDirect unavailable")),
+                    };
+                    if gl_rebuilt {
                         self.invalidate_atlas();
                     }
+                    self.atlas_frame_seq = self.atlas_frame_seq.saturating_add(1);
+                    self.glyph_packer.begin_frame(self.atlas_frame_seq);
                     let mut atlas = TargetGlyphAtlas {
                         rasterizer: &mut self.glyph_rasterizer,
                         packer: &mut self.glyph_packer,
@@ -2756,10 +3943,11 @@ impl PresentTarget for WebGpuCanvasTarget {
                         page_epoch: &mut self.atlas_page_epoch,
                         scale_factor,
                     };
-                    let compiled = compile_scene_frame(
+                    let compiled = compile_scene_frame_with_caps(
                         &scene,
                         vp_px,
                         scale_factor,
+                        caps,
                         &mut atlas,
                         &mut self.counters,
                     )?;
@@ -2772,6 +3960,7 @@ impl PresentTarget for WebGpuCanvasTarget {
                             vp_px,
                             scale_factor,
                             clear_first,
+                            &damage,
                             &mut self.counters,
                         ) {
                             Ok(o) => o,
@@ -2786,8 +3975,10 @@ impl PresentTarget for WebGpuCanvasTarget {
                                 &compiled,
                                 lvp,
                                 vp_px,
+                                scale_factor,
                                 rc,
                                 clear_first,
+                                &damage,
                                 &mut self.counters,
                             ) {
                                 Ok(pair) => pair,
