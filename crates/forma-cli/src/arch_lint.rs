@@ -173,16 +173,29 @@ pub fn run_arch_lint(workspace_root: &Path) -> Result<ArchLintReport, FormaError
                 &mut report.violations,
             )?;
         }
-        report.violations.sort_by(|a, b| {
-            (&a.crate_name, &a.rule, &a.file, a.line, &a.detail).cmp(&(
-                &b.crate_name,
-                &b.rule,
-                &b.file,
-                b.line,
-                &b.detail,
-            ))
-        });
     }
+    let lsan_supp = canon.join("scripts/lsan-gpu.supp");
+    if let Err(errs) = check_lsan_supp_breadth(&lsan_supp) {
+        for detail in errs {
+            push_v(
+                &mut report.violations,
+                "workspace",
+                "lsan-supp-breadth",
+                detail,
+                "scripts/lsan-gpu.supp",
+                0,
+            );
+        }
+    }
+    report.violations.sort_by(|a, b| {
+        (&a.crate_name, &a.rule, &a.file, a.line, &a.detail).cmp(&(
+            &b.crate_name,
+            &b.rule,
+            &b.file,
+            b.line,
+            &b.detail,
+        ))
+    });
     Ok(report)
 }
 
@@ -461,6 +474,20 @@ fn lint_metadata_json_inner(
             }
         }
     }
+    let mut safety_violations = Vec::new();
+    check_safety_comments(&canon, &mut safety_violations);
+    for msg in safety_violations {
+        let (file, line, detail) = parse_safety_violation(&msg);
+        let crate_name = file.split('/').nth(1).unwrap_or("workspace");
+        push_v(
+            &mut violations,
+            crate_name,
+            "missing-safety-comment",
+            detail.to_owned(),
+            file,
+            line,
+        );
+    }
     violations.sort_by(|a, b| {
         (&a.crate_name, &a.rule, &a.file, a.line, &a.detail).cmp(&(
             &b.crate_name,
@@ -548,6 +575,211 @@ fn is_ffi_raw_exempt(rel: &str) -> bool {
     (rel.starts_with("crates/forma-platform/src/") && rel.ends_with("/ffi.rs"))
         || rel.starts_with("examples/android-e2e/src/")
         || rel == "bindings/forma-ohos-napi/src/capi.rs"
+}
+
+/// Directories scanned for mandatory `// SAFETY:` annotations (`SPEC-V6-01-R5`).
+const SAFETY_SCAN_DIRS: &[&str] = &["crates", "bindings", "packages", "examples"];
+
+/// Maximum upward line lookback from an `unsafe` keyword line (inclusive: `[ln-4..=ln]`).
+const SAFETY_LOOKBACK: usize = 4;
+
+/// Minimum pattern length after `leak:` to block short generic prefixes (`lib`, `so`, `libc`).
+const LSAN_MIN_PATTERN_LEN: usize = 5;
+
+/// Marks 0-based line entries where `SAFETY:` appears at a word boundary inside `comment`
+/// followed by non-empty justification text (after stripping nested trailing `*/`).
+fn mark_safety_lines(comment: &str, start_line: usize, safety_lines: &mut [bool]) {
+    const MARKER: &str = "SAFETY:";
+    for (offset, raw_line) in comment.split('\n').enumerate() {
+        let bytes = raw_line.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = raw_line[search_from..].find(MARKER) {
+            let pos = search_from + rel_pos;
+            let word_start =
+                pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+            if word_start {
+                let mut reason = raw_line[pos + MARKER.len()..].trim();
+                while let Some(s) = reason.strip_suffix("*/") {
+                    reason = s.trim();
+                }
+                if !reason.is_empty()
+                    && let Some(slot) = safety_lines.get_mut(start_line + offset)
+                {
+                    *slot = true;
+                }
+            }
+            search_from = pos + MARKER.len();
+        }
+    }
+}
+
+/// Scans `crates/`, `bindings/`, `packages/`, and `examples/` production Rust code (without
+/// exempting `is_unsafe_exempt`) for `unsafe {`, multiline `unsafe\n{`, `unsafe /*...*/ {`,
+/// `unsafe fn`, and `unsafe impl` missing a non-empty `SAFETY:` comment within 4 lines above.
+fn check_safety_comments(root: &Path, violations: &mut Vec<String>) {
+    for dir_name in SAFETY_SCAN_DIRS {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(dir_name), &mut files);
+        files.sort();
+        for path in files {
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                scan_file_safety_comments(&rel_path(root, &path), &src, violations);
+            }
+        }
+    }
+}
+
+/// Scans a single source file (skipping `#[cfg(test)]` items) for missing `// SAFETY:` comments.
+fn scan_file_safety_comments(rel: &str, src: &str, violations: &mut Vec<String>) {
+    let (stripped, safety_lines) = strip_comments_and_strings_with_safety(src);
+    let mut in_test = Vec::new();
+    let (mut pending_test, mut test_depth, mut depth) = (false, None::<usize>, 0usize);
+    for line in stripped.split('\n') {
+        let t = line.trim();
+        if test_depth.is_none() && t.contains("#[cfg(test)]") {
+            pending_test = true;
+        }
+        in_test.push(test_depth.is_some() || pending_test);
+        let (opens, closes) = (line.matches('{').count(), line.matches('}').count());
+        if pending_test && opens > 0 && test_depth.is_none() {
+            test_depth = Some(depth);
+            pending_test = false;
+        }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if test_depth.is_some_and(|d| depth <= d) {
+            test_depth = None;
+        }
+        if pending_test && t.ends_with(';') {
+            pending_test = false;
+        }
+    }
+
+    let b = stripped.as_bytes();
+    let (mut i, mut line) = (0usize, 1usize);
+    while i < b.len() {
+        skip_ws(b, &mut i, &mut line);
+        if i >= b.len() {
+            break;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let (start, tok_line) = (i, line);
+            let tok = read_ident(b, &mut i);
+            let is_raw_ident = start >= 2 && b[start - 1] == b'#' && b[start - 2] == b'r';
+            if !is_raw_ident && tok == b"unsafe" {
+                let (mut j, mut j_line) = (i, line);
+                skip_ws(b, &mut j, &mut j_line);
+                let kind = if b.get(j) == Some(&b'{') {
+                    Some("unsafe {")
+                } else if b
+                    .get(j)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
+                    match read_ident(b, &mut j) {
+                        b"fn" => Some("unsafe fn"),
+                        b"impl" => Some("unsafe impl"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(kind) = kind
+                    && !in_test
+                        .get(tok_line.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    let idx = tok_line.saturating_sub(1);
+                    let has_safety = (idx.saturating_sub(SAFETY_LOOKBACK)..=idx)
+                        .any(|k| safety_lines.get(k).copied().unwrap_or(false));
+                    if !has_safety {
+                        violations.push(format!(
+                            "{rel}:{tok_line}: missing // SAFETY: comment within {SAFETY_LOOKBACK} lines of `{kind}`"
+                        ));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Parses `"{rel}:{line}: {detail}"` emitted by `check_safety_comments` without panicking.
+fn parse_safety_violation(msg: &str) -> (&str, usize, &str) {
+    let Some((prefix, detail)) = msg.split_once(": ") else {
+        return ("", 0, msg);
+    };
+    let Some((file, line_str)) = prefix.rsplit_once(':') else {
+        return (prefix, 0, detail);
+    };
+    let line = line_str.parse::<usize>().unwrap_or(0);
+    (file, line, detail)
+}
+
+/// Rejects missing, empty, non-`leak:`, short, wildcard/regex, malformed, or crate-matching
+/// rules inside `scripts/lsan-gpu.supp` (`SPEC-V6-01-R4`).
+fn check_lsan_supp_breadth(path: &Path) -> Result<(), Vec<String>> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| vec![format!("failed to read {}: {e}", path.display())])?;
+    let mut errors = Vec::new();
+    let mut rule_count = 0usize;
+    for (idx, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        rule_count += 1;
+        let line_no = idx + 1;
+        let Some(pat) = t.strip_prefix("leak:") else {
+            errors.push(format!(
+                "line {line_no}: rule `{t}` does not start with `leak:`"
+            ));
+            continue;
+        };
+        if let Err(reason) = is_valid_lsan_pattern(pat) {
+            errors.push(format!("line {line_no}: {reason}"));
+        }
+    }
+    if rule_count == 0 {
+        errors.push(format!("{} has no leak rules", path.display()));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validates a single pattern suffix after `leak:`.
+fn is_valid_lsan_pattern(pat: &str) -> Result<(), String> {
+    if pat.is_empty() {
+        return Err("empty leak pattern".into());
+    }
+    if pat.len() < LSAN_MIN_PATTERN_LEN {
+        return Err(format!(
+            "pattern `{pat}` shorter than {LSAN_MIN_PATTERN_LEN} chars"
+        ));
+    }
+    let lower = pat.to_ascii_lowercase();
+    for forbidden in ["forma", "vello", "wgpu"] {
+        if lower.contains(forbidden) {
+            return Err(format!(
+                "pattern `{pat}` matches forbidden crate prefix `{forbidden}`"
+            ));
+        }
+    }
+    let valid_chars = pat.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    });
+    if !valid_chars {
+        return Err(format!(
+            "pattern `{pat}` contains disallowed wildcard, regex, whitespace, or dot sequence"
+        ));
+    }
+    Ok(())
 }
 
 struct PubItemState {
@@ -1151,8 +1383,16 @@ fn raw_string_start(b: &[u8], i: usize) -> Option<(usize, usize)> {
 }
 
 fn strip_comments_and_strings(src: &str) -> String {
+    strip_comments_and_strings_with_safety(src).0
+}
+
+/// Single-pass comment/string stripper that also flags 0-based lines containing a non-empty
+/// `SAFETY:` directive inside a real `//` line comment or `/* ... */` block comment.
+fn strip_comments_and_strings_with_safety(src: &str) -> (String, Vec<bool>) {
     let (b, mut out, mut i, mut blk) =
         (src.as_bytes(), String::with_capacity(src.len()), 0, 0usize);
+    let mut safety_lines = vec![false; src.split('\n').count()];
+    let (mut cur_line, mut blk_start, mut blk_start_line) = (0usize, 0usize, 0usize);
     let push_ws = |out: &mut String, ch: u8| out.push(if ch == b'\n' { '\n' } else { ' ' });
     let is_ident = |ch: u8| ch.is_ascii_alphanumeric() || ch == b'_';
     while i < b.len() {
@@ -1166,17 +1406,27 @@ fn strip_comments_and_strings(src: &str) -> String {
                 blk -= 1;
                 out.push_str("  ");
                 i += 2;
+                if blk == 0 {
+                    mark_safety_lines(&src[blk_start..i], blk_start_line, &mut safety_lines);
+                }
             } else {
+                if b[i] == b'\n' {
+                    cur_line += 1;
+                }
                 push_ws(&mut out, b[i]);
                 i += 1;
             }
         } else if (b[i], next) == (b'/', Some(b'/')) {
+            let start = i;
             while i < b.len() && b[i] != b'\n' {
                 out.push(' ');
                 i += 1;
             }
+            mark_safety_lines(&src[start..i], cur_line, &mut safety_lines);
         } else if (b[i], next) == (b'/', Some(b'*')) {
             blk = 1;
+            blk_start = i;
+            blk_start_line = cur_line;
             out.push_str("  ");
             i += 2;
         } else if let Some((prefix_len, hashes)) = raw_string_start(b, i) {
@@ -1197,6 +1447,9 @@ fn strip_comments_and_strings(src: &str) -> String {
                     i += 1 + hashes;
                     break;
                 }
+                if ch == b'\n' {
+                    cur_line += 1;
+                }
                 push_ws(&mut out, ch);
                 i += 1;
             }
@@ -1215,12 +1468,18 @@ fn strip_comments_and_strings(src: &str) -> String {
             i += prefix_len;
             while i < b.len() {
                 if b[i] == b'\\' && i + 1 < b.len() {
+                    if b[i + 1] == b'\n' {
+                        cur_line += 1;
+                    }
                     out.push(' ');
                     push_ws(&mut out, b[i + 1]);
                     i += 2;
                     continue;
                 }
                 let ch = b[i];
+                if ch == b'\n' {
+                    cur_line += 1;
+                }
                 push_ws(&mut out, ch);
                 i += 1;
                 if ch == b'"' {
@@ -1232,15 +1491,24 @@ fn strip_comments_and_strings(src: &str) -> String {
                 || (b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'')))
         {
             let n = if b.get(i + 1) == Some(&b'\\') { 4 } else { 3 };
+            if let Some(slice) = b.get(i..i + n) {
+                cur_line += slice.iter().filter(|&&c| c == b'\n').count();
+            }
             out.push_str(&" ".repeat(n));
             i += n;
         } else {
             let ch = src[i..].chars().next().unwrap_or(' ');
+            if ch == '\n' {
+                cur_line += 1;
+            }
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    out
+    if blk > 0 {
+        mark_safety_lines(&src[blk_start..i], blk_start_line, &mut safety_lines);
+    }
+    (out, safety_lines)
 }
 
 fn rel_path(root: &Path, path: &Path) -> String {
@@ -1475,13 +1743,27 @@ mod tests {
         .unwrap();
         let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
         let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
-        assert_eq!(report.violations.len(), 2, "{:#?}", report.violations);
-        assert!(
+        assert_eq!(
             report
                 .violations
                 .iter()
-                .all(|v| v.rule == "unsafe-forbidden")
+                .filter(|v| v.rule == "unsafe-forbidden")
+                .count(),
+            2,
+            "{:#?}",
+            report.violations
         );
+        assert_eq!(
+            report
+                .violations
+                .iter()
+                .filter(|v| v.rule == "missing-safety-comment")
+                .count(),
+            1,
+            "{:#?}",
+            report.violations
+        );
+        assert_eq!(report.violations.len(), 3, "{:#?}", report.violations);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1876,5 +2158,155 @@ mod tests {
         assert!(unreg.iter().any(|d| d.contains("`outside-dep`")));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn arch_lint_rejects_missing_safety_in_exempt_outer_host() {
+        let root = temp_dir("safety-outer-host");
+        let host_dir = root.join("examples/android-e2e/src");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let host = host_dir.join("host.rs");
+        std::fs::write(
+            &host,
+            concat!(
+                "unsafe extern \"C\" { fn ext(); }\n",
+                "unsafe extern \"system\" fn jni() {}\n",
+                "#[cfg(test)] mod t { fn f() { unsafe { } } }\n",
+                "pub fn a() {\n",
+                "    let _ = \"// SAFETY: fake\";\n",
+                "    unsafe { }\n",
+                "    unsafe\n",
+                "    { }\n",
+                "}\n",
+                "unsafe fn helper() {}\n",
+            ),
+        )
+        .unwrap();
+        let mut violations = Vec::new();
+        check_safety_comments(&root, &mut violations);
+        assert_eq!(violations.len(), 3, "{violations:#?}");
+        assert!(
+            violations[0].starts_with("examples/android-e2e/src/host.rs:6:"),
+            "{violations:#?}"
+        );
+        assert!(
+            violations[1].starts_with("examples/android-e2e/src/host.rs:7:"),
+            "{violations:#?}"
+        );
+        assert!(
+            violations[2].starts_with("examples/android-e2e/src/host.rs:10:"),
+            "{violations:#?}"
+        );
+
+        std::fs::write(
+            &host,
+            concat!(
+                "pub fn ok() {\n",
+                "    // SAFETY: valid invariant\n",
+                "    unsafe { }\n",
+                "    // SAFETY: ok at distance 4\n",
+                "    let _x = 1;\n",
+                "    let _y = 2;\n",
+                "    let _z = 3;\n",
+                "    unsafe /* c */ { }\n",
+                "    /* outer /* SAFETY: nested ok */ */\n",
+                "    unsafe\n",
+                "    { }\n",
+                "}\n",
+                "// SAFETY: caller guarantees invariants.\n",
+                "unsafe fn helper() {}\n",
+                "// SAFETY: trait contract verified.\n",
+                "unsafe impl Send for S {}\n",
+                "struct S;\n",
+            ),
+        )
+        .unwrap();
+        violations.clear();
+        check_safety_comments(&root, &mut violations);
+        assert!(violations.is_empty(), "{violations:#?}");
+
+        std::fs::write(
+            &host,
+            concat!(
+                "pub fn bad_cases() {\n",
+                "    // SAFETY:   \n",
+                "    unsafe { }\n",
+                "    /* outer /* SAFETY: */ */\n",
+                "    unsafe { }\n",
+                "    // UNSAFETY: wrong prefix\n",
+                "    unsafe { }\n",
+                "    // SAFETY: too far above after escaped newline\n",
+                "    let _ = \"a\\\nb\";\n",
+                "    let _pad1 = 1;\n",
+                "    let _pad2 = 2;\n",
+                "    unsafe { }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        violations.clear();
+        check_safety_comments(&root, &mut violations);
+        assert_eq!(violations.len(), 4, "{violations:#?}");
+        assert!(
+            violations[0].starts_with("examples/android-e2e/src/host.rs:3:"),
+            "{violations:#?}"
+        );
+        assert!(
+            violations[1].starts_with("examples/android-e2e/src/host.rs:5:"),
+            "{violations:#?}"
+        );
+        assert!(
+            violations[2].starts_with("examples/android-e2e/src/host.rs:7:"),
+            "{violations:#?}"
+        );
+        assert!(
+            violations[3].starts_with("examples/android-e2e/src/host.rs:13:"),
+            "{violations:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_broad_lsan_supp_pattern() {
+        let root = temp_dir("lsan-supp-breadth");
+        let supp = root.join("lsan.supp");
+        let bad_cases = [
+            "leak:.+\n",
+            "leak:*\n",
+            "leak:lib.*\n",
+            "leak:lib.+\n",
+            "leak:lib?\n",
+            "leak:forma_*\n",
+            "leak:forma_render\n",
+            "leak:vello*\n",
+            "leak:vello_cpu\n",
+            "leak:wgpu*\n",
+            "leak:wgpu_hal\n",
+            "leak:lib\n",
+            "leak:\n",
+            "leak:.so\n",
+            "leak:lib..so\n",
+            "leak:libdrm # inline comment\n",
+            "called_from_lib:libvulkan.so\n",
+            "# comments only\n\n",
+            "",
+        ];
+        for body in bad_cases {
+            std::fs::write(&supp, body).unwrap();
+            assert!(
+                check_lsan_supp_breadth(&supp).is_err(),
+                "expected rejection for {body:?}"
+            );
+        }
+        assert!(check_lsan_supp_breadth(&root.join("missing.supp")).is_err());
+
+        std::fs::write(&supp, "leak:libvulkan.so\r\nleak:libdrm\r\n").unwrap();
+        assert_eq!(check_lsan_supp_breadth(&supp), Ok(()));
+
+        let repo_supp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/lsan-gpu.supp");
+        assert_eq!(check_lsan_supp_breadth(&repo_supp), Ok(()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

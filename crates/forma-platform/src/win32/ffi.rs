@@ -1167,6 +1167,7 @@ fn create_uia_provider(hwnd: isize) -> *mut UiaElementProvider {
     new_uia_provider_with_snapshot(snapshot)
 }
 
+// SAFETY: caller transfers one owned COM reference created by `new_uia_provider_with_snapshot`.
 unsafe fn release_uia_provider(provider: *mut UiaElementProvider) {
     // SAFETY: caller transfers one owned COM reference created by new_uia_provider_with_snapshot.
     unsafe {
@@ -1968,6 +1969,7 @@ fn read_hdrop_uris(handle: *mut core::ffi::c_void) -> Vec<String> {
     }
 }
 
+// SAFETY: caller passes a valid COM `IDataObject*` (or null, which returns `None`).
 unsafe fn query_data_object_hglobal(
     data_obj: *mut IDataObjectRaw,
     cf: u16,
@@ -2285,6 +2287,7 @@ const WM_FORMA_TRAY: u32 = WM_APP + 0x41;
 // Minimal RAII COM helpers (`IUnknown::Release` reuses Wave 44 `IUnknownVtbl` + `ComPtr`)
 // ---------------------------------------------------------------------------
 
+// SAFETY: caller transfers one owned COM interface reference whose first vtable slot is `IUnknownVtbl` (null ignored).
 unsafe fn release_com_raw(ptr: *mut core::ffi::c_void) {
     if ptr.is_null() {
         return;
@@ -3204,6 +3207,7 @@ static COMP_SINK_VTBL: ITfContextOwnerCompositionSinkVtbl = ITfContextOwnerCompo
 };
 
 /// Adjust a secondary `ITfContextOwnerCompositionSink*` back to the primary `FormaTextStore*`.
+// SAFETY: caller guarantees `this` points to the `lp_comp_sink_vtbl` field of a live `FormaTextStore`.
 unsafe fn text_store_from_comp_sink(this: *mut core::ffi::c_void) -> *mut FormaTextStore {
     let offset = core::mem::offset_of!(FormaTextStore, lp_comp_sink_vtbl);
     // SAFETY: caller guarantees `this` points to the `lp_comp_sink_vtbl` field of a live `FormaTextStore`.
@@ -5250,6 +5254,7 @@ fn current_modifiers(lparam: LPARAM) -> KeyModifiers {
     )
 }
 
+// SAFETY: caller runs on the window thread with a valid live `HWND` for IMM32 queries.
 unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
     // SAFETY: caller runs inside wnd_proc with a valid live HWND.
     let himc = unsafe { ImmGetContext(hwnd) };
@@ -5283,6 +5288,7 @@ unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
     result
 }
 
+// SAFETY: caller runs on the window thread with a valid live `HWND` for IMM32 updates.
 unsafe fn apply_ime_window_position(hwnd: HWND) {
     let Some((x, y)) = UI
         .with(|ui| {
@@ -5324,6 +5330,7 @@ unsafe fn apply_ime_window_position(hwnd: HWND) {
 /// # Safety
 /// Windows requires `wparam == 0` on `WM_SETTINGCHANGE` for a non-null `lparam` to point to a
 /// valid, readable, NUL-terminated UTF-16 string; the 64-unit cap bounds scanning.
+// SAFETY: caller enforces `wparam == 0` so non-null `lparam` points to a readable NUL-terminated UTF-16 string.
 unsafe fn read_setting_name(lparam: LPARAM) -> Option<String> {
     if lparam == 0 {
         return None;
@@ -7785,6 +7792,7 @@ pub fn init() -> Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let class_name = wide("FormaUIWin32Window");
+    // SAFETY: passing `null()` to `GetModuleHandleW` returns the current executable's module handle.
     let hinstance = unsafe { GetModuleHandleW(null()) };
     if hinstance.is_null() {
         return Err("GetModuleHandleW 失败".to_owned());
@@ -8147,6 +8155,7 @@ fn build_owner_only_sddl() -> Result<String, FormaError> {
         let _ = GetTokenInformation(token_guard.0, TokenUser, null_mut(), 0, &mut needed);
     }
     if needed == 0 {
+        // SAFETY: reads the calling thread's last-error code set by `GetTokenInformation` above.
         let err = unsafe { GetLastError() };
         return Err(FormaError::Platform {
             code: err,

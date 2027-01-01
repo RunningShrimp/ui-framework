@@ -1144,6 +1144,7 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
 /// # Safety
 /// 调用方须保证 `source` 含有的原生窗口/层句柄当前真实有效且未被销毁，并在本函数返回的
 /// `wgpu::Surface` 存活期间持续有效；重建时须先 drop 旧 `Surface` 再调用本函数。
+// SAFETY: caller guarantees `source`'s native handle outlives the returned `Surface` and prior surfaces are dropped.
 unsafe fn create_surface_checked(
     instance: &wgpu::Instance,
     source: GpuSurfaceSource,
@@ -1219,6 +1220,7 @@ fn build_gpu_stack_for_surface(
 ///
 /// # Safety
 /// 同 [`create_surface_checked`]：调用前须先 drop 旧 `Surface`，且 `source` 含有的原生句柄仍有效。
+// SAFETY: caller guarantees prior `Surface` is dropped and `source`'s native handle remains live.
 unsafe fn rebuild_gpu_resources(
     instance: &wgpu::Instance,
     source: GpuSurfaceSource,
@@ -1259,6 +1261,7 @@ impl GpuWindowBackend {
     /// # Errors
     /// 非当前平台支持的目标 / 指针无效 / 尺寸为 0 / adapter 或 device 请求失败 /
     /// renderer 创建失败 / surface 能力不支持 `Rgba8Unorm`/`Bgra8Unorm` 或无 alpha mode 时返回 `FormaError`。
+    // SAFETY: caller guarantees `source`'s native handle is live and dropped after `GpuWindowBackend`.
     pub unsafe fn attach(
         source: GpuSurfaceSource,
         width: u16,
@@ -1275,6 +1278,7 @@ impl GpuWindowBackend {
     ///
     /// # Errors
     /// Same error conditions as [`Self::attach`].
+    // SAFETY: caller guarantees `source`'s native handle is live and dropped after `GpuWindowBackend`.
     pub unsafe fn attach_with_config(
         source: GpuSurfaceSource,
         width: u16,

@@ -165,6 +165,7 @@ impl OwnedPixelBuffer {
 /// # Safety
 /// 调用方须保证非空指针指向有效的 `CALayer` 实例并在挂接期间存活。
 #[must_use]
+// SAFETY: caller guarantees any non-null `ptr` points to a live `CALayer` for the attach lifetime.
 pub unsafe fn layer_handle_from_raw(ptr: *mut c_void) -> Option<OpaqueLayerHandle> {
     OpaqueLayerHandle::from_raw_addr(ptr as usize)
 }
@@ -315,6 +316,7 @@ pub(crate) fn configure_metal_layer_color_space(
 }
 
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
+// SAFETY: returns a nullable `*const CFDictionary`; caller must null-check and call `CFRelease`.
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
     // SAFETY: `empty` is null-checked below (`empty.is_null()`); CFType callbacks retain it so
     // `CFRelease(empty)` won't leave dangling refs in `props`; `keys`/`values` live across
@@ -515,6 +517,7 @@ impl OwnedMetalTextureCache {
     /// # Safety
     /// `metal_device`, when non-null, must point to a valid Objective-C `MTLDevice` object
     /// alive for the duration of this call.
+    // SAFETY: caller guarantees non-null `metal_device` is a live `MTLDevice` for this call.
     pub(crate) unsafe fn create(metal_device: *mut c_void) -> Result<Self, FormaError> {
         if metal_device.is_null() {
             return Err(forma_runtime::capability_denied(
@@ -576,6 +579,7 @@ fn ensure_ios_webkit_loaded() -> bool {
 /// # Safety
 /// `obj`, when non-null, must point to a valid Objective-C object responding to `setHidden:`
 /// and must be called on the main thread when mutating UIKit/CALayer instances.
+// SAFETY: caller guarantees non-null `obj` responds to `setHidden:` on the main thread.
 pub(crate) unsafe fn objc_set_hidden(obj: *mut c_void, hidden: bool) -> bool {
     if obj.is_null() {
         return false;

@@ -111,6 +111,7 @@ impl NativeWindowGuard {
     /// # Safety
     /// If non-null, `raw` must hold a live reference from `ANativeWindow_fromSurface`
     /// that no other owner will release.
+    // SAFETY: caller transfers sole ownership of a live `ANativeWindow*` ref (or null); `Drop` calls `ANativeWindow_release`.
     unsafe fn new(raw: *mut ndk::ANativeWindow) -> Option<Self> {
         (!raw.is_null()).then_some(Self(raw))
     }
@@ -164,6 +165,7 @@ mod jni {
     /// # Safety
     /// `env` must be a valid JNI environment pointer for the current thread and `idx` must
     /// match the `JNINativeInterface` slot for the target signature.
+    // SAFETY: caller guarantees `env` is a live `JNIEnv*` for this thread and `idx` is a verified slot `< 233`.
     unsafe fn slot(env: *mut JNIEnv, idx: usize) -> Option<*const c_void> {
         if env.is_null() {
             return None;
@@ -178,8 +180,10 @@ mod jni {
         (!fp.is_null()).then_some(fp)
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for the current thread (null `env` is guarded in `slot`).
     unsafe fn exception_check(env: *mut JNIEnv) -> bool {
         type Fn = unsafe extern "system" fn(*mut JNIEnv) -> JBoolean;
+        // SAFETY: `env` is valid per `exception_check` contract; `IDX_EXCEPTION_CHECK` (228) is a verified slot `< 233`.
         let Some(fp) = (unsafe { slot(env, IDX_EXCEPTION_CHECK) }) else {
             return false;
         };
@@ -188,8 +192,10 @@ mod jni {
         unsafe { func(env) != 0 }
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for the current thread (null `env` is guarded in `slot`).
     unsafe fn exception_clear(env: *mut JNIEnv) {
         type Fn = unsafe extern "system" fn(*mut JNIEnv);
+        // SAFETY: `env` is valid per `exception_clear` contract; `IDX_EXCEPTION_CLEAR` (17) is a verified slot `< 233`.
         if let Some(fp) = unsafe { slot(env, IDX_EXCEPTION_CLEAR) } {
             // SAFETY: `IDX_EXCEPTION_CLEAR` matches `void (*ExceptionClear)(JNIEnv*)`.
             let func: Fn = unsafe { core::mem::transmute(fp) };
@@ -197,11 +203,13 @@ mod jni {
         }
     }
 
+    // SAFETY: `env` must be a valid `JNIEnv*` for this thread and non-null `obj` an unfreed local ref in this frame.
     unsafe fn delete_local_ref(env: *mut JNIEnv, obj: JObject) {
         if obj.is_null() {
             return;
         }
         type Fn = unsafe extern "system" fn(*mut JNIEnv, JObject);
+        // SAFETY: `env` is valid per `delete_local_ref` contract; `IDX_DELETE_LOCAL_REF` (23) is a verified slot `< 233`.
         if let Some(fp) = unsafe { slot(env, IDX_DELETE_LOCAL_REF) } {
             // SAFETY: `IDX_DELETE_LOCAL_REF` matches `void (*DeleteLocalRef)(JNIEnv*, jobject)`.
             let func: Fn = unsafe { core::mem::transmute(fp) };
@@ -215,6 +223,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `js` are valid JNI handles for the active call frame.
     pub unsafe fn read_jstring(env: *mut JNIEnv, js: JString) -> Option<String> {
         // SAFETY: caller guarantees `env` and `js` are valid JNI handles for this call frame.
         unsafe { read_jstring_with_limit(env, js, DEFAULT_MAX_JNI_UTF16_LEN) }
@@ -225,6 +234,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `js` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `js` are valid JNI handles for the active call frame.
     pub unsafe fn read_jstring_with_limit(
         env: *mut JNIEnv,
         js: JString,
@@ -238,6 +248,7 @@ mod jni {
             unsafe extern "system" fn(*mut JNIEnv, JString, *mut JBoolean) -> *const JChar;
         type ReleaseCharsFn = unsafe extern "system" fn(*mut JNIEnv, JString, *const JChar);
 
+        // SAFETY: `env` is valid for this thread; slots 164 (len), 165 (get), 166 (release) are verified `< 233`.
         let len_fp = unsafe { slot(env, IDX_GET_STRING_LENGTH)? };
         let get_fp = unsafe { slot(env, IDX_GET_STRING_CHARS)? };
         let rel_fp = unsafe { slot(env, IDX_RELEASE_STRING_CHARS)? };
@@ -247,6 +258,7 @@ mod jni {
         let get_chars: GetCharsFn = unsafe { core::mem::transmute(get_fp) };
         let release_chars: ReleaseCharsFn = unsafe { core::mem::transmute(rel_fp) };
 
+        // SAFETY: `env` and `js` are non-null valid JNI handles; `get_len` matches `GetStringLength` (slot 164).
         let len = unsafe { get_len(env, js) };
         if !(0..=max_utf16_len).contains(&len) {
             return None;
@@ -254,9 +266,12 @@ mod jni {
         if len == 0 {
             return Some(String::new());
         }
+        // SAFETY: `env` and `js` are non-null valid JNI handles, `len` is in `1..=max_utf16_len`, and `isCopy` may be null.
         let ptr = unsafe { get_chars(env, js, ptr::null_mut()) };
         if ptr.is_null() {
+            // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception immediately after `GetStringChars` returned null.
             if unsafe { exception_check(env) } {
+                // SAFETY: `env` is a valid `JNIEnv*` and `exception_check(env)` just returned true.
                 unsafe { exception_clear(env) };
             }
             return None;
@@ -274,6 +289,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` and non-null `arr` must be valid JNI handles for the active call frame.
+    // SAFETY: caller guarantees `env` and non-null `arr` are valid JNI handles for the active call frame.
     pub unsafe fn read_string_array(env: *mut JNIEnv, arr: JObjectArray) -> Option<Vec<String>> {
         if env.is_null() || arr.is_null() {
             return None;
@@ -336,6 +352,7 @@ mod jni {
     ///
     /// # Safety
     /// `env` must be a valid JNI environment pointer for the current thread.
+    // SAFETY: caller guarantees `env` is a valid `JNIEnv*` for the current thread.
     pub unsafe fn build_string_array(env: *mut JNIEnv, rows: &[String]) -> JObjectArray {
         type FindClassFn = unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> JClass;
         type NewArrayFn =
@@ -343,6 +360,7 @@ mod jni {
         type NewStringFn = unsafe extern "system" fn(*mut JNIEnv, *const JChar, JSize) -> JString;
         type SetElemFn = unsafe extern "system" fn(*mut JNIEnv, JObjectArray, JSize, JObject);
 
+        // SAFETY: `env` is valid for this thread (null guarded in `slot`); slots 6, 172, 163, 174 are verified `< 233`.
         let (Some(find_fp), Some(new_arr_fp), Some(new_str_fp), Some(set_elem_fp)) = (unsafe {
             (
                 slot(env, IDX_FIND_CLASS),
@@ -358,10 +376,14 @@ mod jni {
         let find_class: FindClassFn = unsafe { core::mem::transmute(find_fp) };
         let new_array: NewArrayFn = unsafe { core::mem::transmute(new_arr_fp) };
         let new_string: NewStringFn = unsafe { core::mem::transmute(new_str_fp) };
+        // SAFETY: slot 174 matches `void (*SetObjectArrayElement)(JNIEnv*, jobjectArray, jsize, jobject)`.
         let set_elem: SetElemFn = unsafe { core::mem::transmute(set_elem_fp) };
 
+        // SAFETY: `env` is valid, `c"java/lang/String"` is a static NUL-terminated descriptor, and `find_class` matches slot 6.
         let string_cls = unsafe { find_class(env, c"java/lang/String".as_ptr()) };
+        // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `FindClass`.
         if string_cls.is_null() || unsafe { exception_check(env) } {
+            // SAFETY: `env` is valid; clears any `FindClass` exception before releasing `string_cls` (null ignored).
             unsafe {
                 exception_clear(env);
                 delete_local_ref(env, string_cls);
@@ -369,12 +391,17 @@ mod jni {
             return ptr::null_mut();
         }
         let Ok(count) = JSize::try_from(rows.len()) else {
+            // SAFETY: `env` is valid and `string_cls` is a live non-null local `jclass` ref from `FindClass` in this frame.
             unsafe { delete_local_ref(env, string_cls) };
             return ptr::null_mut();
         };
+        // SAFETY: `env` is valid, `count >= 0`, `string_cls` is a live `jclass`, and null init zero-fills elements.
         let array = unsafe { new_array(env, count, string_cls, ptr::null_mut()) };
+        // SAFETY: `env` is valid and `string_cls` is a live local `jclass` ref no longer needed after `NewObjectArray`.
         unsafe { delete_local_ref(env, string_cls) };
+        // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `NewObjectArray`.
         if array.is_null() || unsafe { exception_check(env) } {
+            // SAFETY: `env` is valid; clears any `NewObjectArray` exception before releasing `array` (null ignored).
             unsafe {
                 exception_clear(env);
                 delete_local_ref(env, array);
@@ -389,14 +416,18 @@ mod jni {
             let Ok(jidx) = JSize::try_from(idx) else {
                 break;
             };
+            // SAFETY: `env` is valid and `utf16` outlives the call with `char_len >= 0` UTF-16 units (`NewString`, slot 163).
             let elem = unsafe { new_string(env, utf16.as_ptr(), char_len) };
+            // SAFETY: `env` is a valid `JNIEnv*`; checks pending exception raised by `NewString`.
             if elem.is_null() || unsafe { exception_check(env) } {
+                // SAFETY: `env` is valid; clears any `NewString` exception before releasing `elem` (null ignored).
                 unsafe {
                     exception_clear(env);
                     delete_local_ref(env, elem);
                 }
                 continue;
             }
+            // SAFETY: `env` is valid, `array` has length `count` with `0 <= jidx < count`, and `elem` is a live local `jstring` deleted unconditionally below.
             unsafe {
                 set_elem(env, array, jidx, elem);
                 if exception_check(env) {
@@ -575,6 +606,7 @@ fn catch_jni<R>(label: &'static std::ffi::CStr, fallback: R, f: impl FnOnce() ->
 ///
 /// # Safety
 /// `window` must guard a live `ANativeWindow*` for the duration of this call.
+// SAFETY: `window` must guard a live `ANativeWindow*` reference for the full duration of this call.
 unsafe fn bind_acquired_window(
     rt: &mut HostRuntime,
     window: &NativeWindowGuard,
@@ -582,6 +614,7 @@ unsafe fn bind_acquired_window(
     hint_height: u32,
 ) {
     let raw_window = window.as_ptr();
+    // SAFETY: `window: &NativeWindowGuard` keeps the `ANativeWindow*` alive for this call (and `window_handle_from_raw` rejects null).
     let handle = unsafe { window_handle_from_raw(raw_window.cast()) };
     match rt.lifecycle.on_init_window(handle) {
         LifecycleAction::BindWindow(_) => {
@@ -963,6 +996,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnSurfaceC
             e2e_log("e2e_fatal ANativeWindow_fromSurface returned null");
             return;
         };
+        // SAFETY: `window` is a live `NativeWindowGuard` acquired from `ANativeWindow_fromSurface` above and borrowed across this call.
         let _ = with_runtime(|rt| unsafe { bind_acquired_window(rt, &window, 0, 0) });
     });
 }
@@ -1268,6 +1302,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnTextInpu
     text: jni::JString,
 ) {
     catch_jni(c"e2e_panic nativeOnTextInput", (), || {
+        // SAFETY: `env` and `text` are active JNI parameters for `nativeOnTextInput` (`read_jstring_with_limit` null-checks both).
         let Some(value) = (unsafe { jni::read_jstring(env, text) }) else {
             return;
         };
@@ -1288,6 +1323,7 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeOnComposit
     text: jni::JString,
 ) {
     catch_jni(c"e2e_panic nativeOnComposition", (), || {
+        // SAFETY: `env` and `text` are active JNI parameters for `nativeOnComposition` (`read_jstring_with_limit` null-checks both).
         let value = unsafe { jni::read_jstring(env, text) }.unwrap_or_default();
         let _ = with_runtime(|rt| {
             let Some(host) = rt.host.as_mut() else {
@@ -1605,6 +1641,7 @@ fn flush_ime_events(host: &mut HostState) -> bool {
 /// an exact upper bound for valid 4 MiB clipboard strings before UTF-8 byte validation runs.
 const MAX_CLIPBOARD_JNI_UTF16_LEN: i32 = forma_kernel::MAX_CLIPBOARD_BYTES as i32;
 
+// SAFETY: `env` must be a valid `JNIEnv*` for this frame; each non-null `plain_text`, `html`, or `uris` must be a valid frame-local JNI handle.
 unsafe fn read_optional_clipboard_payload(
     env: *mut jni::JNIEnv,
     plain_text: jni::JString,

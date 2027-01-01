@@ -481,8 +481,11 @@ define_class!(
         }
     }
 
+    // SAFETY: `FormaContentView` is a `MainThreadOnly` `NSView` subclass implementing AppKit
+    // `NSTextInputClient` methods with exact Objective-C selector signatures on the main thread.
     unsafe impl NSTextInputClient for FormaContentView {
         #[unsafe(method(insertText:replacementRange:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid `NSString`/`NSAttributedString` object.
         unsafe fn insert_text_replacement_range(
             &self,
             string: &AnyObject,
@@ -493,6 +496,7 @@ define_class!(
         }
 
         #[unsafe(method(doCommandBySelector:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid Objective-C `Sel`.
         unsafe fn do_command_by_selector(&self, selector: Sel) {
             let name = selector.name().to_string_lossy();
             if let Some((key, modifiers)) = map_ime_selector_to_command(&name) {
@@ -505,6 +509,7 @@ define_class!(
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        // SAFETY: invoked by AppKit on the main thread with a valid `NSString`/`NSAttributedString` object.
         unsafe fn set_marked_text_selected_range_replacement_range(
             &self,
             string: &AnyObject,
@@ -536,6 +541,7 @@ define_class!(
         }
 
         #[unsafe(method(attributedSubstringForProposedRange:actualRange:))]
+        // SAFETY: invoked by AppKit on the main thread; non-null `actual_range` must be writable.
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
             _range: NSRange,
@@ -557,6 +563,7 @@ define_class!(
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        // SAFETY: invoked by AppKit on the main thread; non-null `actual_range` must be writable.
         unsafe fn first_rect_for_character_range_actual_range(
             &self,
             range: NSRange,
@@ -631,8 +638,11 @@ define_class!(
         }
     }
 
+    // SAFETY: `FormaContentView` inherits from `NSView`/`NSObject`, satisfying `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for FormaContentView {}
 
+    // SAFETY: `FormaContentView` is a `MainThreadOnly` `NSView` implementing `NSDraggingDestination`
+    // callbacks with exact AppKit selector signatures on the main thread.
     unsafe impl NSDraggingDestination for FormaContentView {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
@@ -1482,8 +1492,11 @@ define_class!(
     #[ivars = FormaDragSourceIvars]
     pub(crate) struct FormaDragSource;
 
+    // SAFETY: `FormaDragSource` inherits from `NSObject`, satisfying `NSObjectProtocol`.
     unsafe impl NSObjectProtocol for FormaDragSource {}
 
+    // SAFETY: `FormaDragSource` is a `MainThreadOnly` `NSObject` implementing `NSDraggingSource`
+    // callbacks with exact AppKit selector signatures on the main thread.
     unsafe impl NSDraggingSource for FormaDragSource {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn dragging_session_source_operation_mask(

@@ -18,6 +18,8 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
+// SAFETY: caller guarantees `handle` is a valid non-null `dlopen` handle, `name` is NUL-terminated,
+// and `T` matches a pointer-sized ELF symbol checked via `size_of::<T>()` below.
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
     if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
         return None;
@@ -432,6 +434,8 @@ mod vk_xcb {
         false
     }
 
+    // SAFETY: caller guarantees `inst` is a live `VkInstance`, `name` is NUL-terminated, and
+    // `T` matches a pointer-sized Vulkan function pointer checked via `size_of::<T>()` below.
     unsafe fn load_instance_fn<T: Copy>(
         table: &X11FfiTable,
         inst: VkInstance,
@@ -503,12 +507,13 @@ mod vk_xcb {
             destroy: table.vk_destroy_instance,
         };
 
-        // SAFETY: `inst_guard.inst` is a live `VkInstance` created above.
         let (create_xcb, destroy_surface, xcb_present_support): (
             PfnVkCreateXcbSurfaceKHR,
             PfnVkDestroySurfaceKHR,
             PfnVkGetPhysicalDeviceXcbPresentationSupportKHR,
-        ) = unsafe {
+        ) =
+            // SAFETY: `inst_guard.inst` is a live `VkInstance` created above.
+            unsafe {
             (
                 load_instance_fn(table, inst_guard.inst, c"vkCreateXcbSurfaceKHR").ok_or_else(
                     || {

@@ -60,6 +60,7 @@ pub struct PollFd {
 /// # Safety
 /// 调用方须保证非空指针指向有效的 `OHNativeWindow` 实例并在挂接期间存活。
 #[must_use]
+// SAFETY: caller guarantees any non-null `ptr` points to a live `OHNativeWindow` for the attach lifetime.
 pub unsafe fn window_handle_from_raw(ptr: *mut OHNativeWindow) -> Option<OpaqueWindowHandle> {
     OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
@@ -107,11 +108,9 @@ pub(crate) fn flush_frame(
     let window_addr = native_window as usize;
     let buffer_addr = buffer as usize;
     let abort_cb = |win: usize, buf: usize| {
-        // SAFETY: `abort_buffer_if_non_null` checked `win != 0 && buf != 0` and forwards the
-        // exact `(window_addr, buffer_addr)` passed from `flush_frame` unchanged, so
-        // `win == window_addr` and `buf == buffer_addr` preserve provenance of the live
-        // `native_window` (valid while open) and the checked-out `buffer` from `RequestBuffer`
-        // above (neither flushed nor aborted yet).
+        // SAFETY: `abort_buffer_if_non_null` checks `win != 0 && buf != 0` and forwards the exact
+        // `(window_addr, buffer_addr)` from `flush_frame`, preserving provenance of live
+        // `native_window` and the checked-out, un-flushed/un-aborted `buffer` from `RequestBuffer`.
         unsafe {
             OH_NativeWindow_NativeWindowAbortBuffer(
                 win as *mut OHNativeWindow,
@@ -496,6 +495,7 @@ pub(crate) fn present_vulkan_scene_direct(
 /// # Safety
 /// 调用方须保证 `holder` 指向有效且存活的 `ArkUISurfaceHolder`。
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
+// SAFETY: caller guarantees `holder` points to a live `ArkUISurfaceHolder` (null returns `None`).
 pub unsafe fn surface_holder_native_window(
     holder: *mut ArkUISurfaceHolder,
 ) -> Option<OpaqueWindowHandle> {
@@ -626,6 +626,7 @@ unsafe extern "C" {
 /// # Safety
 /// 调用方须保证 `proxy` 指向有效的 `InputMethodProxy`。
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
+// SAFETY: caller guarantees `proxy` points to a live `InputMethodProxy` (null returns `Err`).
 pub unsafe fn notify_ime_cursor_update(
     proxy: *mut InputMethodProxy,
     rect: &ImeCursorRect,
@@ -652,6 +653,7 @@ pub unsafe fn notify_ime_cursor_update(
 /// # Safety
 /// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
+// SAFETY: caller guarantees `target` points to a live `ArkUIAccessibilityElementInfo`.
 pub unsafe fn write_ohos_a11y_element(
     target: *mut ArkUIAccessibilityElementInfo,
     el: &OhosA11yElement,
@@ -666,6 +668,7 @@ pub unsafe fn write_ohos_a11y_element(
 /// # Safety
 /// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
+// SAFETY: caller guarantees `target` points to a live `ArkUIAccessibilityElementInfo` (null returns `Err`).
 pub unsafe fn write_ohos_a11y_element_scaled(
     target: *mut ArkUIAccessibilityElementInfo,
     el: &OhosA11yElement,
@@ -1227,6 +1230,7 @@ unsafe extern "C" {
 /// # Safety
 /// Caller guarantees `handle` is either a valid `dlopen` handle or `RTLD_DEFAULT` (null),
 /// and `name` is a NUL-terminated symbol name.
+// SAFETY: caller guarantees `handle` is a valid `dlopen` handle or `RTLD_DEFAULT` and `name` is NUL-terminated.
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
         return None;
